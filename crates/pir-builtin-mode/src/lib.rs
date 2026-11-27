@@ -22,9 +22,10 @@ pub use approvals::{ApprovalKind, ApprovalRecord, ApprovalState};
 pub use delegation::{
     apply_foreman_routing, approval_block_reason, approval_id, approval_kind_label,
     approval_summary, force_readonly_subagent_tools, force_reviewer_subagent_tools, has_reviewer,
-    has_worker, plan_approval_block_reason, plan_approval_id, plan_summary, scan_subagent_calls,
-    subagent_agents, tool_allowed_in_mode, tool_visible_in_mode, truncate_chars,
-    MODE_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_TOOLS, SUBMIT_PLAN_TOOL,
+    has_worker, lane_tool_set, plan_approval_block_reason, plan_approval_id, plan_summary,
+    scan_subagent_calls, subagent_agents, tool_allowed_in_mode, tool_visible_in_mode,
+    truncate_chars, MEDIUM_LANE_TOOLS, MODE_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_TOOLS,
+    SMALL_LANE_TOOLS, SUBMIT_PLAN_TOOL,
 };
 pub use journal::{
     call_id_hash, decide_approval_for_session, journal_path, read_state, write_atomic_json,

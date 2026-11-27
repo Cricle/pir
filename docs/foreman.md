@@ -53,6 +53,21 @@ that lane's guarantee is the independent reviewer, and dropping it before the
 work is verified is the one thing the routing promised not to do. The escape
 hatches are `/mode normal --force`, or waiting for the run to finish.
 
+### What a lane declares
+
+A small or medium lane advertises only the tools it is likely to need
+(`read`,`bash`,`edit`,`write`,`tool_search`, plus `grep`/`find`/`ls` for
+medium). Every other tool stays **active and callable** — only the
+declaration narrows — so `tool_search` still reaches what was not advertised,
+and a tool you installed yourself is never hidden by a heuristic.
+
+This is why the lane outranks `--perf-profile efficient`. That profile narrows
+the *active* set to `read/bash/edit/write`, which would leave a foreman session
+with no `subagent` and nothing to delegate through; the mode now states its
+required tools and they are unioned back. An explicit `--tools` still wins, and
+foreman is refused outright when your selection leaves no `subagent` — a
+foreman that cannot delegate is not a weaker mode, it is a broken one.
+
 ## Settings
 
 `ModeSettings` (`settings.rs`), persisted per session:

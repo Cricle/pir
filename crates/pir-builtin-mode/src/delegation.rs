@@ -31,6 +31,50 @@ pub const MODE_ALLOWED_TOOLS: &[&str] = &[
 /// Hard read-only tool set for plan-mode subagents.
 pub const PLAN_CHILD_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
 
+/// The tools a **small** lane declares: the upstream four
+/// (`DEFAULT_TOOL_NAMES`) plus discovery.
+///
+/// `tool_search` is here on purpose, and it is the one non-obvious entry. A
+/// narrowed declaration is only safe if an undeclared tool stays reachable,
+/// and `tool_search` is the surface that reaches it — omitting it would make
+/// the small lane a closed world in which a task that turns out to need
+/// `grep` has no way to ask for it. It costs a few hundred bytes of schema,
+/// which is cheap next to that failure mode.
+///
+/// Foreman keeps its own set ([`MODE_ALLOWED_TOOLS`]); this is the `normal`
+/// side of the lane table, so it must not contain `subagent`.
+pub const SMALL_LANE_TOOLS: &[&str] = &["read", "bash", "edit", "write", "tool_search"];
+
+/// The tools a **medium** lane declares: the small set plus the read-only
+/// inspection trio, because a multi-deliverable task has to find files it was
+/// not told to open.
+///
+/// Kept as its own constant rather than derived from the small one so a lane's
+/// declared set is one readable list, and so the difference between the two is
+/// assertable.
+pub const MEDIUM_LANE_TOOLS: &[&str] = &[
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "tool_search",
+    "grep",
+    "find",
+    "ls",
+];
+
+/// The declared tool set for a lane. `None` means "keep whatever the host
+/// would declare" — foreman restricts itself through
+/// [`MODE_ALLOWED_TOOLS`], and a second list here would be a second source of
+/// truth for the same restriction.
+pub fn lane_tool_set(size: crate::size::TaskSize) -> Option<&'static [&'static str]> {
+    match size {
+        crate::size::TaskSize::Small => Some(SMALL_LANE_TOOLS),
+        crate::size::TaskSize::Medium => Some(MEDIUM_LANE_TOOLS),
+        crate::size::TaskSize::Large => None,
+    }
+}
+
 /// Reviewer children keep inspection tools plus `bash` (the smoke check the
 /// reviewer contract requires) but lose every write-capable tool.
 pub const REVIEWER_CHILD_TOOLS: &[&str] = &["read", "grep", "find", "ls", "bash"];

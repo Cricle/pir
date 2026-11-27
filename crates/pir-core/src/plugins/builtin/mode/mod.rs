@@ -158,6 +158,28 @@ pub const WORKER_FAILURE_GATE_MESSAGE: &str = "FOREMAN GATE: the latest worker c
 /// crate (they are the delegation contract); re-exported here.
 pub use pir_builtin_mode::{MODE_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_TOOLS};
 
+/// Whether `name` is a tool this build ships rather than one an extension or
+/// the user installed.
+///
+/// A lane narrows the *default* declaration, so a name it does not recognise
+/// must keep its declaration: hiding somebody's installed tool because a
+/// heuristic did not predict it is the "crippled by default" failure, and the
+/// lane cannot know about tools it has never seen.
+///
+/// The list is the union of the core tools, the foreman allowlist, the lane
+/// sets, and the builtins that declare themselves — every name whose absence
+/// from a lane set is a decision rather than an oversight.
+fn is_standard_tool(name: &str) -> bool {
+    crate::coding_agent::tools::CORE_TOOL_NAMES.contains(&name)
+        || MODE_ALLOWED_TOOLS.contains(&name)
+        || pir_builtin_mode::SMALL_LANE_TOOLS.contains(&name)
+        || pir_builtin_mode::MEDIUM_LANE_TOOLS.contains(&name)
+        || matches!(
+            name,
+            "subagent" | "todo" | "memory" | "codemode" | "tool_search"
+        )
+}
+
 /// Task sizing (D2a) lives in the engine-free crate: it is a pure function of
 /// the prompt and the workspace, so it can be regression-tested without a
 /// session. The size → lane mapping lives here, because this is the only crate
@@ -724,6 +746,41 @@ impl ModeState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The tools this session's lane advertises, when the lane narrows at all.
+    ///
+    /// `None` when no lane was chosen, or when the lane keeps the host's
+    /// declaration (foreman restricts itself through `MODE_ALLOWED_TOOLS`).
+    ///
+    /// Names the lane's list does not mention stay advertised when they are not
+    /// standard tools: an extension's or a user's own tool is not the lane's to
+    /// hide, and hiding one would be the "crippled by default" failure the plan
+    /// rules out. Only names whose absence is a decision get hidden.
+    fn lane_declared_set(&self) -> Option<std::collections::BTreeSet<String>> {
+        let size = self.chosen_lane()?.size;
+        let declared_set = pir_builtin_mode::lane_tool_set(size)?;
+        let context = self.context()?;
+        if !context.is_active() {
+            return None;
+        }
+        let session = context.session()?;
+        let registered: std::collections::BTreeSet<String> = session
+            .all_tools()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        let mut allowed: std::collections::BTreeSet<String> = declared_set
+            .iter()
+            .filter(|name| registered.contains(**name))
+            .map(|name| (*name).to_string())
+            .collect();
+        for name in registered {
+            if !is_standard_tool(&name) {
+                allowed.insert(name);
+            }
+        }
+        Some(allowed)
     }
 
     /// Retire the chosen lane after the user deliberately left it, and record that
@@ -1930,10 +1987,17 @@ impl AgentPlugin for ModePlugin {
     }
 
     fn hidden_tool_declarations(&self) -> Vec<String> {
-        // A proactive version of the `tool_call` gate: foreman/plan never see
-        // the tools they cannot use, so a well-behaved model never wastes a
-        // turn on a call that would be blocked. The hard gate stays as the
-        // execution fence for a model that guesses a hidden name.
+        // Two jobs, both narrowing what the model is TOLD rather than what it
+        // can call:
+        //
+        // 1. A proactive version of the `tool_call` gate: foreman/plan never
+        //    see the tools they cannot use, so a well-behaved model never
+        //    wastes a turn on a call that would be blocked. The hard gate stays
+        //    as the execution fence for a model that guesses a hidden name.
+        // 2. D5's lane narrowing: a small or medium task is not advertised the
+        //    tools it is unlikely to need. Every one of them stays active and
+        //    callable, and `tool_search` stays declared in the lane's own set,
+        //    so a task that turns out to need one can still reach it.
         let mode = self.state.mode();
         let Some(context) = self.state.context() else {
             return Vec::new();
@@ -1944,6 +2008,7 @@ impl AgentPlugin for ModePlugin {
         let Some(session) = context.session() else {
             return Vec::new();
         };
+        let lane_set = self.state.lane_declared_set();
         session
             .all_tools()
             .iter()
@@ -1954,9 +2019,15 @@ impl AgentPlugin for ModePlugin {
             .filter(|tool| {
                 let name = tool.name.as_str();
                 match mode {
-                    // Normal sessions gate nothing; only the plan-exit tool
-                    // (registered in every session) must stay hidden.
-                    Mode::Normal => name == submit_plan::SUBMIT_PLAN_TOOL,
+                    // Normal sessions gate nothing except the plan-exit tool
+                    // (registered in every session) and whatever the lane
+                    // chose not to advertise.
+                    Mode::Normal => {
+                        name == submit_plan::SUBMIT_PLAN_TOOL
+                            || lane_set
+                                .as_ref()
+                                .is_some_and(|allowed| !allowed.contains(name))
+                    }
                     Mode::Foreman => {
                         !MODE_ALLOWED_TOOLS.contains(&name) || name == submit_plan::SUBMIT_PLAN_TOOL
                     }
@@ -1965,6 +2036,28 @@ impl AgentPlugin for ModePlugin {
             })
             .map(|tool| tool.name.clone())
             .collect()
+    }
+
+    fn required_active_tools(&self) -> Option<Vec<String>> {
+        // `PerformanceProfile::Efficient` narrows the ACTIVE set to
+        // `read/bash/edit/write`. A `Direct` tool outside the active set is not
+        // callable at all, so an efficient foreman session cannot delegate —
+        // the one tool its whole contract depends on is gone. A lane knows the
+        // mode and a profile does not, so the mode insists.
+        //
+        // Only the mode-appropriate allowlist: in normal mode the lane narrows
+        // the DECLARATION instead (`hidden_tool_declarations`), which leaves
+        // every tool callable and only stops advertising it.
+        if self.state.mode() == Mode::Normal {
+            return None;
+        }
+        Some(
+            MODE_ALLOWED_TOOLS
+                .iter()
+                .filter(|name| **name != submit_plan::SUBMIT_PLAN_TOOL)
+                .map(|name| (*name).to_owned())
+                .collect(),
+        )
     }
 
     fn on_event<'a>(&'a self, mut event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
