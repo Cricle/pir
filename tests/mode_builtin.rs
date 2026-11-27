@@ -374,6 +374,52 @@ async fn emit_tool(host: &PluginHost, tool: &str) -> Value {
     emit_tool_input(host, tool, "call-1", json!({})).await
 }
 
+/// The same `before_agent_start` shape with a caller-chosen prompt, for the
+/// lane-selection tests where the prompt *is* the input under test.
+async fn emit_prompt_text(host: &PluginHost, prompt: &str) -> Value {
+    let mut payload = json!({
+        "type": "before_agent_start",
+        "messageType": "user",
+        "prompt": prompt,
+        "systemPrompt": "base prompt",
+        "systemPromptOptions": { "sections": {} }
+    });
+    let outcome = host
+        .emit("before_agent_start", &mut payload)
+        .await
+        .expect("emit before_agent_start");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    payload
+}
+
+/// Both halves of one `before_agent_start` dispatch: the mutated payload (where
+/// `systemPromptOptions.sections` lands) and the handler result (where injected
+/// custom messages land). The lane tests need both from the *same* dispatch
+/// because the lane is chosen once.
+async fn emit_prompt_text_both(host: &PluginHost, prompt: &str) -> (Value, Value) {
+    let mut payload = json!({
+        "type": "before_agent_start",
+        "messageType": "user",
+        "prompt": prompt,
+        "systemPrompt": "base prompt",
+        "systemPromptOptions": { "sections": {} }
+    });
+    let outcome = host
+        .emit("before_agent_start", &mut payload)
+        .await
+        .expect("emit before_agent_start");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    (payload, outcome.result)
+}
+
+/// A prompt the sizer must classify **small**: one deliverable, no sequence,
+/// one named file.
+const SMALL_PROMPT: &str = "fix the duration parser in @src/duration.rs";
+
+/// A prompt the sizer must classify **large**: four deliverables.
+const LARGE_PROMPT: &str = "- fix the parser\n- add a regression test\n- update the docs\n- \
+                            wire the check into CI";
+
 async fn emit_tool_input(host: &PluginHost, tool: &str, call_id: &str, input: Value) -> Value {
     let mut payload = json!({
         "type": "tool_call",
@@ -3125,5 +3171,452 @@ async fn submit_plan_requires_a_non_empty_verification_field() {
     let reason = ok["reason"].as_str().unwrap_or_default();
     assert_eq!(ok["block"], true, "{ok}");
     assert!(reason.contains("Plan approval pending"), "{reason}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// D3: auto lane selection
+// ---------------------------------------------------------------------------
+
+fn lane_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".lane.json");
+    PathBuf::from(os)
+}
+
+fn temp_session(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-mode-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("session.jsonl");
+    (dir, path)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_prompt_routes_to_normal_and_records_its_lane_and_reason() {
+    let (dir, path) = temp_session("lane-small");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a small task must not enter a gated lane"
+    );
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("small -> normal"), "{notice}");
+    assert!(notice.contains("Reason:"), "{notice}");
+
+    // The lane and its reason are on disk, which is what B1 will read.
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("small"), "{recorded}");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+    assert!(
+        value["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{recorded}"
+    );
+
+    // Selection happens once: a later prompt in the same session does not
+    // re-size, because the lane is a property of the task.
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode"), None, "the lane is chosen once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_routes_to_foreman_and_announces_the_change() {
+    let (dir, path) = temp_session("lane-large");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    let (payload, result) = emit_prompt_text_both(&host, LARGE_PROMPT).await;
+
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+    let section = payload["systemPromptOptions"]["sections"]["foreman_mode"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        section.contains("<foreman_mode>"),
+        "the transition must carry the new contract into this same turn: {payload}"
+    );
+    // The transcript still holds the previous mode's instructions, so the
+    // switch is stated outright — a lane switch is no quieter than a typed
+    // `/mode`.
+    let text = result["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| message.pointer("/content/0/text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(text.contains("MODE CHANGED to foreman"), "{result}");
+    assert!(text.contains("Task lane: large -> foreman"), "{result}");
+
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("large"), "{recorded}");
+    assert_eq!(value["mode"], json!("foreman"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_never_enters_foreman_when_its_workers_need_a_human() {
+    // Manual approvals queue every worker for a decision. In `pir -p` nobody
+    // can make it, so the run would park on the first worker and the task would
+    // never finish.
+    let (dir, path) = temp_session("lane-manual");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    host.dispatch_command("foreman", "approvals manual")
+        .await
+        .expect("manual approvals");
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a lane that needs a human decision must not be chosen"
+    );
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("demoted from foreman"), "{notice}");
+    assert!(notice.contains("manual"), "{notice}");
+
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_never_enters_foreman_without_the_subagent_tool() {
+    // Foreman would block every mutation with no way to delegate it. An empty
+    // active-tool snapshot means the host does not expose the set at all, so it
+    // is never treated as "missing" — this fixture supplies a non-empty one.
+    let (dir, path) = temp_session("lane-nosubagent");
+    let session = FakeSession::with_path(true, &["read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(status.text("mode"), None);
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("demoted from foreman"), "{notice}");
+    assert!(notice.contains("subagent"), "{notice}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_typed_mode_outranks_the_sizer() {
+    // The sizer must never re-route a user who already said what they wanted,
+    // and it must not silently undo a `/mode normal` either.
+    let (dir, path) = temp_session("lane-user-normal");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    let switched = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(switched.ok, "{switched:?}");
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "an explicit `/mode normal` must not be overridden by the sizer"
+    );
+    assert!(
+        !ui.notices()
+            .iter()
+            .any(|notice| notice.contains("Task lane:")),
+        "a user-chosen mode must not be re-derived: {:?}",
+        ui.notices()
+    );
+    // No lane was chosen. What the record holds is the *user's* decision, which
+    // is what has to survive a resume.
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane record"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["lane"],
+        Value::Null,
+        "no lane may be recorded when the sizer did not choose one: {recorded}"
+    );
+    assert_eq!(recorded["userChose"], json!(true), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn switching_out_of_a_chosen_foreman_lane_mid_run_is_refused() {
+    // The lane's guarantee is the independent reviewer. Leaving it while the
+    // task is still running abandons exactly what the task was routed for.
+    let (dir, path) = temp_session("lane-refuse");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    // Mid-run: the session is not idle.
+    session.set_idle(false);
+    let refused = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(!refused.ok, "{refused:?}");
+    let reason = refused.error.unwrap_or_default();
+    assert!(reason.contains("large"), "{reason}");
+    assert!(reason.contains("guarantee"), "{reason}");
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a refused switch must not change the mode"
+    );
+
+    // Idle again: the user may well be done with the task, so the switch works.
+    session.set_idle(true);
+    let allowed = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(allowed.ok, "{allowed:?}");
+    assert_eq!(status.text("mode"), None);
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane record"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["lane"],
+        Value::Null,
+        "leaving the lane must retire it, or a resume would resurrect it: {recorded}"
+    );
+    assert_eq!(
+        recorded["userChose"],
+        json!(true),
+        "the override must outlive the process, or a resume would re-size and jump back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_override_survives_a_resume() {
+    // The override is a decision about the *session*, so it has to outlive the
+    // process. Otherwise resuming re-runs the sizer over a fresh prompt and
+    // walks straight back into the lane the user left.
+    let (dir, path) = temp_session("lane-override-resume");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let first = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&first),
+        Arc::new(FakeUi::default()),
+    );
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(first.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    session.set_idle(true);
+    let left = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(left.ok, "{left:?}");
+
+    let resumed = Arc::new(FakeStatus::default());
+    let (restarted, _plugin) = host_with_ui(
+        FakeSession::with_path(true, &["subagent", "read"], path.clone()),
+        Arc::clone(&resumed),
+        Arc::new(FakeUi::default()),
+    );
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    restarted
+        .emit("session_start", &mut start)
+        .await
+        .expect("restore session");
+
+    emit_prompt_text(&restarted, LARGE_PROMPT).await;
+    assert_eq!(
+        resumed.text("mode"),
+        None,
+        "a restored user override must not be re-derived by the sizer"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mid_size_prompt_finishes_without_pending_approvals() {
+    // The Medium lane is `normal` + D1's floor, never `plan`: `submit_plan`
+    // only parks an approval a human must decide, and `pir -p` has no human.
+    let (dir, path) = temp_session("lane-medium");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, "refactor the parser, then rerun the suite").await;
+
+    assert_eq!(status.text("mode"), None, "medium must stay in normal");
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("medium"), "{recorded}");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+
+    let approvals = host
+        .dispatch_command("approvals", "")
+        .await
+        .expect("approvals command");
+    let text = approvals.error.unwrap_or_default();
+    assert!(
+        text.contains("No pending approvals"),
+        "a headless run may not end waiting for a decision: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_session_keeps_the_lane_it_was_routed_to() {
+    // A task routed to foreman and interrupted is still that task. Re-sizing it
+    // from a fresh prompt would silently re-route it, so the record wins.
+    let (dir, path) = temp_session("lane-resume");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    // A fresh plugin instance restoring the same session.
+    let restarted_status = Arc::new(FakeStatus::default());
+    let (restarted, _plugin) = host_with_ui(
+        FakeSession::with_path(true, &["subagent", "read"], path.clone()),
+        Arc::clone(&restarted_status),
+        Arc::new(FakeUi::default()),
+    );
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    restarted
+        .emit("session_start", &mut start)
+        .await
+        .expect("restore session");
+
+    assert_eq!(
+        restarted_status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "the persisted lane must restore its mode"
+    );
+    // The mode sidecar is the authority for the mode; the lane record only has
+    // to keep the sizer from re-deciding. A small prompt now must not demote it.
+    emit_prompt_text(&restarted, SMALL_PROMPT).await;
+    assert_eq!(
+        restarted_status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a resumed task must not be re-sized mid-flight"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_auto_hands_the_lane_back_to_the_sizer() {
+    // Without a way back, one `/mode normal` would silence the sizer for the
+    // rest of the session.
+    let (dir, path) = temp_session("lane-auto");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+
+    host.dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode"), None, "the override is honoured first");
+
+    let resumed = host
+        .dispatch_command("mode", "auto")
+        .await
+        .expect("mode auto");
+    assert!(resumed.ok, "{resumed:?}");
+    assert!(
+        !lane_sidecar(&path).exists(),
+        "`/mode auto` must forget the override, not keep blocking the sizer"
+    );
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "the sizer must be free to route again"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_auto_is_refused_while_a_chosen_lane_is_running() {
+    // Re-enabling selection mid-run would let the next prompt re-size a task
+    // that is already in flight — the guarantee change the refusal exists for.
+    let (dir, path) = temp_session("lane-auto-busy");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    session.set_idle(false);
+    let refused = host
+        .dispatch_command("mode", "auto")
+        .await
+        .expect("mode auto");
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a refused request must not change anything"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
