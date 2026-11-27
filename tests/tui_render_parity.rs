@@ -57,6 +57,20 @@ const SEGMENT_RESET: &str = "\x1b[0m\x1b]8;;\x07";
 /// Widths every component differential runs at.
 const WIDTHS: [usize; 5] = [0, 1, 10, 80, 500];
 
+/// Serialize the palette-installing tests through the SHARED frame lock.
+///
+/// `set_theme` bumps the process-global `Theme::generation()`, which is folded
+/// into every frame/row cache key. A sibling suite in the same merged binary
+/// (`tui_dirty_refresh`) measures its dirty intervals against a *stable*
+/// generation, so a `set_theme` landing between two of its frames invalidates
+/// every cache slot and degrades its frame to a full repaint — the observed
+/// `dirty 314 = cached 311 + rerendered 3` failure. Holding
+/// [`crate::common::tui_frame_counter_lock`] excludes that interleaving; a
+/// per-file mutex would not, because the sibling suite holds the shared one.
+fn theme_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::common::tui_frame_counter_lock()
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1616,9 +1630,12 @@ fn reference_assistant_rows(
 /// padding regression, or the pool tail not trimmed.
 #[test]
 fn message_components_match_render_into_on_fresh_and_poisoned_pools() {
-    // Reinstalls the built-in palette the process starts on (identical bytes,
-    // so it cannot disturb a concurrently running test), pinning the escapes
-    // the painted rows carry.
+    // Reinstalls the built-in palette the process starts on, pinning the
+    // escapes the painted rows carry. Identical bytes, but the install still
+    // bumps the process-global generation, so it must hold the shared lock: a
+    // sibling suite measuring per-delta dirty intervals would see every cache
+    // slot invalidated mid-run.
+    let _themes = theme_lock();
     set_theme("dark");
 
     let fixtures: Vec<(&str, Box<dyn Component>)> = vec![
@@ -1718,6 +1735,7 @@ fn assert_reference_bytes(
 /// prefix.
 #[test]
 fn pre_migration_row_formulas_reproduce_tool_component_bytes() {
+    let _themes = theme_lock();
     set_theme("dark");
 
     // The reimplementation must agree with the production
@@ -1940,6 +1958,7 @@ fn pre_migration_row_formulas_reproduce_tool_component_bytes() {
 /// `push_prefixed_row` prefix.
 #[test]
 fn pre_migration_row_formulas_reproduce_the_remaining_tool_states() {
+    let _themes = theme_lock();
     set_theme("dark");
 
     for width in [1usize, 20, 80] {
@@ -2070,6 +2089,7 @@ fn pre_migration_row_formulas_reproduce_the_remaining_tool_states() {
 /// pooled copy no longer emits what a cold render would.
 #[test]
 fn assistant_segment_cache_matches_fresh_public_markdown() {
+    let _themes = theme_lock();
     set_theme("dark");
     let message = assistant_text_thinking_message();
     for hide_thinking in [false, true] {
@@ -2130,6 +2150,7 @@ fn assistant_segment_cache_matches_fresh_public_markdown() {
 /// other than the box.
 #[test]
 fn user_message_component_matches_pre_migration_box() {
+    let _themes = theme_lock();
     set_theme("dark");
 
     let cases: [(&str, &str, usize); 5] = [
@@ -2173,6 +2194,7 @@ fn user_message_component_matches_pre_migration_box() {
 /// wrong slot, and an `invalidate` that no longer clears the cache.
 #[test]
 fn assistant_hidden_label_relabel_misses_the_segment_cache() {
+    let _themes = theme_lock();
     set_theme("dark");
     let message = Arc::new(AssistantMessage {
         content: vec![thinking_block("thinking body 日本語 🙂")],
@@ -2271,6 +2293,7 @@ fn message_frame_render(width: usize) -> Vec<String> {
 /// long row's tail in the frame.
 #[test]
 fn core_frame_of_message_components_matches_their_render() {
+    let _themes = theme_lock();
     set_theme("dark");
     let terminal = Terminal::new();
     terminal.set_size(80, 24);
@@ -2311,6 +2334,7 @@ fn core_frame_of_message_components_matches_their_render() {
 /// (`Rows::claim`) or a pool tail that was not dropped (`Rows::trim`).
 #[test]
 fn message_component_render_is_stable_and_pool_reuse_leaves_no_residue() {
+    let _themes = theme_lock();
     set_theme("dark");
 
     let fixtures: Vec<(&str, Box<dyn Component>)> = vec![
