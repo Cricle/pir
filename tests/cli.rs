@@ -350,7 +350,9 @@ fn models_list_reports_configured_state() {
 
 #[test]
 fn auth_reports_env_status() {
-    let output = run(&["auth"]);
+    // The per-provider env-var report is `pir auth status`'s job (it was
+    // `pir auth`'s until the empty-machine chooser took over the bare form).
+    let output = run(&["auth", "status"]);
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     for variable in [

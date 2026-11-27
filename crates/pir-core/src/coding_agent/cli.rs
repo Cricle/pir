@@ -1639,7 +1639,10 @@ pub enum SessionsCommand {
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Subcommand)]
 pub enum AuthCommand {
-    /// Show per-provider auth status (default when no subcommand is given)
+    /// Get a credential: a short chooser when nothing is configured, else the
+    /// full per-provider report (default when no subcommand is given)
+    Overview,
+    /// Show per-provider auth status for every provider
     Status,
     /// Run the provider's OAuth login flow and store the credential
     Login {

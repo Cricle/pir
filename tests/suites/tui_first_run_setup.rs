@@ -201,8 +201,103 @@ fn apply_first_time_setup_accepts_an_explicit_choice_struct() {
     let result = FirstTimeSetupResult {
         theme: "light".to_string(),
         share_analytics: false,
+        provider: None,
     };
     assert!(apply_first_time_setup(&mut settings, &result).is_empty());
     assert_eq!(settings.theme(), Some("light"));
+    assert_eq!(
+        settings.default_provider(),
+        None,
+        "no provider was chosen, so none may be written"
+    );
     let _ = std::fs::remove_dir_all(&agent);
+}
+
+#[test]
+fn setup_writes_the_chosen_provider_when_there_is_more_than_one() {
+    // With exactly one configured key the run already resolves it, so writing
+    // a default would record a value nobody picked. With several, the dialog
+    // asks — and the answer has to reach settings.json, or the run keeps
+    // guessing.
+    let agent = temp_dir("provider");
+    let mut settings = load(&agent);
+    let result = FirstTimeSetupResult {
+        theme: "system".to_string(),
+        share_analytics: false,
+        provider: Some("anthropic".to_owned()),
+    };
+    assert!(apply_first_time_setup(&mut settings, &result).is_empty());
+    assert_eq!(settings.default_provider(), Some("anthropic"));
+    // No model is pinned: the resolver picks the provider's first catalog
+    // model, and a dialog that never listed models must not guess one.
+    assert_eq!(settings.default_model(), None);
+    let _ = std::fs::remove_dir_all(&agent);
+}
+
+#[test]
+fn the_dialog_asks_for_a_provider_only_when_there_is_a_choice() {
+    // Zero or one configured provider means no provider question: zero has
+    // nothing to offer and one is already resolved by the run. The provider
+    // list is a parameter exactly so this is a pure test of the dialog's
+    // shape, with no process-environment pinning.
+    use pir::config::first_run::{prompt_first_time_setup_against, ConfiguredProvider};
+
+    let one = [ConfiguredProvider {
+        id: "openai",
+        env_var: "OPENAI_API_KEY",
+    }];
+    let mut output = Vec::new();
+    let result =
+        prompt_first_time_setup_against(&mut Cursor::new(b"\n\n".to_vec()), &mut output, &one)
+            .expect("prompt")
+            .expect("defaults");
+    assert_eq!(result.provider, None, "one provider is already unambiguous");
+    let text = String::from_utf8(output).expect("utf-8");
+    assert!(
+        !text.contains("Which should be the default?"),
+        "no question is asked when there is no choice: {text}"
+    );
+
+    let two = [
+        ConfiguredProvider {
+            id: "openai",
+            env_var: "OPENAI_API_KEY",
+        },
+        ConfiguredProvider {
+            id: "anthropic",
+            env_var: "ANTHROPIC_API_KEY",
+        },
+    ];
+    let mut output = Vec::new();
+    let result = prompt_first_time_setup_against(
+        // theme, analytics, provider 2
+        &mut Cursor::new(b"\n\n2\n".to_vec()),
+        &mut output,
+        &two,
+    )
+    .expect("prompt")
+    .expect("defaults");
+    assert_eq!(
+        result.provider.as_deref(),
+        Some("anthropic"),
+        "the chosen provider is recorded"
+    );
+    let text = String::from_utf8(output).expect("utf-8");
+    assert!(
+        text.contains("Which should be the default?"),
+        "a real choice is asked about: {text}"
+    );
+    assert!(
+        text.contains("ANTHROPIC_API_KEY"),
+        "the option names the variable, never a secret: {text}"
+    );
+
+    // Enter-with-nothing-configured: no provider question, so the two default
+    // answers are all the dialog needs and it must not wait for a third.
+    let mut output = Vec::new();
+    let result =
+        prompt_first_time_setup_against(&mut Cursor::new(b"\n\n".to_vec()), &mut output, &[])
+            .expect("prompt")
+            .expect("defaults");
+    assert_eq!(result.provider, None);
 }

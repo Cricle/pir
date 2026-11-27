@@ -21,9 +21,16 @@ native auth hooks stay process-wide, last-wins.
 state, then `API-key providers` with each env var's set/unset state and whether
 a stored credential exists.
 
+Bare `pir auth` is a **chooser** when nothing is configured — three ranked ways
+to get a credential, each ending in a command you can paste — and the `status`
+report otherwise. The report is aimed at somebody deciding between providers;
+a machine with none needs to know what to do next, not what all 45 providers
+are called.
+
 ## Commands
 
 ```bash
+pir auth                   # chooser when unconfigured, else the status report
 pir auth status            # OAuth + API-key state per provider
 pir auth login <provider>  # run the provider's OAuth flow (browser/device code)
 pir auth logout <provider> # clear the stored credential

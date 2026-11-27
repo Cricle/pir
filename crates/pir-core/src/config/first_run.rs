@@ -53,6 +53,43 @@ pub struct FirstTimeSetupResult {
     pub theme: String,
     /// The analytics opt-in choice.
     pub share_analytics: bool,
+    /// The provider the user picked when more than one was configured.
+    ///
+    /// `None` when there was nothing to pick from — no configured provider, or
+    /// exactly one — in which case the run already resolves a model on its own
+    /// and a written default would only add a value nobody chose.
+    pub provider: Option<String>,
+}
+
+/// A provider the environment already has a usable key for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredProvider {
+    /// Provider id, the same string `pir auth` prints and `--provider` accepts.
+    pub id: &'static str,
+    /// The environment variable that supplied the key. Never the key itself.
+    pub env_var: &'static str,
+}
+
+/// Providers the process environment already holds a key for, in the order
+/// `pir auth` prints them.
+///
+/// This is the same list `env_api_keys::all()` produces, so the setup dialog
+/// and `pir auth` can never disagree about "configured". A value that is
+/// whitespace-only does not count: an empty export is not a credential, and
+/// treating it as one would write a default provider whose first request fails.
+pub fn configured_providers() -> Vec<ConfiguredProvider> {
+    crate::ai::auth::env_api_keys::all()
+        .into_iter()
+        .filter_map(|(provider, env_vars)| {
+            let var = env_vars
+                .iter()
+                .find(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))?;
+            Some(ConfiguredProvider {
+                id: provider,
+                env_var: var,
+            })
+        })
+        .collect()
 }
 
 /// Upstream `shouldRunFirstTimeSetup` (startup-ui.ts:131-148): experimental
@@ -99,6 +136,20 @@ pub fn prompt_first_time_setup<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> std::io::Result<Option<FirstTimeSetupResult>> {
+    prompt_first_time_setup_against(reader, writer, &configured_providers())
+}
+
+/// [`prompt_first_time_setup`] against an explicit provider list.
+///
+/// The list is a parameter so the dialog's shape is testable without pinning
+/// the process environment: a test can ask "what does this do with two
+/// providers?" without exporting keys that would then leak into every other
+/// merged test.
+pub fn prompt_first_time_setup_against<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    configured: &[ConfiguredProvider],
+) -> std::io::Result<Option<FirstTimeSetupResult>> {
     writeln!(writer, "Welcome to pir, the minimal coding agent.")?;
     writeln!(writer)?;
     writeln!(writer, "Pick a theme.")?;
@@ -129,9 +180,39 @@ pub fn prompt_first_time_setup<R: BufRead, W: Write>(
         return Ok(None);
     };
 
+    // Only ask which provider when there is a real choice. With one configured
+    // key the run already resolves that provider, and a written default would
+    // be a value nobody picked; with none there is nothing to offer but the
+    // `pir auth login` command the caller prints.
+    let provider = if configured.len() > 1 {
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "More than one provider is configured. Which should be the default?"
+        )?;
+        for (index, provided) in configured.iter().enumerate() {
+            writeln!(
+                writer,
+                "  {}. {} ({})",
+                index + 1,
+                provided.id,
+                provided.env_var
+            )?;
+        }
+        write!(writer, "Provider [1]: ")?;
+        writer.flush()?;
+        let Some(provider_index) = read_choice(reader, configured.len())? else {
+            return Ok(None);
+        };
+        Some(configured[provider_index].id.to_owned())
+    } else {
+        None
+    };
+
     Ok(Some(FirstTimeSetupResult {
         theme: THEME_OPTIONS[theme_index].0.to_string(),
         share_analytics: ANALYTICS_OPTIONS[analytics_index].0,
+        provider,
     }))
 }
 
@@ -180,6 +261,13 @@ pub fn apply_first_time_setup(
             "trackingId",
             Value::String(uuid::Uuid::new_v4().to_string()),
         ));
+    }
+    // A chosen provider becomes the default, in the same atomic write. Only
+    // `defaultProvider`: pinning a `defaultModel` too would freeze a model id
+    // this dialog has no business choosing, and the resolver already picks the
+    // provider's first catalog model.
+    if let Some(provider) = result.provider.as_deref() {
+        fields.push(("defaultProvider", Value::String(provider.to_owned())));
     }
     settings.set_global_fields(&fields);
     settings

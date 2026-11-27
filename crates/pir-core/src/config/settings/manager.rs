@@ -846,6 +846,21 @@ impl SettingsManager {
         }
     }
 
+    /// The global `defaultProvider` (upstream `getDefaultProvider`).
+    ///
+    /// The first-run dialog writes it when it had several providers to choose
+    /// from; everything else leaves it `None` and lets the resolver pick.
+    pub fn default_provider(&self) -> Option<&str> {
+        self.global_raw
+            .get("defaultProvider")
+            .and_then(Value::as_str)
+    }
+
+    /// The global `defaultModel`.
+    pub fn default_model(&self) -> Option<&str> {
+        self.global_raw.get("defaultModel").and_then(Value::as_str)
+    }
+
     /// The analytics opt-in (upstream `getEnableAnalytics`, default `false`
     /// from `SETTINGS_DEFAULTS.enableAnalytics`). GLOBAL scope only: a project
     /// settings file must not opt a user into analytics.

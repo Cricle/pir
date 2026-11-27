@@ -1324,7 +1324,8 @@ pub(super) async fn run() -> Result<()> {
             Ok(())
         }
         Some(Command::Auth { command }) => {
-            let _: () = match command.unwrap_or(AuthCommand::Status) {
+            let _: () = match command.unwrap_or(AuthCommand::Overview) {
+                AuthCommand::Overview => pir::ai::auth::cli::overview()?,
                 AuthCommand::Status => pir::ai::auth::cli::status()?,
                 AuthCommand::Login {
                     provider,
@@ -1611,8 +1612,18 @@ fn run_first_time_setup_if_needed(agent_dir: &std::path::Path, project_dir: &std
     let mut writer = stdout.lock();
     match first_run::prompt_first_time_setup(&mut reader, &mut writer) {
         Ok(Some(result)) => {
+            let provider_chosen = result.provider.is_some();
             for error in first_run::apply_first_time_setup(&mut startup_settings, &result) {
                 eprintln!("Warning: {error}");
+            }
+            // With nothing configured the dialog asked nothing about a model,
+            // and the very next run would fail with `no model available`. Say
+            // what to do before that happens, with the command that fixes it.
+            if !provider_chosen && first_run::configured_providers().is_empty() {
+                eprintln!("");
+                eprintln!("No provider key found yet. To start a session, either");
+                eprintln!("  export OPENAI_API_KEY=...   (then run `pir`)");
+                eprintln!("or sign in once: `pir auth login anthropic`.");
             }
         }
         // Cancelled: the next interactive launch asks again (settings.json
