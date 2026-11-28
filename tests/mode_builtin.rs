@@ -3822,3 +3822,199 @@ async fn one_failed_task_counts_once_across_prompt_boundaries() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// D4: escalation on failure, never on vibes
+// ---------------------------------------------------------------------------
+
+fn checks_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".checks.json");
+    PathBuf::from(os)
+}
+
+/// A session that sizes its own small lane and declares a check, so the gate
+/// can actually fail it.
+///
+/// The lane must come from the sizer: `/mode …` sets `user_chose_mode`, which
+/// outranks escalation by design, so a test that typed a mode would be testing
+/// the refusal path instead. Declared checks are seeded the way `--check`
+/// persists them, followed by the `session_start` that loads them.
+async fn failing_small_lane(
+    label: &str,
+    active: &'static [&'static str],
+) -> (PathBuf, PluginHost, PathBuf, Arc<FakeStatus>, Arc<FakeUi>) {
+    let dir = plan_dir(label);
+    let path = dir.join("session.jsonl");
+    std::fs::write(
+        checks_sidecar(&path),
+        serde_json::to_vec(&json!({ "version": 1, "checks": ["cargo test"] })).expect("serialize"),
+    )
+    .expect("seed checks sidecar");
+    let session = FakeSession::with_path(true, active, path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(Arc::clone(&session), Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+    (dir, host, path, status, ui)
+}
+
+/// Drive one whole task in the current lane to its UNVERIFIED cap.
+///
+/// A task = one prompt plus the settles that follow it. The failure is only
+/// *recorded* at the next prompt boundary, because the gate has no
+/// `PluginContext` to write the count with — the same seam D2b documents.
+async fn fail_one_task(host: &PluginHost, status: &Arc<FakeStatus>) {
+    emit_prompt_text(host, SMALL_PROMPT).await;
+    // Three nudges, then the cap.
+    for _ in 0..4 {
+        let _ = emit_settle(host, completed_turn(Vec::new())).await;
+    }
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: UNVERIFIED"),
+        "the fixture must actually fail the task"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lane_that_fails_twice_escalates_to_foreman() {
+    let (dir, host, path, status, ui) =
+        failing_small_lane("d4-twice", &["subagent", "read", "bash"]).await;
+
+    // Task 1 fails. One failure is a rework budget, not a lane verdict.
+    fail_one_task(&host, &status).await;
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "one failed task must not change the lane: {:?}",
+        ui.notices()
+    );
+
+    // Task 2 fails in the same lane. Its failure is not on disk until the next
+    // boundary, so the lane is still small here — that is the documented seam,
+    // not a gap in the escalation.
+    fail_one_task(&host, &status).await;
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "the second failure is settled at the next prompt boundary"
+    );
+
+    // The boundary itself settles the second failure and escalates, so the
+    // task this prompt starts runs under the stronger guarantee.
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "two failed tasks in one session must escalate: {:?}",
+        ui.notices()
+    );
+
+    // The upgrade is recorded as the lane, so a resume keeps it rather than
+    // re-sizing back into the lane that failed.
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("large"), "{recorded}");
+    assert_eq!(value["mode"], json!("foreman"), "{recorded}");
+    assert!(
+        value["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("escalated")),
+        "{recorded}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_single_failure_never_escalates() {
+    let (dir, host, _path, status, ui) =
+        failing_small_lane("d4-once", &["subagent", "read", "bash"]).await;
+
+    fail_one_task(&host, &status).await;
+    // This boundary settles the one failure; escalation needs a second.
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "one failure is rework, not escalation: {:?}",
+        ui.notices()
+    );
+    assert!(
+        !ui.notices().iter().any(|notice| notice.contains("escalat")),
+        "nothing may mention escalation after one failure: {:?}",
+        ui.notices()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn escalation_is_refused_when_foreman_cannot_delegate() {
+    // Same host limit the sizer obeys: without `subagent`, foreman would block
+    // every mutation with no way to hand it off, so escalating there would park
+    // the task for good. The lane stays put and the refusal is visible.
+    let (dir, host, _path, status, ui) =
+        failing_small_lane("d4-nosubagent", &["read", "bash"]).await;
+
+    fail_one_task(&host, &status).await;
+    fail_one_task(&host, &status).await;
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "escalating into a lane that cannot delegate must be refused"
+    );
+    let notices = ui.notices();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("escalation to foreman refused")),
+        "the refusal must be visible: {notices:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_chosen_mode_is_never_escalated() {
+    // An explicit `/mode normal` outranks the sizer, so it must outrank
+    // escalation too — otherwise a human instruction is silently overridden by
+    // a heuristic after two failures.
+    //
+    // `leave_chosen_lane` clears the recorded lane, so the escalation has no
+    // lane to raise and refuses before reaching its other guards. That is the
+    // behavior under test; the guard itself is defense in depth.
+    let (dir, host, _path, status, ui) =
+        failing_small_lane("d4-userchose", &["subagent", "read", "bash"]).await;
+    host.dispatch_command("mode", "normal")
+        .await
+        .expect("user chooses normal");
+    assert!(
+        !lane_sidecar(&_path).exists() || {
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&_path)).expect("lane"))
+                    .expect("lane json");
+            value["lane"].is_null()
+        },
+        "a user-chosen mode must clear the sizer's lane"
+    );
+
+    fail_one_task(&host, &status).await;
+    fail_one_task(&host, &status).await;
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a user-chosen mode is not the sizer's to escalate: {:?}",
+        ui.notices()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

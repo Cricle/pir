@@ -634,3 +634,72 @@ async fn a_declared_check_does_not_replace_an_approved_plan() {
         "the declared-check floor must not arm in plan mode: {serialized}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Trap 5: a task that failed must not disarm the floor for the next one
+// ---------------------------------------------------------------------------
+
+/// The nudge budget is per **attempt**, not per session.
+///
+/// A task that exhausts the three nudges ends UNVERIFIED. Before the boundary
+/// reset, that left `gate_nudges` spent for the rest of the session, so the
+/// very next task's settle got no continuation and the floor silently stopped
+/// verifying anything. One failure must cost one task, never the session.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_task_does_not_disarm_the_floor_for_the_next_one() {
+    let floor = open_floor("next-task", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    // Exhaust the budget: three continuations, then the cap marks UNVERIFIED.
+    for nudge in 1..=3 {
+        let result = settle(&floor, claimed_done_turn()).await;
+        assert!(was_gated(&result), "nudge {nudge}: {result}");
+    }
+    let capped = settle(&floor, claimed_done_turn()).await;
+    assert!(
+        !was_gated(&capped),
+        "the fourth settle is the cap, not another nudge: {capped}"
+    );
+    assert_eq!(
+        floor.status.text("mode_phase").as_deref(),
+        Some("PHASE: UNVERIFIED"),
+        "the failed task is recorded as unverified"
+    );
+
+    // A new prompt is a new task in the same session. It gets its own budget.
+    let _ = emit_prompt(&floor).await;
+    let next = settle(&floor, claimed_done_turn()).await;
+    assert!(
+        was_gated(&next),
+        "the floor must gate the next task after one failed: {next}"
+    );
+
+    // And the new task can still satisfy it.
+    let verified = settle(&floor, ran_command_turn("call-next", CHECK, 0)).await;
+    assert!(
+        !was_gated(&verified),
+        "a successful check settles the next task: {verified}"
+    );
+}
+
+/// The new attempt starts from a clean phase, so the footer cannot claim the
+/// previous task's verdict for work that just started.
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_task_clears_the_previous_verdict() {
+    let floor = open_floor("clear-verdict", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+    for _ in 0..4 {
+        let _ = settle(&floor, claimed_done_turn()).await;
+    }
+    assert_eq!(
+        floor.status.text("mode_phase").as_deref(),
+        Some("PHASE: UNVERIFIED")
+    );
+
+    let _ = emit_prompt(&floor).await;
+    assert_eq!(
+        floor.status.text("mode_phase"),
+        None,
+        "a fresh task must not inherit the previous task's UNVERIFIED phase"
+    );
+}

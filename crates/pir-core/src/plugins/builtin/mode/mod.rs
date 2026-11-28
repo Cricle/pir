@@ -896,25 +896,140 @@ impl ModeState {
         None
     }
 
-    /// Settle a task that ended UNVERIFIED into the D2b sidecar, once.
+    /// Start a fresh gate attempt at a user-prompt boundary.
+    ///
+    /// `gate_nudges` is a per-**attempt** budget, but nothing reset it at the
+    /// boundary that defines an attempt. A task that exhausted the budget and
+    /// ended UNVERIFIED therefore left it spent for the rest of the session:
+    /// the next task's settle asked for no continuation, so D1's floor stopped
+    /// verifying anything after the first failure. That is the one thing the
+    /// floor must not do — a session runs many tasks, and each starts with its
+    /// own rework budget.
+    ///
+    /// Only a `messageType: "user"` run is a new attempt. A custom-message run
+    /// continues the run that already owns the budget, and a settle
+    /// continuation never re-enters `before_agent_start` at all, so resetting
+    /// here cannot turn the gate into a loop.
+    ///
+    /// **Call order matters:** this must run *after*
+    /// [`Self::settle_unverified_attempt`], which keys off `Phase::Unverified`.
+    /// Clearing the phase first would lose the failure D2b counts.
+    fn begin_attempt(&self) {
+        self.gate_nudges.store(0, Ordering::SeqCst);
+        // Clear a verdict left over from the previous task so the footer does
+        // not claim the new task is already verified (or already failed).
+        // Plan mode's phase describes the plan, not an attempt, so it is left
+        // alone.
+        if self.mode() != Mode::Plan
+            && matches!(
+                self.phase(),
+                Phase::Verified | Phase::Unverified | Phase::Rework
+            )
+        {
+            self.set_phase(Phase::Idle);
+        }
+    }
+
+    /// Settle a task that ended UNVERIFIED into the D2b sidecar, once, and return
+    /// this session's failure count.
     ///
     /// The gate marks `Phase::Unverified` when its nudge budget runs out, but
     /// it has no `PluginContext` there, so the count is written at the next
     /// prompt boundary instead. `unverified_counted` makes this idempotent: a
     /// session can cross many `before_agent_start` boundaries while still
     /// Unverified, and each is the same one failed task.
-    fn settle_unverified_attempt(&self, context: &PluginContext) {
-        if self.phase() != Phase::Unverified {
-            return;
+    ///
+    /// Returns the count **after** settling so the caller decides escalation on
+    /// the same number the next sizing will read, rather than re-reading the
+    /// sidecar and risking a different answer.
+    fn settle_unverified_attempt(&self, context: &PluginContext) -> u32 {
+        if self.phase() == Phase::Unverified
+            && !self.unverified_counted.swap(true, Ordering::SeqCst)
+        {
+            let failed = record_failed_attempt(context);
+            crate::ext_diag!(
+                "[mode] task ended unverified; this session now has {failed} failed task(s), \
+                 which sizes the next one up a lane"
+            );
+            return failed;
         }
-        if self.unverified_counted.swap(true, Ordering::SeqCst) {
-            return;
+        persisted_failed_attempts(context)
+    }
+
+    /// Escalate a lane that has now failed twice, before sizing can re-pick it.
+    ///
+    /// **Why this cannot be `size_task`'s `failed_attempts` rule alone.** D2b
+    /// feeds that rule, but D3 fixes the lane once per session
+    /// (`chosen_lane().is_some()` short-circuits), so within one session the
+    /// count could never change the lane — the exact case where a task keeps
+    /// failing. Escalation therefore has to *replace* the chosen lane, which is
+    /// why it lives here and not in the sizer.
+    ///
+    /// **Only one rung exists to climb.** The plan's `attempt 2 fails → one lane
+    /// up` names `verified-normal → foreman`, and that is the only step that
+    /// raises a *guarantee*: Medium's floor needs checks a planned phase wrote,
+    /// and nothing produces one in a headless run, so calling Small → Medium an
+    /// escalation would claim a guarantee the lane does not have. With no fourth
+    /// guarantee above the reviewer, foreman is the top rung and a task already
+    /// there keeps its lane.
+    ///
+    /// De-escalation never happens here: a session that stops failing keeps the
+    /// lane it escalated to, because dropping back automatically would let one
+    /// lucky pass silently weaken every later task.
+    ///
+    /// Returns `true` when the lane was raised to foreman. The caller needs no
+    /// text back: the notice and the `MODE CHANGED` transition are delivered
+    /// here.
+    fn escalate_after_failure(&self, context: &PluginContext, failed: u32) -> bool {
+        // Two attempts at the same task: the first rework pass is the gate's,
+        // the second means the lane itself is not enough.
+        const ATTEMPTS_BEFORE_ESCALATION: u32 = 2;
+        if failed < ATTEMPTS_BEFORE_ESCALATION {
+            return false;
         }
-        let failed = record_failed_attempt(context);
-        crate::ext_diag!(
-            "[mode] task ended unverified; this session now has {failed} failed task(s), \
-             which sizes the next one up a lane"
-        );
+        let Some(choice) = self.chosen_lane() else {
+            return false;
+        };
+        if choice.mode == Mode::Foreman || choice.size == size::TaskSize::Large {
+            return false;
+        }
+        // A human typed `/mode …` for this session. Their instruction outranks
+        // the escalation the same way it outranks the sizer.
+        if self.user_chose_mode() {
+            return false;
+        }
+        // The same host limits the sizer obeys: escalating into a lane that
+        // cannot delegate would park the task on a decision nobody makes.
+        if let Some(why) = self.foreman_unavailable(context) {
+            let notice = format!(
+                "Task lane: escalation to foreman refused after {failed} failed task(s) — {}.",
+                why.reason()
+            );
+            self.notify(&notice);
+            return false;
+        }
+
+        let escalated = LaneChoice {
+            size: size::TaskSize::Large,
+            mode: Mode::Foreman,
+            reason: "escalated after two failed attempts in this session",
+        };
+        let notice = lane_summary(&escalated, None);
+        // Same order as `maybe_choose_lane`: apply the guarantee, then record
+        // it, so a crash between the two re-sizes on the next prompt instead of
+        // leaving a lane claiming a guarantee the mode is not enforcing.
+        apply_mode_with_notice(self, Mode::Foreman, Some(&notice));
+        self.set_pending_transition(format!(
+            "MODE CHANGED to {} by lane escalation after {failed} failed tasks. This supersedes \
+             every earlier mode instruction in this conversation.\n{notice}",
+            Mode::Foreman.label()
+        ));
+        *self
+            .chosen_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(escalated.clone());
+        self.persist_lane(context, &escalated);
+        true
     }
 
     /// Derive the sizing inputs from the `before_agent_start` payload, pick a
@@ -2151,7 +2266,23 @@ impl AgentPlugin for ModePlugin {
                             // settled into the D2b sidecar before sizing reads
                             // it, so the failure is visible to the very next
                             // task rather than one prompt late.
-                            self.state.settle_unverified_attempt(&context);
+                            let failed = self.state.settle_unverified_attempt(&context);
+                            let user_prompt =
+                                event.payload.get("messageType").and_then(Value::as_str)
+                                    == Some("user");
+                            if user_prompt {
+                                // D4: a lane that has now failed twice escalates
+                                // one rung before the next task is sized. It
+                                // replaces the chosen lane outright, because D3
+                                // would otherwise keep the failing one for the
+                                // rest of the session.
+                                self.state.escalate_after_failure(&context, failed);
+                                // Then reopen the gate for the task this prompt
+                                // starts. Order is load-bearing: the settlement
+                                // above keys off `Phase::Unverified`, which this
+                                // clears.
+                                self.state.begin_attempt();
+                            }
                             // Auto lane selection runs before the floor arms,
                             // so a Large task is already in foreman when the
                             // floor asks whether it may arm (it may not, in a
