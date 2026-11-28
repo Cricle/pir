@@ -224,6 +224,9 @@ fn settings_menu_cycles_and_persists() {
     // The walk is positional, so it is bounded by the row count instead of a
     // hardcoded offset (a new row above "warnings" must not break it).
     let menu = SettingsMenu::new(&settings, SettingsMenuContext::default());
+    // "Warnings" is an advanced row (C3), and this walk is positional: ask for
+    // the full list so the bounded scan can reach it.
+    menu.handle_key(MenuKey::ToggleAdvanced);
     for _ in 0..UPSTREAM_SETTING_IDS.len() {
         if menu.selected_label().as_deref() == Some("Warnings") {
             break;
@@ -263,6 +266,9 @@ fn settings_menu_cycles_and_persists() {
 fn settings_menu_interaction_flow() {
     let settings = sample_settings();
     let menu = SettingsMenu::new(&settings, SettingsMenuContext::default());
+    // "Transport" is eight rows down in the FULL list; C3 shows six rows by
+    // default, so this positional walk asks for every row first.
+    menu.handle_key(MenuKey::ToggleAdvanced);
     // ↓ twice → transport; → cycles to websocket.
     menu.handle_key(MenuKey::Down);
     menu.handle_key(MenuKey::Down);
