@@ -55,6 +55,13 @@ impl Clock {
     fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// Move the injected clock forward. B4's test needs a sleep to become due
+    /// without waiting in real time, which is why the scheduler takes `now` as
+    /// an input rather than reading `SystemTime` itself.
+    fn advance(&self, by: i64) {
+        self.0.fetch_add(by, Ordering::SeqCst);
+    }
 }
 
 // ── stub runner ────────────────────────────────────────────────────────────
@@ -83,6 +90,10 @@ struct ScriptedRunner {
     calls: Arc<AtomicUsize>,
     /// An optional call boundary this runner holds at.
     pause: Arc<std::sync::Mutex<Option<Pause>>>,
+    /// The instant the call at 0-based `pause_after` asks to continue at (B4).
+    /// Scoped to one call index so the fixture can say "phase 1 pauses, phase 2
+    /// does not" without a second runner type.
+    pause_after: Arc<std::sync::Mutex<Option<(usize, i64)>>>,
 }
 
 impl Default for ScriptedRunner {
@@ -99,7 +110,16 @@ impl ScriptedRunner {
             seen: Arc::default(),
             calls: Arc::new(AtomicUsize::new(0)),
             pause: Arc::new(std::sync::Mutex::new(None)),
+            pause_after: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Have the call at 0-based `index` ask the task to continue at `until`.
+    ///
+    /// B4's fixture: the phase finishes, but the task must not advance until
+    /// the clock reaches `until`. Later calls report no pause.
+    fn pause_after_call(&self, index: usize, until: i64) {
+        *self.pause_after.lock().unwrap() = Some((index, until));
     }
 
     /// Block the call at 0-based `index` until the returned gate is notified.
@@ -161,11 +181,19 @@ impl PhaseRunner for ScriptedRunner {
                     .copied()
                     .unwrap_or((0, 0))
             };
+            // The B4 fixture: this call asks to continue later.
+            let pause_until = self
+                .pause_after
+                .lock()
+                .unwrap()
+                .filter(|(at, _)| *at == index)
+                .map(|(_, until)| until);
             Ok(PhaseOutcome {
                 status: *self.status.lock().unwrap(),
                 turns,
                 tokens,
                 note: None,
+                pause_until,
             })
         })
     }
@@ -940,5 +968,179 @@ async fn the_dispatch_handler_is_shared_across_declarations() {
         task.definition().phases.len(),
         task_with_runner.definition().phases.len(),
         "installing a runner does not change the phase set"
+    );
+}
+
+// ── B4: scheduled continuation ─────────────────────────────────────────────
+
+/// Wait for a record to reach a state, polling the scheduler's own storage.
+async fn wait_for_state(
+    world: &World,
+    id: TaskId,
+    matches: impl Fn(&TaskRecord) -> bool,
+) -> TaskRecord {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let record = world.record(id).await;
+        if matches(&record) {
+            return record;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task {id} never reached the expected state; last: {:?}",
+            record.state
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A phase that asks to continue later parks the task **and the phase result is
+/// already committed when it does**.
+///
+/// That is what makes the pause a continuation rather than a retry: a reopen
+/// during the sleep sees the phase done and the next one pending, so waking the
+/// task never re-runs work that already succeeded.
+#[tokio::test]
+async fn a_pausing_phase_commits_its_result_before_it_sleeps() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(2, 300), (3, 250)]));
+    runner.pause_after_call(0, 1_000 + 60_000);
+    let world = World::open(TempDir::new("b4-pause"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    world.scheduler.resume();
+
+    let sleeping = wait_for_state(&world, id, |record| {
+        matches!(record.state, TaskState::Sleeping { .. })
+    })
+    .await;
+    let TaskState::Sleeping { until, checkpoint } = sleeping.state else {
+        unreachable!("waited for Sleeping")
+    };
+    assert_eq!(
+        until,
+        1_000 + 60_000,
+        "the phase's requested instant is kept"
+    );
+
+    // The first phase is in the committed checkpoint while the task sleeps.
+    let committed = TaskCheckpoint::from_value(&checkpoint).expect("the checkpoint reads back");
+    assert_eq!(committed.attempts.len(), 1, "{committed:?}");
+    assert_eq!(committed.attempts[0].phase, "implement");
+    assert_eq!(committed.attempts[0].status, PhaseStatus::Ran);
+    assert_eq!(committed.budget.max_turns, 18, "2 turns were debited");
+    assert_eq!(committed.budget.max_tokens, 700, "300 tokens were debited");
+
+    // And the second phase has not run: one call, not two.
+    assert_eq!(runner.calls(), 1, "a pause is not permission to advance");
+
+    // The clock is still before `until`, so a host wakeup alone must not move it.
+    world.scheduler.resume();
+    assert!(
+        matches!(world.record(id).await.state, TaskState::Sleeping { .. }),
+        "a sleep is not woken early"
+    );
+    assert_eq!(runner.calls(), 1, "a premature wakeup runs nothing");
+}
+
+/// Advance the injected clock, wake the task, and it finishes the remaining
+/// phase — no process detached, no re-run of the phase that already paused.
+#[tokio::test]
+async fn the_task_continues_when_the_clock_reaches_the_pause() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(2, 300), (3, 250)]));
+    runner.pause_after_call(0, 1_000 + 60_000);
+    let world = World::open(TempDir::new("b4-resume"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    world.scheduler.resume();
+    wait_for_state(&world, id, |record| {
+        matches!(record.state, TaskState::Sleeping { .. })
+    })
+    .await;
+
+    world.clock.advance(60_000);
+    // `resume` is the host wakeup: it makes due sleeps runnable. This is the
+    // path the scheduler's own timer takes when the delay is real.
+    world.scheduler.resume();
+
+    let record = world.wait_terminal(id).await;
+    let view = TaskRecordView::read(&record).expect("the settled record reads back");
+    assert_eq!(view.status, TaskStatus::Verified, "{view:?}");
+    assert_eq!(
+        view.attempts
+            .iter()
+            .map(|attempt| attempt.phase.as_str())
+            .collect::<Vec<_>>(),
+        ["implement", "verify"],
+        "the paused phase ran once, then the next one"
+    );
+    assert_eq!(runner.calls(), 2, "the paused phase is not repeated");
+    assert_eq!(view.budget.max_turns, 15, "5 turns total, 20 - 5");
+    assert_eq!(view.budget.max_tokens, 450, "550 tokens total, 1000 - 550");
+
+    let _ = world.dir;
+}
+
+/// A pause survives a reopen: the committed state is `Sleeping`, so a new
+/// process does not rerun the phase and does not need the old one's memory.
+#[tokio::test]
+async fn a_pause_survives_a_reopen() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(2, 300), (3, 250)]));
+    runner.pause_after_call(0, 1_000 + 60_000);
+    let world = World::open(TempDir::new("b4-reopen"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    world.scheduler.resume();
+    wait_for_state(&world, id, |record| {
+        matches!(record.state, TaskState::Sleeping { .. })
+    })
+    .await;
+
+    // Close and reopen the way a process exit does. The clock is carried, so
+    // the sleep is still in the future.
+    let world = world
+        .reopen_with(Arc::new(ScriptedRunner::new(vec![(0, 0)])))
+        .await;
+    assert!(
+        matches!(world.record(id).await.state, TaskState::Sleeping { .. }),
+        "the reopen must restore the sleep, not rerun the phase"
+    );
+    let checkpoint = match world.record(id).await.state {
+        TaskState::Sleeping { checkpoint, .. } => checkpoint,
+        other => panic!("expected Sleeping, got {other:?}"),
+    };
+    let read = TaskCheckpoint::from_value(&checkpoint).expect("reads back");
+    assert_eq!(read.attempts.len(), 1, "{read:?}");
+
+    world.clock.advance(60_000);
+    world.scheduler.resume();
+    let record = world.wait_terminal(id).await;
+    let view = TaskRecordView::read(&record).expect("reads back");
+    assert_eq!(view.status, TaskStatus::Verified, "{view:?}");
+    assert_eq!(
+        view.attempts
+            .iter()
+            .map(|attempt| attempt.phase.as_str())
+            .collect::<Vec<_>>(),
+        ["implement", "verify"],
+        "the reopened process ran only the phase that was left"
+    );
+
+    let _ = world.dir;
+}
+
+/// A terminal phase ignores the pause: a finished record has nothing to wake
+/// for, and sleeping it would park a completed task until the timer fired.
+#[tokio::test]
+async fn a_pause_on_the_last_phase_does_not_sleep_the_task() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 100), (1, 100)]));
+    runner.pause_after_call(1, 1_000 + 60_000);
+    let world = World::open(TempDir::new("b4-terminal"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    let view = world.run_to_terminal(id).await;
+    assert_eq!(view.status, TaskStatus::Verified, "{view:?}");
+    assert!(
+        matches!(world.record(id).await.state, TaskState::Terminal { .. }),
+        "the last phase's pause must not leave a finished task sleeping"
     );
 }

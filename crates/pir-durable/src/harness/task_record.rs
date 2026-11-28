@@ -764,6 +764,16 @@ pub struct PhaseOutcome {
     /// Free-form note recorded nowhere but the report stream (never the
     /// ledger: the ledger holds numbers so D2b/D4 can read them).
     pub note: Option<String>,
+    /// Ask the task to sleep and continue after this instant (B4).
+    ///
+    /// `None` means "advance immediately". `Some(until)` commits the phase's
+    /// result together with a `Sleeping` state, so the scheduler's own timer
+    /// wakes the task at `until` — the same mechanism a schedule written at
+    /// creation time uses, and the reason nothing detaches a process.
+    ///
+    /// The phase still records its spend first: a pause is a pause, not a
+    /// refund, and the next phase must see what this one cost.
+    pub pause_until: Option<i64>,
 }
 
 impl PhaseOutcome {
@@ -774,6 +784,7 @@ impl PhaseOutcome {
             turns,
             tokens,
             note: None,
+            pause_until: None,
         }
     }
 
@@ -784,7 +795,19 @@ impl PhaseOutcome {
             turns,
             tokens,
             note: Some(note.into()),
+            pause_until: None,
         }
+    }
+
+    /// Have the task continue **at** `until` instead of immediately.
+    ///
+    /// The instant is absolute on the host's clock (the same one
+    /// `TaskRuntime::now` reads), so a pause survives a restart without
+    /// re-deriving a delay that has already partly elapsed.
+    #[must_use]
+    pub fn then_pause_until(mut self, until: i64) -> Self {
+        self.pause_until = Some(until);
+        self
     }
 }
 
@@ -915,10 +938,50 @@ fn record_phase_handler(runner: Option<std::sync::Arc<dyn PhaseRunner>>) -> Phas
                     turns: outcome.turns,
                     tokens: outcome.tokens,
                 });
-                commit_checkpoint(&runtime, &next, context).await;
+                // B4: a phase may ask to continue later instead of now. The
+                // phase's spend is already in `next`, so the pause does not
+                // refund it and the next phase sees what is left.
+                match outcome.pause_until {
+                    // A terminal record has nothing left to wake for. Sleeping
+                    // it would park a finished task until the timer fired, so
+                    // the pause is ignored exactly where it cannot matter.
+                    Some(until) if !next.settle().is_terminal() => {
+                        commit_checkpoint_sleeping(&runtime, &next, until, context).await;
+                    }
+                    _ => commit_checkpoint(&runtime, &next, context).await,
+                }
             })
         },
     )
+}
+
+/// Commit a checkpoint and put the task to sleep until `until` (B4).
+///
+/// The phase result and the sleep are **one** commit: `sleep_until` takes the
+/// checkpoint to carry, so a crash between "phase recorded" and "sleep armed"
+/// is impossible. Writing `Running` first and sleeping after would open exactly
+/// that window, and a resumed task would immediately re-run the phase that just
+/// asked to wait.
+async fn commit_checkpoint_sleeping(
+    runtime: &TaskRuntime,
+    checkpoint: &TaskCheckpoint,
+    until: i64,
+    context: Context,
+) {
+    let report = format!(
+        "task record: {} recorded, sleeping until {until}",
+        checkpoint
+            .attempts
+            .last()
+            .map(|record| record.phase.clone())
+            .unwrap_or_default()
+    );
+    if let Err(error) = runtime
+        .sleep_until(until, checkpoint.to_value(), context)
+        .await
+    {
+        let _ = runtime.report(format!("{report}; sleep commit failed: {error}"));
+    }
 }
 
 /// Commit a checkpoint, advancing to the next phase or to the terminal status.
