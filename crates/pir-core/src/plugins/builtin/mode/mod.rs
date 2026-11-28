@@ -304,6 +304,14 @@ struct ModeState {
     last_reviewer_call_id: RwLock<Option<String>>,
     /// Settle-gate continuations already injected for this worker generation.
     gate_nudges: AtomicU32,
+    /// Whether the current `Phase::Unverified` has already been counted as a
+    /// failed task in the D2b sidecar.
+    ///
+    /// `set_phase` de-duplicates identical phases, so the *phase* alone cannot
+    /// tell a fresh UNVERIFIED from one already counted across several
+    /// `before_agent_start` boundaries. This flag is the ledger that prevents
+    /// double-counting, and it starts `true` because a session begins Idle.
+    unverified_counted: AtomicBool,
     /// The worker generation whose reviewer already returned PASS. Persisted
     /// so a resumed session does not re-gate an already verified worker.
     review_passed_generation: RwLock<Option<u32>>,
@@ -415,6 +423,7 @@ impl ModeState {
             last_worker_call_id: RwLock::new(None),
             last_reviewer_call_id: RwLock::new(None),
             gate_nudges: AtomicU32::new(0),
+            unverified_counted: AtomicBool::new(true),
             review_passed_generation: RwLock::new(None),
             settings: RwLock::new(ModeSettings::default()),
             approvals: RwLock::new(Vec::new()),
@@ -887,6 +896,27 @@ impl ModeState {
         None
     }
 
+    /// Settle a task that ended UNVERIFIED into the D2b sidecar, once.
+    ///
+    /// The gate marks `Phase::Unverified` when its nudge budget runs out, but
+    /// it has no `PluginContext` there, so the count is written at the next
+    /// prompt boundary instead. `unverified_counted` makes this idempotent: a
+    /// session can cross many `before_agent_start` boundaries while still
+    /// Unverified, and each is the same one failed task.
+    fn settle_unverified_attempt(&self, context: &PluginContext) {
+        if self.phase() != Phase::Unverified {
+            return;
+        }
+        if self.unverified_counted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let failed = record_failed_attempt(context);
+        crate::ext_diag!(
+            "[mode] task ended unverified; this session now has {failed} failed task(s), \
+             which sizes the next one up a lane"
+        );
+    }
+
     /// Derive the sizing inputs from the `before_agent_start` payload, pick a
     /// lane once per session, and route the mode when the lane asks for it.
     ///
@@ -930,7 +960,11 @@ impl ModeState {
             named_files,
             touched_modules: 0,
             prompt_shape: size::PromptShape::from_prompt(prompt),
-            failed_attempts: None,
+            // D2b: a session that already lost a task to the gate sizes the
+            // next one up. `size_task` treats a retry as Large, which is the
+            // whole point — a task that defeated one verified attempt should
+            // not be routed into the same lane a second time.
+            failed_attempts: Some(persisted_failed_attempts(context)),
         };
         let size = size::size_task(&inputs);
         let demoted = if size == size::TaskSize::Large {
@@ -1605,6 +1639,10 @@ impl ModeState {
         if self.gate_nudges.load(Ordering::SeqCst) >= MAX_GATE_NUDGES {
             if self.phase() != Phase::Unverified {
                 self.set_phase(Phase::Unverified);
+                // A fresh UNVERIFIED is one failed task for D2b's sizing input;
+                // the `before_agent_start` boundary settles it into the sidecar
+                // (this function has no context to write with).
+                self.unverified_counted.store(false, Ordering::SeqCst);
                 self.journal_append(
                     JournalEvent::Phase {
                         phase: Phase::Unverified.label().to_owned(),
@@ -1772,6 +1810,10 @@ impl ModeState {
         } else {
             self.clear_user_chose_mode();
         }
+        // A restored UNVERIFIED was already counted by the process that reached
+        // it, so a resume must not count it again. `true` means "no pending
+        // count"; the flag only flips to `false` on a fresh phase transition.
+        self.unverified_counted.store(true, Ordering::SeqCst);
         self.refresh_status();
         self.refresh_approval_status();
         if let Some(message) = self.resume_transition_message() {
@@ -2105,6 +2147,11 @@ impl AgentPlugin for ModePlugin {
                     // first success without re-arming here.
                     if let Some(context) = self.state.context() {
                         if context.is_active() {
+                            // A task that ended UNVERIFIED in this session is
+                            // settled into the D2b sidecar before sizing reads
+                            // it, so the failure is visible to the very next
+                            // task rather than one prompt late.
+                            self.state.settle_unverified_attempt(&context);
                             // Auto lane selection runs before the floor arms,
                             // so a Large task is already in foreman when the
                             // floor asks whether it may arm (it may not, in a
@@ -2778,6 +2825,72 @@ const DECLARED_CHECKS_SUFFIX: &str = ".checks.json";
 /// rewritten wholesale by every transition, and lane selection *causes* such a
 /// transition.
 const LANE_SIDECAR_SUFFIX: &str = ".lane.json";
+
+/// Sidecar counting tasks in this session that ended UNVERIFIED
+/// (`<session>.attempts.json`), the D2b sizing input.
+///
+/// **Why a sidecar rather than B1's task record.** The plan said D2b reads the
+/// ledger in `pir-durable`, but nothing connects a session to a task record
+/// today: `pir-core` never constructs one, and the record is created by a host
+/// that does not exist yet. Reaching for it here would make lane selection
+/// depend on that unbuilt wiring for a single `u32`. This sidecar has the same
+/// shape as the checks one — per session, atomically written — and its writer
+/// is the gate itself, which already knows when a task ended unverified.
+///
+/// **What counts as one failure.** A task that exhausted the gate's nudge
+/// budget and was marked `Phase::Unverified`. Not a nudge, not a tool error: an
+/// intervening fix must leave the count alone, or every retry would escalate.
+const ATTEMPTS_SIDECAR_SUFFIX: &str = ".attempts.json";
+
+/// How many tasks in this session ended UNVERIFIED.
+///
+/// Read at lane-selection time. `0` when the sidecar is absent, unreadable or
+/// malformed — a missing count must never inflate a task into a bigger lane.
+fn persisted_failed_attempts(context: &PluginContext) -> u32 {
+    let Some(path) = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| path_for_suffix(path.as_ref(), ATTEMPTS_SIDECAR_SUFFIX))
+    else {
+        return 0;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    value
+        .get("failed")
+        .and_then(Value::as_u64)
+        .and_then(|failed| u32::try_from(failed).ok())
+        .unwrap_or(0)
+}
+
+/// Record one task in this session ending UNVERIFIED.
+///
+/// Returns the new count so the caller can log it. A write failure is
+/// non-fatal: the count only affects *how a later task is sized*, and losing it
+/// degrades to "size by the prompt alone", which is exactly the pre-D2b
+/// behaviour.
+fn record_failed_attempt(context: &PluginContext) -> u32 {
+    let failed = persisted_failed_attempts(context).saturating_add(1);
+    let Some(path) = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| path_for_suffix(path.as_ref(), ATTEMPTS_SIDECAR_SUFFIX))
+    else {
+        return failed;
+    };
+    let value = serde_json::json!({ "version": 1, "failed": failed });
+    if let Err(error) = journal::write_atomic_json(&path, &value) {
+        crate::ext_diag!(
+            "[mode] failed to persist the unverified-task count to {}: {error}",
+            path.display()
+        );
+    }
+    failed
+}
 
 fn path_for_suffix(session_path: &Path, suffix: &str) -> PathBuf {
     let mut os = session_path.as_os_str().to_owned();

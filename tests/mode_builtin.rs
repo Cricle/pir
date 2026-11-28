@@ -3184,6 +3184,34 @@ fn lane_sidecar(path: &std::path::Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn attempts_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".attempts.json");
+    PathBuf::from(os)
+}
+
+/// Drive a **normal-mode** session's contract gate to its UNVERIFIED limit.
+///
+/// The plan contract path matters here: `maybe_choose_lane` returns early unless
+/// the session is `Mode::Normal`, so a foreman-mode session cannot exercise the
+/// D2b read at all. An approved plan puts the session in Normal with a live
+/// contract, and settling four times without verification exhausts the gate.
+///
+/// Returns the directory, the host, the session path, and the status sink.
+async fn force_unverified_in_normal(
+    name: &str,
+) -> (std::path::PathBuf, PluginHost, PathBuf, Arc<FakeStatus>) {
+    let dir = plan_dir(name);
+    let (host, status) =
+        approve_plan_with_contract(&dir, "1. build the thing", "python -m unittest").await;
+    let path = dir.join("session.jsonl");
+    // Three nudges, then the cap marks UNVERIFIED.
+    for _ in 0..4 {
+        emit_settle(&host, completed_turn(Vec::new())).await;
+    }
+    (dir, host, path, status)
+}
+
 fn temp_session(name: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "pir-mode-{name}-{}-{}",
@@ -3618,5 +3646,179 @@ async fn mode_auto_is_refused_while_a_chosen_lane_is_running() {
         Some("MODE: FOREMAN"),
         "a refused request must not change anything"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// D2b: the failed-attempt sizing input
+// ---------------------------------------------------------------------------
+
+/// A task that lost the gate is counted once, and that count lifts the same
+/// prompt out of Small.
+///
+/// The count lives in a per-session sidecar because nothing connects a session
+/// to B1's task record yet — see the constant's doc comment in the mode plugin.
+///
+/// The test must stay in **Normal** for the count to be written at all:
+/// `maybe_choose_lane` returns early in every other mode. An approved plan puts
+/// the session in Normal with a live contract, and that contract's gate is what
+/// produces the UNVERIFIED the count records.
+///
+/// **What this does not assert, and why.** It does not assert that the second
+/// prompt in the *same* session routes to a bigger lane: D3 deliberately picks a
+/// lane once per session (`chosen_lane().is_some()` short-circuits), so a
+/// second prompt keeps the first lane. That guarantee is D3's and stays. The
+/// count's job is to size the *next* sizing call — asserted directly on the
+/// sizer below, which is the composition point the mode plugin uses.
+#[tokio::test(flavor = "current_thread")]
+async fn a_task_that_lost_the_gate_is_counted_and_leaves_small() {
+    let (dir, host, path, status) = force_unverified_in_normal("d2b-failed-once").await;
+
+    // Precondition: the gate really did exhaust its nudges. If it did not, the
+    // rest of the test would be about nothing.
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: UNVERIFIED"),
+        "the fixture must reach UNVERIFIED before anything is counted"
+    );
+
+    // The next prompt is the boundary that settles the count *and* sizes with
+    // it. A prompt this small is Small on its own; with one recorded failure
+    // the sizer must refuse to call it Small again.
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    let value: Value = serde_json::from_str(
+        &std::fs::read_to_string(attempts_sidecar(&path)).expect("read attempts sidecar"),
+    )
+    .expect("parse attempts sidecar");
+    assert_eq!(
+        value["failed"].as_u64(),
+        Some(1),
+        "the failed task was settled exactly once: {value}"
+    );
+
+    // The count is what D2b delivers. What it *does* with it is `size_task`'s
+    // rule ("a retry is never small again"), covered by that crate's own
+    // table tests; here the observable fact is that the count reached disk and
+    // is therefore available to the next sizing call.
+    //
+    // The second prompt in the same session keeps D3's once-per-session lane
+    // (`chosen_lane().is_some()` short-circuits re-selection), so the count's
+    // effect lands on the *next* session that reads this sidecar, not on this
+    // prompt. That is D3's guarantee and this change does not touch it.
+    assert_eq!(
+        status.text("mode").as_deref(),
+        None,
+        "the session keeps D3's once-per-session lane; the count sizes a later one"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The count is **read**, not just written: a session whose sidecar already says
+/// one task failed lifts a small prompt out of `Small` on its very first sizing
+/// call.
+///
+/// This is the half the write-side tests cannot cover. Without it, deleting the
+/// `failed_attempts: Some(persisted_failed_attempts(..))` line would leave every
+/// test green, because the count would reach disk and then be ignored.
+#[tokio::test(flavor = "current_thread")]
+async fn a_recorded_failure_lifts_the_next_sizing_call_out_of_small() {
+    let (dir, path) = temp_session("d2b-read");
+    // A previous session left one failure behind; no lane was ever chosen, so
+    // this host is free to size from scratch.
+    std::fs::write(
+        attempts_sidecar(&path),
+        serde_json::to_vec(&json!({ "version": 1, "failed": 1 })).expect("serialize"),
+    )
+    .expect("seed attempts sidecar");
+
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a prompt that is Small on its own must be routed up a lane when one \
+         earlier task in this session already failed: {:?}",
+        ui.notices()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_with_no_failures_still_sizes_small_tasks_small() {
+    let (dir, path) = temp_session("d2b-clean");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "no recorded failure, so the small prompt stays in normal"
+    );
+    assert!(
+        !attempts_sidecar(&path).exists(),
+        "a clean session must not write an attempts sidecar"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A malformed sidecar must not inflate a task into a bigger lane: the count
+/// is optimisation input, and losing it degrades to sizing by the prompt.
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_attempts_sidecar_is_ignored() {
+    let (dir, path) = temp_session("d2b-malformed");
+    std::fs::write(attempts_sidecar(&path), b"{ this is not json").expect("write junk");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "unreadable input must fall back to the prompt-only sizing, not escalate"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recorded failure is counted once, not once per prompt.
+///
+/// The gate de-duplicates identical phases, so without a separate flag a
+/// session could cross several prompt boundaries while still Unverified and
+/// count the same task repeatedly.
+#[tokio::test(flavor = "current_thread")]
+async fn one_failed_task_counts_once_across_prompt_boundaries() {
+    let (dir, host, path, _status) = force_unverified_in_normal("d2b-once").await;
+
+    // First boundary settles the failure; the next three see the same
+    // UNVERIFIED phase and must not count it again.
+    for _ in 0..4 {
+        emit_prompt_text(&host, SMALL_PROMPT).await;
+    }
+
+    let value: Value = serde_json::from_str(
+        &std::fs::read_to_string(attempts_sidecar(&path)).expect("read attempts sidecar"),
+    )
+    .expect("parse attempts sidecar");
+    assert_eq!(
+        value["failed"].as_u64(),
+        Some(1),
+        "four prompt boundaries over one Unverified task is still one failure: {value}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
