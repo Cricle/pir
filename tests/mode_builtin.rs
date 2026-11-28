@@ -4018,3 +4018,192 @@ async fn a_user_chosen_mode_is_never_escalated() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// D3-medium: the third lane, and what makes it a lane
+// ---------------------------------------------------------------------------
+
+/// A prompt the sizer must classify **medium**: two deliverables, no sequence,
+/// fewer than four. (`LARGE_PROMPT` has four and is Large.)
+const MEDIUM_PROMPT: &str = "- fix the duration parser\n- add a regression test";
+
+fn checks_with_source(path: &std::path::Path, source: &str) {
+    std::fs::write(
+        checks_sidecar(path),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "checks": ["cargo test"],
+            "source": source,
+        }))
+        .expect("serialize checks"),
+    )
+    .expect("seed checks sidecar");
+}
+
+/// A session whose checks came from a planned task sizes Medium and **stays**
+/// Medium: the checks were written for this task, so the lane is a different
+/// promise from Small's flag-armed floor.
+#[tokio::test(flavor = "current_thread")]
+async fn a_planned_task_keeps_the_medium_lane() {
+    let dir = plan_dir("d3m-planned");
+    let path = dir.join("session.jsonl");
+    checks_with_source(&path, "planned_task");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("medium -> normal"), "{notice}");
+
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(recorded["lane"], json!("medium"), "{recorded}");
+    assert_eq!(recorded["checkSource"], json!("planned_task"), "{recorded}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lane name is the task's **size**, and the check source is a separate
+/// fact. A Medium-shaped task armed only by a `--check` line is still Medium —
+/// it just carries Small's weaker floor, and the ledger must say that rather
+/// than renaming the task or overstating the guarantee.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_armed_medium_task_records_a_flag_source() {
+    let dir = plan_dir("d3m-flag");
+    let path = dir.join("session.jsonl");
+    checks_with_source(&path, "flag");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("medium -> normal"), "{notice}");
+
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["lane"],
+        json!("medium"),
+        "the size is the size, whatever armed the floor: {recorded}"
+    );
+    assert_eq!(
+        recorded["checkSource"],
+        json!("flag"),
+        "a flag-armed floor is Small's guarantee inside a Medium task: {recorded}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sidecar written before `source` existed reads as `flag` — the only
+/// producer there was — rather than inventing a planned-task guarantee.
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_checks_sidecar_reads_as_a_flag_not_a_plan() {
+    let dir = plan_dir("d3m-legacy");
+    let path = dir.join("session.jsonl");
+    std::fs::write(
+        checks_sidecar(&path),
+        serde_json::to_vec(&json!({ "version": 1, "checks": ["cargo test"] })).expect("serialize"),
+    )
+    .expect("seed checks sidecar");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["checkSource"],
+        json!("flag"),
+        "an old sidecar can only have come from the flag: {recorded}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--check` on this invocation replaces a planned-task source: the human's
+/// flag is the producer now, and a stale `planned_task` marker would let the
+/// ledger claim a guarantee the session no longer has.
+#[tokio::test(flavor = "current_thread")]
+async fn an_explicit_check_replaces_the_planned_source() {
+    let dir = plan_dir("d3m-override");
+    let path = dir.join("session.jsonl");
+    checks_with_source(&path, "planned_task");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+    let first: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(first["lane"], json!("medium"), "{first}");
+
+    // A `/mode auto` forgets the lane, so the next prompt re-sized — and this
+    // time the flag supplies the checks.
+    host.dispatch_command("mode", "auto")
+        .await
+        .expect("mode auto");
+    // `--check` reaches the plugin through the process environment, which the
+    // tree's convention confines to a single-threaded test — this one is.
+    std::env::set_var("PIR_CHECK", "cargo test");
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+    std::env::remove_var("PIR_CHECK");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+    let second: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(
+        second["lane"],
+        json!("medium"),
+        "the task is still Medium-sized: {second}"
+    );
+    assert_eq!(
+        second["checkSource"],
+        json!("flag"),
+        "the human's flag replaced the planned source, so the floor is Small's: {second}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

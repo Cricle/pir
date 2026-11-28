@@ -340,6 +340,10 @@ struct ModeState {
     /// `ModeSettings` is `Copy` and travels through the foreman routing paths;
     /// this is per-session data, not a mode preference.
     declared_checks: RwLock<Vec<String>>,
+    /// Where [`Self::declared_checks`] came from (D3-medium), so a lane can
+    /// record which guarantee it armed. Kept beside the checks rather than
+    /// inside them because it describes the whole set, not one command.
+    check_source: RwLock<CheckSource>,
     /// The lane auto-selection chose, and why, for the task ledger. `None`
     /// means no lane has been chosen yet (or auto-selection is off).
     chosen_lane: RwLock<Option<LaneChoice>>,
@@ -358,6 +362,46 @@ pub struct LaneChoice {
     pub mode: Mode,
     /// The `TaskSize::reason` text, kept as data so a wrong guess is visible.
     pub reason: &'static str,
+    /// Where the lane's verification comes from (D3-medium).
+    ///
+    /// Small and Medium are both `normal` with a declared-check floor, so the
+    /// lane's *name* does not say which guarantee is armed. This field does:
+    /// a Medium lane armed from a planned task's checks is a different promise
+    /// than one armed from a `--check` line, and the ledger has to record
+    /// which one a run got.
+    pub check_source: CheckSource,
+}
+
+/// Where a `normal` lane's verification commands came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckSource {
+    /// The lane declares none: it runs exactly as it would without D1.
+    None,
+    /// The `--check` flag, persisted per session (Small's producer).
+    Flag,
+    /// A planned task's `CheckSpec`s (Medium's producer).
+    ///
+    /// This is what makes Medium stronger than Small: the checks were written
+    /// for *this* task, and they must pass before the run reports success.
+    PlannedTask,
+}
+
+impl CheckSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Flag => "flag",
+            Self::PlannedTask => "planned_task",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "planned_task" => Self::PlannedTask,
+            "flag" => Self::Flag,
+            _ => Self::None,
+        }
+    }
 }
 
 impl LaneChoice {
@@ -434,6 +478,7 @@ impl ModeState {
             verified_call: RwLock::new(None),
             pending_transition: RwLock::new(None),
             declared_checks: RwLock::new(Vec::new()),
+            check_source: RwLock::new(CheckSource::None),
             chosen_lane: RwLock::new(None),
             user_chose_mode: AtomicBool::new(false),
             journal: RwLock::new(None),
@@ -742,6 +787,24 @@ impl ModeState {
             .clone()
     }
 
+    /// Where the declared checks came from.
+    ///
+    /// Read at lane selection to record the guarantee in the ledger; the
+    /// checks themselves are the same either way.
+    fn check_source(&self) -> CheckSource {
+        *self
+            .check_source
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_check_source(&self, source: CheckSource) {
+        *self
+            .check_source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = source;
+    }
+
     /// Replace the session's declared checks. Empty clears the floor.
     fn set_declared_checks(&self, checks: Vec<String>) {
         *self
@@ -1013,6 +1076,9 @@ impl ModeState {
             size: size::TaskSize::Large,
             mode: Mode::Foreman,
             reason: "escalated after two failed attempts in this session",
+            // A foreman lane verifies through its reviewer, not through D1's
+            // declared-check floor, so there is no check source to record.
+            check_source: CheckSource::None,
         };
         let notice = lane_summary(&escalated, None);
         // Same order as `maybe_choose_lane`: apply the guarantee, then record
@@ -1094,6 +1160,12 @@ impl ModeState {
                 _ => Mode::Normal,
             },
             reason: size.reason(),
+            // The lane name is the task's *size*; this records the guarantee
+            // separately. They are independent on purpose: a Medium task with
+            // only a `--check` line is still Medium-sized, it just has Small's
+            // weaker floor — and the ledger says exactly that instead of
+            // renaming the task or overstating the floor.
+            check_source: self.check_source(),
         };
         let notice = lane_summary(&choice, demoted);
 
@@ -1173,6 +1245,7 @@ impl ModeState {
                 "lane": choice.label(),
                 "mode": choice.mode.label(),
                 "reason": choice.reason,
+                "checkSource": choice.check_source.as_str(),
                 "userChose": false,
             }),
         );
@@ -2241,16 +2314,23 @@ impl AgentPlugin for ModePlugin {
                     let from_env = ModeState::take_declared_checks_from_env();
                     if !from_env.is_empty() {
                         self.state.set_declared_checks(from_env.clone());
+                        self.state.set_check_source(CheckSource::Flag);
                         if let Some(context) =
                             context.as_ref().filter(|context| context.is_active())
                         {
-                            persist_declared_checks(context, &from_env);
+                            // An explicit `--check` replaces whatever was
+                            // persisted, source included: the human's flag is
+                            // the producer now, and leaving a stale
+                            // `planned_task` marker would let the ledger claim
+                            // a guarantee this session no longer has.
+                            persist_declared_checks(context, &from_env, CheckSource::Flag);
                         }
                     } else if let Some(context) =
                         context.as_ref().filter(|context| context.is_active())
                     {
-                        self.state
-                            .set_declared_checks(persisted_declared_checks(context));
+                        let (checks, source) = persisted_declared_checks_with_source(context);
+                        self.state.set_declared_checks(checks);
+                        self.state.set_check_source(source);
                     }
                     self.state.refresh_status();
                     PluginEventOutcome::None
@@ -3033,21 +3113,32 @@ fn declared_checks_path_for(session_path: &Path) -> PathBuf {
     path_for_suffix(session_path, DECLARED_CHECKS_SUFFIX)
 }
 
-fn persisted_declared_checks(context: &PluginContext) -> Vec<String> {
+/// The session's declared checks and where they came from.
+///
+/// The source is what lets Medium mean something: a lane whose checks came
+/// from a *planned task* carries a per-task guarantee, while a lane armed from
+/// the `--check` line carries a per-project one. Both are `normal` with D1's
+/// floor, so without this the two lanes would be indistinguishable in the
+/// ledger — the exact claim §3.3 refuses to make.
+///
+/// A sidecar without `source` (written before this existed, or by `--check`)
+/// reads as [`CheckSource::Flag`]: it can only have come from the flag, since
+/// that was the only writer.
+fn persisted_declared_checks_with_source(context: &PluginContext) -> (Vec<String>, CheckSource) {
     let Some(path) = context
         .session()
         .and_then(|session| session.session_path())
         .map(|path| declared_checks_path_for(path.as_ref()))
     else {
-        return Vec::new();
+        return (Vec::new(), CheckSource::None);
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+        return (Vec::new(), CheckSource::None);
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
+        return (Vec::new(), CheckSource::None);
     };
-    value
+    let checks: Vec<String> = value
         .get("checks")
         .and_then(Value::as_array)
         .map(|checks| {
@@ -3057,10 +3148,19 @@ fn persisted_declared_checks(context: &PluginContext) -> Vec<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if checks.is_empty() {
+        return (checks, CheckSource::None);
+    }
+    let source = value
+        .get("source")
+        .and_then(Value::as_str)
+        .map(CheckSource::from_str)
+        .unwrap_or(CheckSource::Flag);
+    (checks, source)
 }
 
-fn persist_declared_checks(context: &PluginContext, checks: &[String]) {
+fn persist_declared_checks(context: &PluginContext, checks: &[String], source: CheckSource) {
     let Some(path) = context
         .session()
         .and_then(|session| session.session_path())
@@ -3068,7 +3168,11 @@ fn persist_declared_checks(context: &PluginContext, checks: &[String]) {
     else {
         return;
     };
-    let value = serde_json::json!({ "version": 1, "checks": checks });
+    let value = serde_json::json!({
+        "version": 1,
+        "checks": checks,
+        "source": source.as_str(),
+    });
     if let Err(error) = journal::write_atomic_json(&path, &value) {
         crate::ext_diag!(
             "[mode] failed to persist declared checks to {}: {error}",
@@ -3100,6 +3204,11 @@ fn persisted_lane(context: &PluginContext) -> Option<LaneChoice> {
         size,
         mode,
         reason: size.reason(),
+        check_source: value
+            .get("checkSource")
+            .and_then(Value::as_str)
+            .map(CheckSource::from_str)
+            .unwrap_or(CheckSource::None),
     })
 }
 
