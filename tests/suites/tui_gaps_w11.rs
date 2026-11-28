@@ -573,6 +573,11 @@ fn settings_page_keys_move_by_one_visible_page() {
     let settings = pir::config::settings::Settings::default();
     let menu = SettingsMenu::new(&settings, menu_context());
     let sequential = SettingsMenu::new(&settings, menu_context());
+    // C3 splits the list and the core rows fit in one page. This test is about
+    // the paging mechanism, not about which rows are visible, so it asks for
+    // every row first.
+    menu.handle_key(MenuKey::ToggleAdvanced);
+    sequential.handle_key(MenuKey::ToggleAdvanced);
     let rows = menu.rows().len();
     assert!(rows > 10, "fixture needs more than one page: {rows}");
 
@@ -587,9 +592,13 @@ fn settings_page_keys_move_by_one_visible_page() {
     );
 
     menu.handle_key(MenuKey::PageUp);
+    // The clamp target is the first row of the same view, so this comparison
+    // must also ask for the advanced rows (C3 splits the list by default).
+    let fresh = SettingsMenu::new(&settings, menu_context());
+    fresh.handle_key(MenuKey::ToggleAdvanced);
     assert_eq!(
         menu.selected_label(),
-        SettingsMenu::new(&settings, menu_context()).selected_label(),
+        fresh.selected_label(),
         "PageUp clamps at the first row"
     );
 }
@@ -602,10 +611,16 @@ fn settings_page_keys_move_by_one_visible_page() {
 fn settings_enter_with_no_matching_rows_does_not_apply_a_hidden_row() {
     let settings = pir::config::settings::Settings::default();
     let menu = SettingsMenu::new(&settings, menu_context());
-    let auto_compact = menu
-        .rows()
+    // C3 folds this advanced row out of the default list, so the "untouched
+    // value" witness comes from the unfiltered row set rather than the menu's
+    // visible rows. What is under test is the no-match Enter, not the split.
+    let auto_compact = settings_items(&settings, &menu_context())
         .into_iter()
-        .find(|(label, _)| label == "Auto-compact")
+        .find(|item| item.label == "Auto-compact")
+        .map(|item| {
+            let current = item.values.get(item.current).cloned().unwrap_or_default();
+            (item.label, current)
+        })
         .expect("the compaction row exists");
 
     for c in "/model".chars() {
@@ -633,6 +648,9 @@ fn settings_enter_with_no_matching_rows_does_not_apply_a_hidden_row() {
     // Clearing the search restores the untouched value: no action was applied.
     assert!(matches!(menu.handle_key(MenuKey::Esc), MenuOutcome::None));
     assert_eq!(menu.query(), "");
+    // "Auto-compact" is an advanced row (C3), so widen the list before looking
+    // for it. Enter must have left its value alone either way.
+    menu.handle_key(MenuKey::ToggleAdvanced);
     assert!(
         menu.rows().contains(&auto_compact),
         "no-match Enter must leave the settings values untouched"
@@ -701,6 +719,8 @@ fn the_per_model_thinking_submenu_sets_and_clears_an_override() {
         levels: vec!["off".to_string(), "low".to_string(), "high".to_string()],
     }];
     let menu = SettingsMenu::new(&settings, context);
+    // "Default thinking level per model" is an advanced row (C3).
+    menu.handle_key(MenuKey::ToggleAdvanced);
     select_row(&menu, "Default thinking level per model", 64);
     assert!(matches!(menu.handle_key(MenuKey::Enter), MenuOutcome::None));
     assert_eq!(

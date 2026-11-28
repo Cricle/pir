@@ -77,6 +77,8 @@ mod tui_session_cwd;
 mod tui_session_manage;
 #[path = "suites/tui_sessions.rs"]
 mod tui_sessions;
+#[path = "suites/tui_settings_advanced_bucket.rs"]
+mod tui_settings_advanced_bucket;
 #[path = "suites/tui_settings_diagnostics.rs"]
 mod tui_settings_diagnostics;
 #[path = "suites/tui_slash_commands.rs"]
