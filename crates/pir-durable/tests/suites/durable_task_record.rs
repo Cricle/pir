@@ -59,6 +59,15 @@ impl Clock {
 
 // ── stub runner ────────────────────────────────────────────────────────────
 
+/// Holds phase calls at a chosen boundary, so a test can model "the process
+/// died after phase N". Set through [`ScriptedRunner::pause_before`].
+struct Pause {
+    /// The call index that blocks (0-based).
+    at: usize,
+    /// The gatethe call waits on; the test releases it to finish the phase.
+    gate: Arc<tokio::sync::Notify>,
+}
+
 /// A `PhaseRunner` that answers from a script, recording the budget each phase
 /// was handed. This is the engine's stand-in: B1's acceptance must not need one.
 #[derive(Clone)]
@@ -72,6 +81,8 @@ struct ScriptedRunner {
     seen: Arc<std::sync::Mutex<Vec<TaskBudget>>>,
     /// How many phases were asked to run.
     calls: Arc<AtomicUsize>,
+    /// An optional call boundary this runner holds at.
+    pause: Arc<std::sync::Mutex<Option<Pause>>>,
 }
 
 impl Default for ScriptedRunner {
@@ -87,7 +98,22 @@ impl ScriptedRunner {
             status: Arc::new(std::sync::Mutex::new(PhaseStatus::Ran)),
             seen: Arc::default(),
             calls: Arc::new(AtomicUsize::new(0)),
+            pause: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Block the call at 0-based `index` until the returned gate is notified.
+    ///
+    /// A test uses this to leave a task parked exactly between two phases, with
+    /// the first phase's result committed and the record still `running` — the
+    /// state a crash there leaves on disk.
+    fn pause_before(&self, index: usize) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.pause.lock().unwrap() = Some(Pause {
+            at: index,
+            gate: Arc::clone(&gate),
+        });
+        gate
     }
 
     fn with_status(status: PhaseStatus) -> Self {
@@ -116,6 +142,17 @@ impl PhaseRunner for ScriptedRunner {
         Box::pin(async move {
             self.seen.lock().unwrap().push(*budget);
             let index = self.calls.fetch_add(1, Ordering::SeqCst);
+            // Hold at the configured call boundary, if any: the fixture for
+            // "the process died right before this phase".
+            let pause = self
+                .pause
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|pause| (pause.at == index, Arc::clone(&pause.gate)));
+            if let Some((true, gate)) = pause {
+                gate.notified().await;
+            }
             let (turns, tokens) = {
                 let spends = self.spends.lock().unwrap();
                 spends
@@ -262,6 +299,23 @@ impl World {
                 .expect("reopen jsonl storage"),
         );
         let task = task_record_task(None).expect("build the definition");
+        Self::with_task(dir, storage, Clock::new(self.clock.now()), task).await
+    }
+
+    /// Reopen the same way, but with a runner installed — the shape a resume
+    /// needs, since the process that did the work is gone.
+    async fn reopen_with(self, runner: Arc<dyn PhaseRunner>) -> Self {
+        self.scheduler.join().await;
+        self.storage.close().await.expect("close storage");
+        drop(self.scheduler);
+        drop(self.storage);
+        let dir = self.dir;
+        let storage = Arc::new(
+            JsonlStorage::open(dir.path())
+                .await
+                .expect("reopen jsonl storage"),
+        );
+        let task = task_record_task(Some(runner)).expect("build the definition");
         Self::with_task(dir, storage, Clock::new(self.clock.now()), task).await
     }
 }
@@ -465,6 +519,107 @@ async fn a_restart_keeps_the_debited_budget() {
         view.status,
         TaskStatus::Running,
         "the task is still in flight, not settled by the restart"
+    );
+}
+
+/// B3: the budget survives a restart — the resumed task continues from what is
+/// left, and the turn counter does not reset.
+///
+/// The crash is real, not modelled: a runner holds phase 2 at its call
+/// boundary, so phase 1's result is committed and the record is `running` when
+/// the process's scheduler is joined and dropped. The store is closed and
+/// reopened from disk, then the resume is driven to completion by a second
+/// runner — a different object, standing in for the new process.
+#[tokio::test]
+async fn a_restarted_task_resumes_on_the_debited_budget() {
+    // Phase 1 spends 5 turns / 400 tokens of the spec's 20 / 1000.
+    let first = Arc::new(ScriptedRunner::new(vec![(5, 400), (3, 250)]));
+    let world = World::open(TempDir::new("resume"), Some(first.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    // Hold phase 2 before it spends anything: that is the crash point.
+    let gate = first.pause_before(1);
+    world.scheduler.resume();
+
+    // Phase 1 must commit and the record must reach `running` with phase 2
+    // pending — otherwise the hold never took and the test proves nothing.
+    let mut at_crash_point = false;
+    for _ in 0..500 {
+        let record = world.record(id).await;
+        if let Ok(view) = TaskRecordView::read(&record) {
+            if view.attempts.len() == 1 {
+                at_crash_point = true;
+                assert_eq!(
+                    view.budget,
+                    TaskBudget {
+                        max_turns: 15,
+                        max_tokens: 600
+                    },
+                    "the crash point must be past the debit, not before it"
+                );
+                assert_eq!(view.status, TaskStatus::Running);
+                assert_eq!(
+                    view.recorded_phases(),
+                    vec!["implement"],
+                    "phase 2 must not have run yet"
+                );
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(at_crash_point, "phase 1 never committed its result");
+    assert_eq!(first.calls(), 2, "phase 2 was entered and is being held");
+
+    // Release the hold so the in-flight phase can finish instead of leaving a
+    // task wedged in a dropped scheduler.
+    gate.notify_one();
+
+    // The process goes away: join writes the stopped task back, close seals the
+    // log, and both handles drop.
+    let world = world
+        .reopen_with(Arc::new(ScriptedRunner::new(vec![(0, 0)])))
+        .await;
+
+    // What the resumed run reads: the debited budget and one spent phase.
+    let record = world.record(id).await;
+    let resumed = TaskRecordView::read(&record).expect("reads back");
+    assert_eq!(
+        resumed.budget,
+        TaskBudget {
+            max_turns: 15,
+            max_tokens: 600
+        },
+        "the restart must not hand back the spent 5 turns / 400 tokens"
+    );
+    assert_eq!(
+        resumed.recorded_phases().len(),
+        1,
+        "the turn counter did not reset: one phase is still on the ledger"
+    );
+
+    // Drive the resumed task to completion. Phase 2 here spends nothing, so the
+    // final budget proves the arithmetic continued from the debited value.
+    world.scheduler.resume();
+    let settled = world.wait_terminal(id).await;
+    let view = TaskRecordView::read(&settled).expect("the settled record reads back");
+    assert_eq!(
+        view.recorded_phases(),
+        vec!["implement", "verify"],
+        "the resumed run completed the remaining phase: {view:?}"
+    );
+    assert_eq!(
+        view.status,
+        TaskStatus::Verified,
+        "a resumed task that finishes its phases is verified: {view:?}"
+    );
+    assert_eq!(
+        view.budget,
+        TaskBudget {
+            max_turns: 15,
+            max_tokens: 600
+        },
+        "no budget was reset or re-spent by the restart"
     );
 }
 
