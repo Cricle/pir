@@ -78,12 +78,33 @@ fn help_lists_every_top_level_subcommand() {
         "models",
         "session",
         "config",
+        "task",
         "version",
     ] {
         assert!(text.contains(command), "help omitted {command}: {text}");
     }
 }
 
+#[test]
+fn task_help_lists_durable_controls() {
+    let output = run(&["task", "--help"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--phase",
+        "--budget-turns",
+        "--budget-tokens",
+        "--task-id",
+        "--task-store",
+        "--json",
+    ] {
+        assert!(text.contains(flag), "task help omitted {flag}: {text}");
+    }
+}
 #[test]
 fn help_lists_global_extension_flag() {
     let output = run(&["--help"]);

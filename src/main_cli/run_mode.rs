@@ -1424,6 +1424,29 @@ pub(super) async fn run() -> Result<()> {
         Some(Command::Jobs { command }) => run_jobs_command(command),
         #[cfg(feature = "subagent")]
         Some(Command::Foreman { command }) => foreman_mode::run(command, &config).await,
+        #[cfg(all(feature = "durable", feature = "session"))]
+        Some(Command::Task {
+            objective,
+            phases,
+            budget_turns,
+            budget_tokens,
+            task_id,
+            task_store,
+            json,
+        }) => {
+            task_mode::run(
+                objective,
+                phases,
+                budget_turns,
+                budget_tokens,
+                task_id,
+                task_store,
+                json,
+                &cli,
+                &config,
+            )
+            .await
+        }
         #[cfg(feature = "checkpoint-cli")]
         Some(Command::Checkpoint { command }) => run_checkpoint_command(command, &config),
         None => {

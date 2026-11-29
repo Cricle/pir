@@ -29,6 +29,8 @@ pub mod resources;
 #[cfg(feature = "rpc")]
 pub mod rpc;
 pub mod session_resolve;
+#[cfg(all(feature = "durable", feature = "session"))]
+pub mod task;
 pub mod tool_selection;
 pub mod tools;
 pub mod truncate;
