@@ -122,6 +122,10 @@ pub use usage::{
 // The executable task runtime and scheduler (upstream `harness/{tasks,types,scheduler}.ts`).
 pub mod scheduler;
 pub mod task;
+// The durable task record: objective, ordered phases, one task-wide budget and
+// declared checks (0.3.4 B1). It sits beside `task` because it *is* a task
+// definition, not a new runtime.
+pub mod task_record;
 pub mod tool;
 
 // Structural mounts and their shared helpers (upstream `harness/{view,task-graph,util}.ts`).

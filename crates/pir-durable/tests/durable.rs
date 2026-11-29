@@ -35,6 +35,8 @@ mod durable_context_derive;
 mod durable_prompt;
 #[path = "suites/durable_scheduler.rs"]
 mod durable_scheduler;
+#[path = "suites/durable_task_record.rs"]
+mod durable_task_record;
 
 #[path = "suites/durable_builtin_documents.rs"]
 mod durable_builtin_documents;

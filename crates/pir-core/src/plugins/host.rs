@@ -2035,6 +2035,25 @@ impl PluginHost {
             .collect()
     }
 
+    /// Tool names that must stay active while a stateful plugin holds
+    /// ([`AgentPlugin::required_active_tools`]), in name order.
+    ///
+    /// The active set and the declared set are different axes. A `Direct` tool
+    /// outside the active set is not callable at all, so a profile that narrows
+    /// the active set (`--perf-profile efficient` → `read/bash/edit/write`) can
+    /// otherwise remove a tool a mode's own contract depends on. This hook is
+    /// how the mode says "not this one", and it is consulted only on a
+    /// default-tools session so an explicit `--tools` stays authoritative.
+    pub fn required_active_tools(&self) -> Vec<String> {
+        self.plugins
+            .iter()
+            .filter_map(|plugin| plugin.required_active_tools())
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Whether any native plugin that receives `message_update` opted into
     /// the cumulative `message.content` payload
     /// ([`AgentPlugin::wants_message_update_content`]).

@@ -374,6 +374,52 @@ async fn emit_tool(host: &PluginHost, tool: &str) -> Value {
     emit_tool_input(host, tool, "call-1", json!({})).await
 }
 
+/// The same `before_agent_start` shape with a caller-chosen prompt, for the
+/// lane-selection tests where the prompt *is* the input under test.
+async fn emit_prompt_text(host: &PluginHost, prompt: &str) -> Value {
+    let mut payload = json!({
+        "type": "before_agent_start",
+        "messageType": "user",
+        "prompt": prompt,
+        "systemPrompt": "base prompt",
+        "systemPromptOptions": { "sections": {} }
+    });
+    let outcome = host
+        .emit("before_agent_start", &mut payload)
+        .await
+        .expect("emit before_agent_start");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    payload
+}
+
+/// Both halves of one `before_agent_start` dispatch: the mutated payload (where
+/// `systemPromptOptions.sections` lands) and the handler result (where injected
+/// custom messages land). The lane tests need both from the *same* dispatch
+/// because the lane is chosen once.
+async fn emit_prompt_text_both(host: &PluginHost, prompt: &str) -> (Value, Value) {
+    let mut payload = json!({
+        "type": "before_agent_start",
+        "messageType": "user",
+        "prompt": prompt,
+        "systemPrompt": "base prompt",
+        "systemPromptOptions": { "sections": {} }
+    });
+    let outcome = host
+        .emit("before_agent_start", &mut payload)
+        .await
+        .expect("emit before_agent_start");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    (payload, outcome.result)
+}
+
+/// A prompt the sizer must classify **small**: one deliverable, no sequence,
+/// one named file.
+const SMALL_PROMPT: &str = "fix the duration parser in @src/duration.rs";
+
+/// A prompt the sizer must classify **large**: four deliverables.
+const LARGE_PROMPT: &str = "- fix the parser\n- add a regression test\n- update the docs\n- \
+                            wire the check into CI";
+
 async fn emit_tool_input(host: &PluginHost, tool: &str, call_id: &str, input: Value) -> Value {
     let mut payload = json!({
         "type": "tool_call",
@@ -3125,5 +3171,1039 @@ async fn submit_plan_requires_a_non_empty_verification_field() {
     let reason = ok["reason"].as_str().unwrap_or_default();
     assert_eq!(ok["block"], true, "{ok}");
     assert!(reason.contains("Plan approval pending"), "{reason}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// D3: auto lane selection
+// ---------------------------------------------------------------------------
+
+fn lane_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".lane.json");
+    PathBuf::from(os)
+}
+
+fn attempts_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".attempts.json");
+    PathBuf::from(os)
+}
+
+/// Drive a **normal-mode** session's contract gate to its UNVERIFIED limit.
+///
+/// The plan contract path matters here: `maybe_choose_lane` returns early unless
+/// the session is `Mode::Normal`, so a foreman-mode session cannot exercise the
+/// D2b read at all. An approved plan puts the session in Normal with a live
+/// contract, and settling four times without verification exhausts the gate.
+///
+/// Returns the directory, the host, the session path, and the status sink.
+async fn force_unverified_in_normal(
+    name: &str,
+) -> (std::path::PathBuf, PluginHost, PathBuf, Arc<FakeStatus>) {
+    let dir = plan_dir(name);
+    let (host, status) =
+        approve_plan_with_contract(&dir, "1. build the thing", "python -m unittest").await;
+    let path = dir.join("session.jsonl");
+    // Three nudges, then the cap marks UNVERIFIED.
+    for _ in 0..4 {
+        emit_settle(&host, completed_turn(Vec::new())).await;
+    }
+    (dir, host, path, status)
+}
+
+fn temp_session(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-mode-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("session.jsonl");
+    (dir, path)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_prompt_routes_to_normal_and_records_its_lane_and_reason() {
+    let (dir, path) = temp_session("lane-small");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a small task must not enter a gated lane"
+    );
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("small -> normal"), "{notice}");
+    assert!(notice.contains("Reason:"), "{notice}");
+
+    // The lane and its reason are on disk, which is what B1 will read.
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("small"), "{recorded}");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+    assert!(
+        value["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{recorded}"
+    );
+
+    // Selection happens once: a later prompt in the same session does not
+    // re-size, because the lane is a property of the task.
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode"), None, "the lane is chosen once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_routes_to_foreman_and_announces_the_change() {
+    let (dir, path) = temp_session("lane-large");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    let (payload, result) = emit_prompt_text_both(&host, LARGE_PROMPT).await;
+
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+    let section = payload["systemPromptOptions"]["sections"]["foreman_mode"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        section.contains("<foreman_mode>"),
+        "the transition must carry the new contract into this same turn: {payload}"
+    );
+    // The transcript still holds the previous mode's instructions, so the
+    // switch is stated outright — a lane switch is no quieter than a typed
+    // `/mode`.
+    let text = result["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| message.pointer("/content/0/text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(text.contains("MODE CHANGED to foreman"), "{result}");
+    assert!(text.contains("Task lane: large -> foreman"), "{result}");
+
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("large"), "{recorded}");
+    assert_eq!(value["mode"], json!("foreman"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_never_enters_foreman_when_its_workers_need_a_human() {
+    // Manual approvals queue every worker for a decision. In `pir -p` nobody
+    // can make it, so the run would park on the first worker and the task would
+    // never finish.
+    let (dir, path) = temp_session("lane-manual");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    host.dispatch_command("foreman", "approvals manual")
+        .await
+        .expect("manual approvals");
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a lane that needs a human decision must not be chosen"
+    );
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("demoted from foreman"), "{notice}");
+    assert!(notice.contains("manual"), "{notice}");
+
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_never_enters_foreman_without_the_subagent_tool() {
+    // Foreman would block every mutation with no way to delegate it. An empty
+    // active-tool snapshot means the host does not expose the set at all, so it
+    // is never treated as "missing" — this fixture supplies a non-empty one.
+    let (dir, path) = temp_session("lane-nosubagent");
+    let session = FakeSession::with_path(true, &["read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(status.text("mode"), None);
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("demoted from foreman"), "{notice}");
+    assert!(notice.contains("subagent"), "{notice}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_typed_mode_outranks_the_sizer() {
+    // The sizer must never re-route a user who already said what they wanted,
+    // and it must not silently undo a `/mode normal` either.
+    let (dir, path) = temp_session("lane-user-normal");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    let switched = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(switched.ok, "{switched:?}");
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "an explicit `/mode normal` must not be overridden by the sizer"
+    );
+    assert!(
+        !ui.notices()
+            .iter()
+            .any(|notice| notice.contains("Task lane:")),
+        "a user-chosen mode must not be re-derived: {:?}",
+        ui.notices()
+    );
+    // No lane was chosen. What the record holds is the *user's* decision, which
+    // is what has to survive a resume.
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane record"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["lane"],
+        Value::Null,
+        "no lane may be recorded when the sizer did not choose one: {recorded}"
+    );
+    assert_eq!(recorded["userChose"], json!(true), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn switching_out_of_a_chosen_foreman_lane_mid_run_is_refused() {
+    // The lane's guarantee is the independent reviewer. Leaving it while the
+    // task is still running abandons exactly what the task was routed for.
+    let (dir, path) = temp_session("lane-refuse");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    // Mid-run: the session is not idle.
+    session.set_idle(false);
+    let refused = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(!refused.ok, "{refused:?}");
+    let reason = refused.error.unwrap_or_default();
+    assert!(reason.contains("large"), "{reason}");
+    assert!(reason.contains("guarantee"), "{reason}");
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a refused switch must not change the mode"
+    );
+
+    // Idle again: the user may well be done with the task, so the switch works.
+    session.set_idle(true);
+    let allowed = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(allowed.ok, "{allowed:?}");
+    assert_eq!(status.text("mode"), None);
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane record"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["lane"],
+        Value::Null,
+        "leaving the lane must retire it, or a resume would resurrect it: {recorded}"
+    );
+    assert_eq!(
+        recorded["userChose"],
+        json!(true),
+        "the override must outlive the process, or a resume would re-size and jump back"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_override_survives_a_resume() {
+    // The override is a decision about the *session*, so it has to outlive the
+    // process. Otherwise resuming re-runs the sizer over a fresh prompt and
+    // walks straight back into the lane the user left.
+    let (dir, path) = temp_session("lane-override-resume");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let first = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&first),
+        Arc::new(FakeUi::default()),
+    );
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(first.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    session.set_idle(true);
+    let left = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    assert!(left.ok, "{left:?}");
+
+    let resumed = Arc::new(FakeStatus::default());
+    let (restarted, _plugin) = host_with_ui(
+        FakeSession::with_path(true, &["subagent", "read"], path.clone()),
+        Arc::clone(&resumed),
+        Arc::new(FakeUi::default()),
+    );
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    restarted
+        .emit("session_start", &mut start)
+        .await
+        .expect("restore session");
+
+    emit_prompt_text(&restarted, LARGE_PROMPT).await;
+    assert_eq!(
+        resumed.text("mode"),
+        None,
+        "a restored user override must not be re-derived by the sizer"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mid_size_prompt_finishes_without_pending_approvals() {
+    // The Medium lane is `normal` + D1's floor, never `plan`: `submit_plan`
+    // only parks an approval a human must decide, and `pir -p` has no human.
+    let (dir, path) = temp_session("lane-medium");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, "refactor the parser, then rerun the suite").await;
+
+    assert_eq!(status.text("mode"), None, "medium must stay in normal");
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("medium"), "{recorded}");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+
+    let approvals = host
+        .dispatch_command("approvals", "")
+        .await
+        .expect("approvals command");
+    let text = approvals.error.unwrap_or_default();
+    assert!(
+        text.contains("No pending approvals"),
+        "a headless run may not end waiting for a decision: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_session_keeps_the_lane_it_was_routed_to() {
+    // A task routed to foreman and interrupted is still that task. Re-sizing it
+    // from a fresh prompt would silently re-route it, so the record wins.
+    let (dir, path) = temp_session("lane-resume");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    // A fresh plugin instance restoring the same session.
+    let restarted_status = Arc::new(FakeStatus::default());
+    let (restarted, _plugin) = host_with_ui(
+        FakeSession::with_path(true, &["subagent", "read"], path.clone()),
+        Arc::clone(&restarted_status),
+        Arc::new(FakeUi::default()),
+    );
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    restarted
+        .emit("session_start", &mut start)
+        .await
+        .expect("restore session");
+
+    assert_eq!(
+        restarted_status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "the persisted lane must restore its mode"
+    );
+    // The mode sidecar is the authority for the mode; the lane record only has
+    // to keep the sizer from re-deciding. A small prompt now must not demote it.
+    emit_prompt_text(&restarted, SMALL_PROMPT).await;
+    assert_eq!(
+        restarted_status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a resumed task must not be re-sized mid-flight"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_auto_hands_the_lane_back_to_the_sizer() {
+    // Without a way back, one `/mode normal` would silence the sizer for the
+    // rest of the session.
+    let (dir, path) = temp_session("lane-auto");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+
+    host.dispatch_command("mode", "normal")
+        .await
+        .expect("mode normal");
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode"), None, "the override is honoured first");
+
+    let resumed = host
+        .dispatch_command("mode", "auto")
+        .await
+        .expect("mode auto");
+    assert!(resumed.ok, "{resumed:?}");
+    assert!(
+        !lane_sidecar(&path).exists(),
+        "`/mode auto` must forget the override, not keep blocking the sizer"
+    );
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "the sizer must be free to route again"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_auto_is_refused_while_a_chosen_lane_is_running() {
+    // Re-enabling selection mid-run would let the next prompt re-size a task
+    // that is already in flight — the guarantee change the refusal exists for.
+    let (dir, path) = temp_session("lane-auto-busy");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_ui(
+        Arc::clone(&session),
+        Arc::clone(&status),
+        Arc::new(FakeUi::default()),
+    );
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+
+    session.set_idle(false);
+    let refused = host
+        .dispatch_command("mode", "auto")
+        .await
+        .expect("mode auto");
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a refused request must not change anything"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// D2b: the failed-attempt sizing input
+// ---------------------------------------------------------------------------
+
+/// A task that lost the gate is counted once, and that count lifts the same
+/// prompt out of Small.
+///
+/// The count lives in a per-session sidecar because nothing connects a session
+/// to B1's task record yet — see the constant's doc comment in the mode plugin.
+///
+/// The test must stay in **Normal** for the count to be written at all:
+/// `maybe_choose_lane` returns early in every other mode. An approved plan puts
+/// the session in Normal with a live contract, and that contract's gate is what
+/// produces the UNVERIFIED the count records.
+///
+/// **What this does not assert, and why.** It does not assert that the second
+/// prompt in the *same* session routes to a bigger lane: D3 deliberately picks a
+/// lane once per session (`chosen_lane().is_some()` short-circuits), so a
+/// second prompt keeps the first lane. That guarantee is D3's and stays. The
+/// count's job is to size the *next* sizing call — asserted directly on the
+/// sizer below, which is the composition point the mode plugin uses.
+#[tokio::test(flavor = "current_thread")]
+async fn a_task_that_lost_the_gate_is_counted_and_leaves_small() {
+    let (dir, host, path, status) = force_unverified_in_normal("d2b-failed-once").await;
+
+    // Precondition: the gate really did exhaust its nudges. If it did not, the
+    // rest of the test would be about nothing.
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: UNVERIFIED"),
+        "the fixture must reach UNVERIFIED before anything is counted"
+    );
+
+    // The next prompt is the boundary that settles the count *and* sizes with
+    // it. A prompt this small is Small on its own; with one recorded failure
+    // the sizer must refuse to call it Small again.
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    let value: Value = serde_json::from_str(
+        &std::fs::read_to_string(attempts_sidecar(&path)).expect("read attempts sidecar"),
+    )
+    .expect("parse attempts sidecar");
+    assert_eq!(
+        value["failed"].as_u64(),
+        Some(1),
+        "the failed task was settled exactly once: {value}"
+    );
+
+    // The count is what D2b delivers. What it *does* with it is `size_task`'s
+    // rule ("a retry is never small again"), covered by that crate's own
+    // table tests; here the observable fact is that the count reached disk and
+    // is therefore available to the next sizing call.
+    //
+    // The second prompt in the same session keeps D3's once-per-session lane
+    // (`chosen_lane().is_some()` short-circuits re-selection), so the count's
+    // effect lands on the *next* session that reads this sidecar, not on this
+    // prompt. That is D3's guarantee and this change does not touch it.
+    assert_eq!(
+        status.text("mode").as_deref(),
+        None,
+        "the session keeps D3's once-per-session lane; the count sizes a later one"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The count is **read**, not just written: a session whose sidecar already says
+/// one task failed lifts a small prompt out of `Small` on its very first sizing
+/// call.
+///
+/// This is the half the write-side tests cannot cover. Without it, deleting the
+/// `failed_attempts: Some(persisted_failed_attempts(..))` line would leave every
+/// test green, because the count would reach disk and then be ignored.
+#[tokio::test(flavor = "current_thread")]
+async fn a_recorded_failure_lifts_the_next_sizing_call_out_of_small() {
+    let (dir, path) = temp_session("d2b-read");
+    // A previous session left one failure behind; no lane was ever chosen, so
+    // this host is free to size from scratch.
+    std::fs::write(
+        attempts_sidecar(&path),
+        serde_json::to_vec(&json!({ "version": 1, "failed": 1 })).expect("serialize"),
+    )
+    .expect("seed attempts sidecar");
+
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a prompt that is Small on its own must be routed up a lane when one \
+         earlier task in this session already failed: {:?}",
+        ui.notices()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_with_no_failures_still_sizes_small_tasks_small() {
+    let (dir, path) = temp_session("d2b-clean");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "no recorded failure, so the small prompt stays in normal"
+    );
+    assert!(
+        !attempts_sidecar(&path).exists(),
+        "a clean session must not write an attempts sidecar"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A malformed sidecar must not inflate a task into a bigger lane: the count
+/// is optimisation input, and losing it degrades to sizing by the prompt.
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_attempts_sidecar_is_ignored() {
+    let (dir, path) = temp_session("d2b-malformed");
+    std::fs::write(attempts_sidecar(&path), b"{ this is not json").expect("write junk");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "unreadable input must fall back to the prompt-only sizing, not escalate"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recorded failure is counted once, not once per prompt.
+///
+/// The gate de-duplicates identical phases, so without a separate flag a
+/// session could cross several prompt boundaries while still Unverified and
+/// count the same task repeatedly.
+#[tokio::test(flavor = "current_thread")]
+async fn one_failed_task_counts_once_across_prompt_boundaries() {
+    let (dir, host, path, _status) = force_unverified_in_normal("d2b-once").await;
+
+    // First boundary settles the failure; the next three see the same
+    // UNVERIFIED phase and must not count it again.
+    for _ in 0..4 {
+        emit_prompt_text(&host, SMALL_PROMPT).await;
+    }
+
+    let value: Value = serde_json::from_str(
+        &std::fs::read_to_string(attempts_sidecar(&path)).expect("read attempts sidecar"),
+    )
+    .expect("parse attempts sidecar");
+    assert_eq!(
+        value["failed"].as_u64(),
+        Some(1),
+        "four prompt boundaries over one Unverified task is still one failure: {value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// D4: escalation on failure, never on vibes
+// ---------------------------------------------------------------------------
+
+fn checks_sidecar(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".checks.json");
+    PathBuf::from(os)
+}
+
+/// A session that sizes its own small lane and declares a check, so the gate
+/// can actually fail it.
+///
+/// The lane must come from the sizer: `/mode …` sets `user_chose_mode`, which
+/// outranks escalation by design, so a test that typed a mode would be testing
+/// the refusal path instead. Declared checks are seeded the way `--check`
+/// persists them, followed by the `session_start` that loads them.
+async fn failing_small_lane(
+    label: &str,
+    active: &'static [&'static str],
+) -> (PathBuf, PluginHost, PathBuf, Arc<FakeStatus>, Arc<FakeUi>) {
+    let dir = plan_dir(label);
+    let path = dir.join("session.jsonl");
+    std::fs::write(
+        checks_sidecar(&path),
+        serde_json::to_vec(&json!({ "version": 1, "checks": ["cargo test"] })).expect("serialize"),
+    )
+    .expect("seed checks sidecar");
+    let session = FakeSession::with_path(true, active, path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(Arc::clone(&session), Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+    (dir, host, path, status, ui)
+}
+
+/// Drive one whole task in the current lane to its UNVERIFIED cap.
+///
+/// A task = one prompt plus the settles that follow it. The failure is only
+/// *recorded* at the next prompt boundary, because the gate has no
+/// `PluginContext` to write the count with — the same seam D2b documents.
+async fn fail_one_task(host: &PluginHost, status: &Arc<FakeStatus>) {
+    emit_prompt_text(host, SMALL_PROMPT).await;
+    // Three nudges, then the cap.
+    for _ in 0..4 {
+        let _ = emit_settle(host, completed_turn(Vec::new())).await;
+    }
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: UNVERIFIED"),
+        "the fixture must actually fail the task"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lane_that_fails_twice_escalates_to_foreman() {
+    let (dir, host, path, status, ui) =
+        failing_small_lane("d4-twice", &["subagent", "read", "bash"]).await;
+
+    // Task 1 fails. One failure is a rework budget, not a lane verdict.
+    fail_one_task(&host, &status).await;
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "one failed task must not change the lane: {:?}",
+        ui.notices()
+    );
+
+    // Task 2 fails in the same lane. Its failure is not on disk until the next
+    // boundary, so the lane is still small here — that is the documented seam,
+    // not a gap in the escalation.
+    fail_one_task(&host, &status).await;
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "the second failure is settled at the next prompt boundary"
+    );
+
+    // The boundary itself settles the second failure and escalates, so the
+    // task this prompt starts runs under the stronger guarantee.
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "two failed tasks in one session must escalate: {:?}",
+        ui.notices()
+    );
+
+    // The upgrade is recorded as the lane, so a resume keeps it rather than
+    // re-sizing back into the lane that failed.
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("large"), "{recorded}");
+    assert_eq!(value["mode"], json!("foreman"), "{recorded}");
+    assert!(
+        value["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("escalated")),
+        "{recorded}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_single_failure_never_escalates() {
+    let (dir, host, _path, status, ui) =
+        failing_small_lane("d4-once", &["subagent", "read", "bash"]).await;
+
+    fail_one_task(&host, &status).await;
+    // This boundary settles the one failure; escalation needs a second.
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "one failure is rework, not escalation: {:?}",
+        ui.notices()
+    );
+    assert!(
+        !ui.notices().iter().any(|notice| notice.contains("escalat")),
+        "nothing may mention escalation after one failure: {:?}",
+        ui.notices()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn escalation_is_refused_when_foreman_cannot_delegate() {
+    // Same host limit the sizer obeys: without `subagent`, foreman would block
+    // every mutation with no way to hand it off, so escalating there would park
+    // the task for good. The lane stays put and the refusal is visible.
+    let (dir, host, _path, status, ui) =
+        failing_small_lane("d4-nosubagent", &["read", "bash"]).await;
+
+    fail_one_task(&host, &status).await;
+    fail_one_task(&host, &status).await;
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "escalating into a lane that cannot delegate must be refused"
+    );
+    let notices = ui.notices();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("escalation to foreman refused")),
+        "the refusal must be visible: {notices:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_chosen_mode_is_never_escalated() {
+    // An explicit `/mode normal` outranks the sizer, so it must outrank
+    // escalation too — otherwise a human instruction is silently overridden by
+    // a heuristic after two failures.
+    //
+    // `leave_chosen_lane` clears the recorded lane, so the escalation has no
+    // lane to raise and refuses before reaching its other guards. That is the
+    // behavior under test; the guard itself is defense in depth.
+    let (dir, host, _path, status, ui) =
+        failing_small_lane("d4-userchose", &["subagent", "read", "bash"]).await;
+    host.dispatch_command("mode", "normal")
+        .await
+        .expect("user chooses normal");
+    assert!(
+        !lane_sidecar(&_path).exists() || {
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&_path)).expect("lane"))
+                    .expect("lane json");
+            value["lane"].is_null()
+        },
+        "a user-chosen mode must clear the sizer's lane"
+    );
+
+    fail_one_task(&host, &status).await;
+    fail_one_task(&host, &status).await;
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a user-chosen mode is not the sizer's to escalate: {:?}",
+        ui.notices()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// D3-medium: the third lane, and what makes it a lane
+// ---------------------------------------------------------------------------
+
+/// A prompt the sizer must classify **medium**: two deliverables, no sequence,
+/// fewer than four. (`LARGE_PROMPT` has four and is Large.)
+const MEDIUM_PROMPT: &str = "- fix the duration parser\n- add a regression test";
+
+fn checks_with_source(path: &std::path::Path, source: &str) {
+    std::fs::write(
+        checks_sidecar(path),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "checks": ["cargo test"],
+            "source": source,
+        }))
+        .expect("serialize checks"),
+    )
+    .expect("seed checks sidecar");
+}
+
+/// A session whose checks came from a planned task sizes Medium and **stays**
+/// Medium: the checks were written for this task, so the lane is a different
+/// promise from Small's flag-armed floor.
+#[tokio::test(flavor = "current_thread")]
+async fn a_planned_task_keeps_the_medium_lane() {
+    let dir = plan_dir("d3m-planned");
+    let path = dir.join("session.jsonl");
+    checks_with_source(&path, "planned_task");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("medium -> normal"), "{notice}");
+
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(recorded["lane"], json!("medium"), "{recorded}");
+    assert_eq!(recorded["checkSource"], json!("planned_task"), "{recorded}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lane name is the task's **size**, and the check source is a separate
+/// fact. A Medium-shaped task armed only by a `--check` line is still Medium —
+/// it just carries Small's weaker floor, and the ledger must say that rather
+/// than renaming the task or overstating the guarantee.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flag_armed_medium_task_records_a_flag_source() {
+    let dir = plan_dir("d3m-flag");
+    let path = dir.join("session.jsonl");
+    checks_with_source(&path, "flag");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("medium -> normal"), "{notice}");
+
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["lane"],
+        json!("medium"),
+        "the size is the size, whatever armed the floor: {recorded}"
+    );
+    assert_eq!(
+        recorded["checkSource"],
+        json!("flag"),
+        "a flag-armed floor is Small's guarantee inside a Medium task: {recorded}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sidecar written before `source` existed reads as `flag` — the only
+/// producer there was — rather than inventing a planned-task guarantee.
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_checks_sidecar_reads_as_a_flag_not_a_plan() {
+    let dir = plan_dir("d3m-legacy");
+    let path = dir.join("session.jsonl");
+    std::fs::write(
+        checks_sidecar(&path),
+        serde_json::to_vec(&json!({ "version": 1, "checks": ["cargo test"] })).expect("serialize"),
+    )
+    .expect("seed checks sidecar");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+
+    let recorded: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(
+        recorded["checkSource"],
+        json!("flag"),
+        "an old sidecar can only have come from the flag: {recorded}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--check` on this invocation replaces a planned-task source: the human's
+/// flag is the producer now, and a stale `planned_task` marker would let the
+/// ledger claim a guarantee the session no longer has.
+#[tokio::test(flavor = "current_thread")]
+async fn an_explicit_check_replaces_the_planned_source() {
+    let dir = plan_dir("d3m-override");
+    let path = dir.join("session.jsonl");
+    checks_with_source(&path, "planned_task");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "new" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+    let first: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(first["lane"], json!("medium"), "{first}");
+
+    // A `/mode auto` forgets the lane, so the next prompt re-sized — and this
+    // time the flag supplies the checks.
+    host.dispatch_command("mode", "auto")
+        .await
+        .expect("mode auto");
+    // `--check` reaches the plugin through the process environment, which the
+    // tree's convention confines to a single-threaded test — this one is.
+    std::env::set_var("PIR_CHECK", "cargo test");
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+    std::env::remove_var("PIR_CHECK");
+
+    emit_prompt_text(&host, MEDIUM_PROMPT).await;
+    let second: Value =
+        serde_json::from_str(&std::fs::read_to_string(lane_sidecar(&path)).expect("lane"))
+            .expect("lane json");
+    assert_eq!(
+        second["lane"],
+        json!("medium"),
+        "the task is still Medium-sized: {second}"
+    );
+    assert_eq!(
+        second["checkSource"],
+        json!("flag"),
+        "the human's flag replaced the planned source, so the floor is Small's: {second}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

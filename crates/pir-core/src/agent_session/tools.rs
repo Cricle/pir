@@ -255,14 +255,24 @@ impl AgentSession {
     /// 3. the host-resolved `--tools` / settings selection — for a resumed
     ///    session the loadout its transcript records, with the selection's
     ///    `+name`/`-name` entries applied
-    ///    ([`restore_recorded_active_tools`]).
+    ///    ([`restore_recorded_active_tools`]),
+    /// 4. `PerformanceProfile::Efficient` → the core four.
     ///
     /// `None` means no override: the exposure defaults decide the active set.
+    ///
+    /// **Except that a mode's own contract is not a profile's to override.**
+    /// Whichever store wins, a tool a stateful plugin requires
+    /// ([`PluginHost::required_active_tools`]) is unioned back in — on a
+    /// default-tools session only, so an explicit `--tools` stays the user's
+    /// word. Without this, `--perf-profile efficient` strips a foreman
+    /// session's `subagent` (a `Direct` tool outside the active set is not
+    /// callable at all) and ships a mode that cannot delegate.
     pub(super) fn resolve_active_override(
         &self,
         plugins: Option<&PluginHost>,
     ) -> Option<Vec<String>> {
-        self.active_tools_override
+        let resolved = self
+            .active_tools_override
             .read()
             .ok()
             .and_then(|guard| guard.clone())
@@ -282,19 +292,33 @@ impl AgentSession {
                         .map(|name| (*name).to_string())
                         .collect()
                 })
-            })
-            .map(|mut names| {
-                // Direct MCP bridges stay active on a default-tools session:
-                // whichever store won, an extension's snapshot must not drop
-                // the servers' registration-activated tools. An explicit
-                // selection already answers `empty` here.
-                for name in self.mcp_direct_tool_names(plugins) {
+            });
+        let mut names = resolved?;
+        // A required tool is re-added to whatever the profile narrowed, but only
+        // where the user did not name the tools themselves: `--tools` is an
+        // instruction, a profile is a preset. No registry check here: the
+        // required names come from a mode's contract and may be plugin-registered
+        // (`subagent` is), and `active_names_after` drops any name the merged
+        // registry does not actually have.
+        if self.uses_default_tools() {
+            if let Some(plugins) = plugins {
+                for name in plugins.required_active_tools() {
                     if !names.contains(&name) {
                         names.push(name);
                     }
                 }
-                names
-            })
+            }
+        }
+        // Direct MCP bridges stay active on a default-tools session: whichever
+        // store won, an extension's snapshot must not drop the servers'
+        // registration-activated tools. An explicit selection already answers
+        // `empty` here.
+        for name in self.mcp_direct_tool_names(plugins) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Some(names)
     }
 
     /// Build the model-facing tool loadout for one run (upstream

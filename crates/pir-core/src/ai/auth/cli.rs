@@ -130,8 +130,51 @@ fn storage() -> FileAuthStorage {
     FileAuthStorage::default_storage()
 }
 
-/// `pir auth` / `pir auth status`: env-var and stored-credential status per
-/// provider (secrets never printed).
+/// `pir auth` with no subcommand.
+///
+/// On a machine with no credential at all this is a **chooser**: three ranked
+/// ways to get one, each ending in a command the user can paste. The 54-line
+/// per-provider dump is what `pir auth status` is for, and printing it to
+/// somebody who has nothing configured answers a question they did not ask.
+///
+/// With anything configured the dump is the right answer, so this defers to
+/// [`status`] — the chooser is for the empty state only.
+pub fn overview() -> AiResult<()> {
+    if !nothing_configured()? {
+        return status();
+    }
+    println!("No provider is configured yet. Pick one:");
+    println!();
+    println!("  1. Sign in with a subscription (no API key)");
+    println!("       pir auth login anthropic");
+    println!();
+    println!("  2. Use an API key from the environment");
+    println!("       export OPENAI_API_KEY=...   # or ANTHROPIC_API_KEY, GEMINI_API_KEY, ...");
+    println!("       pir -p \"hi\"");
+    println!();
+    println!("  3. See every provider and its variable");
+    println!("       pir auth status");
+    Ok(())
+}
+
+/// Whether no stored credential AND no provider env var exists.
+///
+/// Both halves are required: a stored OAuth credential with no env var is
+/// configured, and so is an env var with no stored credential.
+fn nothing_configured() -> AiResult<bool> {
+    let stored = storage().list_stored()?;
+    if !stored.is_empty() {
+        return Ok(false);
+    }
+    Ok(env_api_keys::all().into_iter().all(|(_, env_vars)| {
+        !env_vars
+            .iter()
+            .any(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
+    }))
+}
+
+/// `pir auth status`: env-var and stored-credential status per provider
+/// (secrets never printed).
 pub fn status() -> AiResult<()> {
     let storage = storage();
     let stored = storage.list_stored()?;

@@ -16455,6 +16455,12 @@ fn handle_settings_menu_key(
             KeyCode::Enter => Some(MenuKey::Enter),
             KeyCode::Esc => Some(MenuKey::Esc),
             KeyCode::Backspace => Some(MenuKey::Backspace),
+            // C3: Ctrl+A reveals the advanced rows. It is a control chord
+            // precisely so it never collides with type-to-search (which owns
+            // printable characters only) and never needs a keybinding id.
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Some(MenuKey::ToggleAdvanced)
+            }
             // Type-to-search (upstream `SettingsList` with `enableSearch`):
             // printable chars filter the row list; modified chords stay with
             // the host.

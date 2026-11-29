@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
@@ -158,6 +158,35 @@ pub const WORKER_FAILURE_GATE_MESSAGE: &str = "FOREMAN GATE: the latest worker c
 /// crate (they are the delegation contract); re-exported here.
 pub use pir_builtin_mode::{MODE_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_TOOLS};
 
+/// Whether `name` is a tool this build ships rather than one an extension or
+/// the user installed.
+///
+/// A lane narrows the *default* declaration, so a name it does not recognise
+/// must keep its declaration: hiding somebody's installed tool because a
+/// heuristic did not predict it is the "crippled by default" failure, and the
+/// lane cannot know about tools it has never seen.
+///
+/// The list is the union of the core tools, the foreman allowlist, the lane
+/// sets, and the builtins that declare themselves — every name whose absence
+/// from a lane set is a decision rather than an oversight.
+fn is_standard_tool(name: &str) -> bool {
+    crate::coding_agent::tools::CORE_TOOL_NAMES.contains(&name)
+        || MODE_ALLOWED_TOOLS.contains(&name)
+        || pir_builtin_mode::SMALL_LANE_TOOLS.contains(&name)
+        || pir_builtin_mode::MEDIUM_LANE_TOOLS.contains(&name)
+        || matches!(
+            name,
+            "subagent" | "todo" | "memory" | "codemode" | "tool_search"
+        )
+}
+
+/// Task sizing (D2a) lives in the engine-free crate: it is a pure function of
+/// the prompt and the workspace, so it can be regression-tested without a
+/// session. The size → lane mapping lives here, because this is the only crate
+/// that sees both the sizer and the mode state — and the mode plugin is the
+/// only owner of the lane vocabulary (§2.1 of the 0.3.4 plan).
+use pir_builtin_mode::size;
+
 /// The foreman contract. This is intentionally static: user input never
 /// becomes part of the system prompt through this plugin.
 pub const FOREMAN_PROMPT: &str = r#"<foreman_mode>
@@ -275,6 +304,14 @@ struct ModeState {
     last_reviewer_call_id: RwLock<Option<String>>,
     /// Settle-gate continuations already injected for this worker generation.
     gate_nudges: AtomicU32,
+    /// Whether the current `Phase::Unverified` has already been counted as a
+    /// failed task in the D2b sidecar.
+    ///
+    /// `set_phase` de-duplicates identical phases, so the *phase* alone cannot
+    /// tell a fresh UNVERIFIED from one already counted across several
+    /// `before_agent_start` boundaries. This flag is the ledger that prevents
+    /// double-counting, and it starts `true` because a session begins Idle.
+    unverified_counted: AtomicBool,
     /// The worker generation whose reviewer already returned PASS. Persisted
     /// so a resumed session does not re-gate an already verified worker.
     review_passed_generation: RwLock<Option<u32>>,
@@ -303,7 +340,119 @@ struct ModeState {
     /// `ModeSettings` is `Copy` and travels through the foreman routing paths;
     /// this is per-session data, not a mode preference.
     declared_checks: RwLock<Vec<String>>,
+    /// Where [`Self::declared_checks`] came from (D3-medium), so a lane can
+    /// record which guarantee it armed. Kept beside the checks rather than
+    /// inside them because it describes the whole set, not one command.
+    check_source: RwLock<CheckSource>,
+    /// The lane auto-selection chose, and why, for the task ledger. `None`
+    /// means no lane has been chosen yet (or auto-selection is off).
+    chosen_lane: RwLock<Option<LaneChoice>>,
+    /// Set once the user types `/mode …` in this session. From then on auto
+    /// selection never overrides them: an explicit instruction outranks a
+    /// heuristic, and silently re-routing a user who asked for foreman would
+    /// be the worst kind of clever.
+    user_chose_mode: AtomicBool,
     journal: RwLock<Option<journal::ForemanJournal>>,
+}
+
+/// Which lane a task was routed to, and the reason recorded for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneChoice {
+    pub size: size::TaskSize,
+    pub mode: Mode,
+    /// The `TaskSize::reason` text, kept as data so a wrong guess is visible.
+    pub reason: &'static str,
+    /// Where the lane's verification comes from (D3-medium).
+    ///
+    /// Small and Medium are both `normal` with a declared-check floor, so the
+    /// lane's *name* does not say which guarantee is armed. This field does:
+    /// a Medium lane armed from a planned task's checks is a different promise
+    /// than one armed from a `--check` line, and the ledger has to record
+    /// which one a run got.
+    pub check_source: CheckSource,
+}
+
+/// Where a `normal` lane's verification commands came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckSource {
+    /// The lane declares none: it runs exactly as it would without D1.
+    None,
+    /// The `--check` flag, persisted per session (Small's producer).
+    Flag,
+    /// A planned task's `CheckSpec`s (Medium's producer).
+    ///
+    /// This is what makes Medium stronger than Small: the checks were written
+    /// for *this* task, and they must pass before the run reports success.
+    PlannedTask,
+}
+
+impl CheckSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Flag => "flag",
+            Self::PlannedTask => "planned_task",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "planned_task" => Self::PlannedTask,
+            "flag" => Self::Flag,
+            _ => Self::None,
+        }
+    }
+}
+
+impl LaneChoice {
+    /// The lane's name for the ledger. Named separately from `Mode` because
+    /// Small and Medium are both `normal` with different check producers, so
+    /// the label has to say which guarantee is armed.
+    pub fn label(&self) -> &'static str {
+        self.size.label()
+    }
+}
+
+/// Why a large task could not take the foreman lane on this host.
+///
+/// The lane still runs — it is demoted to `normal` plus D1's floor — because
+/// both causes are host configuration, not task properties, and refusing to
+/// run would be a worse answer than a weaker guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForemanUnavailable {
+    /// Every worker delegation would queue a human decision, and a
+    /// non-interactive run has nobody to make it.
+    ManualApprovals,
+    /// The host's active tool set has no `subagent`, so foreman would block
+    /// every mutation with no way to delegate it.
+    NoSubagentTool,
+}
+
+impl ForemanUnavailable {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::ManualApprovals => {
+                "foreman needs manual worker approvals, which an unattended run cannot decide"
+            }
+            Self::NoSubagentTool => "the subagent tool is not active, so foreman cannot delegate",
+        }
+    }
+}
+
+/// One line naming the lane and why. Rides the turn as a custom message so the
+/// model knows which guarantee is armed — a wrong guess must be visible to the
+/// user *and* to the model that has to work inside it.
+fn lane_summary(choice: &LaneChoice, demoted: Option<ForemanUnavailable>) -> String {
+    let lane = choice.label();
+    let mode = choice.mode.label();
+    match demoted {
+        Some(why) => format!(
+            "Task lane: {lane} -> {mode} (demoted from foreman: {}). Reason: {}.",
+            why.reason(),
+            choice.reason
+        ),
+        None => format!("Task lane: {lane} -> {mode}. Reason: {}.", choice.reason),
+    }
 }
 
 impl ModeState {
@@ -318,6 +467,7 @@ impl ModeState {
             last_worker_call_id: RwLock::new(None),
             last_reviewer_call_id: RwLock::new(None),
             gate_nudges: AtomicU32::new(0),
+            unverified_counted: AtomicBool::new(true),
             review_passed_generation: RwLock::new(None),
             settings: RwLock::new(ModeSettings::default()),
             approvals: RwLock::new(Vec::new()),
@@ -328,6 +478,9 @@ impl ModeState {
             verified_call: RwLock::new(None),
             pending_transition: RwLock::new(None),
             declared_checks: RwLock::new(Vec::new()),
+            check_source: RwLock::new(CheckSource::None),
+            chosen_lane: RwLock::new(None),
+            user_chose_mode: AtomicBool::new(false),
             journal: RwLock::new(None),
         }
     }
@@ -634,12 +787,468 @@ impl ModeState {
             .clone()
     }
 
+    /// Where the declared checks came from.
+    ///
+    /// Read at lane selection to record the guarantee in the ledger; the
+    /// checks themselves are the same either way.
+    fn check_source(&self) -> CheckSource {
+        *self
+            .check_source
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_check_source(&self, source: CheckSource) {
+        *self
+            .check_source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = source;
+    }
+
     /// Replace the session's declared checks. Empty clears the floor.
     fn set_declared_checks(&self, checks: Vec<String>) {
         *self
             .declared_checks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = checks;
+    }
+
+    fn chosen_lane(&self) -> Option<LaneChoice> {
+        self.chosen_lane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The tools this session's lane advertises, when the lane narrows at all.
+    ///
+    /// `None` when no lane was chosen, or when the lane keeps the host's
+    /// declaration (foreman restricts itself through `MODE_ALLOWED_TOOLS`).
+    ///
+    /// Names the lane's list does not mention stay advertised when they are not
+    /// standard tools: an extension's or a user's own tool is not the lane's to
+    /// hide, and hiding one would be the "crippled by default" failure the plan
+    /// rules out. Only names whose absence is a decision get hidden.
+    fn lane_declared_set(&self) -> Option<std::collections::BTreeSet<String>> {
+        let size = self.chosen_lane()?.size;
+        let declared_set = pir_builtin_mode::lane_tool_set(size)?;
+        let context = self.context()?;
+        if !context.is_active() {
+            return None;
+        }
+        let session = context.session()?;
+        let registered: std::collections::BTreeSet<String> = session
+            .all_tools()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        let mut allowed: std::collections::BTreeSet<String> = declared_set
+            .iter()
+            .filter(|name| registered.contains(**name))
+            .map(|name| (*name).to_string())
+            .collect();
+        for name in registered {
+            if !is_standard_tool(&name) {
+                allowed.insert(name);
+            }
+        }
+        Some(allowed)
+    }
+
+    /// Retire the chosen lane after the user deliberately left it, and record that
+    /// the choice was theirs.
+    ///
+    /// Two independent facts live in this file, which is why it is rewritten
+    /// rather than deleted:
+    ///
+    /// - `lane` says what the sizer chose, so a resume keeps the guarantee the
+    ///   task was routed for instead of re-sizing a fresh prompt;
+    /// - `userChose` says the human overrode the sizer, so a resume does not
+    ///   walk straight back into the lane they left.
+    ///
+    /// Clearing `lane` alone would lose the second, and the override would last
+    /// exactly one process.
+    fn leave_chosen_lane(&self) {
+        *self
+            .chosen_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.note_user_chose_mode();
+        let Some(context) = self.context() else {
+            return;
+        };
+        persist_lane_record(
+            &context,
+            &serde_json::json!({
+                "version": 1,
+                "lane": Value::Null,
+                "mode": self.mode().label(),
+                "userChose": true,
+            }),
+        );
+    }
+
+    /// Forget both the chosen lane and the user's override.
+    ///
+    /// The record is deleted rather than rewritten: `/mode auto` is an explicit
+    /// request to forget, and keeping a "userChose" flag would keep blocking the
+    /// sizer it was asked to hand back to.
+    fn clear_lane_choice(&self) {
+        *self
+            .chosen_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.clear_user_chose_mode();
+        let Some(context) = self.context() else {
+            return;
+        };
+        let path = context
+            .session()
+            .and_then(|session| session.session_path())
+            .map(|path| path_for_suffix(path.as_ref(), LANE_SIDECAR_SUFFIX));
+        let Some(path) = path else {
+            return;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                crate::ext_diag!("[mode] failed to clear lane at {}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Mark that the user typed `/mode …`, which permanently disables auto
+    /// selection for this session.
+    fn note_user_chose_mode(&self) {
+        self.user_chose_mode.store(true, Ordering::SeqCst);
+    }
+
+    fn user_chose_mode(&self) -> bool {
+        self.user_chose_mode.load(Ordering::SeqCst)
+    }
+
+    fn clear_user_chose_mode(&self) {
+        self.user_chose_mode.store(false, Ordering::SeqCst);
+    }
+
+    /// Why a large task cannot take the foreman lane on this host.
+    ///
+    /// Both answers are properties of the host, not of the task, so they demote
+    /// the lane instead of refusing to run: the declared-check floor still
+    /// gates the work, it is just a weaker guarantee than an independent
+    /// reviewer.
+    fn foreman_unavailable(&self, context: &PluginContext) -> Option<ForemanUnavailable> {
+        if self.settings().approvals != ApprovalMode::Auto {
+            // Manual approvals queue every worker for a human. `pir -p` has
+            // nobody to decide, so the run would park on the first worker and
+            // the task would never finish — the exact failure D3 must not
+            // introduce.
+            return Some(ForemanUnavailable::ManualApprovals);
+        }
+        let active = context
+            .session()
+            .map(|session| session.active_tools())
+            .unwrap_or_default();
+        // An empty snapshot means the host does not expose active tools; do
+        // not demote a lane the host may support (same convention as
+        // `switch_mode`).
+        if !active.is_empty() && !active.iter().any(|name| name.as_ref() == "subagent") {
+            return Some(ForemanUnavailable::NoSubagentTool);
+        }
+        None
+    }
+
+    /// Start a fresh gate attempt at a user-prompt boundary.
+    ///
+    /// `gate_nudges` is a per-**attempt** budget, but nothing reset it at the
+    /// boundary that defines an attempt. A task that exhausted the budget and
+    /// ended UNVERIFIED therefore left it spent for the rest of the session:
+    /// the next task's settle asked for no continuation, so D1's floor stopped
+    /// verifying anything after the first failure. That is the one thing the
+    /// floor must not do — a session runs many tasks, and each starts with its
+    /// own rework budget.
+    ///
+    /// Only a `messageType: "user"` run is a new attempt. A custom-message run
+    /// continues the run that already owns the budget, and a settle
+    /// continuation never re-enters `before_agent_start` at all, so resetting
+    /// here cannot turn the gate into a loop.
+    ///
+    /// **Call order matters:** this must run *after*
+    /// [`Self::settle_unverified_attempt`], which keys off `Phase::Unverified`.
+    /// Clearing the phase first would lose the failure D2b counts.
+    fn begin_attempt(&self) {
+        self.gate_nudges.store(0, Ordering::SeqCst);
+        // Clear a verdict left over from the previous task so the footer does
+        // not claim the new task is already verified (or already failed).
+        // Plan mode's phase describes the plan, not an attempt, so it is left
+        // alone.
+        if self.mode() != Mode::Plan
+            && matches!(
+                self.phase(),
+                Phase::Verified | Phase::Unverified | Phase::Rework
+            )
+        {
+            self.set_phase(Phase::Idle);
+        }
+    }
+
+    /// Settle a task that ended UNVERIFIED into the D2b sidecar, once, and return
+    /// this session's failure count.
+    ///
+    /// The gate marks `Phase::Unverified` when its nudge budget runs out, but
+    /// it has no `PluginContext` there, so the count is written at the next
+    /// prompt boundary instead. `unverified_counted` makes this idempotent: a
+    /// session can cross many `before_agent_start` boundaries while still
+    /// Unverified, and each is the same one failed task.
+    ///
+    /// Returns the count **after** settling so the caller decides escalation on
+    /// the same number the next sizing will read, rather than re-reading the
+    /// sidecar and risking a different answer.
+    fn settle_unverified_attempt(&self, context: &PluginContext) -> u32 {
+        if self.phase() == Phase::Unverified
+            && !self.unverified_counted.swap(true, Ordering::SeqCst)
+        {
+            let failed = record_failed_attempt(context);
+            crate::ext_diag!(
+                "[mode] task ended unverified; this session now has {failed} failed task(s), \
+                 which sizes the next one up a lane"
+            );
+            return failed;
+        }
+        persisted_failed_attempts(context)
+    }
+
+    /// Escalate a lane that has now failed twice, before sizing can re-pick it.
+    ///
+    /// **Why this cannot be `size_task`'s `failed_attempts` rule alone.** D2b
+    /// feeds that rule, but D3 fixes the lane once per session
+    /// (`chosen_lane().is_some()` short-circuits), so within one session the
+    /// count could never change the lane — the exact case where a task keeps
+    /// failing. Escalation therefore has to *replace* the chosen lane, which is
+    /// why it lives here and not in the sizer.
+    ///
+    /// **Only one rung exists to climb.** The plan's `attempt 2 fails → one lane
+    /// up` names `verified-normal → foreman`, and that is the only step that
+    /// raises a *guarantee*: Medium's floor needs checks a planned phase wrote,
+    /// and nothing produces one in a headless run, so calling Small → Medium an
+    /// escalation would claim a guarantee the lane does not have. With no fourth
+    /// guarantee above the reviewer, foreman is the top rung and a task already
+    /// there keeps its lane.
+    ///
+    /// De-escalation never happens here: a session that stops failing keeps the
+    /// lane it escalated to, because dropping back automatically would let one
+    /// lucky pass silently weaken every later task.
+    ///
+    /// Returns `true` when the lane was raised to foreman. The caller needs no
+    /// text back: the notice and the `MODE CHANGED` transition are delivered
+    /// here.
+    fn escalate_after_failure(&self, context: &PluginContext, failed: u32) -> bool {
+        // Two attempts at the same task: the first rework pass is the gate's,
+        // the second means the lane itself is not enough.
+        const ATTEMPTS_BEFORE_ESCALATION: u32 = 2;
+        if failed < ATTEMPTS_BEFORE_ESCALATION {
+            return false;
+        }
+        let Some(choice) = self.chosen_lane() else {
+            return false;
+        };
+        if choice.mode == Mode::Foreman || choice.size == size::TaskSize::Large {
+            return false;
+        }
+        // A human typed `/mode …` for this session. Their instruction outranks
+        // the escalation the same way it outranks the sizer.
+        if self.user_chose_mode() {
+            return false;
+        }
+        // The same host limits the sizer obeys: escalating into a lane that
+        // cannot delegate would park the task on a decision nobody makes.
+        if let Some(why) = self.foreman_unavailable(context) {
+            let notice = format!(
+                "Task lane: escalation to foreman refused after {failed} failed task(s) — {}.",
+                why.reason()
+            );
+            self.notify(&notice);
+            return false;
+        }
+
+        let escalated = LaneChoice {
+            size: size::TaskSize::Large,
+            mode: Mode::Foreman,
+            reason: "escalated after two failed attempts in this session",
+            // A foreman lane verifies through its reviewer, not through D1's
+            // declared-check floor, so there is no check source to record.
+            check_source: CheckSource::None,
+        };
+        let notice = lane_summary(&escalated, None);
+        // Same order as `maybe_choose_lane`: apply the guarantee, then record
+        // it, so a crash between the two re-sizes on the next prompt instead of
+        // leaving a lane claiming a guarantee the mode is not enforcing.
+        apply_mode_with_notice(self, Mode::Foreman, Some(&notice));
+        self.set_pending_transition(format!(
+            "MODE CHANGED to {} by lane escalation after {failed} failed tasks. This supersedes \
+             every earlier mode instruction in this conversation.\n{notice}",
+            Mode::Foreman.label()
+        ));
+        *self
+            .chosen_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(escalated.clone());
+        self.persist_lane(context, &escalated);
+        true
+    }
+
+    /// Derive the sizing inputs from the `before_agent_start` payload, pick a
+    /// lane once per session, and route the mode when the lane asks for it.
+    ///
+    /// Selection happens at the first user prompt only: a lane is a property of
+    /// the *task*, not of every turn, so re-deriving it per prompt would let a
+    /// long conversation flip guarantees mid-flight.
+    ///
+    /// Only two inputs are available at this seam without touching the session
+    /// store: the prompt text (which carries the `@file` references and the
+    /// step structure) and the workspace's module count. That is enough — the
+    /// third signal is the attempt ledger, which is D2b.
+    fn maybe_choose_lane(
+        &self,
+        event: &PluginEvent<'_>,
+        context: &PluginContext,
+    ) -> Option<LaneChoice> {
+        if self.user_chose_mode() || self.chosen_lane().is_some() {
+            return None;
+        }
+        // Auto-selection only ever escalates a *plain* run. If the session is
+        // already in foreman or plan, something else decided it.
+        if self.mode() != Mode::Normal {
+            return None;
+        }
+        let prompt = event
+            .payload
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if prompt.trim().is_empty() {
+            return None;
+        }
+
+        let named_files = prompt
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix('@'))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let inputs = size::TaskInputs {
+            named_files,
+            touched_modules: 0,
+            prompt_shape: size::PromptShape::from_prompt(prompt),
+            // D2b: a session that already lost a task to the gate sizes the
+            // next one up. `size_task` treats a retry as Large, which is the
+            // whole point — a task that defeated one verified attempt should
+            // not be routed into the same lane a second time.
+            failed_attempts: Some(persisted_failed_attempts(context)),
+        };
+        let size = size::size_task(&inputs);
+        let demoted = if size == size::TaskSize::Large {
+            self.foreman_unavailable(context)
+        } else {
+            None
+        };
+        let choice = LaneChoice {
+            size,
+            mode: match (size, demoted) {
+                (size::TaskSize::Large, None) => Mode::Foreman,
+                _ => Mode::Normal,
+            },
+            reason: size.reason(),
+            // The lane name is the task's *size*; this records the guarantee
+            // separately. They are independent on purpose: a Medium task with
+            // only a `--check` line is still Medium-sized, it just has Small's
+            // weaker floor — and the ledger says exactly that instead of
+            // renaming the task or overstating the floor.
+            check_source: self.check_source(),
+        };
+        let notice = lane_summary(&choice, demoted);
+
+        // Apply the guarantee first, then record it. A crash between the two
+        // leaves a mode with no lane record, which re-sizes on the next prompt
+        // and reproduces the same answer; the reverse order would leave a lane
+        // claiming a guarantee the mode is not enforcing.
+        if choice.mode == Mode::Foreman {
+            // Foreman's prompt section is added later in this same dispatch,
+            // but the transcript still holds the old mode's instructions: say
+            // so, exactly as a user-typed `/mode` does.
+            apply_mode_with_notice(self, choice.mode, Some(&notice));
+            self.set_pending_transition(format!(
+                "MODE CHANGED to {} by lane selection. This supersedes every earlier mode \
+                 instruction in this conversation.\n{notice}",
+                choice.mode.label()
+            ));
+        } else {
+            // Small and Medium stay in the mode the session already had: no
+            // guarantee changed, so the model needs no transcript note and the
+            // prompt costs no extra byte. The user is told and the sidecar
+            // records it.
+            self.notify(&notice);
+        }
+        *self
+            .chosen_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(choice.clone());
+        self.persist_lane(context, &choice);
+        Some(choice)
+    }
+
+    /// Refuse a `/mode` that would lower the guarantee of a run in flight.
+    ///
+    /// Only the foreman lane has a guarantee to lose: dropping out of it
+    /// mid-run abandons the independent reviewer that the task was routed for,
+    /// which is the one thing the lane promised. With nothing in flight there
+    /// is nothing to protect, and the user is always right — they may be done
+    /// with the task and starting another.
+    fn lane_switch_block_reason(&self, target: Mode) -> Option<String> {
+        let choice = self.chosen_lane()?;
+        if choice.mode == Mode::Normal || target == Mode::Foreman {
+            return None;
+        }
+        if !self.run_in_flight() {
+            return None;
+        }
+        Some(format!(
+            "This task was routed to the {} lane ({}). Switching to {} mid-run would drop that \
+             guarantee before the work is verified. Let the run finish, then switch — or start a \
+             new session for a task that needs a different lane.",
+            choice.label(),
+            choice.reason,
+            target.label()
+        ))
+    }
+
+    /// Whether a run is in flight. Exposed separately from the switch refusal
+    /// because `/mode auto` and a lane change guard on the same fact but are not
+    /// leaving the lane themselves.
+    fn run_in_flight(&self) -> bool {
+        self.context()
+            .and_then(|context| context.session().map(|session| !session.is_idle()))
+            .unwrap_or(false)
+    }
+
+    /// Write the chosen lane beside the session, until B1's task record owns it.
+    ///
+    /// A third sidecar for the same reason `<session>.checks.json` is one: the
+    /// mode sidecar is rewritten wholesale on every transition, so a field
+    /// stored there would not survive the very switch this lane may cause.
+    fn persist_lane(&self, context: &PluginContext, choice: &LaneChoice) {
+        persist_lane_record(
+            context,
+            &serde_json::json!({
+                "version": 1,
+                "lane": choice.label(),
+                "mode": choice.mode.label(),
+                "reason": choice.reason,
+                "checkSource": choice.check_source.as_str(),
+                "userChose": false,
+            }),
+        );
     }
 
     /// Arm the declared-check verification floor for one task boundary.
@@ -1218,6 +1827,10 @@ impl ModeState {
         if self.gate_nudges.load(Ordering::SeqCst) >= MAX_GATE_NUDGES {
             if self.phase() != Phase::Unverified {
                 self.set_phase(Phase::Unverified);
+                // A fresh UNVERIFIED is one failed task for D2b's sizing input;
+                // the `before_agent_start` boundary settles it into the sidecar
+                // (this function has no context to write with).
+                self.unverified_counted.store(false, Ordering::SeqCst);
                 self.journal_append(
                     JournalEvent::Phase {
                         phase: Phase::Unverified.label().to_owned(),
@@ -1370,6 +1983,25 @@ impl ModeState {
             self.clear_approvals();
         }
         self.expire_stale_approvals();
+        // Restore the lane this session was routed to, and whether the human
+        // chose the mode themselves. Always *replace* the live values: a plugin
+        // rebound to a different session must not inherit the previous
+        // session's lane. Auto selection is only disabled by a recorded user
+        // choice — a lane the sizer chose in the previous process was not an
+        // instruction, so a resumed task keeps the guarantee it started with.
+        *self
+            .chosen_lane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = persisted_lane(context);
+        if persisted_user_chose_mode(context) {
+            self.note_user_chose_mode();
+        } else {
+            self.clear_user_chose_mode();
+        }
+        // A restored UNVERIFIED was already counted by the process that reached
+        // it, so a resume must not count it again. `true` means "no pending
+        // count"; the flag only flips to `false` on a fresh phase transition.
+        self.unverified_counted.store(true, Ordering::SeqCst);
         self.refresh_status();
         self.refresh_approval_status();
         if let Some(message) = self.resume_transition_message() {
@@ -1585,10 +2217,17 @@ impl AgentPlugin for ModePlugin {
     }
 
     fn hidden_tool_declarations(&self) -> Vec<String> {
-        // A proactive version of the `tool_call` gate: foreman/plan never see
-        // the tools they cannot use, so a well-behaved model never wastes a
-        // turn on a call that would be blocked. The hard gate stays as the
-        // execution fence for a model that guesses a hidden name.
+        // Two jobs, both narrowing what the model is TOLD rather than what it
+        // can call:
+        //
+        // 1. A proactive version of the `tool_call` gate: foreman/plan never
+        //    see the tools they cannot use, so a well-behaved model never
+        //    wastes a turn on a call that would be blocked. The hard gate stays
+        //    as the execution fence for a model that guesses a hidden name.
+        // 2. D5's lane narrowing: a small or medium task is not advertised the
+        //    tools it is unlikely to need. Every one of them stays active and
+        //    callable, and `tool_search` stays declared in the lane's own set,
+        //    so a task that turns out to need one can still reach it.
         let mode = self.state.mode();
         let Some(context) = self.state.context() else {
             return Vec::new();
@@ -1599,6 +2238,7 @@ impl AgentPlugin for ModePlugin {
         let Some(session) = context.session() else {
             return Vec::new();
         };
+        let lane_set = self.state.lane_declared_set();
         session
             .all_tools()
             .iter()
@@ -1609,9 +2249,15 @@ impl AgentPlugin for ModePlugin {
             .filter(|tool| {
                 let name = tool.name.as_str();
                 match mode {
-                    // Normal sessions gate nothing; only the plan-exit tool
-                    // (registered in every session) must stay hidden.
-                    Mode::Normal => name == submit_plan::SUBMIT_PLAN_TOOL,
+                    // Normal sessions gate nothing except the plan-exit tool
+                    // (registered in every session) and whatever the lane
+                    // chose not to advertise.
+                    Mode::Normal => {
+                        name == submit_plan::SUBMIT_PLAN_TOOL
+                            || lane_set
+                                .as_ref()
+                                .is_some_and(|allowed| !allowed.contains(name))
+                    }
                     Mode::Foreman => {
                         !MODE_ALLOWED_TOOLS.contains(&name) || name == submit_plan::SUBMIT_PLAN_TOOL
                     }
@@ -1620,6 +2266,28 @@ impl AgentPlugin for ModePlugin {
             })
             .map(|tool| tool.name.clone())
             .collect()
+    }
+
+    fn required_active_tools(&self) -> Option<Vec<String>> {
+        // `PerformanceProfile::Efficient` narrows the ACTIVE set to
+        // `read/bash/edit/write`. A `Direct` tool outside the active set is not
+        // callable at all, so an efficient foreman session cannot delegate —
+        // the one tool its whole contract depends on is gone. A lane knows the
+        // mode and a profile does not, so the mode insists.
+        //
+        // Only the mode-appropriate allowlist: in normal mode the lane narrows
+        // the DECLARATION instead (`hidden_tool_declarations`), which leaves
+        // every tool callable and only stops advertising it.
+        if self.state.mode() == Mode::Normal {
+            return None;
+        }
+        Some(
+            MODE_ALLOWED_TOOLS
+                .iter()
+                .filter(|name| **name != submit_plan::SUBMIT_PLAN_TOOL)
+                .map(|name| (*name).to_owned())
+                .collect(),
+        )
     }
 
     fn on_event<'a>(&'a self, mut event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
@@ -1646,16 +2314,23 @@ impl AgentPlugin for ModePlugin {
                     let from_env = ModeState::take_declared_checks_from_env();
                     if !from_env.is_empty() {
                         self.state.set_declared_checks(from_env.clone());
+                        self.state.set_check_source(CheckSource::Flag);
                         if let Some(context) =
                             context.as_ref().filter(|context| context.is_active())
                         {
-                            persist_declared_checks(context, &from_env);
+                            // An explicit `--check` replaces whatever was
+                            // persisted, source included: the human's flag is
+                            // the producer now, and leaving a stale
+                            // `planned_task` marker would let the ledger claim
+                            // a guarantee this session no longer has.
+                            persist_declared_checks(context, &from_env, CheckSource::Flag);
                         }
                     } else if let Some(context) =
                         context.as_ref().filter(|context| context.is_active())
                     {
-                        self.state
-                            .set_declared_checks(persisted_declared_checks(context));
+                        let (checks, source) = persisted_declared_checks_with_source(context);
+                        self.state.set_declared_checks(checks);
+                        self.state.set_check_source(source);
                     }
                     self.state.refresh_status();
                     PluginEventOutcome::None
@@ -1667,6 +2342,32 @@ impl AgentPlugin for ModePlugin {
                     // first success without re-arming here.
                     if let Some(context) = self.state.context() {
                         if context.is_active() {
+                            // A task that ended UNVERIFIED in this session is
+                            // settled into the D2b sidecar before sizing reads
+                            // it, so the failure is visible to the very next
+                            // task rather than one prompt late.
+                            let failed = self.state.settle_unverified_attempt(&context);
+                            let user_prompt =
+                                event.payload.get("messageType").and_then(Value::as_str)
+                                    == Some("user");
+                            if user_prompt {
+                                // D4: a lane that has now failed twice escalates
+                                // one rung before the next task is sized. It
+                                // replaces the chosen lane outright, because D3
+                                // would otherwise keep the failing one for the
+                                // rest of the session.
+                                self.state.escalate_after_failure(&context, failed);
+                                // Then reopen the gate for the task this prompt
+                                // starts. Order is load-bearing: the settlement
+                                // above keys off `Phase::Unverified`, which this
+                                // clears.
+                                self.state.begin_attempt();
+                            }
+                            // Auto lane selection runs before the floor arms,
+                            // so a Large task is already in foreman when the
+                            // floor asks whether it may arm (it may not, in a
+                            // gated lane).
+                            self.state.maybe_choose_lane(&event, &context);
                             self.state.arm_declared_check_floor(&context);
                         }
                     }
@@ -2020,17 +2721,70 @@ fn handle_mode_command(state: &ModeState, args: &str) -> CommandOutcome {
         "" => CommandOutcome {
             ok: true,
             error: Some(format!(
-                "Current mode: {}. Switch with /mode foreman | /mode plan | /mode normal [--force].",
+                "Current mode: {}. Switch with /mode foreman | /mode plan | /mode normal [--force], \
+                 or /mode auto to let the task be sized and routed automatically.",
                 state.mode().label()
             )),
         },
-        "foreman" => switch_mode(state, Mode::Foreman, false),
-        "normal" => switch_mode(state, Mode::Normal, force),
-        "plan" => switch_mode(state, Mode::Plan, false),
+        "auto" => resume_auto_lane_selection(state),
+        "foreman" => user_mode_switch(state, Mode::Foreman, false),
+        "normal" => user_mode_switch(state, Mode::Normal, force),
+        "plan" => user_mode_switch(state, Mode::Plan, false),
         _ => CommandOutcome {
             ok: false,
             error: Some(USAGE_MESSAGE.to_owned()),
         },
+    }
+}
+
+/// A `/mode …` the user typed: run the switch, and record the user's choice
+/// only if it actually happened.
+///
+/// Order matters. `note_user_chose_mode` permanently disables auto selection
+/// for the session, so recording it on a *refused* switch would leave a session
+/// that auto-selected a lane and then lost auto selection without ever changing
+/// mode.
+fn user_mode_switch(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
+    let outcome = switch_mode(state, target, force);
+    if outcome.ok {
+        state.leave_chosen_lane();
+    }
+    outcome
+}
+
+/// `/mode auto`: hand the next prompt back to the sizer.
+///
+/// The off switch for auto selection is any `/mode …`, which is the natural
+/// one — an explicit instruction outranks a heuristic. This is the way back,
+/// and it exists because otherwise a single `/mode normal` would silence the
+/// sizer for the rest of the session with no way to undo it.
+///
+/// It is not a mode change, so it never *installs* a mode: the next prompt
+/// sizes the task and routes it. It is refused while a run in flight holds a
+/// guarantee, for the same reason a mid-run lane change is.
+fn resume_auto_lane_selection(state: &ModeState) -> CommandOutcome {
+    if state.chosen_lane().is_some() && state.run_in_flight() {
+        let lane = state
+            .chosen_lane()
+            .map(|choice| choice.label())
+            .unwrap_or_default();
+        return CommandOutcome {
+            ok: false,
+            error: Some(format!(
+                "This task is still running in the {lane} lane. Re-enabling auto selection now \
+                 would let the next prompt size and route a task that is already in flight. Let \
+                 it finish first."
+            )),
+        };
+    }
+    state.clear_lane_choice();
+    CommandOutcome {
+        ok: true,
+        error: Some(
+            "Auto lane selection re-enabled for this session. The next prompt is sized and \
+             routed on its own."
+                .to_owned(),
+        ),
     }
 }
 
@@ -2040,6 +2794,19 @@ fn switch_mode(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
             ok: true,
             error: Some(format!("Already in {} mode.", target.label())),
         };
+    }
+
+    // A lane that was chosen *for this task* carries a guarantee. Switching
+    // away mid-run abandons it, so the switch is refused with the recorded
+    // reason instead of silently changing what the run promises. An idle
+    // session has nothing in flight to protect.
+    if !force {
+        if let Some(reason) = state.lane_switch_block_reason(target) {
+            return CommandOutcome {
+                ok: false,
+                error: Some(reason),
+            };
+        }
     }
 
     if let Some(context) = state.context() {
@@ -2264,27 +3031,114 @@ pub fn persist_mode(context: &PluginContext, mode: Mode, settings: ModeSettings)
 /// owners, no read-modify-write dance.
 const DECLARED_CHECKS_SUFFIX: &str = ".checks.json";
 
-fn declared_checks_path_for(session_path: &Path) -> PathBuf {
+/// Sidecar for the lane D3 chose (`<session>.lane.json`), used until B1's task
+/// record owns the lane. Same reason as the checks sidecar: the mode sidecar is
+/// rewritten wholesale by every transition, and lane selection *causes* such a
+/// transition.
+const LANE_SIDECAR_SUFFIX: &str = ".lane.json";
+
+/// Sidecar counting tasks in this session that ended UNVERIFIED
+/// (`<session>.attempts.json`), the D2b sizing input.
+///
+/// **Why a sidecar rather than B1's task record.** The plan said D2b reads the
+/// ledger in `pir-durable`, but nothing connects a session to a task record
+/// today: `pir-core` never constructs one, and the record is created by a host
+/// that does not exist yet. Reaching for it here would make lane selection
+/// depend on that unbuilt wiring for a single `u32`. This sidecar has the same
+/// shape as the checks one — per session, atomically written — and its writer
+/// is the gate itself, which already knows when a task ended unverified.
+///
+/// **What counts as one failure.** A task that exhausted the gate's nudge
+/// budget and was marked `Phase::Unverified`. Not a nudge, not a tool error: an
+/// intervening fix must leave the count alone, or every retry would escalate.
+const ATTEMPTS_SIDECAR_SUFFIX: &str = ".attempts.json";
+
+/// How many tasks in this session ended UNVERIFIED.
+///
+/// Read at lane-selection time. `0` when the sidecar is absent, unreadable or
+/// malformed — a missing count must never inflate a task into a bigger lane.
+fn persisted_failed_attempts(context: &PluginContext) -> u32 {
+    let Some(path) = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| path_for_suffix(path.as_ref(), ATTEMPTS_SIDECAR_SUFFIX))
+    else {
+        return 0;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    value
+        .get("failed")
+        .and_then(Value::as_u64)
+        .and_then(|failed| u32::try_from(failed).ok())
+        .unwrap_or(0)
+}
+
+/// Record one task in this session ending UNVERIFIED.
+///
+/// Returns the new count so the caller can log it. A write failure is
+/// non-fatal: the count only affects *how a later task is sized*, and losing it
+/// degrades to "size by the prompt alone", which is exactly the pre-D2b
+/// behaviour.
+fn record_failed_attempt(context: &PluginContext) -> u32 {
+    let failed = persisted_failed_attempts(context).saturating_add(1);
+    let Some(path) = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| path_for_suffix(path.as_ref(), ATTEMPTS_SIDECAR_SUFFIX))
+    else {
+        return failed;
+    };
+    let value = serde_json::json!({ "version": 1, "failed": failed });
+    if let Err(error) = journal::write_atomic_json(&path, &value) {
+        crate::ext_diag!(
+            "[mode] failed to persist the unverified-task count to {}: {error}",
+            path.display()
+        );
+    }
+    failed
+}
+
+fn path_for_suffix(session_path: &Path, suffix: &str) -> PathBuf {
     let mut os = session_path.as_os_str().to_owned();
-    os.push(DECLARED_CHECKS_SUFFIX);
+    os.push(suffix);
     PathBuf::from(os)
 }
 
-fn persisted_declared_checks(context: &PluginContext) -> Vec<String> {
+fn declared_checks_path_for(session_path: &Path) -> PathBuf {
+    path_for_suffix(session_path, DECLARED_CHECKS_SUFFIX)
+}
+
+/// The session's declared checks and where they came from.
+///
+/// The source is what lets Medium mean something: a lane whose checks came
+/// from a *planned task* carries a per-task guarantee, while a lane armed from
+/// the `--check` line carries a per-project one. Both are `normal` with D1's
+/// floor, so without this the two lanes would be indistinguishable in the
+/// ledger — the exact claim §3.3 refuses to make.
+///
+/// A sidecar without `source` (written before this existed, or by `--check`)
+/// reads as [`CheckSource::Flag`]: it can only have come from the flag, since
+/// that was the only writer.
+fn persisted_declared_checks_with_source(context: &PluginContext) -> (Vec<String>, CheckSource) {
     let Some(path) = context
         .session()
         .and_then(|session| session.session_path())
         .map(|path| declared_checks_path_for(path.as_ref()))
     else {
-        return Vec::new();
+        return (Vec::new(), CheckSource::None);
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+        return (Vec::new(), CheckSource::None);
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
+        return (Vec::new(), CheckSource::None);
     };
-    value
+    let checks: Vec<String> = value
         .get("checks")
         .and_then(Value::as_array)
         .map(|checks| {
@@ -2294,10 +3148,19 @@ fn persisted_declared_checks(context: &PluginContext) -> Vec<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if checks.is_empty() {
+        return (checks, CheckSource::None);
+    }
+    let source = value
+        .get("source")
+        .and_then(Value::as_str)
+        .map(CheckSource::from_str)
+        .unwrap_or(CheckSource::Flag);
+    (checks, source)
 }
 
-fn persist_declared_checks(context: &PluginContext, checks: &[String]) {
+fn persist_declared_checks(context: &PluginContext, checks: &[String], source: CheckSource) {
     let Some(path) = context
         .session()
         .and_then(|session| session.session_path())
@@ -2305,10 +3168,77 @@ fn persist_declared_checks(context: &PluginContext, checks: &[String]) {
     else {
         return;
     };
-    let value = serde_json::json!({ "version": 1, "checks": checks });
+    let value = serde_json::json!({
+        "version": 1,
+        "checks": checks,
+        "source": source.as_str(),
+    });
     if let Err(error) = journal::write_atomic_json(&path, &value) {
         crate::ext_diag!(
             "[mode] failed to persist declared checks to {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// The lane a resumed session was routed to, if a lane was recorded.
+///
+/// Read back so a `--resume` keeps the lane it was started with: a task that
+/// was routed to `foreman` and interrupted is still that task, and re-sizing it
+/// from a fresh prompt would silently re-route it. An unrecognised value reads
+/// as "no recorded lane" rather than inventing one.
+fn persisted_lane(context: &PluginContext) -> Option<LaneChoice> {
+    let value = read_lane_record(context)?;
+    let size = match value.get("lane").and_then(Value::as_str) {
+        Some("small") => size::TaskSize::Small,
+        Some("medium") => size::TaskSize::Medium,
+        Some("large") => size::TaskSize::Large,
+        _ => return None,
+    };
+    let mode = match value.get("mode").and_then(Value::as_str) {
+        Some("foreman") => Mode::Foreman,
+        Some("plan") => Mode::Plan,
+        _ => Mode::Normal,
+    };
+    Some(LaneChoice {
+        size,
+        mode,
+        reason: size.reason(),
+        check_source: value
+            .get("checkSource")
+            .and_then(Value::as_str)
+            .map(CheckSource::from_str)
+            .unwrap_or(CheckSource::None),
+    })
+}
+
+/// Whether the human picked this session's mode, recorded the same way.
+fn persisted_user_chose_mode(context: &PluginContext) -> bool {
+    read_lane_record(context)
+        .and_then(|value| value.get("userChose").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn read_lane_record(context: &PluginContext) -> Option<Value> {
+    let path = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| path_for_suffix(path.as_ref(), LANE_SIDECAR_SUFFIX))?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<Value>(&text).ok()
+}
+
+fn persist_lane_record(context: &PluginContext, value: &Value) {
+    let Some(path) = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| path_for_suffix(path.as_ref(), LANE_SIDECAR_SUFFIX))
+    else {
+        return;
+    };
+    if let Err(error) = journal::write_atomic_json(&path, value) {
+        crate::ext_diag!(
+            "[mode] failed to persist lane to {}: {error}",
             path.display()
         );
     }

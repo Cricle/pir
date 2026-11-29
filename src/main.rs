@@ -41,6 +41,9 @@ mod js_mode;
 mod print_mode;
 #[path = "main_cli/run_mode.rs"]
 mod run_mode;
+#[cfg(all(feature = "durable", feature = "session"))]
+#[path = "main_cli/task_mode.rs"]
+mod task_mode;
 #[path = "main_cli/tui_trace.rs"]
 mod tui_trace;
 

@@ -696,6 +696,24 @@ pub trait AgentPlugin: Send + Sync {
         Vec::new()
     }
 
+    /// Tool names that must stay in the ACTIVE set while this plugin's state
+    /// holds, or `None` to add nothing.
+    ///
+    /// The active set is a different axis from the DECLARED set
+    /// ([`Self::hidden_tool_declarations`]): an inactive `direct` tool is not
+    /// even callable, while a hidden-but-active one is callable and merely
+    /// undeclared. A mode that blocks direct mutation and delegates through
+    /// `subagent` needs that tool to be *active*, so a narrower profile
+    /// (`--perf-profile efficient`, whose implicit selection is
+    /// `read/bash/edit/write`) must not be able to strip it. This is the hook
+    /// that says so; the mode plugin returns its allowlist here.
+    ///
+    /// `None` (the default) adds nothing, so every existing plugin and every
+    /// session without a gated mode keeps its exact behavior.
+    fn required_active_tools(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// Whether this plugin's handler for `event` could change anything for a
     /// request running under `model` (the model id, when the caller knows it).
     ///

@@ -1118,6 +1118,31 @@ pub enum Command {
         #[command(subcommand)]
         command: ForemanCommand,
     },
+    /// Create, resume, and inspect a durable multi-phase task
+    #[cfg(all(feature = "durable", feature = "session"))]
+    Task {
+        /// Task objective; omitted only when resuming with --task-id
+        #[arg(value_name = "OBJECTIVE", required_unless_present = "task_id")]
+        objective: Option<String>,
+        /// Ordered task phase, as NAME=INSTRUCTION (repeatable)
+        #[arg(long = "phase", value_name = "NAME=INSTRUCTION")]
+        phases: Vec<String>,
+        /// Maximum total agent turns across phases
+        #[arg(long = "budget-turns", value_name = "N")]
+        budget_turns: Option<u64>,
+        /// Maximum total tokens across phases (0 disables the cap)
+        #[arg(long = "budget-tokens", value_name = "N")]
+        budget_tokens: Option<u64>,
+        /// Durable task id to resume from the selected task store
+        #[arg(long = "task-id", value_name = "ID", conflicts_with_all = ["phases", "budget_turns", "budget_tokens"])]
+        task_id: Option<String>,
+        /// Durable task storage directory (default: next to the session file)
+        #[arg(long = "task-store", value_name = "DIR")]
+        task_store: Option<String>,
+        /// Emit one machine-readable JSON summary
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// File checkpoint inspection / restore
     #[cfg(feature = "checkpoint-cli")]
     Checkpoint {
@@ -1639,7 +1664,10 @@ pub enum SessionsCommand {
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Subcommand)]
 pub enum AuthCommand {
-    /// Show per-provider auth status (default when no subcommand is given)
+    /// Get a credential: a short chooser when nothing is configured, else the
+    /// full per-provider report (default when no subcommand is given)
+    Overview,
+    /// Show per-provider auth status for every provider
     Status,
     /// Run the provider's OAuth login flow and store the credential
     Login {
@@ -3485,6 +3513,11 @@ const KNOWN_LONG_FLAGS: &[&str] = &[
     "exclude-tools",
     "perf-profile",
     "check",
+    "budget-turns",
+    "budget-tokens",
+    "task-id",
+    "task-store",
+    "phase",
     "no-extensions",
     "only-builtin",
     "no-mcp",

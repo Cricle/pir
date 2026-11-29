@@ -815,6 +815,12 @@ pub enum MenuKey {
     /// Type-to-search (upstream `SettingsList` with `enableSearch`): appends
     /// to the fuzzy filter query.
     Char(char),
+    /// Show or hide the advanced settings (C3).
+    ///
+    /// A key rather than a row: a row would have to persist something to
+    /// `settings.json`, and "did the user look at advanced settings once" is
+    /// not a preference — it is a scroll position.
+    ToggleAdvanced,
     /// Deletes one character of the filter query.
     Backspace,
 }
@@ -864,6 +870,9 @@ struct MenuState {
     selected: usize,
     /// Fuzzy filter over the main list's labels (empty = everything).
     query: String,
+    /// Show the advanced settings too (C3). Off by default: the point of the
+    /// split is that a first look is scannable.
+    show_advanced: bool,
     /// Open submenu, or `None` for the main list.
     submenu: Option<Submenu>,
     /// The prebuilt warnings rows (submenu payload).
@@ -878,8 +887,64 @@ struct MenuState {
     default_thinking_level: String,
 }
 
-/// The fuzzy-visible row indices for `query`, best match first (upstream
-/// `SettingsList.applyFilter` over `fuzzyFilter(items, query, label)`).
+/// Rows a newcomer actually changes, in `settings_items` order.
+///
+/// C3's whole problem was that 67 flat keys had no advanced bucket, so there was
+/// no way to show someone the handful that matter without the other sixty. This
+/// list is that bucket's complement, and it is a **whitelist on purpose**: a row
+/// added later defaults to Advanced, so a new tuning knob cannot quietly push
+/// the core list past what a first-time user can scan.
+///
+/// Six rows, matching the plan's "six keys that matter". The test that keeps
+/// this honest asserts the count stays well under one visible page
+/// ([`MAX_VISIBLE`]), because a "short list" that fills the viewport is not
+/// short.
+pub const CORE_SETTING_IDS: &[&str] = &[
+    // Appearance: the two a first-time user touches.
+    "theme",
+    "tui-mode",
+    // How much it says.
+    "hide-thinking",
+    "terminal-progress",
+    // Startup behaviour.
+    "quiet-startup",
+    // Output.
+    "transport",
+];
+
+/// Whether a row belongs behind "Show advanced settings".
+///
+/// Unknown ids are **core**: a submenu row built elsewhere (warnings, theme
+/// list, model levels) is never filtered by this, and a row this list has not
+/// heard of is more likely a new primary setting than a hidden knob. Filtering
+/// the wrong way round would make a setting unreachable by browsing, which is
+/// worse than one extra row in the short list.
+#[must_use]
+pub fn is_advanced_setting(id: &str) -> bool {
+    !CORE_SETTING_IDS.contains(&id)
+}
+
+/// The rows the main list shows for `show_advanced` (C3).
+///
+/// `settings_items` still returns everything — the nine suites that assert its
+/// exact output keep working — and this is the single place that decides what a
+/// browsing user sees. A non-empty `query` deliberately ignores the split: a
+/// search is a deliberate act, and hiding a match behind a collapsible section
+/// would report "no results" for a setting that exists.
+#[must_use]
+pub fn visible_settings(items: &[SettingsItem], show_advanced: bool, query: &str) -> Vec<usize> {
+    let mut indices = visible_indices(items, query);
+    if !query.is_empty() || show_advanced {
+        return indices;
+    }
+    indices.retain(|index| {
+        items
+            .get(*index)
+            .is_some_and(|item| !is_advanced_setting(item.id))
+    });
+    indices
+}
+
 fn visible_indices(rows: &[SettingsItem], query: &str) -> Vec<usize> {
     if query.is_empty() {
         return (0..rows.len()).collect();
@@ -914,6 +979,7 @@ impl SettingsMenu {
             items: settings_items(settings, &context),
             selected: 0,
             query: String::new(),
+            show_advanced: false,
             submenu: None,
             warnings_rows: warning_items(&warnings),
             context,
@@ -928,6 +994,10 @@ impl SettingsMenu {
             .map(|(model, level)| (model.clone(), level.clone()))
             .collect();
         state.default_thinking_level = state.context.default_thinking_level.clone();
+        // C3: row 0 is an advanced row, so it is not in the default view. Start
+        // on the first VISIBLE row — a menu that opens with no selection leaves
+        // Enter and ←/→ inert on the first screen.
+        state.reset_selection();
         Self {
             state: Mutex::new(state),
         }
@@ -982,6 +1052,14 @@ impl SettingsMenu {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (rows, _) = state.display_rows();
         state.current_row(rows).map(|item| item.label.clone())
+    }
+
+    /// Whether the advanced rows are currently listed (C3, test seam).
+    pub fn shows_advanced(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .show_advanced
     }
 
     /// W11-C main-screen mouse: the visible list row a click on frame row
@@ -1093,6 +1171,15 @@ impl SettingsMenu {
             MenuKey::Char(c) => {
                 state.query.push(c);
                 state.reset_selection();
+                MenuOutcome::None
+            }
+            MenuKey::ToggleAdvanced => {
+                // Only the main list splits; a submenu's rows are a short,
+                // hand-built set with no tier of their own.
+                if state.submenu.is_none() {
+                    state.show_advanced = !state.show_advanced;
+                    state.reset_selection();
+                }
                 MenuOutcome::None
             }
             MenuKey::Backspace => {
@@ -1224,7 +1311,7 @@ impl MenuState {
         // query on entry.
         let visible = match &self.submenu {
             Some(_) => (0..rows.len()).collect(),
-            None => visible_indices(rows, &self.query),
+            None => visible_settings(rows, self.show_advanced, &self.query),
         };
         (rows, visible)
     }
@@ -1828,6 +1915,22 @@ impl Component for SettingsMenu {
             ));
         }
         frame.add_child(Spacer::new(1));
+        // C3: say that the list is short on purpose and how to widen it. A
+        // hidden filter with no visible hint is the same defect as no filter:
+        // the user cannot tell whether a setting is missing or merely folded
+        // away. The hint is only meaningful on the main list.
+        if state.submenu.is_none() && state.query.is_empty() {
+            let hint = if state.show_advanced {
+                "  showing all settings · ctrl+a hides advanced"
+            } else {
+                "  showing common settings · ctrl+a shows all"
+            };
+            frame.add_child(Text::with_padding(
+                with_theme(|theme| theme.fg(ThemeColor::Dim, hint)),
+                0,
+                0,
+            ));
+        }
         frame.add_child(Text::with_padding(
             with_theme(|theme| {
                 theme.fg(

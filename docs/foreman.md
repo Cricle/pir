@@ -12,7 +12,7 @@ Implementation: `crates/pir-builtin-mode/` (`mode.rs`, `delegation.rs`,
 ## Commands
 
 ```text
-/mode foreman | normal | plan
+/mode foreman | normal | plan | auto
 /foreman [worktree on|off] [router inline|process] [approvals auto|manual]
 /approvals
 
@@ -22,6 +22,51 @@ pir foreman status|logs|abort|approve|deny|resume|clean ...
 
 Defaults: `approvals=auto`, `router=inline`, `worktree=off`. With those the
 behavior is identical to the original foreman layer.
+
+## Automatic lane selection
+
+A session that never types `/mode` is sized on its first prompt and routed:
+
+| size | lane | guarantee |
+|---|---|---|
+| small (one deliverable, no sequence) | `normal` | `--check` verification floor |
+| medium (several deliverables, or a sequence) | `normal` | same floor; its own checks arrive with B1 |
+| large (many deliverables, a long sequence, or a retry) | `foreman` | independent reviewer |
+
+Sizing is `size_task` in `crates/pir-builtin-mode/src/size.rs` — a pure function
+of the prompt, pinned to recorded task fixtures rather than a model's
+self-assessment. The lane and its reason are shown once and written to
+`<session>.lane.json`.
+
+Three rules keep the routing from surprising anyone:
+
+- **Selection happens once**, on the first user prompt. A lane is a property of
+  the task, so a long conversation cannot flip guarantees mid-flight.
+- **A user-typed `/mode` outranks the sizer**, permanently. `/mode auto` hands
+  the decision back.
+- **A large task never enters a lane that needs a human.** `manual` approvals
+  and an inactive `subagent` tool both demote it to `normal` with a stated
+  reason, because a headless run has nobody to decide an approval.
+
+Leaving a chosen `foreman` lane mid-run is refused with the recorded reason:
+that lane's guarantee is the independent reviewer, and dropping it before the
+work is verified is the one thing the routing promised not to do. The escape
+hatches are `/mode normal --force`, or waiting for the run to finish.
+
+### What a lane declares
+
+A small or medium lane advertises only the tools it is likely to need
+(`read`,`bash`,`edit`,`write`,`tool_search`, plus `grep`/`find`/`ls` for
+medium). Every other tool stays **active and callable** — only the
+declaration narrows — so `tool_search` still reaches what was not advertised,
+and a tool you installed yourself is never hidden by a heuristic.
+
+This is why the lane outranks `--perf-profile efficient`. That profile narrows
+the *active* set to `read/bash/edit/write`, which would leave a foreman session
+with no `subagent` and nothing to delegate through; the mode now states its
+required tools and they are unioned back. An explicit `--tools` still wins, and
+foreman is refused outright when your selection leaves no `subagent` — a
+foreman that cannot delegate is not a weaker mode, it is a broken one.
 
 ## Settings
 

@@ -21,7 +21,7 @@ pir -p "<prompt>"            # --print shorthand; `-p a -p b` runs a then b
 | `rpc` | JSON Lines RPC over stdin/stdout ([rpc.md](rpc.md)) |
 | `server` | Remote session server. Requires `PIR_SERVER_AUTH_TOKEN`; `--unix <path>` binds a Unix socket; `--allow-unauthenticated` is a local-dev escape hatch only ([security.md](security.md)) |
 | `client` | Connect to a remote server and print its session count |
-| `auth` | `status` (default), `login <provider>`, `logout <provider>`, `check`, `print-api-key` ([providers.md](providers.md)) |
+| `auth` | With nothing configured: a 3-option chooser (subscription login, environment key, full status). Otherwise the same per-provider report `status` prints. Subcommands: `status`, `login <provider>`, `logout <provider>`, `check`, `print-api-key` ([providers.md](providers.md)) |
 | `models` | `list` (the registry) or print the configured model |
 | `session` | Print session storage status |
 | `sessions` | `prune` — delete sessions beyond the retention bounds (`--dry-run`, `--max-age-days`, `--max-sessions`, `--max-bytes`, `--all`, `--json`) |

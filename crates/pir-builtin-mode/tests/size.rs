@@ -154,3 +154,32 @@ fn sizing_is_pure() {
         assert_eq!(size_task(&input), first);
     }
 }
+
+#[test]
+fn every_lane_declares_the_tools_it_is_given() {
+    // The lane table is data the engine reads; a lane that silently declares
+    // nothing would look identical to "no narrowing" at the call site, so the
+    // mapping itself is asserted here rather than only through a session.
+    use pir_builtin_mode::delegation::lane_tool_set;
+    use pir_builtin_mode::{MEDIUM_LANE_TOOLS, SMALL_LANE_TOOLS};
+
+    assert!(lane_tool_set(TaskSize::Small).is_some());
+    assert!(lane_tool_set(TaskSize::Medium).is_some());
+    assert_eq!(
+        lane_tool_set(TaskSize::Large),
+        None,
+        "foreman restricts itself through MODE_ALLOWED_TOOLS; a second list here \
+         would be a second source of truth"
+    );
+
+    // Discovery has to be in a narrowed set, or the lane is a closed world.
+    assert!(SMALL_LANE_TOOLS.contains(&"tool_search"));
+    assert!(MEDIUM_LANE_TOOLS.contains(&"tool_search"));
+
+    // The normal-side lanes never hand out the delegation tool.
+    assert!(!SMALL_LANE_TOOLS.contains(&"subagent"));
+    assert!(!MEDIUM_LANE_TOOLS.contains(&"subagent"));
+
+    assert!(SMALL_LANE_TOOLS.len() <= 6, "{SMALL_LANE_TOOLS:?}");
+    assert!(MEDIUM_LANE_TOOLS.len() > SMALL_LANE_TOOLS.len());
+}

@@ -78,12 +78,33 @@ fn help_lists_every_top_level_subcommand() {
         "models",
         "session",
         "config",
+        "task",
         "version",
     ] {
         assert!(text.contains(command), "help omitted {command}: {text}");
     }
 }
 
+#[test]
+fn task_help_lists_durable_controls() {
+    let output = run(&["task", "--help"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--phase",
+        "--budget-turns",
+        "--budget-tokens",
+        "--task-id",
+        "--task-store",
+        "--json",
+    ] {
+        assert!(text.contains(flag), "task help omitted {flag}: {text}");
+    }
+}
 #[test]
 fn help_lists_global_extension_flag() {
     let output = run(&["--help"]);
@@ -350,7 +371,9 @@ fn models_list_reports_configured_state() {
 
 #[test]
 fn auth_reports_env_status() {
-    let output = run(&["auth"]);
+    // The per-provider env-var report is `pir auth status`'s job (it was
+    // `pir auth`'s until the empty-machine chooser took over the bare form).
+    let output = run(&["auth", "status"]);
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     for variable in [

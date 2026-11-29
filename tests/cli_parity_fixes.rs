@@ -885,3 +885,86 @@ fn git_dependency_install_warns_without_npm_and_runs_the_configured_command() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. C2: bare `pir auth` is a chooser on an empty machine
+// ---------------------------------------------------------------------------
+
+/// The 54-line per-provider report, which `pir auth status` now owns.
+const STATUS_LINE_FLOOR: usize = 40;
+/// The chooser's ceiling: it has to fit on one screen and be readable.
+const CHOOSER_LINE_CEILING: usize = 12;
+
+#[test]
+fn bare_auth_on_an_empty_machine_is_a_short_chooser() {
+    let agent = temp_dir("auth-chooser");
+    let cwd = temp_dir("auth-chooser-cwd");
+
+    let overview = run_pir(&cwd, &agent, &["auth"]);
+    assert!(overview.status.success(), "{overview:?}");
+    let text = stdout(&overview);
+    let lines = text.lines().count();
+    assert!(
+        lines <= CHOOSER_LINE_CEILING,
+        "a bare `pir auth` has to answer on one screen, got {lines} lines:\n{text}"
+    );
+    // Every option has to end in something runnable, or the chooser is a wall
+    // of prose.
+    assert!(text.contains("pir auth login anthropic"), "{text}");
+    assert!(text.contains("pir auth status"), "{text}");
+    assert!(text.contains("OPENAI_API_KEY"), "{text}");
+    // And it must not be the dump.
+    assert!(
+        !text.contains("OAuth providers (pir auth login <provider>):"),
+        "the per-provider dump belongs to `auth status`: {text}"
+    );
+
+    // `auth status` prints the dump unchanged — including on the same empty
+    // machine, where it is the explicit request rather than the default.
+    let status = run_pir(&cwd, &agent, &["auth", "status"]);
+    assert!(status.status.success(), "{status:?}");
+    let text = stdout(&status);
+    assert!(
+        text.lines().count() >= STATUS_LINE_FLOOR,
+        "`auth status` still prints every provider: {} lines",
+        text.lines().count()
+    );
+    assert!(
+        text.contains("OAuth providers (pir auth login <provider>):"),
+        "{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&agent);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn bare_auth_shows_the_report_once_anything_is_configured() {
+    // The chooser is for the empty state only. With a key in the environment
+    // the user has already chosen, and the report is what they want.
+    let agent = temp_dir("auth-configured");
+    let cwd = temp_dir("auth-configured-cwd");
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .current_dir(&cwd)
+        .env("PIR_AGENT_DIR", &agent)
+        .env("HOME", &agent)
+        .env("USERPROFILE", &agent)
+        .env_remove("PIR_TRUST_PROJECT")
+        .env_remove("PI_OFFLINE")
+        .env("OPENAI_API_KEY", "sk-parity-fixture")
+        .args(["auth"])
+        .output()
+        .expect("pir binary should start");
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout(&output);
+    assert!(
+        text.contains("OAuth providers (pir auth login <provider>):"),
+        "a configured machine gets the report: {text}"
+    );
+    assert!(
+        text.contains("openai: set (OPENAI_API_KEY)"),
+        "the configured provider is marked set: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&agent);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
