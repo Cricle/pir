@@ -16,7 +16,7 @@ name: CI
 # wall-clock numbers are meaningless on a shared runner.
 on:
   push:
-    branches: [master]
+    branches: [master, release-0.3.3]
     tags-ignore: ["v*"]
   pull_request:
     paths-ignore:
