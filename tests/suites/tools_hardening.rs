@@ -1311,8 +1311,10 @@ fn in_workspace_parent_components_are_accepted_and_escapes_still_refused() {
     std::fs::write(ws.join("src").join("main.rs"), "fn main(){}\n").expect("write fixture");
     std::fs::write(ws.join("dir").join("a.txt"), "A-DIR\n").expect("write fixture");
     std::fs::write(base.join("outside.txt"), "OUT\n").expect("write fixture");
-    let canonical =
-        |path: &std::path::Path| std::fs::canonicalize(path).expect("canonicalize fixture");
+    let canonical = |path: &std::path::Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|error| panic!("canonicalize fixture {}: {error}", path.display()))
+    };
 
     let main_rs = canonical(&ws.join("src").join("main.rs"));
     let dir_a = canonical(&ws.join("dir").join("a.txt"));
@@ -1330,8 +1332,6 @@ fn in_workspace_parent_components_are_accepted_and_escapes_still_refused() {
     let abs_sub2 = ws.join("sub2").join("..").join("dir").join("a.txt");
     let cases: Vec<(String, PathBuf)> = vec![
         ("src/../src/main.rs".to_owned(), main_rs.clone()),
-        // The native Windows spelling a model retypes from a listing.
-        (r"src\..\src\main.rs".to_owned(), main_rs.clone()),
         ("./src/../src/main.rs".to_owned(), main_rs.clone()),
         ("dir/sub/../a.txt".to_owned(), dir_a.clone()),
         ("dir/sub/../sub/../a.txt".to_owned(), dir_a.clone()),
@@ -1343,6 +1343,16 @@ fn in_workspace_parent_components_are_accepted_and_escapes_still_refused() {
         (abs_dot.to_string_lossy().into_owned(), main_rs.clone()),
         (abs_sub2.to_string_lossy().into_owned(), dir_a.clone()),
     ];
+    #[cfg(windows)]
+    let cases = {
+        let mut cases = cases;
+        cases.insert(
+            1,
+            // The native Windows spelling a model retypes from a listing.
+            (r"src\..\src\main.rs".to_owned(), main_rs.clone()),
+        );
+        cases
+    };
     for (requested, expected) in cases {
         let parts = workspace_path_parts(&ws, &requested)
             .unwrap_or_else(|error| panic!("'{requested}' must be accepted: {error}"));

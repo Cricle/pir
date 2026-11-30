@@ -488,10 +488,12 @@ async fn run_once(registry: &ProviderRegistry, model: Model, context: Arc<Contex
 
 ### Durable kernel
 
-`pir::durable` is the core durable conversation/task/document runtime (no cargo feature; not re-exported through
-`pir::sdk`). See [`durable-spec.md`](durable-spec.md) for the Rust quickstart (`JsonlStorage` + `Session`, forks,
-reopen and torn-line recovery) and for the two non-interchangeable `define_task` functions, the task phase
-sleep/commit model, and the host-timer wrapper — that page is the normative reference and is not restated here.
+`pir::durable` is the core durable conversation/task/document runtime behind the default-on `durable` cargo
+feature (part of `full`); it is not re-exported through `pir::sdk`. The `pir task` CLI uses the engine-side
+`TaskHost` adapter, while embedders may compose `Harness` directly. See [`durable-spec.md`](durable-spec.md) for
+the Rust quickstart (`JsonlStorage` + `Session`, forks, reopen and torn-line recovery) and for the two
+non-interchangeable `define_task` functions, the task phase sleep/commit model, and the host-timer wrapper — that
+page is the normative reference and is not restated here.
 
 ## Extending the agent
 

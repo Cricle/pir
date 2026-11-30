@@ -5,18 +5,18 @@
 //! Harness lifecycle needed to create, resume, and settle one task.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::agent::tool_execution::ToolRegistry;
 use crate::agent_session::{AgentSession, AgentSessionConfig};
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::{Model, StopReason, ThinkingLevel};
+use crate::ai::types::{AbortSignal, Model, StopReason, ThinkingLevel};
 use crate::coding_agent::tool_selection::ToolSelection;
 use crate::compaction::CompactionConfig;
 use crate::config::settings::PerformanceSettings;
 use crate::extensions::ExtensionHandle;
-use crate::session_manager::SessionManager;
+use crate::session_manager::{SessionManager, SessionWriterLock};
 
 use pir_durable::harness::harness::{Harness, HarnessError, HarnessOptions};
 use pir_durable::harness::scheduler::TaskScheduler;
@@ -53,7 +53,6 @@ pub struct TaskSessionSpec {
     pub extensions: Option<ExtensionHandle>,
     pub tool_selection: Option<ToolSelection>,
     pub transcript: Option<SessionTranscript>,
-    pub objective: Option<String>,
 }
 
 /// Optional producer for a phase's absolute continuation instant.
@@ -92,6 +91,8 @@ pub enum TaskHostError {
     MissingDefinition,
     #[error("task id is not valid: {0}")]
     InvalidTaskId(String),
+    #[error("durable task store is already in use: {0}")]
+    StoreInUse(PathBuf),
     #[error("engine phase failed: {0}")]
     Engine(String),
 }
@@ -122,18 +123,26 @@ impl PhaseRunner for EnginePhaseRunner {
     fn run_phase<'a>(
         &'a self,
         phase: &'a TaskPhase,
+        objective: &'a str,
         budget: &'a TaskBudget,
         checks: &'a [CheckSpec],
-        _context: Context,
+        context: Context,
     ) -> PhaseRunFuture<'a> {
         let phase = phase.clone();
+        let objective = objective.to_owned();
         let budget = *budget;
         let checks = checks.to_vec();
         let session = Arc::clone(&self.session);
         let pause = self.pause.clone();
         Box::pin(async move {
+            let context_signal = context.signal().cloned();
             let mut performance = session.performance.clone();
-            performance.max_total_tokens = (budget.max_tokens > 0).then_some(budget.max_tokens);
+            if budget.max_tokens > 0 {
+                performance.max_total_tokens = Some(match performance.max_total_tokens {
+                    Some(configured) if configured > 0 => configured.min(budget.max_tokens),
+                    _ => budget.max_tokens,
+                });
+            }
             let max_turns = if budget.max_turns == u64::MAX {
                 session.default_max_turns
             } else {
@@ -146,33 +155,76 @@ impl PhaseRunner for EnginePhaseRunner {
                 ),
                 None => None,
             };
-            let agent = AgentSession::new_arc(AgentSessionConfig {
-                provider_registry: Arc::clone(&session.provider_registry),
-                model: session.model.clone(),
-                api_key: session.api_key.clone(),
-                thinking: session.thinking,
-                tools: session.tools.clone(),
-                session: transcript,
-                compaction: session.compaction.clone(),
-                max_turns: max_turns.max(1),
-                performance,
-                system_prompt: session.system_prompt.clone(),
-                cwd: session.cwd.clone(),
-                event_stream: None,
-                extensions: session.extensions.clone(),
-                tool_selection: session.tool_selection.clone(),
-                phone_child: None,
+            let agent = if let Some(agent_dir) = session.agent_dir.as_ref() {
+                AgentSession::new_arc_with_agent_dir(
+                    AgentSessionConfig {
+                        provider_registry: Arc::clone(&session.provider_registry),
+                        model: session.model.clone(),
+                        api_key: session.api_key.clone(),
+                        thinking: session.thinking,
+                        tools: session.tools.clone(),
+                        session: transcript,
+                        compaction: session.compaction.clone(),
+                        max_turns: max_turns.max(1),
+                        performance,
+                        system_prompt: session.system_prompt.clone(),
+                        cwd: session.cwd.clone(),
+                        event_stream: None,
+                        extensions: session.extensions.clone(),
+                        tool_selection: session.tool_selection.clone(),
+                        phone_child: None,
+                    },
+                    agent_dir.clone(),
+                )
+            } else {
+                AgentSession::new_arc(AgentSessionConfig {
+                    provider_registry: Arc::clone(&session.provider_registry),
+                    model: session.model.clone(),
+                    api_key: session.api_key.clone(),
+                    thinking: session.thinking,
+                    tools: session.tools.clone(),
+                    session: transcript,
+                    compaction: session.compaction.clone(),
+                    max_turns: max_turns.max(1),
+                    performance,
+                    system_prompt: session.system_prompt.clone(),
+                    cwd: session.cwd.clone(),
+                    event_stream: None,
+                    extensions: session.extensions.clone(),
+                    tool_selection: session.tool_selection.clone(),
+                    phone_child: None,
+                })
+            };
+            let abort_watcher = context_signal.as_ref().map(|signal| {
+                let signal = Arc::clone(signal);
+                let agent = Arc::clone(&agent);
+                tokio::spawn(async move {
+                    signal.cancelled().await;
+                    agent.abort();
+                })
             });
             let prompt = format!(
                 "Objective: {}\n\nPhase `{}`:\n{}",
-                session.objective.as_deref().unwrap_or("durable task"),
-                phase.name,
-                phase.instruction
+                objective, phase.name, phase.instruction
             );
-            let message = agent
-                .prompt(&prompt, Arc::new(|_| {}))
-                .await
-                .map_err(|error| error.to_string())?;
+            let message = match agent.prompt(&prompt, Arc::new(|_| {})).await {
+                Ok(message) => message,
+                Err(error) => {
+                    if let Some(watcher) = abort_watcher {
+                        watcher.abort();
+                    }
+                    let diagnostics = agent.last_run_diagnostics();
+                    let turns = diagnostics
+                        .as_ref()
+                        .map(|value| value.total.turns as u64)
+                        .unwrap_or(0);
+                    let tokens = diagnostics
+                        .as_ref()
+                        .map(|value| value.total.usage.total_tokens)
+                        .unwrap_or(0);
+                    return Ok(PhaseOutcome::failed(turns, tokens, error.to_string()));
+                }
+            };
             let diagnostics = agent.last_run_diagnostics();
             let turns = diagnostics
                 .as_ref()
@@ -183,62 +235,188 @@ impl PhaseRunner for EnginePhaseRunner {
                 .map(|value| value.total.usage.total_tokens)
                 .unwrap_or(message.usage.total_tokens);
             let spend = PhaseSpend { turns, tokens };
-            if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if matches!(
+                message.stop_reason,
+                StopReason::Error | StopReason::Aborted | StopReason::Length
+            ) {
                 let note = message
                     .error_message
                     .clone()
                     .unwrap_or_else(|| format!("agent stopped with {}", message.stop_reason));
+                if let Some(watcher) = abort_watcher {
+                    watcher.abort();
+                }
                 return Ok(PhaseOutcome::failed(turns, tokens, note));
             }
             let mut outcome = PhaseOutcome::ran(turns, tokens);
+            let check_agent_dir = session
+                .agent_dir
+                .clone()
+                .unwrap_or_else(crate::coding_agent::context::agent_dir);
+            let session_cwd = session.cwd.clone();
             for check in &checks {
-                if let Err(note) = run_check(check) {
-                    outcome.status = pir_durable::harness::task_record::PhaseStatus::CheckFailed;
-                    outcome.note = Some(note);
-                    break;
+                if context_signal
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_aborted())
+                {
+                    return Ok(PhaseOutcome::failed(turns, tokens, "task phase aborted"));
+                }
+                let check_cwd = resolve_check_cwd(check, session_cwd.as_deref());
+                let check_abort = context_signal
+                    .as_ref()
+                    .map(|signal| signal.as_ref().clone());
+                match run_check(check, &check_agent_dir, &check_cwd, check_abort).await {
+                    Ok(()) => {}
+                    Err(CheckExecutionError::Aborted) => {
+                        if let Some(watcher) = &abort_watcher {
+                            watcher.abort();
+                        }
+                        return Ok(PhaseOutcome::failed(turns, tokens, "task phase aborted"));
+                    }
+                    Err(CheckExecutionError::Failed(note)) => {
+                        outcome.status =
+                            pir_durable::harness::task_record::PhaseStatus::CheckFailed;
+                        outcome.note = Some(note);
+                        break;
+                    }
+                    Err(CheckExecutionError::TimedOut(note)) => {
+                        if let Some(watcher) = &abort_watcher {
+                            watcher.abort();
+                        }
+                        return Ok(PhaseOutcome::failed(turns, tokens, note));
+                    }
                 }
             }
             if let Some(until) = pause.as_ref().and_then(|callback| callback(&phase, spend)) {
                 outcome = outcome.then_pause_until(until);
+            }
+            if let Some(watcher) = abort_watcher {
+                watcher.abort();
             }
             Ok(outcome)
         })
     }
 }
 
-fn run_check(check: &CheckSpec) -> Result<(), String> {
+fn resolve_check_cwd(check: &CheckSpec, session_cwd: Option<&Path>) -> PathBuf {
     let cwd = Path::new(&check.cwd);
-    let output = if cfg!(windows) {
-        Command::new("cmd")
-            .args(["/C", check.command.as_str()])
-            .current_dir(cwd)
-            .output()
+    if cwd.is_absolute() {
+        cwd.to_path_buf()
     } else {
-        Command::new("sh")
-            .args(["-c", check.command.as_str()])
-            .current_dir(cwd)
-            .output()
+        session_cwd
+            .map(|base| base.join(cwd))
+            .unwrap_or_else(|| cwd.to_path_buf())
     }
-    .map_err(|error| format!("check {:?} could not start: {error}", check.command))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    let detail = if detail.trim().is_empty() {
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    } else {
-        detail.into_owned()
-    };
-    Err(format!(
-        "check {:?} exited {:?}: {}",
-        check.command,
-        output.status.code(),
-        detail.trim()
-    ))
 }
 
-/// Owns a durable Harness and the runner installed in its catalogue.
+const TASK_CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+enum CheckExecutionError {
+    Aborted,
+    Failed(String),
+    TimedOut(String),
+}
+
+async fn run_check(
+    check: &CheckSpec,
+    agent_dir: &Path,
+    check_cwd: &Path,
+    external_abort: Option<AbortSignal>,
+) -> Result<(), CheckExecutionError> {
+    let abort = AbortSignal::new();
+    let external_watcher = external_abort.map(|external| {
+        let abort = abort.clone();
+        tokio::spawn(async move {
+            external.cancelled().await;
+            abort.abort();
+        })
+    });
+    let result = match tokio::time::timeout(
+        TASK_CHECK_TIMEOUT,
+        crate::agent_session::bash::run_shell_command(
+            &check.command,
+            check_cwd,
+            agent_dir,
+            Some(abort.clone()),
+            None,
+        ),
+    )
+    .await
+    {
+        Ok(result) => Some(result),
+        Err(_) => {
+            abort.abort();
+            None
+        }
+    };
+    if let Some(watcher) = external_watcher {
+        watcher.abort();
+    }
+    let Some(result) = result else {
+        return Err(CheckExecutionError::TimedOut(format!(
+            "check {:?} timed out",
+            check.command
+        )));
+    };
+    if result.cancelled {
+        return Err(CheckExecutionError::Aborted);
+    }
+    match result.exit_code {
+        Some(0) => Ok(()),
+        Some(code) => Err(CheckExecutionError::Failed(format!(
+            "check {:?} exited {code}: {}",
+            check.command,
+            result.output.trim()
+        ))),
+        None => Err(CheckExecutionError::Failed(format!(
+            "check {:?} did not complete: {}",
+            check.command,
+            result.output.trim()
+        ))),
+    }
+}
+
+/// A held exclusive claim on one durable task-store directory.
+pub struct TaskStoreLock {
+    store: PathBuf,
+    lock: Option<SessionWriterLock>,
+}
+
+impl TaskStoreLock {
+    /// Acquire the standard session-writer lock for a durable store, rejecting
+    /// a live owner rather than allowing two JSONL recovery/append writers.
+    pub fn acquire(store: &Path) -> Result<Self, TaskHostError> {
+        std::fs::create_dir_all(store).map_err(|error| {
+            TaskHostError::Engine(format!("create task store {}: {error}", store.display()))
+        })?;
+        let lock_path = store.join(".task.lock");
+        let lock = SessionWriterLock::acquire_at(lock_path.clone())
+            .ok_or(TaskHostError::StoreInUse(lock_path))?;
+        Ok(Self {
+            store: store.to_path_buf(),
+            lock: Some(lock),
+        })
+    }
+
+    /// Directory protected by this claim.
+    pub fn store(&self) -> &Path {
+        &self.store
+    }
+
+    /// Release the claim early; drop also releases it.
+    pub fn release(&mut self) {
+        self.lock.take();
+    }
+}
+
+impl Drop for TaskStoreLock {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub struct TaskHost {
+    store_lock: Mutex<Option<TaskStoreLock>>,
     harness: Harness,
     definition: Arc<dyn pir_durable::harness::task::ErasedTask>,
     config: TaskHostConfig,
@@ -247,14 +425,23 @@ pub struct TaskHost {
 
 impl TaskHost {
     pub async fn open(config: TaskHostConfig) -> Result<Self, TaskHostError> {
-        tokio::fs::create_dir_all(&config.store)
-            .await
-            .map_err(|error| {
-                TaskHostError::Engine(format!(
-                    "create task store {}: {error}",
-                    config.store.display()
-                ))
-            })?;
+        let store_lock = TaskStoreLock::acquire(&config.store)?;
+        Self::open_with_store_lock(config, store_lock).await
+    }
+
+    /// Open while retaining a store lock acquired before the host began any
+    /// session/transcript setup (the CLI uses this to serialize pointer writes).
+    pub async fn open_with_store_lock(
+        config: TaskHostConfig,
+        store_lock: TaskStoreLock,
+    ) -> Result<Self, TaskHostError> {
+        if store_lock.store() != config.store {
+            return Err(TaskHostError::Engine(format!(
+                "task store lock is for {}, not {}",
+                store_lock.store().display(),
+                config.store.display()
+            )));
+        }
         let storage: Arc<dyn Storage> = Arc::new(JsonlStorage::open(&config.store).await?);
         let runner = Arc::new(EnginePhaseRunner::new(
             config.session.clone(),
@@ -275,6 +462,7 @@ impl TaskHost {
         .await?;
         let definition = Arc::new(task).erased_shared();
         Ok(Self {
+            store_lock: Mutex::new(Some(store_lock)),
             harness,
             definition,
             config,
@@ -332,6 +520,10 @@ impl TaskHost {
 
     pub async fn close(&self) -> Result<(), TaskHostError> {
         self.harness.close().await?;
+        self.store_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         Ok(())
     }
 }

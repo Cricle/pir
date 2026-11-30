@@ -106,6 +106,37 @@ impl TaskSpec {
                 instruction: phase.instruction.clone(),
             });
         }
+        if let Some(phase) = self
+            .phases
+            .iter()
+            .find(|phase| phase.instruction.trim().is_empty())
+        {
+            return Err(TaskSpecError::EmptyPhaseInstruction {
+                name: phase.name.clone(),
+            });
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(phase) = self
+            .phases
+            .iter()
+            .find(|phase| !names.insert(phase.name.as_str()))
+        {
+            return Err(TaskSpecError::DuplicatePhaseName {
+                name: phase.name.clone(),
+            });
+        }
+        if let Some(check) = self
+            .checks
+            .iter()
+            .find(|check| check.command.trim().is_empty())
+        {
+            return Err(TaskSpecError::EmptyCheckCommand {
+                cwd: check.cwd.clone(),
+            });
+        }
+        if self.budget.max_turns == 0 {
+            return Err(TaskSpecError::ZeroTurnBudget);
+        }
         if self.phases.len() > TASK_RECORD_MAX_PHASES {
             return Err(TaskSpecError::TooManyPhases {
                 count: self.phases.len(),
@@ -175,10 +206,14 @@ impl TaskBudget {
         self.max_tokens > 0
     }
 
-    /// Whether anything is left to spend.
+    /// Whether the turn budget is exhausted.
+    ///
+    /// A zero token value is ambiguous here: it means either no token cap or a
+    /// fully spent cap. [`TaskCheckpoint::budget_is_exhausted`] combines the
+    /// remaining amount with the declared cap stored in the checkpoint.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
-        self.max_turns == 0 || (self.has_token_cap() && self.max_tokens == 0)
+        self.max_turns == 0
     }
 
     /// Subtract one phase's spend.
@@ -241,6 +276,23 @@ pub enum TaskSpecError {
         /// The offending phase's instruction, for the error message.
         instruction: String,
     },
+    /// A phase instruction is blank.
+    EmptyPhaseInstruction {
+        /// The phase name whose instruction was empty.
+        name: String,
+    },
+    /// A declared check command is blank and would otherwise trivially succeed.
+    EmptyCheckCommand {
+        /// The check's working directory, for diagnostics.
+        cwd: String,
+    },
+    /// Explicit zero turns cannot execute a phase; use `u64::MAX` for unlimited.
+    ZeroTurnBudget,
+    /// A phase name occurs more than once, so the ledger cannot distinguish it.
+    DuplicatePhaseName {
+        /// The duplicated scheduler-visible name.
+        name: String,
+    },
     /// More phases than [`TASK_RECORD_MAX_PHASES`].
     TooManyPhases {
         /// How many were declared.
@@ -256,6 +308,16 @@ impl std::fmt::Display for TaskSpecError {
                 f,
                 "a task phase needs a non-empty name (instruction: {instruction:?})"
             ),
+            Self::EmptyPhaseInstruction { name } => {
+                write!(f, "task phase {name:?} needs a non-empty instruction")
+            }
+            Self::EmptyCheckCommand { cwd } => {
+                write!(f, "a declared check command cannot be empty (cwd {cwd:?})")
+            }
+            Self::ZeroTurnBudget => write!(f, "a task turn budget must be positive"),
+            Self::DuplicatePhaseName { name } => {
+                write!(f, "a task repeats phase name {name:?}")
+            }
             Self::TooManyPhases { count } => write!(
                 f,
                 "a task declares {count} phases; the limit is {TASK_RECORD_MAX_PHASES}"
@@ -375,15 +437,16 @@ impl TaskStatus {
 ///
 /// This is the whole record's mutable half: objective, remaining budget, the
 /// attempt ledger, the lane name (as data), and the status. `input` keeps the
-/// declared [`TaskSpec`] so a resumed task can still dispatch a phase it has
-/// not reached.
+/// declared [`TaskSpec`] (including the original budget) so a resumed task can
+/// still dispatch a phase it has not reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskCheckpoint {
     /// The shape version this checkpoint was written at.
     pub version: i64,
     /// The task's objective, copied from the spec.
     pub objective: String,
-    /// The declared phases and checks, so a resume can dispatch them.
+    /// The declared phases, checks, and initial budget, so a resume can
+    /// dispatch its remaining work and retain the cap sentinels.
     pub spec: Value,
     /// What is LEFT of the task budget — never the original total. A restart
     /// that restored the total would hand back budget already spent (B2).
@@ -417,6 +480,10 @@ impl TaskCheckpoint {
                     .iter()
                     .map(|check| json!({ "command": check.command, "cwd": check.cwd }))
                     .collect::<Vec<_>>(),
+                "initialBudget": {
+                    "maxTurns": spec.budget.max_turns,
+                    "maxTokens": spec.budget.max_tokens,
+                },
             }),
             budget: spec.budget,
             attempts: Vec::new(),
@@ -480,6 +547,55 @@ impl TaskCheckpoint {
             .unwrap_or_default()
     }
 
+    /// Whether the remaining task budget is exhausted, using the original
+    /// token cap because zero remaining tokens is otherwise indistinguishable
+    /// from an uncapped task.
+    #[must_use]
+    pub fn budget_is_exhausted(&self) -> bool {
+        self.budget_is_exhausted_with(self.budget)
+    }
+
+    fn initial_budget(&self) -> TaskBudget {
+        let Some(budget) = self.spec.get("initialBudget") else {
+            // Legacy v1 checkpoints did not retain the original cap. The turn
+            // debit was reversible while a task was running: remaining turns
+            // plus recorded turns recovers the uncapped `u64::MAX` sentinel.
+            let spent = self.attempts.iter().fold(
+                TaskBudget {
+                    max_turns: 0,
+                    max_tokens: 0,
+                },
+                |spent, attempt| TaskBudget {
+                    max_turns: spent.max_turns.saturating_add(attempt.turns),
+                    max_tokens: spent.max_tokens.saturating_add(attempt.tokens),
+                },
+            );
+            return TaskBudget {
+                max_turns: self.budget.max_turns.saturating_add(spent.max_turns),
+                max_tokens: if self.budget.has_token_cap() {
+                    self.budget.max_tokens.saturating_add(spent.max_tokens)
+                } else {
+                    0
+                },
+            };
+        };
+        TaskBudget {
+            max_turns: budget
+                .get("maxTurns")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.budget.max_turns),
+            max_tokens: budget
+                .get("maxTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.budget.max_tokens),
+        }
+    }
+
+    fn budget_is_exhausted_with(&self, remaining: TaskBudget) -> bool {
+        remaining.max_turns == 0
+            || (self.initial_budget().has_token_cap() && remaining.max_tokens == 0)
+    }
+
     /// Record one phase result and debit the budget by what it spent.
     ///
     /// The debit happens here, in one place, so the host cannot forget it —
@@ -497,10 +613,17 @@ impl TaskCheckpoint {
             tokens: record.tokens,
         };
         let mut next = self.clone();
+        let initial_budget = self.initial_budget();
         next.budget = self.budget.debit(spent);
+        if initial_budget.max_turns == u64::MAX {
+            // Preserve the no-cap sentinel so every phase continues to use the
+            // host's configured per-phase default rather than a huge leftover.
+            next.budget.max_turns = u64::MAX;
+        }
         next.status = status_after(self, &record, next.budget);
+        let record_was_budget_marker = record.status == PhaseStatus::BudgetExhausted;
         next.attempts.push(record);
-        if next.status == TaskStatus::OutOfBudget {
+        if next.status == TaskStatus::OutOfBudget && !record_was_budget_marker {
             if let Some(blocked) = next.current_phase() {
                 next.attempts.push(PhaseRecord {
                     phase: blocked.name,
@@ -680,7 +803,7 @@ fn status_after(
                 .count();
             if done >= before.phases().len() {
                 TaskStatus::Verified
-            } else if after_budget.is_exhausted() {
+            } else if before.budget_is_exhausted_with(after_budget) {
                 // Ran, phases remain, and nothing is left to spend.
                 TaskStatus::OutOfBudget
             } else {
@@ -825,6 +948,7 @@ pub trait PhaseRunner: Send + Sync {
     fn run_phase<'a>(
         &'a self,
         phase: &'a TaskPhase,
+        objective: &'a str,
         budget: &'a TaskBudget,
         checks: &'a [CheckSpec],
         context: Context,
@@ -898,7 +1022,7 @@ fn record_phase_handler(runner: Option<std::sync::Arc<dyn PhaseRunner>>) -> Phas
                     commit_terminal(&runtime, checkpoint.status, context).await;
                     return;
                 };
-                if checkpoint.budget.is_exhausted() {
+                if checkpoint.budget_is_exhausted() {
                     let next = checkpoint.record_phase(PhaseRecord {
                         phase: phase.name.clone(),
                         status: PhaseStatus::BudgetExhausted,
@@ -921,9 +1045,26 @@ fn record_phase_handler(runner: Option<std::sync::Arc<dyn PhaseRunner>>) -> Phas
                     commit_checkpoint(&runtime, &next, context).await;
                     return;
                 };
-                let checks = checkpoint.checks();
+                // A declared check is task acceptance, not a per-phase gate:
+                // run it only after the final declared phase. Earlier phases
+                // must be able to implement the work that the check observes.
+                let is_final_phase = checkpoint
+                    .phases()
+                    .last()
+                    .is_some_and(|candidate| candidate.name == phase.name);
+                let checks = if is_final_phase {
+                    checkpoint.checks()
+                } else {
+                    Vec::new()
+                };
                 let outcome = match runner
-                    .run_phase(&phase, &checkpoint.budget, &checks, context.clone())
+                    .run_phase(
+                        &phase,
+                        &checkpoint.objective,
+                        &checkpoint.budget,
+                        &checks,
+                        context.clone(),
+                    )
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -1059,6 +1200,9 @@ pub struct TaskRecordView {
     pub status: TaskStatus,
     /// What is left of the budget.
     pub budget: TaskBudget,
+    /// The originally declared task budget; distinguishes an exhausted token
+    /// cap from the zero sentinel used for an uncapped task.
+    pub initial_budget: TaskBudget,
     /// The attempt ledger in completion order.
     pub attempts: Vec<PhaseRecord>,
     /// The lane name a host recorded, if any.
@@ -1095,11 +1239,13 @@ impl TaskRecordView {
             }
         };
         let checkpoint = TaskCheckpoint::from_value(&value)?;
+        let initial_budget = checkpoint.initial_budget();
         Ok(Self {
             id: record.id,
             objective: checkpoint.objective,
             status: checkpoint.status,
             budget: checkpoint.budget,
+            initial_budget,
             attempts: checkpoint.attempts,
             lane: checkpoint.lane,
         })

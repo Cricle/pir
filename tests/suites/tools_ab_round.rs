@@ -277,8 +277,9 @@ async fn advertised_spill_file_is_readable_through_read() {
         spill::is_registered_spill(std::path::Path::new(&path)),
         "the produced path is registered"
     );
+    let spill_path = std::path::Path::new(&path);
     assert!(
-        !root.join(&path).exists() && !path.starts_with(root.to_string_lossy().as_ref()),
+        spill_path.is_absolute() && !spill_path.starts_with(&root),
         "the spill file lives outside the workspace root: {path}"
     );
 

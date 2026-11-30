@@ -106,6 +106,60 @@ fn task_help_lists_durable_controls() {
     }
 }
 #[test]
+fn task_resume_rejects_a_new_objective() {
+    let output = run(&["task", "--task-id", "1", "ignored objective"]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains("cannot be used with '[OBJECTIVE]'"),
+        "expected clap to reject an objective on resume: {text}"
+    );
+}
+
+#[test]
+fn task_without_provider_fails_before_creating_task() {
+    let root = crate::common::unique_temp_path("task-cli-no-provider");
+    let agent_dir = root.join("agent");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&agent_dir).expect("create isolated agent dir");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pir"));
+    command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--budget-turns",
+            "1",
+            "--task-store",
+        ])
+        .arg(&store)
+        .args(["--check", "false"])
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PI_OFFLINE", "1");
+    for (_provider, keys) in pir::ai::auth::env_api_keys::all() {
+        for key in keys {
+            command.env_remove(key);
+        }
+    }
+    let output = command.output().expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "model resolution fails before JSON task summary"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no model available"));
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "durable log is not opened when model resolution fails"
+    );
+    assert!(
+        !store.join(".task.lock").exists(),
+        "store lock is released when model resolution fails"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn help_lists_global_extension_flag() {
     let output = run(&["--help"]);
     assert!(output.status.success());

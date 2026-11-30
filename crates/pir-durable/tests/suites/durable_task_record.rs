@@ -155,6 +155,7 @@ impl PhaseRunner for ScriptedRunner {
     fn run_phase<'a>(
         &'a self,
         _phase: &'a TaskPhase,
+        _objective: &'a str,
         budget: &'a TaskBudget,
         _checks: &'a [CheckSpec],
         _context: Context,
@@ -687,6 +688,89 @@ async fn an_exhausted_budget_refuses_the_next_phase() {
         settled.attempts.last().map(|attempt| attempt.status),
         Some(PhaseStatus::BudgetExhausted),
         "the refusal is in the ledger so D4 can count it"
+    );
+}
+
+#[test]
+fn uncapped_turn_budget_stays_uncapped_between_phases() {
+    let spec = TaskSpec::new(
+        "unlimited turns",
+        vec![
+            TaskPhase::new("first", "one"),
+            TaskPhase::new("second", "two"),
+        ],
+    );
+    let checkpoint = TaskCheckpoint::start(&spec).record_phase(PhaseRecord {
+        phase: "first".to_owned(),
+        status: PhaseStatus::Ran,
+        turns: 3,
+        tokens: 50,
+    });
+
+    assert_eq!(checkpoint.budget.max_turns, u64::MAX);
+    assert_eq!(checkpoint.status, TaskStatus::Running);
+}
+
+#[test]
+fn legacy_uncapped_turn_budget_recovers_from_the_attempt_ledger() {
+    let spec = TaskSpec::new(
+        "legacy unlimited turns",
+        vec![
+            TaskPhase::new("first", "one"),
+            TaskPhase::new("second", "two"),
+            TaskPhase::new("third", "three"),
+        ],
+    );
+    let mut checkpoint = TaskCheckpoint::start(&spec);
+    checkpoint
+        .spec
+        .as_object_mut()
+        .expect("checkpoint spec object")
+        .remove("initialBudget");
+    checkpoint.budget.max_turns = u64::MAX - 3;
+    checkpoint.attempts.push(PhaseRecord {
+        phase: "first".to_owned(),
+        status: PhaseStatus::Ran,
+        turns: 3,
+        tokens: 0,
+    });
+    let resumed = TaskCheckpoint::from_value(&checkpoint.to_value()).expect("legacy checkpoint");
+    let next = resumed.record_phase(PhaseRecord {
+        phase: "second".to_owned(),
+        status: PhaseStatus::Ran,
+        turns: 2,
+        tokens: 0,
+    });
+
+    assert_eq!(next.budget.max_turns, u64::MAX);
+    assert_eq!(next.status, TaskStatus::Running);
+}
+
+#[tokio::test]
+async fn an_exactly_spent_token_cap_refuses_the_next_phase() {
+    let spec = TaskSpec::new(
+        "exact token budget",
+        vec![
+            TaskPhase::new("first", "one"),
+            TaskPhase::new("second", "two"),
+        ],
+    )
+    .with_budget(TaskBudget {
+        max_turns: 20,
+        max_tokens: 100,
+    });
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 100)]));
+    let world = World::open(TempDir::new("exact-token-budget"), Some(runner.clone())).await;
+    let id = world.create(&spec).await;
+    let settled = world.run_to_terminal(id).await;
+
+    assert_eq!(runner.calls(), 1, "phase 2 must not exceed the token cap");
+    assert_eq!(settled.status, TaskStatus::OutOfBudget);
+    assert_eq!(settled.budget.max_tokens, 0);
+    assert_eq!(settled.initial_budget.max_tokens, 100);
+    assert_eq!(
+        settled.attempts.last().map(|attempt| attempt.status),
+        Some(PhaseStatus::BudgetExhausted)
     );
 }
 

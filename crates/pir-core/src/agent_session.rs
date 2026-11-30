@@ -48,7 +48,7 @@ pub type EventHandler = agent_loop::EventHandler;
 // delivery / follow-up channel this module installs on an `AgentSession` and
 // owns its own instance for the one-shot host (`PrintBackground`).
 pub mod background;
-mod bash;
+pub(crate) mod bash;
 mod build;
 mod cache_warm;
 mod compact;

@@ -1,0 +1,542 @@
+//! Engine-side durable task host integration.
+//!
+//! These tests reuse the public provider/session types rather than rebuilding a
+//! scheduler fixture: the scheduler's own B1-B4 invariants live in
+//! `pir-durable/tests`, while this target verifies the `pir-core` adapter.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::common::unique_temp_path;
+
+use pir::agent::tool_execution::ToolRegistry;
+use pir::ai::auth::ApiKeyAuth;
+use pir::ai::event_stream::AssistantMessageEventStream;
+use pir::ai::provider::Provider;
+use pir::ai::provider::ProviderRegistry;
+use pir::ai::types::{
+    AbortSignal, AssistantMessage, ContentBlock, Context, ErrorReason, Message, Model, ModelCost,
+    ModelCostRates, StopReason, StreamOptions, TerminalReason, TextContent, ThinkingLevel, Usage,
+};
+use pir::coding_agent::task::{
+    PausePolicy, SessionTranscript, TaskHost, TaskHostConfig, TaskSessionSpec,
+};
+use pir::compaction::CompactionConfig;
+use pir::config::settings::PerformanceSettings;
+use pir::durable::harness::task_record::{
+    CheckSpec, PhaseOutcome, PhaseStatus, TaskBudget, TaskPhase, TaskSpec, TaskStatus,
+};
+use pir::session_manager::SessionManager;
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let path = unique_temp_path("task-host");
+        std::fs::create_dir_all(&path).expect("create task test root");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn model() -> Model {
+    Model {
+        id: "task-model".into(),
+        name: "Task model".into(),
+        api: "fake-api".into(),
+        provider: "task-provider".into(),
+        base_url: "http://localhost".into(),
+        reasoning: false,
+        thinking_level_map: None,
+        input: vec!["text".into()],
+        cost: ModelCost {
+            rates: ModelCostRates {
+                input: 0.0,
+                output: 0.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+            },
+            tiers: Vec::new(),
+        },
+        context_window: 32_000,
+        max_tokens: 256,
+        sampling_params: None,
+        headers: None,
+        thinking_token_budget_field: None,
+        input_limits: None,
+        prompt_cache: None,
+        sampling_params_by_thinking_level: None,
+        model_type: None,
+        compat: None,
+    }
+}
+
+struct StopProvider {
+    model: Model,
+    calls: Arc<AtomicUsize>,
+    requests: Arc<std::sync::Mutex<Vec<Context>>>,
+    started: Arc<tokio::sync::Notify>,
+    wait_for_abort: bool,
+    error: bool,
+}
+
+impl Provider for StopProvider {
+    #[allow(clippy::misnamed_getters)]
+    fn id(&self) -> &str {
+        &self.model.provider
+    }
+
+    fn name(&self) -> &str {
+        "task integration provider"
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        vec![ApiKeyAuth::new(
+            "task test key",
+            vec!["TASK_TEST_KEY".into()],
+        )]
+    }
+
+    fn stream(
+        &self,
+        _model: &Model,
+        context: Context,
+        options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(context);
+        self.started.notify_one();
+        if self.wait_for_abort {
+            let stream = AssistantMessageEventStream::new();
+            let producer = stream.clone();
+            let signal = options.signal.expect("task prompt passes an abort signal");
+            tokio::spawn(async move {
+                signal.cancelled().await;
+                producer.push(AssistantMessageEventStream::error_event(
+                    ErrorReason::Aborted,
+                    AssistantMessage {
+                        api: "fake-api".into(),
+                        provider: "task-provider".into(),
+                        model: "task-model".into(),
+                        stop_reason: StopReason::Aborted,
+                        error_message: Some("synthetic cancellation".into()),
+                        ..AssistantMessage::default()
+                    },
+                ));
+            });
+            return stream;
+        }
+        let message = AssistantMessage {
+            api: "fake-api".into(),
+            provider: "task-provider".into(),
+            model: "task-model".into(),
+            content: if self.error {
+                Vec::new()
+            } else {
+                vec![ContentBlock::Text(TextContent {
+                    text: "phase complete".into(),
+                    text_signature: None,
+                })]
+            },
+            stop_reason: if self.error {
+                StopReason::Error
+            } else {
+                StopReason::Stop
+            },
+            error_message: self.error.then(|| "synthetic provider failure".into()),
+            usage: Usage {
+                input: 30,
+                output: 10,
+                total_tokens: 40,
+                ..Usage::default()
+            },
+            timestamp: 1,
+            ..AssistantMessage::default()
+        };
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            message,
+        ));
+        stream
+    }
+}
+
+fn session_spec(
+    registry: ProviderRegistry,
+    transcript: Option<SessionTranscript>,
+    agent_dir: Option<PathBuf>,
+) -> TaskSessionSpec {
+    TaskSessionSpec {
+        provider_registry: Arc::new(registry),
+        model: model(),
+        api_key: Some("task-test-key".into()),
+        thinking: ThinkingLevel::Off,
+        tools: ToolRegistry::new(),
+        compaction: None::<CompactionConfig>,
+        performance: PerformanceSettings::default(),
+        default_max_turns: 4,
+        system_prompt: None,
+        cwd: Some(std::env::temp_dir()),
+        agent_dir,
+        extensions: None,
+        tool_selection: None,
+        transcript,
+    }
+}
+
+async fn host(
+    root: &std::path::Path,
+    error: bool,
+    pause: Option<PausePolicy>,
+) -> (
+    TaskHost,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<Context>>>,
+    Arc<tokio::sync::Notify>,
+    PathBuf,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(StopProvider {
+        model: model(),
+        calls: Arc::clone(&calls),
+        requests: Arc::clone(&requests),
+        started: Arc::clone(&started),
+        wait_for_abort: false,
+        error,
+    }));
+    let mut transcript_manager =
+        SessionManager::create(&std::env::temp_dir().to_string_lossy(), root)
+            .expect("create test transcript");
+    transcript_manager
+        .append_custom_entry("task-test", Some(serde_json::json!({"created": true})))
+        .expect("materialize test transcript");
+    let transcript_path = transcript_manager
+        .session_file()
+        .expect("persistent session file")
+        .to_path_buf();
+    drop(transcript_manager);
+    let agent_dir = root.join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("create isolated agent dir");
+    let session = session_spec(
+        registry,
+        Some(SessionTranscript {
+            path: transcript_path.clone(),
+            dir: root.to_path_buf(),
+        }),
+        Some(agent_dir),
+    );
+    let host = TaskHost::open(TaskHostConfig {
+        store: root.join("durable"),
+        session,
+        lane: Some("medium".into()),
+        lane_reason: Some("integration test".into()),
+        now: None,
+        timers: None,
+        pause,
+    })
+    .await
+    .expect("open task host");
+    (host, calls, requests, started, transcript_path)
+}
+
+fn spec(checks: Vec<CheckSpec>) -> TaskSpec {
+    TaskSpec::new(
+        "integration objective",
+        vec![
+            TaskPhase::new("first", "do the first phase"),
+            TaskPhase::new("second", "do the second phase"),
+        ],
+    )
+    .with_budget(TaskBudget {
+        max_turns: 8,
+        max_tokens: 1_000,
+    })
+    .with_checks(checks)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_runs_two_phases_and_debits_one_budget() {
+    let root = TestRoot::new();
+    let (host, calls, requests, _started, _transcript) = host(root.path(), false, None).await;
+    let outcome = host.run_task(spec(Vec::new())).await.expect("run task");
+    assert_eq!(outcome.view.status, TaskStatus::Verified);
+    assert_eq!(outcome.view.attempts.len(), 2);
+    assert_eq!(outcome.view.budget.max_turns, 6);
+    assert_eq!(outcome.view.budget.max_tokens, 920);
+    assert_eq!(outcome.view.lane.as_deref(), Some("medium"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let requests = requests.lock().expect("provider requests").clone();
+    assert_eq!(requests.len(), 2);
+    for (request, phase) in requests.iter().zip(["first", "second"]) {
+        assert!(
+            request.messages.iter().any(|message| matches!(
+                message,
+                Message::User(user) if user.content.iter().any(|block| matches!(
+                    block,
+                    ContentBlock::Text(text)
+                        if text.text.contains("Objective: integration objective")
+                            && text.text.contains(&format!("Phase `{phase}`"))
+                ))
+            )),
+            "phase {phase} must receive its checkpoint objective"
+        );
+    }
+    assert!(
+        requests[1].messages.iter().any(|message| matches!(
+            message,
+            Message::Assistant(assistant) if assistant.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Text(text) if text.text == "phase complete"
+            ))
+        )),
+        "phase two must see phase one's committed transcript"
+    );
+    host.close().await.expect("close host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_rejects_duplicate_phase_names() {
+    let root = TestRoot::new();
+    let (host, _, _, _, _) = host(root.path(), false, None).await;
+    let error = match host
+        .run_task(TaskSpec::new(
+            "duplicate objective",
+            vec![
+                TaskPhase::new("same", "first"),
+                TaskPhase::new("same", "second"),
+            ],
+        ))
+        .await
+    {
+        Ok(_) => panic!("duplicate phase names must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("repeats phase name"));
+    host.close().await.expect("close host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_records_provider_error_as_failed() {
+    let root = TestRoot::new();
+    let (host, calls, _requests, _started, _transcript) = host(root.path(), true, None).await;
+    let outcome = host.run_task(spec(Vec::new())).await.expect("settled task");
+    assert_eq!(outcome.view.status, TaskStatus::Failed);
+    assert_eq!(outcome.view.attempts[0].status, PhaseStatus::Failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    host.close().await.expect("close host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_enforces_a_declared_check_after_the_phase() {
+    let root = TestRoot::new();
+    let (host, calls, _requests, _started, _transcript) = host(root.path(), false, None).await;
+    let outcome = host
+        .run_task(spec(vec![CheckSpec::new("exit 7", ".")]))
+        .await
+        .expect("settled task");
+    assert_eq!(outcome.view.status, TaskStatus::Unverified);
+    assert_eq!(outcome.view.attempts.len(), 2);
+    assert_eq!(outcome.view.attempts[0].status, PhaseStatus::Ran);
+    assert_eq!(outcome.view.attempts[1].status, PhaseStatus::CheckFailed);
+    assert!(outcome.view.attempts[1].phase.contains("second"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    host.close().await.expect("close host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_reopens_completed_record_without_rerunning_phases() {
+    let root = TestRoot::new();
+    let store = root.path().join("durable");
+    let (host, _, _requests, _started, transcript) = host(root.path(), false, None).await;
+    let outcome = host.run_task(spec(Vec::new())).await.expect("run task");
+    let id = outcome.id;
+    host.close().await.expect("close first host");
+
+    let reopened_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(StopProvider {
+        model: model(),
+        calls: Arc::clone(&reopened_calls),
+        requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        started: Arc::new(tokio::sync::Notify::new()),
+        wait_for_abort: false,
+        error: false,
+    }));
+    let reopened = TaskHost::open(TaskHostConfig {
+        store,
+        session: session_spec(
+            registry,
+            Some(SessionTranscript {
+                path: transcript,
+                dir: root.path().to_path_buf(),
+            }),
+            Some(root.path().join("agent")),
+        ),
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await
+    .expect("reopen task host");
+    let record = reopened.resume_task(id).await.expect("resume task");
+    assert_eq!(record.id, id);
+    assert_eq!(record.view.status, TaskStatus::Verified);
+    assert_eq!(record.view.attempts.len(), 2);
+    assert_eq!(reopened_calls.load(Ordering::SeqCst), 0);
+    reopened.close().await.expect("close reopened host");
+}
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_cancels_in_flight_phase_from_context() {
+    let root = TestRoot::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(StopProvider {
+        model: model(),
+        calls: Arc::clone(&calls),
+        requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        started: Arc::clone(&started),
+        wait_for_abort: true,
+        error: false,
+    }));
+    let host = TaskHost::open(TaskHostConfig {
+        store: root.path().join("durable"),
+        session: session_spec(registry, None, None),
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await
+    .expect("open task host");
+    let runner = host.phase_runner();
+    let context = pir::durable::Context::with_signal(AbortSignal::new());
+    let signal = Arc::clone(context.signal().expect("context signal"));
+    let phase = TaskPhase::new("running", "wait for cancellation");
+    let budget = TaskBudget {
+        max_turns: 2,
+        max_tokens: 100,
+    };
+    let run = tokio::spawn(async move {
+        runner
+            .run_phase(&phase, "cancel objective", &budget, &[], context)
+            .await
+    });
+    started.notified().await;
+    signal.abort();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("cancellation must settle the phase")
+        .expect("phase task join")
+        .expect("runner returns a phase outcome");
+    assert_eq!(result.status, PhaseStatus::Failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    host.close().await.expect("close task host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_store_lock_releases_on_close() {
+    let root = TestRoot::new();
+    let (host, _, _, _, _) = host(root.path(), false, None).await;
+    let second = TaskHost::open(TaskHostConfig {
+        store: root.path().join("durable"),
+        session: session_spec(ProviderRegistry::default(), None, None),
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await;
+    assert!(matches!(second, Err(error) if error.to_string().contains("already in use")));
+    host.close().await.expect("close first host");
+    let reopened = TaskHost::open(TaskHostConfig {
+        store: root.path().join("durable"),
+        session: session_spec(ProviderRegistry::default(), None, None),
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await
+    .expect("store lock releases on close");
+    reopened.close().await.expect("close reopened host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_phase_observes_an_already_aborted_context() {
+    let root = TestRoot::new();
+    let (host, calls, _, _, _) = host(root.path(), false, None).await;
+    let signal = AbortSignal::new();
+    signal.abort();
+    let outcome = host
+        .phase_runner()
+        .run_phase(
+            &TaskPhase::new("cancel", "cancelled phase"),
+            "cancel objective",
+            &TaskBudget {
+                max_turns: 2,
+                max_tokens: 100,
+            },
+            &[],
+            pir::durable::Context::with_signal(signal),
+        )
+        .await
+        .expect("cancelled phase returns a failure outcome");
+    assert_eq!(outcome.status, PhaseStatus::Failed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    host.close().await.expect("close host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn engine_phase_runner_applies_host_pause_policy() {
+    let root = TestRoot::new();
+    let expected_until = 1_700_000_000_000;
+    let pause: PausePolicy =
+        Arc::new(move |phase, _spend| (phase.name == "first").then_some(expected_until));
+    let (host, calls, _requests, _, _) = host(root.path(), false, Some(pause)).await;
+    let runner = host.phase_runner();
+    let phase = TaskPhase::new("first", "pause after this");
+    let budget = TaskBudget {
+        max_turns: 2,
+        max_tokens: 100,
+    };
+    let outcome: PhaseOutcome = runner
+        .run_phase(
+            &phase,
+            "pause objective",
+            &budget,
+            &[],
+            pir::durable::Context::background(),
+        )
+        .await
+        .expect("phase runs");
+    assert_eq!(outcome.pause_until, Some(expected_until));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    host.close().await.expect("close host");
+}

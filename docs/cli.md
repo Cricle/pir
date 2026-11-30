@@ -18,6 +18,7 @@ pir -p "<prompt>"            # --print shorthand; `-p a -p b` runs a then b
 |---|---|
 | `interactive` | The interactive TUI agent, spelled explicitly. `pir` with no subcommand enters the same mode when stdin/stdout is a TTY; the subcommand exists for callers that cannot rely on that inference. Requires the `tui` feature |
 | `print` | Non-interactive run. Positional prompts each run as their own turn; `@file` is read as a file reference; stdin is read when the prompt is omitted or `-`. `--mode json` switches to the JSONL event stream. |
+| `task` | Durable multi-phase task: `pir task <OBJECTIVE>`, repeat `--phase NAME=INSTRUCTION`, set task-wide `--budget-turns`/`--budget-tokens`, repeat `--check`, select `--task-store`, resume with `--task-id`, and emit a JSON summary with `--json`. Requires `durable` and `session` (included in `full`). Declared checks run after the final phase, in order and fail-fast; this is distinct from the regular-session D1 mode-plugin gate. An unlimited remaining budget is printed as `unlimited` in text and `null` in JSON. TaskHost uses the Rust core tools; it does not load JS extensions/MCP or apply custom `--extension`/`--skill` paths. See [durable-spec.md](durable-spec.md). |
 | `rpc` | JSON Lines RPC over stdin/stdout ([rpc.md](rpc.md)) |
 | `server` | Remote session server. Requires `PIR_SERVER_AUTH_TOKEN`; `--unix <path>` binds a Unix socket; `--allow-unauthenticated` is a local-dev escape hatch only ([security.md](security.md)) |
 | `client` | Connect to a remote server and print its session count |

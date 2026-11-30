@@ -18,6 +18,12 @@ pir module         crates/pir-durable/src/
 harness beside** `agent_loop`/`agent_session`, never the engine under them (see `../RESULTS.md`); do not stack the
 two turn drivers on one conversation.
 
+The `pir task` host keeps the lifecycles separate: the durable Harness stores
+task/checkpoint state in its own conversation/store, while each phase uses a
+bounded `AgentSession` over the task's transcript path. It does not run an
+AgentSession loop inside a durable conversation or make the durable crate
+depend on the engine.
+
 ## Rust quickstart (developer usage)
 
 `pir::durable` is the re-export of the **`pir-durable`** crate. It is on by
@@ -26,8 +32,9 @@ re-exports it as `pub use pir_durable as durable;`, so `use pir::durable::…`
 works exactly as before. A slim embed can drop it with
 `--no-default-features` (without `durable`) and skip its 56k lines; the crate
 itself depends only on `pir-ai-types`/`pir-telemetry`, never on the engine.
-Upstream `@earendil-works/pi-durable` is likewise a library; there is no CLI
-command on either side. A runnable external-crate example is
+Upstream `@earendil-works/pi-durable` is a library. pir adds a Rust CLI host,
+`pir task`, which creates and resumes durable multi-phase records; the JS
+extension shim still does not expose a runnable `Harness`. A runnable external-crate example is
 `.play/lanes/lane-sdk-dev/apps/durable-probe/` (JSONL open, root + entries, fork, reopen, torn-line recovery,
 document migration/checkpoint). The in-tree `examples/dev_durable_timers.rs` is the minimal host-timer example
 below (`cargo run --example dev_durable_timers --no-default-features`); `examples/dev_durable_reports.rs`

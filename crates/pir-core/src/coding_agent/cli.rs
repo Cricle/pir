@@ -1122,7 +1122,11 @@ pub enum Command {
     #[cfg(all(feature = "durable", feature = "session"))]
     Task {
         /// Task objective; omitted only when resuming with --task-id
-        #[arg(value_name = "OBJECTIVE", required_unless_present = "task_id")]
+        #[arg(
+            value_name = "OBJECTIVE",
+            required_unless_present = "task_id",
+            conflicts_with = "task_id"
+        )]
         objective: Option<String>,
         /// Ordered task phase, as NAME=INSTRUCTION (repeatable)
         #[arg(long = "phase", value_name = "NAME=INSTRUCTION")]

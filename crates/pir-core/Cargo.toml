@@ -95,13 +95,13 @@ brotli = { version = "9", optional = true }
 zstd = { version = "0.13", optional = true }
 cm-memory = { version = "0.3.1", default-features = false, optional = true }
 rsa = { version = "0.9", features = ["sha2"], optional = true }
-unicode-segmentation = "1.13"
+# The edit-preview and read-path normalization helpers use this only when their
+# corresponding tool/UI feature is compiled.
+unicode-normalization = { version = "0.1", optional = true }
 # The edit-preview diff engine. Only `coding_agent/tools/edit.rs` uses it, and
-# that module is compiled for `tool-edit` / `ui-support` only, so the crate is
-# optional and those two features pull it in.
+# that module is compiled for `tool-edit` / `ui-support` only.
 similar = { version = "2", optional = true }
 memchr = "2"
-unicode-normalization = "0.1"
 # Embedded QuickJS. `parallel` swaps rquickjs's `Lrc` for `Arc`, which is what
 # makes a `Runtime`/`Context` (and the session that owns them) `Send`: the
 # `python`/`context-mode` tools hold a session across an await inside the
@@ -232,10 +232,10 @@ jobs = []
 # `write` tools snapshot a file before every mutation, so gating the module
 # would fork their undo behavior. This feature removes the argv surface only.
 checkpoint-cli = []
-tool-read = []
+tool-read = ["dep:unicode-normalization"]
 tool-bash = []
 tool-powershell = []
-tool-edit = ["dep:similar"]
+tool-edit = ["dep:similar", "dep:unicode-normalization"]
 tool-write = []
 tool-ls = []
 tool-background = []
@@ -287,7 +287,7 @@ extensions = [
 brush = ["dep:brush-core", "dep:brush-builtins"]
 # UI support: the edit-preview engine (`compute_edits_diff`) + confinement
 # helpers a front end renders without registering the edit tool itself.
-ui-support = ["dep:similar"]
+ui-support = ["dep:similar", "dep:unicode-normalization"]
 context-mode = ["extensions", "dep:rusqlite", "dep:pir-builtin-context-mode", "pir-builtins/context-mode"]
 mcp = ["dep:rmcp", "extensions", "dep:pir-builtin-mcp", "pir-builtins/mcp"]
 mcp-sd = ["mcp", "dep:ignore"]

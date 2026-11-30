@@ -2335,7 +2335,7 @@ pub fn write_json_line_for_test<W: std::io::Write>(
 const LOCK_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug)]
-struct SessionWriterLock {
+pub(crate) struct SessionWriterLock {
     path: PathBuf,
     token: String,
     /// When this owner last read the lock file back ([`Self::still_owned`]).
@@ -2354,7 +2354,7 @@ impl SessionWriterLock {
     /// Acquire the lock at `lock_path`. `create_new` makes acquisition
     /// atomic; a live lock yields `None`, a stale one is reclaimed and
     /// retried.
-    fn acquire_at(lock_path: PathBuf) -> Option<Self> {
+    pub(crate) fn acquire_at(lock_path: PathBuf) -> Option<Self> {
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent).ok()?;
         }

@@ -1444,6 +1444,7 @@ pub(super) async fn run() -> Result<()> {
                 json,
                 &cli,
                 &config,
+                &settings_manager,
             )
             .await
         }
