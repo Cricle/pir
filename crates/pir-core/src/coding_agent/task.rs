@@ -48,11 +48,14 @@ pub struct TaskSessionSpec {
     pub performance: PerformanceSettings,
     pub default_max_turns: usize,
     pub system_prompt: Option<String>,
+    pub append_system_prompt: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub agent_dir: Option<PathBuf>,
     pub extensions: Option<ExtensionHandle>,
     pub tool_selection: Option<ToolSelection>,
     pub transcript: Option<SessionTranscript>,
+    pub skills: Vec<crate::skills::SkillInfo>,
+    pub prompt_templates: Vec<crate::coding_agent::prompt_templates::PromptTemplate>,
 }
 
 /// Optional producer for a phase's absolute continuation instant.
@@ -195,6 +198,19 @@ impl PhaseRunner for EnginePhaseRunner {
                     phone_child: None,
                 })
             };
+            if !session.skills.is_empty() || !session.prompt_templates.is_empty() {
+                agent
+                    .set_prompt_resources(session.skills.clone(), session.prompt_templates.clone());
+            }
+            if !session.append_system_prompt.is_empty() {
+                agent.apply_prompt_overrides(None, session.append_system_prompt.clone());
+            }
+            // The runtime is shared by every phase: this phase's host may tear
+            // down its native plugins/MCP manager, but must not stop the JS
+            // actor that later phases still use.
+            if let Some(host) = agent.plugin_host() {
+                host.mark_js_shared();
+            }
             let abort_watcher = context_signal.as_ref().map(|signal| {
                 let signal = Arc::clone(signal);
                 let agent = Arc::clone(&agent);
@@ -210,9 +226,6 @@ impl PhaseRunner for EnginePhaseRunner {
             let message = match agent.prompt(&prompt, Arc::new(|_| {})).await {
                 Ok(message) => message,
                 Err(error) => {
-                    if let Some(watcher) = abort_watcher {
-                        watcher.abort();
-                    }
                     let diagnostics = agent.last_run_diagnostics();
                     let turns = diagnostics
                         .as_ref()
@@ -222,7 +235,12 @@ impl PhaseRunner for EnginePhaseRunner {
                         .as_ref()
                         .map(|value| value.total.usage.total_tokens)
                         .unwrap_or(0);
-                    return Ok(PhaseOutcome::failed(turns, tokens, error.to_string()));
+                    return settle_phase(
+                        &agent,
+                        abort_watcher,
+                        PhaseOutcome::failed(turns, tokens, error.to_string()),
+                    )
+                    .await;
                 }
             };
             let diagnostics = agent.last_run_diagnostics();
@@ -243,10 +261,12 @@ impl PhaseRunner for EnginePhaseRunner {
                     .error_message
                     .clone()
                     .unwrap_or_else(|| format!("agent stopped with {}", message.stop_reason));
-                if let Some(watcher) = abort_watcher {
-                    watcher.abort();
-                }
-                return Ok(PhaseOutcome::failed(turns, tokens, note));
+                return settle_phase(
+                    &agent,
+                    abort_watcher,
+                    PhaseOutcome::failed(turns, tokens, note),
+                )
+                .await;
             }
             let mut outcome = PhaseOutcome::ran(turns, tokens);
             let check_agent_dir = session
@@ -259,7 +279,12 @@ impl PhaseRunner for EnginePhaseRunner {
                     .as_ref()
                     .is_some_and(|signal| signal.is_aborted())
                 {
-                    return Ok(PhaseOutcome::failed(turns, tokens, "task phase aborted"));
+                    return settle_phase(
+                        &agent,
+                        abort_watcher,
+                        PhaseOutcome::failed(turns, tokens, "task phase aborted"),
+                    )
+                    .await;
                 }
                 let check_cwd = resolve_check_cwd(check, session_cwd.as_deref());
                 let check_abort = context_signal
@@ -268,10 +293,12 @@ impl PhaseRunner for EnginePhaseRunner {
                 match run_check(check, &check_agent_dir, &check_cwd, check_abort).await {
                     Ok(()) => {}
                     Err(CheckExecutionError::Aborted) => {
-                        if let Some(watcher) = &abort_watcher {
-                            watcher.abort();
-                        }
-                        return Ok(PhaseOutcome::failed(turns, tokens, "task phase aborted"));
+                        return settle_phase(
+                            &agent,
+                            abort_watcher,
+                            PhaseOutcome::failed(turns, tokens, "task phase aborted"),
+                        )
+                        .await;
                     }
                     Err(CheckExecutionError::Failed(note)) => {
                         outcome.status =
@@ -280,22 +307,37 @@ impl PhaseRunner for EnginePhaseRunner {
                         break;
                     }
                     Err(CheckExecutionError::TimedOut(note)) => {
-                        if let Some(watcher) = &abort_watcher {
-                            watcher.abort();
-                        }
-                        return Ok(PhaseOutcome::failed(turns, tokens, note));
+                        return settle_phase(
+                            &agent,
+                            abort_watcher,
+                            PhaseOutcome::failed(turns, tokens, note),
+                        )
+                        .await;
                     }
                 }
             }
             if let Some(until) = pause.as_ref().and_then(|callback| callback(&phase, spend)) {
                 outcome = outcome.then_pause_until(until);
             }
-            if let Some(watcher) = abort_watcher {
-                watcher.abort();
-            }
-            Ok(outcome)
+            settle_phase(&agent, abort_watcher, outcome).await
         })
     }
+}
+
+/// End one phase's session: stop the abort watcher, then run the plugin
+/// host's native `session_shutdown`/MCP teardown. The JS actor stays alive
+/// (`mark_js_shared`), so later phases reuse the same runtime and
+/// `TaskHost::close` performs the single real shutdown.
+async fn settle_phase(
+    agent: &AgentSession,
+    abort_watcher: Option<tokio::task::JoinHandle<()>>,
+    outcome: PhaseOutcome,
+) -> Result<PhaseOutcome, String> {
+    if let Some(watcher) = abort_watcher {
+        watcher.abort();
+    }
+    agent.shutdown().await;
+    Ok(outcome)
 }
 
 fn resolve_check_cwd(check: &CheckSpec, session_cwd: Option<&Path>) -> PathBuf {
@@ -415,6 +457,29 @@ impl Drop for TaskStoreLock {
     }
 }
 
+/// Advisory lane metadata for a task, computed with the same pure sizer the
+/// mode plugin uses. This records a label; it does not select a mode lane or
+/// enable D1/D4.
+#[cfg(feature = "subagent")]
+pub fn advisory_lane(objective: &str, phases: &[TaskPhase]) -> Option<(String, String)> {
+    let prompt = format!(
+        "{objective}\n{}",
+        phases
+            .iter()
+            .map(|phase| phase.instruction.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let size =
+        crate::plugins::builtin::mode::size_task(&crate::plugins::builtin::mode::TaskInputs {
+            named_files: Vec::new(),
+            touched_modules: 0,
+            prompt_shape: crate::plugins::builtin::mode::PromptShape::from_prompt(&prompt),
+            failed_attempts: None,
+        });
+    Some((size.label().to_owned(), size.reason().to_owned()))
+}
+
 pub struct TaskHost {
     store_lock: Mutex<Option<TaskStoreLock>>,
     harness: Harness,
@@ -519,11 +584,19 @@ impl TaskHost {
     }
 
     pub async fn close(&self) -> Result<(), TaskHostError> {
-        self.harness.close().await?;
+        let harness = self.harness.close().await;
+        // Phase hosts mark the runtime shared, so this is the one shutdown that
+        // stops the JS actor and emits its `session_shutdown`.
+        if let Some(runtime) = self.config.session.extensions.clone() {
+            if let Err(error) = runtime.shutdown().await {
+                crate::ext_diag!("[ext] task runtime shutdown failed: {error}");
+            }
+        }
         self.store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        harness?;
         Ok(())
     }
 }

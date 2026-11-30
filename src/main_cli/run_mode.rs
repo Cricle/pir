@@ -499,10 +499,15 @@ pub(super) async fn run() -> Result<()> {
     // including `--export`, whose upstream path runs before extension
     // loading — must not scan settings/discovery directories or install
     // configured packages on the way to their own work.
-    let host_loads_extensions = matches!(
+    #[cfg(all(feature = "durable", feature = "session"))]
+    let task_loads_extensions = matches!(cli.command, Some(Command::Task { .. }));
+    #[cfg(not(all(feature = "durable", feature = "session")))]
+    let task_loads_extensions = false;
+    let host_loads_extensions = (matches!(
         cli.command,
         None | Some(Command::Interactive) | Some(Command::Print { .. }) | Some(Command::Rpc)
-    ) && cli.export.is_none();
+    ) || task_loads_extensions)
+        && cli.export.is_none();
     let rpc_command = mode == Some(Mode::Rpc) || matches!(cli.command, Some(Command::Rpc));
     let mut bootstrap_settings: Option<SettingsManager> = None;
     // The pre-trust pass's live runtime: adopted below as the host runtime
@@ -1434,6 +1439,14 @@ pub(super) async fn run() -> Result<()> {
             task_store,
             json,
         }) => {
+            // The task host consumes the runtime parked by the strict
+            // validation above; both sides must build the config the same way.
+            let extension_config = super::cli_preprocess::extension_runtime_config(
+                false,
+                false,
+                print_output,
+                &project_dir,
+            );
             task_mode::run(
                 objective,
                 phases,
@@ -1442,6 +1455,8 @@ pub(super) async fn run() -> Result<()> {
                 task_id,
                 task_store,
                 json,
+                &extension_paths,
+                extension_config,
                 &cli,
                 &config,
                 &settings_manager,

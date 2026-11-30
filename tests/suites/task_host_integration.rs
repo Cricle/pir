@@ -4,6 +4,7 @@
 //! scheduler fixture: the scheduler's own B1-B4 invariants live in
 //! `pir-durable/tests`, while this target verifies the `pir-core` adapter.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,17 +18,21 @@ use pir::ai::provider::Provider;
 use pir::ai::provider::ProviderRegistry;
 use pir::ai::types::{
     AbortSignal, AssistantMessage, ContentBlock, Context, ErrorReason, Message, Model, ModelCost,
-    ModelCostRates, StopReason, StreamOptions, TerminalReason, TextContent, ThinkingLevel, Usage,
+    ModelCostRates, StopReason, StreamOptions, TerminalReason, TextContent, ThinkingLevel,
+    ToolCall, Usage,
 };
 use pir::coding_agent::task::{
     PausePolicy, SessionTranscript, TaskHost, TaskHostConfig, TaskSessionSpec,
 };
+use pir::coding_agent::tools::register_core_tools;
 use pir::compaction::CompactionConfig;
 use pir::config::settings::PerformanceSettings;
 use pir::durable::harness::task_record::{
     CheckSpec, PhaseOutcome, PhaseStatus, TaskBudget, TaskPhase, TaskSpec, TaskStatus,
 };
+use pir::extensions::{ExtensionConfig, ExtensionHandle};
 use pir::session_manager::SessionManager;
+use pir::skills::SkillInfo;
 
 struct TestRoot(PathBuf);
 
@@ -179,6 +184,97 @@ impl Provider for StopProvider {
     }
 }
 
+/// Calls the extension tool on each phase's first turn, then settles.
+struct ExtensionProbeProvider {
+    model: Model,
+    calls: Arc<AtomicUsize>,
+    requests: Arc<std::sync::Mutex<Vec<Context>>>,
+}
+
+impl Provider for ExtensionProbeProvider {
+    #[allow(clippy::misnamed_getters)]
+    fn id(&self) -> &str {
+        &self.model.provider
+    }
+
+    fn name(&self) -> &str {
+        "task extension probe provider"
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        vec![ApiKeyAuth::new(
+            "task test key",
+            vec!["TASK_TEST_KEY".into()],
+        )]
+    }
+
+    fn stream(
+        &self,
+        _model: &Model,
+        context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(context);
+        let message = if call.is_multiple_of(2) {
+            AssistantMessage {
+                api: "fake-api".into(),
+                provider: "task-provider".into(),
+                model: "task-model".into(),
+                content: vec![ContentBlock::ToolCall(ToolCall {
+                    id: format!("probe-{call}"),
+                    name: "task_probe".into(),
+                    arguments: BTreeMap::new(),
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: Usage {
+                    input: 30,
+                    output: 10,
+                    total_tokens: 40,
+                    ..Usage::default()
+                },
+                timestamp: 1,
+                ..AssistantMessage::default()
+            }
+        } else {
+            AssistantMessage {
+                api: "fake-api".into(),
+                provider: "task-provider".into(),
+                model: "task-model".into(),
+                content: vec![ContentBlock::Text(TextContent {
+                    text: "phase complete".into(),
+                    text_signature: None,
+                })],
+                stop_reason: StopReason::Stop,
+                usage: Usage {
+                    input: 30,
+                    output: 10,
+                    total_tokens: 40,
+                    ..Usage::default()
+                },
+                timestamp: 1,
+                ..AssistantMessage::default()
+            }
+        };
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            message,
+        ));
+        stream
+    }
+}
+
 fn session_spec(
     registry: ProviderRegistry,
     transcript: Option<SessionTranscript>,
@@ -194,11 +290,14 @@ fn session_spec(
         performance: PerformanceSettings::default(),
         default_max_turns: 4,
         system_prompt: None,
+        append_system_prompt: Vec::new(),
         cwd: Some(std::env::temp_dir()),
         agent_dir,
         extensions: None,
         tool_selection: None,
         transcript,
+        skills: Vec::new(),
+        prompt_templates: Vec::new(),
     }
 }
 
@@ -313,6 +412,209 @@ async fn task_host_runs_two_phases_and_debits_one_budget() {
         "phase two must see phase one's committed transcript"
     );
     host.close().await.expect("close host");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_applies_prompt_resources_and_append() {
+    let root = TestRoot::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(StopProvider {
+        model: model(),
+        calls: Arc::clone(&calls),
+        requests: Arc::clone(&requests),
+        started: Arc::new(tokio::sync::Notify::new()),
+        wait_for_abort: false,
+        error: false,
+    }));
+    let skill_path = root.path().join("SKILL.md");
+    std::fs::write(&skill_path, "# sentinel skill\n").expect("write skill");
+    let mut session = session_spec(registry, None, Some(root.path().join("agent")));
+    let mut tools = ToolRegistry::new();
+    register_core_tools(&mut tools);
+    session.tools = tools;
+    session.append_system_prompt = vec!["APPEND-SENTINEL".into()];
+    session.skills = vec![SkillInfo {
+        name: "sentinel-skill".into(),
+        description: "sentinel description".into(),
+        path: skill_path,
+        disable_model_invocation: false,
+    }];
+    let host = TaskHost::open(TaskHostConfig {
+        store: root.path().join("durable"),
+        session,
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await
+    .expect("open task host");
+    let outcome = host.run_task(spec(Vec::new())).await.expect("run task");
+    assert_eq!(outcome.view.status, TaskStatus::Verified);
+    let requests = requests.lock().expect("provider requests").clone();
+    let prompt = requests[0]
+        .system_prompt
+        .as_deref()
+        .expect("derived system prompt");
+    assert!(
+        prompt.contains("APPEND-SENTINEL"),
+        "append missing: {prompt}"
+    );
+    assert!(
+        prompt.contains("sentinel-skill"),
+        "discovered skill missing: {prompt}"
+    );
+    host.close().await.expect("close host");
+}
+
+#[test]
+fn advisory_lane_is_metadata_only() {
+    let small = pir::coding_agent::task::advisory_lane(
+        "fix one line",
+        &[TaskPhase::new("execute", "fix one line")],
+    )
+    .expect("lane");
+    assert_eq!(small.0, "small");
+    let large = pir::coding_agent::task::advisory_lane(
+        "1. fix A\n2. fix B\n3. fix C\n4. fix D",
+        &[
+            TaskPhase::new("first", "1. fix A\n2. fix B"),
+            TaskPhase::new("second", "3. fix C\n4. fix D"),
+        ],
+    )
+    .expect("lane");
+    assert_eq!(large.0, "large");
+}
+
+async fn probe_extension(root: &std::path::Path) -> (ExtensionHandle, PathBuf) {
+    let log = root.join("extension-events.log");
+    let source = r#"import fs from "node:fs";
+const LOG = __LOG__;
+export default function (pi) {
+  fs.appendFileSync(LOG, "factory\n");
+  pi.on("session_start", () => fs.appendFileSync(LOG, "start\n"));
+  pi.on("session_shutdown", () => fs.appendFileSync(LOG, "shutdown\n"));
+  pi.registerTool({
+    name: "task_probe",
+    description: "Probe the task extension runtime.",
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      fs.appendFileSync(LOG, "tool\n");
+      return { content: [{ type: "text", text: "probe-ok" }] };
+    },
+  });
+}
+"#
+    .replace(
+        "__LOG__",
+        &serde_json::to_string(log.to_string_lossy().as_ref()).expect("log path literal"),
+    );
+    let path = root.join("probe.ts");
+    std::fs::write(&path, source).expect("write extension");
+    let runtime = ExtensionHandle::start(ExtensionConfig {
+        cwd: root.to_path_buf(),
+        mode: "print".to_string(),
+        has_ui: false,
+        model: Some("task-model".to_string()),
+        session_id: None,
+        system_prompt: String::new(),
+        is_idle: true,
+        limits: Some(Default::default()),
+        allow_process_exit: false,
+        agent_dir: None,
+    })
+    .expect("start extension runtime");
+    let result = runtime
+        .load(std::slice::from_ref(&path))
+        .await
+        .expect("load extension");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    runtime.set_path_plan(vec![path]);
+    (runtime, log)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_reuses_one_extension_runtime_across_phases() {
+    let root = TestRoot::new();
+    let (runtime, log) = probe_extension(root.path()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(ExtensionProbeProvider {
+        model: model(),
+        calls: Arc::clone(&calls),
+        requests: Arc::clone(&requests),
+    }));
+    let mut session = session_spec(registry, None, Some(root.path().join("agent")));
+    session.extensions = Some(runtime);
+    let host = TaskHost::open(TaskHostConfig {
+        store: root.path().join("durable"),
+        session,
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await
+    .expect("open task host");
+    let outcome = host.run_task(spec(Vec::new())).await.expect("run task");
+    assert_eq!(outcome.view.status, TaskStatus::Verified);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let requests = requests.lock().expect("provider requests").clone();
+    for request in [&requests[0], &requests[2]] {
+        assert!(
+            request
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.name == "task_probe")),
+            "each phase must see the extension tool: {:?}",
+            request.tools
+        );
+    }
+    let last = requests.last().expect("second phase settled");
+    assert!(
+        last.messages
+            .iter()
+            .filter(|message| matches!(
+                message,
+                Message::ToolResult(result)
+                    if result.tool_name == "task_probe"
+                        && result.content.iter().any(|block| matches!(
+                            block,
+                            ContentBlock::Text(text) if text.text.contains("probe-ok")
+                        ))
+            ))
+            .count()
+            >= 1,
+        "the extension tool result must reach the provider: {:?}",
+        last.messages
+    );
+    host.close().await.expect("close host");
+    let events = std::fs::read_to_string(&log).expect("read extension log");
+    assert_eq!(
+        events.lines().filter(|line| *line == "factory").count(),
+        1,
+        "{events}"
+    );
+    assert_eq!(
+        events.lines().filter(|line| *line == "start").count(),
+        2,
+        "one session_start per phase: {events}"
+    );
+    assert_eq!(
+        events.lines().filter(|line| *line == "tool").count(),
+        2,
+        "{events}"
+    );
+    assert_eq!(
+        events.lines().filter(|line| *line == "shutdown").count(),
+        1,
+        "the shared JS runtime shuts down once at host close: {events}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use pir::ai::providers::load_pi_environment;
 use pir::coding_agent::cli::Cli;
+use pir::coding_agent::resources::{DiscoveredResources, ResourceDiscoveryOptions};
 use pir::coding_agent::task::{TaskHostConfig, TaskSessionSpec, TaskStoreLock};
 use pir::coding_agent::tools::register_core_tools;
 use pir::config::settings::{PerformanceProfile, SettingsManager};
@@ -21,6 +22,8 @@ pub(super) async fn run(
     task_id: Option<String>,
     task_store: Option<String>,
     json: bool,
+    extension_paths: &[PathBuf],
+    extension_config: pir::extensions::ExtensionConfig,
     cli: &Cli,
     config: &Config,
     settings_manager: &SettingsManager,
@@ -35,6 +38,9 @@ pub(super) async fn run(
             "--check cannot be combined with --task-id; the task checkpoint owns its checks"
         ));
     }
+    // Task checks travel through CheckSpec; the mode builtin must not also arm
+    // its verification floor from the process-wide handoff.
+    std::env::remove_var("PIR_CHECK");
     let cwd = std::env::current_dir()?;
     let store = task_store
         .map(PathBuf::from)
@@ -98,6 +104,26 @@ pub(super) async fn run(
     )?;
     let model = selection.model;
     let api_key = selection.api_key;
+    // This consumes the runtime parked by run_mode's strict validation when
+    // paths and config match, so extensions are evaluated once for the task.
+    let (_, extension_files) = pir::plugins::partition_paths(extension_paths);
+    let catalog = (!extension_files.is_empty())
+        .then(|| pir::agent_session::ModelCatalog::from_registry(&environment.registry));
+    let extensions = pir::agent_session::load_extension_runtime_with_catalog(
+        extension_paths,
+        extension_config,
+        catalog.as_ref(),
+    )
+    .await;
+    if let Some(runtime) = extensions.as_ref() {
+        // Phase sessions run durable CheckSpecs, not the mode plugin's D1/D4
+        // gate. Strip only the mode builtin; every other extension stays.
+        let plan = pir::plugins::filter_disabled_builtins(
+            &runtime.path_plan(),
+            &std::collections::BTreeSet::from(["mode".to_owned()]),
+        );
+        runtime.set_path_plan(plan);
+    }
     let mut tools = pir::agent::tool_execution::ToolRegistry::new();
     register_core_tools(&mut tools);
     let mut performance = settings_manager.performance();
@@ -108,21 +134,87 @@ pub(super) async fn run(
             _ => performance.profile,
         };
     }
-    let available_tools = tools
-        .names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let tool_selection = pir::coding_agent::tool_selection::resolve_tool_selection(
-        settings_manager.default_tools().as_deref(),
-        &cli.tools_entries(),
-        &cli.exclude_tools_entries(),
-        cli.no_tools,
-        cli.no_builtin_tools,
-        &available_tools,
-        &pir::config::settings::DEFAULT_TOOL_NAMES,
-    )
-    .map_err(anyhow::Error::msg)?;
+    let disabled_builtins = settings_manager
+        .disabled_builtins_with_flags(&pir::plugins::disabled_from_flags(cli.no_mcp));
+    let builtin_tools = pir::coding_agent::tool_selection::builtin_plan_available_tools(
+        &cli.extension,
+        cli.no_extensions,
+        &disabled_builtins,
+    );
+    let available_tools = pir::coding_agent::tool_selection::host_available_tools(
+        &tools,
+        builtin_tools,
+        extensions.as_ref(),
+    );
+    let requested_tools = cli.tools_entries();
+    let tool_selection =
+        pir::coding_agent::tool_selection::resolve_tool_selection_with_availability(
+            settings_manager.default_tools().as_deref(),
+            &requested_tools,
+            &cli.exclude_tools_entries(),
+            cli.no_tools,
+            cli.no_builtin_tools,
+            &available_tools,
+            &pir::config::settings::DEFAULT_TOOL_NAMES,
+        )
+        .map_err(anyhow::Error::msg)?;
+    if !cli.no_tools
+        && !requested_tools.is_empty()
+        && tool_selection
+            .as_ref()
+            .is_none_or(|selection| selection.enabled.is_empty())
+    {
+        return Err(anyhow::anyhow!(
+            "no tools matched --tools {}; plugin tools require extensions and builtins must be compiled in",
+            requested_tools.join(",")
+        ));
+    }
+    let agent_dir = pir::coding_agent::context::agent_dir();
+    let project_trusted = pir::extensions::project_trust::resolve_project_trust(&cwd, &agent_dir);
+    let resources = DiscoveredResources::discover(&ResourceDiscoveryOptions {
+        cwd: &cwd,
+        agent_dir: &agent_dir,
+        project_trusted,
+        cli_skill_paths: &cli.skill,
+        cli_prompt_paths: &cli.prompt_template,
+        no_skills: cli.no_skills,
+        no_prompt_templates: cli.no_prompt_templates,
+    });
+    for diagnostic in &resources.diagnostics {
+        eprintln!("{diagnostic}");
+    }
+    let system_prompt = cli.system_prompt.clone().map(|mut prompt| {
+        for appendix in &cli.append_system_prompt {
+            if !appendix.is_empty() {
+                if !prompt.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(appendix);
+            }
+        }
+        prompt
+    });
+    let append_system_prompt = if cli.system_prompt.is_some() {
+        Vec::new()
+    } else {
+        cli.append_system_prompt.clone()
+    };
+    #[cfg(feature = "subagent")]
+    let (lane, lane_reason) = if task_id.is_none() {
+        let phases = phases
+            .iter()
+            .map(|value| {
+                let (name, instruction) = value.split_once('=').unwrap_or(("execute", value));
+                TaskPhase::new(name, instruction)
+            })
+            .collect::<Vec<_>>();
+        pir::coding_agent::task::advisory_lane(objective.as_deref().unwrap_or_default(), &phases)
+            .map_or((None, None), |(lane, reason)| (Some(lane), Some(reason)))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "subagent"))]
+    let (lane, lane_reason): (Option<String>, Option<String>) = (None, None);
     let mut session_manager = match resumed_session.take() {
         Some(manager) => manager,
         None => SessionManager::create(&cwd.to_string_lossy(), &store)?,
@@ -163,19 +255,22 @@ pub(super) async fn run(
         compaction: Some(Default::default()),
         performance,
         default_max_turns: config.max_turns,
-        system_prompt: cli.system_prompt.clone(),
+        system_prompt,
+        append_system_prompt,
         cwd: Some(cwd.clone()),
-        agent_dir: Some(pir::coding_agent::context::agent_dir()),
-        extensions: None,
+        agent_dir: Some(agent_dir),
+        extensions,
         tool_selection,
         transcript: Some(transcript),
+        skills: resources.skills,
+        prompt_templates: resources.prompt_templates,
     };
     let host = pir::coding_agent::task::TaskHost::open_with_store_lock(
         TaskHostConfig {
             store,
             session,
-            lane: None,
-            lane_reason: None,
+            lane,
+            lane_reason,
             now: None,
             timers: None,
             pause: None,
@@ -241,13 +336,15 @@ pub(super) async fn run(
                 "status": outcome.view.status.as_str(),
                 "remainingTurns": remaining_turns,
                 "remainingTokens": remaining_tokens,
+                "lane": outcome.view.lane,
             })
         );
     } else {
         println!(
-            "task {} settled: status={:?} remaining_turns={} remaining_tokens={}",
+            "task {} settled: status={:?} lane={} remaining_turns={} remaining_tokens={}",
             outcome.id,
             outcome.view.status,
+            outcome.view.lane.as_deref().unwrap_or("none"),
             remaining_turns.map_or_else(|| "unlimited".to_owned(), |value| value.to_string()),
             remaining_tokens.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
         );

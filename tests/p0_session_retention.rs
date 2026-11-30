@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime};
 use pir::ai::types::*;
 use pir::session_manager::retention::{
     plan_session_prune, prune_session_dir, resolve_all_prune_root, scan_session_files,
-    session_sidecar_paths, PruneReason, SessionFileInfo, SessionRetentionPolicy,
+    scan_session_files_with_ignored, session_sidecar_paths, PruneReason, SessionFileInfo,
+    SessionRetentionPolicy,
 };
 use pir::session_manager::SessionManager;
 
@@ -239,6 +240,40 @@ fn prune_deletes_old_transcripts_and_their_sidecars_but_not_the_active_one() {
     assert!(!sidecar.exists(), "the sidecar must be deleted");
     assert!(active.exists(), "the active session must survive");
     assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_transcript_survives_prune_and_keeps_its_pointer() {
+    let dir = temp_dir("task-transcript");
+    let transcript = create_session(&dir, "durable task transcript");
+    set_mtime(
+        &transcript,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    let pointer = dir.join(".task-session-path");
+    std::fs::write(&pointer, transcript.to_string_lossy().as_bytes()).expect("write pointer");
+
+    let policy = SessionRetentionPolicy {
+        enabled: true,
+        max_age_days: Some(30),
+        max_sessions: None,
+        max_bytes: None,
+    };
+    let report = prune_session_dir(&dir, &policy, None);
+    assert!(report.removed.is_empty(), "report: {report:?}");
+    assert!(transcript.exists(), "the task transcript must survive");
+    assert!(pointer.exists(), "the task pointer must survive");
+
+    let (files, ignored) = scan_session_files_with_ignored(&dir);
+    assert!(
+        files.is_empty(),
+        "task transcripts do not consume retention"
+    );
+    assert!(
+        ignored.iter().any(|line| line.contains("task transcript")),
+        "the scan explains the exclusion: {ignored:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

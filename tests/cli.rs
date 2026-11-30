@@ -160,6 +160,75 @@ fn task_without_provider_fails_before_creating_task() {
 }
 
 #[test]
+fn task_rejects_an_unavailable_extension_tool_without_extensions() {
+    let root = crate::common::unique_temp_path("task-cli-no-ext-tool");
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&agent_dir).expect("create isolated agent dir");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "mock": {
+                    "name": "mock",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "test-key",
+                    "api": "openai-completions",
+                    "models": [{
+                        "id": "mock-model",
+                        "name": "mock model",
+                        "api": "openai-completions",
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "reasoning": false,
+                        "contextWindow": 32768,
+                        "maxTokens": 256,
+                        "input": ["text"]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write isolated model catalog");
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--no-extensions",
+            "--tools",
+            "task_probe",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env_remove("PIR_TRUST_PROJECT")
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no tools matched --tools task_probe"),
+        "unexpected: {stderr}"
+    );
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "tool selection fails before the durable store is opened"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn help_lists_global_extension_flag() {
     let output = run(&["--help"]);
     assert!(output.status.success());

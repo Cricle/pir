@@ -495,6 +495,11 @@ the Rust quickstart (`JsonlStorage` + `Session`, forks, reopen and torn-line rec
 non-interchangeable `define_task` functions, the task phase sleep/commit model, and the host-timer wrapper — that
 page is the normative reference and is not restated here.
 
+The `pir task` host supports append prompts, custom skills/prompt templates, merged-registry tool selection,
+and extensions/MCP. JS durable `Harness`/`createRegistry`/`watchEvents`, ordinary `pir -p` auto-creating durable
+tasks, full chord, Cloudflare DO, `database`/`node` facades, the IndexedDB/FileSystem seam, and the JS shim
+re-pin remain deferred.
+
 ## Extending the agent
 
 Every extension path lands on one plugin host: closure/typed tools, inline `AgentPlugin`s, compiled-in builtins,

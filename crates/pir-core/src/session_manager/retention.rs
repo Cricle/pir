@@ -585,6 +585,17 @@ fn normalized(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn is_task_transcript(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let pointer = parent.join(".task-session-path");
+    let Ok(raw) = std::fs::read_to_string(pointer) else {
+        return false;
+    };
+    normalized(&PathBuf::from(raw.trim())) == normalized(path)
+}
+
 fn is_active(path: &Path, active: Option<&Path>) -> bool {
     active.is_some_and(|active| normalized(path) == normalized(active))
 }
@@ -616,6 +627,13 @@ pub fn scan_session_files_with_ignored(dir: &Path) -> (Vec<SessionFileInfo>, Vec
                 return None;
             }
             // A2-02: only real sessions participate in retention budgeting.
+            if is_task_transcript(&path) {
+                ignored.push(format!(
+                    "ignoring task transcript (owned by .task-session-path): {}",
+                    path.display()
+                ));
+                return None;
+            }
             if super::read_session_header_for_discovery(&path).is_none() {
                 ignored.push(format!(
                     "ignoring non-session file (not counted by retention): {}",

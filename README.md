@@ -83,12 +83,15 @@ pir print "<prompt>"   # non-interactive single execution
 pir print --mode json "<prompt>"
 pir rpc                # JSON-lines RPC over stdin/stdout
 pir server / pir client
+pir task "<objective>" --phase plan=... --phase build=... --check "cargo test"
 pir auth / pir models list / pir session / pir jobs / pir config / pir version
 pir grep|sed <args>
 ```
 
 `pir grep|sed` forward argv, fall back to the system tool, and keep GNU
-exit codes; `--no-fallback` / `PIR_NATIVE_FALLBACK=0` disables that.
+exit codes; `--no-fallback` / `PIR_NATIVE_FALLBACK=0` disables that. `pir task`
+runs durable multi-phase work; its transcript is exempt from `pir sessions
+prune` while `.task-session-path` references it.
 
 ### Remote server security
 
