@@ -1140,6 +1140,9 @@ pub enum Command {
         /// Durable task id to resume from the selected task store
         #[arg(long = "task-id", value_name = "ID", conflicts_with_all = ["phases", "budget_turns", "budget_tokens"])]
         task_id: Option<String>,
+        /// With --task-id: clear a restart-limit park and run the task again
+        #[arg(long = "retry", requires = "task_id")]
+        retry: bool,
         /// Durable task storage directory (default: `<session-dir>/tasks`)
         #[arg(long = "task-store", value_name = "DIR")]
         task_store: Option<String>,
@@ -3489,130 +3492,37 @@ const BUNDLED_SHORTS: &[(&str, &str)] = &[
     ("-v", "--version"),
 ];
 
-/// Long flags pir itself understands. Anything else in `--flag` form is
-/// collected as an extension flag (upstream `unknownFlags`).
-const KNOWN_LONG_FLAGS: &[&str] = &[
-    "extension",
-    "mode",
-    "json",
-    "continue",
-    "resume",
-    "session",
-    "session-id",
-    "fork",
-    "no-session",
-    "no-context-files",
-    "provider",
-    "model",
-    "api-key",
-    "system-prompt",
-    "append-system-prompt",
-    "thinking",
-    "session-dir",
-    "name",
-    "models",
-    "no-tools",
-    "no-builtin-tools",
-    "tools",
-    "exclude-tools",
-    "perf-profile",
-    "check",
-    "budget-turns",
-    "budget-tokens",
-    "task-id",
-    "task-store",
-    "phase",
-    "no-extensions",
-    "only-builtin",
-    "no-mcp",
-    "skill",
-    "no-skills",
-    "prompt-template",
-    "no-prompt-templates",
-    "theme",
-    "use-theme",
-    "no-themes",
-    "list-models",
-    "export",
-    "verbose",
-    "tui-mode",
-    "approve",
-    "no-approve",
-    "offline",
-    // `clap`-defined longs that the list must not swallow: a missing entry
-    // makes `preprocess_args` treat the flag as an extension flag and drop it
-    // (with a detached value) from argv before clap ever sees it — e.g.
-    // `pir --print "msg"` lost both the flag and the message.
-    "print",
-    // `Server --unix <path>`: silently degrading to TCP was a transport
-    // safety bug, not only a lost flag. `--allow-unauthenticated` is the
-    // explicit local-development opt-in for a token-less server.
-    "unix",
-    "allow-unauthenticated",
-    // `jobs` subcommand options: without these entries `preprocess_args`
-    // treats them as extension flags and strips them (with their values)
-    // before clap, so `jobs log --lines 2` silently used the defaults.
-    "bytes",
-    "lines",
-    "shell",
-    "older-than-days",
-    "max-age-days",
-    "max-sessions",
-    "max-bytes",
-    // The `install`/`remove`/`uninstall`/`config` `--local` (`-l`) spelling,
-    // plus `config --json/--enable/--disable/--source` and
-    // `auth check --json` (the latter already covered above).
-    "local",
-    "enable",
-    "disable",
-    "source",
-    // `update --extensions|--all|--self|--force|--extension`.
-    "extensions",
-    "all",
-    "self",
-    "update-extension",
-    "force",
-    // `mcp login --timeout <seconds>`.
-    "timeout",
-    // `checkpoint restore --root <dir>`: a real clap arg. Without this entry
-    // `preprocess_args` would collect it as an extension flag, drop it from
-    // argv, and clap would never bind the value.
-    "root",
-    // `checkpoint restore --dry-run` and `checkpoint list --limit <n>`:
-    // clap-defined flags that must not be swallowed as extension flags (a
-    // swallowed `--dry-run` also ate the following checkpoint id).
-    "dry-run",
-    "limit",
-    // `mcp add`: `--url`, `--env`, `--cwd`, `--header`,
-    // `--bearer-token-env-var`, `--oauth-client-id`, `--oauth-client-secret`,
-    // `--oauth-callback-port`, `--oauth-client-name`, `--exposure`,
-    // `--description`.
-    "url",
-    "env",
-    "cwd",
-    "header",
-    "bearer-token-env-var",
-    "oauth-client-id",
-    "oauth-client-secret",
-    "oauth-callback-port",
-    "oauth-client-name",
-    "exposure",
-    "description",
-    // `auth login --agent-name`, `auth check --json --credentials
-    // --no-refresh`, `auth print-bearer-token --min-expiry`.
-    "agent-name",
-    "credentials",
-    "no-refresh",
-    "min-expiry",
-    // `--no-extensions`' clap alias (`--ne` is a valid long spelling, the
-    // bundled `-ne` shorthand is normalized separately by BUNDLED_SHORTS).
-    "ne",
-    "help",
-    // `--help-extensions` is a real clap flag (not an extension-registered
-    // one), so the collector must leave it in argv.
-    "help-extensions",
-    "version",
-];
+/// Long flags pir itself understands, derived from the clap definition.
+///
+/// Anything else in `--flag` form is collected as an extension flag (upstream
+/// `unknownFlags`). Deriving the set instead of listing it by hand removes the
+/// drift this table caused three times: `--print`, then the `jobs`/`server`
+/// options, then `--retry` were each swallowed (with their values) before clap
+/// ever saw them, because a hand-maintained list cannot follow the parser.
+fn known_long_flags() -> std::collections::BTreeSet<String> {
+    fn collect(command: &clap::Command, out: &mut std::collections::BTreeSet<String>) {
+        for arg in command.get_arguments() {
+            if let Some(long) = arg.get_long() {
+                out.insert(long.to_owned());
+            }
+            for alias in arg.get_all_aliases().into_iter().flatten() {
+                out.insert(alias.to_owned());
+            }
+        }
+        for sub in command.get_subcommands() {
+            collect(sub, out);
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    let command = <Cli as clap::CommandFactory>::command();
+    collect(&command, &mut out);
+    // `--help` and `--version` are clap BUILT-INS, not `Arg`s, so walking the
+    // definition cannot see them. `--version` is also in BUNDLED_SHORTS as
+    // `-v`; both spellings must reach clap instead of the extension collector.
+    out.insert("help".to_owned());
+    out.insert("version".to_owned());
+    out
+}
 
 /// Collected unknown `--flag[=value]` arguments from [`preprocess_args`],
 /// readable by the extension loader after startup flag parsing (the extension
@@ -3735,6 +3645,7 @@ pub fn preprocess_args(args: Vec<String>) -> (Vec<String>, BTreeMap<String, Stri
     }
     let args = rewrite_update_extension(args);
     let args = hoist_models_flag(args);
+    let known = known_long_flags();
     let mut cleaned: Vec<String> = Vec::with_capacity(args.len());
     let mut unknown: BTreeMap<String, String> = BTreeMap::new();
     let mut unknown_without_value: BTreeSet<String> = BTreeSet::new();
@@ -3753,14 +3664,14 @@ pub fn preprocess_args(args: Vec<String>) -> (Vec<String>, BTreeMap<String, Stri
         }
         if let Some(rest) = arg.strip_prefix("--") {
             if let Some((name, value)) = rest.split_once('=') {
-                if !KNOWN_LONG_FLAGS.contains(&name) {
+                if !known.contains(name) {
                     unknown.insert(name.to_string(), value.to_string());
                     index += 1;
                     continue;
                 }
             } else {
                 let name = rest;
-                if !KNOWN_LONG_FLAGS.contains(&name) {
+                if !known.contains(name) {
                     // Attach the next argument as the value when it does not
                     // look like a flag or a `@file` reference (upstream
                     // unknown-flag handling).

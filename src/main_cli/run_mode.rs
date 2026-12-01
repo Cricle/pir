@@ -1442,6 +1442,7 @@ pub(super) async fn run() -> Result<()> {
             budget_turns,
             budget_tokens,
             task_id,
+            retry,
             task_store,
             json,
         }) => {
@@ -1459,6 +1460,7 @@ pub(super) async fn run() -> Result<()> {
                 budget_turns,
                 budget_tokens,
                 task_id,
+                retry,
                 task_store,
                 json,
                 &extension_paths,

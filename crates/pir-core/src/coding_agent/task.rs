@@ -907,6 +907,15 @@ impl TaskHost {
         self.guard.harness.scheduler()
     }
 
+    /// Clear a task's restart count so the scheduler dispatches it again.
+    ///
+    /// A task at `settings.restartLimit` is parked and never advances on its
+    /// own; this is the only way back, and without it a host can do nothing
+    /// for a store the crash-loop guard tripped.
+    pub async fn retry_task(&self, id: TaskId) -> Result<(), TaskHostError> {
+        Ok(self.guard.harness.retry_task(id).await?)
+    }
+
     pub fn phase_runner(&self) -> Arc<dyn PhaseRunner> {
         self.runner.clone()
     }

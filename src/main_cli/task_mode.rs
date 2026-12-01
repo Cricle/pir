@@ -28,6 +28,7 @@ pub(super) async fn run(
     budget_turns: Option<u64>,
     budget_tokens: Option<u64>,
     task_id: Option<String>,
+    retry: bool,
     task_store: Option<String>,
     json: bool,
     extension_paths: &[PathBuf],
@@ -36,6 +37,11 @@ pub(super) async fn run(
     config: &Config,
     settings_manager: &SettingsManager,
 ) -> pir::Result<()> {
+    if retry && task_id.is_none() {
+        return Err(anyhow::anyhow!(
+            "--retry clears a parked task's restart count; it needs --task-id"
+        ));
+    }
     if task_id.is_some() && objective.is_some() {
         return Err(anyhow::anyhow!(
             "an objective cannot be supplied when resuming with --task-id"
@@ -329,6 +335,12 @@ pub(super) async fn run(
     .map_err(anyhow::Error::msg)?;
     let outcome_result: pir::Result<_> = async {
         if let Some(id) = resume_id {
+            if retry {
+                // Clearing the restart count is what makes the task
+                // dispatchable again; without it `resume_task` can only report
+                // the park it is stuck behind.
+                host.retry_task(id).await.map_err(anyhow::Error::msg)?;
+            }
             host.resume_task(id).await.map_err(anyhow::Error::msg)
         } else {
             let objective =
