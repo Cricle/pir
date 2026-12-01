@@ -199,10 +199,10 @@ impl SessionTailPage {
     }
 }
 pub use retention::{
-    format_prune_report, plan_session_prune, prune_session_dir, prune_sessions_root,
-    resolve_all_prune_root, scan_session_files, scan_session_files_with_ignored,
-    session_sidecar_paths, PlannedPrune, PrunePlan, PruneReason, PruneReport, SessionFileInfo,
-    SessionRetentionPolicy,
+    format_prune_report, is_durable_task_store_root, plan_session_prune, prune_session_dir,
+    prune_sessions_root, resolve_all_prune_root, same_path, scan_session_files,
+    scan_session_files_with_notices, session_sidecar_paths, task_pointer_target, PlannedPrune,
+    PrunePlan, PruneReason, PruneReport, SessionFileInfo, SessionRetentionPolicy,
 };
 pub use types::{
     assert_valid_session_id, iso_from_ms, ms_from_iso, new_entry_id, new_session_id,

@@ -247,7 +247,13 @@ pub(super) async fn run() -> Result<()> {
         // Process-local only; the settings file is never rewritten.
         std::env::set_var("PIR_PERF_PROFILE", profile);
     }
-    if !cli.check.is_empty() {
+    // Task checks travel through the durable `CheckSpec`, never the mode
+    // plugin's verification floor, so the process-wide handoff is never armed
+    // for `pir task`. Skipping the set is stronger than the task host
+    // removing it later: nothing between parse and `task_mode` (an extension
+    // observing the environment included) can see a stale `--check` lease.
+    let task_owns_checks = matches!(cli.command, Some(Command::Task { .. }));
+    if !cli.check.is_empty() && !task_owns_checks {
         // Same process-local handoff as `--perf-profile`: the mode plugin
         // reads it when it arms the verification floor. Newline-joined so a
         // command containing spaces survives the trip without a second
@@ -1744,6 +1750,10 @@ fn maybe_prune_sessions_on_startup(
         &policy,
         active,
     );
+    // A store that only holds ignored files prints nothing on startup: the
+    // `notices` are informational and would be noise on every launch. They
+    // are still shown on an explicit `pir sessions prune` (the report is the
+    // command's own output there).
     if !report.removed.is_empty() || !report.errors.is_empty() || report.skipped_active > 0 {
         eprintln!(
             "session retention: {}",
@@ -2134,8 +2144,29 @@ fn dry_run_report(
     policy: &pir::session_manager::SessionRetentionPolicy,
 ) -> pir::session_manager::PruneReport {
     use pir::session_manager::{
-        plan_session_prune, scan_session_files_with_ignored, PruneReport, SessionRetentionPolicy,
+        is_durable_task_store_root, plan_session_prune, scan_session_files_with_notices,
+        PruneReport, SessionRetentionPolicy,
     };
+
+    /// Plan one directory WITHOUT deleting: the dry run must mirror the real
+    /// pass's decisions (including the durable-store refusal) without its
+    /// mutations.
+    fn plan_dir(dir: &std::path::Path, policy: &SessionRetentionPolicy, report: &mut PruneReport) {
+        if is_durable_task_store_root(dir) {
+            report.notices.push(format!(
+                "skipping durable task store (not a session directory): {}",
+                dir.display()
+            ));
+            return;
+        }
+        let (files, notices) = scan_session_files_with_notices(dir);
+        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
+        report.kept += plan.kept;
+        report.removed.extend(plan.remove);
+        // Ignored files are informational, not failures (they were never
+        // eligible for deletion).
+        report.notices.extend(notices);
+    }
 
     fn visit(
         dir: &std::path::Path,
@@ -2146,11 +2177,14 @@ fn dry_run_report(
         if depth > 8 {
             return;
         }
-        let (files, ignored) = scan_session_files_with_ignored(dir);
-        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
-        report.kept += plan.kept;
-        report.removed.extend(plan.remove);
-        report.errors.extend(ignored);
+        if is_durable_task_store_root(dir) {
+            report.notices.push(format!(
+                "skipping durable task store (not a session directory): {}",
+                dir.display()
+            ));
+            return;
+        }
+        plan_dir(dir, policy, report);
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -2169,11 +2203,7 @@ fn dry_run_report(
     if recursive {
         visit(target, policy, &mut report, 0);
     } else {
-        let (files, ignored) = scan_session_files_with_ignored(target);
-        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
-        report.kept = plan.kept;
-        report.removed = plan.remove;
-        report.errors.extend(ignored);
+        plan_dir(target, policy, &mut report);
     }
     report
 }

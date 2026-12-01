@@ -429,30 +429,10 @@ impl AgentSession {
         // Extension tools the branch never recorded (an extension installed
         // after the session started) activate on resume unless they opt out
         // with `defaultActive: false` (upstream #11062). Builtins are part of
-        // the base definitions and are handled by the normal selection.
-        let base_tool_names: std::collections::HashSet<String> =
-            tools.iter().map(|tool| tool.name().to_owned()).collect();
-        let extension_tools: Vec<(String, bool, bool)> = plugins
-            .as_ref()
-            .map(|plugins| {
-                plugins
-                    .tool_defs()
-                    .into_iter()
-                    .filter(|def| !base_tool_names.contains(&def.name))
-                    .filter(|def| def.source_info.source != "builtin")
-                    .map(|def| {
-                        let exposure =
-                            crate::agent::tool_execution::ToolExposure::parse(&def.exposure)
-                                .unwrap_or(crate::agent::tool_execution::ToolExposure::Direct);
-                        (
-                            def.name,
-                            def.default_active,
-                            exposure.active_on_registration(def.default_active),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // the base definitions and are handled by the normal selection; the
+        // shared row builder is where that rule lives, so the build path and
+        // the `/tree` path cannot disagree.
+        let extension_tools = AgentSession::extension_tool_rows(&tools, plugins.as_deref());
         // Session resume (upstream `_restoreToolsFromTranscript`, gated on
         // `usesDefaultTools`; 6f2f164ab → agent-session.ts:523-527): a session
         // that uses the default tools replaces them with the loadout its

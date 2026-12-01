@@ -1700,3 +1700,383 @@ mod windows_session_cwd_case {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+// ─── Task CLI hardening: mode tool phantom, phase syntax, store path ────────
+
+/// Write a hermetic `models.json` naming a mock OpenAI-compatible provider so
+/// task runs reach tool resolution without a real provider account.
+fn write_task_mock_catalog(agent_dir: &std::path::Path) {
+    std::fs::create_dir_all(agent_dir).expect("create isolated agent dir");
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "mock": {
+                    "name": "mock",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "test-key",
+                    "api": "openai-completions",
+                    "models": [{
+                        "id": "mock-model",
+                        "name": "mock model",
+                        "api": "openai-completions",
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "reasoning": false,
+                        "contextWindow": 32768,
+                        "maxTokens": 256,
+                        "input": ["text"]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write isolated model catalog");
+}
+
+/// Build a task invocation with every ambient input isolated: agent dir, home,
+/// session dir, provider keys, offline mode.
+fn task_command(
+    root: &std::path::Path,
+    args: &[&str],
+    extra: &[(&str, &std::path::PathBuf)],
+) -> std::process::Command {
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    write_task_mock_catalog(&agent_dir);
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pir"));
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    command
+        .args(args)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env_remove("PIR_TRUST_PROJECT");
+    for (_provider, keys) in pir::ai::auth::env_api_keys::all() {
+        for key in keys {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+#[test]
+fn task_rejects_mode_only_tool_after_the_mode_builtin_is_stripped() {
+    // `submit_plan` is registered by `builtin:mode`. The task host strips that
+    // builtin from every phase session, so naming it must NOT resolve to a
+    // phantom selectable tool: the availability set describes the FINAL
+    // runtime, not the pre-strip plan.
+    let root = crate::common::unique_temp_path("task-cli-submit-plan");
+    let store = root.join("durable");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--tools",
+            "submit_plan",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no tools matched --tools submit_plan"),
+        "a mode-only tool must be rejected once the mode builtin is stripped: {stderr}"
+    );
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "tool selection must fail before the durable store opens"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_validates_phase_syntax_before_any_artifact() {
+    // Phase syntax is checked once, before session/pointer/store side effects.
+    // A bare `--phase VALUE` (no `=`) must fail identically on the advisory
+    // lane and the execution path, and leave no store/task artifacts.
+    let root = crate::common::unique_temp_path("task-cli-phase-syntax");
+    let store = root.join("durable");
+    for bad in ["bare-instruction", "=instruction", "name="] {
+        let mut command = task_command(&root, &[], &[]);
+        let output = command
+            .args([
+                "task",
+                "--json",
+                "probe",
+                "--phase",
+                bad,
+                "--provider",
+                "mock",
+                "--model",
+                "mock-model",
+                "--task-store",
+            ])
+            .arg(&store)
+            .output()
+            .expect("pir task should start");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "--phase {bad:?} must be rejected, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--phase must"),
+            "--phase {bad:?} must report the syntax rule: {stderr}"
+        );
+        assert!(
+            !store.join("main.jsonl").exists() && !store.join(".task-session-path").exists(),
+            "--phase {bad:?} must fail before store/pointer artifacts are created"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_accepts_a_relative_task_store_and_creates_it_under_the_cwd() {
+    // `--task-store` goes through `resolve_cli_path`: a relative value resolves
+    // against the process cwd (here `root`), not silently against the session
+    // dir or the launch directory.
+    let root = crate::common::unique_temp_path("task-cli-relative-store");
+    write_task_mock_catalog(&root.join("agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pir"));
+    command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--tools",
+            "definitely_absent_tool",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+            "relative-store",
+        ])
+        .current_dir(&root)
+        .env("PIR_AGENT_DIR", root.join("agent"))
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("PI_OFFLINE", "1")
+        .env_remove("PIR_TRUST_PROJECT");
+    for (_provider, keys) in pir::ai::auth::env_api_keys::all() {
+        for key in keys {
+            command.env_remove(key);
+        }
+    }
+    let output = command.output().expect("pir task should start");
+    // The run still fails (tool selection), but the STORE resolution happens
+    // first: a relative store must be anchored at the cwd, so `TaskStoreLock`
+    // creates and locks `root/relative-store` rather than a path elsewhere.
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        root.join("relative-store").is_dir(),
+        "a relative --task-store must resolve against the process cwd"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_creates_a_fresh_task_despite_a_stale_store_pointer() {
+    // A leftover store-wide pointer to a transcript that no longer exists must
+    // not block a NEW task: the pointer is a resume input, not a create gate.
+    let root = crate::common::unique_temp_path("task-cli-stale-pointer");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+    std::fs::write(
+        store.join(".task-session-path"),
+        root.join("sessions")
+            .join("gone.jsonl")
+            .to_string_lossy()
+            .as_bytes(),
+    )
+    .expect("write stale pointer");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--tools",
+            "definitely_absent_tool",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("task transcript pointer"),
+        "a stale store pointer must not surface on a fresh create: {stderr}"
+    );
+    assert!(
+        stderr.contains("no tools matched --tools definitely_absent_tool"),
+        "the fresh create must reach tool selection instead of aborting on the pointer: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_resume_refuses_a_transcript_recorded_for_another_task() {
+    // A per-task pointer that names a transcript whose own `task_host` entry
+    // belongs to a different task must be refused: resuming would append one
+    // task's phases to another task's history.
+    let root = crate::common::unique_temp_path("task-cli-wrong-transcript");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+
+    // Production creates a task transcript inside its store, and the CLI
+    // refuses a pointer that escapes it; the fixture must do the same.
+    let mut manager =
+        pir::session_manager::SessionManager::create(".", &store).expect("create transcript");
+    // A transcript file only materializes once a conversation entry exists;
+    // the ownership marker alone is a custom entry and stays in memory.
+    manager
+        .append_message(pir::ai::types::Message::User(pir::ai::types::UserMessage {
+            role: pir::ai::types::UserRole::User,
+            content: vec![pir::ai::types::ContentBlock::Text(
+                pir::ai::types::TextContent {
+                    text: "previous task history".into(),
+                    text_signature: None,
+                },
+            )],
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 1,
+            sections: None,
+        }))
+        .expect("append transcript message");
+    manager
+        .append_custom_entry("task_host", Some(serde_json::json!({ "taskId": 3 })))
+        .expect("record owning task");
+    let transcript = manager
+        .session_file()
+        .expect("persistent transcript")
+        .to_path_buf();
+    drop(manager);
+    assert!(transcript.is_file(), "the fixture transcript must exist");
+    std::fs::write(
+        store.join(".task-session-path.7"),
+        transcript.to_string_lossy().as_bytes(),
+    )
+    .expect("write per-task pointer");
+
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--task-id",
+            "7",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("belongs to task 3, not task 7"),
+        "resuming the wrong transcript must be refused: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_resume_reports_a_missing_transcript_without_creating_artifacts() {
+    let root = crate::common::unique_temp_path("task-cli-no-transcript");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--task-id",
+            "9",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("has no transcript in store"),
+        "a resume without a transcript must be diagnosed: {stderr}"
+    );
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "a failed resume must not open the durable log"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_reports_a_locked_store_by_path() {
+    // `TaskStoreLock` maps its "live owner" failure to a diagnostic naming the
+    // store and the lock file, instead of a bare StoreInUse debug shape.
+    let root = crate::common::unique_temp_path("task-cli-store-locked");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+    // A lock naming THIS live process stands in for a second run's claim: the
+    // CLI sees a live owner and must refuse instead of opening a second writer.
+    std::fs::write(
+        store.join(".task.lock"),
+        format!("pid={}\ntoken=test-holder\n", std::process::id()),
+    )
+    .expect("write a live store lock");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("already in use"),
+        "a held store lock must be reported as an actionable error: {stderr}"
+    );
+    assert!(
+        stderr.contains(".task.lock"),
+        "the diagnostic must name the lock file: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -234,9 +234,12 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-          - name: macos-universal
+          - name: macos-arm64
             os: macos-latest
-            target: universal-apple-darwin
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
     env:
       TAG: ${{ needs.version.outputs.tag }}
       # Static musl Linux artifact. The target is musl (not glibc); musl-gcc
@@ -272,32 +275,10 @@ jobs:
       # logs. `--locked` builds against the committed Cargo.lock (which carries
       # the same version).
 
-      - name: Add Rust targets (macOS universal)
-        if: matrix.name == 'macos-universal'
-        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
-
       - name: Add Rust target
-        if: matrix.name != 'macos-universal'
         run: rustup target add ${{ matrix.target }}
 
-      - name: Build (macOS universal)
-        if: matrix.name == 'macos-universal'
-        run: |
-          cargo build --release --locked --bin pir --target x86_64-apple-darwin
-          cargo build --release --locked --bin pir --target aarch64-apple-darwin
-          cargo build --release --locked -p pir-phone-server --bin pir-phone-server --target x86_64-apple-darwin
-          cargo build --release --locked -p pir-phone-server --bin pir-phone-server --target aarch64-apple-darwin
-          lipo -create \
-            target/x86_64-apple-darwin/release/pir \
-            target/aarch64-apple-darwin/release/pir \
-            -output pir
-          lipo -create \
-            target/x86_64-apple-darwin/release/pir-phone-server \
-            target/aarch64-apple-darwin/release/pir-phone-server \
-            -output pir-phone-server
-
       - name: Build
-        if: matrix.name != 'macos-universal'
         run: |
           cargo build --release --locked --bin pir --target ${{ matrix.target }}
           cargo build --release --locked -p pir-phone-server --bin pir-phone-server --target ${{ matrix.target }}
@@ -312,15 +293,15 @@ jobs:
           chmod +x dist/pir dist/pir-phone-server
           tar -czf "pir-${TAG}-linux-x86_64-musl.tar.gz" -C dist pir pir-phone-server README.md
 
-      - name: Package (macOS universal)
-        if: matrix.name == 'macos-universal'
+      - name: Package (macOS)
+        if: startsWith(matrix.name, 'macos-')
         run: |
           mkdir -p dist
-          cp pir dist/pir
-          cp pir-phone-server dist/pir-phone-server
+          cp "target/${{ matrix.target }}/release/pir" dist/pir
+          cp "target/${{ matrix.target }}/release/pir-phone-server" dist/pir-phone-server
           cp README.md dist/
           chmod +x dist/pir dist/pir-phone-server
-          tar -czf "pir-${TAG}-macos-universal.tar.gz" -C dist pir pir-phone-server README.md
+          tar -czf "pir-${TAG}-${{ matrix.name }}.tar.gz" -C dist pir pir-phone-server README.md
 
       - name: Package (Windows)
         if: matrix.name == 'windows-x86_64'
@@ -333,13 +314,31 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath "pir-${env:TAG}-windows-x86_64.zip"
 
       # A binary that links is not necessarily a binary that runs: musl and
-      # universal builds are easy to break in ways `cargo build` accepts.
-      - name: Smoke test (Unix)
-        if: matrix.name != 'windows-x86_64'
+      # cross-built macOS binaries are easy to break in ways `cargo build`
+      # accepts.
+      - name: Smoke test (Linux)
+        if: matrix.name == 'linux-x86_64'
         shell: bash
         run: |
           ./dist/pir --version | grep -F "${TAG#v}"
           ./dist/pir-phone-server --version | grep -F "${TAG#v}"
+
+      # macos-latest is arm64: the x86_64 artifact is cross-built and may not
+      # be runnable under Rosetta on that runner, so verify its architecture
+      # instead of executing it.
+      - name: Smoke test (macOS)
+        if: matrix.name == 'macos-arm64'
+        shell: bash
+        run: |
+          ./dist/pir --version | grep -F "${TAG#v}"
+          ./dist/pir-phone-server --version | grep -F "${TAG#v}"
+
+      - name: Verify architecture (macOS x86_64)
+        if: matrix.name == 'macos-x86_64'
+        shell: bash
+        run: |
+          lipo -archs dist/pir | grep -qx "x86_64"
+          lipo -archs dist/pir-phone-server | grep -qx "x86_64"
 
       - name: Smoke test (Windows)
         if: matrix.name == 'windows-x86_64'

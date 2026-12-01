@@ -184,6 +184,74 @@ impl Provider for StopProvider {
     }
 }
 
+/// Succeeds on every turn, writing `marker` from its second turn onward so a
+/// check that fails on the first pass succeeds after the repair turn.
+struct MarkerProvider {
+    model: Model,
+    calls: Arc<AtomicUsize>,
+    marker: PathBuf,
+}
+
+impl Provider for MarkerProvider {
+    #[allow(clippy::misnamed_getters)]
+    fn id(&self) -> &str {
+        &self.model.provider
+    }
+
+    fn name(&self) -> &str {
+        "task marker provider"
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        vec![ApiKeyAuth::new(
+            "task test key",
+            vec!["TASK_TEST_KEY".into()],
+        )]
+    }
+
+    fn stream(
+        &self,
+        _model: &Model,
+        _context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        // Call 0 is phase one, call 1 is the final phase (its check must fail),
+        // so the marker appears only from the repair turn onward.
+        if call >= 2 {
+            std::fs::write(&self.marker, b"repaired").expect("write repair marker");
+        }
+        let message = AssistantMessage {
+            api: "fake-api".into(),
+            provider: "task-provider".into(),
+            model: "task-model".into(),
+            content: vec![ContentBlock::Text(TextContent {
+                text: "phase complete".into(),
+                text_signature: None,
+            })],
+            stop_reason: StopReason::Stop,
+            usage: Usage {
+                input: 30,
+                output: 10,
+                total_tokens: 40,
+                ..Usage::default()
+            },
+            timestamp: 1,
+            ..AssistantMessage::default()
+        };
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            message,
+        ));
+        stream
+    }
+}
+
 /// Calls the extension tool on each phase's first turn, then settles.
 struct ExtensionProbeProvider {
     model: Model,
@@ -394,11 +462,30 @@ async fn task_host_runs_two_phases_and_debits_one_budget() {
                 Message::User(user) if user.content.iter().any(|block| matches!(
                     block,
                     ContentBlock::Text(text)
-                        if text.text.contains("Objective: integration objective")
-                            && text.text.contains(&format!("Phase `{phase}`"))
+                        if text.text.contains(&format!("Phase `{phase}`"))
                 ))
             )),
-            "phase {phase} must receive its checkpoint objective"
+            "phase {phase} must receive its own phase instruction"
+        );
+        // The objective is the transcript's opening message, not repeated on
+        // every phase prompt: restating it would spend prompt tokens per phase
+        // on text the model already read.
+        let objective_mentions = request
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    Message::User(user) if user.content.iter().any(|block| matches!(
+                        block,
+                        ContentBlock::Text(text) if text.text.contains("integration objective")
+                    ))
+                )
+            })
+            .count();
+        assert!(
+            objective_mentions <= 1,
+            "phase {phase} must not repeat the objective (found {objective_mentions})"
         );
     }
     assert!(
@@ -536,6 +623,55 @@ export default function (pi) {
     (runtime, log)
 }
 
+#[test]
+fn task_budget_overrides_efficient_profile_implicit_caps() {
+    use pir::coding_agent::task::phase_performance_for_task;
+    use pir::config::settings::PerformanceProfile;
+
+    let efficient = PerformanceSettings {
+        profile: Some(PerformanceProfile::Efficient),
+        ..PerformanceSettings::default()
+    };
+    // The task's declared 500 turns / 500k tokens must not be silently cut to
+    // the efficient profile's 48 turns / 250k tokens.
+    let performance = phase_performance_for_task(
+        &efficient,
+        &TaskBudget {
+            max_turns: 500,
+            max_tokens: 500_000,
+        },
+    );
+    assert_eq!(performance.hard_turn_budget, Some(0));
+    assert_eq!(performance.max_total_tokens, Some(500_000));
+    assert_eq!(performance.soft_turn_budget, Some(24));
+
+    // An uncapped task stays uncapped: the profile's implicit token cap is not
+    // allowed to become an undeclared limit.
+    let unlimited = phase_performance_for_task(
+        &efficient,
+        &TaskBudget {
+            max_turns: u64::MAX,
+            max_tokens: 0,
+        },
+    );
+    assert_eq!(unlimited.max_total_tokens, Some(0));
+
+    // A smaller explicit user cap is preserved as a ceiling.
+    let explicit = PerformanceSettings {
+        profile: Some(PerformanceProfile::Efficient),
+        max_total_tokens: Some(100_000),
+        ..PerformanceSettings::default()
+    };
+    let explicit_cap = phase_performance_for_task(
+        &explicit,
+        &TaskBudget {
+            max_turns: u64::MAX,
+            max_tokens: 500_000,
+        },
+    );
+    assert_eq!(explicit_cap.max_total_tokens, Some(100_000));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn task_host_reuses_one_extension_runtime_across_phases() {
     let root = TestRoot::new();
@@ -662,7 +798,69 @@ async fn task_host_enforces_a_declared_check_after_the_phase() {
     assert_eq!(outcome.view.attempts[0].status, PhaseStatus::Ran);
     assert_eq!(outcome.view.attempts[1].status, PhaseStatus::CheckFailed);
     assert!(outcome.view.attempts[1].phase.contains("second"));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Two phases, then exactly one repair turn for the failed final check.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    host.close().await.expect("close host");
+}
+
+/// A failed acceptance check earns one repair turn in the same session: the
+/// retried check passes, so the task verifies instead of ending `Unverified`.
+#[tokio::test(flavor = "current_thread")]
+async fn task_host_repairs_a_failed_check_and_then_verifies() {
+    let root = TestRoot::new();
+    let marker = root.path().join("repair-marker");
+    // `test -f` keeps the check shell-portable across the CI platforms.
+    let check = format!("test -f {}", marker.display());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(MarkerProvider {
+        model: model(),
+        calls: Arc::clone(&calls),
+        marker,
+    }));
+    let mut transcript_manager =
+        SessionManager::create(&std::env::temp_dir().to_string_lossy(), root.path())
+            .expect("create test transcript");
+    transcript_manager
+        .append_custom_entry("task-test", Some(serde_json::json!({"created": true})))
+        .expect("materialize test transcript");
+    let transcript_path = transcript_manager
+        .session_file()
+        .expect("persistent session file")
+        .to_path_buf();
+    drop(transcript_manager);
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("create isolated agent dir");
+    let session = session_spec(
+        registry,
+        Some(SessionTranscript {
+            path: transcript_path,
+            dir: root.path().to_path_buf(),
+        }),
+        Some(agent_dir),
+    );
+    let host = TaskHost::open(TaskHostConfig {
+        store: root.path().join("durable"),
+        session,
+        lane: None,
+        lane_reason: None,
+        now: None,
+        timers: None,
+        pause: None,
+    })
+    .await
+    .expect("open task host");
+
+    let outcome = host
+        .run_task(spec(vec![CheckSpec::new(check, ".")]))
+        .await
+        .expect("settled task");
+    assert_eq!(outcome.view.status, TaskStatus::Verified);
+    assert_eq!(outcome.view.attempts[0].status, PhaseStatus::Ran);
+    assert_eq!(outcome.view.attempts[1].status, PhaseStatus::Ran);
+    // Phase one, phase two, then one repair turn.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     host.close().await.expect("close host");
 }
 
@@ -755,7 +953,7 @@ async fn task_host_cancels_in_flight_phase_from_context() {
         .expect("cancellation must settle the phase")
         .expect("phase task join")
         .expect("runner returns a phase outcome");
-    assert_eq!(result.status, PhaseStatus::Failed);
+    assert_eq!(result.status, PhaseStatus::Cancelled);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     host.close().await.expect("close task host");
 }
@@ -791,6 +989,42 @@ async fn task_host_store_lock_releases_on_close() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn task_host_drop_releases_the_store_lock_without_close() {
+    let root = TestRoot::new();
+    let (host, _, _, _, _) = host(root.path(), false, None).await;
+    drop(host);
+
+    // The fallback teardown is async (storage close precedes the unlock), so
+    // poll under a deadline instead of assuming one scheduling turn finishes
+    // it. Bounded: a lost unlock fails the test rather than hanging it.
+    let store = root.path().join("durable");
+    let reopened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut last: Option<String> = None;
+        loop {
+            match TaskHost::open(TaskHostConfig {
+                store: store.clone(),
+                session: session_spec(ProviderRegistry::default(), None, None),
+                lane: None,
+                lane_reason: None,
+                now: None,
+                timers: None,
+                pause: None,
+            })
+            .await
+            {
+                Ok(host) => return (host, last),
+                Err(error) => last = Some(error.to_string()),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the dropped host never released {}", store.display()));
+    let (reopened, _) = reopened;
+    reopened.close().await.expect("close reopened host");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn task_host_phase_observes_an_already_aborted_context() {
     let root = TestRoot::new();
     let (host, calls, _, _, _) = host(root.path(), false, None).await;
@@ -809,8 +1043,8 @@ async fn task_host_phase_observes_an_already_aborted_context() {
             pir::durable::Context::with_signal(signal),
         )
         .await
-        .expect("cancelled phase returns a failure outcome");
-    assert_eq!(outcome.status, PhaseStatus::Failed);
+        .expect("cancelled phase returns a cancellation outcome");
+    assert_eq!(outcome.status, PhaseStatus::Cancelled);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     host.close().await.expect("close host");
 }
@@ -840,5 +1074,35 @@ async fn engine_phase_runner_applies_host_pause_policy() {
         .expect("phase runs");
     assert_eq!(outcome.pause_until, Some(expected_until));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    host.close().await.expect("close host");
+}
+
+/// A failed check that dumps a large log must not copy that log verbatim into
+/// the durable record, the diagnostic line and the model's repair prompt.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_check_bounds_the_output_it_records() {
+    let root = TestRoot::new();
+    let (host, _calls, _requests, _started, _transcript) = host(root.path(), false, None).await;
+    let outcome = host
+        .phase_runner()
+        .run_phase(
+            &TaskPhase::new("final", "finish the work"),
+            "bounded output objective",
+            &TaskBudget {
+                max_turns: 2,
+                max_tokens: 0,
+            },
+            &[CheckSpec::new("seq 1 40000 >&2; exit 9", ".")],
+            pir::durable::Context::background(),
+        )
+        .await
+        .expect("phase returns an outcome");
+    assert_eq!(outcome.status, PhaseStatus::CheckFailed);
+    let note = outcome.note.as_deref().expect("the check records why");
+    assert!(
+        note.chars().count() < 4_000,
+        "the note must be bounded, got {} chars",
+        note.chars().count()
+    );
     host.close().await.expect("close host");
 }

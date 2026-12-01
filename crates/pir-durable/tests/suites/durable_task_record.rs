@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use pir_durable::context::Context;
 use pir_durable::harness::scheduler::{TaskScheduler, TaskSchedulerOptions};
 use pir_durable::harness::settings::Settings;
-use pir_durable::harness::task::Task;
+use pir_durable::harness::task::{ErasedTask, Task};
 use pir_durable::harness::task_record::{
     task_record_task, CheckSpec, PhaseOutcome, PhaseRecord, PhaseRunner, PhaseStatus, TaskBudget,
     TaskCheckpoint, TaskCheckpointError, TaskPhase, TaskRecordView, TaskSpec, TaskStatus,
@@ -39,7 +39,7 @@ use pir_durable::ids::TaskId;
 use pir_durable::session::facade::ConversationOwnership;
 use pir_durable::session::transaction::{TaskOptions, TaskOwnership};
 use pir_durable::storage::jsonl::JsonlStorage;
-use pir_durable::types::{Storage, TaskRecord, TaskState};
+use pir_durable::types::{Storage, TaskOutcome, TaskRecord, TaskState};
 use pir_durable::ConversationId;
 
 // ── fake clock ─────────────────────────────────────────────────────────────
@@ -1014,11 +1014,10 @@ async fn a_phase_record_round_trips_through_the_checkpoint() {
     );
 }
 
-/// `Value` is used by the record's spec slot; this pins that a checkpoint with
-/// no phases in its spec reads back as empty rather than panicking — the shape
-/// an aborted task can leave behind.
-#[tokio::test]
-async fn an_empty_spec_reads_back_as_empty_not_a_panic() {
+/// A checkpoint without declared phases is malformed, not an empty successful
+/// task. It must be rejected before `settle()` can turn it into `Verified`.
+#[test]
+fn an_empty_spec_is_rejected_instead_of_reading_as_verified() {
     let value = json!({
         "version": TASK_RECORD_VERSION,
         "objective": "empty",
@@ -1027,10 +1026,40 @@ async fn an_empty_spec_reads_back_as_empty_not_a_panic() {
         "attempts": [],
         "status": "running",
     });
-    let read = TaskCheckpoint::from_value(&value).expect("reads back");
-    assert!(read.phases().is_empty());
-    assert!(read.checks().is_empty());
-    assert_eq!(read.current_phase(), None);
+    assert!(matches!(
+        TaskCheckpoint::from_value(&value),
+        Err(TaskCheckpointError::MissingField {
+            field: "spec.phases"
+        })
+    ));
+
+    // A present-but-empty list and a partially described phase are refused for
+    // the same reason: "no work" must never become "work verified".
+    let mut empty_list = value.clone();
+    empty_list["spec"] = json!({ "phases": [] });
+    assert!(matches!(
+        TaskCheckpoint::from_value(&empty_list),
+        Err(TaskCheckpointError::EmptyPhases)
+    ));
+    let mut half_phase = value.clone();
+    half_phase["spec"] = json!({ "phases": [{ "name": "only-a-name" }] });
+    assert!(matches!(
+        TaskCheckpoint::from_value(&half_phase),
+        Err(TaskCheckpointError::MalformedField {
+            field: "spec.phases[].instruction"
+        })
+    ));
+
+    // Duplicate names would let one `Ran` entry satisfy two phases.
+    let mut duplicates = value.clone();
+    duplicates["spec"] = json!({ "phases": [
+        { "name": "same", "instruction": "one" },
+        { "name": "same", "instruction": "two" }
+    ] });
+    assert!(matches!(
+        TaskCheckpoint::from_value(&duplicates),
+        Err(TaskCheckpointError::DuplicatePhase { name }) if name == "same"
+    ));
 }
 
 /// The scheduler-facing phase set of a record definition is a single dispatch
@@ -1053,6 +1082,57 @@ async fn the_dispatch_handler_is_shared_across_declarations() {
         task_with_runner.definition().phases.len(),
         "installing a runner does not change the phase set"
     );
+    assert!(
+        task.abort_handler().is_some(),
+        "a record definition must install the abort handler that settles a \
+         cancellation instead of faulting"
+    );
+}
+
+/// A cancellation reaches the record as a readable `Aborted` outcome with the
+/// checkpoint preserved, not as a fault that loses the attempt ledger.
+#[tokio::test]
+async fn an_aborted_task_settles_readable_not_faulted() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = World::open(TempDir::new("abort"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+    let gate = runner.pause_before(1);
+    world.scheduler.resume();
+
+    // Wait until phase 1 committed and phase 2 is held inside the runner.
+    let _ = wait_for_state(&world, id, |record| {
+        TaskRecordView::read(record).is_ok_and(|view| view.attempts.len() == 1)
+    })
+    .await;
+    // `abort` waits for the ordinary invocation to end, and the runner is
+    // holding it. Release the hold as soon as the durable mark lands, then
+    // let the abort invocation settle the record.
+    let abort = world.scheduler.abort(id);
+    let release = async {
+        let _ = wait_for_state(&world, id, |record| record.abort_requested).await;
+        gate.notify_one();
+    };
+    let (abort, ()) = tokio::join!(abort, release);
+    abort.expect("abort the task");
+
+    let record = world.wait_terminal(id).await;
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "cancellation must settle Aborted, got {:?}",
+        record.state
+    );
+    let view = TaskRecordView::read(&record).expect("aborted record reads its checkpoint");
+    assert_eq!(
+        view.status,
+        TaskStatus::Running,
+        "the cancelled phase is still owed"
+    );
+    assert_eq!(view.attempts.len(), 1, "phase 1's result survives");
 }
 
 // ── B4: scheduled continuation ─────────────────────────────────────────────

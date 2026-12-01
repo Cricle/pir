@@ -3745,10 +3745,32 @@ fn build_registry(
             }
         };
         match result {
-            Ok(()) => candidates.push(RegisteredPlugin {
-                info: plugin.info().clone(),
-                registrations,
-            }),
+            Ok(()) => {
+                // Compiled builtins are part of the base definitions and are
+                // handled by the normal selection (`agent_session/build.rs`
+                // filters extension tools by `source != "builtin"`). Their
+                // tools were registered with an EMPTY `source_info`, so that
+                // filter treated them as extension tools and a resumed session
+                // re-activated them on top of the recorded loadout — the
+                // 4-tools-then-6 regression. Stamping the builtin identity here
+                // fixes the filter for every builtin at once; the MCP plugin
+                // still re-activates its own server-derived bridges.
+                let builtin_path = plugin.info().path.clone();
+                if builtin_path.starts_with(crate::plugins::BUILTIN_PATH_PREFIX) {
+                    for (def, _) in &mut registrations.tools {
+                        if def.source_info.source.is_empty() {
+                            def.source_info.source = "builtin".to_owned();
+                        }
+                        if def.source_info.path.is_empty() {
+                            def.source_info.path = builtin_path.clone();
+                        }
+                    }
+                }
+                candidates.push(RegisteredPlugin {
+                    info: plugin.info().clone(),
+                    registrations,
+                })
+            }
             Err(error) => diagnostics.push(PluginDiagnostic {
                 kind: super::registry::DiagnosticKind::Error,
                 path: plugin.info().path.clone(),

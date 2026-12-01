@@ -1140,7 +1140,7 @@ pub enum Command {
         /// Durable task id to resume from the selected task store
         #[arg(long = "task-id", value_name = "ID", conflicts_with_all = ["phases", "budget_turns", "budget_tokens"])]
         task_id: Option<String>,
-        /// Durable task storage directory (default: next to the session file)
+        /// Durable task storage directory (default: `<session-dir>/tasks`)
         #[arg(long = "task-store", value_name = "DIR")]
         task_store: Option<String>,
         /// Emit one machine-readable JSON summary

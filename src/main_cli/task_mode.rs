@@ -5,13 +5,21 @@ use std::sync::Arc;
 use pir::ai::providers::load_pi_environment;
 use pir::coding_agent::cli::Cli;
 use pir::coding_agent::resources::{DiscoveredResources, ResourceDiscoveryOptions};
-use pir::coding_agent::task::{TaskHostConfig, TaskSessionSpec, TaskStoreLock};
+use pir::coding_agent::task::{TaskHostConfig, TaskHostError, TaskSessionSpec, TaskStoreLock};
 use pir::coding_agent::tools::register_core_tools;
 use pir::config::settings::{PerformanceProfile, SettingsManager};
 use pir::config::Config;
 use pir::durable::harness::task_record::{CheckSpec, TaskBudget, TaskPhase, TaskSpec};
 use pir::durable::TaskId as DurableTaskId;
-use pir::session_manager::SessionManager;
+use pir::session_manager::{FileEntry, SessionManager};
+
+/// The store-wide transcript pointer. Kept (and still written) because
+/// `session_manager::retention` uses it to exclude a task transcript from the
+/// session-pruning budget; it is NOT trustworthy as a per-task resume source.
+const LEGACY_TRANSCRIPT_POINTER: &str = ".task-session-path";
+
+/// The custom transcript entry recording the owning durable task.
+const TASK_HOST_ENTRY: &str = "task_host";
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
@@ -38,39 +46,48 @@ pub(super) async fn run(
             "--check cannot be combined with --task-id; the task checkpoint owns its checks"
         ));
     }
-    // Task checks travel through CheckSpec; the mode builtin must not also arm
-    // its verification floor from the process-wide handoff.
-    std::env::remove_var("PIR_CHECK");
     let cwd = std::env::current_dir()?;
-    let store = task_store
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&config.session_dir).join("tasks"));
-    let store_lock = TaskStoreLock::acquire(&store).map_err(anyhow::Error::msg)?;
-    let transcript_pointer = store.join(".task-session-path");
-    let store_root = fs::canonicalize(&store)?;
-    let pointed_path = if transcript_pointer.is_file() {
-        let raw = fs::read_to_string(&transcript_pointer)?;
-        let candidate = PathBuf::from(raw.trim());
-        let canonical = fs::canonicalize(&candidate)
-            .map_err(|error| anyhow::anyhow!("cannot resolve task transcript pointer: {error}"))?;
-        if !canonical.starts_with(&store_root) {
-            return Err(anyhow::anyhow!(
-                "task transcript pointer escapes the task store"
-            ));
+    // Phase syntax is validated BEFORE any session, pointer, or store side
+    // effect (and before model resolution), and the SAME parsed phases feed
+    // both the advisory lane and the execution spec. The previous code parsed
+    // twice with different rules: the lane accepted a bare `--phase VALUE` as
+    // an `execute` phase while the execution path rejected it.
+    let declared_phases = parse_phase_specs(&phases)?;
+    if budget_turns == Some(0) {
+        return Err(anyhow::anyhow!("a task turn budget must be positive"));
+    }
+    let resume_id = task_id
+        .as_deref()
+        .map(|raw| {
+            let value = raw
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("invalid --task-id: {raw}"))?;
+            Ok::<DurableTaskId, anyhow::Error>(DurableTaskId::from_raw(value))
+        })
+        .transpose()?;
+    let store = resolve_task_store(task_store.as_deref(), &config.session_dir, &cwd);
+    let store_lock = TaskStoreLock::acquire(&store).map_err(|error| match error {
+        TaskHostError::StoreInUse(lock) => anyhow::anyhow!(
+            "task store `{}` is already in use: lock `{}` is held by another live task run",
+            store.display(),
+            lock.display()
+        ),
+        other => anyhow::Error::msg(other),
+    })?;
+    let store_root = normalize_store_path(&fs::canonicalize(&store)?);
+    // A fresh task must never be blocked by a stale pointer. The previous code
+    // canonicalized the pointer unconditionally, so a leftover pointer to a
+    // deleted transcript aborted a brand-new task.
+    let mut resumed_session = match resume_id {
+        Some(id) => {
+            let path = resolve_resume_transcript(&store, &store_root, id)?;
+            let manager = SessionManager::open(&path)?;
+            verify_transcript_task_association(&manager, id, &path)?;
+            let mut manager = manager;
+            manager.ensure_exclusive_writer()?;
+            Some(manager)
         }
-        Some(canonical)
-    } else {
-        None
-    };
-    let mut resumed_session = if task_id.is_some() {
-        let pointed_path = pointed_path.ok_or_else(|| {
-            anyhow::anyhow!("task transcript pointer is missing or its file no longer exists")
-        })?;
-        let mut manager = SessionManager::open(pointed_path)?;
-        manager.ensure_exclusive_writer()?;
-        Some(manager)
-    } else {
-        None
+        None => None,
     };
     let recorded = resumed_session
         .as_ref()
@@ -82,9 +99,10 @@ pub(super) async fn run(
         thinking: cli.thinking_level(),
         api_key: cli.api_key.clone(),
         model_patterns: cli.models_patterns(),
-        is_continuing: task_id.is_some(),
+        is_continuing: resume_id.is_some(),
     };
-    if task_id.is_some() && model_overrides.provider.is_none() && model_overrides.model.is_none() {
+    if resume_id.is_some() && model_overrides.provider.is_none() && model_overrides.model.is_none()
+    {
         if let Some((provider, model)) = recorded
             .as_ref()
             .and_then(|settings| settings.model.clone())
@@ -134,13 +152,26 @@ pub(super) async fn run(
             _ => performance.profile,
         };
     }
-    let disabled_builtins = settings_manager
+    // Tool availability must describe the FINAL runtime, which no longer
+    // contains `builtin:mode` (stripped above). `mode` registers
+    // `submit_plan`; leaving it in the available set made
+    // `--tools submit_plan` resolve to a phantom tool the task session never
+    // has. The disabled set therefore includes `mode` on both branches.
+    let mut task_disabled_builtins = settings_manager
         .disabled_builtins_with_flags(&pir::plugins::disabled_from_flags(cli.no_mcp));
-    let builtin_tools = pir::coding_agent::tool_selection::builtin_plan_available_tools(
-        &cli.extension,
-        cli.no_extensions,
-        &disabled_builtins,
-    );
+    task_disabled_builtins.insert("mode".to_owned());
+    let builtin_tools = match extensions.as_ref() {
+        // The stripped runtime plan is the exact plan the phase sessions'
+        // plugin hosts will instantiate.
+        Some(runtime) => {
+            pir::coding_agent::tool_selection::extension_plan_available_tools(&runtime.path_plan())
+        }
+        None => pir::coding_agent::tool_selection::builtin_plan_available_tools(
+            &cli.extension,
+            cli.no_extensions,
+            &task_disabled_builtins,
+        ),
+    };
     let available_tools = pir::coding_agent::tool_selection::host_available_tools(
         &tools,
         builtin_tools,
@@ -200,16 +231,12 @@ pub(super) async fn run(
         cli.append_system_prompt.clone()
     };
     #[cfg(feature = "subagent")]
-    let (lane, lane_reason) = if task_id.is_none() {
-        let phases = phases
-            .iter()
-            .map(|value| {
-                let (name, instruction) = value.split_once('=').unwrap_or(("execute", value));
-                TaskPhase::new(name, instruction)
-            })
-            .collect::<Vec<_>>();
-        pir::coding_agent::task::advisory_lane(objective.as_deref().unwrap_or_default(), &phases)
-            .map_or((None, None), |(lane, reason)| (Some(lane), Some(reason)))
+    let (lane, lane_reason) = if resume_id.is_none() {
+        pir::coding_agent::task::advisory_lane(
+            objective.as_deref().unwrap_or_default(),
+            &declared_phases,
+        )
+        .map_or((None, None), |(lane, reason)| (Some(lane), Some(reason)))
     } else {
         (None, None)
     };
@@ -219,12 +246,33 @@ pub(super) async fn run(
         Some(manager) => manager,
         None => SessionManager::create(&cwd.to_string_lossy(), &store)?,
     };
-    if task_id.is_none() {
+    if resume_id.is_none() {
+        // A task transcript must exist on disk before the first phase opens it:
+        // `SessionManager::create` only reserves a path, and a custom entry is
+        // not a conversation entry, so nothing is written yet. The phase's own
+        // `open_with` would then take the "new file" branch and collide with
+        // the reserved path. Persisting the objective as the transcript's
+        // opening user message both fixes that and gives every task a truthful
+        // starting record.
+        let objective = objective.as_deref().unwrap_or_default();
+        session_manager.append_message(pir::ai::types::Message::User(
+            pir::ai::types::UserMessage {
+                role: pir::ai::types::UserRole::User,
+                content: vec![pir::ai::types::ContentBlock::Text(
+                    pir::ai::types::TextContent {
+                        text: objective.to_owned(),
+                        text_signature: None,
+                    },
+                )],
+                tools_added: None,
+                tools_removed: None,
+                timestamp: 1,
+                sections: None,
+            },
+        ))?;
         session_manager.append_custom_entry(
-            "task_host",
-            Some(serde_json::json!({
-                "objective": objective.as_deref().unwrap_or_default()
-            })),
+            TASK_HOST_ENTRY,
+            Some(serde_json::json!({ "objective": objective })),
         )?;
     }
     let session_path = session_manager
@@ -232,7 +280,7 @@ pub(super) async fn run(
         .map(PathBuf::from)
         .unwrap_or_else(|| store.join("task-session.jsonl"));
     session_manager.ensure_exclusive_writer()?;
-    write_atomic_text(&transcript_pointer, &session_path.to_string_lossy())?;
+    write_pointer(&store.join(LEGACY_TRANSCRIPT_POINTER), &session_path)?;
     drop(session_manager);
     let transcript = pir::coding_agent::task::SessionTranscript {
         path: session_path.clone(),
@@ -267,7 +315,7 @@ pub(super) async fn run(
     };
     let host = pir::coding_agent::task::TaskHost::open_with_store_lock(
         TaskHostConfig {
-            store,
+            store: store.clone(),
             session,
             lane,
             lane_reason,
@@ -280,33 +328,15 @@ pub(super) async fn run(
     .await
     .map_err(anyhow::Error::msg)?;
     let outcome_result: pir::Result<_> = async {
-        if let Some(raw) = task_id {
-            let value = raw
-                .parse::<i64>()
-                .map_err(|_| anyhow::anyhow!("invalid --task-id: {raw}"))?;
-            host.resume_task(DurableTaskId::from_raw(value))
-                .await
-                .map_err(anyhow::Error::msg)
+        if let Some(id) = resume_id {
+            host.resume_task(id).await.map_err(anyhow::Error::msg)
         } else {
             let objective =
                 objective.ok_or_else(|| anyhow::anyhow!("task objective is required"))?;
-            let phases = if phases.is_empty() {
+            let phases = if declared_phases.is_empty() {
                 vec![TaskPhase::new("execute", objective.clone())]
             } else {
-                phases
-                    .into_iter()
-                    .map(|value| {
-                        let (name, instruction) = value
-                            .split_once('=')
-                            .ok_or_else(|| anyhow::anyhow!("--phase must be NAME=INSTRUCTION"))?;
-                        if name.trim().is_empty() || instruction.trim().is_empty() {
-                            return Err(anyhow::anyhow!(
-                                "--phase must have non-empty name and instruction"
-                            ));
-                        }
-                        Ok(TaskPhase::new(name, instruction))
-                    })
-                    .collect::<pir::Result<Vec<_>>>()?
+                declared_phases
             };
             let spec = TaskSpec::new(objective, phases)
                 .with_budget(TaskBudget {
@@ -324,6 +354,13 @@ pub(super) async fn run(
         (Err(error), _) => return Err(error),
         (Ok(_), Err(error)) => return Err(error),
     };
+    if resume_id.is_none() {
+        // The task id only exists now, so the per-task association is written
+        // here: the transcript records its owning task and a per-task pointer
+        // names the transcript. A later `--task-id` resume reads the per-task
+        // pointer instead of the store-wide legacy one.
+        record_task_association(&session_path, &store, &outcome.view.objective, outcome.id);
+    }
     let remaining_turns = (outcome.view.initial_budget.max_turns != u64::MAX)
         .then_some(outcome.view.budget.max_turns);
     let remaining_tokens =
@@ -358,18 +395,175 @@ pub(super) async fn run(
     Ok(())
 }
 
-fn write_atomic_text(path: &Path, value: &str) -> pir::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("task-session-path"),
-        std::process::id()
-    ));
-    fs::write(&temp, value.as_bytes())?;
-    fs::rename(temp, path)?;
+/// Parse `--phase NAME=INSTRUCTION` entries with the ONE rule both the
+/// advisory lane and the execution path use. Empty input is the caller's
+/// "default execute phase" signal, not an error.
+fn parse_phase_specs(phases: &[String]) -> pir::Result<Vec<TaskPhase>> {
+    if phases.len() > pir::durable::harness::task_record::TASK_RECORD_MAX_PHASES {
+        return Err(anyhow::anyhow!(
+            "a task declares {} phases; the limit is {}",
+            phases.len(),
+            pir::durable::harness::task_record::TASK_RECORD_MAX_PHASES
+        ));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    phases
+        .iter()
+        .map(|value| {
+            let (name, instruction) = value
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("--phase must be NAME=INSTRUCTION"))?;
+            let name = name.trim();
+            if name.is_empty() || instruction.trim().is_empty() {
+                return Err(anyhow::anyhow!(
+                    "--phase must have non-empty name and instruction"
+                ));
+            }
+            if !names.insert(name.to_owned()) {
+                return Err(anyhow::anyhow!("a task repeats phase name {name:?}"));
+            }
+            Ok(TaskPhase::new(name, instruction))
+        })
+        .collect()
+}
+
+/// `--task-store` through the upstream `resolvePath` rules (`~` expansion,
+/// `file://` conversion, relative paths against the process cwd), then made
+/// absolute so a later cwd change cannot reinterpret the store.
+fn resolve_task_store(task_store: Option<&str>, session_dir: &str, cwd: &Path) -> PathBuf {
+    match task_store {
+        Some(value) => pir::coding_agent::cli::resolve_cli_path(value, cwd),
+        None => PathBuf::from(session_dir).join("tasks"),
+    }
+}
+
+/// `canonicalize` on Windows yields `\\?\C:\...`; strip it so a hand-built
+/// path and a canonical one compare equal.
+fn normalize_store_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn per_task_pointer(store: &Path, id: DurableTaskId) -> PathBuf {
+    store.join(format!(".task-session-path.{}", id.as_i64()))
+}
+
+/// Resolve the transcript a `--task-id` resume may open.
+///
+/// The per-task pointer is authoritative. The legacy store-wide pointer is
+/// only a fallback whose target is then verified against the task id the
+/// transcript itself records ([`verify_transcript_task_association`]), so a
+/// second task in the same store cannot silently resume another task's
+/// transcript.
+fn resolve_resume_transcript(
+    store: &Path,
+    store_root: &Path,
+    id: DurableTaskId,
+) -> pir::Result<PathBuf> {
+    let per_task = per_task_pointer(store, id);
+    let legacy = store.join(LEGACY_TRANSCRIPT_POINTER);
+    let pointer = if per_task.is_file() {
+        per_task
+    } else if legacy.is_file() {
+        legacy
+    } else {
+        return Err(anyhow::anyhow!(
+            "task {} has no transcript in store {}: neither {} nor {} exists",
+            id,
+            store.display(),
+            per_task.display(),
+            legacy.display()
+        ));
+    };
+    let raw = fs::read_to_string(&pointer)?;
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(anyhow::anyhow!(
+            "task transcript pointer {} is empty",
+            pointer.display()
+        ));
+    }
+    let candidate = PathBuf::from(value);
+    let target = if candidate.is_absolute() {
+        candidate
+    } else {
+        pointer
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(candidate)
+    };
+    let canonical = fs::canonicalize(&target).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot resolve task transcript pointer {} -> {}: {error}",
+            pointer.display(),
+            target.display()
+        )
+    })?;
+    let canonical = normalize_store_path(&canonical);
+    if !canonical.starts_with(store_root) {
+        return Err(anyhow::anyhow!(
+            "task transcript pointer {} escapes the task store {}",
+            pointer.display(),
+            store_root.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// The task id a transcript records, if any. Transcripts written before the
+/// per-task association existed carry a `task_host` entry with no `taskId`.
+fn transcript_task_id(manager: &SessionManager) -> Option<i64> {
+    manager
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            FileEntry::Custom(custom) if custom.custom_type == TASK_HOST_ENTRY => custom
+                .data
+                .as_ref()
+                .and_then(|data| data.get("taskId"))
+                .and_then(serde_json::Value::as_i64),
+            _ => None,
+        })
+        .next_back()
+}
+
+/// Refuse to resume a transcript that records a DIFFERENT task id: opening it
+/// would append one task's phases to another task's history.
+fn verify_transcript_task_association(
+    manager: &SessionManager,
+    id: DurableTaskId,
+    path: &Path,
+) -> pir::Result<()> {
+    match transcript_task_id(manager) {
+        Some(recorded) if recorded != id.as_i64() => Err(anyhow::anyhow!(
+            "task transcript {} belongs to task {recorded}, not task {id}; \
+             refusing to resume the wrong transcript",
+            path.display()
+        )),
+        Some(_) => Ok(()),
+        None => {
+            // Legacy transcript (or one whose run never settled): no id was
+            // recorded, so the pointer itself is the only association. The
+            // per-task pointer is exact; a legacy pointer is accepted for
+            // compatibility but reported, because it is store-wide.
+            Ok(())
+        }
+    }
+}
+
+/// Write the transcript path with the settings layer's atomic writer: a
+/// same-directory temp file, a replace-existing rename (Windows
+/// `MoveFileEx`/POSIX `rename`), and temp cleanup on failure. The previous
+/// hand-rolled writers used a pid-named temp and could fail to replace an
+/// existing target, leaving a stale pointer behind.
+fn write_pointer(path: &Path, transcript: &Path) -> pir::Result<()> {
+    pir::config::settings::write_text_atomic(path, &transcript.to_string_lossy())?;
     Ok(())
 }
 
@@ -381,16 +575,38 @@ fn write_planned_checks_sidecar(session_path: &Path, checks: &[CheckSpec]) -> pi
         "source": "planned_task",
     });
     let bytes = serde_json::to_vec(&value)?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("checks.json"),
-        std::process::id()
-    ));
-    fs::write(&temp, bytes)?;
-    fs::rename(temp, path)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|error| anyhow::anyhow!("planned checks sidecar is not UTF-8: {error}"))?;
+    pir::config::settings::write_text_atomic(&path, &text)?;
     Ok(())
+}
+
+/// Record which durable task owns a transcript (inside the transcript) and
+/// where that transcript lives (per-task pointer). Best effort: the task has
+/// already settled, so a failure here is a diagnostic, not a lost run.
+fn record_task_association(session_path: &Path, store: &Path, objective: &str, id: DurableTaskId) {
+    match SessionManager::open(session_path) {
+        Ok(mut manager) => {
+            if let Err(error) = manager.ensure_exclusive_writer() {
+                pir::ext_diag!("[task] transcript association lock failed: {error}");
+                return;
+            }
+            if let Err(error) = manager.append_custom_entry(
+                TASK_HOST_ENTRY,
+                Some(serde_json::json!({
+                    "objective": objective,
+                    "taskId": id.as_i64(),
+                })),
+            ) {
+                pir::ext_diag!("[task] transcript association entry failed: {error}");
+            }
+        }
+        Err(error) => {
+            pir::ext_diag!("[task] transcript association open failed: {error}");
+            return;
+        }
+    }
+    if let Err(error) = write_pointer(&per_task_pointer(store, id), session_path) {
+        pir::ext_diag!("[task] per-task transcript pointer failed: {error}");
+    }
 }

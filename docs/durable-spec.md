@@ -411,6 +411,13 @@ not the error).
   cannot truncate while a read-only map is alive; `Arc<Mmap>`+`Cow` shared-prefix snapshots remain proven only as
   prototypes (`session_manager`'s tail-page/`load_entries_from_file_mapped` readers are the
   agent-session-side mmap users, not `durable`).
+
+  A durable store directory is **not** a session directory: it holds `main.jsonl`/`ids.jsonl` (the durable log,
+  not transcripts) and `.task.lock` (the store claim). Session retention therefore refuses a store root outright
+  and never recurses into one, so `pir sessions prune` cannot delete `main.jsonl`, `ids.jsonl` or the transcript
+  `.task-session-path` points at. The pointer value is resolved against the pointer's own directory when relative;
+  a stale/dangling pointer protects only the exact path it names (path-scoped), not every session beside it.
+
 - **SQLite** is implemented (`crates/pir-durable/src/storage/sqlite/`) as a third backend behind the optional `rusqlite`
   driver (compiled with this crate's `sqlite` feature, `crates/pir-durable/src/storage/mod.rs:11-13`); WAL with
   `synchronous = NORMAL` unless `SqliteStorageOptions::fsync` upgrades it to `FULL`

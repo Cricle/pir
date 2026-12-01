@@ -138,6 +138,20 @@ fn resolve_extension_paths_in(
             pir::coding_agent::tool_selection::builtin_paths_for_selected_tools(&requested),
         );
     }
+    // `builtin:mcp` is not default-on (its resource tools and server lifecycle
+    // cost schema on every request), but a user who configured servers in
+    // `mcp.json` expects them to work without also naming the builtin. The
+    // probe reads the same two files the plugin reads, so "has servers
+    // configured" is the switch, and `--no-mcp` / `disabledBuiltinExtensions`
+    // still remove it later in this function.
+    if !cli.no_extensions
+        && pir::config::mcp::has_configured_servers(&agent_dir, &project_dir, trust_project)
+    {
+        let path = std::path::PathBuf::from(format!("{}mcp", pir::plugins::BUILTIN_PATH_PREFIX));
+        if !cli_extension_paths.contains(&path) {
+            cli_extension_paths.push(path);
+        }
+    }
     // `--only-builtin` short-circuits discovery entirely: no settings scope
     // expansion, no auto-directory probing, no installed-package scan. The
     // plan is CLI `builtin:<name>` entries plus the default builtins, and any

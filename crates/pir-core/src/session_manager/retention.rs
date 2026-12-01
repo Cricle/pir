@@ -568,7 +568,15 @@ pub struct PruneReport {
     #[serde(default)]
     pub skipped_active: usize,
     /// Per-file failures (unreadable/non-session files are never deleted).
+    #[serde(default)]
     pub errors: Vec<String>,
+    /// Informational lines: files deliberately left out of the retention
+    /// budget (junk `.jsonl`, task transcripts, skipped durable task stores).
+    /// These are NOT failures; they used to be folded into `errors`, which
+    /// made a healthy store look broken in `--json` output and exit-status
+    /// checks. Additive so existing JSON consumers keep parsing.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 impl PruneReport {
@@ -578,26 +586,139 @@ impl PruneReport {
         self.bytes_freed = self.bytes_freed.saturating_add(other.bytes_freed);
         self.skipped_active += other.skipped_active;
         self.errors.extend(other.errors);
+        self.notices.extend(other.notices);
+    }
+}
+
+/// Name of the pointer file a durable task store drops next to its transcript.
+const TASK_SESSION_POINTER: &str = ".task-session-path";
+
+/// Marker file every durable task store carries (`TaskStoreLock::acquire`).
+const TASK_STORE_LOCK: &str = ".task.lock";
+
+/// Marker file the durable JSONL store creates in its root (`MAIN_FILE`).
+const TASK_STORE_MAIN: &str = "main.jsonl";
+
+/// Resolve a durable task's transcript pointer the way its writer meant it.
+///
+/// `pointer` is the `.task-session-path` file itself. The stored value may be
+/// absolute (what `pir task` writes) or relative; a relative value is resolved
+/// against the POINTER'S DIRECTORY, not the process cwd, because that is the
+/// only base that survives a cwd change between runs. Returns `None` when the
+/// pointer is absent/unreadable/empty.
+pub fn task_pointer_target(pointer: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(pointer).ok()?;
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(value);
+    if candidate.is_absolute() {
+        Some(lexical_normalize(&candidate))
+    } else {
+        let parent = pointer.parent().unwrap_or_else(|| Path::new("."));
+        Some(lexical_normalize(&parent.join(candidate)))
     }
 }
 
 fn normalized(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    std::fs::canonicalize(path)
+        .map(|resolved| strip_verbatim(&resolved))
+        .unwrap_or_else(|_| lexical_normalize(path))
 }
 
-fn is_task_transcript(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
+/// `canonicalize` on Windows yields `\\?\C:\...` verbatim prefixes while a
+/// hand-built path does not; comparing the two spellings directly would claim
+/// two names for one file are different.
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        // Keep UNC (`\\?\UNC\server\share`) as a normal UNC path.
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Whether two path spellings name the same file.
+///
+/// Canonicalization resolves symlinks/`..`/short names when the file exists;
+/// the lexical fallback still compares component-by-component (and folds case
+/// on Windows) so a path that does not exist yet is not mistaken for a
+/// different file just because of spelling.
+pub fn same_path(left: &Path, right: &Path) -> bool {
+    let left = normalized(left);
+    let right = normalized(right);
+    if left == right {
+        return true;
+    }
+    let key = |component: Component<'_>| {
+        let text = component.as_os_str().to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
     };
-    let pointer = parent.join(".task-session-path");
-    let Ok(raw) = std::fs::read_to_string(pointer) else {
-        return false;
+    let left_parts: Vec<String> = left.components().map(key).collect();
+    let right_parts: Vec<String> = right.components().map(key).collect();
+    left_parts == right_parts
+}
+
+/// A session transcript owned by a durable task: exactly the path named by
+/// the legacy `.task-session-path` pointer or one of the per-task
+/// `.task-session-path.<id>` pointers. The check is deliberately path-scoped:
+/// a sibling session in the same directory is still a normal retention
+/// candidate. Directory-level protection for durable stores lives in
+/// [`is_durable_task_store_root`] (`prune_session_dir` / the recursive walk).
+fn task_pointer_targets(dir: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    if let Some(target) = task_pointer_target(&dir.join(TASK_SESSION_POINTER)) {
+        targets.push(target);
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return targets;
     };
-    normalized(&PathBuf::from(raw.trim())) == normalized(path)
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&format!("{TASK_SESSION_POINTER}.")) {
+            if let Some(target) = task_pointer_target(&entry.path()) {
+                targets.push(target);
+            }
+        }
+    }
+    targets
+}
+
+fn is_task_transcript(path: &Path, targets: &[PathBuf]) -> bool {
+    targets.iter().any(|target| same_path(target, path))
+}
+
+/// Whether a directory is a durable task store rather than a session
+/// directory. Recognised ONLY by the structural markers a durable store
+/// always writes: `TaskStoreLock`'s `.task.lock` and the JSONL store's
+/// `main.jsonl`. The `.task-session-path` pointer is deliberately NOT a store
+/// marker: it is a path-scope declaration for one transcript (see
+/// [`is_task_transcript`]), and treating it as "the whole directory is a
+/// store" would stop retention from pruning the ordinary sessions next to it.
+///
+/// Public so a dry-run planner (which must not call the executing prune) can
+/// make the same decision and never disagree with the real pass.
+pub fn is_durable_task_store_root(dir: &Path) -> bool {
+    dir.join(TASK_STORE_LOCK).is_file() || dir.join(TASK_STORE_MAIN).is_file()
 }
 
 fn is_active(path: &Path, active: Option<&Path>) -> bool {
-    active.is_some_and(|active| normalized(path) == normalized(active))
+    active.is_some_and(|active| same_path(path, active))
 }
 
 /// Scan one directory for valid session candidates. A `.jsonl` file only
@@ -606,15 +727,19 @@ fn is_active(path: &Path, active: Option<&Path>) -> bool {
 /// `maxBytes` quota. Symlinks are followed for metadata but non-files
 /// (FIFOs/devices/dirs) are rejected.
 pub fn scan_session_files(dir: &Path) -> Vec<SessionFileInfo> {
-    scan_session_files_with_ignored(dir).0
+    scan_session_files_with_notices(dir).0
 }
 
-/// [`scan_session_files`] plus one diagnostic line per ignored `.jsonl`.
-pub fn scan_session_files_with_ignored(dir: &Path) -> (Vec<SessionFileInfo>, Vec<String>) {
+/// [`scan_session_files`] plus informational notice lines for every `.jsonl`
+/// deliberately left out of the retention budget (junk, task transcripts).
+pub fn scan_session_files_with_notices(dir: &Path) -> (Vec<SessionFileInfo>, Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
     };
-    let mut ignored = Vec::new();
+    let mut notices = Vec::new();
+    // Resolve the directory's task pointers ONCE. A store with many transcripts
+    // must not re-read every pointer file for every candidate.
+    let task_targets = task_pointer_targets(dir);
     let mut files: Vec<SessionFileInfo> = entries
         .flatten()
         .filter_map(|entry| {
@@ -627,15 +752,15 @@ pub fn scan_session_files_with_ignored(dir: &Path) -> (Vec<SessionFileInfo>, Vec
                 return None;
             }
             // A2-02: only real sessions participate in retention budgeting.
-            if is_task_transcript(&path) {
-                ignored.push(format!(
-                    "ignoring task transcript (owned by .task-session-path): {}",
+            if is_task_transcript(&path, &task_targets) {
+                notices.push(format!(
+                    "ignoring task transcript (owned by {TASK_SESSION_POINTER}): {}",
                     path.display()
                 ));
                 return None;
             }
             if super::read_session_header_for_discovery(&path).is_none() {
-                ignored.push(format!(
+                notices.push(format!(
                     "ignoring non-session file (not counted by retention): {}",
                     path.display()
                 ));
@@ -653,7 +778,7 @@ pub fn scan_session_files_with_ignored(dir: &Path) -> (Vec<SessionFileInfo>, Vec
             .cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
-    (files, ignored)
+    (files, notices)
 }
 
 /// Compute a retention plan. Pure: no filesystem mutation, so every boundary
@@ -759,6 +884,13 @@ pub fn plan_session_prune(
 
 /// Known sidecars stored next to a session transcript. Keep this list in one
 /// place so retention and the checkpoint store cannot drift.
+///
+/// The `.checks.json` / `.lane.json` / `.attempts.json` names are the mode
+/// plugin's per-session sidecars (`DECLARED_CHECKS_SUFFIX`,
+/// `LANE_SIDECAR_SUFFIX`, `ATTEMPTS_SIDECAR_SUFFIX` in
+/// `plugins::builtin::mode`); the same names are written by `pir task`'s
+/// planned-check writer. They are named after the transcript, so a pruned
+/// transcript must take them with it or they leak forever.
 pub fn session_sidecar_paths(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
         return Vec::new();
@@ -769,6 +901,9 @@ pub fn session_sidecar_paths(path: &Path) -> Vec<PathBuf> {
         parent.join(format!("{name}.tmp")),
         parent.join(format!("{name}.bak")),
         parent.join(format!("{name}.mode.json")),
+        parent.join(format!("{name}.checks.json")),
+        parent.join(format!("{name}.lane.json")),
+        parent.join(format!("{name}.attempts.json")),
         parent.join(format!("{name}.foreman.jsonl")),
         parent.join(format!("{name}.foreman.jsonl.1")),
     ];
@@ -790,15 +925,30 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 }
 
 /// Execute a prune pass over one session directory.
+///
+/// A durable task store is refused outright: its `main.jsonl`/`ids.jsonl` are
+/// durable log files (not sessions) and its transcripts must survive so
+/// `pir task --task-id` can resume. `--session-dir` can point anywhere, so the
+/// guard belongs here and not only in the recursive walk.
 pub fn prune_session_dir(
     dir: &Path,
     policy: &SessionRetentionPolicy,
     active: Option<&Path>,
 ) -> PruneReport {
-    let (files, ignored) = scan_session_files_with_ignored(dir);
+    if is_durable_task_store_root(dir) {
+        let mut report = PruneReport::default();
+        report.notices.push(format!(
+            "skipping durable task store (not a session directory): {}",
+            dir.display()
+        ));
+        return report;
+    }
+    let (files, notices) = scan_session_files_with_notices(dir);
     let plan = plan_session_prune(files, policy, SystemTime::now(), active);
     let mut report = execute_plan(plan, active);
-    report.errors.extend(ignored);
+    // Ignored files are informational only: they never consume quota and were
+    // not deleted, so they belong in `notices`, not `errors`.
+    report.notices.extend(notices);
     report
 }
 
@@ -1017,6 +1167,19 @@ fn prune_dir_recursive(
         ));
         return;
     }
+    // A durable task store is not a session directory: its `main.jsonl` /
+    // `ids.jsonl` are the durable log, and its `*.jsonl` transcripts are owned
+    // by `.task-session-path`. Recursing into it would (at best) spam notices
+    // and (at worst) mistake a task transcript for a prunable session. The
+    // `active` transcript is protected elsewhere, but a store has no session
+    // semantics at all, so skip it wholesale.
+    if is_durable_task_store_root(dir) {
+        report.notices.push(format!(
+            "skipping durable task store (not a session directory): {}",
+            dir.display()
+        ));
+        return;
+    }
     report.merge(prune_session_dir(dir, policy, active));
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1051,6 +1214,9 @@ pub fn format_prune_report(report: &PruneReport) -> String {
     }
     for error in &report.errors {
         out.push_str(&format!("\n  warning: {error}"));
+    }
+    for notice in &report.notices {
+        out.push_str(&format!("\n  note: {notice}"));
     }
     out
 }

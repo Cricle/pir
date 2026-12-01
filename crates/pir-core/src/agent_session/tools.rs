@@ -135,14 +135,17 @@ impl AgentSession {
     /// Extension-tool rows `(name, default_active, activates_on_registration)`
     /// for the branch-loadout rules: every plugin definition that is not a
     /// base tool and not a compiled builtin.
-    fn extension_tool_rows(&self) -> Vec<(String, bool, bool)> {
-        let base: std::collections::HashSet<String> = self
-            .tools
-            .iter()
-            .map(|tool| tool.name().to_owned())
-            .collect();
-        self.plugins
-            .as_ref()
+    ///
+    /// The build path and the `/tree` path both need this list, and they must
+    /// agree on what counts as an extension: a builtin that slipped through
+    /// made a resumed session re-declare tools the base set already has.
+    pub(super) fn extension_tool_rows(
+        registry: &ToolRegistry,
+        plugins: Option<&PluginHost>,
+    ) -> Vec<(String, bool, bool)> {
+        let base: std::collections::HashSet<String> =
+            registry.iter().map(|tool| tool.name().to_owned()).collect();
+        plugins
             .map(|plugins| {
                 plugins
                     .tool_defs()
@@ -164,6 +167,11 @@ impl AgentSession {
             .unwrap_or_default()
     }
 
+    /// [`Self::extension_tool_rows`] against this session's own base registry.
+    fn own_extension_tool_rows(&self) -> Vec<(String, bool, bool)> {
+        Self::extension_tool_rows(&self.tools, self.plugins.as_deref())
+    }
+
     /// Recompute the active tools for the branch a tree navigation just moved
     /// to (upstream `_restoreToolsFromTranscript`'s `/tree` half, #11075).
     /// Keeps the current set when the selection is explicit or the branch
@@ -173,7 +181,7 @@ impl AgentSession {
         let Some(names) = recorded_active_names(
             self.tool_selection.as_ref(),
             history,
-            &self.extension_tool_rows(),
+            &self.own_extension_tool_rows(),
         ) else {
             return;
         };
