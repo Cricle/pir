@@ -1607,3 +1607,47 @@ async fn definition_handover_to_a_newer_version_with_migration() {
         "no overlap: the old invocation ended before the new definition took over"
     );
 }
+
+/// A parked task must not hold `wait_for_idle` open forever.
+///
+/// It is live and non-background, but the crash-loop guard refuses to dispatch
+/// it, so nothing about it can change without `retry_task`. Treating it as
+/// work in flight made every idle wait hang on such a store.
+#[tokio::test]
+async fn a_parked_task_does_not_block_the_idle_wait() {
+    let storage = Arc::new(MemoryStorage::new());
+    let clock = Clock::new(1_000);
+    let conversation = seed_conversation(storage.as_ref()).await;
+    let id = TaskId::from_raw(5001);
+    write_running(storage.as_ref(), id, conversation, 2).await;
+
+    let scheduler = open_scheduler(
+        storage.clone(),
+        vec![step_task()],
+        &clock,
+        Settings {
+            restart_limit: RestartLimit::Limit(2),
+            ..Settings::default()
+        },
+        Some(Reports::default()),
+    )
+    .await;
+    scheduler.resume();
+    // Let open's recovery park it.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let record = scheduler.get_task(id).await.expect("read").expect("exists");
+    assert_eq!(record.restarts, Some(3), "the task is at the limit");
+    assert!(
+        matches!(record.state, TaskState::Pending { .. }),
+        "a parked task waits as `pending`, not `running`: {:?}",
+        record.state
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_idle(Some(conversation)),
+    )
+    .await
+    .expect("a parked task must not hang the idle wait")
+    .expect("idle wait");
+}
