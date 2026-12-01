@@ -1135,6 +1135,65 @@ async fn an_aborted_task_settles_readable_not_faulted() {
     assert_eq!(view.attempts.len(), 1, "phase 1's result survives");
 }
 
+/// An explicit `abort` is a terminal receipt, not a resume point.
+///
+/// `Scheduler::join` (a process stop) writes a running task back `pending`, so
+/// `--task-id` re-dispatches the interrupted phase — that path is
+/// `a_restarted_task_resumes_on_the_debited_budget`. An explicit `abort`
+/// instead settles `Terminal/Aborted`, and terminal records are immutable, so
+/// a reopened store must report that verdict rather than silently running the
+/// owed phase again. Pinning the difference keeps the two cancellation paths
+/// from drifting into one another.
+#[tokio::test]
+async fn an_aborted_task_is_terminal_on_resume_not_redispatched() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = World::open(TempDir::new("abort-resume"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+    let gate = runner.pause_before(1);
+    world.scheduler.resume();
+    let _ = wait_for_state(&world, id, |record| {
+        TaskRecordView::read(record).is_ok_and(|view| view.attempts.len() == 1)
+    })
+    .await;
+    let abort = world.scheduler.abort(id);
+    let release = async {
+        let _ = wait_for_state(&world, id, |record| record.abort_requested).await;
+        gate.notify_one();
+    };
+    let (abort, ()) = tokio::join!(abort, release);
+    abort.expect("abort the task");
+    let _ = world.wait_terminal(id).await;
+
+    // Reopen with a runner that WOULD run both phases if the record were
+    // dispatchable again.
+    let resumed = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = world.reopen_with(resumed.clone()).await;
+    world.scheduler.resume();
+    let record = world.scheduler.wait_for_task(id).await.expect("reopen");
+
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "an aborted task stays Aborted across a reopen, got {:?}",
+        record.state
+    );
+    assert_eq!(
+        resumed.calls(),
+        0,
+        "an aborted task must not re-dispatch a phase on resume"
+    );
+    let view = TaskRecordView::read(&record).expect("the receipt carries its checkpoint");
+    assert_eq!(
+        view.recorded_phases(),
+        vec!["implement"],
+        "the receipt preserves the ledger it settled with"
+    );
+}
+
 // ── B4: scheduled continuation ─────────────────────────────────────────────
 
 /// Wait for a record to reach a state, polling the scheduler's own storage.
