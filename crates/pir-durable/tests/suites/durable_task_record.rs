@@ -1194,6 +1194,43 @@ async fn an_aborted_task_is_terminal_on_resume_not_redispatched() {
     );
 }
 
+/// A task parked at the restart limit must not make a waiter hang.
+///
+/// Nothing dispatches a parked task until `retry_task()` clears its count, so
+/// `wait_for_task` would block forever — the `pir task --task-id` hang on a
+/// store whose task was cut off too many times. It has to return the record and
+/// leave the "cannot run" verdict to `blocked_reason`.
+#[tokio::test]
+async fn a_parked_task_does_not_hang_its_waiter() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = World::open(TempDir::new("parked-waiter"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    // The state five hard kills leave behind: still dispatchable in shape, but
+    // at the restart limit.
+    let mut record = world.record(id).await;
+    record.restarts = Some(5);
+    world
+        .scheduler
+        .session()
+        .set_task(record, Context::background())
+        .await
+        .expect("stage the parked record");
+    world.scheduler.resume();
+
+    let settled = tokio::time::timeout(Duration::from_secs(5), world.scheduler.wait_for_task(id))
+        .await
+        .expect("a parked task must not hang its waiter")
+        .expect("read the parked record");
+
+    assert_eq!(
+        world.scheduler.blocked_reason(&settled),
+        Some(pir_durable::harness::scheduler::BlockedReason::RestartLimit),
+        "the caller learns why the task cannot advance"
+    );
+    assert_eq!(runner.calls(), 0, "a parked task never dispatches a phase");
+}
+
 // ── B4: scheduled continuation ─────────────────────────────────────────────
 
 /// Wait for a record to reach a state, polling the scheduler's own storage.
