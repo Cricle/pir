@@ -99,11 +99,41 @@ fn task_help_lists_durable_controls() {
         "--budget-turns",
         "--budget-tokens",
         "--task-id",
+        "--retry",
         "--task-store",
         "--json",
     ] {
         assert!(text.contains(flag), "task help omitted {flag}: {text}");
     }
+}
+
+#[test]
+fn task_retry_without_a_task_id_is_refused() {
+    // `--retry` only clears a parked task's restart count, so it is
+    // meaningless for a fresh run. clap's `requires` covers the bare form;
+    // the objective spelling reaches `task_mode`, which must refuse it too
+    // (otherwise the flag is silently ignored on a create).
+    let root = crate::common::unique_temp_path("task-cli-retry-no-id");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "probe",
+            "--retry",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ])
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--retry clears a parked task's restart count"),
+        "--retry without --task-id must be refused, got: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 #[test]
 fn task_resume_rejects_a_new_objective() {
