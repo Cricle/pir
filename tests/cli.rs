@@ -2080,3 +2080,59 @@ fn task_reports_a_locked_store_by_path() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A settled-but-unverified task still records its per-task pointer.
+///
+/// The pointer is written before the transcript edit, so it does not depend on
+/// the host's writer lock being released or on the ownership entry landing.
+/// Without it `--task-id` would fall back to the store-wide pointer, which the
+/// next task overwrites.
+#[test]
+fn a_failed_task_still_records_its_per_task_pointer() {
+    let root = crate::common::unique_temp_path("task-cli-failed-pointer");
+    let store = root.join("durable");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--tools",
+            "read",
+            "--budget-turns",
+            "1",
+            "--check",
+            "test -f /definitely-not-here-xyz",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    // The mock catalog points at an unreachable port, so the run fails — what
+    // matters is that it settled and wrote its pointer before exiting.
+    assert_eq!(output.status.code(), Some(1));
+
+    let pointers: Vec<String> = std::fs::read_dir(&store)
+        .expect("task store")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(".task-session-path.").then_some(name)
+        })
+        .collect();
+    assert!(
+        !pointers.is_empty(),
+        "a settled task must record its per-task pointer, found none in {:?}",
+        std::fs::read_dir(&store).map(|entries| entries
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>())
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

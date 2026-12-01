@@ -809,8 +809,9 @@ async fn task_host_enforces_a_declared_check_after_the_phase() {
 async fn task_host_repairs_a_failed_check_and_then_verifies() {
     let root = TestRoot::new();
     let marker = root.path().join("repair-marker");
-    // `test -f` keeps the check shell-portable across the CI platforms.
-    let check = format!("test -f {}", marker.display());
+    // The check runs with the task cwd, so a relative name avoids embedding a
+    // temp path (which differs per platform and may contain spaces).
+    let check = "test -f repair-marker".to_string();
 
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::default();
@@ -853,10 +854,35 @@ async fn task_host_repairs_a_failed_check_and_then_verifies() {
     .expect("open task host");
 
     let outcome = host
-        .run_task(spec(vec![CheckSpec::new(check, ".")]))
+        .run_task(
+            // A generous budget: the repair turn must be spent on fixing the
+            // check, not on exhausting the task budget (which would settle
+            // `OutOfBudget` and mask what this test is about).
+            TaskSpec::new(
+                "integration objective",
+                vec![
+                    TaskPhase::new("first", "do the first phase"),
+                    TaskPhase::new("second", "do the second phase"),
+                ],
+            )
+            .with_budget(TaskBudget {
+                max_turns: 16,
+                max_tokens: 100_000,
+            })
+            .with_checks(vec![CheckSpec::new(
+                check,
+                root.path().to_string_lossy().into_owned(),
+            )]),
+        )
         .await
         .expect("settled task");
-    assert_eq!(outcome.view.status, TaskStatus::Verified);
+    assert_eq!(
+        outcome.view.status,
+        TaskStatus::Verified,
+        "phases: {:?}, provider calls: {}",
+        outcome.view.attempts,
+        calls.load(Ordering::SeqCst)
+    );
     assert_eq!(outcome.view.attempts[0].status, PhaseStatus::Ran);
     assert_eq!(outcome.view.attempts[1].status, PhaseStatus::Ran);
     // Phase one, phase two, then one repair turn.

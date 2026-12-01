@@ -584,7 +584,16 @@ fn write_planned_checks_sidecar(session_path: &Path, checks: &[CheckSpec]) -> pi
 /// Record which durable task owns a transcript (inside the transcript) and
 /// where that transcript lives (per-task pointer). Best effort: the task has
 /// already settled, so a failure here is a diagnostic, not a lost run.
+///
+/// The pointer is written FIRST, and independently of the transcript edit: it
+/// is only a path record, and a resumed task needs it even when the transcript
+/// is momentarily locked (the host's writer lock may still be releasing) or
+/// when the ownership entry cannot be appended. Writing it second meant a
+/// failed task lost its per-task pointer entirely.
 fn record_task_association(session_path: &Path, store: &Path, objective: &str, id: DurableTaskId) {
+    if let Err(error) = write_pointer(&per_task_pointer(store, id), session_path) {
+        pir::ext_diag!("[task] per-task transcript pointer failed: {error}");
+    }
     match SessionManager::open(session_path) {
         Ok(mut manager) => {
             if let Err(error) = manager.ensure_exclusive_writer() {
@@ -603,10 +612,6 @@ fn record_task_association(session_path: &Path, store: &Path, objective: &str, i
         }
         Err(error) => {
             pir::ext_diag!("[task] transcript association open failed: {error}");
-            return;
         }
-    }
-    if let Err(error) = write_pointer(&per_task_pointer(store, id), session_path) {
-        pir::ext_diag!("[task] per-task transcript pointer failed: {error}");
     }
 }
