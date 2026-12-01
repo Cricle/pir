@@ -368,6 +368,29 @@ pub(super) async fn run(
             .blocked_reason(&outcome.record)
             .map(|reason| (outcome.id, reason))
     });
+    // A settled record carries an OUTCOME, not a live checkpoint: resuming a
+    // `Terminal/Aborted` task re-reads the checkpoint it stopped with, whose
+    // own `status` still says `running`. Printing that as "settled:
+    // status=Running" claims a task is in flight when it can never advance, so
+    // the terminal verdict is what the summary must show.
+    let terminal = outcome_result.as_ref().ok().and_then(|outcome| {
+        use pir::durable::types::{TaskOutcome, TaskState};
+        match &outcome.record.state {
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { reason, .. },
+            } => Some(("aborted", reason.clone())),
+            TaskState::Terminal {
+                outcome: TaskOutcome::Orphaned { reason },
+            } => Some(("orphaned", Some(reason.clone()))),
+            TaskState::Terminal {
+                outcome: TaskOutcome::Faulted { error },
+            } => Some(("faulted", Some(error.message.clone()))),
+            TaskState::Terminal {
+                outcome: TaskOutcome::Failed { error, .. },
+            } => Some(("failed", Some(error.message.clone()))),
+            _ => None,
+        }
+    });
     let close_result = host.close().await.map_err(anyhow::Error::msg);
     let outcome = match (outcome_result, close_result) {
         (Ok(outcome), Ok(())) => outcome,
@@ -385,12 +408,18 @@ pub(super) async fn run(
         .then_some(outcome.view.budget.max_turns);
     let remaining_tokens =
         (outcome.view.initial_budget.max_tokens > 0).then_some(outcome.view.budget.max_tokens);
+    // A terminal record's own verdict wins over the checkpoint status it
+    // stopped with (see `terminal` above).
+    let settled_status = terminal
+        .as_ref()
+        .map(|(label, _)| (*label).to_owned())
+        .unwrap_or_else(|| outcome.view.status.as_str().to_owned());
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "taskId": outcome.id.to_string(),
-                "status": outcome.view.status.as_str(),
+                "status": settled_status,
                 "remainingTurns": remaining_turns,
                 "remainingTokens": remaining_tokens,
                 "lane": outcome.view.lane,
@@ -398,13 +427,24 @@ pub(super) async fn run(
         );
     } else {
         println!(
-            "task {} settled: status={:?} lane={} remaining_turns={} remaining_tokens={}",
+            "task {} settled: status={} lane={} remaining_turns={} remaining_tokens={}",
             outcome.id,
-            outcome.view.status,
+            settled_status,
             outcome.view.lane.as_deref().unwrap_or("none"),
             remaining_turns.map_or_else(|| "unlimited".to_owned(), |value| value.to_string()),
             remaining_tokens.map_or_else(|| "unlimited".to_owned(), |value| value.to_string())
         );
+    }
+    if let Some((label, reason)) = &terminal {
+        return Err(anyhow::anyhow!(
+            "task {} is {}: {}{}",
+            outcome.id,
+            label,
+            reason
+                .as_deref()
+                .unwrap_or("the record holds a terminal outcome"),
+            "; a terminal task cannot be resumed"
+        ));
     }
     if !matches!(
         outcome.view.status,
