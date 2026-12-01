@@ -3499,6 +3499,12 @@ const BUNDLED_SHORTS: &[(&str, &str)] = &[
 /// drift this table caused three times: `--print`, then the `jobs`/`server`
 /// options, then `--retry` were each swallowed (with their values) before clap
 /// ever saw them, because a hand-maintained list cannot follow the parser.
+///
+/// Only a build that HAS clap can answer this. Without the `cli` feature there
+/// is no `Cli` to walk, and nothing calls [`preprocess_args`] either (the
+/// binary that owns argv always enables `cli`), so the empty fallback costs
+/// nothing and keeps this module dependency-free for the SDK/print hosts.
+#[cfg(feature = "cli")]
 fn known_long_flags() -> std::collections::BTreeSet<String> {
     fn collect(command: &clap::Command, out: &mut std::collections::BTreeSet<String>) {
         for arg in command.get_arguments() {
@@ -3522,6 +3528,13 @@ fn known_long_flags() -> std::collections::BTreeSet<String> {
     out.insert("help".to_owned());
     out.insert("version".to_owned());
     out
+}
+
+/// See the `cli`-gated form. A build without clap has no parser to ask, and no
+/// caller to answer for.
+#[cfg(not(feature = "cli"))]
+fn known_long_flags() -> std::collections::BTreeSet<String> {
+    std::collections::BTreeSet::new()
 }
 
 /// Collected unknown `--flag[=value]` arguments from [`preprocess_args`],
