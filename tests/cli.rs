@@ -2166,3 +2166,78 @@ fn a_failed_task_still_records_its_per_task_pointer() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn task_retry_on_a_settled_task_says_it_had_no_effect() {
+    // `--retry` clears a restart count, which only a LIVE task has. On a
+    // settled one `retry_task` is a silent no-op and `stage_task` refuses the
+    // terminal record, so without a diagnostic the user sees the same verdict
+    // and assumes the retry ran.
+    let root = crate::common::unique_temp_path("task-cli-retry-settled");
+    let store = root.join("durable");
+    let mut create = task_command(&root, &[], &[]);
+    let created = create
+        .args([
+            "task",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    // The mock catalog points at an unreachable port, so the task settles
+    // `failed`; a failed settle is what makes `--retry` a no-op.
+    assert_eq!(created.status.code(), Some(1));
+
+    let task_id = std::fs::read_dir(&store)
+        .expect("task store")
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(".task-session-path.")
+                .map(str::to_owned)
+        })
+        .next()
+        .expect("a settled task records its per-task pointer");
+
+    let mut resume = task_command(&root, &[], &[]);
+    let output = resume
+        .args([
+            "task",
+            "--task-id",
+            &task_id,
+            "--retry",
+            "--json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--retry had no effect"),
+        "a settled task must say the retry did nothing: {stderr}"
+    );
+    assert!(
+        stderr.contains("already settled as `failed`"),
+        "the diagnostic must name the settled status: {stderr}"
+    );
+    // `--json`'s stdout stays one object: the diagnostic is on stderr.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout must stay one JSON object");
+    assert_eq!(parsed["status"], "failed");
+    let _ = std::fs::remove_dir_all(root);
+}

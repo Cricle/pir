@@ -368,6 +368,15 @@ pub(super) async fn run(
             .blocked_reason(&outcome.record)
             .map(|reason| (outcome.id, reason))
     });
+    // `--retry` only clears a restart count, which exists on a LIVE task. On a
+    // settled one it is a silent no-op (`retry_task` returns Ok and
+    // `stage_task` refuses to touch a terminal record), so the user would see
+    // the same verdict again with no hint that nothing was retried.
+    let retry_ignored = retry
+        && outcome_result
+            .as_ref()
+            .ok()
+            .is_some_and(|outcome| outcome.record.state.is_terminal());
     // A settled record carries an OUTCOME, not a live checkpoint: resuming a
     // `Terminal/Aborted` task re-reads the checkpoint it stopped with, whose
     // own `status` still says `running`. Printing that as "settled:
@@ -414,6 +423,14 @@ pub(super) async fn run(
         .as_ref()
         .map(|(label, _)| (*label).to_owned())
         .unwrap_or_else(|| outcome.view.status.as_str().to_owned());
+    if retry_ignored {
+        // Diagnostics go to stderr so `--json`'s stdout stays one object.
+        eprintln!(
+            "task {}: --retry had no effect; the task already settled as `{settled_status}` \
+             and a terminal task keeps its outcome",
+            outcome.id
+        );
+    }
     if json {
         println!(
             "{}",
