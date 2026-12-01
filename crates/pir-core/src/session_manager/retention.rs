@@ -747,7 +747,16 @@ pub fn scan_session_files_with_notices(dir: &Path) -> (Vec<SessionFileInfo>, Vec
             if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
                 return None;
             }
-            let metadata = path.metadata().ok()?;
+            // `symlink_metadata`, not `metadata`: a symlink is NOT a session
+            // file. The executing pass already refuses one (it re-stats with
+            // `symlink_metadata` and requires `is_file`), so following the link
+            // here let a symlink consume retention quota it could never free —
+            // and the session that got pushed out of the budget was a real one.
+            //
+            // Not covered by a test: creating a file symlink needs a privilege
+            // Windows CI does not have, so the only hosts that can exercise it
+            // are the ones that skip the fixture.
+            let metadata = path.symlink_metadata().ok()?;
             if !metadata.is_file() {
                 return None;
             }
