@@ -443,7 +443,11 @@ pub(super) async fn run(
             reason
                 .as_deref()
                 .unwrap_or("the record holds a terminal outcome"),
-            "; a terminal task cannot be resumed"
+            if resume_id.is_some() {
+                "; a terminal task cannot be resumed"
+            } else {
+                ""
+            }
         ));
     }
     if !matches!(
