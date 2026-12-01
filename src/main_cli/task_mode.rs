@@ -348,6 +348,14 @@ pub(super) async fn run(
         }
     }
     .await;
+    // A task the restart limit parked returns non-terminal on purpose (it
+    // would otherwise hang the wait), so capture WHY before `close` consumes
+    // the host: "did not verify" alone would leave the user with no action.
+    let parked = outcome_result.as_ref().ok().and_then(|outcome| {
+        host.scheduler()
+            .blocked_reason(&outcome.record)
+            .map(|reason| (outcome.id, reason))
+    });
     let close_result = host.close().await.map_err(anyhow::Error::msg);
     let outcome = match (outcome_result, close_result) {
         (Ok(outcome), Ok(())) => outcome,
@@ -390,6 +398,13 @@ pub(super) async fn run(
         outcome.view.status,
         pir::durable::harness::task_record::TaskStatus::Verified
     ) {
+        if let Some((id, reason)) = parked {
+            return Err(anyhow::anyhow!(
+                "task {id} did not verify: it is blocked ({}) and will not advance \
+                 until the store is retried",
+                reason.as_str()
+            ));
+        }
         return Err(anyhow::anyhow!("task {} did not verify", outcome.id));
     }
     Ok(())
