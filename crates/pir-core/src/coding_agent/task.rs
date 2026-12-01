@@ -308,15 +308,7 @@ impl PhaseRunner for EnginePhaseRunner {
                     let check_abort = context_signal
                         .as_ref()
                         .map(|signal| signal.as_ref().clone());
-                    match run_check(
-                        check,
-                        &check_agent_dir,
-                        &check_cwd,
-                        check_abort,
-                        &mut watchers,
-                    )
-                    .await
-                    {
+                    match run_check(check, &check_agent_dir, &check_cwd, check_abort).await {
                         Ok(()) => continue 'checks,
                         Err(CheckExecutionError::Aborted) => {
                             return settle_phase(
@@ -538,9 +530,9 @@ fn failed_for_context(
 ///
 /// Every exit path (success, failure, cancellation and a dropped future) drops
 /// the running phase, so this guard is the last line of defence: `Drop` aborts
-/// whatever is still live. `settle_phase` also aborts eagerly, but a check
-/// watcher spawned by `run_check` returns through this container when the check
-/// itself ends, so nothing survives the phase.
+/// whatever is still live. `settle_phase` also aborts eagerly. The only watcher
+/// today is the phase's abort forwarder; the acceptance checks race their own
+/// signal instead of spawning one.
 #[derive(Default)]
 struct Watchers(Vec<tokio::task::JoinHandle<()>>);
 
@@ -618,42 +610,50 @@ async fn run_check(
     agent_dir: &Path,
     check_cwd: &Path,
     external_abort: Option<AbortSignal>,
-    watchers: &mut Watchers,
 ) -> Result<(), CheckExecutionError> {
-    let abort = AbortSignal::new();
-    watchers.spawn(external_abort.map(|external| {
-        let abort = abort.clone();
-        async move {
-            external.cancelled().await;
-            abort.abort();
-        }
-    }));
-    let result = match tokio::time::timeout(
-        TASK_CHECK_TIMEOUT,
-        crate::agent_session::bash::run_shell_command(
-            &check.command,
-            check_cwd,
-            agent_dir,
-            Some(abort.clone()),
-            None,
-        ),
-    )
-    .await
-    {
-        Ok(result) => Some(result),
-        Err(_) => {
-            abort.abort();
-            None
+    // The external cancellation is raced against the check itself instead of
+    // being forwarded by a spawned watcher: a watcher would outlive this call
+    // (it waits on a signal that may never fire), so a phase with N checks
+    // accumulated N parked tasks that only `settle_phase` cleared.
+    //
+    // The check gets no abort signal of its own: both exits here drop its
+    // future, and `run_shell_command`'s `ShellTreeKill` guard kills the whole
+    // process tree from `Drop` — the documented path for a `select!` losing
+    // its consumer.
+    let cancelled = async {
+        match external_abort {
+            Some(external) => external.cancelled().await,
+            // No external signal: never win the race.
+            None => std::future::pending::<()>().await,
         }
     };
-    // The check watcher is registered in the phase's `Watchers`; it is aborted
-    // when this check ends (`settle_phase` or the guard's `Drop`), so a check
-    // that completes normally leaves nothing running.
-    let Some(result) = result else {
-        return Err(CheckExecutionError::TimedOut(format!(
-            "check {:?} timed out",
-            check.command
-        )));
+    let outcome = tokio::select! {
+        biased;
+        () = cancelled => None,
+        result = tokio::time::timeout(
+            TASK_CHECK_TIMEOUT,
+            crate::agent_session::bash::run_shell_command(
+                &check.command,
+                check_cwd,
+                agent_dir,
+                None,
+                None,
+            ),
+        ) => Some(result),
+    };
+    let Some(result) = outcome else {
+        return Err(CheckExecutionError::Aborted);
+    };
+    let result = match result {
+        Ok(result) => result,
+        // The timeout dropped the check's future, so its process tree is
+        // already being torn down by `ShellTreeKill`.
+        Err(_) => {
+            return Err(CheckExecutionError::TimedOut(format!(
+                "check {:?} timed out",
+                check.command
+            )));
+        }
     };
     if result.cancelled {
         return Err(CheckExecutionError::Aborted);

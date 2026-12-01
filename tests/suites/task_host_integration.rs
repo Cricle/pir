@@ -1132,3 +1132,52 @@ async fn a_failed_check_bounds_the_output_it_records() {
     );
     host.close().await.expect("close host");
 }
+
+/// A cancellation that lands while an acceptance check is running must abort
+/// the check, not wait out `TASK_CHECK_TIMEOUT`.
+///
+/// `run_check` now races the external signal against the check directly
+/// instead of forwarding it through a spawned watcher, so the signal's effect
+/// is decided by this call rather than by a task that outlives it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_phase_stops_its_running_check() {
+    let root = TestRoot::new();
+    let (host, _calls, _requests, _started, _transcript) = host(root.path(), false, None).await;
+    let context = pir::durable::Context::with_signal(AbortSignal::new());
+    let signal = Arc::clone(context.signal().expect("context signal"));
+    let long = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 > NUL"
+    } else {
+        "sleep 30"
+    };
+    let check = CheckSpec::new(long, ".");
+    let runner = host.phase_runner();
+    let run = tokio::spawn(async move {
+        runner
+            .run_phase(
+                &TaskPhase::new("final", "finish the work"),
+                "cancelled check objective",
+                &TaskBudget {
+                    max_turns: 2,
+                    max_tokens: 0,
+                },
+                &[check],
+                context,
+            )
+            .await
+    });
+    // Let the provider phase finish and the check start, then cancel.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    signal.abort();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("a cancelled check must not wait out its timeout")
+        .expect("phase task join")
+        .expect("runner returns a phase outcome");
+    assert_eq!(
+        outcome.status,
+        PhaseStatus::Cancelled,
+        "the check's cancellation is the phase's verdict"
+    );
+    host.close().await.expect("close host");
+}
