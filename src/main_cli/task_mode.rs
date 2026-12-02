@@ -56,15 +56,21 @@ pub(super) async fn run(
     // the one its `--task-id` pointer names. The session-selection flags are
     // read by the print/TUI hosts, never by this one, so passing one used to be
     // accepted and silently dropped — `pir task --session abc` reported nothing
-    // and ran against a brand-new transcript. `--no-session` is exempt: it asks
-    // for the same thing the task host already does (nothing is written to the
-    // session directory).
+    // and ran against a brand-new transcript.
+    //
+    // `--no-session` belongs here too, despite looking harmless: its contract
+    // is "nothing is persisted", while a task ALWAYS writes a transcript (the
+    // phases, their prompts and the checkpoint's evidence live there). Measured:
+    // `pir task --no-session` still created `<store>/<timestamp>.jsonl` and the
+    // `.task-session-path.<id>` pointer, so accepting the flag promised a
+    // no-write run it cannot deliver.
     let ignored_session_flags: Vec<&str> = [
         ("--continue", cli.continue_session),
         ("--resume", cli.resume),
         ("--session", cli.session.is_some()),
         ("--session-id", cli.session_id.is_some()),
         ("--fork", cli.fork.is_some()),
+        ("--no-session", cli.no_session),
     ]
     .into_iter()
     .filter_map(|(flag, given)| given.then_some(flag))
