@@ -1878,6 +1878,52 @@ fn task_validates_phase_syntax_before_any_artifact() {
 }
 
 #[test]
+fn task_reports_a_task_store_that_is_not_a_directory() {
+    // `--task-store` pointing at an existing FILE is the one mistake a user
+    // makes here, and `create_dir_all` reported it as a localized OS error
+    // ("cannot create the file when it already exists (os error 183)") under
+    // an "engine phase failed" prefix — naming neither the path nor the fix.
+    let root = crate::common::unique_temp_path("task-cli-store-is-file");
+    let store = root.join("not-a-dir");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::write(&store, "i am a file\n").expect("write the file store");
+
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exists and is not a directory"),
+        "the error must name the actual problem: {stderr}"
+    );
+    assert!(
+        stderr.contains("--task-store"),
+        "the error must name the flag the user controls: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store).expect("the file is untouched"),
+        "i am a file\n",
+        "a rejected store path must not be modified"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn task_accepts_a_relative_task_store_and_creates_it_under_the_cwd() {
     // `--task-store` goes through `resolve_cli_path`: a relative value resolves
     // against the process cwd (here `root`), not silently against the session

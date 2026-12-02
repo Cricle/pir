@@ -686,6 +686,22 @@ impl TaskStoreLock {
     /// Acquire the standard session-writer lock for a durable store, rejecting
     /// a live owner rather than allowing two JSONL recovery/append writers.
     pub fn acquire(store: &Path) -> Result<Self, TaskHostError> {
+        // A regular file where the store directory belongs is the one mistake a
+        // user makes with `--task-store` that `create_dir_all` reports as a
+        // localized OS error (`当文件已存在时… (os error 183)`) underneath an
+        // "engine phase failed" prefix — neither names the path or the problem.
+        // `symlink_metadata`, not `exists`: a dangling symlink must be reported
+        // as the non-directory it is, not silently retried as "not found".
+        if store
+            .symlink_metadata()
+            .is_ok_and(|metadata| !metadata.is_dir())
+        {
+            return Err(TaskHostError::Engine(format!(
+                "task store {} exists and is not a directory; point --task-store at a \
+                 writable directory (or omit it to use <session-dir>/tasks)",
+                store.display()
+            )));
+        }
         std::fs::create_dir_all(store).map_err(|error| {
             TaskHostError::Engine(format!("create task store {}: {error}", store.display()))
         })?;
