@@ -1525,7 +1525,12 @@ fn rewrite_publishes_atomically_while_a_reader_polls() {
         let stop = Arc::clone(&stop);
         let saw_published = Arc::clone(&saw_published);
         std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // Read at least once before honouring `stop` (same reasoning as
+            // `session_rewrite_w13::rewrite_publishes_a_complete_transcript_to_a_polling_reader`):
+            // a bare `while !stop` lets a loaded machine park the thread
+            // through the whole rewrite, so it exits having seen nothing and
+            // reports a correct writer as broken.
+            loop {
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
                         assert!(
@@ -1552,6 +1557,9 @@ fn rewrite_publishes_atomically_while_a_reader_polls() {
                     // Sharing violations are expected on Windows while the
                     // writer holds the file; they are not a torn read.
                     Err(_) => {}
+                }
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
                 }
             }
         })
