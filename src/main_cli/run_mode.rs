@@ -1980,6 +1980,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
             let meta = store
                 .wait(&id, std::time::Duration::from_secs(timeout_secs))
                 .ok_or_else(|| anyhow::anyhow!("job not found: {id}"))?;
+            let settled = meta.status.is_terminal();
             if json {
                 println!(
                     "{}",
@@ -1987,6 +1988,20 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                 );
             } else {
                 println!("{} {}", meta.id, meta.status_line());
+            }
+            // `JobStore::wait` returns the last record either way: a job that
+            // is still running means the deadline passed. Exiting 0 there told
+            // a script `wait J && next` to proceed on a job that never
+            // finished. Exit 1 with the reason on stderr, and leave stdout as
+            // the status report it already was.
+            if !settled {
+                eprintln!(
+                    "job {} is still {} after waiting {}s; it was not killed",
+                    meta.id,
+                    meta.status_line(),
+                    timeout_secs
+                );
+                std::process::exit(1);
             }
             Ok(())
         }

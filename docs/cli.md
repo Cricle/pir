@@ -41,6 +41,9 @@ pir -p "<prompt>"            # --print shorthand; `-p a -p b` runs a then b
 `<agent-dir>/jobs/<job-id>/` with `meta.json` and an `output.log` capped at
 256 MiB, written by a detached supervisor. `start` takes `--cwd <dir>` and
 `--shell <path>` (a `-c` shell is required) and needs the command after `--`.
+`wait` exits 0 when the job reached a terminal state and 1 when `--timeout`
+elapsed first; the status report stays on stdout either way, so
+`pir jobs wait ID && next` only runs after the job actually ended.
 
 ## Global flags
 
