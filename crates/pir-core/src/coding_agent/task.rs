@@ -331,10 +331,22 @@ impl PhaseRunner for EnginePhaseRunner {
                             // already holds the work it just did, so this is far
                             // cheaper and more accurate than failing the task and
                             // asking a human — or a fresh resume — to retry.
-                            if attempt >= TASK_CHECK_REPAIR_ATTEMPTS {
+                            //
+                            // It draws from the SAME task budget as a phase, so a
+                            // task whose turns or tokens are gone cannot spend one
+                            // more model call on a repair. Measured before this
+                            // check: `--budget-turns 1` with a failing check made
+                            // TWO requests while reporting `remaining_turns=0`.
+                            if attempt >= TASK_CHECK_REPAIR_ATTEMPTS
+                                || budget_is_spent(&budget, turns, tokens)
+                            {
                                 outcome.status =
                                     pir_durable::harness::task_record::PhaseStatus::CheckFailed;
-                                outcome.note = Some(note);
+                                outcome.note = Some(if attempt >= TASK_CHECK_REPAIR_ATTEMPTS {
+                                    note
+                                } else {
+                                    format!("{note} (no repair turn: the task budget is spent)")
+                                });
                                 break 'checks;
                             }
                             attempt += 1;
@@ -598,6 +610,18 @@ const TASK_CHECK_OUTPUT_CHARS: usize = 2_000;
 /// work in context, so a single targeted fix covers the common case without
 /// turning a hopeless check into an unbounded loop.
 const TASK_CHECK_REPAIR_ATTEMPTS: usize = 1;
+
+/// Whether nothing is left of the task budget for one more model call.
+///
+/// `budget` is what the phase was handed (the task's REMAINING allowance), and
+/// `spent_*` is what this phase has used so far. A saturating comparison keeps
+/// an overspent phase (`spent > budget`, from a single indivisible turn) on the
+/// "spent" side rather than wrapping around to "plenty left".
+fn budget_is_spent(budget: &TaskBudget, spent_turns: u64, spent_tokens: u64) -> bool {
+    let turns_gone = budget.max_turns != u64::MAX && spent_turns >= budget.max_turns;
+    let tokens_gone = budget.max_tokens > 0 && spent_tokens >= budget.max_tokens;
+    turns_gone || tokens_gone
+}
 
 enum CheckExecutionError {
     Aborted,
