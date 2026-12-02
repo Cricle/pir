@@ -710,10 +710,25 @@ impl TaskStoreLock {
             Some(lock) => lock,
             None if lock_path.is_file() => return Err(TaskHostError::StoreInUse(lock_path)),
             None => {
+                // `acquire_at` returns `None` for both "another writer holds
+                // it" (handled above) and any I/O failure, so a read-only
+                // store directory reported only "cannot create task store
+                // lock <path>" with no cause. Probe the directory so the error
+                // names the actual problem — a permissions issue is the user's
+                // to fix and the OS text is the only thing that says so.
+                let probe = store.join(".task.lock.write-probe");
+                let cause = match std::fs::File::create(&probe) {
+                    Ok(file) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&probe);
+                        "the lock could not be created; check the store permissions".to_owned()
+                    }
+                    Err(error) => format!("the store directory is not writable: {error}"),
+                };
                 return Err(TaskHostError::Engine(format!(
-                    "cannot create task store lock {}",
+                    "cannot create task store lock {}: {cause}",
                     lock_path.display()
-                )))
+                )));
             }
         };
         Ok(Self {
