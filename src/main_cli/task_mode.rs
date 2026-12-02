@@ -472,10 +472,18 @@ pub(super) async fn run(
         pir::durable::harness::task_record::TaskStatus::Verified
     ) {
         if let Some((id, reason)) = parked {
+            // "blocked" without the way out leaves the user with the same
+            // record and no action; the restart limit is the only reason a
+            // `--retry` can clear.
             return Err(anyhow::anyhow!(
                 "task {id} did not verify: it is blocked ({}) and will not advance \
-                 until the store is retried",
-                reason.as_str()
+                 until it is retried{}",
+                reason.as_str(),
+                if reason == pir::durable::harness::scheduler::BlockedReason::RestartLimit {
+                    format!(" (`--task-id {id} --retry` clears the restart count)")
+                } else {
+                    String::new()
+                }
             ));
         }
         return Err(anyhow::anyhow!("task {} did not verify", outcome.id));
