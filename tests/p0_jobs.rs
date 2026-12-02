@@ -1076,6 +1076,23 @@ fn cli_wait_exits_nonzero_when_the_deadline_expires_on_a_running_job() {
         "the status report must stay on stdout: {stdout}"
     );
 
+    // `--json` keeps stdout parseable: a script can read the record and still
+    // see the timeout in the exit code.
+    let json = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args(["jobs", "wait", &meta.id, "--timeout", "1", "--json"])
+        .env("PIR_AGENT_DIR", &root)
+        .env("PIR_CODING_AGENT_DIR", &root)
+        .env("PI_CODING_AGENT_DIR", &root)
+        .env("HOME", &root)
+        .env("USERPROFILE", &root)
+        .env("PI_OFFLINE", "1")
+        .output()
+        .expect("pir jobs wait --json should start");
+    assert_eq!(json.status.code(), Some(1), "an expired wait must exit 1");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("--json stdout must stay one JSON object");
+    assert_eq!(parsed["id"], meta.id.as_str());
+
     let _ = store.kill(&meta.id);
     let _ = std::fs::remove_dir_all(&root);
 }
