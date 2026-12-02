@@ -2241,3 +2241,327 @@ fn task_retry_on_a_settled_task_says_it_had_no_effect() {
     assert_eq!(parsed["status"], "failed");
     let _ = std::fs::remove_dir_all(root);
 }
+
+// ─── Task CLI end to end: the REAL binary against a loopback SSE provider ────
+
+/// A loopback OpenAI-compatible endpoint answering every request with one
+/// complete `stop` stream. Task-phase coverage elsewhere drives the internal
+/// `TaskHost`; this is the only place the built binary, its argv grammar, the
+/// durable store and a real provider request meet.
+struct TaskSseMock {
+    base_url: String,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TaskSseMock {
+    fn start() -> Self {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind task mock");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking task mock");
+        let addr = listener.local_addr().expect("task mock addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::clone(&requests);
+        let stopping = Arc::clone(&shutdown);
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                        // Read the WHOLE request (head + body) before answering.
+                        // Answering after the head alone leaves the request body
+                        // unread; closing then resets the connection (`os error
+                        // 10054`) and the client reports a send error instead of
+                        // the scripted stream. See `common::read_request_head`.
+                        if !read_task_mock_request(&mut stream) {
+                            continue;
+                        }
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                        // `finish_reason: "stop"` on the last delta is what tells
+                        // the phase loop the turn completed.
+                        let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+                            format!(
+                                "data: {}\n\n",
+                                serde_json::json!({
+                                    "id": "task-e2e",
+                                    "object": "chat.completion.chunk",
+                                    "created": 1,
+                                    "model": "mock-model",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": delta,
+                                        "finish_reason": finish,
+                                    }],
+                                })
+                            )
+                        };
+                        let mut body = chunk(
+                            serde_json::json!({"role": "assistant"}),
+                            serde_json::Value::Null,
+                        );
+                        body.push_str(&chunk(
+                            serde_json::json!({"content": "TASK-E2E-REPLY"}),
+                            serde_json::Value::Null,
+                        ));
+                        body.push_str(&chunk(serde_json::json!({}), serde_json::json!("stop")));
+                        body.push_str("data: [DONE]\n\n");
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                             connection: close\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(body.as_bytes());
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            requests,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Read one full HTTP request (head through the last body byte) so the mock can
+/// answer without leaving unread bytes to reset the connection on close.
+fn read_task_mock_request(stream: &mut std::net::TcpStream) -> bool {
+    use std::io::Read;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buffer.len() < head_end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+    true
+}
+
+impl Drop for TaskSseMock {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn task_runs_each_phase_against_a_real_provider_and_settles_verified() {
+    use std::io::Write;
+
+    let mock = TaskSseMock::start();
+    let root = crate::common::unique_temp_path("task-cli-e2e");
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    let store = root.join("durable");
+    write_task_mock_catalog(&agent_dir);
+    // Repoint the hermetic catalog at the live mock instead of the
+    // unreachable port the other task tests rely on.
+    let mut catalog: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_dir.join("models.json")).expect("read catalog"),
+    )
+    .expect("parse catalog");
+    catalog["providers"]["mock"]["baseUrl"] = serde_json::json!(mock.base_url);
+    catalog["providers"]["mock"]["models"][0]["baseUrl"] = serde_json::json!(mock.base_url);
+    std::fs::write(agent_dir.join("models.json"), catalog.to_string()).expect("write live catalog");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "defaultProjectTrust": "always",
+            "quietStartup": true,
+            "defaultThinkingLevel": "off",
+        })
+        .to_string(),
+    )
+    .expect("write settings");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args([
+            "task",
+            "probe objective",
+            "--phase",
+            "one=do the first thing",
+            "--phase",
+            "two=do the second thing",
+            "--json",
+            "--no-extensions",
+            "--no-skills",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("PIR_TRUST_PROJECT")
+        .output()
+        .expect("pir task should start");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a two-phase task with no checks must verify; stderr: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let summary: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("--json must print one JSON summary");
+    assert_eq!(summary["status"], "verified", "summary: {summary}");
+
+    // One model turn per phase: the durable host must not skip or double-run a
+    // phase just because the store was opened fresh.
+    assert_eq!(
+        mock.request_count(),
+        2,
+        "each declared phase must run exactly one turn"
+    );
+    assert!(
+        store.join("main.jsonl").is_file(),
+        "the run must leave a durable store behind"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_check_runs_after_the_phase_and_can_be_met_from_the_cli() {
+    // `--check` is the durable host's OWN acceptance check (not the mode
+    // plugin's verification floor): the command runs in the task cwd after the
+    // final phase, and a passing one is what turns the record `verified`.
+    //
+    // The check writes a marker file rather than only echoing: a status alone
+    // cannot distinguish "the check ran and passed" from "the check never ran"
+    // (both leave the record `verified` once a stubbed-out check returns Ok),
+    // so the observable side effect is what pins the execution.
+    let mock = TaskSseMock::start();
+    let root = crate::common::unique_temp_path("task-cli-e2e-check");
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    let work = root.join("work");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&work).expect("create task cwd");
+    write_task_mock_catalog(&agent_dir);
+    let mut catalog: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_dir.join("models.json")).expect("read catalog"),
+    )
+    .expect("parse catalog");
+    catalog["providers"]["mock"]["baseUrl"] = serde_json::json!(mock.base_url);
+    catalog["providers"]["mock"]["models"][0]["baseUrl"] = serde_json::json!(mock.base_url);
+    std::fs::write(agent_dir.join("models.json"), catalog.to_string()).expect("write live catalog");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({"defaultProjectTrust": "always", "quietStartup": true}).to_string(),
+    )
+    .expect("write settings");
+
+    let check_command = "echo CHECK-OK > check-ran.txt";
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .current_dir(&work)
+        .args([
+            "task",
+            "check objective",
+            "--phase",
+            "only=do it",
+            "--check",
+            check_command,
+            "--json",
+            "--no-extensions",
+            "--no-skills",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("PIR_TRUST_PROJECT")
+        .output()
+        .expect("pir task should start");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a passing --check must verify the task; stderr: {stderr}"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("--json must print one JSON summary");
+    assert_eq!(summary["status"], "verified", "summary: {summary}");
+    // The check really executed, in the task's cwd.
+    assert!(
+        work.join("check-ran.txt").is_file(),
+        "the declared check must run in the task cwd; {:?} was not written",
+        work.join("check-ran.txt")
+    );
+    // The check result is recorded next to the transcript.
+    let sidecar = std::fs::read_dir(&store)
+        .expect("task store")
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".checks.json")
+        });
+    let sidecar = sidecar.expect("a run with --check records a .checks.json sidecar");
+    let recorded = std::fs::read_to_string(sidecar.path()).expect("read checks sidecar");
+    assert!(
+        recorded.contains("CHECK-OK") || recorded.contains("passed"),
+        "the check's result must be recorded, got: {recorded}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
