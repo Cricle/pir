@@ -142,6 +142,11 @@ impl TaskSpec {
                 count: self.phases.len(),
             });
         }
+        if self.checks.len() > TASK_RECORD_MAX_CHECKS {
+            return Err(TaskSpecError::TooManyChecks {
+                count: self.checks.len(),
+            });
+        }
         Ok(())
     }
 }
@@ -152,6 +157,12 @@ impl TaskSpec {
 /// record, so an unbounded list would let one task bloat every commit that
 /// touches it. 64 is far above any real plan and far below a problem.
 pub const TASK_RECORD_MAX_PHASES: usize = 64;
+
+/// A cap on declared checks, for the reason [`TASK_RECORD_MAX_PHASES`] gives:
+/// the whole check list is serialized into the same durable checkpoint on every
+/// commit. Checks run sequentially and fail-fast, so a real task declares a
+/// handful; 64 matches the phase cap and bounds the record either way.
+pub const TASK_RECORD_MAX_CHECKS: usize = 64;
 
 /// One phase: a name the scheduler dispatches on, and the instruction the
 /// host hands the agent loop.
@@ -298,6 +309,11 @@ pub enum TaskSpecError {
         /// How many were declared.
         count: usize,
     },
+    /// More checks than [`TASK_RECORD_MAX_CHECKS`].
+    TooManyChecks {
+        /// How many were declared.
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for TaskSpecError {
@@ -321,6 +337,10 @@ impl std::fmt::Display for TaskSpecError {
             Self::TooManyPhases { count } => write!(
                 f,
                 "a task declares {count} phases; the limit is {TASK_RECORD_MAX_PHASES}"
+            ),
+            Self::TooManyChecks { count } => write!(
+                f,
+                "a task declares {count} checks; the limit is {TASK_RECORD_MAX_CHECKS}"
             ),
         }
     }

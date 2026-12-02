@@ -22,12 +22,10 @@ use pir::ai::api::bedrock::credentials::{
 };
 use pir::ai::error::AiError;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    // Shared with `bedrock_chain_extensions`: a lock declared per module does
+    // not exclude another module's env mutation in the same test binary.
+    crate::common::aws_credentials_env_lock()
 }
 
 /// A fresh scratch directory for one test's profile fixtures (cleared first

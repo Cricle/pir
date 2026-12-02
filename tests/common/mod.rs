@@ -299,6 +299,25 @@ pub fn tui_frame_counter_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Serializes tests that mutate process-global environment variables read by
+/// the AWS credential chain (`HOME`, `AWS_SHARED_CREDENTIALS_FILE`,
+/// `AWS_CONFIG_FILE`, `AWS_PROFILE`, …).
+///
+/// `bedrock_p1_fixes` and `bedrock_chain_extensions` each used to declare
+/// their own `static ENV_LOCK`. Two modules in one merged binary are two
+/// different statics, so they never excluded each other: under `cargo test`'s
+/// parallel threads one suite's `AWS_SHARED_CREDENTIALS_FILE` overwrote the
+/// other's mid-test, and an "incomplete default profile must fail closed"
+/// assertion saw a complete profile instead (observed twice, never in
+/// isolation). One lock per test BINARY is what the isolation actually needs;
+/// separate binaries are separate processes and cannot race.
+pub fn aws_credentials_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Wait until the producer side of the Codex WebSocket transport has returned
 /// the previous turn's socket to the process-global pool.
 ///

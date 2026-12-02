@@ -42,8 +42,6 @@ const CHAIN_ENV_VARS: &[&str] = &[
     "AWS_EC2_METADATA_SERVICE_ENDPOINT",
 ];
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 /// Serializes env-touching tests and restores the snapshotted variables on
 /// drop (panic-safe via `into_inner` on a poisoned lock).
 struct EnvGuard {
@@ -53,9 +51,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn acquire() -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = crate::common::aws_credentials_env_lock();
         let saved = CHAIN_ENV_VARS
             .iter()
             .map(|name| (*name, std::env::var(name).ok()))

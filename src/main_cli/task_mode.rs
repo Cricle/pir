@@ -102,6 +102,42 @@ pub(super) async fn run(
         })
         .transpose()?;
     let store = resolve_task_store(task_store.as_deref(), &config.session_dir, &cwd);
+    // Validate the spec BEFORE the store directory exists. `TaskHost::run_task`
+    // also validates, but by then `TaskStoreLock::acquire` has already created
+    // the directory, so a rejected spec (65 checks, an empty check command, a
+    // duplicate phase name) still left an empty store behind. `run_task` keeps
+    // its own check for library callers that build a spec directly.
+    let pending_spec = match resume_id {
+        // A resume validates the record it reads back, not a new spec.
+        Some(_) => None,
+        None => {
+            let objective = objective
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("task objective is required"))?;
+            let phases = if declared_phases.is_empty() {
+                vec![TaskPhase::new("execute", objective.clone())]
+            } else {
+                declared_phases.clone()
+            };
+            Some(
+                TaskSpec::new(objective, phases)
+                    .with_budget(TaskBudget {
+                        max_turns: budget_turns.unwrap_or(u64::MAX),
+                        max_tokens: budget_tokens.unwrap_or(0),
+                    })
+                    .with_checks(
+                        cli.check
+                            .iter()
+                            .map(|command| CheckSpec::new(command, cwd.to_string_lossy()))
+                            .collect(),
+                    ),
+            )
+        }
+    };
+    if let Some(spec) = pending_spec.as_ref() {
+        spec.validate()
+            .map_err(|error| anyhow::anyhow!("invalid task specification: {error}"))?;
+    }
     let store_lock = TaskStoreLock::acquire(&store).map_err(|error| match error {
         TaskHostError::StoreInUse(lock) => anyhow::anyhow!(
             "task store `{}` is already in use: lock `{}` is held by another live task run",
@@ -373,19 +409,9 @@ pub(super) async fn run(
             }
             host.resume_task(id).await.map_err(anyhow::Error::msg)
         } else {
-            let objective =
-                objective.ok_or_else(|| anyhow::anyhow!("task objective is required"))?;
-            let phases = if declared_phases.is_empty() {
-                vec![TaskPhase::new("execute", objective.clone())]
-            } else {
-                declared_phases
-            };
-            let spec = TaskSpec::new(objective, phases)
-                .with_budget(TaskBudget {
-                    max_turns: budget_turns.unwrap_or(u64::MAX),
-                    max_tokens: budget_tokens.unwrap_or(0),
-                })
-                .with_checks(checks);
+            // Validated above, before the store existed.
+            let spec =
+                pending_spec.ok_or_else(|| anyhow::anyhow!("task specification is missing"))?;
             host.run_task(spec).await.map_err(anyhow::Error::msg)
         }
     }
