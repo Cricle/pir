@@ -52,6 +52,30 @@ pub(super) async fn run(
             "--check cannot be combined with --task-id; the task checkpoint owns its checks"
         ));
     }
+    // A durable task owns its transcript: it creates one per store, or resumes
+    // the one its `--task-id` pointer names. The session-selection flags are
+    // read by the print/TUI hosts, never by this one, so passing one used to be
+    // accepted and silently dropped — `pir task --session abc` reported nothing
+    // and ran against a brand-new transcript. `--no-session` is exempt: it asks
+    // for the same thing the task host already does (nothing is written to the
+    // session directory).
+    let ignored_session_flags: Vec<&str> = [
+        ("--continue", cli.continue_session),
+        ("--resume", cli.resume),
+        ("--session", cli.session.is_some()),
+        ("--session-id", cli.session_id.is_some()),
+        ("--fork", cli.fork.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, given)| given.then_some(flag))
+    .collect();
+    if !ignored_session_flags.is_empty() {
+        return Err(anyhow::anyhow!(
+            "{} cannot be used with `pir task`; a durable task owns its transcript — \
+             use --task-id to resume a task, or --task-store to choose where it lives",
+            ignored_session_flags.join(", ")
+        ));
+    }
     let cwd = std::env::current_dir()?;
     // Phase syntax is validated BEFORE any session, pointer, or store side
     // effect (and before model resolution), and the SAME parsed phases feed

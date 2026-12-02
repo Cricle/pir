@@ -135,7 +135,92 @@ fn task_retry_without_a_task_id_is_refused() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
 #[test]
+fn task_refuses_session_selection_flags_it_cannot_honour() {
+    // The task host owns its transcript (one per store, or the one a
+    // `--task-id` pointer names) and never reads the print/TUI session
+    // selectors. Accepting them silently let `pir task --session abc` run
+    // against a brand-new transcript with no diagnostic.
+    for flag in [
+        vec!["--continue"],
+        vec!["--resume"],
+        vec!["--session", "abc"],
+        vec!["--session-id", "abc"],
+        vec!["--fork", "abc"],
+    ] {
+        let root = crate::common::unique_temp_path("task-cli-session-flag");
+        let store = root.join("durable");
+        let mut command = task_command(&root, &[], &[]);
+        let mut args = vec!["task", "probe", "--phase", "only=do it"];
+        args.extend(flag.iter().copied());
+        args.extend([
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ]);
+        let output = command
+            .args(&args)
+            .arg(&store)
+            .output()
+            .expect("pir task should start");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{flag:?} must be refused, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot be used with `pir task`"),
+            "{flag:?} must name the conflict: {stderr}"
+        );
+        assert!(
+            stderr.contains("--task-id"),
+            "{flag:?} must point at the supported way to resume: {stderr}"
+        );
+        assert!(
+            !store.exists(),
+            "{flag:?} must fail before the store is created"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // `--no-session` asks for what a task already does, so it stays allowed.
+    let root = crate::common::unique_temp_path("task-cli-no-session-ok");
+    let store = root.join("durable");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--no-session",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("cannot be used with `pir task`"),
+        "--no-session must not hit the session-flag refusal: {stderr}"
+    );
+    // It reaches the store: the mock is unreachable, so the task itself
+    // settles failed, which is the normal "ran and did not verify" path.
+    assert!(
+        store.exists(),
+        "--no-session must let the task run: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
 fn task_resume_rejects_a_new_objective() {
     let output = run(&["task", "--task-id", "1", "ignored objective"]);
     assert_eq!(output.status.code(), Some(1));
