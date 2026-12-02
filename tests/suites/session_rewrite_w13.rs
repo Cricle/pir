@@ -162,7 +162,13 @@ fn rewrite_publishes_a_complete_transcript_to_a_polling_reader() {
         let stop = Arc::clone(&stop);
         let published_reads = Arc::clone(&published_reads);
         std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            // Read at least once before honouring `stop`: the loop condition
+            // is the ONLY thing that makes this a race. On a loaded machine
+            // the thread can still be waiting for its first slice when the
+            // open finishes, and a bare `while !stop` would then exit having
+            // observed nothing — a false failure, since the assertions below
+            // are the contract and the counter is only the liveness witness.
+            loop {
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
                         assert!(
@@ -187,6 +193,9 @@ fn rewrite_publishes_a_complete_transcript_to_a_polling_reader() {
                     // A Windows sharing violation while the writer holds the
                     // file is not a torn read.
                     Err(_) => {}
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
             }
         })
@@ -213,6 +222,9 @@ fn rewrite_publishes_a_complete_transcript_to_a_polling_reader() {
         Some(CURRENT_SESSION_VERSION)
     );
 
+    // `stop` only ends the loop after the current read, and the loop always
+    // performs at least one (see the reader above), so this counter proves the
+    // reader really observed the published transcript.
     stop.store(true, Ordering::Relaxed);
     reader.join().expect("reader thread");
     assert!(
