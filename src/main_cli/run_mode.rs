@@ -252,7 +252,14 @@ pub(super) async fn run() -> Result<()> {
     // for `pir task`. Skipping the set is stronger than the task host
     // removing it later: nothing between parse and `task_mode` (an extension
     // observing the environment included) can see a stale `--check` lease.
+    // `Command::Task` only exists with `durable + session` (cli.rs gates the
+    // variant), so the match arm must be gated the same way — the same pattern
+    // as `task_loads_extensions` below. Ungated, the slim `--features cli`
+    // build fails with E0599.
+    #[cfg(all(feature = "durable", feature = "session"))]
     let task_owns_checks = matches!(cli.command, Some(Command::Task { .. }));
+    #[cfg(not(all(feature = "durable", feature = "session")))]
+    let task_owns_checks = false;
     if !cli.check.is_empty() && !task_owns_checks {
         // Same process-local handoff as `--perf-profile`: the mode plugin
         // reads it when it arms the verification floor. Newline-joined so a

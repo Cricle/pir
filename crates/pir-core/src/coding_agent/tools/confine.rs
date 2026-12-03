@@ -227,6 +227,15 @@ impl ConfinedTarget {
             .as_ref()
             .is_some_and(|info| info.hard_links > 1 || info.stored_spelling_differs)
         {
+            // In-place rewrites cannot roll back a prefix after an abort. Do
+            // not claim an abortable operation is safe while mutating a shared
+            // inode; callers can retry without a signal or use an atomic path.
+            if signal.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "abortable in-place rewrite is not supported for hard-linked targets",
+                ));
+            }
             return self.write_in_place(content, signal, chunk_bytes).await;
         }
         let original_permissions = existing.and_then(|info| info.permissions);

@@ -7,9 +7,36 @@
 //! embedder can do.
 
 use pir_phone_server::auth::{authenticate_token, TicketStore};
-use pir_phone_server::protocol::SessionDescriptor;
+use pir_phone_server::outbound::outbound_channel;
+use pir_phone_server::protocol::{AgentHello, SessionDescriptor};
 use pir_phone_server::registry::{PendingReply, Registry};
 use pir_phone_server::store::Store;
+
+fn hello(device_id: &str, sessions: Vec<SessionDescriptor>) -> AgentHello {
+    AgentHello {
+        version: 1,
+        device_id: device_id.to_owned(),
+        device_name: None,
+        platform: None,
+        sessions,
+        capabilities: Vec::new(),
+        custom_events: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn reconnect_closes_previous_agent_connection() {
+    let mut registry = Registry::new();
+    let (tx_a, _rx_a) = outbound_channel(4, 1024);
+    let (close_a, close_a_rx) = tokio::sync::oneshot::channel();
+    registry.register_device("user", &hello("device", vec![]), tx_a, Some(close_a));
+    let (tx_b, _rx_b) = outbound_channel(4, 1024);
+    let (close_b, _close_b_rx) = tokio::sync::oneshot::channel();
+    registry.register_device("user", &hello("device", vec![]), tx_b, Some(close_b));
+    close_a_rx
+        .await
+        .expect("old connection is closed on reconnect");
+}
 
 fn descriptor(id: &str) -> SessionDescriptor {
     SessionDescriptor {
@@ -27,6 +54,75 @@ fn descriptor(id: &str) -> SessionDescriptor {
         message_count: None,
         last_error: None,
     }
+}
+
+#[test]
+fn reconnect_reports_stale_sessions() {
+    let mut registry = Registry::new();
+    let (tx_a, _rx_a) = outbound_channel(4, 1024);
+    let (_close_a, _close_a_rx) = tokio::sync::oneshot::channel();
+    registry.register_device(
+        "user",
+        &hello("device", vec![descriptor("old"), descriptor("keep")]),
+        tx_a,
+        Some(_close_a),
+    );
+    let (tx_b, _rx_b) = outbound_channel(4, 1024);
+    let (_close_b, _close_b_rx) = tokio::sync::oneshot::channel();
+    let (_ids, _connection, stale) = registry.register_device(
+        "user",
+        &hello("device", vec![descriptor("keep")]),
+        tx_b,
+        Some(_close_b),
+    );
+    assert_eq!(stale, vec!["device:old"]);
+    assert!(!registry.sessions.contains_key("device:old"));
+    assert!(registry.sessions.contains_key("device:keep"));
+}
+
+#[test]
+fn pending_commands_are_bounded() {
+    let mut registry = Registry::new();
+    registry.set_max_pending_commands(2);
+    let (tx_a, _rx_a) = tokio::sync::oneshot::channel();
+    let (tx_b, _rx_b) = tokio::sync::oneshot::channel();
+    let (tx_c, _rx_c) = tokio::sync::oneshot::channel();
+    assert!(registry.add_pending(
+        "a".to_owned(),
+        PendingReply::Http { tx: tx_a },
+        "u",
+        "d",
+        "s",
+    ));
+    assert!(registry.add_pending(
+        "b".to_owned(),
+        PendingReply::Http { tx: tx_b },
+        "u",
+        "d",
+        "s",
+    ));
+    assert!(!registry.add_pending(
+        "c".to_owned(),
+        PendingReply::Http { tx: tx_c },
+        "u",
+        "d",
+        "s",
+    ));
+    assert_eq!(registry.pending_commands(), 2);
+}
+
+#[test]
+fn reconnect_quota_ignores_stale_sessions_from_same_device() {
+    let mut registry = Registry::new();
+    let (tx, _rx) = outbound_channel(4, 1024);
+    let (_close, _close_rx) = tokio::sync::oneshot::channel();
+    registry.register_device(
+        "user",
+        &hello("device", vec![descriptor("old-a"), descriptor("old-b")]),
+        tx,
+        Some(_close),
+    );
+    assert!(registry.can_add_sessions("user", "device", &[descriptor("new")], 2));
 }
 
 #[test]
@@ -206,7 +302,7 @@ fn subscribed_offline_sessions_are_not_evicted() {
     let mut registry = Registry::new();
     // The protected row: online first (so it can be subscribed), then offline.
     registry.upsert_session("user", "device", &descriptor("pinned"), true);
-    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let (tx, _rx) = outbound_channel(4, 1024);
     let client = registry.alloc_client("user", tx);
     assert!(registry.subscribe(client, "device:pinned").is_some());
     assert!(

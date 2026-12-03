@@ -8,47 +8,15 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 
 use crate::auth::{self, AuthContext};
 use crate::metrics::Metrics;
+use crate::outbound::{outbound_channel, OutboundSender};
 use crate::protocol::{
     json_line, AgentEnvelope, AgentHello, ClientEnvelope, ModelDescriptor, SessionDescriptor,
 };
 use crate::registry::{ClientId, PendingReply};
 use crate::state::AppState;
-
-const MAX_OUTBOUND_QUEUE_BYTES: usize = 64 * 1024 * 1024;
-const OUTBOUND_FRAME_OVERHEAD_BYTES: usize = 64 * 1024;
-/// Typical streamed frame size assumed when converting the byte budget into
-/// a QUEUE SLOT count.
-///
-/// The budget cannot be divided by `max_message_bytes`: that is the ceiling a
-/// single message may reach (8 MiB by default), and dividing by it left a
-/// 7-slot queue — one burst of transcript deltas then looked like a slow
-/// client and the subscriber was dropped (`broadcast_to` sheds a full queue).
-/// A transcript delta is a few hundred bytes, so the guard is sized on that and
-/// stays a guard: the real bound on memory is `max_agent_queue` slots times the
-/// largest frame a client actually received.
-const OUTBOUND_TYPICAL_FRAME_BYTES: usize = 4 * 1024;
-
-fn outbound_queue_capacity(configured: usize, max_message_bytes: usize) -> usize {
-    // Guard against a pathological configuration in which every queued frame
-    // could be the maximum message size: such a queue must not exceed the byte
-    // budget.
-    let worst_case_per_frame = max_message_bytes
-        .saturating_add(OUTBOUND_FRAME_OVERHEAD_BYTES)
-        .max(1);
-    let worst_case_slots = (MAX_OUTBOUND_QUEUE_BYTES / worst_case_per_frame).max(1);
-    // The realistic bound the burst behavior needs: a streamed transcript
-    // delta is a few hundred bytes, so a queue of `configured` slots is well
-    // inside the budget.
-    let typical_per_frame = OUTBOUND_TYPICAL_FRAME_BYTES
-        .saturating_add(OUTBOUND_FRAME_OVERHEAD_BYTES)
-        .max(1);
-    let typical_slots = (MAX_OUTBOUND_QUEUE_BYTES / typical_per_frame).max(1);
-    configured.clamp(worst_case_slots, typical_slots)
-}
 
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
@@ -88,11 +56,10 @@ pub async fn agent_ws(
 
 async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
-    let queue_capacity = outbound_queue_capacity(
+    let (tx, mut rx) = outbound_channel(
         state.config.max_agent_queue,
-        state.config.max_ws_message_bytes,
+        state.config.max_outbound_queue_bytes,
     );
-    let (tx, mut rx) = mpsc::channel::<Arc<str>>(queue_capacity);
     Metrics::incr(&state.metrics.ws_connections);
 
     let writer = tokio::spawn(async move {
@@ -239,7 +206,7 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
             None
         }
     };
-    let Some((session_ids, connection_id)) = registration else {
+    let Some((session_ids, connection_id, stale_session_ids)) = registration else {
         let _ = tx
             .send(json_line(json!({"type":"hello-error","error":{"code":"session-quota","message":"user session quota exceeded"}})))
             .await;
@@ -247,6 +214,13 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
         let _ = writer.await;
         return;
     };
+    for session_id in &stale_session_ids {
+        let _ = state
+            .store
+            .mark_sessions_offline(&auth.user_id, std::slice::from_ref(session_id));
+        let mut registry = state.registry.write().await;
+        registry.remove_pending_for_session(session_id);
+    }
     if let Err(error) =
         state
             .store
@@ -291,6 +265,9 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
             message = receiver.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
+                        if !token_active(&state, &auth.token_id) {
+                            break;
+                        }
                         last_seen = Instant::now();
                         Metrics::incr(&state.metrics.agent_frames);
                         handle_agent_text(
@@ -311,6 +288,9 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
                 }
             }
             _ = ping.tick() => {
+                if !token_active(&state, &auth.token_id) {
+                    break;
+                }
                 if last_seen.elapsed() > Duration::from_secs(state.config.idle_timeout_secs) {
                     break;
                 }
@@ -594,7 +574,7 @@ pub async fn client_ws(
     if !auth::origin_allowed(&headers, &state.config.allowed_origins) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let user_id = if let Some(ticket) = query.ticket.as_deref() {
+    let (user_id, token_id) = if let Some(ticket) = query.ticket.as_deref() {
         let identity = match state.tickets.redeem(ticket) {
             Some(identity) => identity,
             None => {
@@ -621,7 +601,7 @@ pub async fn client_ws(
                         "ticket credential is no longer active",
                     );
                 }
-                identity.user_id
+                (identity.user_id, identity.token_id)
             }
             _ => {
                 return crate::http::error_response(
@@ -635,7 +615,7 @@ pub async fn client_ws(
         .or_else(|| auth::bearer_token(&headers).map(str::to_owned))
     {
         match auth::authenticate_token(&state.store, &token, "user") {
-            Ok(auth) => auth.user_id,
+            Ok(auth) => (auth.user_id, auth.token_id),
             Err(error) => {
                 return crate::http::error_response(
                     StatusCode::UNAUTHORIZED,
@@ -663,16 +643,27 @@ pub async fn client_ws(
     ws.max_message_size(max)
         .max_frame_size(max)
         .protocols(["pi-phone.v1"])
-        .on_upgrade(move |socket| client_loop(state, user_id, socket))
+        .on_upgrade(move |socket| client_loop(state, user_id, token_id, socket))
 }
 
-async fn client_loop(state: AppState, user_id: String, socket: WebSocket) {
+fn token_active(state: &AppState, token_id: &str) -> bool {
+    let Ok(Some(token)) = state.store.find_token_by_id(token_id) else {
+        return false;
+    };
+    token.revoked_at.is_none()
+        && state
+            .store
+            .find_user_by_id(&token.user_id)
+            .ok()
+            .flatten()
+            .is_some_and(|user| user.disabled_at.is_none())
+}
+async fn client_loop(state: AppState, user_id: String, token_id: String, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
-    let queue_capacity = outbound_queue_capacity(
+    let (tx, mut rx) = outbound_channel(
         state.config.max_client_queue,
-        state.config.max_ws_message_bytes,
+        state.config.max_outbound_queue_bytes,
     );
-    let (tx, mut rx) = mpsc::channel::<Arc<str>>(queue_capacity);
     Metrics::incr(&state.metrics.ws_connections);
     let writer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -705,6 +696,9 @@ async fn client_loop(state: AppState, user_id: String, socket: WebSocket) {
             message = receiver.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
+                        if !token_active(&state, &token_id) {
+                            break;
+                        }
                         Metrics::incr(&state.metrics.client_frames);
                         handle_client_text(
                             &state,
@@ -723,6 +717,9 @@ async fn client_loop(state: AppState, user_id: String, socket: WebSocket) {
                 }
             }
             _ = ping.tick() => {
+                if !token_active(&state, &token_id) {
+                    break;
+                }
                 if tx.try_send(json_line(json!({"channel":"server","event":"ping","data":{}}))).is_err() {
                     break;
                 }
@@ -747,7 +744,7 @@ async fn handle_client_text(
     state: &AppState,
     user_id: &str,
     client_id: ClientId,
-    tx: &mpsc::Sender<Arc<str>>,
+    tx: &OutboundSender,
     active_session: &mut Option<String>,
     text: &str,
 ) {
@@ -948,7 +945,7 @@ async fn forward_command(
     );
     if expects_response {
         let mut registry = state.registry.write().await;
-        registry.add_pending(
+        let admitted = registry.add_pending(
             forward_id.clone(),
             crate::registry::PendingReply::Client {
                 client_id,
@@ -958,6 +955,14 @@ async fn forward_command(
             &device_id,
             session_id,
         );
+        if !admitted {
+            if let Some(client) = registry.clients.get(&client_id) {
+                let _ = client
+                    .tx
+                    .try_send(server_error("server-busy", "pending command limit reached"));
+            }
+            return;
+        }
     }
     Metrics::incr(&state.metrics.commands);
     let line: Arc<str> = Arc::from(value.to_string());
@@ -1115,13 +1120,16 @@ pub async fn request_agent(
             return Err("agent-offline".to_owned());
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        registry.add_pending(
+        let admitted = registry.add_pending(
             forward_id.clone(),
             PendingReply::Http { tx },
             user_id,
             &device_id,
             session_id,
         );
+        if !admitted {
+            return Err("server-busy".to_owned());
+        }
         let envelope = json!({
             "type": "command",
             "sessionId": local_id,

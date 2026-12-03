@@ -182,7 +182,13 @@ pub fn get_client_api_key(
 #[cfg(feature = "provider-openai")]
 fn is_cloudflare_ai_gateway_model(model: &Model) -> bool {
     model.provider == "cloudflare-ai-gateway"
-        || model.base_url.contains("gateway.ai.cloudflare.com")
+        || reqwest::Url::parse(&model.base_url)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host == "gateway.ai.cloudflare.com")
+            })
+            .unwrap_or(false)
 }
 
 #[cfg(feature = "provider-openai")]

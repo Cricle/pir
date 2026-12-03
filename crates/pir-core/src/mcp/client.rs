@@ -230,6 +230,9 @@ pub type RootsProvider = Arc<dyn Fn() -> BoxFuture<'static, Vec<McpRoot>> + Send
 pub struct McpClientOptions {
     pub roots: Option<RootsProvider>,
     pub request_timeout: Option<Duration>,
+    /// Hard total deadline for one request; progress resets only the idle
+    /// deadline and never this ceiling. `None` defaults to four idle periods.
+    pub max_total_timeout: Option<Duration>,
 }
 
 impl McpClientOptions {
@@ -259,6 +262,11 @@ impl McpClientOptions {
     /// Default per-request deadline (upstream `requestTimeoutMs`).
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_max_total_timeout(mut self, timeout: Duration) -> Self {
+        self.max_total_timeout = Some(timeout);
         self
     }
 }
@@ -846,6 +854,8 @@ pub struct McpClient {
     service: tokio::sync::Mutex<Option<RunningService<RoleClient, PirClientHandler>>>,
     /// Per-request deadline (upstream `requestTimeoutMs`).
     timeout: Duration,
+    /// Hard total request deadline. Progress never resets this timer.
+    max_total_timeout: Duration,
     /// Connection options (roots source, default request timeout).
     options: McpClientOptions,
     /// Server-request handlers shared with the rmcp handler
@@ -1157,6 +1167,15 @@ impl McpClient {
         Ok(Self {
             service: tokio::sync::Mutex::new(Some(service)),
             timeout: client_options.request_timeout.unwrap_or(timeout),
+            max_total_timeout: client_options
+                .max_total_timeout
+                .or_else(|| {
+                    client_options
+                        .request_timeout
+                        .or(Some(timeout))
+                        .and_then(|value| value.checked_mul(4))
+                })
+                .unwrap_or(timeout),
             options: client_options,
             handlers,
             notifications,
@@ -1397,10 +1416,10 @@ impl McpClient {
         // progress can only restart it once the request has a token.
         let timeout = self.effective_timeout(options);
         let deadline = tokio::time::sleep(timeout);
-        // Pinned once: the progress arm resets it in place through
-        // `deadline.as_mut().reset(..)`, so the idle deadline is the same
-        // timer for the dispatch wait and the response loop.
         tokio::pin!(deadline);
+        let max_total = self.max_total_timeout;
+        let max_deadline = tokio::time::sleep(max_total);
+        tokio::pin!(max_deadline);
         // Nothing in either select below blocks inside a poll: rmcp's
         // `send_cancellable_request` awaits a bounded (1024-slot) tokio mpsc,
         // and the transport writes run as spawned send tasks in the service
@@ -1425,6 +1444,11 @@ impl McpClient {
             () = &mut deadline => {
                 return Err(frame_cap_violation(&self.frame_cap).unwrap_or(McpError::Timeout {
                     timeout_ms: timeout.as_millis() as u64,
+                }));
+            },
+            () = &mut max_deadline => {
+                return Err(frame_cap_violation(&self.frame_cap).unwrap_or(McpError::Timeout {
+                    timeout_ms: max_total.as_millis() as u64,
                 }));
             }
         };
@@ -1481,6 +1505,16 @@ impl McpClient {
                     );
                     return Err(frame_cap_violation(&self.frame_cap).unwrap_or(McpError::Timeout {
                         timeout_ms: timeout.as_millis() as u64,
+                    }));
+                }
+                () = &mut max_deadline => {
+                    spawn_request_cancel(
+                        handle.peer.clone(),
+                        handle.id.clone(),
+                        "Request total deadline exceeded",
+                    );
+                    return Err(frame_cap_violation(&self.frame_cap).unwrap_or(McpError::Timeout {
+                        timeout_ms: max_total.as_millis() as u64,
                     }));
                 }
                 changed = resets.changed(), if progress_live => {

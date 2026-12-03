@@ -1009,3 +1009,44 @@ pub async fn run_task(
         (Ok(_), Err(error)) => Err(error),
     }
 }
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{budget_is_spent, TaskBudget};
+
+    #[test]
+    fn exact_budget_boundary_blocks_check_repair() {
+        assert!(budget_is_spent(
+            &TaskBudget {
+                max_turns: 1,
+                max_tokens: 100,
+            },
+            1,
+            100,
+        ));
+    }
+
+    #[test]
+    fn overspent_indivisible_turn_stays_exhausted() {
+        assert!(budget_is_spent(
+            &TaskBudget {
+                max_turns: 1,
+                max_tokens: 100,
+            },
+            2,
+            101,
+        ));
+    }
+
+    #[test]
+    fn zero_means_uncapped_for_tokens_and_max_turns_is_unlimited() {
+        assert!(!budget_is_spent(
+            &TaskBudget {
+                max_turns: u64::MAX,
+                max_tokens: 0,
+            },
+            u64::MAX,
+            u64::MAX,
+        ));
+    }
+}

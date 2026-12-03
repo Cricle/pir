@@ -31,6 +31,7 @@
 //! session file has no live-session binding.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -57,6 +58,92 @@ type SessionHandle = Arc<StdMutex<SessionManager>>;
 static SESSION_HANDLE_TABLE: StdMutex<BTreeMap<u64, SessionHandle>> =
     StdMutex::new(BTreeMap::new());
 static SESSION_HANDLE_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub struct SessionPathFence {
+    roots: Arc<Vec<PathBuf>>,
+    base_cwd: PathBuf,
+}
+
+fn normalize_session_path(path: &std::path::Path) -> crate::Result<PathBuf> {
+    use std::path::Component;
+
+    // First collapse `.`/`..` lexically, then resolve the deepest existing
+    // ancestor so a missing suffix below a symlink cannot evade the root check.
+    let mut lexical = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+
+    let mut ancestor = lexical.clone();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(&ancestor) {
+            Ok(mut canonical) => {
+                for component in missing.iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&ancestor)
+                    .ok()
+                    .is_some_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(anyhow::anyhow!("cannot resolve symlink in session path"));
+                }
+                let Some(name) = ancestor.file_name() else {
+                    return Err(anyhow::anyhow!("cannot resolve session path"));
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    return Err(anyhow::anyhow!("session path has no existing ancestor"));
+                };
+                ancestor = parent.to_path_buf();
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!("cannot resolve session path: {error}"));
+            }
+        }
+    }
+}
+
+impl SessionPathFence {
+    pub fn new(roots: Vec<PathBuf>, base_cwd: PathBuf) -> Self {
+        Self {
+            roots: Arc::new(roots),
+            base_cwd,
+        }
+    }
+
+    fn check(&self, raw: &str, label: &str) -> crate::Result<PathBuf> {
+        let path = PathBuf::from(raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.base_cwd.join(path)
+        };
+        let checked = normalize_session_path(&path)?;
+        if self.roots.iter().any(|root| {
+            crate::pir_node::bridge::path_within_root(
+                &checked,
+                &crate::pir_node::bridge::normalize_for_check(root),
+            )
+        }) {
+            Ok(checked)
+        } else {
+            Err(anyhow::anyhow!(
+                "SessionManager {label} is outside the runtime workspace"
+            ))
+        }
+    }
+}
 
 fn with_table<R>(f: impl FnOnce(&mut BTreeMap<u64, SessionHandle>) -> R) -> R {
     let mut table = SESSION_HANDLE_TABLE
@@ -176,7 +263,7 @@ fn error_envelope(message: String) -> String {
 /// `{kind, path?, sessionDir?, cwdOverride?, cwd?, source?, targetCwd?}` with
 /// `kind` defaulting to `"open"`. Returns
 /// `{ok, handle, snapshot}` or `{ok:false, error}`.
-fn session_open_json(args: String) -> String {
+fn session_open_json(args: String, fence: &SessionPathFence) -> String {
     let parsed: JsonValue = match serde_json::from_str(&args) {
         Ok(value) => value,
         Err(error) => return error_envelope(format!("invalid session open args: {error}")),
@@ -194,36 +281,52 @@ fn session_open_json(args: String) -> String {
                     .ok_or_else(|| {
                         anyhow::anyhow!("SessionManager.open requires a session file path")
                     })?;
+                let path = fence.check(path, "path")?;
                 let session_dir = parsed
                     .get("sessionDir")
                     .and_then(JsonValue::as_str)
-                    .map(std::path::PathBuf::from);
-                let cwd_override = parsed.get("cwdOverride").and_then(JsonValue::as_str);
+                    .map(|dir| fence.check(dir, "sessionDir"))
+                    .transpose()?;
+                let cwd_override = parsed
+                    .get("cwdOverride")
+                    .and_then(JsonValue::as_str)
+                    .map(|cwd| fence.check(cwd, "cwdOverride"))
+                    .transpose()?
+                    .map(|path| path.to_string_lossy().into_owned());
                 // Upstream `open` resolves the path first and fails on a
                 // non-session file; surface the same class of failure.
-                SessionManager::open_with(path, session_dir.as_deref(), cwd_override)?
+                SessionManager::open_with(&path, session_dir.as_deref(), cwd_override.as_deref())?
             }
             "create" => {
                 let cwd = parsed.get("cwd").and_then(JsonValue::as_str).unwrap_or(".");
-                let dir = parsed
-                    .get("sessionDir")
-                    .and_then(JsonValue::as_str)
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| crate::session_manager::default_session_dir(cwd));
-                SessionManager::create(cwd, dir)?
+                let cwd = fence.check(cwd, "cwd")?.to_string_lossy().into_owned();
+                let dir = match parsed.get("sessionDir").and_then(JsonValue::as_str) {
+                    Some(dir) => fence.check(dir, "sessionDir")?,
+                    None => {
+                        let default = crate::session_manager::default_session_dir(&cwd);
+                        fence.check(&default.to_string_lossy(), "sessionDir")?
+                    }
+                };
+                SessionManager::create(&cwd, dir)?
             }
             "inMemory" => {
                 let cwd = parsed.get("cwd").and_then(JsonValue::as_str).unwrap_or(".");
-                SessionManager::in_memory(cwd, None)?
+                let cwd_path = fence.check(cwd, "cwd")?;
+                let cwd = cwd_path.to_string_lossy().into_owned();
+                SessionManager::in_memory(&cwd, None)?
             }
             "continueRecent" => {
                 let cwd = parsed.get("cwd").and_then(JsonValue::as_str).unwrap_or(".");
-                let dir = parsed
-                    .get("sessionDir")
-                    .and_then(JsonValue::as_str)
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| crate::session_manager::default_session_dir(cwd));
-                SessionManager::continue_recent(dir, cwd)?
+                let cwd_path = fence.check(cwd, "cwd")?;
+                let cwd = cwd_path.to_string_lossy().into_owned();
+                let dir = match parsed.get("sessionDir").and_then(JsonValue::as_str) {
+                    Some(dir) => fence.check(dir, "sessionDir")?,
+                    None => {
+                        let default = crate::session_manager::default_session_dir(&cwd);
+                        fence.check(&default.to_string_lossy(), "sessionDir")?
+                    }
+                };
+                SessionManager::continue_recent(dir, &cwd)?
             }
             "forkFrom" => {
                 let source = parsed
@@ -232,21 +335,21 @@ fn session_open_json(args: String) -> String {
                     .ok_or_else(|| {
                         anyhow::anyhow!("SessionManager.forkFrom requires a source path")
                     })?;
+                let source = fence.check(source, "source")?;
                 let target_cwd = parsed
                     .get("targetCwd")
                     .and_then(JsonValue::as_str)
                     .unwrap_or(".");
-                let dir = parsed
-                    .get("sessionDir")
-                    .and_then(JsonValue::as_str)
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| crate::session_manager::default_session_dir(target_cwd));
-                SessionManager::fork_from_source(
-                    std::path::Path::new(source),
-                    target_cwd,
-                    &dir,
-                    None,
-                )?
+                let target_cwd = fence.check(target_cwd, "targetCwd")?;
+                let target_cwd = target_cwd.to_string_lossy().into_owned();
+                let dir = match parsed.get("sessionDir").and_then(JsonValue::as_str) {
+                    Some(dir) => fence.check(dir, "sessionDir")?,
+                    None => {
+                        let default = crate::session_manager::default_session_dir(&target_cwd);
+                        fence.check(&default.to_string_lossy(), "sessionDir")?
+                    }
+                };
+                SessionManager::fork_from_source(&source, &target_cwd, &dir, None)?
             }
             other => {
                 return Err(anyhow::anyhow!(
@@ -323,7 +426,7 @@ fn session_create_branched_json(handle: f64, leaf_id: String) -> String {
 /// `pirSessionFindByIdJson({cwd, id, sessionDir?})` — upstream
 /// `SessionManager.findById(cwd, id, sessionDir?)`: the matching session
 /// file path, or `null`.
-fn session_find_by_id_json(args: String) -> String {
+fn session_find_by_id_json(args: String, fence: &SessionPathFence) -> String {
     let parsed: JsonValue = match serde_json::from_str(&args) {
         Ok(value) => value,
         Err(error) => return error_envelope(format!("invalid findById args: {error}")),
@@ -333,11 +436,23 @@ fn session_find_by_id_json(args: String) -> String {
         Some(id) => id,
         None => return error_envelope("SessionManager.findById requires a session id".to_owned()),
     };
-    let dir = parsed
-        .get("sessionDir")
-        .and_then(JsonValue::as_str)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::session_manager::default_session_dir(cwd));
+    let cwd_path = match fence.check(cwd, "cwd") {
+        Ok(path) => path,
+        Err(error) => return error_envelope(error.to_string()),
+    };
+    let dir = match parsed.get("sessionDir").and_then(JsonValue::as_str) {
+        Some(dir) => match fence.check(dir, "sessionDir") {
+            Ok(path) => path,
+            Err(error) => return error_envelope(error.to_string()),
+        },
+        None => {
+            let default = crate::session_manager::default_session_dir(&cwd_path.to_string_lossy());
+            match fence.check(&default.to_string_lossy(), "sessionDir") {
+                Ok(path) => path,
+                Err(error) => return error_envelope(error.to_string()),
+            }
+        }
+    };
     let found = SessionManager::find_session_by_id(&dir, id)
         .map(|path| path.to_string_lossy().into_owned());
     serde_json::json!({ "ok": true, "path": found }).to_string()
@@ -348,7 +463,7 @@ fn session_find_by_id_json(args: String) -> String {
 /// root). Returns `{ok, sessions}` with the upstream `SessionInfo` fields
 /// pir's discovery carries (`modified` as epoch milliseconds; `created` is
 /// not collected by the header+peek scan and stays `null`).
-fn session_list_json(args: String) -> String {
+fn session_list_json(args: String, fence: &SessionPathFence) -> String {
     let parsed: JsonValue = match serde_json::from_str(&args) {
         Ok(value) => value,
         Err(error) => return error_envelope(format!("invalid list args: {error}")),
@@ -387,9 +502,17 @@ fn session_list_json(args: String) -> String {
     match kind {
         "list" => {
             let dir = match parsed.get("sessionDir").and_then(JsonValue::as_str) {
-                Some(dir) => std::path::PathBuf::from(dir),
+                Some(dir) => match fence.check(dir, "sessionDir") {
+                    Ok(path) => path,
+                    Err(error) => return error_envelope(error.to_string()),
+                },
                 None => match &cwd {
-                    Some(cwd) => crate::session_manager::default_session_dir(cwd),
+                    Some(cwd) => match fence.check(cwd, "cwd") {
+                        Ok(cwd) => {
+                            crate::session_manager::default_session_dir(&cwd.to_string_lossy())
+                        }
+                        Err(error) => return error_envelope(error.to_string()),
+                    },
                     None => return error_envelope("SessionManager.list requires cwd".to_owned()),
                 },
             };
@@ -399,6 +522,11 @@ fn session_list_json(args: String) -> String {
         "listAll" => {
             let mut all = Vec::new();
             let root = crate::session_manager::sessions_dir();
+            if !crate::pir_node::bridge::path_within(&root, fence.roots.as_ref()) {
+                return error_envelope(
+                    "SessionManager.listAll is outside the runtime workspace".to_owned(),
+                );
+            }
             let Ok(entries) = std::fs::read_dir(&root) else {
                 return serde_json::json!({ "ok": true, "sessions": [] }).to_string();
             };
@@ -431,18 +559,27 @@ fn executable_path() -> String {
 
 /// Register the `pirSession*` ops on the `__pir_host` table (called once from
 /// the host function table setup; the ops are runtime-state-independent).
-pub fn register_ext_session_ops(host: &Object) -> rquickjs::Result<()> {
-    host.set("pirSessionOpenJson", Func::from(session_open_json))?;
+pub fn register_ext_session_ops(host: &Object, fence: SessionPathFence) -> rquickjs::Result<()> {
+    let open = fence.clone();
+    host.set(
+        "pirSessionOpenJson",
+        Func::from(move |args: String| session_open_json(args, &open)),
+    )?;
     host.set("pirSessionSnapshotJson", Func::from(session_snapshot_json))?;
     host.set(
         "pirSessionCreateBranchedJson",
         Func::from(session_create_branched_json),
     )?;
+    let find = fence.clone();
     host.set(
         "pirSessionFindByIdJson",
-        Func::from(session_find_by_id_json),
+        Func::from(move |args: String| session_find_by_id_json(args, &find)),
     )?;
-    host.set("pirSessionListJson", Func::from(session_list_json))?;
+    let list = fence;
+    host.set(
+        "pirSessionListJson",
+        Func::from(move |args: String| session_list_json(args, &list)),
+    )?;
     host.set("pirSessionClose", Func::from(session_close))?;
     host.set("pirExecutablePath", Func::from(executable_path))?;
     Ok(())

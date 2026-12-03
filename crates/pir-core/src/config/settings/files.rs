@@ -237,8 +237,14 @@ fn write_text_atomic_impl(
         }
         #[cfg(not(unix))]
         {
+            use std::io::Write;
             let _ = create_mode;
-            fs::write(&temp_path, contents)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
         }
         // Same-directory rename is an atomic replace (POSIX rename; Windows
         // `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`).

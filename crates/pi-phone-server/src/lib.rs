@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod http;
 pub mod metrics;
+pub mod outbound;
 pub mod protocol;
 pub mod registry;
 pub mod state;

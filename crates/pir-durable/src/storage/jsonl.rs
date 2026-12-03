@@ -39,11 +39,11 @@
 //! operation fails with [`JsonlStoragePoisonedError`] until the storage is
 //! reopened. Reads never poison.
 //!
-//! # Deviation from upstream
-//!
-//! With `fsync: true` the main marker is flushed as well as the sidecars. That
-//! is strictly stronger than upstream (which flushes only sidecars before the
-//! marker) and costs one sync per commit.
+//! A length watermark is kept for `main.jsonl` while a storage instance is
+//! open. It detects truncation or byte-count changes made by another writer
+//! before the next commit and poisons the instance rather than appending onto
+//! a foreign tail. Same-length replacement requires a platform file-identity
+//! abstraction and is intentionally outside this dependency-free crate.
 
 use crate::errors::{
     JsonlCorruptionError, JsonlStoragePoisonedError, StorageError, StorageRequestError,
@@ -436,6 +436,7 @@ pub struct JsonlStorage {
     closed: Arc<Mutex<bool>>,
     poison: Arc<Mutex<Option<JsonlStoragePoisonedError>>>,
     commit_lock: Arc<Mutex<()>>,
+    main_len: Arc<Mutex<u64>>,
 }
 
 /// The state one commit needs after it has been handed to a spawned task.
@@ -455,6 +456,7 @@ struct CommitShared {
     closed: Arc<Mutex<bool>>,
     poison: Arc<Mutex<Option<JsonlStoragePoisonedError>>>,
     commit_lock: Arc<Mutex<()>>,
+    main_len: Arc<Mutex<u64>>,
 }
 
 impl JsonlStorage {
@@ -483,6 +485,7 @@ impl JsonlStorage {
             closed: Arc::new(Mutex::new(false)),
             poison: Arc::new(Mutex::new(None)),
             commit_lock: Arc::new(Mutex::new(())),
+            main_len: Arc::new(Mutex::new(0)),
         };
         storage.recover().await?;
         Ok(storage)
@@ -514,6 +517,7 @@ impl JsonlStorage {
             closed: Arc::clone(&self.closed),
             poison: Arc::clone(&self.poison),
             commit_lock: Arc::clone(&self.commit_lock),
+            main_len: Arc::clone(&self.main_len),
         };
         // The spawned task owns the commit lock and every step after the
         // caller's first poll. Dropping the returned future detaches the task;
@@ -1027,6 +1031,11 @@ impl JsonlStorage {
             .filter(|(_, live)| **live)
             .map(|(id, _)| *id)
             .collect();
+        let main_len = tokio::fs::metadata(&self.main_path)
+            .await
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        *self.main_len.lock().await = main_len;
         Ok(())
     }
 }
@@ -1286,6 +1295,23 @@ impl CommitShared {
     async fn commit(self, writes: Vec<StorageWrite>) -> Result<Seq, StorageError> {
         let _guard = self.commit_lock.lock().await;
         ensure_usable(&self.closed, &self.poison).await?;
+        let expected_len = *self.main_len.lock().await;
+        let actual_len = tokio::fs::metadata(&self.main_path)
+            .await
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        if actual_len != expected_len {
+            return Err(poison_error(
+                &self.poison,
+                StorageError::io(
+                    "main log integrity check",
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("main.jsonl changed externally: expected {expected_len}, found {actual_len}"),
+                    ),
+                ),
+            ).await);
+        }
         let prepared = self.memory.prepare_commit(writes).await?;
         let encoded = encode_commit(prepared.seq, &prepared.writes)?;
         // Compaction is decided before the append: once the file would cross
@@ -1342,6 +1368,7 @@ impl CommitShared {
             )
             .await);
         }
+        *self.main_len.lock().await = expected_len + encoded.marker.len() as u64;
 
         // Adopt the sidecar bookkeeping from a BORROW of the prepared batch:
         // `apply_prepared` consumes the writes, and cloning the whole

@@ -23,6 +23,7 @@ impl AppState {
     pub fn new(config: Config, store: Store) -> Self {
         let mut registry = Registry::new();
         registry.set_max_resident_sessions(config.max_resident_sessions);
+        registry.set_max_pending_commands(config.max_pending_commands);
         Self {
             config: Arc::new(config),
             store,

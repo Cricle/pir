@@ -788,22 +788,73 @@ fn select_resource(
 // Flow (upstream packages/mcp/src/oauth/flow.ts)
 // ---------------------------------------------------------------------------
 
+fn normalized_host(url: &reqwest::Url) -> Option<String> {
+    Some(
+        url.host_str()?
+            .trim_matches(|ch| ch == '[' || ch == ']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+    )
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    if host == "localhost" {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(value) => value.is_loopback(),
+        std::net::IpAddr::V6(value) => {
+            value.is_loopback()
+                || value
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
+fn host_is_local_or_private(host: &str) -> bool {
+    if host == "localhost" {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(value) => {
+            value.is_loopback()
+                || value.is_private()
+                || value.is_link_local()
+                || value.is_unspecified()
+                || value.is_multicast()
+        }
+        std::net::IpAddr::V6(value) => {
+            value.is_loopback()
+                || value.is_unicast_link_local()
+                || value.is_unspecified()
+                || value.is_multicast()
+                || (value.segments()[0] & 0xfe00) == 0xfc00
+                || value.to_ipv4_mapped().is_some_and(|mapped| {
+                    mapped.is_loopback()
+                        || mapped.is_private()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified()
+                        || mapped.is_multicast()
+                })
+        }
+    }
+}
+
 /// Refuse to send OAuth credentials to a non-HTTPS endpoint (upstream
 /// `secureEndpoint`; loopback is exempt, RFC 8252).
 fn secure_endpoint(value: &str) -> OAuthResult<reqwest::Url> {
     let url = reqwest::Url::parse(value)
         .map_err(|error| fatal(format!("Invalid OAuth endpoint {value}: {error}")))?;
-    let loopback_host = matches!(
-        url.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
-    ) || url
-        .host_str()
-        .and_then(|host| {
-            host.trim_matches(|ch| ch == '[' || ch == ']')
-                .parse::<std::net::IpAddr>()
-                .ok()
-        })
-        .is_some_and(|ip| ip.is_loopback());
+    let loopback_host = url.host_str().is_some_and(|_| {
+        normalized_host(&url).is_some_and(|normalized| host_is_loopback(&normalized))
+    });
     if url.scheme() != "https" && !loopback_host {
         return Err(McpOAuthError::InsecureEndpoint(url.to_string()));
     }
@@ -817,33 +868,11 @@ pub fn secure_discovered_endpoint(value: &str, label: &str) -> OAuthResult<reqwe
     if url.scheme() != "https" {
         return Err(McpOAuthError::InsecureEndpoint(url.to_string()));
     }
-    let Some(host) = url.host_str() else {
+    let Some(host) = normalized_host(&url) else {
         return Err(fatal(format!("{label} has no host")));
     };
-    let normalized = host.trim_matches(|ch| ch == '[' || ch == ']');
-    if normalized.eq_ignore_ascii_case("localhost") {
+    if host_is_local_or_private(&host) {
         return Err(fatal(format!("Refusing local {label} {url}")));
-    }
-    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
-        let local = match ip {
-            std::net::IpAddr::V4(value) => {
-                value.is_loopback()
-                    || value.is_private()
-                    || value.is_link_local()
-                    || value.is_unspecified()
-                    || value.is_multicast()
-            }
-            std::net::IpAddr::V6(value) => {
-                value.is_loopback()
-                    || value.is_unicast_link_local()
-                    || value.is_unspecified()
-                    || value.is_multicast()
-                    || (value.segments()[0] & 0xfe00) == 0xfc00
-            }
-        };
-        if local {
-            return Err(fatal(format!("Refusing local {label} {url}")));
-        }
     }
     Ok(url)
 }
@@ -865,10 +894,7 @@ fn application_type(redirect_uris: &[String]) -> &'static str {
         let Ok(url) = reqwest::Url::parse(uri) else {
             return false;
         };
-        let loopback = matches!(
-            url.host_str(),
-            Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
-        );
+        let loopback = normalized_host(&url).is_some_and(|host| host_is_loopback(&host));
         (url.scheme() != "http" && url.scheme() != "https") || loopback
     });
     if native {

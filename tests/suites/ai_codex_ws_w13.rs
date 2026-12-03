@@ -461,6 +461,32 @@ fn codex_transport_plan_reads_the_settings_handoff() {
 }
 
 #[test]
+fn codex_websocket_idle_timeout_uses_bounded_defaults() {
+    let default_options = StreamOptions::default();
+    assert_eq!(
+        codex_ws::transport_options(&default_options).idle_timeout,
+        Duration::from_millis(codex_ws::DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS)
+    );
+
+    let explicit = StreamOptions {
+        timeout_ms: Some(250),
+        ..StreamOptions::default()
+    };
+    assert_eq!(
+        codex_ws::transport_options(&explicit).idle_timeout,
+        Duration::from_millis(250)
+    );
+
+    let disabled = StreamOptions {
+        timeout_ms: Some(0),
+        ..StreamOptions::default()
+    };
+    assert!(
+        codex_ws::transport_options(&disabled).idle_timeout > Duration::from_secs(24 * 60 * 60)
+    );
+}
+
+#[test]
 fn codex_websocket_connect_timeout_honours_disabled_and_explicit_values() {
     let options = StreamOptions {
         metadata: Some(BTreeMap::from([(
@@ -494,6 +520,7 @@ fn codex_continuation_cache_is_only_used_by_auto_and_cached() {
         codex_ws::CodexTransportOptions {
             transport,
             connect_timeout: None,
+            idle_timeout: Duration::from_millis(codex_ws::DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS),
         }
         .uses_continuation_cache()
     };

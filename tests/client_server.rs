@@ -263,7 +263,7 @@ async fn remote_agent_policy_can_be_disabled_without_server_execution() {
         .expect("attach response");
     let error = client
         .request(Command::Prompt {
-            session_id,
+            session_id: session_id.clone(),
             text: "must not execute".to_owned(),
         })
         .await
@@ -272,6 +272,19 @@ async fn remote_agent_policy_can_be_disabled_without_server_execution() {
         matches!(error, ClientError::Server { ref code, .. } if code == "forbidden"),
         "disabled remote agent must fail closed with `forbidden`, got {error:?}"
     );
+    let error = client
+        .request(Command::Steer {
+            session_id: session_id.clone(),
+            text: "must not steer".to_owned(),
+        })
+        .await
+        .expect_err("disabled remote agent must reject steer");
+    assert!(matches!(error, ClientError::Server { ref code, .. } if code == "forbidden"));
+    let error = client
+        .request(Command::Remove { session_id })
+        .await
+        .expect_err("disabled remote agent must reject remove");
+    assert!(matches!(error, ClientError::Server { ref code, .. } if code == "forbidden"));
     drop(client);
     accepting
         .await

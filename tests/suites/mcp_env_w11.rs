@@ -412,6 +412,11 @@ fn discovered_oauth_endpoints_are_public_https_only() {
         "https://10.0.0.4/token",
         "https://[::1]/token",
         "https://localhost/token",
+        "https://localhost./token",
+        "https://127.0.0.2/token",
+        "https://10.0.0.4./token",
+        "https://[::ffff:127.0.0.1]/token",
+        "https://[::ffff:10.0.0.4]/token",
     ] {
         assert!(
             secure_discovered_endpoint(url, "token").is_err(),

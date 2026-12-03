@@ -441,7 +441,7 @@ struct ParsedSalt {
     salt: [u8; BCRYPT_SALT_LEN],
 }
 
-/// Parse `$2[abc y]$NN$<22 chars>`; every failure is the reference wording.
+const MAX_BCRYPT_COST: u32 = 15;
 fn parse_salt(salt: &str) -> Result<ParsedSalt, NodeError> {
     let invalid = || NodeError::new("ERR_INVALID_ARG_VALUE", INVALID_SALT);
     let bytes = salt.as_bytes();
@@ -463,7 +463,7 @@ fn parse_salt(salt: &str) -> Result<ParsedSalt, NodeError> {
         return Err(invalid());
     }
     let cost = (cost_bytes[0] - b'0') as u32 * 10 + (cost_bytes[1] - b'0') as u32;
-    if !(4..=31).contains(&cost) {
+    if !(4..=MAX_BCRYPT_COST).contains(&cost) {
         return Err(invalid());
     }
     let encoded = bytes.get(offset + 3..offset + 25).ok_or_else(invalid)?;
@@ -623,9 +623,8 @@ fn gen_salt_sync(payload: &JsonValue) -> NodeResult {
         .get("rounds")
         .and_then(JsonValue::as_f64)
         .unwrap_or(10.0) as i64;
-    // node-bcrypt clamps instead of rejecting: genSaltSync(40) is cost 31 and
-    // genSaltSync(3) is cost 4.
-    rounds = rounds.clamp(4, 31);
+    // Host safety caps the deliberately expensive KDF at MAX_BCRYPT_COST.
+    rounds = rounds.clamp(4, MAX_BCRYPT_COST as i64);
     let mut entropy = [0u8; BCRYPT_SALT_LEN];
     getrandom::fill(&mut entropy)
         .map_err(|error| NodeError::new("EIO", format!("entropy source failed: {error}")))?;

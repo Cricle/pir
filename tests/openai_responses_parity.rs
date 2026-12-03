@@ -277,9 +277,9 @@ fn copilot_detection_matches_provider_and_host() {
         "https://api.business.githubcopilot.com"
     )));
     assert!(!copilot::is_github_copilot_model(&sample_model(
-        "openai",
+        "custom",
         "gpt-5.5",
-        "https://api.openai.com/v1"
+        "https://evil-githubcopilot.com/v1",
     )));
 }
 

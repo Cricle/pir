@@ -10,13 +10,19 @@
 
 use std::collections::BTreeMap;
 
+use reqwest::Url;
+
 use crate::ai::types::{ContentBlock, Message, Model, ProviderHeaders};
 
 /// Whether a model routes through GitHub Copilot (upstream checks
 /// `model.provider === "github-copilot"`; pir also matches the Copilot hosts
 /// so gateway-style base URLs qualify).
 pub fn is_github_copilot_model(model: &Model) -> bool {
-    model.provider == "github-copilot" || model.base_url.contains("githubcopilot.com")
+    model.provider == "github-copilot"
+        || Url::parse(&model.base_url).ok().and_then(|url| {
+            let host = url.host_str()?;
+            Some(host == "githubcopilot.com" || host.ends_with(".githubcopilot.com"))
+        }) == Some(true)
 }
 
 /// Copilot expects `X-Initiator` to indicate whether the request is

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
-use tokio::sync::mpsc;
 
+use crate::outbound::OutboundSender;
 use crate::protocol::{json_line, SessionDescriptor};
 
 pub type ClientId = u64;
@@ -18,7 +18,7 @@ pub struct DeviceRuntime {
     pub user_id: String,
     pub name: String,
     pub platform: Option<String>,
-    pub tx: mpsc::Sender<Arc<str>>,
+    pub tx: OutboundSender,
     pub close: Option<tokio::sync::oneshot::Sender<()>>,
     pub connection_id: u64,
     pub sessions: HashSet<String>,
@@ -33,7 +33,7 @@ pub struct SessionRuntime {
     pub local_id: String,
     pub descriptor: SessionDescriptor,
     pub online: bool,
-    pub subscribers: HashMap<ClientId, mpsc::Sender<Arc<str>>>,
+    pub subscribers: HashMap<ClientId, OutboundSender>,
     pub cached_status: Option<Arc<str>>,
     pub cache_size: usize,
     pub last_seen: Instant,
@@ -59,7 +59,7 @@ pub struct PendingCommand {
 
 pub struct ClientRuntime {
     pub user_id: String,
-    pub tx: mpsc::Sender<Arc<str>>,
+    pub tx: OutboundSender,
     pub subscriptions: HashSet<String>,
 }
 
@@ -79,6 +79,7 @@ pub struct Registry {
     cache_order: VecDeque<String>,
     /// 0 = no high-water eviction (historical behavior).
     max_resident_sessions: usize,
+    max_pending_commands: usize,
 }
 
 impl Registry {
@@ -88,6 +89,7 @@ impl Registry {
             next_forward_id: 1,
             next_connection_id: 1,
             max_resident_sessions: 100_000,
+            max_pending_commands: 100_000,
             ..Self::default()
         }
     }
@@ -95,6 +97,17 @@ impl Registry {
     pub fn set_max_resident_sessions(&mut self, max: usize) {
         self.max_resident_sessions = max;
         self.evict_offline_sessions();
+    }
+
+    pub fn set_max_pending_commands(&mut self, max: usize) {
+        self.max_pending_commands = max.max(1);
+        if self.pending.len() > self.max_pending_commands {
+            let excess = self.pending.len() - self.max_pending_commands;
+            let keys: Vec<String> = self.pending.keys().take(excess).cloned().collect();
+            for key in keys {
+                self.pending.remove(&key);
+            }
+        }
     }
 
     /// Keep the registry bounded without changing online sessions: only
@@ -127,7 +140,7 @@ impl Registry {
         }
     }
 
-    pub fn alloc_client(&mut self, user_id: &str, tx: mpsc::Sender<Arc<str>>) -> ClientId {
+    pub fn alloc_client(&mut self, user_id: &str, tx: OutboundSender) -> ClientId {
         let id = self.next_client_id;
         self.next_client_id = self.next_client_id.saturating_add(1);
         self.clients.insert(
@@ -161,9 +174,9 @@ impl Registry {
         &mut self,
         user_id: &str,
         hello: &crate::protocol::AgentHello,
-        tx: mpsc::Sender<Arc<str>>,
+        tx: OutboundSender,
         close: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> (Vec<String>, u64) {
+    ) -> (Vec<String>, u64, Vec<String>) {
         let device_id = hello.device_id.clone();
         let now = Instant::now();
         let connection_id = self.next_connection_id;
@@ -175,6 +188,12 @@ impl Registry {
         }
 
         if let Some(device) = self.devices.get_mut(&device_id) {
+            // A reconnecting agent replaces the old socket. Close the old loop
+            // before installing the new sender so it cannot linger indefinitely
+            // after its connection-id checks make it stale.
+            if let Some(old_close) = device.close.take() {
+                let _ = old_close.send(());
+            }
             // A reconnecting agent replaces the old socket. Keep the session
             // records but drop sessions the new hello no longer reports.
             let keep: HashSet<String> = catalog_ids.iter().cloned().collect();
@@ -184,8 +203,8 @@ impl Registry {
                 .filter(|id| !keep.contains(*id))
                 .cloned()
                 .collect();
-            for id in stale {
-                if let Some(session) = self.sessions.remove(&id) {
+            for id in &stale {
+                if let Some(session) = self.sessions.remove(id) {
                     if session.online {
                         self.online_session_count = self.online_session_count.saturating_sub(1);
                     }
@@ -197,7 +216,7 @@ impl Registry {
                     }
                     self.total_cache_bytes =
                         self.total_cache_bytes.saturating_sub(session.cache_size);
-                    self.cache_order.retain(|cached| cached != &id);
+                    self.cache_order.retain(|cached| cached != id);
                 }
             }
             device.user_id = user_id.to_owned();
@@ -219,6 +238,7 @@ impl Registry {
                 .cloned()
                 .collect();
             device.last_seen = now;
+            return (catalog_ids, connection_id, stale);
         } else {
             self.devices.insert(
                 device_id.clone(),
@@ -247,7 +267,7 @@ impl Registry {
             );
         }
 
-        (catalog_ids, connection_id)
+        (catalog_ids, connection_id, Vec::new())
     }
 
     /// Remove a device connection. `connection_id = None` forces removal
@@ -318,6 +338,26 @@ impl Registry {
         limit: usize,
     ) -> bool {
         let mut additions = HashSet::new();
+        let keep: HashSet<String> = descriptors
+            .iter()
+            .map(|descriptor| format!("{device_id}:{}", descriptor.id))
+            .collect();
+        let stale_existing = self
+            .devices
+            .get(device_id)
+            .map(|device| {
+                device
+                    .sessions
+                    .iter()
+                    .filter(|id| !keep.contains(*id))
+                    .filter(|id| {
+                        self.sessions
+                            .get(*id)
+                            .is_some_and(|session| session.user_id == user_id)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
         for descriptor in descriptors {
             let id = format!("{device_id}:{}", descriptor.id);
             if !self
@@ -329,6 +369,7 @@ impl Registry {
             }
         }
         self.user_session_count(user_id)
+            .saturating_sub(stale_existing)
             .saturating_add(additions.len())
             <= limit
     }
@@ -553,7 +594,10 @@ impl Registry {
         user_id: &str,
         device_id: &str,
         session_id: &str,
-    ) {
+    ) -> bool {
+        if self.pending.len() >= self.max_pending_commands {
+            return false;
+        }
         self.pending.insert(
             forward_id,
             PendingCommand {
@@ -564,6 +608,7 @@ impl Registry {
                 session_id: session_id.to_owned(),
             },
         );
+        true
     }
 
     pub fn take_pending(&mut self, forward_id: &str) -> Option<PendingCommand> {
@@ -694,10 +739,7 @@ fn merge_descriptor(dst: &mut SessionDescriptor, src: &SessionDescriptor) -> boo
     changed
 }
 
-fn broadcast_to(
-    subscribers: &mut HashMap<ClientId, mpsc::Sender<Arc<str>>>,
-    line: &Arc<str>,
-) -> usize {
+fn broadcast_to(subscribers: &mut HashMap<ClientId, OutboundSender>, line: &Arc<str>) -> usize {
     let mut slow = Vec::new();
     let mut delivered = 0;
     for (id, tx) in subscribers.iter() {

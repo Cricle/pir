@@ -442,16 +442,30 @@ impl FileAuthStorage {
 /// RAII release for the cross-process lock file.
 struct LockGuard {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path)
+            .ok()
+            .is_some_and(|contents| contents == self.token)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
 /// Try to create the lock file exclusively; `None` when it already exists.
 fn try_create_lock(lock_path: &Path) -> std::io::Result<Option<LockGuard>> {
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -459,6 +473,7 @@ fn try_create_lock(lock_path: &Path) -> std::io::Result<Option<LockGuard>> {
     {
         Ok(_) => Ok(Some(LockGuard {
             path: lock_path.to_path_buf(),
+            token,
         })),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
         Err(error) => Err(error),

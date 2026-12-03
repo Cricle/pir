@@ -297,20 +297,25 @@ function Get-TargetWeight {
     param($Target)
     $testCount = 0
     $paths = New-Object System.Collections.ArrayList
-    if ($Target.SrcPath -and (Test-Path $Target.SrcPath)) { [void]$paths.Add($Target.SrcPath) }
-    # g_*.rs harnesses pull their cases in with #[path = "suites/x.rs"]; count
-    # those files too so a 700-test merged harness outweighs a 3-test file.
-    foreach ($p in @($paths)) {
-        if (-not (Test-Path $p)) { continue }
-        $text = Get-Content $p -Raw
-        foreach ($m in [regex]::Matches($text, '#\[path\s*=\s*"([^"]+\.rs)"\s*\]')) {
+    if ($Target.SrcPath -and (Test-Path -LiteralPath $Target.SrcPath)) { [void]$paths.Add($Target.SrcPath) }
+    # Merged harnesses can include a root test file which includes suites/*
+    # modules, and those modules may include more modules. Walk the complete
+    # #[path] graph so the weight reflects the actual test count rather than
+    # treating a one-module mega-harness as a tiny target.
+    for ($i = 0; $i -lt $paths.Count; $i++) {
+        $p = $paths[$i]
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $text = Get-Content -LiteralPath $p -Raw
+        foreach ($m in [regex]::Matches($text, '(?m)^\s*#\[path\s*=\s*"([^"]+\.rs)"\s*\]')) {
             $rel = $m.Groups[1].Value -replace '/', [IO.Path]::DirectorySeparatorChar
             $candidate = Join-Path (Split-Path $p -Parent) $rel
-            if ((Test-Path $candidate) -and ($paths -notcontains $candidate)) { [void]$paths.Add($candidate) }
+            if ((Test-Path -LiteralPath $candidate) -and ($paths -notcontains $candidate)) {
+                [void]$paths.Add($candidate)
+            }
         }
     }
     foreach ($p in $paths) {
-        $text = Get-Content $p -Raw
+        $text = Get-Content -LiteralPath $p -Raw
         $testCount += ([regex]::Matches($text, '#\[(?:tokio::)?test\b')).Count
         $testCount += ([regex]::Matches($text, '#\[rstest\b')).Count
     }

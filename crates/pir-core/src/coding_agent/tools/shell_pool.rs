@@ -419,10 +419,12 @@ struct OwnedOutputFile {
 static OWNED_OUTPUT_FILES: OnceLock<Mutex<Vec<OwnedOutputFile>>> = OnceLock::new();
 
 /// The path of the process's private channel directory
-/// (`%TEMP%/pir-pool-<pid>-<random>`), once per [`ShellPool`]. The *path* is
-/// stable; whether it currently holds a valid private directory is
-/// re-validated on every use (see [`channel_directory`]), because the last
-/// drop of a call removes it and an attacker may occupy it in that window.
+/// (`%TEMP%/pir-pool-<pid>-<start-token>-<random>`), once per [`ShellPool`].
+/// On a platform without a start-token probe it falls back to the legacy
+/// `pir-pool-<pid>-<random>` shape. The *path* is stable; whether it currently
+/// holds a valid private directory is re-validated on every use (see
+/// [`channel_directory`]), because the last drop of a call removes it and an
+/// attacker may occupy it in that window.
 ///
 /// The directory state is per pool rather than a process static: production
 /// has exactly one global pool (`global()`), so the effective layout is
@@ -445,11 +447,18 @@ struct ChannelDir {
 
 impl ChannelDir {
     fn process_default() -> Self {
-        Self::at(std::env::temp_dir().join(format!(
-            "{CHANNEL_DIR_PREFIX}{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        )))
+        let pid = std::process::id();
+        let path = match crate::process_probe::process_start_token(pid) {
+            Some(start_token) => std::env::temp_dir().join(format!(
+                "{CHANNEL_DIR_PREFIX}{pid}-{start_token}-{}",
+                uuid::Uuid::new_v4().simple()
+            )),
+            None => std::env::temp_dir().join(format!(
+                "{CHANNEL_DIR_PREFIX}{pid}-{}",
+                uuid::Uuid::new_v4().simple()
+            )),
+        };
+        Self::at(path)
     }
 
     fn at(path: PathBuf) -> Self {
@@ -486,7 +495,8 @@ pub fn validate_channel_directory_for_tests(path: &Path) -> bool {
 }
 
 /// The private directory every channel file lives in:
-/// `%TEMP%/pir-pool-<pid>-<random>`.
+/// `%TEMP%/pir-pool-<pid>-<start-token>-<random>` (or the legacy
+/// `<pid>-<random>` shape when the platform has no start-token probe).
 ///
 /// CL16 proved that channel files living directly in `%TEMP%` are
 /// **enumerable**: a background writer left by call N could glob
@@ -1246,14 +1256,56 @@ mod platform_dir {
     }
 }
 
-/// The pid embedded in a `pir-pool-<pid>-<random>` directory name.
-fn private_dir_pid(name: &str) -> Option<&str> {
+/// The pid and optional process-start token embedded in a
+/// `pir-pool-<pid>-<start-token>-<random>` directory name. Older directories
+/// used `pir-pool-<pid>-<random>`; those remain parseable so an upgrade can
+/// reclaim them with the legacy pid-only check.
+fn private_dir_identity(name: &str) -> Option<(u32, Option<u64>)> {
     let rest = name.strip_prefix(CHANNEL_DIR_PREFIX)?;
-    let (pid, random) = rest.split_once('-')?;
-    if pid.is_empty() || random.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+    let mut parts = rest.split('-');
+    let pid = parts.next()?.parse().ok()?;
+    if pid == 0 {
         return None;
     }
-    Some(pid)
+    let second = parts.next()?;
+    match parts.next() {
+        None if !second.is_empty() => Some((pid, None)),
+        Some(random) if !random.is_empty() && parts.next().is_none() => {
+            Some((pid, Some(second.parse().ok()?)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod private_dir_identity_tests {
+    use super::{private_dir_identity, CHANNEL_DIR_PREFIX};
+
+    #[test]
+    fn accepts_legacy_and_start_token_names() {
+        assert_eq!(
+            private_dir_identity(&format!("{CHANNEL_DIR_PREFIX}42-random")),
+            Some((42, None))
+        );
+        assert_eq!(
+            private_dir_identity(&format!("{CHANNEL_DIR_PREFIX}42-123-random")),
+            Some((42, Some(123)))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_zero_pid_names() {
+        for name in [
+            "pir-pool-0-random",
+            "pir-pool-nope-random",
+            "pir-pool-42",
+            "pir-pool-42--random",
+            "pir-pool-42-123-",
+            "pir-pool-42-123-random-extra",
+        ] {
+            assert_eq!(private_dir_identity(name), None, "{name}");
+        }
+    }
 }
 
 /// The pid embedded in a `pir-pool-out-<pid>-<seq>-<uuid>` channel name.
@@ -1705,15 +1757,16 @@ fn orphan_output_sweep_due() -> bool {
 ///   change (removed once older than [`OUTPUT_FILE_MAX_AGE`], so upgrades do
 ///   not leave them forever). A file naming another live pid is preserved,
 ///   matching the private-directory rule.
-/// * `pir-pool-<pid>-<random>` private directories. The sweep lists the
-///   PARENT (the temp root) to find them; it never lists a private directory's
-///   contents. A directory whose owning pid is dead is reaped right away (no
-///   channel inside it can be live and a timed-out member always leaves one);
-///   one whose owner is alive is left alone. Reaping makes the directory
-///   owner-removable first (Unix restores `0700`, Windows rewrites the DACL to
-///   a plain owner allow) and then deletes it with `remove_dir_all`; when that
-///   is refused the directory is left in place and the refusal is logged once
-///   per process.
+/// * `pir-pool-<pid>-<start-token>-<random>` private directories (or the
+///   legacy `pir-pool-<pid>-<random>` form). The sweep lists the PARENT (the
+///   temp root) to find them; it never lists a private directory's contents.
+///   A token-bearing directory is reaped when its recorded process is gone or
+///   the pid now belongs to a different process. If the token cannot be
+///   queried, it is left in place. Legacy directories retain the conservative
+///   behavior. Reaping makes the directory owner-removable first (Unix
+///   restores `0700`, Windows rewrites the DACL to a plain owner allow) and
+///   then deletes it with `remove_dir_all`; when that is refused the directory
+///   is left in place and the refusal is logged once per process.
 fn sweep_orphan_output_files(now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
@@ -1740,11 +1793,10 @@ fn sweep_orphan_output_files(now: std::time::SystemTime) {
             }
             continue;
         }
-        // Private channel directory: `pir-pool-<pid>-<random>`.
-        let Some(pid) = private_dir_pid(name) else {
-            continue;
-        };
-        let Ok(pid) = pid.parse::<u32>() else {
+        // Private channel directory. New directories carry the process start
+        // token so a recycled pid cannot make the sweep reap a live owner's
+        // directory. Legacy pid-only names remain supported for upgrades.
+        let Some((pid, start_token)) = private_dir_identity(name) else {
             continue;
         };
         if pid == own_pid {
@@ -1756,14 +1808,23 @@ fn sweep_orphan_output_files(now: std::time::SystemTime) {
         if !metadata.is_dir() {
             continue;
         }
-        // A LIVE owner's directory is never touched, however old (a >24 h
-        // process may still be writing). A DEAD owner's directory is reaped
-        // immediately — the pid is gone, no channel in it can be live, and
-        // waiting 24 h would just leak it (a timed-out member always leaves
-        // one). The age cap only bounds the cases where liveness cannot be
-        // determined: a recycled pid keeps it one more cycle, and the
-        // *legacy flat files* above still use the plain age rule.
-        if process_is_alive(pid) {
+        // A token-bearing directory is removed only when the recorded process
+        // is definitely gone or the pid now belongs to a different process.
+        // If either identity probe is unavailable, keep the directory:
+        // uncertainty must not become an unrelated-process deletion.
+        let owner_gone = match start_token {
+            Some(expected) => {
+                let alive = process_is_alive(pid);
+                if !alive {
+                    true
+                } else {
+                    crate::process_probe::process_start_token(pid)
+                        .is_some_and(|current| current != expected)
+                }
+            }
+            None => !process_is_alive(pid),
+        };
+        if !owner_gone {
             continue;
         }
         let path = entry.path();

@@ -505,6 +505,9 @@ async fn route_session_call(
                     Ok(RouteOutcome::deferred())
                 }
                 MEMBER_STEER => {
+                    if !ctx.security.allow_remote_agent {
+                        return Err(RequestError::from(SessionCommandError::Policy));
+                    }
                     let args = call
                         .args
                         .first()
@@ -581,6 +584,9 @@ async fn route_session_call(
                     })))
                 }
                 MEMBER_REMOVE_SESSION => {
+                    if !ctx.security.allow_remote_agent {
+                        return Err(RequestError::from(SessionCommandError::Policy));
+                    }
                     // The removal aborts the run, evicts the record, deletes
                     // the durable file, and broadcasts `closed` to
                     // subscribers. The out-of-band null attachment clears the
