@@ -57,6 +57,8 @@ pub mod projection;
 // user/assistant message.
 // Lightweight recorded model/thinking projection shared by the SDK, print
 // and rpc attach paths (the latter two compile without the `sdk` feature).
+/// The fuzzy-alignment scoring kernel shared with `pir_tui::fuzzy`.
+pub mod fuzzy_score;
 pub mod recorded_settings;
 pub mod search;
 // Retention / garbage collection for persisted session files (P0-4).

@@ -71,6 +71,7 @@ use std::rc::Rc;
 
 use regex::{Regex, RegexBuilder};
 
+use super::fuzzy_score;
 use super::SessionSummary;
 
 /// Exact-hit tier: the query text appears in the session name.
@@ -1081,69 +1082,6 @@ impl FuzzyMatch {
     }
 }
 
-fn is_word_boundary(previous: char) -> bool {
-    previous.is_whitespace() || matches!(previous, '-' | '_' | '.' | '/' | ':')
-}
-
-fn is_word_boundary_byte(previous: u8) -> bool {
-    previous.is_ascii_whitespace() || matches!(previous, b'-' | b'_' | b'.' | b'/' | b':')
-}
-
-fn score_positions(text: &[char], positions: &[usize]) -> f64 {
-    let mut score = 0.0;
-    let mut last_match: Option<usize> = None;
-    let mut consecutive = 0i64;
-    for &index in positions {
-        match last_match {
-            Some(previous) if previous + 1 == index => {
-                consecutive += 1;
-                score -= (consecutive * 5) as f64;
-            }
-            _ => {
-                consecutive = 0;
-                if let Some(previous) = last_match {
-                    score += ((index - previous - 1) * 2) as f64;
-                }
-            }
-        }
-        if index == 0 || is_word_boundary(text[index - 1]) {
-            score -= 10.0;
-        }
-        score += index as f64 * 0.1;
-        last_match = Some(index);
-    }
-    score
-}
-
-/// ASCII counterpart of [`score_positions`]: byte indices are char indices for
-/// ASCII text, and `is_ascii_whitespace`/the boundary set are identical, so the
-/// score is bit-for-bit the same as the char implementation.
-fn score_positions_bytes(text: &[u8], positions: &[usize]) -> f64 {
-    let mut score = 0.0;
-    let mut last_match: Option<usize> = None;
-    let mut consecutive = 0i64;
-    for &index in positions {
-        match last_match {
-            Some(previous) if previous + 1 == index => {
-                consecutive += 1;
-                score -= (consecutive * 5) as f64;
-            }
-            _ => {
-                consecutive = 0;
-                if let Some(previous) = last_match {
-                    score += ((index - previous - 1) * 2) as f64;
-                }
-            }
-        }
-        if index == 0 || is_word_boundary_byte(text[index - 1]) {
-            score -= 10.0;
-        }
-        score += index as f64 * 0.1;
-        last_match = Some(index);
-    }
-    score
-}
-
 fn greedy_positions(query: &[char], text: &[char]) -> Option<Vec<usize>> {
     let mut positions = Vec::with_capacity(query.len());
     let mut cursor = 0usize;
@@ -1186,7 +1124,7 @@ fn match_query_chars(query: &[char], text: &[char]) -> FuzzyMatch {
     let Some(mut positions) = greedy_positions(query, text) else {
         return FuzzyMatch::miss();
     };
-    let mut score = score_positions(text, &positions);
+    let mut score = fuzzy_score::score_positions(text, &positions);
 
     // The greedy alignment can scatter the query over an earlier, unrelated
     // part of the text; also score every contiguous occurrence and keep the
@@ -1197,7 +1135,7 @@ fn match_query_chars(query: &[char], text: &[char]) -> FuzzyMatch {
             for (offset, position) in positions.iter_mut().enumerate() {
                 *position = start + offset;
             }
-            score = score.min(score_positions(text, &positions));
+            score = score.min(fuzzy_score::score_positions(text, &positions));
         }
         start += 1;
     }
@@ -1226,7 +1164,7 @@ fn match_query_bytes(query: &[u8], text: &[u8]) -> FuzzyMatch {
     let Some(mut positions) = greedy_positions_bytes(query, text) else {
         return FuzzyMatch::miss();
     };
-    let mut score = score_positions_bytes(text, &positions);
+    let mut score = fuzzy_score::score_positions_bytes(text, &positions);
 
     let mut start = 0usize;
     while start + query.len() <= text.len() {
@@ -1234,7 +1172,7 @@ fn match_query_bytes(query: &[u8], text: &[u8]) -> FuzzyMatch {
             for (offset, position) in positions.iter_mut().enumerate() {
                 *position = start + offset;
             }
-            score = score.min(score_positions_bytes(text, &positions));
+            score = score.min(fuzzy_score::score_positions_bytes(text, &positions));
         }
         start += 1;
     }
