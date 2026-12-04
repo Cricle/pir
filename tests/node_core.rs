@@ -35,6 +35,32 @@ fn normalize_collapses_dot_and_dotdot() {
 }
 
 #[test]
+fn errno_table_matches_libuv_for_entries_that_used_to_drift() {
+    // `err.errno` is what Node reports: the negated libuv constant on Windows
+    // and the negated libc errno on POSIX. Several of these entries were once
+    // wrong in the shared table (`ENOTEMPTY` collided with ENOBUFS, `ELOOP`
+    // with ENOSYS, …), so `fs` carried a private override to work around it.
+    // The expected pairs are straight from `uv/errno.h` / Linux `errno.h`.
+    let expected: &[(&str, i64, i64)] = &[
+        ("ENOMEM", -4057, -12),
+        ("ENOSPC", -4055, -28),
+        ("ENOTEMPTY", -4051, -39),
+        ("ELOOP", -4067, -40),
+        ("ENAMETOOLONG", -4064, -36),
+        ("EROFS", -4043, -30),
+        ("ETIMEDOUT", -4039, -110),
+    ];
+    for &(code, windows, posix) in expected {
+        let value = NodeError::new(code, "boom").to_json_value();
+        assert_eq!(
+            value["errno"],
+            json!(if cfg!(windows) { windows } else { posix }),
+            "{code} carries the platform's own errno"
+        );
+    }
+}
+
+#[test]
 fn path_within_respects_roots() {
     use pir::pir_node::bridge;
     use std::path::PathBuf;

@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::Value as JsonValue;
 
-use crate::pir_node::bridge::strip_extended_prefix;
+use crate::pir_node::bridge::{lexical_normalize, normalize_for_check, strip_extended_prefix};
 use crate::pir_node::error::{code_errno, NodeError, NodeResult};
 use crate::pir_node::fd::{FdTable, MAX_OPEN_FDS};
 
@@ -58,51 +58,10 @@ fn os_string_lossy(text: std::ffi::OsString) -> String {
     }
 }
 
-/// Node's `err.errno` for a code on this platform.
-///
-/// The crate-level [`crate::pir_node::error::code_errno`] table predates Node 24 and has
-/// several drifted Windows constants (`ENOTEMPTY`, `ELOOP`, `ENOMEM`, …), so
-/// the fs surface pins the values `util.getSystemErrorMap()` reports on
-/// win32 (libuv's `uv_translate_sys_error` table) and falls back to the shared
-/// table for anything else. On POSIX the shared table is already exact.
-fn fs_errno(code: &str) -> Option<i32> {
-    #[cfg(windows)]
-    {
-        if let Some(errno) = match code {
-            "E2BIG" => Some(-4093),
-            "EACCES" => Some(-4092),
-            "EBADF" => Some(-4083),
-            "EBUSY" => Some(-4082),
-            "EEXIST" => Some(-4075),
-            "EINVAL" => Some(-4071),
-            "EIO" => Some(-4070),
-            "EISDIR" => Some(-4068),
-            "ELOOP" => Some(-4067),
-            "EMFILE" => Some(-4066),
-            "ENAMETOOLONG" => Some(-4064),
-            "ENOENT" => Some(-4058),
-            "ENOMEM" => Some(-4057),
-            "ENOSPC" => Some(-4055),
-            "ENOSYS" => Some(-4054),
-            "ENOTDIR" => Some(-4052),
-            "ENOTEMPTY" => Some(-4051),
-            "ENOTSUP" => Some(-4049),
-            "EPERM" => Some(-4048),
-            "EPIPE" => Some(-4047),
-            "EROFS" => Some(-4043),
-            "EXDEV" => Some(-4037),
-            _ => None,
-        } {
-            return Some(errno);
-        }
-    }
-    code_errno(code)
-}
-
-/// [`NodeError::io`] with the Node-24 errno table above.
+/// [`NodeError::io`] with the crate's Node-24 errno table.
 fn fs_io(error: &std::io::Error, syscall: &str, path: &Path) -> NodeError {
     let mut mapped = NodeError::io(error, syscall, path);
-    if let Some(errno) = fs_errno(&mapped.code) {
+    if let Some(errno) = code_errno(&mapped.code) {
         mapped.errno = Some(errno);
     }
     mapped
@@ -114,7 +73,7 @@ fn io_message(code: &str, message: String, syscall: &str, path: &Path) -> NodeEr
     let mut error = NodeError::new(code, message);
     error.syscall = Some(syscall.to_owned());
     error.path = Some(path.to_string_lossy().into_owned());
-    error.errno = fs_errno(code);
+    error.errno = code_errno(code);
     error
 }
 
@@ -127,62 +86,6 @@ fn io_message(code: &str, message: String, syscall: &str, path: &Path) -> NodeEr
 /// the OS temp directory and the runtime cwd, each in check-normal form.
 fn effective_roots(runtime: &crate::pir_node::NodeRuntime) -> Vec<PathBuf> {
     runtime.effective_roots()
-}
-/// Canonicalize when the path exists; otherwise canonicalize the deepest
-/// existing parent and append the remainder lexically, so a symlinked
-/// directory inside an allowed root cannot smuggle a target outside it.
-pub(crate) fn normalize_for_check(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return strip_extended_prefix(canonical);
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
-            let mut joined = strip_extended_prefix(canonical_parent);
-            joined.push(name);
-            return lexical_normalize(&joined);
-        }
-    }
-    lexical_normalize(path)
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let absolute = path.is_absolute();
-    let mut out = PathBuf::new();
-    // True while the last meaningful component is a root/prefix: `..` cannot
-    // climb above it (GetFullPathNameW drops it, as does Node).
-    let mut rooted = false;
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if rooted {
-                    continue;
-                }
-                let at_start_or_parent = matches!(
-                    out.components().next_back(),
-                    None | Some(Component::ParentDir)
-                );
-                if at_start_or_parent {
-                    // A relative path keeps leading `..`; an absolute one has
-                    // a root, so this cannot happen there.
-                    if !absolute {
-                        out.push("..");
-                    }
-                } else {
-                    out.pop();
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                out.push(component.as_os_str());
-                rooted = true;
-            }
-            other => {
-                out.push(other.as_os_str());
-                rooted = false;
-            }
-        }
-    }
-    out
 }
 
 /// Component-wise prefix test, case-insensitive on Windows (NTFS is).
@@ -523,7 +426,7 @@ fn write_at(path: &Path, bytes: &[u8], flag: &WriteFlag<'_>, mode: u32) -> Resul
         message: "EBADF: bad file descriptor, write".to_string(),
         syscall: Some("write".to_string()),
         path: None,
-        errno: fs_errno("EBADF"),
+        errno: code_errno("EBADF"),
     };
     if path.is_dir() {
         let text = path.to_string_lossy().into_owned();
@@ -533,7 +436,7 @@ fn write_at(path: &Path, bytes: &[u8], flag: &WriteFlag<'_>, mode: u32) -> Resul
                 message: format!("EEXIST: file already exists, open '{text}'"),
                 syscall: Some("open".to_string()),
                 path: Some(text),
-                errno: fs_errno("EEXIST"),
+                errno: code_errno("EEXIST"),
             });
         }
         if flag.truncates() {
@@ -542,7 +445,7 @@ fn write_at(path: &Path, bytes: &[u8], flag: &WriteFlag<'_>, mode: u32) -> Resul
                 message: format!("EISDIR: illegal operation on a directory, open '{text}'"),
                 syscall: Some("open".to_string()),
                 path: Some(text),
-                errno: fs_errno("EISDIR"),
+                errno: code_errno("EISDIR"),
             });
         }
         if !flag.write_access() {
@@ -553,7 +456,7 @@ fn write_at(path: &Path, bytes: &[u8], flag: &WriteFlag<'_>, mode: u32) -> Resul
             message: "EISDIR: illegal operation on a directory, write".to_string(),
             syscall: Some("write".to_string()),
             path: None,
-            errno: fs_errno("EISDIR"),
+            errno: code_errno("EISDIR"),
         });
     }
     let mut file = options
@@ -1277,7 +1180,7 @@ fn read_file_error(error: &std::io::Error, path: &Path) -> NodeError {
             message: "EISDIR: illegal operation on a directory, read".to_owned(),
             syscall: Some("read".to_string()),
             path: None,
-            errno: fs_errno("EISDIR"),
+            errno: code_errno("EISDIR"),
         };
     }
     fs_io(error, "open", path)
@@ -1557,7 +1460,7 @@ fn fd_error(fd: i32, syscall: &str) -> NodeError {
     let _ = fd;
     let mut error = NodeError::new("EBADF", format!("EBADF: bad file descriptor, {syscall}"));
     error.syscall = Some(syscall.to_owned());
-    error.errno = fs_errno("EBADF");
+    error.errno = code_errno("EBADF");
     error
 }
 
