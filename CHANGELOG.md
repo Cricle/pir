@@ -1,6 +1,102 @@
 # Changelog
 
+## 0.3.4 (unreleased)
+
+The release that gives a task a shape: `pir task` runs ordered phases with a
+declared budget, sessions pick a lane by task size, and a run that claims
+success must show a verification command that exited 0 after the last
+mutation. Still **one binary** — there is no light profile, and no feature was
+removed from `full`.
+
+### Durable tasks (§B)
+
+`pir task` now carries a real record instead of a single prompt:
+
+- `feat(durable)`: a task record holds one objective, ordered phases and one
+  budget (B1); a task can schedule its own continuation (B4).
+- `feat(task)`: multi-phase tasks are wired into the full host, with the
+  cancellation outcome separated into "stopped by the caller" and "the process
+  went away".
+- A parked task is recoverable: `--retry` restarts it, and every refusal now
+  names why it could not (a restart-limit park, a stale checkpoint, a terminal
+  record that is only resumable when it says so). The per-task pointer
+  survives a restart.
+- `fix(task)`: the repair turn draws from the task budget instead of a fresh
+  one, declared checks are capped, the spec is validated before the store is
+  created, and `--no-session` / session-selection flags the durable host cannot
+  honour are refused rather than silently ignored.
+- `fix(durable)`: `wait_for_task` no longer hangs on a parked task, and a parked
+  task no longer keeps the host out of its idle wait.
+- `fix(jobs)`: `jobs wait` exits non-zero when it hits its deadline.
+
+### Task sizing lanes (§D)
+
+- `feat(mode)`: task size is a regression-tested pure function (D2a), a lane
+  declares its own tools (D5), and every normal run gets a verification floor
+  with `--check` (D1). The floor is an **execution** contract: a lane is not
+  done until a declared verification command exits 0 *after the last
+  mutation* — a claim of "verified" does not count. Three nudges, then
+  UNVERIFIED.
+- `feat(mode)`: an ordinary session auto-selects Small/Large by task size with
+  the guarantee attached (D3), Medium is a lane in its own right (D3-medium),
+  a lane that fails twice escalates (D4), and a task that lost the gate makes
+  the next one size up (D2b).
+
+### CLI
+
+- `feat(cli)`: a first-five-minutes path — a guided route from install to a
+  first completed task (C1/C2).
+- `feat(tui)`: 61 settings rows fold behind one keypress (C3), so `/config`
+  starts on a category list instead of a 61-row scroll.
+
+### Correctness and cross-platform
+
+- `fix(node)`: the Windows `err.errno` table carried seven wrong libuv
+  constants (`ENOTEMPTY` was `-4060`, which is `ENOBUFS`; `ELOOP` was `-4054`,
+  which is `ENOSYS`). It is now verbatim from `uv/errno.h`, and the private
+  override table `fs` kept as a workaround is gone.
+- `fix`: cross-platform review gaps — the auth lock is released on every path,
+  Windows session paths are fenced against the extended-prefix split, and
+  inline `#[test]` modules left `src/`.
+- `fix(retention)`: a symlink is no longer counted as a session file.
+- `fix(cli)`: `preprocess_args` builds without the `cli` feature.
+
+### Refactors (no behaviour change unless stated)
+
+- One process-liveness probe for the crate. The four copies had drifted: three
+  asked the kernel, while the spill sweep spawned `tasklist.exe` once per pid.
+- One libuv errno table, one `normalize_for_check`/`lexical_normalize` pair,
+  one `GenerateContent` body builder for Gemini and Vertex, and the JS host ops
+  now use `pir_node`'s error plumbing instead of a second copy of it.
+- The fuzzy scoring kernel is shared, which fixed a byte-path drift between the
+  two callers.
+- `pir-durable`'s in-memory indexed scans walk the cursor once.
+- 27 public items nothing in the workspace reached are deleted.
+
+### Packaging
+
+`catalog` and `pir-tui`'s `image` are now features instead of unconditional
+dependencies:
+
+- `catalog` gates the 44 embedded provider resources (852 KB of `include_str!`).
+  `sdk` implies it and `full` reaches it through `sdk`, so every existing
+  profile is unchanged; a zero-feature embed that builds its own `Model` saves
+  0.83 MiB.
+- `pir-tui/image` gates the codec crate and `arboard`'s `image-data`. It rides
+  `image-protocol`, so the shipped `pir` is unchanged; a text-only front end
+  saves 1.10 MiB and reports the `[Image: …]` fallback.
+
+Measured with `scripts/size_matrix.sh` on `x86_64-pc-windows-gnu`, whose table
+is now in `docs/sdk.md`:
+
+| artifact | before | after |
+|---|---:|---:|
+| `pir-minimal` (zero features) | 18.62 MiB | 17.79 MiB |
+| slim TUI without `image-protocol` | 43.22 MiB | 42.12 MiB |
+| `pir` (`full`) | 92.58 MiB | 92.58 MiB |
+
 ## 0.3.3 (2026-11-27)
+
 
 Post-0.3.2 backlog closure: every verified `reproduced` item in the local issue
 board was fixed against upstream pi, the upstream tree was audited through
