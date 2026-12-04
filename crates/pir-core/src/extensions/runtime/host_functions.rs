@@ -499,8 +499,9 @@ pub(super) fn register_host_functions(
     // Host-backed SDK `SessionManager` ops use the same effective roots as the
     // fs/sqlite bridges; opening or forking a transcript must not become a
     // side door around the runtime path fence.
-    let session_fence = crate::agent_session::ext_session_ops::SessionPathFence::new(
+    let session_fence = crate::agent_session::ext_session_ops::SessionPathFence::with_shared_roots(
         node_runtime.effective_roots(),
+        Arc::clone(allowed_roots),
         node_runtime.cwd(),
     );
     crate::agent_session::ext_session_ops::register_ext_session_ops(&host, session_fence)?;

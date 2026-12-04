@@ -308,10 +308,12 @@ async fn session_manager_host_backed_surface() {
     assert_eq!(v["hasConversation"], true, "{v}");
     assert_eq!(v["isPersisted"], true, "{v}");
     assert_eq!(v["cwd"], "string", "{v}");
+    // Path equality, not string equality: the host reports its own separator
+    // spelling (`C:\...` on Windows) while the probe was seeded with `/`.
     assert_eq!(
-        v["sessionDir"],
-        dir.path().to_string_lossy().replace('\\', "/"),
-        "{v}"
+        Path::new(v["sessionDir"].as_str().expect("sessionDir string")),
+        dir.path(),
+        "sessionDir must be the requested directory: {v}"
     );
     assert_eq!(v["headerType"], "session", "{v}");
     assert_eq!(v["entryCountMethod"], 3, "{v}");
@@ -339,6 +341,42 @@ async fn session_manager_host_backed_surface() {
         "{v}"
     );
     assert_eq!(v["memoryIsPersisted"], false, "{v}");
+}
+
+/// The fence must accept every path shape `SessionManager` derives, on every
+/// platform. On Windows `std::fs::canonicalize` yields verbatim `\\?\C:\...`
+/// paths while the roots are compared in stripped form, so both a session file
+/// below the runtime cwd and the default session directory under the agent dir
+/// were rejected as "outside the runtime workspace" — on Windows only.
+#[tokio::test(flavor = "current_thread")]
+async fn session_fence_accepts_runtime_cwd_and_agent_dir_paths() {
+    let dir = TempDir::new("fence-roots");
+    let cwd = dir.path().to_string_lossy().replace('\\', "/");
+    let default_dir = pir::session_manager::default_session_dir_path(&cwd);
+    let default_dir = default_dir.to_string_lossy().replace('\\', "/");
+    let rt = ExtensionRuntime::new(script_config_at(dir.path()))
+        .await
+        .expect("runtime construction");
+
+    // A missing session file below the cwd: `open` plans a fresh session.
+    let opened = rt
+        .eval_json(&format!(
+            "__pir_host.pirSessionOpenJson(JSON.stringify({{kind:\"open\", path: {cwd:?} + \"/missing.jsonl\"}}))"
+        ))
+        .await
+        .expect("open probe");
+    assert_eq!(opened["ok"], json!(true), "cwd session file: {opened}");
+
+    // The default session directory (`<agent-dir>/sessions/<encoded cwd>`)
+    // sits under a different root; listing it must be fenced in, not out.
+    let listed = rt
+        .eval_json(&format!(
+            "__pir_host.pirSessionListJson(JSON.stringify({{kind:\"list\", sessionDir: {default_dir:?}}}))"
+        ))
+        .await
+        .expect("list probe");
+    assert_eq!(listed["ok"], json!(true), "default session dir: {listed}");
+    assert!(listed["sessions"].is_array(), "{listed}");
 }
 
 // ---------------------------------------------------------------------------

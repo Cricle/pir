@@ -512,3 +512,32 @@ async fn dispatch_behind_a_busy_member_times_out_and_falls_back() {
 
     holder.abort();
 }
+
+// ---------------------------------------------------------------------------
+// Private channel directory names (orphan-sweep identity parsing)
+// ---------------------------------------------------------------------------
+
+/// Only `pir-pool-<pid>-<start-token>-<random>` and the legacy
+/// `pir-pool-<pid>-<random>` shapes carry a reclaimable owner. Anything else
+/// (zero/absent pid, empty token, extra fields) must parse to `None` so the
+/// orphan sweep never deletes a directory it cannot attribute.
+#[test]
+fn private_channel_dir_identity_accepts_only_known_shapes() {
+    use pir::coding_agent::tools::shell_pool::private_dir_identity;
+
+    assert_eq!(private_dir_identity("pir-pool-42-random"), Some((42, None)));
+    assert_eq!(
+        private_dir_identity("pir-pool-42-123-random"),
+        Some((42, Some(123)))
+    );
+    for name in [
+        "pir-pool-0-random",
+        "pir-pool-nope-random",
+        "pir-pool-42",
+        "pir-pool-42--random",
+        "pir-pool-42-123-",
+        "pir-pool-42-123-random-extra",
+    ] {
+        assert_eq!(private_dir_identity(name), None, "{name}");
+    }
+}

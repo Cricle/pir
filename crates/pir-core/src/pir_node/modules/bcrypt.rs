@@ -311,8 +311,8 @@ impl Blowfish {
 fn bcrypt_crypt(password: &[u8], salt: &[u8], cost: u32) -> [u8; 24] {
     let mut state = Blowfish::new();
     state.expandstate(salt, password);
-    // `2^cost` key-schedule rounds. cost is validated to <= 31 by the caller;
-    // the shift cannot overflow u32 at that bound.
+    // `2^cost` key-schedule rounds. Cost is capped by the host before this
+    // function is reached, so the shift cannot overflow u32.
     let rounds = 1u32 << cost;
     for _ in 0..rounds {
         state.expand0state(password);
@@ -504,8 +504,8 @@ fn bcrypt_hash(password: &[u8], salt: &str) -> Result<String, NodeError> {
         out.push(parsed.minor);
     }
     out.push('$');
-    // Two digits: `parse_salt` bounds the cost to 4..=31, so this is the same
-    // text as `format!("{:02}", cost)` without the throwaway `String`.
+    // Two digits: `parse_salt` bounds the cost to 4..=MAX_BCRYPT_COST, so this
+    // is the same text as `format!("{:02}", cost)` without the throwaway `String`.
     out.push((b'0' + (parsed.cost / 10) as u8) as char);
     out.push((b'0' + (parsed.cost % 10) as u8) as char);
     out.push('$');
@@ -635,7 +635,7 @@ fn gen_salt_sync(payload: &JsonValue) -> NodeResult {
     salt.push_str("$2");
     salt.push_str(minor);
     salt.push('$');
-    // Two digits: `rounds` is clamped to 4..=31 above.
+    // Two digits: `rounds` is clamped to 4..=MAX_BCRYPT_COST above.
     salt.push((b'0' + (rounds / 10) as u8) as char);
     salt.push((b'0' + (rounds % 10) as u8) as char);
     salt.push('$');

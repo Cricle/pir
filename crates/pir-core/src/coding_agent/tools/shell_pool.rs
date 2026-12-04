@@ -1260,7 +1260,11 @@ mod platform_dir {
 /// `pir-pool-<pid>-<start-token>-<random>` directory name. Older directories
 /// used `pir-pool-<pid>-<random>`; those remain parseable so an upgrade can
 /// reclaim them with the legacy pid-only check.
-fn private_dir_identity(name: &str) -> Option<(u32, Option<u64>)> {
+///
+/// `#[doc(hidden)]` test seam: the name-shape cases live in `tests/shell_pool.rs`
+/// (inline tests are forbidden in `src/`).
+#[doc(hidden)]
+pub fn private_dir_identity(name: &str) -> Option<(u32, Option<u64>)> {
     let rest = name.strip_prefix(CHANNEL_DIR_PREFIX)?;
     let mut parts = rest.split('-');
     let pid = parts.next()?.parse().ok()?;
@@ -1274,37 +1278,6 @@ fn private_dir_identity(name: &str) -> Option<(u32, Option<u64>)> {
             Some((pid, Some(second.parse().ok()?)))
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod private_dir_identity_tests {
-    use super::{private_dir_identity, CHANNEL_DIR_PREFIX};
-
-    #[test]
-    fn accepts_legacy_and_start_token_names() {
-        assert_eq!(
-            private_dir_identity(&format!("{CHANNEL_DIR_PREFIX}42-random")),
-            Some((42, None))
-        );
-        assert_eq!(
-            private_dir_identity(&format!("{CHANNEL_DIR_PREFIX}42-123-random")),
-            Some((42, Some(123)))
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_or_zero_pid_names() {
-        for name in [
-            "pir-pool-0-random",
-            "pir-pool-nope-random",
-            "pir-pool-42",
-            "pir-pool-42--random",
-            "pir-pool-42-123-",
-            "pir-pool-42-123-random-extra",
-        ] {
-            assert_eq!(private_dir_identity(name), None, "{name}");
-        }
     }
 }
 

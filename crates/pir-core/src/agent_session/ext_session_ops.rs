@@ -62,6 +62,11 @@ static SESSION_HANDLE_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub struct SessionPathFence {
     roots: Arc<Vec<PathBuf>>,
+    /// Loader roots can be extended after the runtime is created (for example
+    /// when a host calls `ExtensionRuntime::allow_root`). Keep that shared list
+    /// live so SessionManager cannot reject a root that the same runtime has
+    /// explicitly allowed.
+    shared_roots: Option<Arc<StdMutex<Vec<PathBuf>>>>,
     base_cwd: PathBuf,
 }
 
@@ -89,7 +94,11 @@ fn normalize_session_path(path: &std::path::Path) -> crate::Result<PathBuf> {
                 for component in missing.iter().rev() {
                     canonical.push(component);
                 }
-                return Ok(canonical);
+                // Windows `canonicalize` returns verbatim `\\?\C:\...` paths
+                // while the sandbox roots are compared in stripped form
+                // (`normalize_for_check`); without this the component prefix
+                // test fails and every session path looks out of workspace.
+                return Ok(crate::pir_node::bridge::strip_extended_prefix(canonical));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if std::fs::symlink_metadata(&ancestor)
@@ -118,6 +127,19 @@ impl SessionPathFence {
     pub fn new(roots: Vec<PathBuf>, base_cwd: PathBuf) -> Self {
         Self {
             roots: Arc::new(roots),
+            shared_roots: None,
+            base_cwd,
+        }
+    }
+
+    pub fn with_shared_roots(
+        roots: Vec<PathBuf>,
+        shared_roots: Arc<StdMutex<Vec<PathBuf>>>,
+        base_cwd: PathBuf,
+    ) -> Self {
+        Self {
+            roots: Arc::new(roots),
+            shared_roots: Some(shared_roots),
             base_cwd,
         }
     }
@@ -130,7 +152,17 @@ impl SessionPathFence {
             self.base_cwd.join(path)
         };
         let checked = normalize_session_path(&path)?;
-        if self.roots.iter().any(|root| {
+        let mut roots = self.roots.as_ref().clone();
+        if let Some(shared_roots) = &self.shared_roots {
+            roots.extend(
+                shared_roots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .cloned(),
+            );
+        }
+        if roots.iter().any(|root| {
             crate::pir_node::bridge::path_within_root(
                 &checked,
                 &crate::pir_node::bridge::normalize_for_check(root),

@@ -617,7 +617,11 @@ const TASK_CHECK_REPAIR_ATTEMPTS: usize = 1;
 /// `spent_*` is what this phase has used so far. A saturating comparison keeps
 /// an overspent phase (`spent > budget`, from a single indivisible turn) on the
 /// "spent" side rather than wrapping around to "plenty left".
-fn budget_is_spent(budget: &TaskBudget, spent_turns: u64, spent_tokens: u64) -> bool {
+///
+/// `#[doc(hidden)]` test seam: the boundary cases live in
+/// `tests/suites/coding_agent_units.rs` (inline tests are forbidden in `src/`).
+#[doc(hidden)]
+pub fn budget_is_spent(budget: &TaskBudget, spent_turns: u64, spent_tokens: u64) -> bool {
     let turns_gone = budget.max_turns != u64::MAX && spent_turns >= budget.max_turns;
     let tokens_gone = budget.max_tokens > 0 && spent_tokens >= budget.max_tokens;
     turns_gone || tokens_gone
@@ -1007,46 +1011,5 @@ pub async fn run_task(
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
-    }
-}
-
-#[cfg(test)]
-mod budget_tests {
-    use super::{budget_is_spent, TaskBudget};
-
-    #[test]
-    fn exact_budget_boundary_blocks_check_repair() {
-        assert!(budget_is_spent(
-            &TaskBudget {
-                max_turns: 1,
-                max_tokens: 100,
-            },
-            1,
-            100,
-        ));
-    }
-
-    #[test]
-    fn overspent_indivisible_turn_stays_exhausted() {
-        assert!(budget_is_spent(
-            &TaskBudget {
-                max_turns: 1,
-                max_tokens: 100,
-            },
-            2,
-            101,
-        ));
-    }
-
-    #[test]
-    fn zero_means_uncapped_for_tokens_and_max_turns_is_unlimited() {
-        assert!(!budget_is_spent(
-            &TaskBudget {
-                max_turns: u64::MAX,
-                max_tokens: 0,
-            },
-            u64::MAX,
-            u64::MAX,
-        ));
     }
 }

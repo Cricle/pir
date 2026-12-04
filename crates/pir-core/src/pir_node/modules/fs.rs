@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::Value as JsonValue;
 
+use crate::pir_node::bridge::strip_extended_prefix;
 use crate::pir_node::error::{code_errno, NodeError, NodeResult};
 use crate::pir_node::fd::{FdTable, MAX_OPEN_FDS};
 
@@ -182,22 +183,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// `\\?\C:\...` -> `C:\...` (and `\\?\UNC\a\b` -> `\\a\b`) so canonical and
-/// lexical forms display and compare identically.
-fn strip_extended_prefix(path: PathBuf) -> PathBuf {
-    if !cfg!(windows) {
-        return path;
-    }
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path
 }
 
 /// Component-wise prefix test, case-insensitive on Windows (NTFS is).

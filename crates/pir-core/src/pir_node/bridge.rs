@@ -104,9 +104,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 /// `\\?\C:\...` -> `C:\...` (and `\\?\UNC\a\b` -> `\\a\b`) so canonical and
-/// lexical forms display and compare identically.
-fn strip_extended_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
+/// lexical forms display and compare identically. The single implementation:
+/// non-Windows paths are returned untouched (a lossy `to_string_lossy` round
+/// trip would corrupt non-UTF-8 Unix paths for no reason).
+pub(crate) fn strip_extended_prefix(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let text = path.as_os_str().to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));
     }

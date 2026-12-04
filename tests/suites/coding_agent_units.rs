@@ -9,7 +9,9 @@
 //!   (`broad_search_tests`) and the Windows PATH → MSYS spelling conversion
 //!   (`msys_path_tests`);
 //! - `src/coding_agent/tools/util.rs` → the shell-substitution refusal in
-//!   `workspace_path_parts` (`path_substitution_tests`).
+//!   `workspace_path_parts` (`path_substitution_tests`);
+//! - `src/coding_agent/task.rs` → the durable-task budget boundary that gates
+//!   the check-repair turn (`budget_tests`).
 //!
 //! Every private item those modules drove now has a `#[doc(hidden)] pub` seam
 //! in `src/` (documented at its definition); the assertions are unchanged.
@@ -159,4 +161,42 @@ fn shell_substitutions_are_rejected_as_tool_paths() {
             Err(error) => assert!(error.contains("literal filesystem path"), "{error}"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// src/coding_agent/task.rs — budget_tests (check-repair turn gate)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn task_budget_boundary_and_uncapped_forms() {
+    use pir::coding_agent::task::budget_is_spent;
+    use pir::durable::harness::task_record::TaskBudget;
+
+    // Exact exhaustion blocks the repair turn.
+    assert!(budget_is_spent(
+        &TaskBudget {
+            max_turns: 1,
+            max_tokens: 100,
+        },
+        1,
+        100,
+    ));
+    // An indivisible turn that overshoots stays exhausted (no wraparound).
+    assert!(budget_is_spent(
+        &TaskBudget {
+            max_turns: 1,
+            max_tokens: 100,
+        },
+        2,
+        101,
+    ));
+    // `max_turns == u64::MAX` and `max_tokens == 0` mean uncapped.
+    assert!(!budget_is_spent(
+        &TaskBudget {
+            max_turns: u64::MAX,
+            max_tokens: 0,
+        },
+        u64::MAX,
+        u64::MAX,
+    ));
 }

@@ -363,7 +363,7 @@ export default (pi: any) => {
     assert_eq!(value["saltA"], "$2a$04$");
     assert_eq!(value["saltDefaults"], "$2b$10$");
     assert_eq!(value["saltClampLow"], "$2b$04$");
-    assert_eq!(value["saltClampHigh"], "$2b$31$");
+    assert_eq!(value["saltClampHigh"], "$2b$15$");
     assert_eq!(
         value["bufferHash"],
         json!("$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i")
