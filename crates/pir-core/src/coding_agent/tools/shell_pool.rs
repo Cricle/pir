@@ -107,6 +107,7 @@ use super::bash::{
 };
 use crate::agent::tool_execution::{ToolSessionEnv, ToolUpdateFn};
 use crate::ai::types::AbortSignal;
+use crate::process_probe::process_is_alive;
 
 // This module is the crate-visible home of the shell-spawn seam: the tool's
 // per-call arm and the out-of-loop bash (`agent_session/bash.rs`) reuse the
@@ -1881,61 +1882,6 @@ fn sweep_output_files_inner(force: bool) {
     if force || orphan_output_sweep_due() {
         sweep_orphan_output_files(now);
     }
-}
-
-/// Whether `pid` still names a live process. Conservative on every unknown:
-/// an unreadable process is reported alive, so the sweep never reaps a
-/// directory that might still belong to a running pool.
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    // `kill(pid, 0)` is the POSIX liveness probe and has no safe wrapper in
-    // std; this is the function's small unsafe boundary.
-    #![allow(unsafe_code)]
-
-    let Ok(pid) = i32::try_from(pid) else {
-        return true;
-    };
-    // SAFETY: signal 0 performs only the existence/permission check and
-    // delivers nothing; no memory is involved.
-    let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
-        return true;
-    }
-    // `EPERM` means the process exists but belongs to another user.
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    // The safe `std::fs`/`std` surface has no process-liveness probe; raw
-    // Win32 calls are this function's small unsafe boundary.
-    #![allow(unsafe_code)]
-
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_OBJECT_0};
-    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    // SAFETY: the pid is a plain identifier; the returned handle is checked
-    // and closed below.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
-    if handle == 0 {
-        // Access denied means the process exists at a higher integrity level.
-        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
-    }
-    // SAFETY: `handle` was just opened and is still owned here.
-    let state = unsafe { WaitForSingleObject(handle, 0) };
-    // SAFETY: the handle was opened above; nothing else holds it.
-    unsafe {
-        CloseHandle(handle);
-    }
-    state != WAIT_OBJECT_0
-}
-
-#[cfg(not(any(unix, windows)))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
 }
 
 /// Log a denied sweep deletion once per process (see [`sweep_output_files`]).

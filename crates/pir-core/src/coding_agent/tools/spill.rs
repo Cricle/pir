@@ -36,6 +36,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::file_identity::FileIdentity;
+use crate::process_probe::process_is_alive;
 
 /// Prefix of every spill file this module creates and may sweep.
 pub const SPILL_PREFIX: &str = "pir-shell-";
@@ -350,76 +351,6 @@ fn spill_file_pid(name: &str) -> Option<u32> {
         return None;
     }
     pid.parse().ok()
-}
-
-/// Whether `pid` still names a live process.
-///
-/// Conservative on every unknown (an unreadable process reports alive), so a
-/// sweep can never delete a running session's advertised spill file. This is
-/// the cross-process guarantee: another live pir (or a pid we cannot probe)
-/// keeps its files; only provably dead pids and this process are swept.
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // Linux exposes a cheap safe probe. Other Unix platforms have no safe
-    // liveness API without a new `unsafe` boundary, so they answer
-    // conservatively: expired foreign files are left in place.
-    let proc_root = std::path::Path::new("/proc");
-    if proc_root.is_dir() {
-        return proc_root.join(pid.to_string()).exists();
-    }
-    true
-}
-
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
-
-    // `%SystemRoot%\System32\tasklist.exe` by absolute path (never a bare name
-    // resolved against the current directory or PATH), plus
-    // `NoDefaultCurrentDirectoryInExePath` for the helper's own spawns.
-    // CREATE_NO_WINDOW keeps it from flashing a console. Any failure is
-    // treated as "alive" (conservative).
-    let system_root = std::env::var_os("SystemRoot")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-    let output = std::process::Command::new(
-        std::path::Path::new(&system_root)
-            .join("System32")
-            .join("tasklist.exe"),
-    )
-    .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-    .env("NoDefaultCurrentDirectoryInExePath", "1")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .creation_flags(0x0800_0000)
-    .output();
-    let Ok(output) = output else {
-        return true;
-    };
-    if !output.status.success() {
-        return true;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let wanted = pid.to_string();
-    stdout.lines().any(|line| {
-        line.split(',')
-            .nth(1)
-            .map(|field| field.trim().trim_matches('"'))
-            == Some(wanted.as_str())
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn process_is_alive(_pid: u32) -> bool {
-    true
 }
 
 fn spill_is_expired(now: SystemTime, modified: SystemTime) -> bool {
