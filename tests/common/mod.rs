@@ -475,3 +475,53 @@ pub fn wait_for_file<T>(path: &Path, timeout: Duration, mut check: impl FnMut() 
         }
     }
 }
+
+/// A `pir::ai::types::Model` with every optional field left at its default.
+///
+/// Tests used to hand-build this literal — 119 near-identical copies, each
+/// restating the ~20 fields the fixture does not care about. Only the values
+/// that actually vary are parameters; everything else is the neutral default a
+/// scripted provider needs (zero cost, no thinking map, no compat overrides).
+///
+/// `context_window`/`max_tokens` are explicit because every call site picks a
+/// different value, and they are what a test usually asserts against.
+pub fn model_fixture(
+    provider: &str,
+    api: &str,
+    id: &str,
+    base_url: &str,
+    context_window: u64,
+    max_tokens: u64,
+) -> pir::ai::types::Model {
+    use pir::ai::types::{Model, ModelCost, ModelCostRates};
+
+    Model {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        api: api.to_owned(),
+        provider: provider.to_owned(),
+        base_url: base_url.to_owned(),
+        reasoning: false,
+        thinking_level_map: None,
+        input: vec!["text".to_owned()],
+        cost: ModelCost {
+            rates: ModelCostRates {
+                input: 0.0,
+                output: 0.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+            },
+            tiers: Vec::new(),
+        },
+        context_window,
+        max_tokens,
+        sampling_params: None,
+        headers: None,
+        thinking_token_budget_field: None,
+        input_limits: None,
+        prompt_cache: None,
+        sampling_params_by_thinking_level: None,
+        model_type: None,
+        compat: None,
+    }
+}
