@@ -334,6 +334,10 @@ session = ["pir-core/session", "pir-tui?/session"]
 skills = ["pir-core/skills"]
 sdk = ["pir-core/sdk"]
 minimal = ["pir-core/minimal"]
+# The embedded provider catalog. `sdk` implies it in `pir-core`, so an
+# `sdk`-bearing profile has it; this name exists so an embed that wants the
+# catalog WITHOUT the facade helpers (or wants to be explicit) can ask.
+catalog = ["pir-core/catalog"]
 provider-openai = ["pir-core/provider-openai"]
 provider-anthropic = ["pir-core/provider-anthropic"]
 provider-google = ["pir-core/provider-google"]
@@ -412,8 +416,11 @@ telemetry-testing = ["pir-core/telemetry-testing"]
 
 # Terminal UI: crossterm loop, editor, renderers, clipboard, theme watching.
 # `export-html` follows because the TUI's `/export` command renders a session.
+# The `image` codecs are NOT here: they belong to `image-protocol`, so a slim
+# TUI can drop every codec while keeping the text clipboard and the transcript.
 tui = ["dep:pir-tui", "export-html", "pir-core/image-resize", "pir-core/ui-support", "image-resize"]
-# The halfblocks/image-protocol renderer inside the TUI.
+# The halfblocks/image-protocol renderer inside the TUI. `pir-tui`'s own
+# `image-protocol` pulls in its `image` feature (PNG encode for a paste).
 image-protocol = ["tui", "pir-tui/image-protocol"]
 
 # Quality gates: CI runs `cargo clippy --all-targets --all-features -- -D

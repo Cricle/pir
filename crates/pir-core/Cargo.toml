@@ -209,7 +209,11 @@ full = [
 durable = ["dep:pir-durable"]
 session = ["dep:memmap2"]
 skills = []
-sdk = []
+# The SDK facade resolves models from the builtin catalog before applying
+# `models.json`, so its profile carries the resources. `full` names it too,
+# which is the CLI/TUI path; only an explicit
+# `--no-default-features --features sdk`-less build drops them.
+sdk = ["catalog"]
 minimal = []
 provider-openai = ["dep:tokio-tungstenite"]
 provider-anthropic = []
@@ -227,6 +231,12 @@ export-html = []
 # ask for it alone. The shared start-token probe the session lock needs is NOT
 # behind this feature; it lives in `pir_core::process_probe` (always compiled).
 jobs = []
+# The embedded provider catalog: 44 JSON resources (`ai/providers/catalog/`,
+# 852 KB, `openrouter.json` alone 244 KB) compiled in via `include_str!`.
+# Off means `CATALOG_FILES` is empty, so the builtin registry contributes no
+# providers and a consumer must supply its own `models.json` — correct for
+# `pir-minimal`, which builds its one model in code. Saves 0.81 MiB.
+catalog = []
 # The `pir checkpoint` CLI surface only. The checkpoint ENGINE
 # (`checkpoints::CheckpointStore`) is NOT behind this feature: the `edit` and
 # `write` tools snapshot a file before every mutation, so gating the module

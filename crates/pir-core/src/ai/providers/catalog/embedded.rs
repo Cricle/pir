@@ -2,6 +2,15 @@
 // paths are relative to this file).
 
 /// Look up an embedded catalog file body by file name.
+///
+/// Every resource is an `include_str!`, so the whole catalog (852 KB today,
+/// `openrouter.json` alone 244 KB) is compiled into the binary that names it.
+/// The `catalog` feature owns that: an embed that brings its own
+/// `models.json` and never calls the builtin registry (the `pir-minimal`
+/// profile) turns it off and ships none of these bytes. Callers degrade the
+/// same way they already do for an unknown file name — `CATALOG_FILES` is
+/// empty in that build, so nothing reaches this function.
+#[cfg(feature = "catalog")]
 pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> {
     match file {
         "amazon-bedrock.json" => Ok(include_str!("amazon-bedrock.json")),
@@ -51,4 +60,12 @@ pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> 
             "unknown catalog resource: {other}"
         ))),
     }
+}
+
+/// Feature-off twin: no resource is compiled in, so every name is unknown.
+#[cfg(not(feature = "catalog"))]
+pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> {
+    Err(crate::ai::error::AiError::Authentication(format!(
+        "no embedded provider catalog in this build (feature `catalog` is off): {file}"
+    )))
 }
