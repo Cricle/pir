@@ -203,7 +203,6 @@ impl crate::pir_node::NodeHooks for PirNodeHooks {
         let value = match node_fns::npm_resolve_op(&payload) {
             Ok(value) => value,
             Err(error) => {
-                let error = node_fns::into_pir_node_error(error);
                 return crate::pir_node::NpmLookup::Error {
                     code: error.code,
                     message: error.message,
@@ -239,8 +238,7 @@ impl crate::pir_node::NodeHooks for PirNodeHooks {
         path: &std::path::Path,
         as_cjs: bool,
     ) -> Result<crate::pir_node::NpmSource, crate::pir_node::NodeError> {
-        let value =
-            node_fns::npm_source_value(path, as_cjs).map_err(node_fns::into_pir_node_error)?;
+        let value = node_fns::npm_source_value(path, as_cjs)?;
         Ok(crate::pir_node::NpmSource {
             kind: value
                 .get("kind")
