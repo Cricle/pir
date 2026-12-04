@@ -130,5 +130,4 @@ pub use testing::{
 /// [`TestTelemetry::with_max_spans`], which evicts the oldest spans instead of
 /// growing forever.
 #[cfg(feature = "testing")]
-#[cfg(feature = "testing")]
 pub type InMemoryTelemetry = TestTelemetry;

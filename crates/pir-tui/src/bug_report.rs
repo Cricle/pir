@@ -19,9 +19,6 @@ pub const BUG_REPORT_SCHEMA_VERSION: u32 = 1;
 /// `REDACTED` (upstream core/bug-report.ts:19).
 pub const REDACTED: &str = "<redacted>";
 
-/// The `pi.bug-report` custom entry type (upstream core/bug-report.ts:17).
-pub const BUG_REPORT_CUSTOM_ENTRY_TYPE: &str = "pi.bug-report";
-
 /// Ceiling on the assembled upload body.
 ///
 /// The bundle is built as one in-memory `Vec<u8>` (the shared reqwest feature
