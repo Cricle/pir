@@ -120,14 +120,6 @@ fn drop_json_arc(value: Arc<serde_json::Value>) {
     }
 }
 
-/// Test/probe seam for releasing a deep `Arc<Value>` without recursively
-/// dropping it (the public model types expose `Arc<serde_json::Value>`, so a
-/// test that keeps its own reference needs the same iteration).
-#[doc(hidden)]
-pub fn release_json_value_iteratively(value: Arc<serde_json::Value>) {
-    drop_json_arc(value);
-}
-
 fn sanitize_json_value_at(value: &serde_json::Value, depth: usize) -> Option<serde_json::Value> {
     if depth >= MAX_JSON_RENDER_DEPTH {
         return Some(serde_json::Value::String(JSON_DEPTH_ELISION.to_owned()));

@@ -193,12 +193,6 @@ pub fn phase0_active_for(caller_model: Option<&str>, cached_model: Option<&str>)
     aliases::has_anchor_bleed_bug(caller_model) || aliases::has_anchor_bleed_bug(cached_model)
 }
 
-/// Whether the Phase 0 handler is inert for `model`: the negated
-/// [`phase0_active_for`] with no cached session model.
-pub fn phase0_inert_for(model: Option<&str>) -> bool {
-    !phase0_active_for(model, None)
-}
-
 /// Resolve a model id out of a session snapshot's `model` field.
 ///
 /// Two shapes reach a host: the serialized `Model` object (the per-prompt push)

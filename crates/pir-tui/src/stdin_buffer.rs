@@ -915,14 +915,6 @@ pub fn is_apple_terminal_session(platform: &str, term_program: Option<&str>) -> 
     matches!(platform, "darwin" | "macos") && term_program == Some("Apple_Terminal")
 }
 
-/// [`is_apple_terminal_session`] over the process environment.
-pub fn apple_terminal_session_from_env() -> bool {
-    is_apple_terminal_session(
-        std::env::consts::OS,
-        std::env::var("TERM_PROGRAM").ok().as_deref(),
-    )
-}
-
 /// Whether native Shift+Enter detection runs on this platform (upstream
 /// `forwardInputSequence`: `isAppleTerminalSession() || process.platform ===
 /// "win32"`).

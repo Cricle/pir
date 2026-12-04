@@ -45,9 +45,7 @@
 //! a foreign tail. Same-length replacement requires a platform file-identity
 //! abstraction and is intentionally outside this dependency-free crate.
 
-use crate::errors::{
-    JsonlCorruptionError, JsonlStoragePoisonedError, StorageError, StorageRequestError,
-};
+use crate::errors::{JsonlCorruptionError, JsonlStoragePoisonedError, StorageError};
 use crate::ids::{ConversationId, DocumentId, Seq, SubmissionId, TaskId};
 use crate::storage::memory::MemoryStorage;
 use crate::types::{
@@ -1906,17 +1904,6 @@ impl Storage for JsonlStorage {
             self.memory.close().await
         })
     }
-}
-
-/// Reject a cursor that is not a valid continuation, for callers that decode
-/// cursors themselves.
-pub fn validate_cursor(cursor: &Cursor) -> Result<(), StorageError> {
-    if cursor.after < 0 {
-        return Err(StorageError::Request(StorageRequestError::new(
-            "Invalid storage cursor",
-        )));
-    }
-    Ok(())
 }
 
 /// The sidecar files currently present in a storage directory, sorted.

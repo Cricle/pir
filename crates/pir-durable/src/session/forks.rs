@@ -21,7 +21,7 @@
 //! version, and stamps the child record. The transaction never sees the value.
 
 use crate::context::Context;
-use crate::documents::{address_id, DocumentSemantics};
+use crate::documents::address_id;
 use crate::errors::StorageError;
 use crate::ids::{ConversationId, DocumentId, EntryId, Seq};
 use crate::session::guard::GuardedStorage;
@@ -283,11 +283,4 @@ pub fn copy_write(copy: &ForkDocumentCopy, child_document_id: DocumentId) -> Sto
         record,
         source: copy.source,
     }
-}
-
-/// The fork semantics a definition declares, or `Initial` for a definition
-/// that does not fork (a session or task document).
-#[must_use]
-pub fn fork_semantics(semantics: DocumentSemantics) -> DocumentFork {
-    semantics.fork().unwrap_or(DocumentFork::Initial)
 }

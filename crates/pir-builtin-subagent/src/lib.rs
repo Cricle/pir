@@ -32,9 +32,6 @@ pub const PER_TASK_OUTPUT_CAP: usize = 50 * 1024;
 /// Per-string cap inside a retained child transcript block.
 pub const RETAINED_TRANSCRIPT_TEXT_CHARS: usize = 8 * 1024;
 
-/// Default cap for one agent markdown file when the host has no setting.
-pub const DEFAULT_MAX_AGENT_FILE_BYTES: u64 = 128 * 1024;
-
 // ---------------------------------------------------------------------------
 // Discovery
 // ---------------------------------------------------------------------------

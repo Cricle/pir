@@ -176,12 +176,6 @@ pub fn to_file_error(error: &RemoteError, fallback_path: &str) -> FileError {
     }
 }
 
-/// An arbitrary client-side failure (an `io::Error`, a resolution error) as a
-/// `FileError`, like `errors.ts`'s non-`RemoteError` arm.
-pub fn to_file_error_from_message(message: impl Into<String>, fallback_path: &str) -> FileError {
-    FileError::new(FileErrorCode::Unknown, message, fallback_path.to_string())
-}
-
 /// Durable's `ExecutionError` codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionErrorCode {

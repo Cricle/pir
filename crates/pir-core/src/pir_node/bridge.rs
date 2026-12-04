@@ -21,11 +21,6 @@ pub fn payload_str<'a>(payload: &'a JsonValue, name: &str) -> &'a str {
     payload.get(name).and_then(JsonValue::as_str).unwrap_or("")
 }
 
-/// Read an optional string field.
-pub fn payload_opt_str<'a>(payload: &'a JsonValue, name: &str) -> Option<&'a str> {
-    payload.get(name).and_then(JsonValue::as_str)
-}
-
 /// Read a boolean field, defaulting to false.
 pub fn payload_bool(payload: &JsonValue, name: &str) -> bool {
     payload
