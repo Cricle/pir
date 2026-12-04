@@ -106,15 +106,31 @@ pub use pir_ai_types::partial_mirror;
 
 use serde_json::Value;
 
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-mistral",
+    feature = "provider-openai"
+))]
 use std::sync::Arc;
 
 use crate::ai::error::{AiError, AiResult};
 use crate::ai::event_stream::AssistantMessageEventStream;
 use crate::ai::transport::ProviderRequestClient;
 use crate::ai::types::{
-    AbortSignal, AssistantMessage, CacheRetention, ContentBlock, Context, ErrorReason, Model,
-    StopReason, StreamOptions, ThinkingBudgets, ThinkingLevel,
+    AbortSignal, AssistantMessage, CacheRetention, ContentBlock, ErrorReason, Model, StopReason,
+    StreamOptions, ThinkingBudgets, ThinkingLevel,
 };
+
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-mistral",
+    feature = "provider-openai"
+))]
+use crate::ai::types::Context;
 
 use crate::ai::types::ProviderEnv;
 
@@ -668,6 +684,16 @@ pub fn finish_provider_stream(
 ///
 /// `run` is the adapter's body. `client` and `model` are owned by the spawned
 /// task, so `run` receives borrows of them rather than the caller's originals.
+///
+/// Every caller is a `provider-*` adapter, so a build with no provider feature
+/// compiles none of them: the helper is then unreachable, not unused.
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-mistral",
+    feature = "provider-openai"
+))]
 fn spawn_provider_stream<F>(
     client: ProviderRequestClient,
     model: Model,

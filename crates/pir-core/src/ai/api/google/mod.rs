@@ -232,6 +232,18 @@ pub fn build_google_body(
     context: &Context,
     options: &StreamOptions,
 ) -> AiResult<Value> {
+    build_generate_content_body(model, context, options, false)
+}
+
+/// The one `GenerateContentRequest` body builder. Gemini and Vertex serialize
+/// the same shape; the only difference is which thinking-budget dialect
+/// `google_thinking_config_with` reads (`vertex`).
+pub(crate) fn build_generate_content_body(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+    vertex: bool,
+) -> AiResult<Value> {
     let (contents, folded_system) = convert_google_contents(model, context);
     let mut body = json!({ "contents": contents });
     // systemInstruction carries the leading prompt plus every folded
@@ -262,7 +274,7 @@ pub fn build_google_body(
         model,
         options.reasoning,
         options.thinking_budgets.as_ref(),
-        false,
+        vertex,
     )? {
         generation_config.insert("thinkingConfig".into(), thinking);
     }
