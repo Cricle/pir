@@ -30,6 +30,7 @@
 //! silently (it is a chain step, not a terminal error).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -103,7 +104,7 @@ const CREDENTIAL_ENV_KEYS: &[&str] = &[
 
 /// Credentials plus the absolute expiry the source reported (the public
 /// `AwsCredentials` shape is intentionally unchanged).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ExpiringCredentials {
     credentials: AwsCredentials,
     expiration: Option<SystemTime>,
@@ -112,10 +113,28 @@ struct ExpiringCredentials {
 /// A full chain resolution (credentials + profile region) plus expiry, used
 /// internally so the cache can respect temporary-credential expiration
 /// without adding a field to the public `ResolvedBedrockAuth`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ResolvedCredential {
     auth: ResolvedBedrockAuth,
     expiration: Option<SystemTime>,
+}
+
+impl fmt::Debug for ExpiringCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExpiringCredentials")
+            .field("credentials", &self.credentials)
+            .field("expiration", &self.expiration)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ResolvedCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedCredential")
+            .field("auth", &self.auth)
+            .field("expiration", &self.expiration)
+            .finish()
+    }
 }
 
 impl ResolvedCredential {
@@ -303,7 +322,7 @@ fn system_time_from_epoch_millis(value: i64) -> Option<SystemTime> {
 }
 
 /// Resolved AWS credentials plus where they came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AwsCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -313,12 +332,35 @@ pub struct AwsCredentials {
     pub source: String,
 }
 
+impl fmt::Debug for AwsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &Some("[REDACTED]"))
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
 /// A resolved credential plus a region discovered from the profile files
 /// (`None` unless a shared profile supplied one).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedBedrockAuth {
     pub credentials: AwsCredentials,
     pub region: Option<String>,
+}
+
+impl fmt::Debug for ResolvedBedrockAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedBedrockAuth")
+            .field("credentials", &self.credentials)
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 /// Which link of the chain a given environment selects (pure planning step,
@@ -533,10 +575,33 @@ fn shared_files_present() -> bool {
 /// Parsed shared AWS files: sections keyed by their literal header
 /// (`credentials` uses `[name]`, `config` uses `[profile name]` /
 /// `[default]`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AwsProfileFiles {
     pub credentials: BTreeMap<String, BTreeMap<String, String>>,
     pub config: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for AwsProfileFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn sections(
+            files: &BTreeMap<String, BTreeMap<String, String>>,
+        ) -> BTreeMap<&str, Vec<&str>> {
+            files
+                .iter()
+                .map(|(section, values)| {
+                    (
+                        section.as_str(),
+                        values.keys().map(String::as_str).collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        }
+
+        f.debug_struct("AwsProfileFiles")
+            .field("credential_sections", &sections(&self.credentials))
+            .field("config_sections", &sections(&self.config))
+            .finish()
+    }
 }
 
 /// Parse an AWS-style INI document: `[section]` headers, `key = value` pairs
@@ -994,7 +1059,7 @@ pub const SSO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A cached SSO access token (`~/.aws/sso/cache/*.json`, the AWS SDK
 /// `SSOToken` cache shape).
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct SsoCachedToken {
     #[serde(rename = "accessToken")]
     access_token: String,

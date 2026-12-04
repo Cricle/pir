@@ -129,7 +129,7 @@ extra name multiplies the link phase.
 | `zz_merged_6` | `tests/zz_merged_6.rs` | merged harness | 2 |
 | `zz_merged_7` | `tests/zz_merged_7.rs` | merged harness | 2 |
 | `zz_merged_8` | `tests/zz_merged_8.rs` | merged harness | 9 (+6 shadow) |
-| `g_durable_integration` | `tests/g_durable_integration.rs` | standalone | 3 suites |
+| `g_durable_integration` | `tests/g_durable_integration.rs` | standalone | 4 suites |
 | `worker_threads_real` | `tests/worker_threads_real.rs` | standalone | 0 |
 | `print_native_session` | `tests/print_native_session.rs` | standalone | 0 |
 | `resume_on_error` | `tests/resume_on_error.rs` | standalone | 0 |
@@ -143,9 +143,9 @@ extra name multiplies the link phase.
 a standalone target. The durable suites now live in the `pir-durable` crate
 (`crates/pir-durable/tests/`: the `durable` target folds 42 `suites/durable_*.rs`
 plus `pi_format_import`, and `durable_storage` / `durable_trace_propagation` /
-`durable_memcopy_bench` are their own targets). Only the three integration
-suites that need the real `SessionManager` / extension runtime stay here, folded
-into `g_durable_integration`.
+`durable_memcopy_bench` are their own targets). The four engine-linked integration
+suites that need the real `SessionManager` / host runtime stay here, folded into
+`g_durable_integration`.
 
 ## Shadowed allocator sources
 

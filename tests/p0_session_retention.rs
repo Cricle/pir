@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime};
 
 use pir::ai::types::*;
 use pir::session_manager::retention::{
-    plan_session_prune, prune_session_dir, resolve_all_prune_root, scan_session_files,
-    session_sidecar_paths, PruneReason, SessionFileInfo, SessionRetentionPolicy,
+    plan_session_prune, prune_session_dir, prune_sessions_root, resolve_all_prune_root, same_path,
+    scan_session_files, scan_session_files_with_notices, session_sidecar_paths,
+    task_pointer_target, PruneReason, SessionFileInfo, SessionRetentionPolicy,
 };
 use pir::session_manager::SessionManager;
 
@@ -243,6 +244,53 @@ fn prune_deletes_old_transcripts_and_their_sidecars_but_not_the_active_one() {
 }
 
 #[test]
+fn task_transcript_survives_prune_and_keeps_its_pointer() {
+    let dir = temp_dir("task-transcript");
+    let transcript = create_session(&dir, "durable task transcript");
+    set_mtime(
+        &transcript,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    let pointer = dir.join(".task-session-path");
+    std::fs::write(&pointer, transcript.to_string_lossy().as_bytes()).expect("write pointer");
+
+    let policy = SessionRetentionPolicy {
+        enabled: true,
+        max_age_days: Some(30),
+        max_sessions: None,
+        max_bytes: None,
+    };
+    let report = prune_session_dir(&dir, &policy, None);
+    assert!(report.removed.is_empty(), "report: {report:?}");
+    assert!(transcript.exists(), "the task transcript must survive");
+    assert!(pointer.exists(), "the task pointer must survive");
+
+    let (files, notices) = scan_session_files_with_notices(&dir);
+    assert!(
+        files.is_empty(),
+        "task transcripts do not consume retention"
+    );
+    assert!(
+        notices.iter().any(|line| line.contains("task transcript")),
+        "the scan explains the exclusion: {notices:?}"
+    );
+    // The very same exclusion must be a notice, not an error: a healthy store
+    // is not a failure just because it holds a task transcript.
+    assert!(
+        report.errors.is_empty(),
+        "skipping a task transcript is not an error: {report:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("task transcript")),
+        "the prune explains the exclusion: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn non_session_jsonl_is_never_deleted() {
     let dir = temp_dir("invalid");
     let junk = dir.join("not-a-session.jsonl");
@@ -255,7 +303,19 @@ fn non_session_jsonl_is_never_deleted() {
     };
     let report = prune_session_dir(&dir, &policy, None);
     assert!(junk.exists(), "a non-session .jsonl must never be deleted");
-    assert!(!report.errors.is_empty(), "the refusal must be reported");
+    // No deletion was attempted, so there is nothing to warn about; the junk
+    // file is reported as an informational notice.
+    assert!(
+        report.errors.is_empty(),
+        "ignoring a junk .jsonl is not an error: {report:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("non-session file")),
+        "the ignored junk must stay diagnosable: {report:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -280,8 +340,12 @@ fn junk_jsonl_does_not_consume_max_sessions_quota() {
     assert!(junk.exists(), "junk is never deleted: {report:?}");
     assert!(report.removed.is_empty(), "report: {report:?}");
     assert!(
+        report.errors.is_empty(),
+        "a healthy store with junk is not an error: {report:?}"
+    );
+    assert!(
         report
-            .errors
+            .notices
             .iter()
             .any(|error| error.contains("non-session file")),
         "the ignored junk must stay diagnosable: {report:?}"
@@ -1105,5 +1169,416 @@ fn a_live_replacement_lock_is_never_deleted_by_the_reclaimer_and_still_blocks() 
     own.ensure_exclusive_writer()
         .expect("a same-process lock must not refuse");
     let _ = own;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Retention hardening: all session sidecars, notices vs errors, task pointer
+// resolution, and durable-task-store protection.
+// ---------------------------------------------------------------------------
+
+fn age_policy() -> SessionRetentionPolicy {
+    SessionRetentionPolicy {
+        enabled: true,
+        max_age_days: Some(30),
+        max_sessions: None,
+        max_bytes: None,
+    }
+}
+
+/// Write the three mode-plugin sidecars retention must now collect.
+fn write_mode_sidecars(session: &Path) {
+    let parent = session.parent().expect("session parent");
+    let name = session.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::write(
+        parent.join(format!("{name}.checks.json")),
+        br#"{"version":1,"checks":["cargo test"],"source":"planned_task"}"#,
+    )
+    .expect("checks sidecar");
+    std::fs::write(
+        parent.join(format!("{name}.lane.json")),
+        br#"{"lane":"normal","reason":"small","checkSource":"planned_task"}"#,
+    )
+    .expect("lane sidecar");
+    std::fs::write(
+        parent.join(format!("{name}.attempts.json")),
+        br#"{"version":1,"failed":1}"#,
+    )
+    .expect("attempts sidecar");
+}
+
+#[test]
+fn every_session_sidecar_is_registered_and_removed_with_the_transcript() {
+    let dir = temp_dir("all-sidecars");
+    let session = create_session(&dir, "transcript with sidecars");
+    set_mtime(
+        &session,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    write_mode_sidecars(&session);
+    // Also cover the pre-existing sidecars so one fixture asserts the whole
+    // registry, not only the three new names.
+    let checkpoints = session_sidecar_paths(&session)
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(".checkpoints"))
+        .expect("checkpoint sidecar path");
+    std::fs::create_dir_all(&checkpoints).expect("checkpoint dir");
+    std::fs::write(checkpoints.join("cp-1"), b"snapshot").expect("checkpoint file");
+
+    // Registration: the three new names must appear exactly once each.
+    let sidecars: Vec<String> = session_sidecar_paths(&session)
+        .into_iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    for suffix in [".checks.json", ".lane.json", ".attempts.json"] {
+        assert!(
+            sidecars.iter().any(|name| name.ends_with(suffix)),
+            "the {suffix} sidecar must be registered: {sidecars:?}"
+        );
+    }
+
+    let report = prune_session_dir(&dir, &age_policy(), None);
+    assert_eq!(report.removed.len(), 1, "report: {report:?}");
+    assert!(!session.exists(), "the expired transcript must be deleted");
+    assert!(!checkpoints.exists(), "checkpoints must go with it");
+    assert!(
+        report.errors.is_empty(),
+        "removing a transcript and its sidecars is a clean pass: {report:?}"
+    );
+
+    // No named sidecar may be left behind.
+    let leftovers: Vec<String> = sidecars
+        .iter()
+        .filter(|name| dir.join(name.as_str()).exists())
+        .cloned()
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "every registered sidecar must be removed: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ignored_files_are_notices_and_not_errors() {
+    let dir = temp_dir("notices-vs-errors");
+    let real = create_session(&dir, "real session");
+    set_mtime(&real, SystemTime::now() - Duration::from_secs(40 * 86_400));
+    let junk = dir.join("not-a-session.jsonl");
+    std::fs::write(&junk, b"{\"hello\":\"world\"}\n").expect("junk file");
+    // A task transcript is also informational, not a failure.
+    let task = create_session(&dir, "task transcript");
+    std::fs::write(
+        dir.join(".task-session-path"),
+        task.to_string_lossy().as_bytes(),
+    )
+    .expect("write pointer");
+
+    let report = prune_session_dir(&dir, &age_policy(), None);
+    // Real deletion happened, so the report is NOT an error report.
+    assert_eq!(report.removed.len(), 1, "report: {report:?}");
+    assert!(
+        report.errors.is_empty(),
+        "ignoring junk/task files is informational, not an error: {report:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("non-session file")),
+        "the junk file must be reported as a notice: {report:?}"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("task transcript")),
+        "the task transcript must be reported as a notice: {report:?}"
+    );
+    // The serialized JSON keeps both buckets distinct and backward compatible.
+    let value = serde_json::to_value(&report).expect("serialize report");
+    assert!(value.get("errors").unwrap().as_array().unwrap().is_empty());
+    assert!(!value.get("notices").unwrap().as_array().unwrap().is_empty());
+    assert!(value.get("bytesFreed").is_some());
+    assert!(value.get("skippedActive").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_relative_task_pointer_resolves_from_the_pointer_parent() {
+    let dir = temp_dir("relative-pointer");
+    let transcript = create_session(&dir, "relative pointed transcript");
+    let pointer = dir.join(".task-session-path");
+    std::fs::write(
+        &pointer,
+        transcript.file_name().unwrap().to_string_lossy().as_bytes(),
+    )
+    .expect("relative pointer");
+
+    let target = task_pointer_target(&pointer).expect("resolve pointer");
+    assert!(
+        same_path(&target, &transcript),
+        "a relative pointer resolves against its own directory: {target:?} vs {transcript:?}"
+    );
+
+    // Sweeping that directory must not need the process cwd to make sense.
+    let report = prune_session_dir(&dir, &age_policy(), None);
+    assert!(
+        transcript.exists(),
+        "the pointed transcript must survive: {report:?}"
+    );
+    assert!(report.removed.is_empty(), "report: {report:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dot_prefixed_relative_pointer_also_resolves_from_the_pointer_parent() {
+    let dir = temp_dir("dot-relative-pointer");
+    let transcript = create_session(&dir, "dot pointed transcript");
+    let pointer = dir.join(".task-session-path");
+    let relative = format!("./{}", transcript.file_name().unwrap().to_string_lossy());
+    std::fs::write(&pointer, relative.as_bytes()).expect("dot-relative pointer");
+    let target = task_pointer_target(&pointer).expect("resolve pointer");
+    assert!(
+        same_path(&target, &transcript),
+        "./name resolves to the same file: {target:?} vs {transcript:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_per_task_pointer_protects_its_transcript() {
+    // Newer task runs record `.task-session-path.<id>` per durable task, so
+    // two tasks in one store do not have to overwrite one pointer.
+    let dir = temp_dir("per-task-pointer");
+    let transcript = create_session(&dir, "per-task pointed transcript");
+    set_mtime(
+        &transcript,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    std::fs::write(
+        dir.join(".task-session-path.7"),
+        transcript.to_string_lossy().as_bytes(),
+    )
+    .expect("per-task pointer");
+
+    let report = prune_session_dir(&dir, &age_policy(), None);
+    assert!(
+        transcript.exists(),
+        "a per-task-pointed transcript must survive: {report:?}"
+    );
+    assert!(report.removed.is_empty(), "report: {report:?}");
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("task transcript")),
+        "the exclusion is explained: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stale_or_dangling_task_pointer_protects_nothing() {
+    let dir = temp_dir("dangling-pointer");
+    let real = create_session(&dir, "ordinary session");
+    set_mtime(&real, SystemTime::now() - Duration::from_secs(40 * 86_400));
+    let pointer = dir.join(".task-session-path");
+    std::fs::write(&pointer, b"./does-not-exist.jsonl").expect("dangling pointer");
+
+    let report = prune_session_dir(&dir, &age_policy(), None);
+    assert!(
+        !real.exists(),
+        "a pointer naming a different (missing) file must not shield a real session: {report:?}"
+    );
+    assert_eq!(report.removed.len(), 1, "report: {report:?}");
+    assert!(pointer.exists(), "the pointer file itself is not a session");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_path_folds_spelling_and_refuses_different_files() {
+    let dir = temp_dir("same-path");
+    let session = create_session(&dir, "spelling");
+    let name = session.file_name().unwrap().to_string_lossy().into_owned();
+    let recombined = dir.join(".").join(name.as_str());
+    assert!(
+        same_path(&session, &recombined),
+        "`.` in the middle is the same file"
+    );
+    assert!(
+        !same_path(&session, &dir.join("other.jsonl")),
+        "different files are not equal"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recursive prune must treat a durable task store as a store, not a
+/// session directory: `main.jsonl`/`ids.jsonl` and the pointed transcript all
+/// survive while the ordinary sessions next to it are pruned normally.
+#[test]
+fn recursive_prune_skips_a_durable_task_store_root() {
+    let root = temp_dir("recursive-store");
+    let sessions = root.join("--work--");
+    let store = sessions.join("tasks");
+    std::fs::create_dir_all(&store).expect("task store dir");
+
+    // An ordinary, expired session next to the store must still be pruned.
+    let ordinary = create_session(&sessions, "ordinary expired");
+    set_mtime(
+        &ordinary,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+
+    // The store holds a valid-session transcript, the durable log files and
+    // its pointer.
+    let transcript = create_session(&store, "task transcript");
+    set_mtime(
+        &transcript,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    std::fs::write(store.join("main.jsonl"), b"{\"seq\":1}\n").expect("main");
+    std::fs::write(store.join("ids.jsonl"), b"1\n2\n").expect("ids");
+    std::fs::write(
+        store.join(".task-session-path"),
+        transcript.to_string_lossy().as_bytes(),
+    )
+    .expect("pointer");
+
+    let report = prune_sessions_root(&root, &age_policy(), None);
+    assert!(
+        !ordinary.exists(),
+        "the ordinary expired session must still be pruned: {report:?}"
+    );
+    assert_eq!(report.removed.len(), 1, "report: {report:?}");
+    assert!(
+        transcript.exists(),
+        "the task transcript must survive: {report:?}"
+    );
+    assert!(
+        store.join("main.jsonl").exists(),
+        "main.jsonl is not a session"
+    );
+    assert!(
+        store.join("ids.jsonl").exists(),
+        "ids.jsonl is not a session"
+    );
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("durable task store")),
+        "the skip is explained: {report:?}"
+    );
+    assert!(
+        report.errors.is_empty(),
+        "skipping a store is not an error: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Asking for a prune of the store directory itself (e.g. a mis-set
+/// `--session-dir`) must be refused the same way, not just in the walk.
+#[test]
+fn prune_session_dir_refuses_a_durable_task_store_as_its_target() {
+    let store = temp_dir("store-as-target");
+    let transcript = create_session(&store, "task transcript");
+    set_mtime(
+        &transcript,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    std::fs::write(store.join("main.jsonl"), b"{\"seq\":1}\n").expect("main");
+    std::fs::write(
+        store.join(".task-session-path"),
+        transcript.to_string_lossy().as_bytes(),
+    )
+    .expect("pointer");
+
+    let report = prune_session_dir(&store, &age_policy(), None);
+    assert!(report.removed.is_empty(), "report: {report:?}");
+    assert!(transcript.exists(), "the task transcript must survive");
+    assert!(store.join("main.jsonl").exists());
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|line| line.contains("durable task store")),
+        "the refusal is explained: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// The task pointer protection is PATH-SCOPED: a sibling real session in the
+/// same directory as a task transcript is still a normal retention candidate.
+#[test]
+fn task_transcript_protection_is_path_scoped_not_directory_wide() {
+    let dir = temp_dir("path-scoped-task");
+    let task = create_session(&dir, "task transcript");
+    set_mtime(&task, SystemTime::now() - Duration::from_secs(40 * 86_400));
+    let sibling = create_session(&dir, "sibling session");
+    set_mtime(
+        &sibling,
+        SystemTime::now() - Duration::from_secs(40 * 86_400),
+    );
+    std::fs::write(
+        dir.join(".task-session-path"),
+        task.to_string_lossy().as_bytes(),
+    )
+    .expect("pointer");
+
+    let report = prune_session_dir(&dir, &age_policy(), None);
+    assert!(task.exists(), "the pointed task transcript survives");
+    assert!(
+        !sibling.exists(),
+        "the sibling session is pruned despite sharing the directory: {report:?}"
+    );
+    assert_eq!(report.removed.len(), 1, "report: {report:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A brand-new task transcript must exist on disk before a phase opens it.
+///
+/// `SessionManager::create` only reserves a path: writing a custom entry alone
+/// stays in memory (a custom entry is not a conversation row), so the file is
+/// never created. A phase's own `open_with` would then take the "new file"
+/// branch and collide with the reserved path ("File exists"). Persisting the
+/// objective as the opening user message is what makes the file real — and it
+/// is the truthful record of what the task was asked to do.
+#[test]
+fn a_new_task_transcript_materializes_before_a_phase_opens_it() {
+    let dir = temp_dir("task-transcript-materialized");
+    let mut manager = SessionManager::create(".", &dir).expect("create session");
+    manager
+        .append_custom_entry("task_host", Some(serde_json::json!({ "taskId": 7 })))
+        .expect("custom entry");
+
+    // A custom entry alone does not create the file.
+    let path = manager.session_file().expect("session path").to_path_buf();
+    assert!(
+        !path.exists(),
+        "a custom entry must not materialize the transcript: {}",
+        path.display()
+    );
+
+    manager
+        .append_message(user_message("the task objective"))
+        .expect("objective message");
+    drop(manager);
+
+    assert!(
+        path.is_file(),
+        "the opening user message must materialize the transcript: {}",
+        path.display()
+    );
+    let reopened = SessionManager::open(path.clone()).expect("a phase can reopen the transcript");
+    assert!(
+        reopened.entries().iter().any(|entry| matches!(
+            entry,
+            pir::session_manager::FileEntry::Message(message)
+                if matches!(&message.message, pir::session_manager::StoredMessage::User(_))
+        )),
+        "the reopened transcript records the objective"
+    );
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }

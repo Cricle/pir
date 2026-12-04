@@ -538,7 +538,7 @@ impl Drop for ShellTreeKill {
 /// processes (`sleep 30 &` style descendants) running. The abort therefore
 /// kills the whole TREE (`ProcessTreeKill::terminate`, which runs the MSYS
 /// subtree sweep, then `taskkill /T`, then the job) instead of only the root.
-async fn run_shell_command(
+pub(crate) async fn run_shell_command(
     command: &str,
     cwd: &Path,
     agent_dir: &Path,

@@ -2695,6 +2695,11 @@ async fn background_tool_hooks_rewrite_completion_and_never_block_the_turn() {
         Arc::new(Mutex::new(Vec::new()));
     let before_for_hook = Arc::clone(&before_log);
     let after_for_hook = Arc::clone(&after_log);
+    // The failing shell exits immediately. Hold its completion until the main
+    // prompt settles so its valid follow-up cannot consume the next scripted
+    // prompt response.
+    let release_failing_background = Arc::new(tokio::sync::Notify::new());
+    let release_failing_background_hook = Arc::clone(&release_failing_background);
 
     let agent = agent_builder(registry, cwd.path())
         .agent_dir(cwd.path().join("agent"))
@@ -2713,11 +2718,15 @@ async fn background_tool_hooks_rewrite_completion_and_never_block_the_turn() {
             })),
             after: Some(Box::new(move |call, result, _ctx| {
                 let log = Arc::clone(&after_for_hook);
+                let release_failing_background = Arc::clone(&release_failing_background_hook);
                 let call_id = call.call_id.clone();
                 let name = call.tool_name.clone();
                 let raw = result.content.clone();
                 let is_error = result.is_error;
                 Box::pin(async move {
+                    if call_id == "bg-fail" {
+                        release_failing_background.notified().await;
+                    }
                     log.lock().unwrap().push((call_id, name, raw, is_error));
                     if is_error {
                         AfterToolCallResult {
@@ -2870,6 +2879,7 @@ async fn background_tool_hooks_rewrite_completion_and_never_block_the_turn() {
         fail_outcome.message_text().as_deref(),
         Some("failing background started")
     );
+    release_failing_background.notify_one();
     let (call_id, is_error, output, details, usage) =
         wait_for_background_end(&bg_events, "bg-fail").await;
     assert_eq!(call_id, "bg-fail");

@@ -332,6 +332,9 @@ $block = $targets.ToString()
 
 $toml = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
 if ($toml -match [regex]::Escape($beginMarker)) {
+    if ($toml -notmatch [regex]::Escape($endMarker)) {
+        throw "Cargo.toml contains the generated-test begin marker but no matching end marker"
+    }
     $pattern = "(?s)" + [regex]::Escape($beginMarker) + ".*?" + [regex]::Escape($endMarker)
     $newToml = [regex]::Replace($toml, $pattern, $block.TrimEnd())
 } else {

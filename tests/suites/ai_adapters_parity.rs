@@ -995,6 +995,33 @@ fn sigv4_matches_aws_published_test_vector() {
 }
 
 #[test]
+fn sigv4_bedrock_encoded_model_path_matches_aws_canonicalization() {
+    let url = "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.nova-pro-v1%3A0/converse-stream";
+    let headers = BTreeMap::new();
+    let signed = sigv4_sign_at(
+        &SigV4Request {
+            method: "POST",
+            url,
+            headers: &headers,
+            payload: br#"{}"#,
+            access_key: "AKIDEXAMPLE",
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            session_token: Some("session-token"),
+            region: "us-east-1",
+            service: "bedrock",
+        },
+        "20150830T123600Z",
+    )
+    .expect("signature");
+    let auth = signed
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .map(|(_, value)| value)
+        .expect("authorization");
+    assert!(auth.contains("x-amz-security-token"));
+    assert!(auth.contains("Signature="));
+}
+#[test]
 fn amz_date_formatting() {
     assert_eq!(format_amz_date(0), "19700101T000000Z");
     // 2025-08-30T12:36:00Z == 1756557360

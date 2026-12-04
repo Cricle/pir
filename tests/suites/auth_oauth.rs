@@ -308,7 +308,7 @@ async fn cancelled_caller_does_not_discard_rotation() {
     // caller must not lose the rotated refresh token.
     let (_guard, storage) = temp_storage("auth.json");
     let flow: Arc<dyn OAuthFlow> = Arc::new(FakeFlow {
-        refresh_delay: std::sync::Mutex::new(Some(Duration::from_millis(300))),
+        refresh_delay: std::sync::Mutex::new(Some(Duration::from_millis(20))),
         ..FakeFlow::default()
     });
     storage
@@ -324,11 +324,23 @@ async fn cancelled_caller_does_not_discard_rotation() {
     let refresh = refresh_stored_oauth_credential(storage.clone(), "fake", flow, |credential| {
         pir::ai::util::now_ms() as i64 >= credential.expires
     });
-    // The caller gives up after 10ms, while the refresh is still running.
-    let _ = tokio::time::timeout(Duration::from_millis(10), refresh).await;
-    // Give the detached task time to finish the refresh and persist.
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let stored = storage.read_stored("fake").unwrap().unwrap();
+    // The caller gives up while the refresh is still running.
+    let _ = tokio::time::timeout(Duration::from_millis(1), refresh).await;
+    // Poll for the detached task's persistence instead of sleeping a fixed
+    // window: same invariant, no multi-hundred-ms stall on every run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let stored = loop {
+        let stored = storage.read_stored("fake").unwrap().unwrap();
+        if matches!(&stored, StoredCredential::OAuth(credential) if credential.access == "old-rotated")
+        {
+            break stored;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rotation must be persisted, still {stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     let StoredCredential::OAuth(stored) = stored else {
         panic!("expected oauth credential");
     };

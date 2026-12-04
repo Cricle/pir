@@ -1747,3 +1747,58 @@ fn closing_a_client_twice_leaves_no_stdio_child_and_reconnects() {
         manager.shutdown().await;
     });
 }
+
+// ---------------------------------------------------------------------------
+// `has_configured_servers`: the plan probe behind `builtin:mcp`
+// ---------------------------------------------------------------------------
+
+/// MCP is not default-on, so the CLI asks this probe whether a configured
+/// `mcp.json` should bring the builtin back. The rules must match the plugin's
+/// own discovery exactly, including "a broken file still counts" — otherwise a
+/// typo silently removes a user's servers.
+#[test]
+fn has_configured_servers_matches_the_plugin_discovery_rules() {
+    let tree = Tree::new("mcp-probe");
+    let agent = tree.0.join("agent");
+    let project = tree.0.join("project");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    std::fs::create_dir_all(project.join(".pi")).expect("project .pi");
+
+    assert!(
+        !pir::config::mcp::has_configured_servers(&agent, &project, false),
+        "no mcp.json anywhere means no servers"
+    );
+
+    std::fs::write(
+        agent.join("mcp.json"),
+        json!({ "mcpServers": { "docs": { "command": "npx", "args": [] } } }).to_string(),
+    )
+    .expect("global mcp.json");
+    assert!(
+        pir::config::mcp::has_configured_servers(&agent, &project, false),
+        "a global server counts without project trust"
+    );
+
+    // A file that exists but does not parse still counts: the plugin reports
+    // the error, and a typo must not look like "MCP is not configured".
+    std::fs::write(agent.join("mcp.json"), b"{ not json").expect("broken global mcp.json");
+    assert!(
+        pir::config::mcp::has_configured_servers(&agent, &project, false),
+        "a malformed mcp.json must still load MCP so its error is reported"
+    );
+    std::fs::remove_file(agent.join("mcp.json")).expect("drop global mcp.json");
+
+    std::fs::write(
+        project.join(".pi").join("mcp.json"),
+        json!({ "mcpServers": { "docs": { "command": "npx", "args": [] } } }).to_string(),
+    )
+    .expect("project mcp.json");
+    assert!(
+        !pir::config::mcp::has_configured_servers(&agent, &project, false),
+        "an untrusted project's mcp.json must not count"
+    );
+    assert!(
+        pir::config::mcp::has_configured_servers(&agent, &project, true),
+        "a trusted project's mcp.json counts"
+    );
+}

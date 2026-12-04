@@ -682,6 +682,29 @@ pub fn project_mcp_path(cwd: &Path) -> PathBuf {
     cwd.join(".pi").join("mcp.json")
 }
 
+/// Whether either `mcp.json` scope defines at least one server.
+///
+/// The project file counts only when the project is trusted — exactly the rule
+/// [`load_mcp_configs`] applies. A file that exists but does not parse also
+/// counts: the plugin reports the config error, and treating a typo as "no MCP
+/// configured" is how a user's servers silently disappear.
+///
+/// Shared by the CLI plan (which decides whether `builtin:mcp` must load) and
+/// any host that needs the same answer, so the two cannot disagree.
+pub fn has_configured_servers(agent_dir: &Path, cwd: &Path, project_trusted: bool) -> bool {
+    let mut paths = vec![global_mcp_path(agent_dir)];
+    if project_trusted {
+        paths.push(project_mcp_path(cwd));
+    }
+    paths.iter().any(|path| {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let (servers, errors) = parse_mcp_config(&contents);
+        !servers.is_empty() || !errors.is_empty()
+    })
+}
+
 /// The server names a project `mcp.json` at `path` overrides instead of
 /// defining: entries without `command`, `url`, or `type` (upstream
 /// `isOverride`, config.ts:78-80, recorded as `entry.override`).

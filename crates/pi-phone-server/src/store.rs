@@ -789,6 +789,43 @@ impl Store {
         Ok(true)
     }
 
+    pub fn mark_sessions_offline(
+        &self,
+        user_id: &str,
+        session_ids: &[String],
+    ) -> anyhow::Result<()> {
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+        let read = self.db.begin_read()?;
+        let sessions = read.open_table(SESSIONS)?;
+        let mut rows = Vec::new();
+        for id in session_ids {
+            if let Some(value) = sessions.get(id.as_str())? {
+                let mut row: SessionRow = decode_session(value.value())?;
+                if row.user_id == user_id && row.online {
+                    row.online = false;
+                    rows.push(row);
+                }
+            }
+        }
+        drop(sessions);
+        drop(read);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut sessions = txn.open_table(SESSIONS)?;
+            for row in rows {
+                let bytes = encode_session(&row)?;
+                sessions.insert(row.id.as_str(), bytes.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     pub fn mark_all_sessions_offline(&self) -> anyhow::Result<()> {
         let read = self.db.begin_read()?;
         let sessions = read.open_table(SESSIONS)?;

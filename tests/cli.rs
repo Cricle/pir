@@ -99,12 +99,211 @@ fn task_help_lists_durable_controls() {
         "--budget-turns",
         "--budget-tokens",
         "--task-id",
+        "--retry",
         "--task-store",
         "--json",
     ] {
         assert!(text.contains(flag), "task help omitted {flag}: {text}");
     }
 }
+
+#[test]
+fn task_retry_without_a_task_id_is_refused() {
+    // `--retry` only clears a parked task's restart count, so it is
+    // meaningless for a fresh run. clap's `requires` covers the bare form;
+    // the objective spelling reaches `task_mode`, which must refuse it too
+    // (otherwise the flag is silently ignored on a create).
+    let root = crate::common::unique_temp_path("task-cli-retry-no-id");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "probe",
+            "--retry",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ])
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--retry clears a parked task's restart count"),
+        "--retry without --task-id must be refused, got: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_refuses_session_selection_flags_it_cannot_honour() {
+    // The task host owns its transcript (one per store, or the one a
+    // `--task-id` pointer names) and never reads the print/TUI session
+    // selectors. Accepting them silently let `pir task --session abc` run
+    // against a brand-new transcript with no diagnostic.
+    for flag in [
+        vec!["--continue"],
+        vec!["--resume"],
+        vec!["--session", "abc"],
+        vec!["--session-id", "abc"],
+        vec!["--fork", "abc"],
+        // `--no-session` promises "nothing is persisted", but a task always
+        // writes its transcript; accepting it promised a no-write run.
+        vec!["--no-session"],
+    ] {
+        let root = crate::common::unique_temp_path("task-cli-session-flag");
+        let store = root.join("durable");
+        let mut command = task_command(&root, &[], &[]);
+        let mut args = vec!["task", "probe", "--phase", "only=do it"];
+        args.extend(flag.iter().copied());
+        args.extend([
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ]);
+        let output = command
+            .args(&args)
+            .arg(&store)
+            .output()
+            .expect("pir task should start");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{flag:?} must be refused, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot be used with `pir task`"),
+            "{flag:?} must name the conflict: {stderr}"
+        );
+        assert!(
+            stderr.contains("--task-id"),
+            "{flag:?} must point at the supported way to resume: {stderr}"
+        );
+        assert!(
+            !store.exists(),
+            "{flag:?} must fail before the store is created"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn task_without_provider_fails_before_creating_task() {
+    let root = crate::common::unique_temp_path("task-cli-no-provider");
+    let agent_dir = root.join("agent");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&agent_dir).expect("create isolated agent dir");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pir"));
+    command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--budget-turns",
+            "1",
+            "--task-store",
+        ])
+        .arg(&store)
+        .args(["--check", "false"])
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PI_OFFLINE", "1");
+    for (_provider, keys) in pir::ai::auth::env_api_keys::all() {
+        for key in keys {
+            command.env_remove(key);
+        }
+    }
+    let output = command.output().expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "model resolution fails before JSON task summary"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no model available"));
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "durable log is not opened when model resolution fails"
+    );
+    assert!(
+        !store.join(".task.lock").exists(),
+        "store lock is released when model resolution fails"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_rejects_an_unavailable_extension_tool_without_extensions() {
+    let root = crate::common::unique_temp_path("task-cli-no-ext-tool");
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&agent_dir).expect("create isolated agent dir");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "mock": {
+                    "name": "mock",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "test-key",
+                    "api": "openai-completions",
+                    "models": [{
+                        "id": "mock-model",
+                        "name": "mock model",
+                        "api": "openai-completions",
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "reasoning": false,
+                        "contextWindow": 32768,
+                        "maxTokens": 256,
+                        "input": ["text"]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write isolated model catalog");
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--no-extensions",
+            "--tools",
+            "task_probe",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env_remove("PIR_TRUST_PROJECT")
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no tools matched --tools task_probe"),
+        "unexpected: {stderr}"
+    );
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "tool selection fails before the durable store is opened"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn help_lists_global_extension_flag() {
     let output = run(&["--help"]);
@@ -1576,4 +1775,885 @@ mod windows_session_cwd_case {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+// ─── Task CLI hardening: mode tool phantom, phase syntax, store path ────────
+
+/// Write a hermetic `models.json` naming a mock OpenAI-compatible provider so
+/// task runs reach tool resolution without a real provider account.
+fn write_task_mock_catalog(agent_dir: &std::path::Path) {
+    std::fs::create_dir_all(agent_dir).expect("create isolated agent dir");
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "mock": {
+                    "name": "mock",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "test-key",
+                    "api": "openai-completions",
+                    "models": [{
+                        "id": "mock-model",
+                        "name": "mock model",
+                        "api": "openai-completions",
+                        "baseUrl": "http://127.0.0.1:1/v1",
+                        "reasoning": false,
+                        "contextWindow": 32768,
+                        "maxTokens": 256,
+                        "input": ["text"]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write isolated model catalog");
+}
+
+/// Build a task invocation with every ambient input isolated: agent dir, home,
+/// session dir, provider keys, offline mode.
+fn task_command(
+    root: &std::path::Path,
+    args: &[&str],
+    extra: &[(&str, &std::path::PathBuf)],
+) -> std::process::Command {
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    write_task_mock_catalog(&agent_dir);
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pir"));
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    command
+        .args(args)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env_remove("PIR_TRUST_PROJECT");
+    for (_provider, keys) in pir::ai::auth::env_api_keys::all() {
+        for key in keys {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+#[test]
+fn task_rejects_mode_only_tool_after_the_mode_builtin_is_stripped() {
+    // `submit_plan` is registered by `builtin:mode`. The task host strips that
+    // builtin from every phase session, so naming it must NOT resolve to a
+    // phantom selectable tool: the availability set describes the FINAL
+    // runtime, not the pre-strip plan.
+    let root = crate::common::unique_temp_path("task-cli-submit-plan");
+    let store = root.join("durable");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--tools",
+            "submit_plan",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no tools matched --tools submit_plan"),
+        "a mode-only tool must be rejected once the mode builtin is stripped: {stderr}"
+    );
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "tool selection must fail before the durable store opens"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_validates_phase_syntax_before_any_artifact() {
+    // Phase syntax is checked once, before session/pointer/store side effects.
+    // A bare `--phase VALUE` (no `=`) must fail identically on the advisory
+    // lane and the execution path, and leave no store/task artifacts.
+    let root = crate::common::unique_temp_path("task-cli-phase-syntax");
+    let store = root.join("durable");
+    for bad in ["bare-instruction", "=instruction", "name="] {
+        let mut command = task_command(&root, &[], &[]);
+        let output = command
+            .args([
+                "task",
+                "--json",
+                "probe",
+                "--phase",
+                bad,
+                "--provider",
+                "mock",
+                "--model",
+                "mock-model",
+                "--task-store",
+            ])
+            .arg(&store)
+            .output()
+            .expect("pir task should start");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "--phase {bad:?} must be rejected, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--phase must"),
+            "--phase {bad:?} must report the syntax rule: {stderr}"
+        );
+        assert!(
+            !store.join("main.jsonl").exists() && !store.join(".task-session-path").exists(),
+            "--phase {bad:?} must fail before store/pointer artifacts are created"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_reports_a_task_store_that_is_not_a_directory() {
+    // `--task-store` pointing at an existing FILE is the one mistake a user
+    // makes here, and `create_dir_all` reported it as a localized OS error
+    // ("cannot create the file when it already exists (os error 183)") under
+    // an "engine phase failed" prefix — naming neither the path nor the fix.
+    let root = crate::common::unique_temp_path("task-cli-store-is-file");
+    let store = root.join("not-a-dir");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::write(&store, "i am a file\n").expect("write the file store");
+
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exists and is not a directory"),
+        "the error must name the actual problem: {stderr}"
+    );
+    assert!(
+        stderr.contains("--task-store"),
+        "the error must name the flag the user controls: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store).expect("the file is untouched"),
+        "i am a file\n",
+        "a rejected store path must not be modified"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_accepts_a_relative_task_store_and_creates_it_under_the_cwd() {
+    // `--task-store` goes through `resolve_cli_path`: a relative value resolves
+    // against the process cwd (here `root`), not silently against the session
+    // dir or the launch directory.
+    let root = crate::common::unique_temp_path("task-cli-relative-store");
+    write_task_mock_catalog(&root.join("agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pir"));
+    command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--tools",
+            "definitely_absent_tool",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+            "relative-store",
+        ])
+        .current_dir(&root)
+        .env("PIR_AGENT_DIR", root.join("agent"))
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("PI_OFFLINE", "1")
+        .env_remove("PIR_TRUST_PROJECT");
+    for (_provider, keys) in pir::ai::auth::env_api_keys::all() {
+        for key in keys {
+            command.env_remove(key);
+        }
+    }
+    let output = command.output().expect("pir task should start");
+    // The run still fails (tool selection), but the STORE resolution happens
+    // first: a relative store must be anchored at the cwd, so `TaskStoreLock`
+    // creates and locks `root/relative-store` rather than a path elsewhere.
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        root.join("relative-store").is_dir(),
+        "a relative --task-store must resolve against the process cwd"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_creates_a_fresh_task_despite_a_stale_store_pointer() {
+    // A leftover store-wide pointer to a transcript that no longer exists must
+    // not block a NEW task: the pointer is a resume input, not a create gate.
+    let root = crate::common::unique_temp_path("task-cli-stale-pointer");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+    std::fs::write(
+        store.join(".task-session-path"),
+        root.join("sessions")
+            .join("gone.jsonl")
+            .to_string_lossy()
+            .as_bytes(),
+    )
+    .expect("write stale pointer");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--tools",
+            "definitely_absent_tool",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("task transcript pointer"),
+        "a stale store pointer must not surface on a fresh create: {stderr}"
+    );
+    assert!(
+        stderr.contains("no tools matched --tools definitely_absent_tool"),
+        "the fresh create must reach tool selection instead of aborting on the pointer: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_resume_refuses_a_transcript_recorded_for_another_task() {
+    // A per-task pointer that names a transcript whose own `task_host` entry
+    // belongs to a different task must be refused: resuming would append one
+    // task's phases to another task's history.
+    let root = crate::common::unique_temp_path("task-cli-wrong-transcript");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+
+    // Production creates a task transcript inside its store, and the CLI
+    // refuses a pointer that escapes it; the fixture must do the same.
+    let mut manager =
+        pir::session_manager::SessionManager::create(".", &store).expect("create transcript");
+    // A transcript file only materializes once a conversation entry exists;
+    // the ownership marker alone is a custom entry and stays in memory.
+    manager
+        .append_message(pir::ai::types::Message::User(pir::ai::types::UserMessage {
+            role: pir::ai::types::UserRole::User,
+            content: vec![pir::ai::types::ContentBlock::Text(
+                pir::ai::types::TextContent {
+                    text: "previous task history".into(),
+                    text_signature: None,
+                },
+            )],
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 1,
+            sections: None,
+        }))
+        .expect("append transcript message");
+    manager
+        .append_custom_entry("task_host", Some(serde_json::json!({ "taskId": 3 })))
+        .expect("record owning task");
+    let transcript = manager
+        .session_file()
+        .expect("persistent transcript")
+        .to_path_buf();
+    drop(manager);
+    assert!(transcript.is_file(), "the fixture transcript must exist");
+    std::fs::write(
+        store.join(".task-session-path.7"),
+        transcript.to_string_lossy().as_bytes(),
+    )
+    .expect("write per-task pointer");
+
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--task-id",
+            "7",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("belongs to task 3, not task 7"),
+        "resuming the wrong transcript must be refused: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_resume_reports_a_missing_transcript_without_creating_artifacts() {
+    let root = crate::common::unique_temp_path("task-cli-no-transcript");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--task-id",
+            "9",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("has no transcript in store"),
+        "a resume without a transcript must be diagnosed: {stderr}"
+    );
+    assert!(
+        !store.join("main.jsonl").exists(),
+        "a failed resume must not open the durable log"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_reports_a_locked_store_by_path() {
+    // `TaskStoreLock` maps its "live owner" failure to a diagnostic naming the
+    // store and the lock file, instead of a bare StoreInUse debug shape.
+    let root = crate::common::unique_temp_path("task-cli-store-locked");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&store).expect("create task store");
+    // A lock naming THIS live process stands in for a second run's claim: the
+    // CLI sees a live owner and must refuse instead of opening a second writer.
+    std::fs::write(
+        store.join(".task.lock"),
+        format!("pid={}\ntoken=test-holder\n", std::process::id()),
+    )
+    .expect("write a live store lock");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("already in use"),
+        "a held store lock must be reported as an actionable error: {stderr}"
+    );
+    assert!(
+        stderr.contains(".task.lock"),
+        "the diagnostic must name the lock file: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A settled-but-unverified task still records its per-task pointer.
+///
+/// The pointer is written before the transcript edit, so it does not depend on
+/// the host's writer lock being released or on the ownership entry landing.
+/// Without it `--task-id` would fall back to the store-wide pointer, which the
+/// next task overwrites.
+#[test]
+fn a_failed_task_still_records_its_per_task_pointer() {
+    let root = crate::common::unique_temp_path("task-cli-failed-pointer");
+    let store = root.join("durable");
+    let mut command = task_command(&root, &[], &[]);
+    let output = command
+        .args([
+            "task",
+            "--json",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--tools",
+            "read",
+            "--budget-turns",
+            "1",
+            "--check",
+            "test -f /definitely-not-here-xyz",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    // The mock catalog points at an unreachable port, so the run fails — what
+    // matters is that it settled and wrote its pointer before exiting.
+    assert_eq!(output.status.code(), Some(1));
+
+    let pointers: Vec<String> = std::fs::read_dir(&store)
+        .expect("task store")
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(".task-session-path.").then_some(name)
+        })
+        .collect();
+    assert!(
+        !pointers.is_empty(),
+        "a settled task must record its per-task pointer, found none in {:?}",
+        std::fs::read_dir(&store).map(|entries| entries
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>())
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_retry_on_a_settled_task_says_it_had_no_effect() {
+    // `--retry` clears a restart count, which only a LIVE task has. On a
+    // settled one `retry_task` is a silent no-op and `stage_task` refuses the
+    // terminal record, so without a diagnostic the user sees the same verdict
+    // and assumes the retry ran.
+    let root = crate::common::unique_temp_path("task-cli-retry-settled");
+    let store = root.join("durable");
+    let mut create = task_command(&root, &[], &[]);
+    let created = create
+        .args([
+            "task",
+            "probe",
+            "--phase",
+            "only=do it",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    // The mock catalog points at an unreachable port, so the task settles
+    // `failed`; a failed settle is what makes `--retry` a no-op.
+    assert_eq!(created.status.code(), Some(1));
+
+    let task_id = std::fs::read_dir(&store)
+        .expect("task store")
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(".task-session-path.")
+                .map(str::to_owned)
+        })
+        .next()
+        .expect("a settled task records its per-task pointer");
+
+    let mut resume = task_command(&root, &[], &[]);
+    let output = resume
+        .args([
+            "task",
+            "--task-id",
+            &task_id,
+            "--retry",
+            "--json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .output()
+        .expect("pir task should start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--retry had no effect"),
+        "a settled task must say the retry did nothing: {stderr}"
+    );
+    assert!(
+        stderr.contains("already settled as `failed`"),
+        "the diagnostic must name the settled status: {stderr}"
+    );
+    // `--json`'s stdout stays one object: the diagnostic is on stderr.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout must stay one JSON object");
+    assert_eq!(parsed["status"], "failed");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ─── Task CLI end to end: the REAL binary against a loopback SSE provider ────
+
+/// A loopback OpenAI-compatible endpoint answering every request with one
+/// complete `stop` stream. Task-phase coverage elsewhere drives the internal
+/// `TaskHost`; this is the only place the built binary, its argv grammar, the
+/// durable store and a real provider request meet.
+struct TaskSseMock {
+    base_url: String,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TaskSseMock {
+    fn start() -> Self {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind task mock");
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking task mock");
+        let addr = listener.local_addr().expect("task mock addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::clone(&requests);
+        let stopping = Arc::clone(&shutdown);
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                        // Read the WHOLE request (head + body) before answering.
+                        // Answering after the head alone leaves the request body
+                        // unread; closing then resets the connection (`os error
+                        // 10054`) and the client reports a send error instead of
+                        // the scripted stream. See `common::read_request_head`.
+                        if !read_task_mock_request(&mut stream) {
+                            continue;
+                        }
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                        // `finish_reason: "stop"` on the last delta is what tells
+                        // the phase loop the turn completed.
+                        let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+                            format!(
+                                "data: {}\n\n",
+                                serde_json::json!({
+                                    "id": "task-e2e",
+                                    "object": "chat.completion.chunk",
+                                    "created": 1,
+                                    "model": "mock-model",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": delta,
+                                        "finish_reason": finish,
+                                    }],
+                                })
+                            )
+                        };
+                        let mut body = chunk(
+                            serde_json::json!({"role": "assistant"}),
+                            serde_json::Value::Null,
+                        );
+                        body.push_str(&chunk(
+                            serde_json::json!({"content": "TASK-E2E-REPLY"}),
+                            serde_json::Value::Null,
+                        ));
+                        body.push_str(&chunk(serde_json::json!({}), serde_json::json!("stop")));
+                        body.push_str("data: [DONE]\n\n");
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                             connection: close\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(body.as_bytes());
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            requests,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Read one full HTTP request (head through the last body byte) so the mock can
+/// answer without leaving unread bytes to reset the connection on close.
+fn read_task_mock_request(stream: &mut std::net::TcpStream) -> bool {
+    use std::io::Read;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buffer.len() < head_end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+    true
+}
+
+impl Drop for TaskSseMock {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn task_runs_each_phase_against_a_real_provider_and_settles_verified() {
+    use std::io::Write;
+
+    let mock = TaskSseMock::start();
+    let root = crate::common::unique_temp_path("task-cli-e2e");
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    let store = root.join("durable");
+    write_task_mock_catalog(&agent_dir);
+    // Repoint the hermetic catalog at the live mock instead of the
+    // unreachable port the other task tests rely on.
+    let mut catalog: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_dir.join("models.json")).expect("read catalog"),
+    )
+    .expect("parse catalog");
+    catalog["providers"]["mock"]["baseUrl"] = serde_json::json!(mock.base_url);
+    catalog["providers"]["mock"]["models"][0]["baseUrl"] = serde_json::json!(mock.base_url);
+    std::fs::write(agent_dir.join("models.json"), catalog.to_string()).expect("write live catalog");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "defaultProjectTrust": "always",
+            "quietStartup": true,
+            "defaultThinkingLevel": "off",
+        })
+        .to_string(),
+    )
+    .expect("write settings");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args([
+            "task",
+            "probe objective",
+            "--phase",
+            "one=do the first thing",
+            "--phase",
+            "two=do the second thing",
+            "--json",
+            "--no-extensions",
+            "--no-skills",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("PIR_TRUST_PROJECT")
+        .output()
+        .expect("pir task should start");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a two-phase task with no checks must verify; stderr: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let summary: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("--json must print one JSON summary");
+    assert_eq!(summary["status"], "verified", "summary: {summary}");
+
+    // One model turn per phase: the durable host must not skip or double-run a
+    // phase just because the store was opened fresh.
+    assert_eq!(
+        mock.request_count(),
+        2,
+        "each declared phase must run exactly one turn"
+    );
+    assert!(
+        store.join("main.jsonl").is_file(),
+        "the run must leave a durable store behind"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn task_check_runs_after_the_phase_and_can_be_met_from_the_cli() {
+    // `--check` is the durable host's OWN acceptance check (not the mode
+    // plugin's verification floor): the command runs in the task cwd after the
+    // final phase, and a passing one is what turns the record `verified`.
+    //
+    // The check writes a marker file rather than only echoing: a status alone
+    // cannot distinguish "the check ran and passed" from "the check never ran"
+    // (both leave the record `verified` once a stubbed-out check returns Ok),
+    // so the observable side effect is what pins the execution.
+    let mock = TaskSseMock::start();
+    let root = crate::common::unique_temp_path("task-cli-e2e-check");
+    let agent_dir = root.join("agent");
+    let home = root.join("home");
+    let work = root.join("work");
+    let store = root.join("durable");
+    std::fs::create_dir_all(&work).expect("create task cwd");
+    write_task_mock_catalog(&agent_dir);
+    let mut catalog: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(agent_dir.join("models.json")).expect("read catalog"),
+    )
+    .expect("parse catalog");
+    catalog["providers"]["mock"]["baseUrl"] = serde_json::json!(mock.base_url);
+    catalog["providers"]["mock"]["models"][0]["baseUrl"] = serde_json::json!(mock.base_url);
+    std::fs::write(agent_dir.join("models.json"), catalog.to_string()).expect("write live catalog");
+    std::fs::create_dir_all(&home).expect("create isolated home");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({"defaultProjectTrust": "always", "quietStartup": true}).to_string(),
+    )
+    .expect("write settings");
+
+    let check_command = "echo CHECK-OK > check-ran.txt";
+    let output = Command::new(env!("CARGO_BIN_EXE_pir"))
+        .current_dir(&work)
+        .args([
+            "task",
+            "check objective",
+            "--phase",
+            "only=do it",
+            "--check",
+            check_command,
+            "--json",
+            "--no-extensions",
+            "--no-skills",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--task-store",
+        ])
+        .arg(&store)
+        .env("PIR_AGENT_DIR", &agent_dir)
+        .env("PIR_SESSION_DIR", root.join("sessions"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_OFFLINE", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("PIR_TRUST_PROJECT")
+        .output()
+        .expect("pir task should start");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a passing --check must verify the task; stderr: {stderr}"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("--json must print one JSON summary");
+    assert_eq!(summary["status"], "verified", "summary: {summary}");
+    // The check really executed, in the task's cwd.
+    assert!(
+        work.join("check-ran.txt").is_file(),
+        "the declared check must run in the task cwd; {:?} was not written",
+        work.join("check-ran.txt")
+    );
+    // The check result is recorded next to the transcript.
+    let sidecar = std::fs::read_dir(&store)
+        .expect("task store")
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".checks.json")
+        });
+    let sidecar = sidecar.expect("a run with --check records a .checks.json sidecar");
+    let recorded = std::fs::read_to_string(sidecar.path()).expect("read checks sidecar");
+    assert!(
+        recorded.contains("CHECK-OK") || recorded.contains("passed"),
+        "the check's result must be recorded, got: {recorded}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

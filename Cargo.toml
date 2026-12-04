@@ -470,10 +470,8 @@ cm-memory = { version = "0.3.1", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }
 ciborium = "0.2.2"
 unicode-width = "0.2.2"
-unicode-segmentation = "1.13"
 similar = "2"
 memchr = "2"
-unicode-normalization = "0.1"
 swc_ecma_parser = "46.0.0"
 swc_ecma_codegen = "32.0.3"
 swc_ecma_ast = "29.0.2"
@@ -810,6 +808,7 @@ required-features = ["sdk"]
 name = "rpc_export_off"
 path = "tests/rpc_export_off.rs"
 required-features = ["rpc"]
+# END GENERATED MERGED TEST TARGETS
 
 
 # Test builds disable debug assertions: the integration harnesses assert their

@@ -45,7 +45,10 @@
 //! `websocketConnectTimeoutMs` when present, else
 //! [`DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS`]; an explicit `0` disables the
 //! handshake timeout, exactly like upstream `normalizeTimeoutMs` plus the
-//! `connectTimeoutMs > 0` guard.
+//! `connectTimeoutMs > 0` guard. Response reads use the resolved request
+//! timeout when positive, otherwise the bounded HTTP idle timeout default; an
+//! explicit `0` uses the upstream long-but-finite sentinel rather than
+//! allowing an unbounded read.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -80,6 +83,13 @@ pub const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02
 /// Upstream `DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS`.
 pub const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
 
+/// Default response-read idle timeout, shared with the HTTP/SSE transport.
+pub const DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS: u64 = crate::config::defaults::HTTP_IDLE_TIMEOUT_MS;
+
+/// Upstream's finite sentinel for an explicitly disabled timeout. Keeping the
+/// wait finite prevents a silent server from parking a request forever.
+const DISABLED_WEBSOCKET_IDLE_TIMEOUT_MS: u64 = 2_147_483_647;
+
 /// [`StreamOptions::metadata`] key carrying the resolved `transport` setting
 /// (upstream `StreamOptions.transport`). pir has no typed transport field on
 /// the shared request options, so the session hands the resolved value to the
@@ -105,6 +115,8 @@ pub struct CodexTransportOptions {
     pub transport: TransportSetting,
     /// The connect-handshake timeout; `None` disables it (an explicit `0`).
     pub connect_timeout: Option<Duration>,
+    /// The response-read idle timeout. This is always finite.
+    pub idle_timeout: Duration,
 }
 
 impl Default for CodexTransportOptions {
@@ -112,6 +124,7 @@ impl Default for CodexTransportOptions {
         Self {
             transport: TransportSetting::Auto,
             connect_timeout: Some(Duration::from_millis(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS)),
+            idle_timeout: Duration::from_millis(DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS),
         }
     }
 }
@@ -146,9 +159,21 @@ pub fn transport_options(options: &StreamOptions) -> CodexTransportOptions {
         Some(ms) => Some(Duration::from_millis(ms)),
         None => Some(Duration::from_millis(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS)),
     };
+    let idle_timeout = options
+        .timeout_ms
+        .filter(|timeout| *timeout > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| {
+            Duration::from_millis(if options.timeout_ms == Some(0) {
+                DISABLED_WEBSOCKET_IDLE_TIMEOUT_MS
+            } else {
+                DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS
+            })
+        });
     CodexTransportOptions {
         transport,
         connect_timeout,
+        idle_timeout,
     }
 }
 
@@ -449,11 +474,8 @@ pub async fn try_stream_codex_websocket(
         token,
         &request_id,
     );
-    let idle_timeout = options
-        .timeout_ms
-        .filter(|timeout| *timeout > 0)
-        .map(Duration::from_millis);
     let transport = transport_options(options);
+    let idle_timeout = transport.idle_timeout;
     // Upstream `useCachedContext`: `websocket-cached` and `auto` reuse the
     // connection's continuation; plain `websocket` always sends the full
     // history over the pooled connection.
@@ -545,7 +567,7 @@ pub async fn try_stream_codex_websocket(
                 let Some(socket) = lease.socket.as_mut() else {
                     return Err(AiError::Http("Codex WebSocket socket missing".to_string()));
                 };
-                read_message(socket, idle_timeout, options.signal.as_ref()).await
+                read_message(socket, Some(idle_timeout), options.signal.as_ref()).await
             };
             let text = match incoming {
                 Incoming::Aborted => {

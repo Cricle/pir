@@ -1685,6 +1685,7 @@ fn channel_registry_sweep_reaps_owned_expired_files_and_spares_live_pids() {
 /// Upstream #11964: only Windows PowerShell 5.1 gets the exit-code suffix,
 /// and never after a trailing backtick (which would continue the user's line
 /// into the appended script).
+#[cfg(windows)]
 #[test]
 fn powershell_windows_exit_suffix_is_guarded() {
     let suffix = pir::coding_agent::tools::windows_powershell_exit_suffix;

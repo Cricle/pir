@@ -16,12 +16,14 @@ pub struct Config {
     pub max_ws_message_bytes: usize,
     pub max_client_queue: usize,
     pub max_agent_queue: usize,
+    pub max_outbound_queue_bytes: usize,
     pub idle_timeout_secs: u64,
     /// Keep at most this many session runtimes resident in memory. Online
     /// sessions and sessions with subscribers are never evicted; offline
     /// metadata remains in redb and catalog pages hydrate from the store.
     /// 0 disables the high-water eviction (historical behavior).
     pub max_resident_sessions: usize,
+    pub max_pending_commands: usize,
 }
 
 impl std::fmt::Debug for Config {
@@ -44,8 +46,10 @@ impl std::fmt::Debug for Config {
             .field("max_ws_message_bytes", &self.max_ws_message_bytes)
             .field("max_client_queue", &self.max_client_queue)
             .field("max_agent_queue", &self.max_agent_queue)
+            .field("max_outbound_queue_bytes", &self.max_outbound_queue_bytes)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
             .field("max_resident_sessions", &self.max_resident_sessions)
+            .field("max_pending_commands", &self.max_pending_commands)
             .finish()
     }
 }
@@ -95,8 +99,16 @@ impl Config {
             max_ws_message_bytes: 8 * 1024 * 1024,
             max_client_queue: 256,
             max_agent_queue: 512,
+            max_outbound_queue_bytes: std::env::var("PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(16 * 1024 * 1024),
             idle_timeout_secs: 90,
             max_resident_sessions: std::env::var("PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(100_000),
+            max_pending_commands: std::env::var("PIR_PHONE_SERVER_MAX_PENDING_COMMANDS")
                 .ok()
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .unwrap_or(100_000),

@@ -16,7 +16,7 @@ name: CI
 # wall-clock numbers are meaningless on a shared runner.
 on:
   push:
-    branches: [master]
+    branches: [master, release-0.3.3]
     tags-ignore: ["v*"]
   pull_request:
     paths-ignore:
@@ -420,6 +420,6 @@ jobs:
         # a silently green lane rather than a failure. Keep these in sync with
         # `scripts/gen_merged_tests.ps1` when a module moves.
         run: |
-          cargo test --locked --test zz_merged_2 tui_input_order
-          cargo test --locked --test zz_merged_1 tui_render_parity
-          cargo test --locked --test zz_merged_5 tui_dirty_refresh
+          cargo test --locked --test zz_merged_1 tui_input_order
+          cargo test --locked --test zz_merged_2 tui_render_parity
+          cargo test --locked --test zz_merged_2 tui_dirty_refresh

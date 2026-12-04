@@ -30,7 +30,7 @@ A session that never types `/mode` is sized on its first prompt and routed:
 | size | lane | guarantee |
 |---|---|---|
 | small (one deliverable, no sequence) | `normal` | `--check` verification floor |
-| medium (several deliverables, or a sequence) | `normal` | same floor; its own checks arrive with B1 |
+| medium (several deliverables, or a sequence) | `normal` | same mode-plugin floor when a planned-check sidecar is available to the regular session; `pir task` enforces its `CheckSpec`s directly instead of selecting a mode lane |
 | large (many deliverables, a long sequence, or a retry) | `foreman` | independent reviewer |
 
 Sizing is `size_task` in `crates/pir-builtin-mode/src/size.rs` — a pure function
@@ -196,14 +196,11 @@ journal and the sidecar to normal mode.
   and, when a completion arrived, re-projects the session and runs one more
   turn (`should_replay_background`, capped by
   `AGENT_BEFORE_SETTLE_CONTINUATION_CAP`).
-- **The durable engine is not wired to production.** `crates/pir-durable/`
-  is a high-fidelity port of `pi-durable` with committed state, a
-  checkpointed task state machine (`Waiting{on}`/`Sleeping{until}`/`Wake`), a
-  submission inbox and background tasks — conceptually the right engine for
-  "suspend on an event, wake, resume from a checkpoint". In practice every
-  `crate::durable` consumer is a test, bench or example; the crate describes
-  itself as a second harness beside `agent_loop`/`agent_session`, not the engine
-  beneath them. Moving foreman onto it would be a rewrite of run orchestration,
-  so the local bounded wait-and-resume above was chosen instead. Durable stays
-  the right long-term target only if the product goal becomes a unified,
-  crash-recoverable run/subagent/background/approval orchestrator.
+- **The durable engine is wired to `pir task`, not to foreman.**
+  `crates/pir-durable/` is a high-fidelity port of `pi-durable` with committed
+  state, a checkpointed task state machine (`Waiting{on}`/`Sleeping{until}`/`Wake`),
+  a submission inbox and background tasks. The `full` binary exposes it through
+  `pir task` and a `pir-core` `PhaseRunner` host. Foreman still uses its own
+  journal, detached worker process and approval flow; moving foreman onto the
+  durable scheduler would be a separate run-orchestration redesign, not part of
+  the task host wiring.

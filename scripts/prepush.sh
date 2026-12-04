@@ -200,11 +200,11 @@ fi
 
 # --- 6. full feature matrix (opt-in) ---------------------------------------
 if [ "$MATRIX" -eq 1 ]; then
-  step "scripts/feature_matrix.sh (111 cargo invocations)"
+  step "scripts/feature_matrix.sh (125 cargo invocations)"
   bash scripts/feature_matrix.sh || fail "feature matrix"
 else
   echo ""
-  echo "(feature matrix skipped; pass --matrix to run it — master CI runs it anyway)"
+  echo "(feature matrix skipped; pass --matrix to run it — CI runs the focused matrix rows; full matrix remains opt-in)"
 fi
 
 # --- 7. packaging -----------------------------------------------------------
@@ -220,7 +220,7 @@ if [ "$PACKAGE" -eq 1 ]; then
   # The include list in Cargo.toml must keep build trees, logs, tests and docs
   # out of the .crate. Fail closed: an unexpected top-level entry is a
   # packaging bug, not a style issue.
-  leaked="$(printf '%s\n' "$pkg_list" | grep -E '^(target|logs|tests|docs|scripts|target-lane)' || true)"
+  leaked="$(printf '%s\n' "$pkg_list" | grep -E '^(target|logs|tests|scripts|target-lane|docs/)' | grep -v '^docs/sdk\.md$' || true)"
   [ -z "$leaked" ] || fail "unexpected files in the package (fix [package] include):
 $leaked"
 

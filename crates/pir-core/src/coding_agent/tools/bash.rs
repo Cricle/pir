@@ -856,13 +856,16 @@ pub fn shell_path_exists(path: &std::path::Path) -> bool {
 /// Locate an executable on `PATH` (upstream `findExecutableOnPath`: `where` on
 /// Windows, `which` elsewhere; the first existing match wins).
 fn find_executable_on_path(executable: &str) -> Option<String> {
-    let (probe, arg) = if cfg!(windows) {
-        ("where", executable)
+    let probe = if cfg!(windows) {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        std::path::Path::new(&system_root)
+            .join("System32")
+            .join("where.exe")
     } else {
-        ("which", executable)
+        std::path::PathBuf::from("which")
     };
     let output = std::process::Command::new(probe)
-        .arg(arg)
+        .arg(executable)
         // Rust's default stdin is inherit (Node's spawn default is a pipe):
         // pin it null so the probe never reads the host's stdin.
         .stdin(std::process::Stdio::null())

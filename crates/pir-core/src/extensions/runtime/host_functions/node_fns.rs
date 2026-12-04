@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use rquickjs::Object;
 
 use super::*;
+use crate::pir_node::bridge::strip_extended_prefix;
 
 // ---------------------------------------------------------------------------
 // Error plumbing
@@ -463,22 +464,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// `\\?\C:\...` -> `C:\...` (and `\\?\UNC\a\b` -> `\\a\b`) so canonical and
-/// lexical forms display and compare identically.
-fn strip_extended_prefix(path: PathBuf) -> PathBuf {
-    if !cfg!(windows) {
-        return path;
-    }
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path
 }
 
 /// `readFile`'s failure shape. `std::fs::read` cannot open a directory on

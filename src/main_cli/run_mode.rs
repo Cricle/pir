@@ -247,7 +247,20 @@ pub(super) async fn run() -> Result<()> {
         // Process-local only; the settings file is never rewritten.
         std::env::set_var("PIR_PERF_PROFILE", profile);
     }
-    if !cli.check.is_empty() {
+    // Task checks travel through the durable `CheckSpec`, never the mode
+    // plugin's verification floor, so the process-wide handoff is never armed
+    // for `pir task`. Skipping the set is stronger than the task host
+    // removing it later: nothing between parse and `task_mode` (an extension
+    // observing the environment included) can see a stale `--check` lease.
+    // `Command::Task` only exists with `durable + session` (cli.rs gates the
+    // variant), so the match arm must be gated the same way — the same pattern
+    // as `task_loads_extensions` below. Ungated, the slim `--features cli`
+    // build fails with E0599.
+    #[cfg(all(feature = "durable", feature = "session"))]
+    let task_owns_checks = matches!(cli.command, Some(Command::Task { .. }));
+    #[cfg(not(all(feature = "durable", feature = "session")))]
+    let task_owns_checks = false;
+    if !cli.check.is_empty() && !task_owns_checks {
         // Same process-local handoff as `--perf-profile`: the mode plugin
         // reads it when it arms the verification floor. Newline-joined so a
         // command containing spaces survives the trip without a second
@@ -499,10 +512,15 @@ pub(super) async fn run() -> Result<()> {
     // including `--export`, whose upstream path runs before extension
     // loading — must not scan settings/discovery directories or install
     // configured packages on the way to their own work.
-    let host_loads_extensions = matches!(
+    #[cfg(all(feature = "durable", feature = "session"))]
+    let task_loads_extensions = matches!(cli.command, Some(Command::Task { .. }));
+    #[cfg(not(all(feature = "durable", feature = "session")))]
+    let task_loads_extensions = false;
+    let host_loads_extensions = (matches!(
         cli.command,
         None | Some(Command::Interactive) | Some(Command::Print { .. }) | Some(Command::Rpc)
-    ) && cli.export.is_none();
+    ) || task_loads_extensions)
+        && cli.export.is_none();
     let rpc_command = mode == Some(Mode::Rpc) || matches!(cli.command, Some(Command::Rpc));
     let mut bootstrap_settings: Option<SettingsManager> = None;
     // The pre-trust pass's live runtime: adopted below as the host runtime
@@ -1431,19 +1449,32 @@ pub(super) async fn run() -> Result<()> {
             budget_turns,
             budget_tokens,
             task_id,
+            retry,
             task_store,
             json,
         }) => {
+            // The task host consumes the runtime parked by the strict
+            // validation above; both sides must build the config the same way.
+            let extension_config = super::cli_preprocess::extension_runtime_config(
+                false,
+                false,
+                print_output,
+                &project_dir,
+            );
             task_mode::run(
                 objective,
                 phases,
                 budget_turns,
                 budget_tokens,
                 task_id,
+                retry,
                 task_store,
                 json,
+                &extension_paths,
+                extension_config,
                 &cli,
                 &config,
+                &settings_manager,
             )
             .await
         }
@@ -1728,6 +1759,10 @@ fn maybe_prune_sessions_on_startup(
         &policy,
         active,
     );
+    // A store that only holds ignored files prints nothing on startup: the
+    // `notices` are informational and would be noise on every launch. They
+    // are still shown on an explicit `pir sessions prune` (the report is the
+    // command's own output there).
     if !report.removed.is_empty() || !report.errors.is_empty() || report.skipped_active > 0 {
         eprintln!(
             "session retention: {}",
@@ -1952,6 +1987,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
             let meta = store
                 .wait(&id, std::time::Duration::from_secs(timeout_secs))
                 .ok_or_else(|| anyhow::anyhow!("job not found: {id}"))?;
+            let settled = meta.status.is_terminal();
             if json {
                 println!(
                     "{}",
@@ -1959,6 +1995,20 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                 );
             } else {
                 println!("{} {}", meta.id, meta.status_line());
+            }
+            // `JobStore::wait` returns the last record either way: a job that
+            // is still running means the deadline passed. Exiting 0 there told
+            // a script `wait J && next` to proceed on a job that never
+            // finished. Exit 1 with the reason on stderr, and leave stdout as
+            // the status report it already was.
+            if !settled {
+                eprintln!(
+                    "job {} is still {} after waiting {}s; it was not killed",
+                    meta.id,
+                    meta.status_line(),
+                    timeout_secs
+                );
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -2118,8 +2168,29 @@ fn dry_run_report(
     policy: &pir::session_manager::SessionRetentionPolicy,
 ) -> pir::session_manager::PruneReport {
     use pir::session_manager::{
-        plan_session_prune, scan_session_files_with_ignored, PruneReport, SessionRetentionPolicy,
+        is_durable_task_store_root, plan_session_prune, scan_session_files_with_notices,
+        PruneReport, SessionRetentionPolicy,
     };
+
+    /// Plan one directory WITHOUT deleting: the dry run must mirror the real
+    /// pass's decisions (including the durable-store refusal) without its
+    /// mutations.
+    fn plan_dir(dir: &std::path::Path, policy: &SessionRetentionPolicy, report: &mut PruneReport) {
+        if is_durable_task_store_root(dir) {
+            report.notices.push(format!(
+                "skipping durable task store (not a session directory): {}",
+                dir.display()
+            ));
+            return;
+        }
+        let (files, notices) = scan_session_files_with_notices(dir);
+        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
+        report.kept += plan.kept;
+        report.removed.extend(plan.remove);
+        // Ignored files are informational, not failures (they were never
+        // eligible for deletion).
+        report.notices.extend(notices);
+    }
 
     fn visit(
         dir: &std::path::Path,
@@ -2130,11 +2201,14 @@ fn dry_run_report(
         if depth > 8 {
             return;
         }
-        let (files, ignored) = scan_session_files_with_ignored(dir);
-        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
-        report.kept += plan.kept;
-        report.removed.extend(plan.remove);
-        report.errors.extend(ignored);
+        if is_durable_task_store_root(dir) {
+            report.notices.push(format!(
+                "skipping durable task store (not a session directory): {}",
+                dir.display()
+            ));
+            return;
+        }
+        plan_dir(dir, policy, report);
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -2153,11 +2227,7 @@ fn dry_run_report(
     if recursive {
         visit(target, policy, &mut report, 0);
     } else {
-        let (files, ignored) = scan_session_files_with_ignored(target);
-        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
-        report.kept = plan.kept;
-        report.removed = plan.remove;
-        report.errors.extend(ignored);
+        plan_dir(target, policy, &mut report);
     }
     report
 }

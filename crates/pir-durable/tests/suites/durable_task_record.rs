@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use pir_durable::context::Context;
 use pir_durable::harness::scheduler::{TaskScheduler, TaskSchedulerOptions};
 use pir_durable::harness::settings::Settings;
-use pir_durable::harness::task::Task;
+use pir_durable::harness::task::{ErasedTask, Task};
 use pir_durable::harness::task_record::{
     task_record_task, CheckSpec, PhaseOutcome, PhaseRecord, PhaseRunner, PhaseStatus, TaskBudget,
     TaskCheckpoint, TaskCheckpointError, TaskPhase, TaskRecordView, TaskSpec, TaskStatus,
@@ -39,7 +39,7 @@ use pir_durable::ids::TaskId;
 use pir_durable::session::facade::ConversationOwnership;
 use pir_durable::session::transaction::{TaskOptions, TaskOwnership};
 use pir_durable::storage::jsonl::JsonlStorage;
-use pir_durable::types::{Storage, TaskRecord, TaskState};
+use pir_durable::types::{Storage, TaskOutcome, TaskRecord, TaskState};
 use pir_durable::ConversationId;
 
 // ── fake clock ─────────────────────────────────────────────────────────────
@@ -155,6 +155,7 @@ impl PhaseRunner for ScriptedRunner {
     fn run_phase<'a>(
         &'a self,
         _phase: &'a TaskPhase,
+        _objective: &'a str,
         budget: &'a TaskBudget,
         _checks: &'a [CheckSpec],
         _context: Context,
@@ -690,6 +691,89 @@ async fn an_exhausted_budget_refuses_the_next_phase() {
     );
 }
 
+#[test]
+fn uncapped_turn_budget_stays_uncapped_between_phases() {
+    let spec = TaskSpec::new(
+        "unlimited turns",
+        vec![
+            TaskPhase::new("first", "one"),
+            TaskPhase::new("second", "two"),
+        ],
+    );
+    let checkpoint = TaskCheckpoint::start(&spec).record_phase(PhaseRecord {
+        phase: "first".to_owned(),
+        status: PhaseStatus::Ran,
+        turns: 3,
+        tokens: 50,
+    });
+
+    assert_eq!(checkpoint.budget.max_turns, u64::MAX);
+    assert_eq!(checkpoint.status, TaskStatus::Running);
+}
+
+#[test]
+fn legacy_uncapped_turn_budget_recovers_from_the_attempt_ledger() {
+    let spec = TaskSpec::new(
+        "legacy unlimited turns",
+        vec![
+            TaskPhase::new("first", "one"),
+            TaskPhase::new("second", "two"),
+            TaskPhase::new("third", "three"),
+        ],
+    );
+    let mut checkpoint = TaskCheckpoint::start(&spec);
+    checkpoint
+        .spec
+        .as_object_mut()
+        .expect("checkpoint spec object")
+        .remove("initialBudget");
+    checkpoint.budget.max_turns = u64::MAX - 3;
+    checkpoint.attempts.push(PhaseRecord {
+        phase: "first".to_owned(),
+        status: PhaseStatus::Ran,
+        turns: 3,
+        tokens: 0,
+    });
+    let resumed = TaskCheckpoint::from_value(&checkpoint.to_value()).expect("legacy checkpoint");
+    let next = resumed.record_phase(PhaseRecord {
+        phase: "second".to_owned(),
+        status: PhaseStatus::Ran,
+        turns: 2,
+        tokens: 0,
+    });
+
+    assert_eq!(next.budget.max_turns, u64::MAX);
+    assert_eq!(next.status, TaskStatus::Running);
+}
+
+#[tokio::test]
+async fn an_exactly_spent_token_cap_refuses_the_next_phase() {
+    let spec = TaskSpec::new(
+        "exact token budget",
+        vec![
+            TaskPhase::new("first", "one"),
+            TaskPhase::new("second", "two"),
+        ],
+    )
+    .with_budget(TaskBudget {
+        max_turns: 20,
+        max_tokens: 100,
+    });
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 100)]));
+    let world = World::open(TempDir::new("exact-token-budget"), Some(runner.clone())).await;
+    let id = world.create(&spec).await;
+    let settled = world.run_to_terminal(id).await;
+
+    assert_eq!(runner.calls(), 1, "phase 2 must not exceed the token cap");
+    assert_eq!(settled.status, TaskStatus::OutOfBudget);
+    assert_eq!(settled.budget.max_tokens, 0);
+    assert_eq!(settled.initial_budget.max_tokens, 100);
+    assert_eq!(
+        settled.attempts.last().map(|attempt| attempt.status),
+        Some(PhaseStatus::BudgetExhausted)
+    );
+}
+
 /// A failed phase stops the task with its ledger intact — the input D2b and D4
 /// read.
 #[tokio::test]
@@ -930,11 +1014,10 @@ async fn a_phase_record_round_trips_through_the_checkpoint() {
     );
 }
 
-/// `Value` is used by the record's spec slot; this pins that a checkpoint with
-/// no phases in its spec reads back as empty rather than panicking — the shape
-/// an aborted task can leave behind.
-#[tokio::test]
-async fn an_empty_spec_reads_back_as_empty_not_a_panic() {
+/// A checkpoint without declared phases is malformed, not an empty successful
+/// task. It must be rejected before `settle()` can turn it into `Verified`.
+#[test]
+fn an_empty_spec_is_rejected_instead_of_reading_as_verified() {
     let value = json!({
         "version": TASK_RECORD_VERSION,
         "objective": "empty",
@@ -943,10 +1026,40 @@ async fn an_empty_spec_reads_back_as_empty_not_a_panic() {
         "attempts": [],
         "status": "running",
     });
-    let read = TaskCheckpoint::from_value(&value).expect("reads back");
-    assert!(read.phases().is_empty());
-    assert!(read.checks().is_empty());
-    assert_eq!(read.current_phase(), None);
+    assert!(matches!(
+        TaskCheckpoint::from_value(&value),
+        Err(TaskCheckpointError::MissingField {
+            field: "spec.phases"
+        })
+    ));
+
+    // A present-but-empty list and a partially described phase are refused for
+    // the same reason: "no work" must never become "work verified".
+    let mut empty_list = value.clone();
+    empty_list["spec"] = json!({ "phases": [] });
+    assert!(matches!(
+        TaskCheckpoint::from_value(&empty_list),
+        Err(TaskCheckpointError::EmptyPhases)
+    ));
+    let mut half_phase = value.clone();
+    half_phase["spec"] = json!({ "phases": [{ "name": "only-a-name" }] });
+    assert!(matches!(
+        TaskCheckpoint::from_value(&half_phase),
+        Err(TaskCheckpointError::MalformedField {
+            field: "spec.phases[].instruction"
+        })
+    ));
+
+    // Duplicate names would let one `Ran` entry satisfy two phases.
+    let mut duplicates = value.clone();
+    duplicates["spec"] = json!({ "phases": [
+        { "name": "same", "instruction": "one" },
+        { "name": "same", "instruction": "two" }
+    ] });
+    assert!(matches!(
+        TaskCheckpoint::from_value(&duplicates),
+        Err(TaskCheckpointError::DuplicatePhase { name }) if name == "same"
+    ));
 }
 
 /// The scheduler-facing phase set of a record definition is a single dispatch
@@ -969,6 +1082,153 @@ async fn the_dispatch_handler_is_shared_across_declarations() {
         task_with_runner.definition().phases.len(),
         "installing a runner does not change the phase set"
     );
+    assert!(
+        task.abort_handler().is_some(),
+        "a record definition must install the abort handler that settles a \
+         cancellation instead of faulting"
+    );
+}
+
+/// A cancellation reaches the record as a readable `Aborted` outcome with the
+/// checkpoint preserved, not as a fault that loses the attempt ledger.
+#[tokio::test]
+async fn an_aborted_task_settles_readable_not_faulted() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = World::open(TempDir::new("abort"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+    let gate = runner.pause_before(1);
+    world.scheduler.resume();
+
+    // Wait until phase 1 committed and phase 2 is held inside the runner.
+    let _ = wait_for_state(&world, id, |record| {
+        TaskRecordView::read(record).is_ok_and(|view| view.attempts.len() == 1)
+    })
+    .await;
+    // `abort` waits for the ordinary invocation to end, and the runner is
+    // holding it. Release the hold as soon as the durable mark lands, then
+    // let the abort invocation settle the record.
+    let abort = world.scheduler.abort(id);
+    let release = async {
+        let _ = wait_for_state(&world, id, |record| record.abort_requested).await;
+        gate.notify_one();
+    };
+    let (abort, ()) = tokio::join!(abort, release);
+    abort.expect("abort the task");
+
+    let record = world.wait_terminal(id).await;
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "cancellation must settle Aborted, got {:?}",
+        record.state
+    );
+    let view = TaskRecordView::read(&record).expect("aborted record reads its checkpoint");
+    assert_eq!(
+        view.status,
+        TaskStatus::Running,
+        "the cancelled phase is still owed"
+    );
+    assert_eq!(view.attempts.len(), 1, "phase 1's result survives");
+}
+
+/// An explicit `abort` is a terminal receipt, not a resume point.
+///
+/// `Scheduler::join` (a process stop) writes a running task back `pending`, so
+/// `--task-id` re-dispatches the interrupted phase — that path is
+/// `a_restarted_task_resumes_on_the_debited_budget`. An explicit `abort`
+/// instead settles `Terminal/Aborted`, and terminal records are immutable, so
+/// a reopened store must report that verdict rather than silently running the
+/// owed phase again. Pinning the difference keeps the two cancellation paths
+/// from drifting into one another.
+#[tokio::test]
+async fn an_aborted_task_is_terminal_on_resume_not_redispatched() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = World::open(TempDir::new("abort-resume"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+    let gate = runner.pause_before(1);
+    world.scheduler.resume();
+    let _ = wait_for_state(&world, id, |record| {
+        TaskRecordView::read(record).is_ok_and(|view| view.attempts.len() == 1)
+    })
+    .await;
+    let abort = world.scheduler.abort(id);
+    let release = async {
+        let _ = wait_for_state(&world, id, |record| record.abort_requested).await;
+        gate.notify_one();
+    };
+    let (abort, ()) = tokio::join!(abort, release);
+    abort.expect("abort the task");
+    let _ = world.wait_terminal(id).await;
+
+    // Reopen with a runner that WOULD run both phases if the record were
+    // dispatchable again.
+    let resumed = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = world.reopen_with(resumed.clone()).await;
+    world.scheduler.resume();
+    let record = world.scheduler.wait_for_task(id).await.expect("reopen");
+
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "an aborted task stays Aborted across a reopen, got {:?}",
+        record.state
+    );
+    assert_eq!(
+        resumed.calls(),
+        0,
+        "an aborted task must not re-dispatch a phase on resume"
+    );
+    let view = TaskRecordView::read(&record).expect("the receipt carries its checkpoint");
+    assert_eq!(
+        view.recorded_phases(),
+        vec!["implement"],
+        "the receipt preserves the ledger it settled with"
+    );
+}
+
+/// A task parked at the restart limit must not make a waiter hang.
+///
+/// Nothing dispatches a parked task until `retry_task()` clears its count, so
+/// `wait_for_task` would block forever — the `pir task --task-id` hang on a
+/// store whose task was cut off too many times. It has to return the record and
+/// leave the "cannot run" verdict to `blocked_reason`.
+#[tokio::test]
+async fn a_parked_task_does_not_hang_its_waiter() {
+    let runner = Arc::new(ScriptedRunner::new(vec![(1, 10), (1, 10)]));
+    let world = World::open(TempDir::new("parked-waiter"), Some(runner.clone())).await;
+    let id = world.create(&two_phase_spec()).await;
+
+    // The state five hard kills leave behind: still dispatchable in shape, but
+    // at the restart limit.
+    let mut record = world.record(id).await;
+    record.restarts = Some(5);
+    world
+        .scheduler
+        .session()
+        .set_task(record, Context::background())
+        .await
+        .expect("stage the parked record");
+    world.scheduler.resume();
+
+    let settled = tokio::time::timeout(Duration::from_secs(5), world.scheduler.wait_for_task(id))
+        .await
+        .expect("a parked task must not hang its waiter")
+        .expect("read the parked record");
+
+    assert_eq!(
+        world.scheduler.blocked_reason(&settled),
+        Some(pir_durable::harness::scheduler::BlockedReason::RestartLimit),
+        "the caller learns why the task cannot advance"
+    );
+    assert_eq!(runner.calls(), 0, "a parked task never dispatches a phase");
 }
 
 // ── B4: scheduled continuation ─────────────────────────────────────────────

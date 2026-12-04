@@ -614,6 +614,12 @@ impl SchedulerInner {
 
     /// Waits for a terminal receipt (spec §5.4). Checks and registers on the
     /// line so no terminal publication falls between them.
+    ///
+    /// A task the restart limit has parked never settles on its own: nothing
+    /// will dispatch it until `retry_task()` clears the count, so waiting would
+    /// block the caller forever (the `pir task --task-id` hang). Such a record
+    /// is returned as-is; the caller reads [`TaskScheduler::blocked_reason`] to
+    /// learn why.
     pub(super) async fn wait_for_task(
         self: &Arc<Self>,
         id: TaskId,
@@ -629,23 +635,29 @@ impl SchedulerInner {
                     if state.storage.is_closing() {
                         return Err(StorageError::closed("Session"));
                     }
-                    if inner.with_state(|indexes| indexes.live.contains_key(&id)) {
-                        let sender = slot
+                    let Some(live) = inner.with_state(|indexes| indexes.live.get(&id).cloned())
+                    else {
+                        return Ok(false);
+                    };
+                    // Parked is a terminal-in-effect state for a waiter: the
+                    // record does not advance without an explicit retry.
+                    if inner.parked(&live) {
+                        return Ok(false);
+                    }
+                    let sender = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(sender) = sender {
+                        inner
+                            .task_waiters
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take();
-                        if let Some(sender) = sender {
-                            inner
-                                .task_waiters
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .entry(id)
-                                .or_default()
-                                .push(sender);
-                        }
-                        return Ok(true);
+                            .entry(id)
+                            .or_default()
+                            .push(sender);
                     }
-                    Ok(false)
+                    Ok(true)
                 })
             })
             .await?;

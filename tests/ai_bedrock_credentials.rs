@@ -7,8 +7,38 @@
 //! for one effective environment, must not leak an entry into a request with
 //! different AWS inputs, and must not cache failures.
 
-use pir::ai::api::bedrock::credentials::resolve_credentials;
+use std::collections::BTreeMap;
+
+use pir::ai::api::bedrock::credentials::{
+    resolve_credentials, AwsCredentials, AwsProfileFiles, ResolvedBedrockAuth,
+};
 use pir::ai::types::ProviderEnv;
+
+#[test]
+fn bedrock_credential_debug_redacts_secrets() {
+    let auth = ResolvedBedrockAuth {
+        credentials: AwsCredentials {
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "super-secret".into(),
+            session_token: Some("session-secret".into()),
+            source: "environment".into(),
+        },
+        region: Some("us-east-1".into()),
+    };
+    let debug = format!("{auth:?}");
+    assert!(!debug.contains("super-secret") && !debug.contains("session-secret"));
+    assert!(debug.contains("AKIAEXAMPLE") && debug.contains("us-east-1"));
+
+    let files = AwsProfileFiles {
+        credentials: BTreeMap::from([(
+            "default".into(),
+            BTreeMap::from([("aws_secret_access_key".into(), "sekrit-value".into())]),
+        )]),
+        config: BTreeMap::new(),
+    };
+    let debug = format!("{files:?}");
+    assert!(!debug.contains("sekrit-value"));
+}
 
 /// A request-level environment overlay that shadows every source-selecting
 /// process variable, so the test is independent of the developer machine's

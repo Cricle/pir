@@ -442,24 +442,56 @@ impl FileAuthStorage {
 /// RAII release for the cross-process lock file.
 struct LockGuard {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path)
+            .ok()
+            .is_some_and(|contents| contents == self.token)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
 /// Try to create the lock file exclusively; `None` when it already exists.
+///
+/// The creating process writes its token into the file, which is what makes
+/// [`LockGuard`]'s ownership check meaningful: a guard whose lock was already
+/// taken over (stale removal + a new owner) must not delete the new owner's
+/// file.
 fn try_create_lock(lock_path: &Path) -> std::io::Result<Option<LockGuard>> {
+    use std::io::Write as _;
+
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(lock_path)
     {
-        Ok(_) => Ok(Some(LockGuard {
-            path: lock_path.to_path_buf(),
-        })),
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(token.as_bytes()) {
+                // The create succeeded, so a failed write would leave an
+                // owner-less lock behind: remove it before reporting.
+                drop(file);
+                let _ = std::fs::remove_file(lock_path);
+                return Err(error);
+            }
+            drop(file);
+            Ok(Some(LockGuard {
+                path: lock_path.to_path_buf(),
+                token,
+            }))
+        }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
         Err(error) => Err(error),
     }

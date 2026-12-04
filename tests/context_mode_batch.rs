@@ -102,6 +102,19 @@ impl Harness {
             .clone()
     }
 
+    /// Stop the JS worker this harness started.
+    ///
+    /// The worker is a detached OS thread that parks on its command channel;
+    /// dropping the plugin closes that channel, but the runtime's teardown then
+    /// runs while the process is already exiting. On a loaded Linux runner that
+    /// teardown raced the harness's own exit and nextest reported the test as
+    /// TIMED OUT *after* printing `ok` (the body finished in 0.1s). Awaiting the
+    /// plugin's shutdown inside the test keeps the worker's lifetime inside the
+    /// test instead of the process exit.
+    async fn finish(&self) {
+        let _ = self.plugin.on_shutdown().await;
+    }
+
     async fn run(&self, name: &str, args: Value) -> ToolResult {
         // Every tool call may reach the shared runtime; holding the gate
         // across the call keeps the per-script deadlines honest.
@@ -184,6 +197,7 @@ async fn batch_indexes_each_script_and_returns_sections_from_the_right_label() {
 
     // Every script runs in a fresh module scope on the same lazy runtime.
     assert_eq!(harness.plugin.js_spawn_count(), 1);
+    harness.finish().await;
 }
 
 #[tokio::test]
@@ -261,6 +275,7 @@ async fn batch_sources_are_label_scoped_for_exact_source_filtering() {
         !solo["queries"][0]["results"].as_array().unwrap().is_empty(),
         "a one-script batch uses the base source: {solo}"
     );
+    harness.finish().await;
 }
 
 #[tokio::test]
@@ -295,6 +310,7 @@ async fn default_source_is_stable_batch_hash() {
         .as_array()
         .unwrap()
         .is_empty());
+    harness.finish().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -354,6 +370,7 @@ async fn failing_script_does_not_prevent_the_next_and_is_summarized() {
         "the script after the failure ran and was indexed: {value}"
     );
     assert!(hits.iter().all(|hit| hit["source"] == "failbatch#after"));
+    harness.finish().await;
 }
 
 #[tokio::test]
@@ -389,6 +406,7 @@ async fn each_script_gets_a_fresh_module_scope() {
         1,
         "all scripts share the one lazy runtime"
     );
+    harness.finish().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +478,7 @@ async fn script_and_query_bounds_are_enforced_before_execution() {
         !harness.plugin.has_js_worker(),
         "rejected arguments never start the JS runtime"
     );
+    harness.finish().await;
 }
 
 #[tokio::test]
@@ -505,6 +524,7 @@ async fn timeout_applies_per_script_and_the_batch_continues() {
         "the next script ran after the timeout: {value}"
     );
     assert!(hits.iter().all(|hit| hit["source"] == "timeoutbatch#next"));
+    harness.finish().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +566,7 @@ async fn per_script_output_cap_is_respected_and_bodies_stay_out_of_context() {
         !result.content.contains(&"x".repeat(1_000)),
         "the indexed body is never echoed back"
     );
+    harness.finish().await;
 }
 
 #[tokio::test]
@@ -583,5 +604,30 @@ async fn query_sections_are_snippets_not_full_chunks() {
     assert!(
         !result.content.contains(&"Z".repeat(600)),
         "the full indexed body never enters context"
+    );
+    harness.finish().await;
+}
+
+/// `finish` must leave no JS worker behind.
+///
+/// The worker is a detached OS thread, so nothing joins it at process exit.
+/// When it outlives the test, its teardown races the harness's own: on the
+/// Linux CI runner nextest reported this suite's last test as TIMED OUT after
+/// printing `ok` (the body finished in 0.1s). Stopping it inside the test is
+/// what keeps that race out of the process exit.
+#[tokio::test]
+async fn finish_stops_the_js_worker_before_the_process_exits() {
+    let harness = Harness::new("probe-finish");
+    let result = harness
+        .batch(json!({
+            "scripts": [{ "label": "a", "code": "console.log('probe')" }]
+        }))
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(harness.plugin.has_js_worker(), "the batch started a worker");
+    harness.finish().await;
+    assert!(
+        !harness.plugin.has_js_worker(),
+        "finish must stop the worker before the process exits"
     );
 }

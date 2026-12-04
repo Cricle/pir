@@ -149,6 +149,45 @@ impl Daemon {
         self.events.remove(&id).unwrap_or_default()
     }
 
+    /// Drain frames until `id` produces a `kind` event, keeping every event.
+    ///
+    /// Replaces a fixed `sleep` before sending a follow-up request: the daemon
+    /// registers each request before running it, so the observable "it is in
+    /// flight" signal is that request's first event — poll for it instead of
+    /// betting on a wall-clock window.
+    fn wait_for_event(&mut self, id: u32, kind: &str) -> Vec<u8> {
+        let deadline = Instant::now() + READ_TIMEOUT;
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            match self.frames.recv_timeout(left) {
+                Ok(frame) => match frame.kind {
+                    PING => continue,
+                    EVENT => {
+                        let matched = frame.json["kind"] == json!(kind);
+                        let payload = frame.payload.clone();
+                        self.events
+                            .entry(frame.id)
+                            .or_default()
+                            .push((frame.json, frame.payload));
+                        if frame.id == id && matched {
+                            return payload;
+                        }
+                    }
+                    _ if frame.id == id => {
+                        panic!("request {id} answered before its {kind} event")
+                    }
+                    _ => continue,
+                },
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("no {kind} event for request {id} in 30 s")
+                }
+                Err(RecvTimeoutError::Disconnected) => panic!("daemon stdout ended"),
+            }
+        }
+    }
+
     /// The token used by the sync line (for the shim-style byte helpers).
     fn token() -> &'static str {
         TOKEN
@@ -647,9 +686,8 @@ fn cancels_a_running_exec_with_aborted() {
         json!({ "op": "exec", "command": command, "cwd": tree.root(), "inheritEnv": true }),
         &[],
     );
-    // The daemon registers the request before running it, so a cancel arriving
-    // right after the request is never lost.
-    std::thread::sleep(Duration::from_millis(500));
+    // The daemon registers the request before running it, and both frames
+    // travel the same ordered stdin pipe: the cancel can never overtake it.
     daemon.send(CANCEL, id, json!({}), &[]);
     let frame = daemon.wait_for(id);
     assert_eq!(
@@ -741,7 +779,7 @@ fn pty_is_enotsup_on_windows_and_runs_elsewhere() {
     // POSIX: the running program is the login shell on the new terminal. The
     // `started` event comes first (the client's open() resolves on it), and
     // `ptyWrite` is answered in arrival order by the frame reader.
-    std::thread::sleep(Duration::from_millis(300));
+    daemon.wait_for_event(id, "started");
     let write = daemon.id();
     daemon.send(
         REQUEST,
@@ -1352,8 +1390,9 @@ fn long_requests_are_rejected_past_the_concurrency_cap() {
         }),
         &[],
     );
-    // Let the daemon admit and park on the first request.
-    std::thread::sleep(Duration::from_millis(300));
+    // Admission happens in the read loop, before the worker thread runs, and
+    // both frames arrive over the same ordered stdin: the second request can
+    // never be seen first, so no wait is needed here.
 
     let second = daemon.id();
     daemon.send(
@@ -1410,9 +1449,9 @@ fn pty_input_queue_is_bounded() {
         }),
         &[],
     );
-    // The terminal is registered before its `started` event is queued; give
-    // the request thread a moment, then flood writes the program never reads.
-    std::thread::sleep(Duration::from_millis(300));
+    // The terminal is registered before its `started` event is queued, so that
+    // event is the "ready to write" signal; flood only once it arrives.
+    daemon.wait_for_event(pty_id, "started");
     let payload = vec![b'x'; 16 * 1024];
     let mut saw_eagain = false;
     for _ in 0..256 {

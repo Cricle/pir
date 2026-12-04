@@ -1178,11 +1178,7 @@ impl SchedulerInner {
 
     /// Whether `record` is parked at the restart limit.
     pub(super) fn parked(&self, record: &TaskRecord) -> bool {
-        if record.abort_requested {
-            return false;
-        }
-        self.restart_limit()
-            .is_some_and(|limit| record.restarts.unwrap_or(0) >= i64::from(limit))
+        parked_at_limit(record, self.restart_limit())
     }
 
     /// Whether an abort invocation of a task cut off at the restart limit must
@@ -1636,6 +1632,10 @@ impl SchedulerInner {
 
     /// No live non-background task in the scope (upstream `#idle`).
     pub(super) fn idle(&self, conversation: Option<ConversationId>) -> bool {
+        // The restart limit comes from a host callback, so read it ONCE here
+        // rather than per live task: the walk below runs under the state lock,
+        // and a settings closure has no business being called there N times.
+        let limit = self.restart_limit();
         self.with_state(|state| {
             // A task whose chain is not loaded yet counts as inside unless its
             // walk up decides otherwise.
@@ -1656,7 +1656,16 @@ impl SchedulerInner {
             };
             for start in starts {
                 for item in walk_down(state, Node::Conversation(start), None, false, None) {
-                    if item.live.is_some() && !item.node.background {
+                    if item.node.background {
+                        continue;
+                    }
+                    // A parked task is live but will never advance on its own:
+                    // counting it as work in flight makes every `wait_for_idle`
+                    // hang forever on a store the crash-loop guard tripped.
+                    let Some(live) = item.live else {
+                        continue;
+                    };
+                    if !parked_at_limit(&live, limit) {
                         return false;
                     }
                 }
@@ -2823,6 +2832,18 @@ pub fn progressed(record: &TaskRecord) -> TaskRecord {
     let mut next = record.clone();
     next.restarts = None;
     next
+}
+
+/// Whether `record` sits at `limit` (spec §5.6), given an already-resolved
+/// limit. An abort-marked task is never parked: the abort invocation must run.
+///
+/// Split out from [`SchedulerInner::parked`] so a caller that reads the host
+/// settings once (the idle walk) reaches the same verdict as one that reads
+/// them per record.
+#[must_use]
+fn parked_at_limit(record: &TaskRecord, limit: Option<u32>) -> bool {
+    !record.abort_requested
+        && limit.is_some_and(|limit| record.restarts.unwrap_or(0) >= i64::from(limit))
 }
 
 /// A live owner's durable cancellation intent (spec §5.4).

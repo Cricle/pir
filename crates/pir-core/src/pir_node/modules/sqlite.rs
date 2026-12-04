@@ -80,6 +80,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
@@ -391,6 +392,14 @@ fn open(runtime: &NodeRuntime, payload: &JsonValue, generation: u64) -> NodeResu
     // every `.run/.get/.all/.iterate`; `prepare_cached` is the rusqlite
     // equivalent, but its default capacity (16) is easy to thrash.
     conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+    // A write-fenced database must not gain a second filename through SQL.
+    // SQLite reports both ATTACH/DETACH and `VACUUM INTO` through the
+    // authorizer; denying them at prepare time closes the statement-level
+    // escape that an open-path check alone cannot cover.
+    conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
     if !foreign_keys {
         // node:sqlite enables FK enforcement by default (SQLite's own
         // default is off); better-sqlite3 passes false explicitly.

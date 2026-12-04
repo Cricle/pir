@@ -199,10 +199,10 @@ impl SessionTailPage {
     }
 }
 pub use retention::{
-    format_prune_report, plan_session_prune, prune_session_dir, prune_sessions_root,
-    resolve_all_prune_root, scan_session_files, scan_session_files_with_ignored,
-    session_sidecar_paths, PlannedPrune, PrunePlan, PruneReason, PruneReport, SessionFileInfo,
-    SessionRetentionPolicy,
+    format_prune_report, is_durable_task_store_root, plan_session_prune, prune_session_dir,
+    prune_sessions_root, resolve_all_prune_root, same_path, scan_session_files,
+    scan_session_files_with_notices, session_sidecar_paths, task_pointer_target, PlannedPrune,
+    PrunePlan, PruneReason, PruneReport, SessionFileInfo, SessionRetentionPolicy,
 };
 pub use types::{
     assert_valid_session_id, iso_from_ms, ms_from_iso, new_entry_id, new_session_id,
@@ -2335,7 +2335,7 @@ pub fn write_json_line_for_test<W: std::io::Write>(
 const LOCK_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug)]
-struct SessionWriterLock {
+pub(crate) struct SessionWriterLock {
     path: PathBuf,
     token: String,
     /// When this owner last read the lock file back ([`Self::still_owned`]).
@@ -2354,7 +2354,7 @@ impl SessionWriterLock {
     /// Acquire the lock at `lock_path`. `create_new` makes acquisition
     /// atomic; a live lock yields `None`, a stale one is reclaimed and
     /// retried.
-    fn acquire_at(lock_path: PathBuf) -> Option<Self> {
+    pub(crate) fn acquire_at(lock_path: PathBuf) -> Option<Self> {
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent).ok()?;
         }

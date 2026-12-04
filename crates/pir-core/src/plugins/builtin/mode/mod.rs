@@ -3607,7 +3607,8 @@ fn parse_verification(input: Option<&Value>) -> Option<Verification> {
 pub use pir_builtin_mode::{
     apply_foreman_routing, approval_block_reason, approval_id, approval_summary,
     force_readonly_subagent_tools, force_reviewer_subagent_tools, plan_approval_block_reason,
-    plan_approval_id, plan_summary, scan_subagent_calls, subagent_agents, truncate_chars,
+    plan_approval_id, plan_summary, scan_subagent_calls, size_task, subagent_agents,
+    truncate_chars, PromptShape, TaskInputs, TaskSize,
 };
 
 fn handle_foreman_command(state: &Arc<ModeState>, args: &str) -> CommandOutcome {

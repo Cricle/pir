@@ -5,7 +5,9 @@ Normative reference for `crates/pir-durable/src/`: a **pir-side digest** of upst
 `2ec55d808` (package `1.3.0`) and was re-checked against `38ff99177` for the ported modules. Upstream remains
 authoritative for anything not restated here; §12 lists deliberate Rust differences. This page is **pinned to
 1.4.0 by design** — drift after that point (including the v1.5.2 audit) is tracked in
-[`upstream-drift-status.md`](upstream-drift-status.md), not restated here.
+[`upstream-drift-status.md`](upstream-drift-status.md), not restated here. This is
+separate from the JS durable shim, which ports upstream `packages/durable` at
+1.2.0 (`7d75a0e3e`); re-pinning that shim is deferred.
 
 ```text
 upstream package   pi/packages/durable
@@ -18,6 +20,12 @@ pir module         crates/pir-durable/src/
 harness beside** `agent_loop`/`agent_session`, never the engine under them (see `../RESULTS.md`); do not stack the
 two turn drivers on one conversation.
 
+The `pir task` host keeps the lifecycles separate: the durable Harness stores
+task/checkpoint state in its own conversation/store, while each phase uses a
+bounded `AgentSession` over the task's transcript path. It does not run an
+AgentSession loop inside a durable conversation or make the durable crate
+depend on the engine.
+
 ## Rust quickstart (developer usage)
 
 `pir::durable` is the re-export of the **`pir-durable`** crate. It is on by
@@ -26,8 +34,14 @@ re-exports it as `pub use pir_durable as durable;`, so `use pir::durable::…`
 works exactly as before. A slim embed can drop it with
 `--no-default-features` (without `durable`) and skip its 56k lines; the crate
 itself depends only on `pir-ai-types`/`pir-telemetry`, never on the engine.
-Upstream `@earendil-works/pi-durable` is likewise a library; there is no CLI
-command on either side. A runnable external-crate example is
+Upstream `@earendil-works/pi-durable` is a library. pir adds a Rust CLI host,
+`pir task`, which creates and resumes durable multi-phase records. The host
+applies append system prompts, ambient/custom skills and prompt templates, and
+merged-registry tool selection, and it loads extensions/MCP through the same
+runtime as print mode. The JS extension shim still does not expose a runnable
+`Harness`; ordinary `pir -p` does not auto-create durable tasks, and the full
+chord host, Cloudflare DO, `database`/`node` facades, IndexedDB/FileSystem seam,
+and JS shim re-pin remain deferred. A runnable external-crate example is
 `.play/lanes/lane-sdk-dev/apps/durable-probe/` (JSONL open, root + entries, fork, reopen, torn-line recovery,
 document migration/checkpoint). The in-tree `examples/dev_durable_timers.rs` is the minimal host-timer example
 below (`cargo run --example dev_durable_timers --no-default-features`); `examples/dev_durable_reports.rs`
@@ -397,6 +411,13 @@ not the error).
   cannot truncate while a read-only map is alive; `Arc<Mmap>`+`Cow` shared-prefix snapshots remain proven only as
   prototypes (`session_manager`'s tail-page/`load_entries_from_file_mapped` readers are the
   agent-session-side mmap users, not `durable`).
+
+  A durable store directory is **not** a session directory: it holds `main.jsonl`/`ids.jsonl` (the durable log,
+  not transcripts) and `.task.lock` (the store claim). Session retention therefore refuses a store root outright
+  and never recurses into one, so `pir sessions prune` cannot delete `main.jsonl`, `ids.jsonl` or the transcript
+  `.task-session-path` points at. The pointer value is resolved against the pointer's own directory when relative;
+  a stale/dangling pointer protects only the exact path it names (path-scoped), not every session beside it.
+
 - **SQLite** is implemented (`crates/pir-durable/src/storage/sqlite/`) as a third backend behind the optional `rusqlite`
   driver (compiled with this crate's `sqlite` feature, `crates/pir-durable/src/storage/mod.rs:11-13`); WAL with
   `synchronous = NORMAL` unless `SqliteStorageOptions::fsync` upgrades it to `FULL`

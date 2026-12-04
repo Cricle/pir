@@ -311,8 +311,8 @@ impl Blowfish {
 fn bcrypt_crypt(password: &[u8], salt: &[u8], cost: u32) -> [u8; 24] {
     let mut state = Blowfish::new();
     state.expandstate(salt, password);
-    // `2^cost` key-schedule rounds. cost is validated to <= 31 by the caller;
-    // the shift cannot overflow u32 at that bound.
+    // `2^cost` key-schedule rounds. Cost is capped by the host before this
+    // function is reached, so the shift cannot overflow u32.
     let rounds = 1u32 << cost;
     for _ in 0..rounds {
         state.expand0state(password);
@@ -441,7 +441,7 @@ struct ParsedSalt {
     salt: [u8; BCRYPT_SALT_LEN],
 }
 
-/// Parse `$2[abc y]$NN$<22 chars>`; every failure is the reference wording.
+const MAX_BCRYPT_COST: u32 = 15;
 fn parse_salt(salt: &str) -> Result<ParsedSalt, NodeError> {
     let invalid = || NodeError::new("ERR_INVALID_ARG_VALUE", INVALID_SALT);
     let bytes = salt.as_bytes();
@@ -463,7 +463,7 @@ fn parse_salt(salt: &str) -> Result<ParsedSalt, NodeError> {
         return Err(invalid());
     }
     let cost = (cost_bytes[0] - b'0') as u32 * 10 + (cost_bytes[1] - b'0') as u32;
-    if !(4..=31).contains(&cost) {
+    if !(4..=MAX_BCRYPT_COST).contains(&cost) {
         return Err(invalid());
     }
     let encoded = bytes.get(offset + 3..offset + 25).ok_or_else(invalid)?;
@@ -504,8 +504,8 @@ fn bcrypt_hash(password: &[u8], salt: &str) -> Result<String, NodeError> {
         out.push(parsed.minor);
     }
     out.push('$');
-    // Two digits: `parse_salt` bounds the cost to 4..=31, so this is the same
-    // text as `format!("{:02}", cost)` without the throwaway `String`.
+    // Two digits: `parse_salt` bounds the cost to 4..=MAX_BCRYPT_COST, so this
+    // is the same text as `format!("{:02}", cost)` without the throwaway `String`.
     out.push((b'0' + (parsed.cost / 10) as u8) as char);
     out.push((b'0' + (parsed.cost % 10) as u8) as char);
     out.push('$');
@@ -623,9 +623,8 @@ fn gen_salt_sync(payload: &JsonValue) -> NodeResult {
         .get("rounds")
         .and_then(JsonValue::as_f64)
         .unwrap_or(10.0) as i64;
-    // node-bcrypt clamps instead of rejecting: genSaltSync(40) is cost 31 and
-    // genSaltSync(3) is cost 4.
-    rounds = rounds.clamp(4, 31);
+    // Host safety caps the deliberately expensive KDF at MAX_BCRYPT_COST.
+    rounds = rounds.clamp(4, MAX_BCRYPT_COST as i64);
     let mut entropy = [0u8; BCRYPT_SALT_LEN];
     getrandom::fill(&mut entropy)
         .map_err(|error| NodeError::new("EIO", format!("entropy source failed: {error}")))?;
@@ -636,7 +635,7 @@ fn gen_salt_sync(payload: &JsonValue) -> NodeResult {
     salt.push_str("$2");
     salt.push_str(minor);
     salt.push('$');
-    // Two digits: `rounds` is clamped to 4..=31 above.
+    // Two digits: `rounds` is clamped to 4..=MAX_BCRYPT_COST above.
     salt.push((b'0' + (rounds / 10) as u8) as char);
     salt.push((b'0' + (rounds % 10) as u8) as char);
     salt.push('$');

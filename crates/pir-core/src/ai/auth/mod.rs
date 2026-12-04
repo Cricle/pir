@@ -30,6 +30,7 @@ pub use storage::{
 };
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use crate::ai::error::AiResult;
 use crate::ai::types::{
@@ -413,7 +414,7 @@ pub enum CloudflareAuthKind {
 
 /// A resolved Cloudflare credential (upstream `resolveCloudflareEnv` return
 /// shape).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CloudflareResolvedAuth {
     pub api_key: String,
     /// Provider env carrying the account id (and gateway id for AI Gateway);
@@ -421,6 +422,16 @@ pub struct CloudflareResolvedAuth {
     /// placeholders via [`resolve_cloudflare_base_url`].
     pub env: ProviderEnv,
     pub source: String,
+}
+
+impl fmt::Debug for CloudflareResolvedAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudflareResolvedAuth")
+            .field("api_key", &Some("[REDACTED]"))
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 /// Per-field merge (upstream `resolveValue`): the credential's key carries the

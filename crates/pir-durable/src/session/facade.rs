@@ -1048,11 +1048,12 @@ impl Session {
             )));
         }
         let address_id = resolved.id.clone();
+        let cached = self.cached_document(&address_id).await;
         let result = self
             .commit_with_options(ctx, options, move |tx, state| {
                 Box::pin(async move {
                     let value =
-                        stage_document_edit(tx, state, resolved, definition, None, edit).await?;
+                        stage_document_edit(tx, state, resolved, definition, cached, edit).await?;
                     Ok(value.into_job_value())
                 })
             })

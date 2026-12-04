@@ -338,7 +338,25 @@ fn run_clipboard_command(program: &str, args: &[impl AsRef<std::ffi::OsStr>], te
         let _ = stdin.write_all(text.as_bytes());
         // Dropping stdin closes the pipe so the child sees EOF and exits.
     }
-    child.wait().is_ok_and(|status| status.success())
+    let deadline = Instant::now()
+        + if cfg!(windows) {
+            CLIPBOARD_POWERSHELL_TIMEOUT
+        } else {
+            CLIPBOARD_COMMAND_TIMEOUT
+        };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// The one local clipboard write (native platform clipboard).

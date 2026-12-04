@@ -437,6 +437,31 @@ fn recorded(requests: &Mutex<Vec<RecordedRequest>>) -> Vec<RecordedRequest> {
     requests.lock().unwrap().clone()
 }
 
+/// Wait until `requests` records `count` entries, or fail after `timeout`.
+///
+/// Replaces a fixed sleep sized for the slowest machine: the warm task is
+/// detached, so the only honest signal is its arrival in the recording
+/// provider. The bound still catches a warm that never fires.
+async fn wait_for_requests(
+    requests: &Mutex<Vec<RecordedRequest>>,
+    count: usize,
+    timeout: Duration,
+) -> Vec<RecordedRequest> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let seen = recorded(requests);
+        if seen.len() >= count {
+            return seen;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {count} requests, saw {}: {seen:?}",
+            seen.len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Streaming mode
 // ---------------------------------------------------------------------------
@@ -587,9 +612,9 @@ async fn idle_mode_warms_after_idle_delay() {
     agent.prompt("hi", Arc::new(|_| {})).await.expect("prompt");
     // Nothing warm while the run just settled and the delay has not passed.
     assert_eq!(recorded(&provider.requests).len(), 1);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(recorded(&provider.requests).len(), 2);
-    assert_eq!(recorded(&provider.requests)[1].max_tokens, Some(1));
+    let requests = wait_for_requests(&provider.requests, 2, Duration::from_secs(10)).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].max_tokens, Some(1));
     assert_eq!(usage_kinds(&session_path).len(), 1);
 }
 
@@ -616,10 +641,8 @@ async fn idle_warm_is_cancelled_by_a_new_prompt() {
         .prompt("second", Arc::new(|_| {}))
         .await
         .expect("prompt 2");
-    tokio::time::sleep(Duration::from_millis(700)).await;
-
     // 2 conversational + exactly 1 idle warm (from the second turn).
-    let requests = recorded(&provider.requests);
+    let requests = wait_for_requests(&provider.requests, 3, Duration::from_secs(10)).await;
     assert_eq!(requests.len(), 3, "requests: {requests:?}");
     assert_eq!(requests[2].max_tokens, Some(1));
     // The cancelled warm never ran: no duplicate warm entries.

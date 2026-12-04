@@ -233,7 +233,16 @@ run_row() {
       cargo_args+=("$arg")
     fi
   done
-  if cargo "${cargo_args[@]}" --locked "${test_args[@]}" >"$LOG" 2>&1; then
+  if [ "$after_separator" -eq 1 ]; then
+    if cargo "${cargo_args[@]}" --locked -- "${test_args[@]}" >"$LOG" 2>&1; then
+      echo "OK"
+    else
+      rc=$?
+      echo "FAIL (rc=$rc)"
+      tail -20 "$LOG"
+      FAILED_ROWS+=("$label")
+    fi
+  elif cargo "${cargo_args[@]}" --locked >"$LOG" 2>&1; then
     echo "OK"
   else
     rc=$?

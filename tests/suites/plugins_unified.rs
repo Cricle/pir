@@ -1372,6 +1372,42 @@ fn builtin_paths_partition_filter_and_order() {
 /// Native-first `tool-repair` precedence through the real CLI plan shape
 /// (`order_extension_paths` output → the disabled-builtin filter → the
 /// runtime load list split): with the builtin on the plan the JS
+/// Compiled builtins are base definitions, not extension tools.
+///
+/// `agent_session/build.rs` excludes extension tools by
+/// `source_info.source == "builtin"` so a resumed session does not re-activate
+/// them on top of the recorded loadout. Native builtin plugins used to stamp an
+/// EMPTY source there, so `todo`/`subagent` came back on the second phase of a
+/// durable task — the two largest schemas. This pins the stamp at the one place
+/// every builtin registration passes through.
+#[test]
+fn builtin_tools_carry_the_builtin_source_stamp() {
+    let temp = TempDir::new("builtin-source");
+    let runtime = ExtensionHandle::start_plan_only(test_config_at(&temp.0));
+    runtime.set_path_plan(vec![
+        PathBuf::from("builtin:subagent"),
+        PathBuf::from("builtin:todo"),
+    ]);
+    let host = PluginHost::build(Some(runtime), Vec::new());
+
+    let defs = host.tool_defs();
+    for name in ["subagent", "todo"] {
+        let def = defs
+            .iter()
+            .find(|def| def.name == name)
+            .unwrap_or_else(|| panic!("{name} must register a tool"));
+        assert_eq!(
+            def.source_info.source, "builtin",
+            "builtin {name} must be stamped so a resume does not re-declare it"
+        );
+        assert!(
+            def.source_info.path.starts_with("builtin:"),
+            "the stamp carries the builtin path: {:?}",
+            def.source_info.path
+        );
+    }
+}
+
 /// `pi-tool-repair` package's entry is dropped from the load list; when
 /// `disabledBuiltinExtensions` removes the builtin, the JS copy is allowed
 /// back (the fallback — never both faces off).

@@ -20,6 +20,9 @@ use std::io::Read as _;
 use crate::pir_node::bridge::{payload_bool, payload_text};
 use crate::pir_node::error::{NodeError, NodeResult};
 
+const MAX_PBKDF2_ITERATIONS: u64 = 10_000_000;
+const MAX_SCRYPT_MEMORY: u64 = 256 * 1024 * 1024;
+
 pub fn crypto_op(op: &str, payload: &JsonValue) -> NodeResult {
     match op {
         "hash" => {
@@ -64,7 +67,7 @@ pub fn crypto_op(op: &str, payload: &JsonValue) -> NodeResult {
             if keylen > (1 << 24) {
                 return Err(NodeError::new("EINVAL", "keylen out of range"));
             }
-            if iterations > u32::MAX as u64 {
+            if iterations > MAX_PBKDF2_ITERATIONS {
                 return Err(NodeError::new("EINVAL", "iterations out of range"));
             }
             let mut out = vec![0u8; keylen as usize];
@@ -1069,6 +1072,12 @@ fn crypto_scrypt(payload: &JsonValue) -> NodeResult {
         .get("maxmem")
         .and_then(JsonValue::as_u64)
         .unwrap_or(32 * 1024 * 1024);
+    if maxmem > MAX_SCRYPT_MEMORY {
+        return Err(NodeError::new(
+            "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+            "maxmem exceeds host limit",
+        ));
+    }
     if keylen > (1 << 24) {
         return Err(NodeError::new("EINVAL", "keylen out of range"));
     }
@@ -1078,8 +1087,14 @@ fn crypto_scrypt(payload: &JsonValue) -> NodeResult {
             "Invalid scrypt params",
         ));
     }
-    let memory = 128u128 * (r as u128) * (1u128 << log_n);
-    if memory > u128::from(maxmem) {
+    let memory = 128u128
+        .checked_mul(r as u128)
+        .and_then(|value| value.checked_mul(1u128 << log_n))
+        .and_then(|value| value.checked_add(128u128 * r as u128 * p as u128))
+        .ok_or_else(|| {
+            NodeError::new("ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "Invalid scrypt params")
+        })?;
+    if memory > u128::from(maxmem) || p > 32 || r > 32 {
         return Err(NodeError::new(
             "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
             "Invalid scrypt params",

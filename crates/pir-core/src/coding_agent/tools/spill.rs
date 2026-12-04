@@ -83,10 +83,11 @@ static LAST_SWEEP: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_ORPHAN_SWEEP: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 /// Absolute paths of spill files this process created, each with the OS
-/// identity its handle had **at creation**. The common sweep walks this list
-/// instead of `read_dir(temp_dir())`; entries are pruned as their files
-/// disappear. A crashed process cannot leave an entry here, which is why the
-/// rare directory fallback still exists.
+/// identity its handle had **at creation** and a duplicated handle pinning that
+/// identity. The common sweep walks this list instead of
+/// `read_dir(temp_dir())`; entries are pruned as their files disappear. Pins are
+/// bounded by [`SPILL_MAX_FILES`]. A crashed process cannot leave an entry here,
+/// which is why the rare directory fallback still exists.
 ///
 /// The stored identity is load-bearing rather than a cache: it is the only
 /// record of WHICH file the name referred to. Re-reading the identity from the
@@ -100,6 +101,9 @@ static CREATED_SPILLS: OnceLock<Mutex<Vec<RegisteredSpill>>> = OnceLock::new();
 struct RegisteredSpill {
     path: PathBuf,
     identity: Option<FileIdentity>,
+    // On Unix, keeping the original inode open prevents immediate inode reuse
+    // after unlink, which would otherwise make a replacement compare equal.
+    _pin: std::fs::File,
 }
 
 /// One restricted spill file with a cumulative per-file byte cap.
@@ -190,10 +194,21 @@ fn create_spill_file_at(limit: u64) -> Option<SpillFile> {
         uuid::Uuid::new_v4().simple()
     ));
     let file = platform::create_restricted(&path)?;
+    // Pin the original inode until its registration is swept. Without an open
+    // handle, a Unix filesystem may immediately reuse `(dev, ino)` after
+    // delete-and-recreate and make the replacement inherit this registration.
+    let pin = match file.try_clone() {
+        Ok(pin) => pin,
+        Err(_) => {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    };
     // Capture the identity from the handle that just created the file, not
-    // from the path: a handle is immune to a path swap by construction, so this
-    // is the identity of the file the registration is meant to describe.
-    register_created_spill(&path, crate::file_identity::identity_of(&file));
+    // from the path: a handle is immune to a path swap by construction, so
+    // this is the identity of the file the registration is meant to describe.
+    register_created_spill(&path, crate::file_identity::identity_of(&file), pin);
     Some(SpillFile {
         file,
         path,
@@ -206,14 +221,24 @@ fn created_spills() -> &'static Mutex<Vec<RegisteredSpill>> {
     CREATED_SPILLS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn register_created_spill(path: &Path, identity: Option<FileIdentity>) {
-    let mut spills = created_spills()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    spills.push(RegisteredSpill {
-        path: path.to_path_buf(),
-        identity,
-    });
+fn register_created_spill(path: &Path, identity: Option<FileIdentity>, pin: std::fs::File) {
+    let sweep = {
+        let mut spills = created_spills()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        spills.push(RegisteredSpill {
+            path: path.to_path_buf(),
+            identity,
+            _pin: pin,
+        });
+        spills.len() > SPILL_MAX_FILES
+    };
+    if sweep {
+        // The open identity pins are intentionally bounded by the same cap as
+        // advertised spill files, even when the ordinary sweep throttle is
+        // active during a burst of commands.
+        sweep_owned_spills(SystemTime::now());
+    }
 }
 
 /// Whether `requested` names the SAME file the registration was created for.
@@ -431,10 +456,16 @@ fn sweep_owned_spills(now: SystemTime) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut own = Vec::with_capacity(spills.len());
     spills.retain(|registered| {
-        let Ok(metadata) = std::fs::metadata(&registered.path) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&registered.path) else {
             return false;
         };
-        if !metadata.is_file() {
+        if !metadata.file_type().is_file() {
+            return false;
+        }
+        let Some(identity) = registered.identity else {
+            return false;
+        };
+        if crate::file_identity::identity_at(&registered.path) != Some(identity) {
             return false;
         }
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -449,8 +480,13 @@ fn sweep_owned_spills(now: SystemTime) {
         true
     });
     for path in excess_spills(own) {
-        let _ = std::fs::remove_file(&path);
         if let Some(position) = spills.iter().position(|registered| registered.path == path) {
+            let same_file = spills[position]
+                .identity
+                .is_some_and(|identity| crate::file_identity::identity_at(&path) == Some(identity));
+            if same_file {
+                let _ = std::fs::remove_file(&path);
+            }
             spills.swap_remove(position);
         }
     }

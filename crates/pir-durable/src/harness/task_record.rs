@@ -106,9 +106,45 @@ impl TaskSpec {
                 instruction: phase.instruction.clone(),
             });
         }
+        if let Some(phase) = self
+            .phases
+            .iter()
+            .find(|phase| phase.instruction.trim().is_empty())
+        {
+            return Err(TaskSpecError::EmptyPhaseInstruction {
+                name: phase.name.clone(),
+            });
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(phase) = self
+            .phases
+            .iter()
+            .find(|phase| !names.insert(phase.name.as_str()))
+        {
+            return Err(TaskSpecError::DuplicatePhaseName {
+                name: phase.name.clone(),
+            });
+        }
+        if let Some(check) = self
+            .checks
+            .iter()
+            .find(|check| check.command.trim().is_empty())
+        {
+            return Err(TaskSpecError::EmptyCheckCommand {
+                cwd: check.cwd.clone(),
+            });
+        }
+        if self.budget.max_turns == 0 {
+            return Err(TaskSpecError::ZeroTurnBudget);
+        }
         if self.phases.len() > TASK_RECORD_MAX_PHASES {
             return Err(TaskSpecError::TooManyPhases {
                 count: self.phases.len(),
+            });
+        }
+        if self.checks.len() > TASK_RECORD_MAX_CHECKS {
+            return Err(TaskSpecError::TooManyChecks {
+                count: self.checks.len(),
             });
         }
         Ok(())
@@ -121,6 +157,12 @@ impl TaskSpec {
 /// record, so an unbounded list would let one task bloat every commit that
 /// touches it. 64 is far above any real plan and far below a problem.
 pub const TASK_RECORD_MAX_PHASES: usize = 64;
+
+/// A cap on declared checks, for the reason [`TASK_RECORD_MAX_PHASES`] gives:
+/// the whole check list is serialized into the same durable checkpoint on every
+/// commit. Checks run sequentially and fail-fast, so a real task declares a
+/// handful; 64 matches the phase cap and bounds the record either way.
+pub const TASK_RECORD_MAX_CHECKS: usize = 64;
 
 /// One phase: a name the scheduler dispatches on, and the instruction the
 /// host hands the agent loop.
@@ -175,10 +217,14 @@ impl TaskBudget {
         self.max_tokens > 0
     }
 
-    /// Whether anything is left to spend.
+    /// Whether the turn budget is exhausted.
+    ///
+    /// A zero token value is ambiguous here: it means either no token cap or a
+    /// fully spent cap. [`TaskCheckpoint::budget_is_exhausted`] combines the
+    /// remaining amount with the declared cap stored in the checkpoint.
     #[must_use]
     pub fn is_exhausted(&self) -> bool {
-        self.max_turns == 0 || (self.has_token_cap() && self.max_tokens == 0)
+        self.max_turns == 0
     }
 
     /// Subtract one phase's spend.
@@ -241,8 +287,30 @@ pub enum TaskSpecError {
         /// The offending phase's instruction, for the error message.
         instruction: String,
     },
+    /// A phase instruction is blank.
+    EmptyPhaseInstruction {
+        /// The phase name whose instruction was empty.
+        name: String,
+    },
+    /// A declared check command is blank and would otherwise trivially succeed.
+    EmptyCheckCommand {
+        /// The check's working directory, for diagnostics.
+        cwd: String,
+    },
+    /// Explicit zero turns cannot execute a phase; use `u64::MAX` for unlimited.
+    ZeroTurnBudget,
+    /// A phase name occurs more than once, so the ledger cannot distinguish it.
+    DuplicatePhaseName {
+        /// The duplicated scheduler-visible name.
+        name: String,
+    },
     /// More phases than [`TASK_RECORD_MAX_PHASES`].
     TooManyPhases {
+        /// How many were declared.
+        count: usize,
+    },
+    /// More checks than [`TASK_RECORD_MAX_CHECKS`].
+    TooManyChecks {
         /// How many were declared.
         count: usize,
     },
@@ -256,9 +324,23 @@ impl std::fmt::Display for TaskSpecError {
                 f,
                 "a task phase needs a non-empty name (instruction: {instruction:?})"
             ),
+            Self::EmptyPhaseInstruction { name } => {
+                write!(f, "task phase {name:?} needs a non-empty instruction")
+            }
+            Self::EmptyCheckCommand { cwd } => {
+                write!(f, "a declared check command cannot be empty (cwd {cwd:?})")
+            }
+            Self::ZeroTurnBudget => write!(f, "a task turn budget must be positive"),
+            Self::DuplicatePhaseName { name } => {
+                write!(f, "a task repeats phase name {name:?}")
+            }
             Self::TooManyPhases { count } => write!(
                 f,
                 "a task declares {count} phases; the limit is {TASK_RECORD_MAX_PHASES}"
+            ),
+            Self::TooManyChecks { count } => write!(
+                f,
+                "a task declares {count} checks; the limit is {TASK_RECORD_MAX_CHECKS}"
             ),
         }
     }
@@ -295,6 +377,13 @@ pub enum PhaseStatus {
     BudgetExhausted,
     /// The phase's engine call failed.
     Failed,
+    /// The operator (or its host) cancelled the phase before it finished.
+    ///
+    /// Deliberately distinct from [`PhaseStatus::Failed`]: a cancellation is
+    /// neither a task fault nor a provider failure, and the phase it interrupted
+    /// is still owed. A cancelled attempt does not satisfy its phase, so the
+    /// checkpoint stays [`TaskStatus::Running`] and the task can be resumed.
+    Cancelled,
 }
 
 impl PhaseStatus {
@@ -306,6 +395,7 @@ impl PhaseStatus {
             Self::CheckFailed => "check_failed",
             Self::BudgetExhausted => "budget_exhausted",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -317,6 +407,7 @@ impl PhaseStatus {
             "check_failed" => Self::CheckFailed,
             "budget_exhausted" => Self::BudgetExhausted,
             "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
@@ -375,15 +466,16 @@ impl TaskStatus {
 ///
 /// This is the whole record's mutable half: objective, remaining budget, the
 /// attempt ledger, the lane name (as data), and the status. `input` keeps the
-/// declared [`TaskSpec`] so a resumed task can still dispatch a phase it has
-/// not reached.
+/// declared [`TaskSpec`] (including the original budget) so a resumed task can
+/// still dispatch a phase it has not reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskCheckpoint {
     /// The shape version this checkpoint was written at.
     pub version: i64,
     /// The task's objective, copied from the spec.
     pub objective: String,
-    /// The declared phases and checks, so a resume can dispatch them.
+    /// The declared phases, checks, and initial budget, so a resume can
+    /// dispatch its remaining work and retain the cap sentinels.
     pub spec: Value,
     /// What is LEFT of the task budget — never the original total. A restart
     /// that restored the total would hand back budget already spent (B2).
@@ -417,6 +509,10 @@ impl TaskCheckpoint {
                     .iter()
                     .map(|check| json!({ "command": check.command, "cwd": check.cwd }))
                     .collect::<Vec<_>>(),
+                "initialBudget": {
+                    "maxTurns": spec.budget.max_turns,
+                    "maxTokens": spec.budget.max_tokens,
+                },
             }),
             budget: spec.budget,
             attempts: Vec::new(),
@@ -430,9 +526,13 @@ impl TaskCheckpoint {
     /// phase has a result.
     #[must_use]
     pub fn current_phase(&self) -> Option<TaskPhase> {
+        // Only a completed attempt settles its phase. A cancelled attempt
+        // leaves the phase owed, so a cancel followed by a resume re-dispatches
+        // exactly the phase that was interrupted instead of skipping it.
         let done: std::collections::BTreeSet<&str> = self
             .attempts
             .iter()
+            .filter(|attempt| attempt.status != PhaseStatus::Cancelled)
             .map(|attempt| attempt.phase.as_str())
             .collect();
         self.phases()
@@ -441,43 +541,163 @@ impl TaskCheckpoint {
     }
 
     /// Every declared phase, read back from the spec.
+    ///
+    /// Lenient on purpose: this is the reading shape callers iterate, and a
+    /// checkpoint that reached here has already passed
+    /// [`TaskCheckpoint::from_value`]'s strict validation. Reading a malformed
+    /// entry silently as "absent" is this method's old bug; the refusal now
+    /// happens at the only place a checkpoint is *admitted*, and
+    /// [`TaskCheckpoint::try_phases`] exposes the strict form for callers that
+    /// hold a `spec` value directly.
     #[must_use]
     pub fn phases(&self) -> Vec<TaskPhase> {
-        self.spec
-            .get("phases")
-            .and_then(Value::as_array)
-            .map(|phases| {
-                phases
-                    .iter()
-                    .filter_map(|phase| {
-                        Some(TaskPhase {
-                            name: phase.get("name")?.as_str()?.to_owned(),
-                            instruction: phase.get("instruction")?.as_str()?.to_owned(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        Self::phases_from(&self.spec).unwrap_or_default()
     }
 
-    /// Every declared check, read back from the spec.
+    /// Every declared check, read back from the spec (see [`Self::phases`]).
     #[must_use]
     pub fn checks(&self) -> Vec<CheckSpec> {
-        self.spec
-            .get("checks")
-            .and_then(Value::as_array)
-            .map(|checks| {
-                checks
-                    .iter()
-                    .filter_map(|check| {
-                        Some(CheckSpec {
-                            command: check.get("command")?.as_str()?.to_owned(),
-                            cwd: check.get("cwd")?.as_str()?.to_owned(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        Self::checks_from(&self.spec).unwrap_or_default()
+    }
+
+    /// Strictly read the phases out of a spec value.
+    ///
+    /// Unlike [`Self::phases`], every malformation is an error rather than an
+    /// empty or truncated list: an absent `phases`, a non-array, an empty array,
+    /// or an entry missing `name`/`instruction` (or carrying the wrong type) is
+    /// refused. An empty phase list is the dangerous case — a task with no
+    /// phases has no work to do and would otherwise settle `verified`.
+    pub fn try_phases(spec: &Value) -> Result<Vec<TaskPhase>, TaskCheckpointError> {
+        Self::phases_from(spec)
+    }
+
+    /// Strictly read the checks out of a spec value.
+    ///
+    /// For this one the half-applied shape is what matters: a check the model
+    /// cannot read is a check nobody runs, so an entry missing `command`/`cwd`
+    /// is refused instead of being dropped.
+    pub fn try_checks(spec: &Value) -> Result<Vec<CheckSpec>, TaskCheckpointError> {
+        Self::checks_from(spec)
+    }
+
+    fn phases_from(spec: &Value) -> Result<Vec<TaskPhase>, TaskCheckpointError> {
+        let phases = spec
+            .get("phases")
+            .ok_or(TaskCheckpointError::MissingField {
+                field: "spec.phases",
+            })?
+            .as_array()
+            .ok_or(TaskCheckpointError::MalformedField {
+                field: "spec.phases",
+            })?;
+        if phases.is_empty() {
+            return Err(TaskCheckpointError::EmptyPhases);
+        }
+        let mut out = Vec::with_capacity(phases.len());
+        let mut names = std::collections::BTreeSet::new();
+        for phase in phases {
+            let name = phase
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or(TaskCheckpointError::MalformedField {
+                    field: "spec.phases[].name",
+                })?
+                .to_owned();
+            if !names.insert(name.clone()) {
+                return Err(TaskCheckpointError::DuplicatePhase { name });
+            }
+            let instruction = phase
+                .get("instruction")
+                .and_then(Value::as_str)
+                .ok_or(TaskCheckpointError::MalformedField {
+                    field: "spec.phases[].instruction",
+                })?
+                .to_owned();
+            out.push(TaskPhase { name, instruction });
+        }
+        Ok(out)
+    }
+
+    fn checks_from(spec: &Value) -> Result<Vec<CheckSpec>, TaskCheckpointError> {
+        // Checks are optional by construction (`TaskSpec::new` starts empty),
+        // so an absent slot still means "none declared"; a present slot must be
+        // a well-formed array of strings, however.
+        let Some(checks) = spec.get("checks") else {
+            return Ok(Vec::new());
+        };
+        let checks = checks
+            .as_array()
+            .ok_or(TaskCheckpointError::MalformedField {
+                field: "spec.checks",
+            })?;
+        let mut out = Vec::with_capacity(checks.len());
+        for check in checks {
+            let command = check
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or(TaskCheckpointError::MalformedField {
+                    field: "spec.checks[].command",
+                })?
+                .to_owned();
+            let cwd = check
+                .get("cwd")
+                .and_then(Value::as_str)
+                .ok_or(TaskCheckpointError::MalformedField {
+                    field: "spec.checks[].cwd",
+                })?
+                .to_owned();
+            out.push(CheckSpec { command, cwd });
+        }
+        Ok(out)
+    }
+
+    /// Whether the remaining task budget is exhausted, using the original
+    /// token cap because zero remaining tokens is otherwise indistinguishable
+    /// from an uncapped task.
+    #[must_use]
+    pub fn budget_is_exhausted(&self) -> bool {
+        self.budget_is_exhausted_with(self.budget)
+    }
+
+    fn initial_budget(&self) -> TaskBudget {
+        let Some(budget) = self.spec.get("initialBudget") else {
+            // Legacy v1 checkpoints did not retain the original cap. The turn
+            // debit was reversible while a task was running: remaining turns
+            // plus recorded turns recovers the uncapped `u64::MAX` sentinel.
+            let spent = self.attempts.iter().fold(
+                TaskBudget {
+                    max_turns: 0,
+                    max_tokens: 0,
+                },
+                |spent, attempt| TaskBudget {
+                    max_turns: spent.max_turns.saturating_add(attempt.turns),
+                    max_tokens: spent.max_tokens.saturating_add(attempt.tokens),
+                },
+            );
+            return TaskBudget {
+                max_turns: self.budget.max_turns.saturating_add(spent.max_turns),
+                max_tokens: if self.budget.has_token_cap() {
+                    self.budget.max_tokens.saturating_add(spent.max_tokens)
+                } else {
+                    0
+                },
+            };
+        };
+        TaskBudget {
+            max_turns: budget
+                .get("maxTurns")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.budget.max_turns),
+            max_tokens: budget
+                .get("maxTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.budget.max_tokens),
+        }
+    }
+
+    fn budget_is_exhausted_with(&self, remaining: TaskBudget) -> bool {
+        remaining.max_turns == 0
+            || (self.initial_budget().has_token_cap() && remaining.max_tokens == 0)
     }
 
     /// Record one phase result and debit the budget by what it spent.
@@ -497,10 +717,17 @@ impl TaskCheckpoint {
             tokens: record.tokens,
         };
         let mut next = self.clone();
+        let initial_budget = self.initial_budget();
         next.budget = self.budget.debit(spent);
+        if initial_budget.max_turns == u64::MAX {
+            // Preserve the no-cap sentinel so every phase continues to use the
+            // host's configured per-phase default rather than a huge leftover.
+            next.budget.max_turns = u64::MAX;
+        }
         next.status = status_after(self, &record, next.budget);
+        let record_was_budget_marker = record.status == PhaseStatus::BudgetExhausted;
         next.attempts.push(record);
-        if next.status == TaskStatus::OutOfBudget {
+        if next.status == TaskStatus::OutOfBudget && !record_was_budget_marker {
             if let Some(blocked) = next.current_phase() {
                 next.attempts.push(PhaseRecord {
                     phase: blocked.name,
@@ -515,18 +742,57 @@ impl TaskCheckpoint {
 
     /// The status this checkpoint would settle to once its phases and checks
     /// are accounted for.
+    ///
+    /// A record with no declared phases never settles `verified`: "no work to
+    /// do" is not "work verified". That state is unreachable through
+    /// [`TaskCheckpoint::from_value`] (which refuses [`TaskCheckpointError::EmptyPhases`]),
+    /// but the guard keeps a directly built checkpoint from claiming success.
+    ///
+    /// A record that recorded [`TaskStatus::OutOfBudget`] reserved one more
+    /// attempt: the next phase is dispatched so it can be refused as a budget
+    /// marker, and the record's own status decides here. [`Self::record_phase`]
+    /// then re-commits the marker and applies [`Self::budget_settle`].
     #[must_use]
     pub fn settle(&self) -> TaskStatus {
         if self.status.is_terminal() {
             return self.status;
         }
-        if self.current_phase().is_none() {
-            // Every phase has a result; the task's own status carried the
-            // check verdict forward as it went.
-            TaskStatus::Verified
-        } else {
-            TaskStatus::Running
+        if self.phases().is_empty() {
+            return TaskStatus::Failed;
         }
+        if self.current_phase().is_some() {
+            return TaskStatus::Running;
+        }
+        // Every declared phase has a result. A spent task budget is the
+        // strongest final verdict: the old rule trusted the stored status,
+        // which a resumed task could not rely on without dispatching a phase
+        // just to hear the refusal.
+        self.budget_settle()
+    }
+
+    /// The status a fully recorded checkpoint settles to: `OutOfBudget` when the
+    /// task budget is spent and phases were refused, otherwise `Verified`.
+    fn budget_settle(&self) -> TaskStatus {
+        if self.budget_is_exhausted() {
+            TaskStatus::OutOfBudget
+        } else {
+            TaskStatus::Verified
+        }
+    }
+
+    /// The same checkpoint with `status`, for a terminal commit that must still
+    /// be a complete checkpoint.
+    ///
+    /// A settled record is committed as its full [`TaskCheckpoint::to_value`],
+    /// never a bare `{"status": ...}` receipt: a reader (and
+    /// [`TaskRecordView::read`] in particular) reads the same shape from a
+    /// settled task as from a live one, so the ledger is not stranded behind a
+    /// second format.
+    #[must_use]
+    pub fn with_status(&self, status: TaskStatus) -> Self {
+        let mut next = self.clone();
+        next.status = status;
+        next
     }
 
     /// Serialize for the scheduler checkpoint slot.
@@ -590,6 +856,13 @@ impl TaskCheckpoint {
             .get("spec")
             .cloned()
             .ok_or(TaskCheckpointError::MissingField { field: "spec" })?;
+        // Validate the spec here, at the one place a checkpoint is admitted, so
+        // no downstream reader ever has to guess whether a missing phase is
+        // "empty" or "corrupt". Without this an empty/malformed `spec.phases`
+        // made `current_phase()` return `None`, and `settle()` read that as
+        // "every phase done" -> a task that never ran settling `verified`.
+        let _ = Self::phases_from(&spec)?;
+        let _ = Self::checks_from(&spec)?;
         let budget = value
             .get("budget")
             .ok_or(TaskCheckpointError::MissingField { field: "budget" })?;
@@ -671,6 +944,11 @@ fn status_after(
         PhaseStatus::Failed => TaskStatus::Failed,
         PhaseStatus::CheckFailed => TaskStatus::Unverified,
         PhaseStatus::BudgetExhausted => TaskStatus::OutOfBudget,
+        // A cancellation is not a verdict on the work: the phase is still
+        // owed, so the task stays in flight and can be resumed. Recording it
+        // as `Failed` (the old path) made a user's stop look like a provider
+        // fault and blocked the resume that is the whole point of stopping.
+        PhaseStatus::Cancelled => TaskStatus::Running,
         PhaseStatus::Ran => {
             let done = before
                 .attempts
@@ -680,7 +958,7 @@ fn status_after(
                 .count();
             if done >= before.phases().len() {
                 TaskStatus::Verified
-            } else if after_budget.is_exhausted() {
+            } else if before.budget_is_exhausted_with(after_budget) {
                 // Ran, phases remain, and nothing is left to spend.
                 TaskStatus::OutOfBudget
             } else {
@@ -703,6 +981,18 @@ pub enum TaskCheckpointError {
         /// The unrecognized spelling.
         status: String,
     },
+    /// A field was present but had the wrong shape (not an array, not a string).
+    MalformedField {
+        /// The field's JSON path.
+        field: &'static str,
+    },
+    /// The spec declared no phases, so a checkpoint of it cannot advance.
+    EmptyPhases,
+    /// The spec repeats a phase name, so its ledger cannot distinguish them.
+    DuplicatePhase {
+        /// The repeated phase name.
+        name: String,
+    },
     /// The checkpoint was written by a newer build.
     UnsupportedVersion {
         /// The version found on disk.
@@ -715,6 +1005,11 @@ pub enum TaskCheckpointError {
     NoCheckpoint {
         /// The settled outcome, e.g. `"aborted"`.
         outcome: &'static str,
+    },
+    /// A task settled `faulted`, and the fault carries the reason.
+    TaskFaulted {
+        /// The fault message recorded on the outcome.
+        message: String,
     },
 }
 
@@ -736,6 +1031,15 @@ impl std::fmt::Display for TaskCheckpointError {
             Self::UnknownStatus { status } => {
                 write!(f, "task checkpoint has an unknown status {status:?}")
             }
+            Self::MalformedField { field } => {
+                write!(f, "task checkpoint has a malformed {field}")
+            }
+            Self::EmptyPhases => {
+                write!(f, "task checkpoint declares no phases")
+            }
+            Self::DuplicatePhase { name } => {
+                write!(f, "task checkpoint repeats phase {name:?}")
+            }
             Self::UnsupportedVersion { found, supported } => write!(
                 f,
                 "task checkpoint version {found} is newer than this build's {supported}"
@@ -744,6 +1048,9 @@ impl std::fmt::Display for TaskCheckpointError {
                 f,
                 "task settled as {outcome} without reaching its phases, so it has no checkpoint"
             ),
+            Self::TaskFaulted { message } => {
+                write!(f, "task settled faulted: {message}")
+            }
         }
     }
 }
@@ -799,6 +1106,35 @@ impl PhaseOutcome {
         }
     }
 
+    /// An outcome for a phase the user cancelled before it finished.
+    ///
+    /// Kept separate from [`Self::failed`] so a stop the user asked for is not
+    /// reported as a provider fault, and so the record stays resumable: a
+    /// cancelled attempt does not settle its phase.
+    pub fn cancelled(turns: u64, tokens: u64) -> Self {
+        Self {
+            status: PhaseStatus::Cancelled,
+            turns,
+            tokens,
+            note: None,
+            pause_until: None,
+        }
+    }
+
+    /// An outcome for a phase the task budget stopped before it could finish.
+    ///
+    /// Distinct from [`Self::failed`] so a spent task budget maps to
+    /// [`TaskStatus::OutOfBudget`] rather than an ordinary failure.
+    pub fn budget_exhausted(turns: u64, tokens: u64, note: impl Into<String>) -> Self {
+        Self {
+            status: PhaseStatus::BudgetExhausted,
+            turns,
+            tokens,
+            note: Some(note.into()),
+            pause_until: None,
+        }
+    }
+
     /// Have the task continue **at** `until` instead of immediately.
     ///
     /// The instant is absolute on the host's clock (the same one
@@ -825,6 +1161,7 @@ pub trait PhaseRunner: Send + Sync {
     fn run_phase<'a>(
         &'a self,
         phase: &'a TaskPhase,
+        objective: &'a str,
         budget: &'a TaskBudget,
         checks: &'a [CheckSpec],
         context: Context,
@@ -867,11 +1204,43 @@ pub fn task_record_task(
     // The phase set is fixed: the record's dispatch handler answers for any
     // phase in the checkpoint. Registering the spec's own names would need the
     // spec at definition time, which the harness opens once.
-    let mut builder = builder;
+    let mut builder = builder.abort(record_abort_handler());
     for phase in RECORD_PHASES {
         builder = builder.phase(*phase, record_phase_handler(runner.clone()));
     }
     builder.build().map_err(|_| TaskSpecError::NoPhases)
+}
+
+/// Settle a durable abort mark as a readable cancellation outcome. Abort
+/// handlers run outside the phase invocation's commit gate, so a phase that
+/// races with cancellation cannot poison the record as a fault.
+fn record_abort_handler() -> PhaseHandler {
+    phase_handler(
+        |task: &RunningTask, runtime: &TaskRuntime, context: Context| {
+            let checkpoint = TaskCheckpoint::from_value(&task.checkpoint).ok();
+            let reason = task.abort_reason.clone();
+            let runtime = runtime.clone();
+            Box::pin(async move {
+                let result = runtime
+                    .commit(
+                        move |_tx, _running| {
+                            let result = checkpoint.as_ref().map(TaskCheckpoint::to_value);
+                            let reason = reason.clone();
+                            Box::pin(async move {
+                                Ok(Some(NextTaskState::Terminal {
+                                    outcome: TaskOutcome::Aborted { reason, result },
+                                }))
+                            })
+                        },
+                        context,
+                    )
+                    .await;
+                if let Err(error) = result {
+                    let _ = runtime.report(format!("task abort commit failed: {error}"));
+                }
+            })
+        },
+    )
 }
 
 /// The phase names a record definition registers: just [`DISPATCH_PHASE`].
@@ -890,15 +1259,26 @@ fn record_phase_handler(runner: Option<std::sync::Arc<dyn PhaseRunner>>) -> Phas
                     Err(error) => {
                         let _ =
                             runtime.report(format!("task record checkpoint unreadable: {error}"));
-                        commit_terminal(&runtime, TaskStatus::Failed, context).await;
+                        // The checkpoint could not be read at all, so there is no
+                        // ledger to commit. Settle `faulted` with the reason as
+                        // the outcome error, so a `TaskRecordView::read` of the
+                        // settled record reports WHY instead of "no checkpoint":
+                        // an unreadable record is a fault, and a fault must say
+                        // what happened.
+                        commit_faulted(
+                            &runtime,
+                            format!("task record checkpoint unreadable: {error}"),
+                            context,
+                        )
+                        .await;
                         return;
                     }
                 };
                 let Some(phase) = checkpoint.current_phase() else {
-                    commit_terminal(&runtime, checkpoint.status, context).await;
+                    commit_terminal(&runtime, &checkpoint, context).await;
                     return;
                 };
-                if checkpoint.budget.is_exhausted() {
+                if checkpoint.budget_is_exhausted() {
                     let next = checkpoint.record_phase(PhaseRecord {
                         phase: phase.name.clone(),
                         status: PhaseStatus::BudgetExhausted,
@@ -921,9 +1301,26 @@ fn record_phase_handler(runner: Option<std::sync::Arc<dyn PhaseRunner>>) -> Phas
                     commit_checkpoint(&runtime, &next, context).await;
                     return;
                 };
-                let checks = checkpoint.checks();
+                // A declared check is task acceptance, not a per-phase gate:
+                // run it only after the final declared phase. Earlier phases
+                // must be able to implement the work that the check observes.
+                let is_final_phase = checkpoint
+                    .phases()
+                    .last()
+                    .is_some_and(|candidate| candidate.name == phase.name);
+                let checks = if is_final_phase {
+                    checkpoint.checks()
+                } else {
+                    Vec::new()
+                };
                 let outcome = match runner
-                    .run_phase(&phase, &checkpoint.budget, &checks, context.clone())
+                    .run_phase(
+                        &phase,
+                        &checkpoint.objective,
+                        &checkpoint.budget,
+                        &checks,
+                        context.clone(),
+                    )
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -940,12 +1337,14 @@ fn record_phase_handler(runner: Option<std::sync::Arc<dyn PhaseRunner>>) -> Phas
                 });
                 // B4: a phase may ask to continue later instead of now. The
                 // phase's spend is already in `next`, so the pause does not
-                // refund it and the next phase sees what is left.
+                // refund it and the next phase sees what is left. A cancelled
+                // attempt never pauses: the task is being stopped, not deferred.
                 match outcome.pause_until {
-                    // A terminal record has nothing left to wake for. Sleeping
-                    // it would park a finished task until the timer fired, so
-                    // the pause is ignored exactly where it cannot matter.
-                    Some(until) if !next.settle().is_terminal() => {
+                    Some(until)
+                        if outcome.status != PhaseStatus::Cancelled
+                            && !next.settle().is_terminal()
+                            && !next.budget_is_exhausted() =>
+                    {
                         commit_checkpoint_sleeping(&runtime, &next, until, context).await;
                     }
                     _ => commit_checkpoint(&runtime, &next, context).await,
@@ -1001,9 +1400,12 @@ async fn commit_checkpoint(runtime: &TaskRuntime, checkpoint: &TaskCheckpoint, c
             move |_tx, _running| {
                 Box::pin(async move {
                     if settle.is_terminal() {
+                        // Commit the COMPLETE checkpoint, carrying the settled
+                        // status, not a bare receipt: a reader must see the same
+                        // ledger shape from a finished task as from a live one.
                         Ok(Some(NextTaskState::Terminal {
                             outcome: TaskOutcome::Completed {
-                                result: next.to_value(),
+                                result: next.with_status(settle).to_value(),
                             },
                         }))
                     } else {
@@ -1021,15 +1423,30 @@ async fn commit_checkpoint(runtime: &TaskRuntime, checkpoint: &TaskCheckpoint, c
     }
 }
 
-/// Commit the terminal status without advancing: the record is done.
-async fn commit_terminal(runtime: &TaskRuntime, status: TaskStatus, context: Context) {
+/// Settle a record that has no phase left to dispatch.
+///
+/// The status is [`TaskCheckpoint::settle`]'s verdict, not the raw field: a
+/// record whose phases are all recorded but whose stored status never advanced
+/// (a malformed write) settles `verified`, and one with no declared phases
+/// settles `failed` rather than claiming a success it never earned. Because the
+/// checkpoint is complete, `TaskRecordView::read` can read it back like any
+/// other settled record.
+async fn commit_terminal(runtime: &TaskRuntime, checkpoint: &TaskCheckpoint, context: Context) {
+    let settle = checkpoint.settle();
+    let report = format!(
+        "task record: <all phases recorded> -> {} ({:?})",
+        settle.as_str(),
+        checkpoint.budget
+    );
+    let final_checkpoint = checkpoint.with_status(settle);
     let result = runtime
         .commit(
             move |_tx, _running| {
+                let final_checkpoint = final_checkpoint.clone();
                 Box::pin(async move {
                     Ok(Some(NextTaskState::Terminal {
                         outcome: TaskOutcome::Completed {
-                            result: json!({ "status": status.as_str() }),
+                            result: final_checkpoint.to_value(),
                         },
                     }))
                 })
@@ -1038,7 +1455,38 @@ async fn commit_terminal(runtime: &TaskRuntime, status: TaskStatus, context: Con
         )
         .await;
     if let Err(error) = result {
-        let _ = runtime.report(format!("task record terminal commit failed: {error}"));
+        let _ = runtime.report(format!("{report}; terminal commit failed: {error}"));
+    }
+}
+
+/// Settle a record as `faulted` because its own state could not be read.
+///
+/// A fault is a settlement that says what went wrong; profiling it as a
+/// `Completed` receipt of `"failed"` (the old shape) hid the reason and made the
+/// record unreadable. The message rides the outcome's error, so a host that
+/// only sees the durable record still learns why.
+async fn commit_faulted(runtime: &TaskRuntime, message: String, context: Context) {
+    let report = message.clone();
+    let result = runtime
+        .commit(
+            move |_tx, _running| {
+                let message = message.clone();
+                Box::pin(async move {
+                    Ok(Some(NextTaskState::Terminal {
+                        outcome: TaskOutcome::Faulted {
+                            error: crate::types::TaskOutcomeError {
+                                message,
+                                detail: None,
+                            },
+                        },
+                    }))
+                })
+            },
+            context,
+        )
+        .await;
+    if let Err(error) = result {
+        let _ = runtime.report(format!("{report}; fault commit failed: {error}"));
     }
 }
 
@@ -1059,6 +1507,9 @@ pub struct TaskRecordView {
     pub status: TaskStatus,
     /// What is left of the budget.
     pub budget: TaskBudget,
+    /// The originally declared task budget; distinguishes an exhausted token
+    /// cap from the zero sentinel used for an uncapped task.
+    pub initial_budget: TaskBudget,
     /// The attempt ledger in completion order.
     pub attempts: Vec<PhaseRecord>,
     /// The lane name a host recorded, if any.
@@ -1080,12 +1531,25 @@ impl TaskRecordView {
             | TaskState::Sleeping { checkpoint, .. } => checkpoint.clone(),
             TaskState::Completing { outcome } | TaskState::Terminal { outcome } => {
                 match outcome {
-                    TaskOutcome::Completed { result } => result.clone(),
+                    TaskOutcome::Completed { result }
+                    | TaskOutcome::Failed {
+                        result: Some(result),
+                        ..
+                    }
+                    | TaskOutcome::Aborted {
+                        result: Some(result),
+                        ..
+                    } => result.clone(),
+                    // A fault says what went wrong, and that reason is the
+                    // most useful thing a caller can be handed. Report it
+                    // plainly rather than as a generic "no checkpoint".
+                    TaskOutcome::Faulted { error } => {
+                        return Err(TaskCheckpointError::TaskFaulted {
+                            message: error.message.clone(),
+                        })
+                    }
                     // Every other settled outcome is a task that did not reach
-                    // its phases' end (`Failed`, `Aborted`, `Orphaned`,
-                    // `Faulted`), and none carries a checkpoint. Report that
-                    // plainly instead of fabricating a state whose missing
-                    // fields would surface as a misleading parse error.
+                    // its phases' end and carries no readable checkpoint.
                     other => {
                         return Err(TaskCheckpointError::NoCheckpoint {
                             outcome: outcome_name(other),
@@ -1095,11 +1559,13 @@ impl TaskRecordView {
             }
         };
         let checkpoint = TaskCheckpoint::from_value(&value)?;
+        let initial_budget = checkpoint.initial_budget();
         Ok(Self {
             id: record.id,
             objective: checkpoint.objective,
             status: checkpoint.status,
             budget: checkpoint.budget,
+            initial_budget,
             attempts: checkpoint.attempts,
             lane: checkpoint.lane,
         })

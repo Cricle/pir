@@ -496,9 +496,15 @@ pub(super) fn register_host_functions(
     v8_diagnostics::register_v8_diagnostics(&host)?;
     register_session_host_fns(&host, state)?;
     register_context_host_fns(&host, state)?;
-    // Host-backed SDK `SessionManager` ops (any session file; see
-    // `agent_session::ext_session_ops`). Runtime-state-independent.
-    crate::agent_session::ext_session_ops::register_ext_session_ops(&host)?;
+    // Host-backed SDK `SessionManager` ops use the same effective roots as the
+    // fs/sqlite bridges; opening or forking a transcript must not become a
+    // side door around the runtime path fence.
+    let session_fence = crate::agent_session::ext_session_ops::SessionPathFence::with_shared_roots(
+        node_runtime.effective_roots(),
+        Arc::clone(allowed_roots),
+        node_runtime.cwd(),
+    );
+    crate::agent_session::ext_session_ops::register_ext_session_ops(&host, session_fence)?;
     register_tool_exec_host_fns(&host, state)?;
     // Every legacy string entry below is wire-only: it parses the shim's JSON
     // payload once and dispatches into the shared `NodeRuntime`.

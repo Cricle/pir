@@ -9926,7 +9926,10 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         // so a huge resumed session is not fully parsed just to check its cwd.
         if let Some(issue) = super::session_cwd::detect_missing_session_cwd(path) {
             let fallback = current_cwd_text();
-            match super::session_cwd::prompt_missing_session_cwd(&issue, &fallback) {
+            let _vt_picker = crate::stdin_buffer::suspend_windows_vt_input_for_picker();
+            let choice = super::session_cwd::prompt_missing_session_cwd(&issue, &fallback);
+            drop(_vt_picker);
+            match choice {
                 super::session_cwd::MissingCwdChoice::Continue => {
                     session_cwd_override = Some(fallback);
                 }

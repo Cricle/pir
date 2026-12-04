@@ -14,9 +14,11 @@ subset only; llama.cpp N/A; library-first.
 
 Install from crates.io with `cargo install pir-sdk` (the package is `pir-sdk`;
 the installed binary is `pir`). CI tags also attach `pir-<tag>-windows-x86_64.zip`
-(MSVC), `pir-<tag>-linux-x86_64-musl.tar.gz` and
-`pir-<tag>-macos-universal.tar.gz`, each containing `pir` and
-`pir-phone-server`; local Windows verification in `RESULTS.md` is GNU-only.
+(MSVC), `pir-<tag>-linux-x86_64-musl.tar.gz`, `pir-<tag>-macos-arm64.tar.gz` and
+`pir-<tag>-macos-x86_64.tar.gz`, each containing `pir` and
+`pir-phone-server`; download the macOS archive for your own architecture (the
+single-arch archives are roughly half the size of a universal binary); local
+Windows verification in `RESULTS.md` is GNU-only.
 
 The release gate is green on 2026-11-15 (`v0.3.2`): the full local battery on
 the release commit is 16/16 EXIT 0 — `cargo fmt --all -- --check`, the version
@@ -83,12 +85,15 @@ pir print "<prompt>"   # non-interactive single execution
 pir print --mode json "<prompt>"
 pir rpc                # JSON-lines RPC over stdin/stdout
 pir server / pir client
+pir task "<objective>" --phase plan=... --phase build=... --check "cargo test"
 pir auth / pir models list / pir session / pir jobs / pir config / pir version
 pir grep|sed <args>
 ```
 
 `pir grep|sed` forward argv, fall back to the system tool, and keep GNU
-exit codes; `--no-fallback` / `PIR_NATIVE_FALLBACK=0` disables that.
+exit codes; `--no-fallback` / `PIR_NATIVE_FALLBACK=0` disables that. `pir task`
+runs durable multi-phase work; its transcript is exempt from `pir sessions
+prune` while `.task-session-path` references it.
 
 ### Remote server security
 

@@ -5754,6 +5754,50 @@ async fn generic_request_and_notify_use_the_custom_method_path() {
 }
 
 #[tokio::test]
+async fn progress_cannot_extend_the_max_total_deadline() {
+    let client = connect_mock_with_options(
+        "progress-total-cap",
+        &[
+            ("PIR_MOCK_PROGRESS_MS", "100"),
+            ("PIR_MOCK_PROGRESS_COUNT", "40"),
+        ],
+        McpClientOptions::new()
+            .with_request_timeout(Duration::from_secs(2))
+            .with_max_total_timeout(Duration::from_millis(700)),
+    )
+    .await;
+    let result = client
+        .call_tool_with_options(
+            "progress",
+            &json!({}),
+            &McpRequestOptions::new().with_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    assert!(matches!(result, Err(McpError::Timeout { timeout_ms }) if timeout_ms == 700));
+    client.close().await;
+}
+#[tokio::test]
+async fn default_max_total_timeout_is_derived_from_request_timeout() {
+    let client = connect_mock_with_options(
+        "progress-total-default",
+        &[
+            ("PIR_MOCK_PROGRESS_MS", "100"),
+            ("PIR_MOCK_PROGRESS_COUNT", "40"),
+        ],
+        McpClientOptions::new().with_request_timeout(Duration::from_millis(300)),
+    )
+    .await;
+    let result = client
+        .call_tool_with_options(
+            "progress",
+            &json!({}),
+            &McpRequestOptions::new().with_timeout(Duration::from_millis(300)),
+        )
+        .await;
+    assert!(matches!(result, Err(McpError::Timeout { timeout_ms }) if timeout_ms == 1200));
+    client.close().await;
+}
+#[tokio::test]
 async fn per_request_progress_reaches_the_callback_and_resets_the_idle_deadline() {
     // PIR-QE-001: the timing margins are load-tolerant; BOTH directions of the
     // idle-deadline contract stay strict, and the assertions are on the
