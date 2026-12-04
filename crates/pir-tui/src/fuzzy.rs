@@ -3,6 +3,13 @@
 //!
 //! Matches when all query characters appear in order (not necessarily
 //! consecutively). Lower score = better match.
+//!
+//! The scoring kernel is shared with session search
+//! ([`pir_core::session_manager::fuzzy_score`]): both front ends implement the
+//! same upstream `scorePositions` contract, and one copy is what keeps the byte
+//! fast path honest (it must score identically to the char path).
+
+use pir_core::session_manager::fuzzy_score;
 
 /// One match result (upstream `FuzzyMatch`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,51 +27,6 @@ impl FuzzyMatch {
     }
 }
 
-fn is_word_boundary(prev: char) -> bool {
-    prev.is_whitespace() || matches!(prev, '-' | '_' | '.' | '/' | ':')
-}
-
-/// ASCII counterpart of [`is_word_boundary`]. `char::is_whitespace` on ASCII
-/// includes the vertical tab (0x0B), which `u8::is_ascii_whitespace` omits, so
-/// the byte path spells it out to keep scores bit-for-bit identical.
-fn is_word_boundary_byte(prev: u8) -> bool {
-    prev.is_ascii_whitespace()
-        || prev == b'\x0B'
-        || matches!(prev, b'-' | b'_' | b'.' | b'/' | b':')
-}
-
-/// Score one alignment (upstream `scorePositions`): consecutive matches are
-/// rewarded, gaps penalized, word boundaries rewarded and later matches
-/// slightly penalized.
-fn score_positions(text: &[char], positions: &[usize]) -> f64 {
-    let mut score = 0.0f64;
-    let mut last_match_index: Option<usize> = None;
-    let mut consecutive = 0i64;
-
-    for &i in positions {
-        match last_match_index {
-            Some(prev) if prev + 1 == i => {
-                consecutive += 1;
-                score -= (consecutive * 5) as f64;
-            }
-            _ => {
-                consecutive = 0;
-                if let Some(prev) = last_match_index {
-                    score += ((i - prev - 1) * 2) as f64;
-                }
-            }
-        }
-        if i == 0 || is_word_boundary(text[i - 1]) {
-            score -= 10.0;
-        }
-        score += i as f64 * 0.1;
-        last_match_index = Some(i);
-    }
-
-    score
-}
-
-/// The first index at or after `from` where `needle` occurs contiguously.
 fn find_from(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
@@ -97,7 +59,7 @@ fn match_query(query: &[char], text: &[char]) -> FuzzyMatch {
         last_match_index = Some(i);
     }
 
-    let mut score = score_positions(text, &positions);
+    let mut score = fuzzy_score::score_positions(text, &positions);
 
     // The greedy alignment can scatter the query over an earlier, unrelated
     // part of the text, e.g. "opus" in "openrouter openrouter/anthropic/claude-opus"
@@ -108,7 +70,7 @@ fn match_query(query: &[char], text: &[char]) -> FuzzyMatch {
         for (k, slot) in positions.iter_mut().enumerate() {
             *slot = offset + k;
         }
-        score = score.min(score_positions(text, &positions));
+        score = score.min(fuzzy_score::score_positions(text, &positions));
         start = find_from(text, query, offset + 1);
     }
 
@@ -120,37 +82,6 @@ fn match_query(query: &[char], text: &[char]) -> FuzzyMatch {
         matches: true,
         score,
     }
-}
-
-/// ASCII counterpart of [`score_positions`]: byte indices are char indices for
-/// ASCII text and the boundary sets agree (see [`is_word_boundary_byte`]), so
-/// the score is identical to the char implementation.
-fn score_positions_bytes(text: &[u8], positions: &[usize]) -> f64 {
-    let mut score = 0.0f64;
-    let mut last_match_index: Option<usize> = None;
-    let mut consecutive = 0i64;
-
-    for &i in positions {
-        match last_match_index {
-            Some(prev) if prev + 1 == i => {
-                consecutive += 1;
-                score -= (consecutive * 5) as f64;
-            }
-            _ => {
-                consecutive = 0;
-                if let Some(prev) = last_match_index {
-                    score += ((i - prev - 1) * 2) as f64;
-                }
-            }
-        }
-        if i == 0 || is_word_boundary_byte(text[i - 1]) {
-            score -= 10.0;
-        }
-        score += i as f64 * 0.1;
-        last_match_index = Some(i);
-    }
-
-    score
 }
 
 fn match_query_bytes(query: &[u8], text: &[u8]) -> FuzzyMatch {
@@ -181,7 +112,7 @@ fn match_query_bytes(query: &[u8], text: &[u8]) -> FuzzyMatch {
         last_match_index = Some(i);
     }
 
-    let mut score = score_positions_bytes(text, &positions);
+    let mut score = fuzzy_score::score_positions_bytes(text, &positions);
 
     // Score every contiguous occurrence too and keep the best alignment
     // (upstream `matchQuery`; see [`match_query`]).
@@ -191,7 +122,7 @@ fn match_query_bytes(query: &[u8], text: &[u8]) -> FuzzyMatch {
             for (offset, slot) in positions.iter_mut().enumerate() {
                 *slot = start + offset;
             }
-            score = score.min(score_positions_bytes(text, &positions));
+            score = score.min(fuzzy_score::score_positions_bytes(text, &positions));
         }
         start += 1;
     }

@@ -372,30 +372,17 @@ impl Provider for AnthropicMessagesProvider {
         context: Arc<Context>,
         options: StreamOptions,
     ) -> AssistantMessageEventStream {
-        let output = AssistantMessageEventStream::new();
-        // Producer handle, not a consumer clone: a consumer that abandons the
-        // stream must be observable, otherwise this task (and the transport
-        // body read loop behind it) could park in `push_await` forever.
-        let events = output.producer();
         let mut client = self.client.clone();
         crate::ai::api::apply_stream_retry_overrides(&mut client, &options);
-        let model = model.clone();
-        tokio::spawn(async move {
-            let result = anthropic_stream(&client, &model, &context, &options, &events).await;
-            if events.is_abandoned() {
-                // Every consumer handle is gone: stopping early is a normal
-                // abandon, not an error worth reporting to anyone.
-                events.end(None);
-                return;
-            }
-            crate::ai::api::finish_provider_stream(
-                &events,
-                result,
-                &model,
-                options.signal.as_ref(),
-            );
-        });
-        output
+        crate::ai::api::spawn_provider_stream(
+            client,
+            model.clone(),
+            context,
+            options,
+            |client, model, context, options, events| {
+                Box::pin(anthropic_stream(client, model, context, options, events))
+            },
+        )
     }
 }
 

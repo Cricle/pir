@@ -1304,6 +1304,7 @@ fn host_env_boot_script(package_root: &str, executable: Option<&str>) -> String 
     let executable = executable
         .and_then(|path| serde_json::to_string(path).ok())
         .unwrap_or_else(|| "undefined".to_string());
+    let package_root_key = super::loader::HOST_PI_PACKAGE_ROOT_ENV;
     format!(
         "(() => {{\n\
          \x20 const env = process.env;\n\
@@ -1313,7 +1314,7 @@ fn host_env_boot_script(package_root: &str, executable: Option<&str>) -> String 
          \x20   if (typeof current === \"string\" && current !== \"\") return;\n\
          \x20   env[key] = value;\n\
          \x20 }};\n\
-         \x20 assign(\"PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT\", {root});\n\
+         \x20 assign({package_root_key:?}, {root});\n\
          \x20 assign(\"PIR_EXECUTABLE\", {executable});\n\
          }})();\n"
     )

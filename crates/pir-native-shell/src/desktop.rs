@@ -147,5 +147,3 @@ pub fn command_message(command: &GuiCommand) -> serde_json::Value {
         Err(_) => json!({ "type": "invalid_command" }),
     }
 }
-
-pub type SharedBridge = Arc<tokio::sync::Mutex<NativeShellBridge>>;

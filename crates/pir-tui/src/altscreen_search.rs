@@ -2935,11 +2935,6 @@ pub fn alt_screen_id(name: &str) -> Option<&'static str> {
         .map(|(id, _)| *id)
 }
 
-/// Whether `id` is inside the routed `tui.altScreen.*` viewport family.
-pub fn is_alt_screen_id(id: &str) -> bool {
-    alt_screen_id(id).is_some()
-}
-
 /// Upstream `formatKeys(keys, { capitalize: true })` / the search component's
 /// local `formatKey`: the first resolved chord for a `tui.*` id, title-cased
 /// per `+` part (`ctrl+end` → `Ctrl+End`; `alt` renders as `Option` on macOS).

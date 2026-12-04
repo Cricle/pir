@@ -60,6 +60,7 @@ provider) and every OAuth flow drives the shared auth HTTP client, so every feat
 | `provider-google` | Google/Vertex + service-account JWT |
 | `provider-bedrock` | Bedrock + SigV4 |
 | `provider-mistral` | Mistral conversations |
+| `catalog` | the embedded provider catalog: 44 JSON resources (852 KB) behind `CATALOG_FILES`/`embedded_catalog`; implied by `sdk`, part of `full`; off: the builtin registry contributes no providers, so the embed must supply its own `models.json` (−0.81 MiB, `pir-minimal`'s profile) |
 | `cli` | clap argv; **bin minimum**; implies `print`/`rpc`/`export-html`; does not imply `tools` |
 | `print` | `pir print` host (module absent when off; `cli` always implies it) |
 | `rpc` | JSON-lines RPC host (module absent when off; `cli` always implies it) |
@@ -78,7 +79,7 @@ provider) and every OAuth flow drives the shared auth HTTP client, so every feat
 | `tui` | terminal UI: loop, editor, renderers, clipboard, themes, mermaid |
 | `pir-native-shell/desktop` | workspace-only experimental Native Shell/NSH + GPUI desktop front end; build with `cargo build -p pir-native-shell --features desktop`, not through `pir-sdk` |
 | `pir-native-shell/mobile` | workspace-only target-gated iOS UIKit / Android JNI adapter boundary; not a published `pir-sdk` facade feature |
-| `image-protocol` | half-block preview renderer in the TUI (`/image`); default-on in `full`, independently disableable; off: `terminal.showImages: true` renders the `[Image: …]` text fallback |
+| `image-protocol` | half-block preview renderer in the TUI (`/image`) **plus the `image` codecs**: the previews and the clipboard PNG path (a pasted JPEG/GIF/WebP is re-encoded to PNG). Default-on in `full`, independently disableable; off: `terminal.showImages: true` renders the `[Image: …]` text fallback and a pasted image that is not already PNG is dropped (−1.1 MiB) |
 | `extensions` | QuickJS, JS/TS + SWC, `node:*`, `codemode`, hooks/widgets |
 | `context-mode` | `ctx_*` Code Mode (JavaScript/TypeScript on the embedded QuickJS suite) + FTS5/BM25 (implies `extensions`) |
 | `mcp` / `mcp-sd` | MCP client + builtin (implies `extensions`) / `pir mcp-sd` stdio server (implies `mcp`) |

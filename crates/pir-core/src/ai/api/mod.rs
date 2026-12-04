@@ -106,6 +106,15 @@ pub use pir_ai_types::partial_mirror;
 
 use serde_json::Value;
 
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-mistral",
+    feature = "provider-openai"
+))]
+use std::sync::Arc;
+
 use crate::ai::error::{AiError, AiResult};
 use crate::ai::event_stream::AssistantMessageEventStream;
 use crate::ai::transport::ProviderRequestClient;
@@ -113,6 +122,15 @@ use crate::ai::types::{
     AbortSignal, AssistantMessage, CacheRetention, ContentBlock, ErrorReason, Model, StopReason,
     StreamOptions, ThinkingBudgets, ThinkingLevel,
 };
+
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-mistral",
+    feature = "provider-openai"
+))]
+use crate::ai::types::Context;
 
 use crate::ai::types::ProviderEnv;
 
@@ -652,6 +670,62 @@ pub fn finish_provider_stream(
     if !sink.is_done() {
         sink.end(None);
     }
+}
+
+/// Drive one provider adapter's streaming body on its own task, returning the
+/// consumer-facing event stream.
+///
+/// Every adapter's `Provider::stream_shared` is this exact skeleton: build the
+/// output, take a PRODUCER handle (a consumer clone would leave an abandoned
+/// stream unobservable and park the task in `push_await` forever), clone the
+/// client and apply the per-request retry/timeout overrides, run the adapter's
+/// `*_stream` body, then either end quietly when the consumer is gone or let
+/// [`finish_provider_stream`] classify the result.
+///
+/// `run` is the adapter's body. `client` and `model` are owned by the spawned
+/// task, so `run` receives borrows of them rather than the caller's originals.
+///
+/// Every caller is a `provider-*` adapter, so a build with no provider feature
+/// compiles none of them: the helper is then unreachable, not unused.
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-mistral",
+    feature = "provider-openai"
+))]
+fn spawn_provider_stream<F>(
+    client: ProviderRequestClient,
+    model: Model,
+    context: Arc<Context>,
+    options: StreamOptions,
+    run: F,
+) -> AssistantMessageEventStream
+where
+    F: for<'a> FnOnce(
+            &'a ProviderRequestClient,
+            &'a Model,
+            &'a Arc<Context>,
+            &'a StreamOptions,
+            &'a AssistantMessageEventStream,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), AiError>> + Send + 'a>,
+        > + Send
+        + 'static,
+{
+    let output = AssistantMessageEventStream::new();
+    let events = output.producer();
+    tokio::spawn(async move {
+        let result = run(&client, &model, &context, &options, &events).await;
+        if events.is_abandoned() {
+            // Every consumer handle is gone: stopping early is a normal
+            // abandon, not an error worth reporting to anyone.
+            events.end(None);
+            return;
+        }
+        finish_provider_stream(&events, result, &model, options.signal.as_ref());
+    });
+    output
 }
 
 /// Awaitable body-chunk sink for provider adapters: feeds the raw chunk

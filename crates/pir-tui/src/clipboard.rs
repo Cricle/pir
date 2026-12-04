@@ -747,6 +747,11 @@ fn available_attempt(attempt: ImageAttempt) -> Option<ImageAttempt> {
 
 /// Read one image from the platform clipboard (upstream `readClipboardImage`),
 /// converting unsupported formats (e.g. Windows DIB-as-BMP) to PNG.
+///
+/// The conversion needs the `image` codecs. Without them the PNG fast paths
+/// still work (the platform helpers emit PNG or the clipboard already holds
+/// PNG); a non-PNG format is reported as unavailable rather than sent
+/// undecodable to the model.
 pub fn read_image() -> Option<ClipboardImage> {
     let env = ImageRouteEnv::detect();
     // The arboard/native fast path can miss clipboard owners that publish
@@ -874,7 +879,10 @@ pub fn windows_clipboard_image_script(path: &str) -> String {
 }
 
 /// Native arboard read for Windows/macOS (and Linux X11 as the last resort):
-/// RGBA pixels re-encoded as PNG.
+/// RGBA pixels re-encoded as PNG. Needs both `image-data` (the RGBA read) and
+/// the `image` codecs (the PNG encode); without them this route is skipped and
+/// the platform helpers below still serve a PNG clipboard.
+#[cfg(feature = "image")]
 fn native_image() -> ImageAttempt {
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
         return ImageAttempt::Unavailable;
@@ -891,8 +899,15 @@ fn native_image() -> ImageAttempt {
     }
 }
 
+#[cfg(not(feature = "image"))]
+fn native_image() -> ImageAttempt {
+    ImageAttempt::Unavailable
+}
+
 /// Encode raw RGBA pixels as a PNG (upstream's native clipboard returns RGBA
-/// and the temp file must be a real image format).
+/// and the temp file must be a real image format). Only reached through
+/// [`native_image`], which is itself `image`-gated.
+#[cfg(feature = "image")]
 fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     let width = u32::try_from(width).ok()?;
     let height = u32::try_from(height).ok()?;
@@ -905,12 +920,19 @@ fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> 
 }
 
 /// Convert an unsupported clipboard image to PNG (upstream Photon fallback);
-/// `None` when the bytes cannot be decoded.
+/// `None` when the bytes cannot be decoded. Without the `image` codecs only an
+/// already-PNG payload can be accepted, which the caller checks first.
+#[cfg(feature = "image")]
 fn convert_image_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let image = image::load_from_memory(bytes).ok()?;
     let mut output = std::io::Cursor::new(Vec::new());
     image.write_to(&mut output, image::ImageFormat::Png).ok()?;
     Some(output.into_inner())
+}
+
+#[cfg(not(feature = "image"))]
+fn convert_image_to_png(_bytes: &[u8]) -> Option<Vec<u8>> {
+    None
 }
 
 /// Parse a clipboard type list (`wl-paste --list-types` / xclip `TARGETS`):

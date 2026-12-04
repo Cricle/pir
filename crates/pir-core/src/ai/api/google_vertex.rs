@@ -33,11 +33,8 @@ mod service_account;
 
 use std::sync::Arc;
 
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
-use crate::ai::api::google::shared::{
-    convert_google_contents, convert_google_tools, google_thinking_config_with,
-};
 use crate::ai::api::google::sse::GoogleSseParser;
 use crate::ai::auth::ApiKeyAuth;
 use crate::ai::error::{AiError, AiResult};
@@ -133,28 +130,17 @@ impl Provider for GoogleVertexProvider {
         context: Arc<Context>,
         options: StreamOptions,
     ) -> AssistantMessageEventStream {
-        let output = AssistantMessageEventStream::new();
-        // Producer handle, not a consumer clone: a consumer that abandons the
-        // stream must be observable so this task cannot park forever.
-        let events = output.producer();
         let mut client = self.client.clone();
         crate::ai::api::apply_stream_retry_overrides(&mut client, &options);
-        let model = model.clone();
-        tokio::spawn(async move {
-            let result = vertex_stream(&client, &model, &context, &options, &events).await;
-            if events.is_abandoned() {
-                // Normal abandon: nobody is reading, so report nothing.
-                events.end(None);
-                return;
-            }
-            crate::ai::api::finish_provider_stream(
-                &events,
-                result,
-                &model,
-                options.signal.as_ref(),
-            );
-        });
-        output
+        crate::ai::api::spawn_provider_stream(
+            client,
+            model.clone(),
+            context,
+            options,
+            |client, model, context, options, events| {
+                Box::pin(vertex_stream(client, model, context, options, events))
+            },
+        )
     }
 }
 
@@ -425,55 +411,12 @@ fn insert_header_default(
 }
 
 /// Build the `GenerateContentRequest` body for Vertex (upstream
-/// `buildParams`): the same shape as the Gemini adapter. Public for tests/.
+/// `buildParams`): the same shape as the Gemini adapter, differing only in
+/// the thinking-budget dialect. Public for tests/.
 pub fn build_vertex_body(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
 ) -> AiResult<Value> {
-    let (contents, folded_system) = convert_google_contents(model, context);
-    let mut body = json!({ "contents": contents });
-    // `&str` parts: `join` copies the prompt exactly once into the final
-    // `text`; `system.clone()` here was a second full copy of a large prompt.
-    let mut system_parts: Vec<&str> = Vec::new();
-    if let Some(system) = &context.system_prompt {
-        if !system.trim().is_empty() {
-            system_parts.push(system);
-        }
-    }
-    if let Some(folded) = &folded_system {
-        system_parts.push(folded);
-    }
-    if !system_parts.is_empty() {
-        body["systemInstruction"] = json!({ "parts": [{ "text": system_parts.join("\n\n") }] });
-    }
-    let mut generation_config = Map::new();
-    if let Some(temperature) = options.temperature {
-        generation_config.insert("temperature".into(), json!(temperature));
-    }
-    if let Some(max_tokens) = options.max_tokens {
-        generation_config.insert("maxOutputTokens".into(), json!(max_tokens));
-    }
-    if let Some(thinking) = google_thinking_config_with(
-        model,
-        options.reasoning,
-        options.thinking_budgets.as_ref(),
-        true,
-    )? {
-        generation_config.insert("thinkingConfig".into(), thinking);
-    }
-    if !generation_config.is_empty() {
-        body["generationConfig"] = Value::Object(generation_config);
-    }
-    if let Some(tools) = &context.tools {
-        if let Some((tools_value, tool_config)) =
-            convert_google_tools(model, tools, options.tool_choice.as_ref())?
-        {
-            body["tools"] = tools_value;
-            if let Some(tool_config) = tool_config {
-                body["toolConfig"] = tool_config;
-            }
-        }
-    }
-    Ok(body)
+    super::google::build_generate_content_body(model, context, options, true)
 }

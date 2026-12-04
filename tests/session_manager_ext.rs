@@ -1215,6 +1215,36 @@ fn fuzzy_match_ascii_fast_path_matches_reference_scores() {
     assert_eq!(normalize_whitespace_lower("  ÄRGER\tÜber  "), "ärger über");
 }
 
+/// The byte fast path must treat the vertical tab (0x0B) as a word boundary,
+/// exactly like the char path: `char::is_whitespace` accepts it and
+/// `u8::is_ascii_whitespace` does not, so the shared kernel spells it out.
+///
+/// This is what the two hand-maintained copies used to disagree on — session
+/// search scored `\x0B` as a non-boundary on the ASCII path while the char
+/// path (and the TUI) scored it as one.
+#[test]
+fn fuzzy_byte_fast_path_matches_the_char_path_on_vertical_tab() {
+    use pir::session_manager::fuzzy_score::{score_positions, score_positions_bytes};
+
+    let text: Vec<char> = "ab\u{0B}cd".chars().collect();
+    let positions = vec![0usize, 1, 3];
+    let chars = score_positions(&text, &positions);
+    let bytes = score_positions_bytes("ab\u{0B}cd".as_bytes(), &positions);
+    assert_eq!(
+        bytes, chars,
+        "byte and char scoring must agree on the vertical tab"
+    );
+
+    // The boundary reward for index 3 (preceded by \x0B) must be present: the
+    // score is strictly lower than the same alignment without a boundary.
+    let plain: Vec<char> = "abxcd".chars().collect();
+    assert!(
+        chars < score_positions(&plain, &positions),
+        "\\u{{0B}} must score as a word boundary: {chars} vs {}",
+        score_positions(&plain, &positions)
+    );
+}
+
 /// Original selector semantics are unchanged: case-insensitive tokens, AND
 /// across tokens, quoted phrases with whitespace normalization and no
 /// cross-field hits, regex mode, tiered scoring, and hits on non-first

@@ -580,6 +580,42 @@ fn scan_indexes(ids: &[i64], start: ScanStart) -> Vec<usize> {
     }
 }
 
+/// One page of a sorted in-memory index, filtered by `keep` and cut to `limit`.
+///
+/// `scan_conversations`, `scan_tasks` and `scan_submissions` are the same
+/// cursor walk over a sorted id list: resolve the start, walk the indexes,
+/// drop ids the map no longer holds, apply the query's filters, then hand the
+/// survivors to `page_of_owned`. The callers differ only in the index, the
+/// map, the id accessor and the filter.
+fn scan_indexed_page<'a, K, T>(
+    ids: &'a [K],
+    start: ScanStart,
+    limit: usize,
+    id_of: impl Fn(&K) -> i64,
+    lookup: impl Fn(&K) -> Option<&'a T>,
+    mut keep: impl FnMut(&T) -> bool,
+    record_id: impl Fn(&T) -> i64,
+) -> (Vec<T>, Option<Cursor>)
+where
+    K: Copy,
+    T: Clone + 'a,
+{
+    let raw: Vec<i64> = ids.iter().map(&id_of).collect();
+    let mut values = Vec::new();
+    for index in scan_indexes(&raw, start) {
+        if values.len() > limit {
+            break;
+        }
+        let Some(value) = lookup(&ids[index]) else {
+            continue;
+        };
+        if keep(value) {
+            values.push(value.clone());
+        }
+    }
+    page_of_owned(values, limit, start.order, record_id)
+}
+
 fn resolve_document_copies(
     state: &State,
     writes: Vec<StorageWrite>,
@@ -1065,25 +1101,20 @@ impl Storage for MemoryStorage {
             let state = &inner.state;
             let ids = Self::conversation_ids_for_query(state, &query);
             let start = scan_start(query.order, cursor.as_ref(), ScanOrder::Ascending)?;
-            let raw: Vec<i64> = ids.iter().map(|id| id.as_i64()).collect();
-            let mut values = Vec::new();
-            for index in scan_indexes(&raw, start) {
-                if values.len() > limit {
-                    break;
-                }
-                let id = ids[index];
-                let Some(value) = state.conversations.get(&id) else {
-                    continue;
-                };
-                if let Some(owner) = query.owner_conversation_id {
-                    if value.owner.as_ref().map(|owner| owner.conversation_id) != Some(owner) {
-                        continue;
+            let (items, next) = scan_indexed_page(
+                ids,
+                start,
+                limit,
+                |id| id.as_i64(),
+                |id| state.conversations.get(id),
+                |value| match query.owner_conversation_id {
+                    Some(owner) => {
+                        value.owner.as_ref().map(|owner| owner.conversation_id) == Some(owner)
                     }
-                }
-                values.push(value.clone());
-            }
-            let (items, next) =
-                page_of_owned(values, limit, start.order, |value| value.id.as_i64());
+                    None => true,
+                },
+                |value| value.id.as_i64(),
+            );
             Ok(Page { items, next })
         })
     }
@@ -1255,39 +1286,24 @@ impl Storage for MemoryStorage {
                     .unwrap_or(&[]),
                 None => &state.task_ids,
             };
-            let raw: Vec<i64> = ids.iter().map(|id| id.as_i64()).collect();
-            let mut values = Vec::new();
-            for index in scan_indexes(&raw, start) {
-                if values.len() > limit {
-                    break;
-                }
-                let Some(value) = state.tasks.get(&ids[index]) else {
-                    continue;
-                };
-                if let Some(conversation_id) = query.conversation_id {
-                    if value.conversation_id != conversation_id {
-                        continue;
-                    }
-                }
-                if let Some(kind) = &query.kind {
-                    if &value.kind != kind {
-                        continue;
-                    }
-                }
-                if let Some(abort_requested) = query.abort_requested {
-                    if value.abort_requested != abort_requested {
-                        continue;
-                    }
-                }
-                if let Some(background) = query.background {
-                    if value.background != background {
-                        continue;
-                    }
-                }
-                values.push(value.clone());
-            }
-            let (items, next) =
-                page_of_owned(values, limit, start.order, |value| value.id.as_i64());
+            let (items, next) = scan_indexed_page(
+                ids,
+                start,
+                limit,
+                |id| id.as_i64(),
+                |id| state.tasks.get(id),
+                |value| {
+                    query
+                        .conversation_id
+                        .is_none_or(|conversation_id| value.conversation_id == conversation_id)
+                        && query.kind.as_ref().is_none_or(|kind| &value.kind == kind)
+                        && query
+                            .abort_requested
+                            .is_none_or(|flag| value.abort_requested == flag)
+                        && query.background.is_none_or(|flag| value.background == flag)
+                },
+                |value| value.id.as_i64(),
+            );
             Ok(Page { items, next })
         })
     }
@@ -1322,24 +1338,19 @@ impl Storage for MemoryStorage {
                     .unwrap_or(&[]),
                 None => &state.submission_ids,
             };
-            let raw: Vec<i64> = ids.iter().map(|id| id.as_i64()).collect();
-            let mut values = Vec::new();
-            for index in scan_indexes(&raw, start) {
-                if values.len() > limit {
-                    break;
-                }
-                let Some(value) = state.submissions.get(&ids[index]) else {
-                    continue;
-                };
-                if let Some(conversation_id) = query.conversation_id {
-                    if value.conversation_id != conversation_id {
-                        continue;
-                    }
-                }
-                values.push(value.clone());
-            }
-            let (items, next) =
-                page_of_owned(values, limit, start.order, |value| value.id.as_i64());
+            let (items, next) = scan_indexed_page(
+                ids,
+                start,
+                limit,
+                |id| id.as_i64(),
+                |id| state.submissions.get(id),
+                |value| {
+                    query
+                        .conversation_id
+                        .is_none_or(|conversation_id| value.conversation_id == conversation_id)
+                },
+                |value| value.id.as_i64(),
+            );
             Ok(Page { items, next })
         })
     }

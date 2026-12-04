@@ -443,12 +443,19 @@ pub struct BuiltinProvider {
 
 /// The embedded catalog resources, keyed by provider id (upstream
 /// `builtinProviders()` order, subset shipped with pir).
+///
+/// Empty when the `catalog` feature is off. Every consumer iterates this
+/// table, so "no embedded providers" is the whole feature-off behaviour and
+/// no call site needs a second code path; the `include_str!` bytes in
+/// `embedded_catalog` are gated the same way.
+#[cfg(feature = "catalog")]
 macro_rules! catalog_files {
     ($($id:literal => $file:literal),* $(,)?) => {
         [$(( $id, $file )),*]
     };
 }
 
+#[cfg(feature = "catalog")]
 pub const CATALOG_FILES: &[(&str, &str)] = &catalog_files![
     "amazon-bedrock" => "amazon-bedrock.json",
     "anthropic" => "anthropic.json",
@@ -494,6 +501,10 @@ pub const CATALOG_FILES: &[(&str, &str)] = &catalog_files![
     "zai" => "zai.json",
     "zai-coding-cn" => "zai-coding-cn.json",
 ];
+
+/// Feature-off twin: no provider has an embedded resource.
+#[cfg(not(feature = "catalog"))]
+pub const CATALOG_FILES: &[(&str, &str)] = &[];
 
 include!("catalog/embedded.rs");
 

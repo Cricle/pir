@@ -20,13 +20,12 @@ name = "pir_tui"
 # `pir-core`. Adding another front end (web, GUI, remote) means another crate
 # that depends on `pir-core` the same way — core never depends on a UI.
 [dependencies]
-pir-core = { path = "../pir-core", version = "0.3.3", default-features = false, features = [
+pir-core = { path = "../pir-core", version = "0.3.4", default-features = false, features = [
     # The TUI always renders `/export` and reuses the compaction settings
-    # helpers print mode owns, plus the engine-side pieces of the live edit
-    # preview and image protocol.
+    # helpers print mode owns, plus the engine-side edit-preview helper
+    # (`compute_edits_diff`, behind `ui-support`).
     "export-html",
     "print",
-    "image-resize",
     "ui-support",
 ] }
 anyhow = "1"
@@ -47,10 +46,19 @@ similar = "2"
 memchr = "2"
 memmap2 = { version = "0.9", optional = true }
 textwrap = { version = "0.15", default-features = false, features = ["unicode-width", "unicode-linebreak"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+# Image codecs for the TUI: halfblock/kitty previews and the clipboard PNG
+# path (a pasted JPEG/GIF/WebP is re-encoded to PNG before it reaches the
+# model). Enabled by `image-protocol`, which `full` turns on; a text-only TUI
+# build leaves the whole codec set out. Both consumers are `#[cfg(feature =
+# "image")]`, so the feature-off build still compiles and reports the plain
+# text fallback.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"], optional = true }
 mermaid-text = "0.57"
 notify = "8.2"
-arboard = { version = "3", default-features = false, features = ["image-data"] }
+# `image-data` (get_image/paste) is what forces the `image` crate on; it rides
+# the same `image` feature so a text-only TUI drops both. Plain text/OSC52
+# clipboard access needs no feature.
+arboard = { version = "3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # termios/osc11 raw-mode probe + SIGTSTP suspend (same libc the engine uses).
@@ -66,9 +74,20 @@ windows-sys = { version = "0.52", features = [
 [features]
 # The TUI's own compile-time toggles. The engine features it follows are
 # forwarded to `pir-core`; the facade forwards the user-facing names here.
+#
+# The default is EMPTY on purpose: `pir-sdk` enables what its own `tui` /
+# `image-protocol` features ask for, and a directly-built `pir-tui` consumer
+# (a test binary, a future front end) should not silently link the codecs.
+# `pir-sdk`'s `full` turns both on, so the shipped binary is unchanged.
 default = []
-# Halfblocks / Kitty / iTerm2 image previews inside the transcript.
-image-protocol = []
+# Image codecs: PNG encode for the clipboard path and decode for a pasted
+# JPEG/GIF/WebP (they are re-encoded to PNG before reaching the model). Off:
+# a pasted image that is not already PNG is dropped, and the previews below
+# render the text fallback.
+image = ["dep:image", "arboard/image-data"]
+# Halfblocks / Kitty / iTerm2 image previews inside the transcript. Off:
+# `terminal.showImages: true` renders `[Image: …]` text instead.
+image-protocol = ["image"]
 # Session persistence helpers used by the spill preview.
 session = ["pir-core/session", "dep:memmap2"]
 # Live extension renderer/widget/footer callbacks.

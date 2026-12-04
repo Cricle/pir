@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::process_probe::process_is_alive;
 /// Retention policy for persisted sessions. `enabled` only gates automatic
 /// startup pruning; `pir sessions prune` can run a one-shot pass regardless.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,51 +462,6 @@ pub fn reclaim_stale_session_lock(lock: &Path) -> bool {
     };
     let _ = std::fs::remove_file(&claim);
     reclaimed
-}
-
-#[cfg(unix)]
-pub fn process_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` only probes existence/permission; it sends no
-    // signal. Mirrors `jobs::process_is_alive`.
-    #[allow(unsafe_code)]
-    let result = unsafe { libc::kill(pid as i32, 0) };
-    if result == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(windows)]
-pub fn process_is_alive(pid: u32) -> bool {
-    // SAFETY: the pid is a plain identifier; the handle is closed below.
-    #![allow(unsafe_code)]
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_OBJECT_0};
-    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    // SAFETY: plain pid; handle ownership is checked below.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
-    if handle == 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
-    }
-    // SAFETY: the handle was just opened and is owned here.
-    let state = unsafe { WaitForSingleObject(handle, 0) };
-    // SAFETY: closing the handle opened above.
-    unsafe {
-        CloseHandle(handle);
-    }
-    state != WAIT_OBJECT_0
-}
-
-/// Unknown platforms cannot prove a pid dead; keep the lock live.
-#[cfg(not(any(unix, windows)))]
-pub fn process_is_alive(_pid: u32) -> bool {
-    true
 }
 
 /// Platform start token used to detect pid reuse.

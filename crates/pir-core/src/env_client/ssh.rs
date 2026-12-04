@@ -37,7 +37,6 @@ use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::connection::{lock, CommandFn, Connection, ConnectionOptions, LogFn};
-use super::remote_env::{RemoteExecutionEnv, RemoteExecutionEnvOptions};
 
 /// The platforms a daemon can be sent to, in the daemon's `hello` spelling.
 const REMOTE_PLATFORMS: [(&str, &str); 4] = [
@@ -1245,18 +1244,6 @@ pub async fn connect_ssh(options: SshConnectOptions) -> Result<SshEnv, SshFailur
         connection: Connection::new(connection_options),
         state,
     })
-}
-
-/// The environment of another machine over `ssh`, with the daemon deployed.
-pub async fn ssh_remote_env(
-    options: SshConnectOptions,
-    cwd: Option<String>,
-) -> Result<RemoteExecutionEnv, SshFailure> {
-    let id = format!("pi-env:ssh:{}", options.target.host);
-    let env = connect_ssh(options).await?;
-    let mut env_options = RemoteExecutionEnvOptions::new(id, env.connection);
-    env_options.cwd = cwd;
-    Ok(RemoteExecutionEnv::new(env_options))
 }
 
 /// Lowercase hex of `bytes`.

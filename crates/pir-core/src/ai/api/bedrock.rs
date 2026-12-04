@@ -128,29 +128,17 @@ impl Provider for BedrockConverseStreamProvider {
         context: Arc<Context>,
         options: StreamOptions,
     ) -> AssistantMessageEventStream {
-        let output = AssistantMessageEventStream::new();
-        // Producer handle, not a consumer clone: dropping the last consumer
-        // must be observable here (see `push_await`'s `bool`).
-        let events = output.producer();
         let mut client = self.client.clone();
         crate::ai::api::apply_stream_retry_overrides(&mut client, &options);
-        let model = model.clone();
-        tokio::spawn(async move {
-            let result = bedrock_stream(&client, &model, &context, &options, &events).await;
-            if events.is_abandoned() {
-                // Normal abandon: nobody is reading, so there is nothing to
-                // report and nothing to wait for.
-                events.end(None);
-                return;
-            }
-            crate::ai::api::finish_provider_stream(
-                &events,
-                result,
-                &model,
-                options.signal.as_ref(),
-            );
-        });
-        output
+        crate::ai::api::spawn_provider_stream(
+            client,
+            model.clone(),
+            context,
+            options,
+            |client, model, context, options, events| {
+                Box::pin(bedrock_stream(client, model, context, options, events))
+            },
+        )
     }
 }
 

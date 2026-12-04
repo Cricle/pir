@@ -70,6 +70,13 @@ Thumbs.db
 # reports live here. It is working material, not shipped source, and it holds
 # large regenerable artifacts (pinned binaries, session JSONL, CSVs), so it
 # never enters the repository.
+#
+# Release note: cargo still walks this tree to apply the root package's
+# `include` whitelist, and the run directories under `evidence/` exceed
+# MAX_PATH, so `cargo package` on a machine that has them fails with
+# "Access is denied" (os error 5) although nothing here would be packaged.
+# Verify the root crate from a `git archive` export instead, or move this
+# directory out of the workspace before packaging.
 /.play/
 
 # cm-memory tool cache (binary store + lock); regenerable, machine-local.

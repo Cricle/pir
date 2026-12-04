@@ -504,7 +504,3 @@ impl GuiCodec {
         serde_json::to_value(event)
     }
 }
-
-/// Keep the bridge type explicitly sendable through the event loop boundary;
-/// the SDK agent itself is cloneable and all mutable UI state remains local.
-pub type SharedBridge = Arc<tokio::sync::Mutex<NativeShellBridge>>;

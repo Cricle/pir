@@ -21,11 +21,6 @@ pub fn payload_str<'a>(payload: &'a JsonValue, name: &str) -> &'a str {
     payload.get(name).and_then(JsonValue::as_str).unwrap_or("")
 }
 
-/// Read an optional string field.
-pub fn payload_opt_str<'a>(payload: &'a JsonValue, name: &str) -> Option<&'a str> {
-    payload.get(name).and_then(JsonValue::as_str)
-}
-
 /// Read a boolean field, defaulting to false.
 pub fn payload_bool(payload: &JsonValue, name: &str) -> bool {
     payload
@@ -74,7 +69,7 @@ pub fn payload_bytes(payload: &JsonValue) -> NodeResult<Vec<u8>> {
 /// 8.3 names), then strips the `\\?\` extended prefix; a path that does not
 /// exist canonicalizes its deepest existing ancestor and appends the rest
 /// lexically, so a symlinked directory inside an allowed root cannot smuggle a
-/// target outside it. Port of `node_fns.rs::normalize_for_check`.
+/// target outside it.
 pub fn normalize_for_check(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return strip_extended_prefix(canonical);
@@ -89,15 +84,44 @@ pub fn normalize_for_check(path: &Path) -> PathBuf {
     lexical_normalize(path)
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
+/// Lexically normalize a path: drop `.`, collapse `..` against the previous
+/// component. A relative path keeps its leading `..` (a `..` with nothing
+/// above it cannot be collapsed), and `..` never climbs above a root/prefix.
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
+    let absolute = path.is_absolute();
     let mut out = PathBuf::new();
+    // True while the last meaningful component is a root/prefix: `..` cannot
+    // climb above it (GetFullPathNameW drops it, as does Node).
+    let mut rooted = false;
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if rooted {
+                    continue;
+                }
+                let at_start_or_parent = matches!(
+                    out.components().next_back(),
+                    None | Some(Component::ParentDir)
+                );
+                if at_start_or_parent {
+                    // A relative path keeps leading `..`; an absolute one has
+                    // a root, so this cannot happen there.
+                    if !absolute {
+                        out.push("..");
+                    }
+                } else {
+                    out.pop();
+                }
             }
-            other => out.push(other.as_os_str()),
+            Component::RootDir | Component::Prefix(_) => {
+                out.push(component.as_os_str());
+                rooted = true;
+            }
+            other => {
+                out.push(other.as_os_str());
+                rooted = false;
+            }
         }
     }
     out

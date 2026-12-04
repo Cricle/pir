@@ -5,6 +5,82 @@
 //! `jobs` feature is off: a recycled pid must never be signalled, and that
 //! guarantee is not a job-specific concern.
 
+/// Whether `pid` names a live process.
+///
+/// This is the one liveness probe in the crate. It used to exist four times
+/// (`jobs`, the shell pool, spill sweep, session retention) and the copies had
+/// already drifted apart on Windows: three asked the kernel, while the spill
+/// sweep spawned `tasklist.exe` per pid.
+///
+/// A zombie answers `kill(pid, 0)` but can never run again, so Linux reads
+/// `stat` first; treating a zombie as alive made `status` and `kill` wait
+/// forever when a supervisor died and init had not reaped it yet.
+///
+/// A pid outside the OS range (for example a forged record) must not wrap to a
+/// negative id, where `kill(-1, 0)` would probe every process. Unknown
+/// platforms cannot prove a pid dead and answer `true`.
+#[cfg(unix)]
+pub(crate) fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if linux_process_is_zombie(pid) {
+        return false;
+    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` performs only an existence/permission probe; it
+    // sends no signal.
+    #[allow(unsafe_code)]
+    let result = unsafe { libc::kill(pid, 0) };
+    if result == 0 {
+        return true;
+    }
+    // EPERM means the process exists but belongs to another user.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_is_zombie(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rest) = stat.rfind(')').and_then(|index| stat.get(index + 1..)) else {
+        return false;
+    };
+    matches!(rest.split_whitespace().next(), Some("Z" | "X" | "x"))
+}
+
+#[cfg(windows)]
+pub(crate) fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: the pid is a plain identifier; the returned handle is checked
+    // and closed below.
+    #![allow(unsafe_code)]
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_OBJECT_0};
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: plain pid; handle ownership is checked below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if handle == 0 {
+        // Access denied means the process exists at a higher integrity level.
+        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+    }
+    // SAFETY: handle was just opened and is owned here.
+    let state = unsafe { WaitForSingleObject(handle, 0) };
+    // SAFETY: closing the handle opened above.
+    unsafe {
+        CloseHandle(handle);
+    }
+    state != WAIT_OBJECT_0
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn process_is_alive(_pid: u32) -> bool {
+    true
+}
+
 /// Platform-specific process start token used to detect pid reuse.
 ///
 /// Every caller pairs this with a liveness probe: a recorded pid only belongs

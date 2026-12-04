@@ -1058,7 +1058,7 @@ pub fn settings_schema() -> Value {
         json!({
             "type": "number",
             "description": "Horizontal padding for the input editor.",
-            "default": 0,
+            "default": crate::config::defaults::settings_defaults::EDITOR_PADDING_X,
         }),
     );
     properties.insert(
@@ -1066,7 +1066,7 @@ pub fn settings_schema() -> Value {
         json!({
             "enum": [0, 1],
             "description": "Horizontal padding for transcript content.",
-            "default": 1,
+            "default": crate::config::defaults::settings_defaults::OUTPUT_PAD,
         }),
     );
     properties.insert(
@@ -1074,7 +1074,7 @@ pub fn settings_schema() -> Value {
         json!({
             "type": "number",
             "description": "Maximum visible items in the autocomplete dropdown.",
-            "default": 5,
+            "default": crate::config::defaults::settings_defaults::AUTOCOMPLETE_MAX_VISIBLE,
         }),
     );
     properties.insert(
@@ -1290,7 +1290,7 @@ pub fn settings_schema() -> Value {
         json!({
             "enum": ["off", "streaming", "idle"],
             "description": "Cache-warming profile. \"idle\" also warms between agent runs. Global only because each refresh costs money.",
-            "default": "streaming",
+            "default": crate::config::defaults::settings_defaults::CACHE_WARMING,
         }),
     );
     properties.insert(
@@ -1301,7 +1301,7 @@ pub fn settings_schema() -> Value {
         "tuiMode".into(),
         json!({
             "enum": ["regular", "fullscreen"],
-            "default": "fullscreen",
+            "default": crate::config::defaults::settings_defaults::TUI_MODE,
         }),
     );
     properties.insert(
@@ -1309,7 +1309,7 @@ pub fn settings_schema() -> Value {
         json!({
             "enum": ["transcript", "resume-hint"],
             "description": "No effect in regular TUI mode.",
-            "default": "transcript",
+            "default": crate::config::defaults::settings_defaults::FULLSCREEN_EXIT_OUTPUT,
         }),
     );
     properties.insert(
@@ -1317,7 +1317,7 @@ pub fn settings_schema() -> Value {
         json!({
             "enum": ["auto", "always", "hidden"],
             "description": "No effect in regular TUI mode.",
-            "default": "auto",
+            "default": crate::config::defaults::settings_defaults::FULLSCREEN_SCROLLBAR,
         }),
     );
     properties.insert(
@@ -1325,7 +1325,7 @@ pub fn settings_schema() -> Value {
         json!({
             "type": "boolean",
             "description": "No effect in regular TUI mode.",
-            "default": true,
+            "default": crate::config::defaults::settings_defaults::FULLSCREEN_COPY_ON_SELECT,
         }),
     );
     properties.insert(
@@ -1333,7 +1333,7 @@ pub fn settings_schema() -> Value {
         json!({
             "anyOf": [{ "type": "number" }, { "const": "auto" }],
             "description": "Lines scrolled per wheel event in fullscreen mode; numeric values are clamped from 1 to 100.",
-            "default": "auto",
+            "default": crate::config::defaults::settings_defaults::FULLSCREEN_WHEEL_SCROLL_LINES,
         }),
     );
     properties.insert(

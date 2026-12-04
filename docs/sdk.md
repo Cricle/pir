@@ -692,7 +692,8 @@ OpenAI-compatible adapter — and the core adapter is intentionally compiled wit
 therefore inherits the HTTP stack even with no `provider-*` feature; recorded as PIR-SDK-029.
 The `pir` binary requires only `cli`, which does **not** imply `tools`.
 
-SDK-relevant features: `sdk` (facade), `session`, `skills`, `tools`, `provider-*`, `subagent`, `tool-repair`,
+SDK-relevant features: `sdk` (facade), `catalog` (implied by `sdk`: the embedded provider catalog), `session`,
+`skills`, `tools`, `provider-*`, `subagent`, `tool-repair`,
 `tool-search`, `todo`, `memory`, `mcp`, `context-mode`, `extensions`, `grep-find`, `image-tools`. `with_registry` works without any
 `provider-*`; `endpoint()` fails `build()` naming the missing feature; an environment-resolved catalog model's
 first request ends with the feature-naming error.
@@ -752,6 +753,59 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 ```
+
+### Feature-tier sizes (reproducible in-tree)
+
+`scripts/size_matrix.sh` builds the same `examples/quickstart` consumer and the
+zero-feature `pir-minimal` binary in the in-tree `release-size` profile, and
+prints the table below. Rows are the same feature ladder as above, so a
+regression shows up as a MiB jump in the tier that caused it. The profile is
+`opt-level = 3` + thin LTO + `strip`, i.e. **not** the `opt-level = "s"` number
+in the table above; the tier-to-tier deltas are what the script is for.
+
+| Artifact | Features | Bytes | MiB | Deps |
+|---|---|---:|---:|---:|
+| `pir-minimal` | (none) | 18,651,648 | 17.79 | 147 |
+| `quickstart` | `sdk` | 19,526,656 | 18.62 | 147 |
+| `quickstart` | `sdk,session,skills` | 20,368,896 | 19.43 | 148 |
+| `quickstart` | `sdk,session,skills,provider-openai` | 21,976,576 | 20.96 | 158 |
+| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,641,536 | 23.50 | 161 |
+| `pir` (full CLI + TUI + extensions + all builtins) | `default` | 97,080,320 | 92.58 | 436 |
+
+The step from `pir-minimal` to `sdk` is now almost entirely the embedded
+provider catalog (`catalog`: 44 JSON resources, 852 KB of `include_str!`
+behind `CATALOG_FILES`). `sdk` implies it because the facade resolves models
+from the builtin catalog before layering `models.json`. An embed that builds
+its own `Model` in code and never calls the builtin registry — what
+`pir::minimal` and `pir-minimal` do — leaves it off and ships 0.83 MiB less;
+it then owns the whole model list, and a request for a builtin provider id
+resolves as an unknown provider rather than parsing an embedded file.
+
+The TUI's image stack is separable, so a text-only front end can drop it
+without losing anything else (measured on the slim
+`cli,tools,provider-openai,tui` profile):
+
+| Slim TUI build | Bytes | MiB |
+|---|---:|---:|
+| `cli,tools,provider-openai,tui,image-protocol` (default; previews + paste) | 45,319,168 | 43.22 |
+| the same with `image-protocol` off | 44,167,680 | 42.12 |
+
+`image` (the codec crate) rides `image-protocol`, and `arboard`'s
+`image-data` rides it too, so turning the feature off removes the codec set
+rather than leaving it linked for code that no longer compiles. What the off
+build loses: `terminal.showImages` renders `[Image: …]`, and a pasted image
+that is not already PNG is dropped (PNG paste and text clipboard still work).
+The shipped `pir` keeps the feature on, so its size is unchanged.
+
+Measured 2026-12-04 on `x86_64-pc-windows-gnu`. `sdk` costs 5.6 KiB over
+`--no-default-features`: the facade is re-exports and the engine is the same
+tree. `session,skills` is the tail-page reader (`memmap2`) plus discovery;
+`provider-openai` adds the Responses/Codex/`pi-messages` adapters (10 packages);
+`tools` is the seven core tools. `extensions` is the large step and is
+deliberately absent from this ladder: no embed should pull it without choosing
+to (its cost is recorded per-feature in [`FEATURES.md`](FEATURES.md) §4.1, a GNU
+consumer measurement — another artifact, so the two are not directly
+comparable).
 
 Keep the feature set minimal (`full` is CLI parity, not embeds); when matching an existing profile, `lto`/`codegen-units`
 matter more than `opt-level` for the `pir` code itself.

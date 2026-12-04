@@ -19,7 +19,7 @@ pub use runtime::{
     SessionConfig,
 };
 
-use serde_json::{json, Value as JsonValue};
+use serde_json::Value as JsonValue;
 
 impl NodeRuntime {
     /// Universal entry — mirrors `node_fns.rs::node_call`'s module dispatch.
@@ -91,14 +91,4 @@ fn label(module: &str, op: &str) -> &'static str {
         ("worker", _) => "worker",
         _ => "node.other",
     }
-}
-
-/// Success envelope helper used by the C-ABI glue.
-pub fn ok_envelope(value: JsonValue) -> JsonValue {
-    NodeError::ok(value)
-}
-
-/// The empty payload, used when a JS caller omits its argument.
-pub fn empty_payload() -> JsonValue {
-    json!({})
 }
