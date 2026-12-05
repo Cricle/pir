@@ -1,0 +1,332 @@
+# TUI
+
+pir 的交互式 TUI 是上游 pi-tui 组件的 crossterm 移植（不依赖 `ratatui`；
+帧是 crossterm 之上手写的差分绘制器）：带 kill-ring/undo 的多行编辑器、流式 transcript
+（markdown + diff + 工具渲染器）、对话框、选择器、自动补全以及 alt-screen 模式。
+
+> **源码位置（2026-11-21）：** TUI 是 `pir-tui` crate
+> （`crates/pir-tui/src/`）；下文引用使用历史的 `src/tui/...`
+> 拼写。facade 在 `tui` feature 背后将其重新导出为 `pir::tui`。
+> 见 [`architecture.md`](architecture.md)。
+
+## 布局
+
+- **编辑器**：多行输入，`!` 前缀进入 bash 模式，kill-ring（ctrl+u/ctrl+k/ctrl+y，alt+y 轮转）、undo，
+  路径的 `@file` 自动补全、命令的 `/` 自动补全、历史（`up`/`down`）、翻页滚动。
+- **Transcript**：assistant 消息以 markdown 渲染流式输出；工具调用渲染为卡片（标题行 + shell 工具的实时
+  输出 + 状态尾部 `(exit N)` / `Took Xs`）；compaction 和通知渲染为带边框的条目。
+- **Alt-screen**（默认全屏 `tuiMode`；在 `/settings` 中循环 `tui-mode` 行）：可滚动的视口，
+  带搜索（`ctrl+f`，不是 `/`）、选择复制和滚动条；上游的滚动几何（maxScrollTop 钳制）。
+- **图像预览**：`/image <path>` 在存在解析出的内联图像协议时（`terminal.images` 或侦测，包括
+  `PI_IMAGE_PROTOCOL`；Kitty 会转码非 PNG 负载），否则以半块真彩色预览
+  渲染本地 PNG/JPEG/GIF/WebP（最多 20
+  行，`terminal.imageWidthCells`，默认 60 列）。`terminal.showImages: false`（或没有
+  `image-protocol` feature 的精简构建）渲染上游文本回退 `[Image: <path> [<mime>] <WxH>]`，并附加读取或
+  解码错误。相对路径以活动 session 的 cwd 为基准解析。
+
+## 鼠标与选择
+
+鼠标捕获仅在全屏 alt-screen 模式下启用（上游 `EnableMouseCapture`：按钮 + 移动
+跟踪、SGR 编码、`?1000h/?1002h/?1003h/?1006h`）；常规模式使用终端滚动缓冲。
+
+在 Windows 上，控制台可能丢弃携带鼠标报告 `ESC` 的记录，因此 `[<Cb;Cx;CyM|m` 会作为逐字节
+按键记录到达。`StdinGate::claim_console_mouse`（Windows 上默认开启）会在 50 ms 序列
+窗口内保留可信前缀，忽略配对的 key-up 记录，并发出 `Event::Mouse`；无法成为报告的运行（`[x`、在第三个参数之前
+出现终止字节、形状不符合按钮文法、窗口过期）会作为
+键入输入释放，因此不会吞掉或凭空发明任何字节。只有 Windows 承担代价。由
+`scripts/tui_conpty/scenarios/s34_console_mouse_no_typing.py` 锁定。
+
+可用的功能：
+
+- **滚轮**滚动 transcript 视口：一格移动 `fullscreenWheelScrollLines`（`"auto"` 加速快速
+  旋转最多六行，数字则固定，钳制在 1..=100）；Alt+滚轮移动 5×。在 dock 上滚动仍然会
+  滚动 transcript（上游 primary-scrollable 回退）；当对话框/选择器 overlay 聚焦时，只有
+  滚轮被路由。
+- **拖动选择**：按下左键并拖动；选区在释放时复制（`fullscreenCopyOnSelect`，默认开启）并闪现
+  `Copied!`/`Copy failed`。双击没有特殊行为。选区覆盖所有被绘制的内容——
+  transcript 和 dock 行（编辑器、页脚、打开的对话框/选择器）——通过 `TuiCore::screen_row_to_buffer_row`。
+  复制文本与屏幕单元格一致：去除 ANSI 样式，按字素簇计数列，宽 CJK
+  单元格整体保留/丢弃。
+- **滚动条**（`fullscreenScrollbar`，仅全屏 alt-screen——常规模式保留其终端滚动缓冲，
+  绝不预留列或绘制条，`"always"` 亦然）：`"always"` 预留 transcript 的最后一列
+  并绘制轨道 + 滑块；`"hidden"` 从不绘制；`"auto"`（默认）在 transcript
+  溢出*且*最近一秒内有滚动手势时显示瞬态条（1000 ms 淡出）。滑块随视口移动
+  （滚轮、翻页键、搜索跳转）。
+- **搜索**（仅全屏；原生 Windows/WSL 上为 `ctrl+f`，其他地方为 `ctrl+shift+f`——`tui.altScreen.search`）
+  高亮匹配项；搜索框渲染在 transcript 顶部。窗口化搜索按内容为每行缓存
+  去除 ANSI 的语料，因此只有变化的行会被重新解析，未变化的帧不做
+  语料处理（`altscreen_search.rs` 中的 `SearchFrameCache`）。展开的 shell 工具输出预览以只读 `memmap2::Mmap`
+  读取 spill 文件（`tui/spill_preview.rs`，由 `session` 设闸；空/映射失败/非 UTF-8 或
+  >8 MiB 的回退体使预览不可用，内存尾部如常渲染——58 MB 的 spill
+  预览约 1.0 ms，而整文件读取约 59 ms）。
+
+键入完整的 `[<Cb;Cx;CyM` 形状会被认作鼠标（这是无 ESC 支持的代价）；带 ESC 前缀的
+拼写（`PIR_TUI_VT_INPUT` 开启，Windows 默认；Unix 终端始终如此）保持字节解码器路径。
+
+**快速键入爆发合并为一次粘贴。** Windows 控制台在一个排空窗口内以逐字符记录交付一长串快速按键；
+一串 `CONSOLE_BURST_MIN_CHARS`（8）或更多可打印键（或任何包含换行符的串）
+会被改写为单个 `Event::Paste`，因此编辑器一次插入，而不是逐字符重跑自动补全。
+当选择器或打开的 transcript 搜索拥有焦点，以及当不接收文本的对话框打开时，
+合并会被跳过，因此这些表面保持逐键语义。打开的搜索框会通过把粘贴块展开进其查询来消费它
+（`paste_into_search`，上游聚焦组件的 `handleInput` 行为），而不是
+吞掉它——PIR-TUI-023 修复了丢弃爆发的 bug。
+
+滚轮/选择之外的鼠标行为：
+
+- **滚动条拖动**：在可见轨道上按下左键会抓住它，跳到指针位置，移动时拖动，在释放时
+  结束；overlay 焦点阻止这一族（滚轮除外）；在隐藏的 `"auto"` 条上按下会显示它并
+  落到选择。
+- **悬停激活的滑块**：`█` 仅悬停时显示；悬停让 `"auto"` 无需计时器保持活跃；离开会开始新的
+  逗留。
+- **“↓ Jump to latest message”**：当滚动离开或被搜索固定时，绘制在裁剪区的最后一行；
+  点击返回底部并恢复跟随。
+- **搜索框**：三行右上 overlay，悬停时下划线的可点击 prev/next（`↑ Shift+Enter · ↓
+  Enter`，窄时使用裸箭头）。
+- **Windows 右键粘贴**：VS Code 之外的裸次级按下返回 `AltMouseRoute::PasteClipboard`；
+  剪贴板通过闸门作为一次带括号粘贴喂入聚焦组件。
+
+`tui.altScreen.*` 组合键（`bottom: ctrl+end`、`top: ctrl+home`、`search: ctrl+f` 在原生 Windows/WSL 否则
+`ctrl+shift+f`、`searchNext: enter|ctrl+g`、`searchPrevious: shift+enter|ctrl+shift+g`、`searchClose: escape`）位于
+`src/tui/altscreen_search.rs` 中的 `ALT_SCREEN_KEYBINDINGS`，与上游逐字一致（按平台分支的搜索组合键
+首先通过 `config/keybindings.rs` 解析）。路由尊重每个 id 的 settings 覆盖；绘制的标签
+（`key_display_text`）解析 config 层 → 该表 → `tui` 注册表并显示默认拼写，而非
+settings 覆盖（标签接缝没有实时映射）。
+
+**旧式 X10 报告**（`ESC[M` + 3 字节）会像上游的 `parse_csi_normal_mouse` 一样解码，并喂入
+`decode_input_sequence`。**无 ESC** 的 X10 尾部被刻意不认领：`[M` + 3 字节与键入无法区分，
+且 Windows 控制台只会在 SGR 模式下丢弃其丢失会产生影响的 ESC。
+
+**OSC-8 超链接**可点击：`osc8_link_at_column` 找到某列的链接；URL 在左键
+按下时捕获，任何拖动都会清除，且仅为点击打开（释放单元格 == 按下单元格；无修饰键门控），消费
+该手势（`AltMouseRoute::OpenUrl` → `open_browser`，MCP OAuth 流使用的助手）。markdown
+渲染器在 `global_hyperlinks()` 开启时发出该 run（在 TUI 启动时由 `terminal.hyperlinks` 固定），否则发出 `text
+(url)`；换行的链接保持可点击，且被中段裁剪的链接在省略号之前关闭。
+
+仍与上游不同的是：在窗口化 transcript（巨大 session）中，band 保持有界，因此需要
+更旧历史的搜索会执行**有界向后遍历**——探测常驻未物化的条目，然后按页从磁盘加载更旧
+历史（`LoadOlder` 向上滚动所用的读取），直到找到匹配页、到达 session 起点，或
+触及其边界（16 页 / 4 MiB）。遍历进行时搜索框显示 `…`；仅当整个
+session 都被搜索过时才显示 "No matches"，当边界阻止时显示 "No match so far"；`n/m` 统计带入 band 的匹配数。
+新的按键会取代遍历，Esc 中止它，晚到的页回复仍作为普通历史加载，但无法
+完成遍历（`altscreen_search::SearchWalk`）。Prompt 导航保持在已物化的 band 之上；在 Windows 上
+晚到的回复形状串（`[?61;…c`）仍会到达编辑器（`stdin_buffer` 文档）。
+
+## 工具卡片
+
+每次工具调用通过其渲染器渲染：`bash`/`powershell`（`$ cmd` / `PS> cmd`）、`read`（path + 行范围）、
+`edit`/`write`（path + diff）、`grep`、`find`、`ls`、MCP（`mcp__server__tool`）以及扩展渲染器。Shell
+输出实时流式输出（节流的滚动快照，上游 `emitOutputUpdate`）。后台调用（任何工具上的 `background:
+true`）会在该轮之后保持其卡片运行；状态行携带 `bg: N`，卡片在调用
+结算时翻转为真实输出。
+
+Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上运行，异步 `ctx.ui`
+被抑制（`has_ui=false`）：`ctx.ui.select/confirm/input/editor` 立即解析为 `undefined`，而不是
+排队一个唯一的排空者是受阻渲染器线程的对话框。同步 UI（`notify`、`setStatus`、
+`setTitle`、编辑器文本）继续工作。
+
+## 活动 overlay
+
+内置活动表面使用与扩展相同的原生 `ctx.ui.custom` overlay 槽位，因此它们仅在打开时
+为模态，且除其紧凑的 dock widget 外绝不占用永久的帧行。
+
+- **`/todos`** 打开任务列表。`↑`/`↓` 选择，`enter` 展开描述/所有者/依赖，`space`
+  推进 `pending → in_progress → completed`，`d` 删除任务（墓碑），`esc` 关闭。始终可见的
+  `todos` widget 上限为 12 行；`ctrl+shift+t` 切换其单行摘要。
+- **`/subagents`**（或 `ctrl+shift+a`）打开实时/最近的 subagent 列表。行显示 agent、mode 步骤、状态、
+  已用时间、轮次和 token。`↑`/`↓` 选择，`enter` 展开任务/模型/用量/输出，`x` 中止
+  选中的运行中子进程（按运行 `AbortSignal` 与父进程的组合），`esc` 关闭。紧凑的
+  `subagents` widget 仅在工作运行时或完成后 12 秒内出现。
+- **通知。** Subagent 开始/完成/中止和后台工具完成会追加单行 transcript
+  通知。并行批次发出一个聚合的开始通知，而非每个子进程一个。原生插件即使
+  session 没有 JS 运行时也会排队呈现通知；有 JS 运行时则同样的值经由
+  其有界通知队列。完整的 subagent/后台结果仍会落入其正常的 transcript
+  块。
+
+## Session 模式
+
+`/mode` 切换当前 session 的工作模式。它是用户触发的；模型无法进入或离开某个
+模式。该命令由 `mode` builtin 注册（由 `subagent` feature 设闸）。
+
+- **`/mode foreman`**——主 agent 变成只读 foreman/router。它制定计划，把每个工作区
+  变更或命令委派给现有的 `subagent` 工具，用只读工具检查结果，并且必须在报告完成之前
+  获得独立的 `reviewer` 裁决。宿主从面向模型的工具列表中隐藏每个未列入允许清单的工具
+  声明（因此 `bash`、`edit`、`write`、`codemode`、`ctx_execute`、
+  `memory` 和 MCP 工具不会被提供），且若猜中隐藏的名称，`tool_call` 接缝仍会作为执行围栏阻止它们。
+  Worker 子进程保持其正常工具表面；该模式不会改变 `subagent`
+  本身。状态行显示 `MODE: FOREMAN`。
+- **`/mode plan`**——只读调查与规划模式。会变更的工具被隐藏并阻止；只有
+  `scout`、`planner` 和 `reviewer` subagent 可以运行。模型先调查，然后调用模型可见的
+  `submit_plan` 工具，附上具体计划（有序步骤、要更改的文件、风险）以及必需的
+  `verification` 精确 shell 命令数组；自由文本被拒绝。对于可运行的
+  交付物（程序、脚本或页面），至少一条命令应执行交付产物的启动和首次
+  执行周期；仅解析器、grep 或源码检查是不够的。该工具在闸门处被阻止
+  并创建 plan 审批：`/approvals` 显示计划决策对话框。批准会把 session 切换到
+  normal 模式，并作为 follow-up 发回已批准的计划，以便使用完整工具表面执行。
+  验证命令成为执行契约：只有当某条已声明命令的成功工具调用（零退出状态、无错误）
+  发生之后，运行才可正常收尾。否则宿主会注入
+  `EXECUTION CONTRACT` 提醒，最多 3 次，然后以 `PHASE: UNVERIFIED` 收尾。首次成功会使契约
+  退役（一次性），而通过 id 和调用仍会记入 journal 以供审计。拒绝则保持 plan 模式并
+  要求修订。计划文本和决定会记入 journal，并在恢复后保留。状态行显示
+  `MODE: PLAN`，直到批准或显式切换模式。
+- **Reviewer 闸门**——在任何非 reviewer 的 `subagent` 调用之后，`agent_before_settle` 边界会检查最新的
+  reviewer 结果。首选 reviewer 回复是其第一行的 JSON 对象，
+  `{"verdict":"PASS"|"FAIL","evidence":"..."}`；内置 reviewer 还会报告
+  `"visual":"verified"|"not_checked"`，但这仅供参考——闸门读取 `verdict`。
+  为兼容起见，首行为纯 `PASS`/`FAIL` 也可接受。
+  `FAIL`、出错的子进程或无 reviewer 结果会注入一条可见的 `FOREMAN GATE` 消息并继续运行。
+  新的 worker 会使先前的 PASS 失效。闸门对每个 worker 代数最多提醒 3 次；当
+  预算耗尽时，运行可以收尾，但页脚变为 `PHASE: UNVERIFIED` 并发布警告。
+- **阶段**——mode 激活期间，页脚携带 `PHASE: PLANNING|DELEGATING|REVIEW|REWORK|VERIFIED|
+  UNVERIFIED`。这是建议性状态，不是独立的调度器。
+- **边界组合**——来自多个插件的 `turn_end`/`agent_before_settle` 结果会组合
+  （`continue` 取或，`entries` 拼接），而不是一个插件的结果覆盖另一个的。
+- **`/mode normal`**——清除 mode、闸门状态、待处理审批和阶段，并恢复基线
+  prompt、工具和状态行。
+- **`/mode`**——打印当前 mode。
+- **`/foreman`**——foreman 专属设置。`/foreman status` 显示阶段和待处理审批；
+  `/foreman worktree on|off` 要求干净的 git 仓库，`/foreman router inline|process` 选择
+  执行后端，`/foreman approvals auto|manual` 选择审批策略，`/foreman clean` 移除
+  保留的 worktree。
+- **`/approvals`**——列出待处理的 worker 委派，并在附加了 UI 时打开批准/拒绝对话框。
+  手动审批在 `tool_call` 处以稳定的 approval id 阻止 worker；批准会发送一条触发轮次的
+  自定义消息，使 foreman 重试委派。被拒绝的调用不会创建 worker 代数。
+- **持久化 journal**——`<session>.foreman.jsonl` 存储 mode、阶段、代数、reviewer 调用 id、提醒
+  计数、settings 和审批。它在恢复/重载时被重放，并优先于 transcript 扫描；
+  缺失的 journal 回退到 `<session>.mode.json` 加 transcript 重建。
+- **Worktree**——当 `worktree on` 时，每个 worker 在干净的 git worktree 中运行；成功的更改会被提交
+  并合并回，冲突会保留 worktree 并使任务失败。Reviewer 调用针对合并后的工作区运行；
+  FAIL 是正向修复，而非自动回滚。
+- **进程路由**——当 `router process` 时，每个 subagent 任务作为独立的 `pir --mode json --no-session`
+  进程运行，带 agent 主体、模型和工具允许清单。inline 后端仍是默认。
+- 运行进行中时会拒绝切换。新建和 fork/克隆的 session 以 normal 启动；恢复或
+  重载的 session 从 journal/附属文件恢复其 mode。临时（`--no-session`）session 仅在内存中
+  保留 mode。Normal 和 plan session 完全跳过收尾负载（该 mode 的动态事件谓词
+  仅在 foreman 模式中通告 `agent_before_settle`）。
+
+### 脱离式 foreman
+
+`pir foreman run "<task>"` 启动一个脱离式 job（或 `--foreground`），它会从 session
+附属文件恢复 foreman mode，并写入普通 session transcript/journal。`status`、`logs [--follow]`、`abort`、`approve`、`deny`、
+`resume` 和 `clean` 对该 session 操作。后台手动审批是异步的：第一次运行可能在受阻的委派处
+收尾，然后 `approve`/`deny` 追加决定并启动新的运行。不存在
+长期存活的多客户端 daemon 或实时 TUI 附加；运行时使用 `logs --follow`，退出后使用 `resume`。
+两种启动模式都会把耗尽的 reviewer 闸门报告为失败：`--foreground` 在返回前检查 journal，
+且脱离式子进程携带 `PIR_FOREMAN_STRICT_EXIT=1`，使 print 宿主在阶段为
+`UNVERIFIED` 时以非零退出（因此 job 的退出状态也失败）。已验证的运行仍以零退出。
+
+## 模式
+
+- Steering：在运行执行时发送消息（排队，在工具批次之间应用）。
+- Esc 中止当前运行；`/quit` 退出；ctrl+c 中止（空闲时双击退出）。Esc 不会取消
+  后台工具调用——它们随 session 结束（切换或退出）。
+- `/resume`、`/tree`、`/fork`（默认最新用户消息）、`/clone`、`/export`（HTML）、`/session`
+  （用量/成本）。`/fork` 和 `/clone` 报告与上游逐字一致的状态文本（`Forked to new session` /
+  `Cloned to new session`，PIR-TUI-019），并用被 fork 出去的用户消息填充输入区。
+  `/resume` 列出 session 目录一次，并在内存中过滤当前 cwd（Tab 切换到完整列表）；它
+  不会按作用域重新扫描文件。`/export` 使用活动主题的颜色渲染 session（上游
+  `themeName`），并且需要一个已持久化的 session 文件：临时 `--no-session` 运行把 transcript 保存在
+  `AgentSession.history` 中，没有可渲染的 `SessionManager`，因此 `/export` 和 RPC 的 `export_html` 会
+  报告 `cannot export an in-memory session (--no-session)`（上游导出其实时的内存 manager）。
+- Session 标签页：`/sessions` 打开一个选择器，列出打开的标签页和 cwd 的已持久化 session；`/sessions
+  new|next|prev|close|<index>|<path>` 直接动作；ctrl+tab / ctrl+shift+tab 循环标签页。只有活动标签页的
+  session 在 worker 中是实时的（切换复用 `/resume` 的附加）；新标签页的 stem 标题在其首次运行时
+  成为第一条 prompt 的预览。
+- 分页（巨大）session：`/tree` 和 `/fork` 列出整个历史而不加宽——被跳过的前缀一次流式
+  一个条目，transcript 绝不变为常驻。遍历位于
+  `SessionManager::for_each_tree_row` 中；`tree_entries_streamed` 把行事实
+  （`kind_hint`/`preview`/`tool_name`/labels）映射到选择器。对前缀行采取动作会加载该点的文件；
+  session 保持分页，直到某个选择需要条目。
+
+## 终端集成
+
+主题默认值的 OSC 11 背景自动侦测；OSC 7501 程序状态（选择加入，`PI_PROGRAM_STATUS=1`）；
+带括号粘贴；可选硬件光标（`PI_HARDWARE_CURSOR` / `Show hardware cursor` settings 行）。
+
+`showHardwareCursor`、`terminal.showTerminalProgress` 和 `terminal.clearOnShrink` 在启动时读取，也会
+从 `/settings` 实时应用（PIR-TUI-017/018）：光标单元格和 OSC 9;4 进度闸门在下一
+帧/运行时移动，而 `clearOnShrink` 以自上次清除渲染以来绘制的最高帧为准，对主屏幕差分绘制器的全量重绘
+设闸（默认 false，上游 `SETTINGS_DEFAULTS`——默认值
+未变）。Alt-screen/窗口化渲染器把每一帧钳制到可见行，因此 `clearOnShrink` 在那里
+没有可见效果——该设置仅主屏幕有效，与上游独立的 alt-screen 渲染器一致。
+
+页脚的 git 分支直接来自读取 `.git/HEAD`——每 5 秒轮询（`GIT_BRANCH_POLL_INTERVAL`，
+`src/tui/terminal.rs:4769`），遍历父目录并跟随 worktree/submodule 使用的 `gitdir:`
+间接。`git rev-parse --abbrev-ref HEAD` 仅在直接读取无法回答时作为一次性
+回退（裸设置、异常的 `GIT_DIR` 布局）。
+
+`terminal.hyperlinks` 和 `terminal.trueColor` 在 TUI 启动时固定（`set_global_hyperlinks` +
+`set_color_mode_override`）。pir 目前还没有 settings 重载钩子，因此之后的更改会在下一次 TUI 启动时应用。
+
+## 与上游的刻意偏差
+
+这些是刻意为之，绝不能由对等性检查“修复”回去。每个都命名了
+上游行为、pir 的行为和原因。
+
+### 1. PIR-TUI-027——全量重绘绝不清除终端滚动缓冲（`3J`）
+
+上游 `packages/tui/src/tui-main-screen.ts` 的 `fullRender(true)` 发出
+`ESC[2J ESC[H ESC[3J`（“清屏、归位、然后清除滚动缓冲”），且
+`TuiCore::invalidate_frame` 过去会逐字节镜像该字节序列。
+
+pir 偏离：主屏幕全量重绘仅清除**屏幕**
+（`ESC[2J ESC[H`），绝不发出 `ESC[3J`。这覆盖每个调用方：
+
+- `clearOnShrink` 闸门（`src/tui/core.rs`，偏离上游
+  `tui-main-screen.ts` 的 `fullRender(true)`），
+- 常规模式 transcript 窗口滑动
+  （`TuiCore::invalidate_baseline_keep_scrollback`，PIR-TUI-027），
+- 写入者丢弃关键帧（`force_screen_clear`，它一直就是这样工作的）。
+
+`TuiCore::invalidate_frame` 仍会发出 `3J`；它保留给表面确实离开并重新进入主屏幕的情形
+（`/resume` 选择器、外部编辑器、SIGCONT 重建），此时帧上方陈旧的滚动缓冲会
+主动出错（重复的启动头部，见 PIR-TUI-018）。
+
+原因（PROTOCOL v8，“性能优化边界” §1/§5c）：在主屏幕上，终端的
+滚动缓冲**就是**用户的 transcript 历史。有界 transcript 窗口
+重定基、外观上的收缩重绘或丢弃的写入帧，绝不能丢弃用户已经滚动过去的
+行——那是“用用户可见信息换取更廉价的重绘”，而协议禁止这么做。上游付出这一代价；
+pir 不付出。
+
+### 2. PIR-TUI-027——有界 transcript 窗口宣告其截断
+
+pir 最多物化巨大 session 的 `TRANSCRIPT_WINDOW_MAX_ENTRIES`（512）/
+`TRANSCRIPT_WINDOW_MAX_BYTES`（4 MiB）个条目
+（`src/tui/terminal.rs`；上游没有这样的上限）。每当 band 从非零绝对索引开始时，`ChatBlockCache`
+会在第一个已物化条目上方绘制一个引导行：
+
+```
+... (<N> earlier entries, <load-key> to load)
+```
+
+`N` 是窗口的绝对起点（不在屏幕上的确切条目数）。
+`<load-key>` 在全屏表面中是 `tui.altScreen.top`（`Ctrl+Home`）；常规模式表面
+没有视口绑定，因此该行改为
+`scroll up to load`。滚动到 band 顶部会每帧按一个 `TRANSCRIPT_WINDOW_STEP_ENTRIES` 块继续扩展窗口，
+且一旦常驻前缀被完全物化，分页加载更多就会从磁盘流式加载更旧的页
+（`LoadOlder`），因此条目 1 可触达。在此变更之前，截断是
+静默的，用户会将其读作“窗口历史被重置了”。
+
+原因：PROTOCOL v8 §5(a)/(b)——仅尾部窗口是允许的，但它必须
+(a) 告诉用户省略了多少，并且 (b) 保持被省略的内容
+可触达。
+
+### 3. PIR-TUI-027——窗口扩展仅在移动时自行驱动
+
+有界 transcript 窗口每帧扩展一个 `TRANSCRIPT_WINDOW_STEP_ENTRIES`
+块，而帧只在交互循环为脏时发生。
+为了让 `Ctrl+Home` 一路走到条目 0 而无需用户反复按键，循环在滚动视图仍
+接近 band 顶部**且其上仍有条目**时保持自身为脏。
+
+该自驱动条件以 band 在刚才渲染的那一帧中**确实**移动过为前提
+（`transcript_window.start()` 严格低于其帧起始值）。去掉该闸门会重新引入永久的重绘循环：
+一旦 band 超过
+`TRANSCRIPT_WINDOW_MAX_BYTES`（4 MiB），`advance_window` 就拒绝扩展，因此在肥 session 的顶部，
+“接近 band 顶部”的答案永远为真，而扩展永远不会
+发生。闸门之前测得：97-99 % CPU 持续占用，且写入 19 MB 日志
+而屏幕毫无变化；之后：14 % → 0 %，并在用户请求的物化完成后
+降至个位数
+（`scripts/tui_conpty/round68_tui027_spin_probe.py`，PIR-TUI-028）。
+
+字节上限不可为了把跳转变成一次性而妥协：它正是
+让窗口化值得拥有的同一内存边界。用户反而得到的是
+截断引导行，它始终说明 band 上方还有多少条目，因此“还有更多吗”从不含糊。

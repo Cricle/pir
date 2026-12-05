@@ -57,6 +57,14 @@ pnpm-lock.yaml
 !clients/pi-phone-pwa/**
 # Native-shell embedded runtime asset is Rust source input, not a Node artifact.
 !crates/pir-native-shell/assets/app.js
+# pir marketing site: a Vue 3 + TypeScript app whose source IS versioned, even
+# though the files are .ts/.vue and it has a package.json. Only the dependency
+# tree and the build output are ignored — `site/web/dist` is what `pir-site`
+# serves and it is rebuilt with `npm run build`.
+!site/**
+site/web/node_modules/
+site/web/dist/
+site/server/target/
 
 # OS
 .DS_Store

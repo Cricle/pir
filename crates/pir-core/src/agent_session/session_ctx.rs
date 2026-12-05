@@ -2810,11 +2810,11 @@ session does not have"
                 {
                     let id = provider.id();
                     if !authenticated.iter().any(|known| known == id)
-                        && crate::ai::providers::has_configured_auth_in(
+                        && (crate::ai::providers::has_configured_auth_in(
                             &self.agent_dir,
                             id,
                             &environment.api_keys,
-                        )
+                        ) || provider_declares_a_live_credential(provider.as_ref()))
                     {
                         authenticated.push(id.to_owned());
                     }
@@ -3004,6 +3004,33 @@ session does not have"
             None => crate::extensions::resources::ExtensionResourceReload::default(),
         }
     }
+}
+
+/// Whether `provider` itself declares a credential that is live in this
+/// process (`Provider::api_key_auth`'s env vars and bearer vars).
+///
+/// [`crate::ai::providers::has_configured_auth_in`] answers from three places:
+/// a `models.json` key, the provider's entry in the BUILT-IN
+/// `env_api_keys::all` table, or `auth.json`. A provider the host does not
+/// know — an extension-registered one, or any provider whose env vars are not
+/// in the built-in table — is invisible to all three, so `pi.setModel()` on it
+/// returned `false` and the change never happened. Registering
+/// `ApiKeyAuth::new("Key", vec!["MY_VAR"])` and exporting `MY_VAR` IS a
+/// configured credential, so the registry's own declaration has to count.
+///
+/// `federation`/OAuth flows are not consulted: they may perform I/O or a
+/// network exchange, and this predicate runs on the session-context push.
+fn provider_declares_a_live_credential(provider: &dyn crate::ai::provider::Provider) -> bool {
+    provider.api_key_auth().iter().any(|auth| {
+        auth.env_vars
+            .iter()
+            .chain(auth.bearer_env_vars.iter())
+            .any(|name| {
+                std::env::var(name)
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false)
+            })
+    })
 }
 
 /// Identity of every file [`crate::ai::providers::load_pi_environment`] reads

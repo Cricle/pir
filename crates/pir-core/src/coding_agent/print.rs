@@ -2099,6 +2099,28 @@ impl PrintToolLoadout {
             &self.hidden_declarations,
         )
     }
+
+    /// Every registered tool as a typed definition, in registry order.
+    ///
+    /// This is the `SessionService::all_tools()` answer: the tools a native
+    /// plugin may enumerate (the `mode` builtin decides what to HIDE from it,
+    /// `mcp` derives its exposure surface from it). It is the registry, not the
+    /// declaration — a hidden or inactive tool is still enumerated, otherwise
+    /// hiding could never be expressed.
+    pub fn tool_surface(&self) -> Arc<[crate::plugins::services::ToolInfo]> {
+        let defs: Vec<crate::plugins::services::ToolInfo> =
+            crate::coding_agent::tools::tool_definitions(&self.registry)
+                .into_iter()
+                .map(|tool| {
+                    crate::plugins::services::ToolInfo::core(
+                        tool.name,
+                        tool.description,
+                        tool.parameters,
+                    )
+                })
+                .collect();
+        Arc::from(defs)
+    }
 }
 
 /// Re-activate the deferred/codemode tools a resumed transcript recorded in
@@ -2987,6 +3009,104 @@ fn auto_activate_mcp_discovery(loadout: &mut PrintToolLoadout, plugins: Option<&
     let _ = (loadout, plugins);
 }
 
+/// Apply a mode plugin's tool contract to a print loadout: the plugin-wide
+/// hidden declarations plus the tools a stateful plugin requires to stay
+/// active.
+///
+/// The session host applies both in `AgentSession::build_tool_loadout`
+/// (`agent_session/tools.rs`): `required_active_tools()` is unioned back into
+/// the default-tools selection, and `hidden_tool_declarations()` narrows what
+/// the request declares. Print used to apply neither, which produced a hard
+/// failure rather than a weaker declaration:
+///
+/// - `--perf-profile efficient` (or an explicit `--tools read,bash,edit,write`)
+///   narrows the active set to the core four. A large prompt then still routed
+///   into foreman, whose whole contract is "delegate through `subagent`" — but
+///   `subagent` was outside the narrowed active set, so every delegation
+///   answered `Tool subagent not found` while every direct tool answered
+///   `Foreman mode: direct tool ... is blocked`, and the run settled
+///   successfully having done nothing. (Print now refuses the foreman lane
+///   outright; the union still matters for any mode plugin that requires a
+///   tool, and for a host that does drive a gated lane.)
+/// - A small/medium lane narrows the DECLARATION (`lane_declared_set`) in the
+///   session host; print ignored that too and declared the full loadout.
+///
+/// An explicit selection still wins for the `required` union, exactly as in
+/// the session host: `--tools` is the user's instruction and a profile is a
+/// preset, so only `uses_default_tools()` sessions get the union. The hidden
+/// declarations apply either way — they narrow what is *told*, never what is
+/// callable.
+fn apply_mode_tool_contract(
+    loadout: &mut PrintToolLoadout,
+    plugins: Option<&PluginHost>,
+    uses_default_tools: bool,
+) {
+    let Some(plugins) = plugins else {
+        return;
+    };
+    let mut widened = false;
+    if uses_default_tools {
+        let required = plugins.required_active_tools();
+        for name in required {
+            if !loadout.active.iter().any(|active| active == &name) {
+                loadout.active.push(name);
+                widened = true;
+            }
+        }
+    }
+    if widened {
+        loadout.declared =
+            crate::agent::tool_execution::declared_tools(&loadout.registry, &loadout.active)
+                .iter()
+                .map(|tool| tool.name().to_owned())
+                .collect();
+        loadout.callable =
+            crate::agent::tool_execution::callable_tools(&loadout.registry, &loadout.active)
+                .iter()
+                .map(|tool| tool.name().to_owned())
+                .collect();
+    }
+    let plugin_hidden = plugins.hidden_tool_declarations();
+    if plugin_hidden.is_empty() {
+        return;
+    }
+    let declared: std::collections::BTreeSet<String> = loadout.declared.iter().cloned().collect();
+    let mut hidden: Vec<String> = loadout
+        .registry
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .filter(|name| !declared.contains(name))
+        .collect();
+    for name in plugin_hidden {
+        if !hidden.iter().any(|existing| existing == &name) {
+            hidden.push(name);
+        }
+    }
+    loadout.hidden = hidden;
+    // The same names must ALSO leave the request declarations. `hidden` is the
+    // system prompt's `hiddenTools` input; `hidden_declarations` is what
+    // `definitions()` filters out of the wire. Writing only the first left
+    // `submit_plan` — a plan-mode-only tool — in every normal-mode print
+    // request's `tools` array (measured: 881 B of a 20 268 B body) even though
+    // the prompt's tool list already hid it. A name is hidden here for the
+    // same reason in both places: the host says the model cannot use it.
+    let plugin_hidden = plugins.hidden_tool_declarations();
+    loadout.hidden_declarations.extend(plugin_hidden);
+}
+
+/// Test seam: the exact function `run_print` calls where the loadout is
+/// frozen, without building a whole run. The regression tests in
+/// `tests/print_mode_contract.rs` use it so they pin production behavior
+/// rather than a copy of it.
+#[doc(hidden)]
+pub fn apply_mode_tool_contract_for_test(
+    loadout: &mut PrintToolLoadout,
+    plugins: Option<&PluginHost>,
+    uses_default_tools: bool,
+) {
+    apply_mode_tool_contract(loadout, plugins, uses_default_tools);
+}
+
 /// Output mode for one print run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
@@ -3111,6 +3231,23 @@ pub struct PrintOutcome {
     /// - a background call the run started had to be aborted at exit
     ///   (text mode only).
     pub exit_code: i32,
+    /// `true` when the run's own verification gate ended UNVERIFIED — the
+    /// declared `--check` was never satisfied. The text/JSON output is
+    /// unchanged (the model's answer is still there); the CLI maps this to a
+    /// nonzero exit so a caller cannot mistake "claimed done" for "verified
+    /// done".
+    ///
+    /// On this host that is always the declared-check floor: `pir print`
+    /// reports [`ExtensionMode::Print`](crate::plugins::services::ExtensionMode::Print),
+    /// so the mode builtin refuses the foreman lane (its reviewer gate has
+    /// nobody to answer it) and no reviewer budget can be spent here.
+    ///
+    /// Read from the mode plugin's live phase status cell before the plugin
+    /// host shuts down, not from the journal: print only opens a journal when
+    /// a mode is active at `session_start`, so a plain `--check` run never has
+    /// one. A run with no mode plugin is never unverified — there is no gate
+    /// to have failed.
+    pub unverified: bool,
 }
 
 /// The exit status of a print run whose final result carries
@@ -3126,6 +3263,15 @@ pub struct PrintOutcome {
 /// the exit code must not read a terminal error as success. Text mode keeps
 /// its upstream `Err`-propagation path, which produces the same status.
 pub const TERMINAL_ERROR_EXIT_CODE: i32 = 1;
+
+/// Exit status of a print run whose verification gate ended UNVERIFIED.
+///
+/// Distinct from [`TERMINAL_ERROR_EXIT_CODE`]: the run itself completed and
+/// produced an answer, but nothing proved the answer is correct. A caller can
+/// tell "the request failed" (1) from "the request finished without proving
+/// the work" (3) — the same split `scripts/perf/ab-ar/run_ab.mjs` uses for a
+/// quality verdict.
+pub const UNVERIFIED_EXIT_CODE: i32 = 3;
 
 /// Options for [`run_print`].
 pub struct PrintOptions {
@@ -3434,6 +3580,7 @@ pub async fn run_print_with_environment(
                 return Ok(PrintOutcome {
                     text: String::new(),
                     exit_code: TERMINAL_ERROR_EXIT_CODE,
+                    unverified: false,
                 });
             }
             return Err(anyhow::anyhow!(message));
@@ -3588,6 +3735,13 @@ pub async fn run_print_with_environment(
     // and read the path through `ctx.session()`. Without this bind a headless
     // `/mode plan` approval only lived in memory, so `pir foreman approve`
     // had no journal to resolve.
+    //
+    // The same service carries the entry snapshot (`set_entries` below): the
+    // interactive host answers `SessionService::entries()` from the snapshot
+    // it retains, and the `mode` builtin's verification gate fails closed on
+    // `None`. A storage-less `--check` run therefore settled UNVERIFIED even
+    // after the model ran the declared command.
+    let mut print_session_service: Option<Arc<PrintSessionService>> = None;
     if let Some(host) = plugins.as_deref() {
         let (session_id, session_path) = {
             let guard = session.lock().await;
@@ -3599,13 +3753,18 @@ pub async fn run_print_with_environment(
                 None => (None, None),
             }
         };
+        let service = Arc::new(PrintSessionService::new(
+            session_id,
+            session_path,
+            cwd.clone(),
+        ));
+        print_session_service = Some(Arc::clone(&service));
         host.bind_context(
             PluginServices::new()
-                .with_session(Arc::new(PrintSessionService::new(
-                    session_id,
-                    session_path,
-                    cwd.clone(),
-                )))
+                .with_session(service)
+                .with_status(Arc::new(
+                    crate::coding_agent::print_services::PrintStatusService::new(),
+                ))
                 .build(),
         );
     }
@@ -3717,6 +3876,7 @@ pub async fn run_print_with_environment(
                         return Ok(PrintOutcome {
                             text: String::new(),
                             exit_code: TERMINAL_ERROR_EXIT_CODE,
+                            unverified: false,
                         });
                     }
                     return Err(anyhow::anyhow!(message));
@@ -3744,6 +3904,7 @@ pub async fn run_print_with_environment(
             return Ok(PrintOutcome {
                 text: String::new(),
                 exit_code: TERMINAL_ERROR_EXIT_CODE,
+                unverified: false,
             });
         }
         return Err(anyhow::anyhow!(message));
@@ -3884,6 +4045,24 @@ pub async fn run_print_with_environment(
     if !explicit_tool_selection {
         auto_activate_mcp_discovery(&mut loadout, plugins.as_deref());
     }
+    // Publish the run's tool registry to the bound session service BEFORE the
+    // mode contract is applied: `hidden_tool_declarations()` walks
+    // `SessionService::all_tools()`, and the trait default is an empty list —
+    // so without this, a normal-mode print request hid nothing and kept
+    // declaring the plan-mode-only `submit_plan` (measured: 881 B of a
+    // 20 268 B request). The registry holds every tool, active or not, which
+    // is exactly what that hook expects.
+    if let Some(service) = &print_session_service {
+        service.set_tools(loadout.tool_surface());
+    }
+    // A stateful plugin's tool contract (the `mode` builtin's foreman/plan
+    // allowlist and its lane narrowing) is applied AFTER the merge above and
+    // after `merge_plugin_tools`, which prunes non-active names: widening
+    // before the prune would be undone by it. The session host applies the
+    // same two hooks in `AgentSession::build_tool_loadout`; without them a
+    // narrowed print run entered foreman with no callable `subagent` and no
+    // way to satisfy its reviewer gate.
+    apply_mode_tool_contract(&mut loadout, plugins.as_deref(), !explicit_tool_selection);
     // The provider request declares only the active direct/model-only tools;
     // `codemode`/`deferred` tools stay in the (executable) registry. The
     // declared definitions carry the `prepareLoadout` results (upstream
@@ -4104,7 +4283,11 @@ pub async fn run_print_with_environment(
     // Print resolves ONE model for the whole run, so the model part needs no
     // later refresh; the entries are refreshed after every prompt run below.
     if let Some(plugins) = &plugins {
-        plugins.update_session_context(print_session_snapshot(&model, &session).await);
+        let snapshot = print_session_snapshot(&model, &session).await;
+        if let Some(service) = &print_session_service {
+            service.set_entries(Arc::clone(&snapshot.entries));
+        }
+        plugins.update_session_context(snapshot);
     }
 
     // The print host's out-of-loop session-event channel: JSON mode writes
@@ -5246,7 +5429,11 @@ pub async fn run_print_with_environment(
         // the settle drain just persisted) before the NEXT positional prompt
         // in this same print invocation.
         if let Some(plugins) = &plugins {
-            plugins.update_session_context(print_session_snapshot(&model, &session).await);
+            let snapshot = print_session_snapshot(&model, &session).await;
+            if let Some(service) = &print_session_service {
+                service.set_entries(Arc::clone(&snapshot.entries));
+            }
+            plugins.update_session_context(snapshot);
         }
         // Upstream `_runAgentPrompt` emits `agent_settled` from its `finally`
         // (agent-session.ts:1849 → `_emitAgentSettled`), i.e. once per prompt
@@ -5424,6 +5611,38 @@ pub async fn run_print_with_environment(
     if options.mode == OutputMode::Text {
         final_text = text_with_background_reports(&final_text, &background.reports());
     }
+    // A run whose own verification gate ended UNVERIFIED must not look like a
+    // successful one to the caller. The mode plugin publishes its phase as a
+    // live status cell (`mode_phase`), which is the register that exists even
+    // when no journal was opened — a plain normal run with `--check` arms the
+    // floor without ever writing `.foreman.jsonl`. Read it while the host is
+    // still alive, before `shutdown` clears the cells.
+    //
+    // The gate itself lives in the mode builtin, which is compiled only with
+    // `subagent`; a `print`-only host has no gate to have failed.
+    #[cfg(feature = "subagent")]
+    let unverified = plugins.as_ref().is_some_and(|plugins| {
+        plugins
+            .statuses()
+            .into_iter()
+            .find(|(key, _)| key == crate::plugins::builtin::mode::PHASE_STATUS_KEY)
+            .is_some_and(|(_, text)| text.contains("UNVERIFIED"))
+    });
+    #[cfg(not(feature = "subagent"))]
+    let unverified = false;
+    // A verification note the gate could not deliver through `notify` (print
+    // has no UI): "the check passed only after workspace writes". Printed on
+    // stderr so a verified run still tells the human how it got there.
+    #[cfg(feature = "subagent")]
+    if let Some(plugins) = &plugins {
+        if let Some((_, note)) = plugins
+            .statuses()
+            .into_iter()
+            .find(|(key, _)| key == crate::plugins::builtin::mode::VERIFICATION_NOTE_STATUS_KEY)
+        {
+            eprintln!("pir: {note}");
+        }
+    }
     // The plugin host's lifecycle ends with the run (the session does the
     // same on teardown). A no-op while nothing connected.
     if let Some(plugins) = &plugins {
@@ -5435,6 +5654,7 @@ pub async fn run_print_with_environment(
     Ok(PrintOutcome {
         text: final_text,
         exit_code,
+        unverified,
     })
 }
 

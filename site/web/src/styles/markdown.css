@@ -1,0 +1,245 @@
+/*
+ * Typography for server-rendered markdown.
+ *
+ * The docs are dense: 60-row tables, nested lists, inline code in every other
+ * sentence. This is a hand-rolled `prose` rather than @tailwindcss/typography
+ * because the sizes need to match the site's type scale exactly and the table
+ * treatment (sticky-ish header row, hairline borders, horizontal scroll) is
+ * specific to this repo's docs.
+ */
+
+.doc-body {
+  color: var(--text-muted);
+  font-size: 0.975rem;
+  line-height: 1.75;
+}
+
+.doc-body > * + * {
+  margin-top: 1.1em;
+}
+
+.doc-body h2,
+.doc-body h3,
+.doc-body h4 {
+  color: var(--text);
+  font-weight: 600;
+  letter-spacing: -0.011em;
+  line-height: 1.3;
+  scroll-margin-top: 6rem;
+  position: relative;
+}
+
+/*
+ * A self-link on every heading: clicking it puts the anchor in the URL, which
+ * is how a reader shares "this exact section". It is a `::after` on the heading
+ * so it needs no extra markup from the renderer, and it only appears on hover
+ * or keyboard focus so the prose stays quiet.
+ */
+.doc-body h2::after,
+.doc-body h3::after,
+.doc-body h4::after {
+  content: '#';
+  position: absolute;
+  left: -0.85em;
+  color: var(--color-accent);
+  opacity: 0;
+  font-weight: 400;
+  transition: opacity 160ms var(--ease-out-soft);
+  text-decoration: none;
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .doc-body h2:hover::after,
+  .doc-body h3:hover::after,
+  .doc-body h4:hover::after {
+    opacity: 0.55;
+  }
+}
+
+.doc-body h2 {
+  margin-top: 2.6em;
+  font-size: 1.4rem;
+}
+
+.doc-body h3 {
+  margin-top: 2em;
+  font-size: 1.13rem;
+}
+
+.doc-body h4 {
+  margin-top: 1.7em;
+  font-size: 1rem;
+}
+
+.doc-body p,
+.doc-body li {
+  overflow-wrap: break-word;
+}
+
+.doc-body a {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-decoration-color: var(--color-accent-soft);
+  text-underline-offset: 0.2em;
+  transition: text-decoration-color 150ms;
+}
+
+.doc-body a:hover {
+  text-decoration-color: var(--color-accent);
+}
+
+.doc-body strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.doc-body ul,
+.doc-body ol {
+  padding-left: 1.35em;
+}
+
+.doc-body ul {
+  list-style: disc;
+}
+
+.doc-body ol {
+  list-style: decimal;
+}
+
+.doc-body li + li {
+  margin-top: 0.35em;
+}
+
+.doc-body li::marker {
+  color: var(--text-dim);
+}
+
+.doc-body blockquote {
+  border-left: 2px solid var(--color-accent);
+  padding-left: 1rem;
+  color: var(--text-muted);
+  font-style: normal;
+}
+
+.doc-body blockquote strong {
+  color: var(--color-accent);
+}
+
+.doc-body hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin-block: 2.5em;
+}
+
+.doc-body :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.855em;
+  background: var(--code-bg);
+  border: 1px solid var(--code-line);
+  border-radius: 0.3rem;
+  padding: 0.1em 0.35em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.doc-body pre {
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  padding: 0.95rem 1.05rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  font-size: 0.83rem;
+  line-height: 1.6;
+  scrollbar-width: thin;
+  /* The fade hints that a long line continues; the same treatment the site's
+     own `.scroll-x` uses, so a code block and a table read alike. */
+  mask-image: linear-gradient(
+    to right,
+    #000 0,
+    #000 calc(100% - 1.5rem),
+    transparent 100%
+  );
+}
+
+.doc-body pre code {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+/* Tables: the repo's docs lean on them, so they get real treatment. */
+.doc-body .table-wrap {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  margin-block: 1.6em;
+}
+
+.doc-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.885rem;
+}
+
+.doc-body thead th {
+  background: var(--card-hover);
+  color: var(--text);
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.doc-body th,
+.doc-body td {
+  padding: 0.6rem 0.85rem;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.doc-body tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.doc-body tbody tr {
+  transition: background-color 120ms var(--ease-out-soft);
+}
+
+/* Zebra striping: the docs have 10–60 row tables, and a hairline alone makes a
+   long row hard to track across five columns. Subtle enough for light mode. */
+.doc-body tbody tr:nth-child(even) {
+  background: oklch(1 0 0 / 0.014);
+}
+
+.light .doc-body tbody tr:nth-child(even),
+[data-theme='light'] .doc-body tbody tr:nth-child(even) {
+  background: oklch(0.22 0.01 280 / 0.022);
+}
+
+.doc-body tbody tr:hover {
+  background: var(--color-accent-soft);
+}
+
+/* The first column is usually the key (a flag, a setting, a page name); keep
+   it from wrapping away from its description. */
+.doc-body tbody td:first-child {
+  color: var(--text);
+}
+
+.doc-body td code {
+  white-space: nowrap;
+}
+
+/* Task lists render as real checkboxes in the docs' checklists. */
+.doc-body input[type='checkbox'] {
+  margin-right: 0.4em;
+  accent-color: var(--color-accent);
+}
+
+.doc-body img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+  border: 1px solid var(--line);
+}

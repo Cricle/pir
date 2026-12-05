@@ -21,7 +21,7 @@
  */
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,7 +29,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..", "..");
 const TASKS_DIR = join(HERE, "tasks");
-const TASKS = ["retry-policy", "argparse-spec", "textstats-split", "logq", "date-range"];
+const TASKS = ["retry-policy", "argparse-spec", "textstats-split", "logq", "date-range", "crdt-lww", "txn-store", "blind-lru"];
 
 const USAGE = [
   "Usage: node scripts/perf/harder_tasks_campaign.mjs [flags]",
@@ -43,6 +43,11 @@ const USAGE = [
   "  --pir <exe>           pir binary (default $PIR_BIN or target-alt/release/pir.exe)",
   "  --pi <cmd>            upstream pi entry point (default $PI_CLI or %APPDATA%/npm/pi.cmd)",
   "  --force               replace a non-empty --out dir",
+  "  --verify-fixtures     prove each task is a working instrument: its",
+  "                        reference must score 100% and its fixture must NOT;",
+  "                        prints the table and exits without starting a leg",
+  "  --skip-fixture-check  run a campaign without that gate (the benchmark is",
+  "                        then unverified and the report says so)",
   "  --allow-stale         accept a release pir older than src/ (frozen build)",
   "  --stall-ttft-ms N     TTFT over this marks a run non-stall-free (default 10000)",
   "  --dry-run             print the plan; resolves no binary, needs no key/network",
@@ -57,6 +62,7 @@ function parseArgs(argv) {
     runs: 1, out: null, model: "openai/gpt-5", timeoutMs: 900_000,
     task: null, force: false, pir: null, pi: null, allowStale: false,
     stallTtftMs: 10_000, dryRun: false, help: false, thinking: "low",
+    verifyFixtures: false, skipFixtureCheck: false,
     // Equalized-surface control: when set, BOTH legs get the same
     // `--tools <list>`; without it each CLI uses its own default set (pi: 4
     // core tools; pir: core + default-active builtins), which makes a score
@@ -75,6 +81,8 @@ function parseArgs(argv) {
       case "--pir": a.pir = n(); break;
       case "--pi": a.pi = n(); break;
       case "--force": a.force = true; break;
+      case "--verify-fixtures": a.verifyFixtures = true; break;
+      case "--skip-fixture-check": a.skipFixtureCheck = true; break;
       case "--allow-stale": a.allowStale = true; break;
       case "--stall-ttft-ms": a.stallTtftMs = Number.parseInt(n(), 10); break;
       case "--thinking": a.thinking = n(); break;
@@ -89,6 +97,9 @@ function parseArgs(argv) {
   if (!Number.isInteger(a.stallTtftMs) || a.stallTtftMs < 1) throw new Error(`--stall-ttft-ms must be a positive integer, got ${a.stallTtftMs}`);
   if (a.task && a.task !== "all" && !TASKS.includes(a.task)) {
     throw new Error(`--task must be one of ${TASKS.join("|")}|all, got ${a.task}`);
+  }
+  if (a.verifyFixtures && a.skipFixtureCheck) {
+    throw new Error("--verify-fixtures and --skip-fixture-check are mutually exclusive");
   }
   a.pir = a.pir ?? process.env.PIR_BIN ?? join(REPO, "target-alt", "release", "pir.exe");
   a.pi = a.pi ?? process.env.PI_CLI ?? join(process.env.APPDATA ?? "", "npm", "pi.cmd");
@@ -320,7 +331,7 @@ function killTree(child, dir) {
   spawnSync("powershell", ["-NoProfile", "-Command", script], { windowsHide: true, timeout: 20000 });
 }
 
-function runLeg({ cli, label, work, prompt, model, agentDir, timeoutMs, tools = null }) {
+function runLeg({ cli, label, work, prompt, model, agentDir, timeoutMs, tools = null, eventsPath = null }) {
   return new Promise((done) => {
     const isCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
     const program = isCmd ? process.env.ComSpec || "cmd.exe" : cli;
@@ -347,7 +358,16 @@ function runLeg({ cli, label, work, prompt, model, agentDir, timeoutMs, tools = 
     let firstLineAt = null;
     let requestAt = null;
     let ttftAt = null;
-    const events = [];
+    // Counting is incremental and the JSONL is written as it arrives: pi emits
+    // one `message_update` per streamed token with a full `partial` message
+    // snapshot in each, which measured 118MB for a single `argparse-spec` leg.
+    // Retaining those parsed objects in an array exhausted V8's default heap
+    // (`FATAL ERROR: Reached heap limit`) and aborted the campaign, so nothing
+    // downstream may hold the whole stream.
+    let turns = 0, calls = 0, tokens = 0;
+    let eventCount = 0;
+    let eventsFd = null;
+    if (eventsPath) eventsFd = openSync(eventsPath, "w");
     let err = "";
     let killed = false;
     let spawnError = null;
@@ -359,16 +379,8 @@ function runLeg({ cli, label, work, prompt, model, agentDir, timeoutMs, tools = 
       clearTimeout(timer);
       if (forceTimer !== null) clearTimeout(forceTimer);
       if (rss.timer) clearInterval(rss.timer);
-      let turns = 0, calls = 0, tokens = 0;
+      if (eventsFd !== null) { try { closeSync(eventsFd); } catch {} eventsFd = null; }
       let ttftFromRequestMs = null;
-      for (const e of events) {
-        if (e.type === "turn_start") turns++;
-        if (e.type === "tool_execution_end") calls++;
-        if (e.type === "message_end" && e.message?.role === "assistant") {
-          const u = e.message.usage;
-          if (u) tokens += u.totalTokens ?? ((u.input ?? 0) + (u.output ?? 0));
-        }
-      }
       if (ttftAt !== null && requestAt !== null && ttftAt >= requestAt) {
         ttftFromRequestMs = ttftAt - requestAt;
       }
@@ -376,7 +388,7 @@ function runLeg({ cli, label, work, prompt, model, agentDir, timeoutMs, tools = 
         label, wallMs: Date.now() - started, startupMs: firstLineAt && firstLineAt - started,
         ttftMs: ttftAt && ttftAt - started, ttftFromRequestMs, turns, calls, tokens,
         peakRssMb: Math.round(rss.peakMb * 10) / 10,
-        exitCode: code, timedOut: killed, spawnError, events, stderr: err.slice(0, 4000),
+        exitCode: code, timedOut: killed, spawnError, eventCount, stderr: err.slice(0, 4000),
       });
     };
     const timer = setTimeout(() => {
@@ -402,7 +414,14 @@ function runLeg({ cli, label, work, prompt, model, agentDir, timeoutMs, tools = 
         if (requestAt === null && e.type === "message_update" && kind === "start") requestAt = Date.now();
         if (ttftAt === null && e.type === "message_update" && /_delta$/.test(kind ?? "")) ttftAt = Date.now();
         e._at = Date.now() - started;
-        events.push(e);
+        eventCount++;
+        if (e.type === "turn_start") turns++;
+        if (e.type === "tool_execution_end") calls++;
+        if (e.type === "message_end" && e.message?.role === "assistant") {
+          const u = e.message.usage;
+          if (u) tokens += u.totalTokens ?? ((u.input ?? 0) + (u.output ?? 0));
+        }
+        if (eventsFd !== null) writeSync(eventsFd, `${JSON.stringify(e)}\n`);
       }
     });
     child.stderr.on("data", (c) => { err += c.toString("utf8"); });
@@ -429,6 +448,110 @@ function verdict(task, work) {
     try { return JSON.parse(out.slice(start)); } catch {}
   }
   return { score: null, notes: [`verdict parse failed (exit ${r.status}): ${out.slice(0, 300)}`] };
+}
+
+/**
+ * Prove a task is a working measuring instrument, without running a model.
+ *
+ * A hidden-test task is only meaningful if BOTH ends of it are real:
+ *
+ *   - `reference/` scores 100%. If the task's own solution cannot pass its own
+ *     hidden tests, the task is unsolvable and every model scores low for a
+ *     reason that has nothing to do with the model. This is exactly how
+ *     `argparse-spec` silently capped every model at 20/22: the README it calls
+ *     "the source of truth" disagreed with `reference/` on two cases, so the
+ *     task measured "did you guess our undocumented reading" instead of "did
+ *     you implement the spec".
+ *   - `fixture/` does NOT score 100%. If the starting point already passes, the
+ *     task is pre-solved and a model gets full marks for doing nothing.
+ *
+ * Both checks run the task's own `hidden/verdict.mjs`, which copies the tree to
+ * a temp dir first, so this reads the fixtures without mutating them.
+ *
+ * The function returns per-task records and never throws on a bad task: the
+ * caller decides whether to abort. That keeps `--verify-fixtures` usable as a
+ * report and keeps the campaign gate's exit code the single source of truth.
+ */
+function verifyFixtureInstrument(task) {
+  const taskDir = join(TASKS_DIR, task);
+  const reference = join(taskDir, "reference");
+  const fixture = join(taskDir, "fixture");
+  const promptPath = join(taskDir, "prompt.md");
+  const record = { task, ok: false, reasons: [] };
+
+  if (!existsSync(promptPath)) record.reasons.push("prompt.md is missing");
+  if (!existsSync(join(taskDir, "hidden", "verdict.mjs"))) record.reasons.push("hidden/verdict.mjs is missing");
+  for (const [label, dir] of [["reference", reference], ["fixture", fixture]]) {
+    if (!existsSync(dir)) record.reasons.push(`${label}/ is missing`);
+  }
+  if (record.reasons.length > 0) return record;
+
+  const referenceResult = verdict(task, reference);
+  const fixtureResult = verdict(task, fixture);
+  record.reference = {
+    passed: referenceResult.passed, total: referenceResult.total, score: referenceResult.score,
+    notes: referenceResult.notes ?? [],
+  };
+  record.fixture = {
+    passed: fixtureResult.passed, total: fixtureResult.total, score: fixtureResult.score,
+  };
+
+  // A verdict that could not produce numbers cannot certify anything.
+  for (const [label, result] of [["reference", referenceResult], ["fixture", fixtureResult]]) {
+    if (!Number.isFinite(result.total) || result.total <= 0) {
+      record.reasons.push(`${label}: no hidden checks ran (total=${result.total ?? "null"})`);
+      continue;
+    }
+    if (!Number.isFinite(result.passed)) {
+      record.reasons.push(`${label}: passed is not a number (${result.passed ?? "null"})`);
+    }
+  }
+  if (record.reasons.length > 0) return record;
+
+  if (referenceResult.passed !== referenceResult.total) {
+    const first = (referenceResult.notes ?? [])[0];
+    record.reasons.push(
+      `reference does not score 100% (${referenceResult.passed}/${referenceResult.total})` +
+      (first ? ` — first failure: ${first}` : ""),
+    );
+  }
+  if (fixtureResult.passed === fixtureResult.total) {
+    record.reasons.push(
+      `fixture already scores 100% (${fixtureResult.passed}/${fixtureResult.total}) — the task is pre-solved`,
+    );
+  }
+
+  record.ok = record.reasons.length === 0;
+  return record;
+}
+
+/** Verify every selected task and render the result as a table + verdict lines. */
+function verifyFixtures(tasks, { quiet = false } = {}) {
+  const records = [];
+  for (const task of tasks) {
+    if (!quiet) process.stderr.write(`[harder] verifying ${task} …\n`);
+    records.push(verifyFixtureInstrument(task));
+  }
+  const bad = records.filter((r) => !r.ok);
+
+  const lines = ["", "[harder] fixture check — a task is usable only if reference=100% and fixture<100%", ""];
+  lines.push("| task | reference | fixture | usable |");
+  lines.push("|---|---|---|---|");
+  for (const r of records) {
+    const fmt = (side) => (r[side] && Number.isFinite(r[side].total)
+      ? `${r[side].passed}/${r[side].total}` : "—");
+    lines.push(`| ${r.task} | ${fmt("reference")} | ${fmt("fixture")} | ${r.ok ? "yes" : "**NO**"} |`);
+  }
+  for (const r of bad) {
+    for (const reason of r.reasons) lines.push(`[harder] UNUSABLE ${r.task}: ${reason}`);
+  }
+  lines.push("");
+  lines.push(bad.length === 0
+    ? `[harder] fixture check: all ${records.length} task(s) are usable`
+    : `[harder] fixture check: ${bad.length}/${records.length} task(s) are NOT usable — a score on them is not a capability signal`);
+  const text = `${lines.join("\n")}\n`;
+  if (quiet) process.stderr.write(text); else process.stdout.write(text);
+  return { records, ok: bad.length === 0, text };
 }
 
 function median(values) {
@@ -466,7 +589,44 @@ async function main() {
     console.log(`[harder] work dir   fresh temp dir per leg outside the repo (archived to out/)`);
     console.log(`[harder] stall rule TTFT > ${a.stallTtftMs} ms is not stall-free`);
     console.log(`[harder] score      passed/total hidden checks (quality signal)`);
+    console.log(`[harder] fixtures   ${a.skipFixtureCheck ? "NOT checked (--skip-fixture-check)" : "each task's reference must score 100% and its fixture must not"}`);
     return;
+  }
+
+  // Standalone instrument check: runs no model, needs no key, ignores
+  // --pir/--pi. Exit 2 = harness/instrument error (not a task result), so it is
+  // never confused with 3 = "a task scored below full".
+  if (a.verifyFixtures) {
+    const checked = verifyFixtures(tasks);
+    process.exitCode = checked.ok ? 0 : 2;
+    return;
+  }
+
+  // Before measuring, prove the instrument measures. A campaign on a task whose
+  // own reference does not pass its own tests produces numbers that look like a
+  // model capability gap; that is a lie the gate exists to prevent.
+  let fixtureCheck = null;
+  if (!a.skipFixtureCheck) {
+    const checked = verifyFixtures(tasks, { quiet: false });
+    fixtureCheck = {
+      verified: true,
+      ok: checked.ok,
+      records: checked.records.map((r) => ({
+        task: r.task,
+        ok: r.ok,
+        reasons: r.reasons,
+        reference: r.reference ? { passed: r.reference.passed, total: r.reference.total } : null,
+        fixture: r.fixture ? { passed: r.fixture.passed, total: r.fixture.total } : null,
+      })),
+    };
+    if (!checked.ok) {
+      console.error("[harder] refusing to run: the benchmark is not a valid instrument (see the table above)");
+      process.exitCode = 2;
+      return;
+    }
+  } else {
+    fixtureCheck = { verified: false, ok: null, records: [], skippedBy: "--skip-fixture-check" };
+    console.error("[harder] WARNING: --skip-fixture-check — the benchmark is UNVERIFIED; scores below are not a capability signal");
   }
 
   if (!existsSync(a.pir)) throw new Error(`pir not found: ${a.pir}`);
@@ -491,11 +651,17 @@ async function main() {
           cpSync(join(TASKS_DIR, task, "fixture"), work, { recursive: true });
           agentDir = makeAgentDir(a.thinking);
           console.log(`[harder] ${label} · ${task} · rep ${rep} …`);
-          const run = await runLeg({ cli, label, work, prompt, model: a.model, agentDir, timeoutMs: a.timeoutMs, tools: a.tools });
+          const run = await runLeg({
+            cli, label, work, prompt, model: a.model, agentDir, timeoutMs: a.timeoutMs,
+            tools: a.tools,
+            // Streamed to disk by `runLeg` as each line arrives: holding the
+            // parsed stream in memory killed the campaign twice (V8 max string
+            // length on `join`, then heap OOM on 118MB of pi events).
+            eventsPath: join(outDir, `events-${task}-${label}-r${rep}.jsonl`),
+          });
           const v = verdict(task, work);
           const keep = join(outDir, `${task}-${label}-r${rep}`);
           try { cpSync(work, keep, { recursive: true }); } catch {}
-          writeFileSync(join(outDir, `events-${task}-${label}-r${rep}.jsonl`), run.events.map((e) => JSON.stringify(e)).join("\n"));
           const row = {
             task, label, rep, score: v.score, passed: v.passed, total: v.total,
             wallMs: run.wallMs, startupMs: run.startupMs, ttftMs: run.ttftMs,
@@ -524,6 +690,7 @@ async function main() {
     `- pir: \`${binaries.pir.realpath ?? a.pir}\` sha256=${binaries.pir.sha256 ?? "—"} version=${JSON.stringify(binaries.pir.version ?? "—")}`,
     `- pi: \`${binaries.pi.realpath ?? a.pi}\` sha256=${binaries.pi.sha256 ?? "—"} version=${JSON.stringify(binaries.pi.version ?? "—")}`,
     `- stale check: ${freshness.checked ? (freshness.stale ? "STALE (allowed)" : "ok") : freshness.reason}`,
+    `- fixture check: ${fixtureCheck.verified ? (fixtureCheck.ok ? "all tasks usable (reference=100%, fixture<100%)" : "FAILED") : "NOT RUN (--skip-fixture-check) — scores are not a capability signal"}`,
     `- score = passed/total hidden checks per task. Medians are per leg over stall-free runs only.`,
     "",
     "| task | CLI | score | passed/total | wall | TTFT | TTFT(req) | peak RSS | turns | tools | tokens | stall-free | timeout |",
@@ -565,6 +732,7 @@ async function main() {
       pi: { realpath: binaries.pi.realpath ?? null, sha256: binaries.pi.sha256 ?? null, version: binaries.pi.version ?? null },
       freshness,
     },
+    fixtureCheck,
     stallRule: { ttftMs: a.stallTtftMs },
     legs: Object.fromEntries(Object.entries(totals).map(([label, t]) => {
       const mine = rows.filter((r) => r.label === label);
@@ -625,7 +793,9 @@ async function main() {
 
 main().catch((e) => {
   const message = String(e?.message ?? e);
-  if (/unknown arg|needs a value|must be|not found/i.test(message)) {
+  // Usage/argument errors (including mutually-exclusive flags): one line, exit
+  // 1. Anything else is a harness error: the stack is useful, exit 2.
+  if (/unknown arg|needs a value|must be|not found|mutually exclusive/i.test(message)) {
     console.error(`[harder] ${message}`);
     process.exitCode = 1;
     return;

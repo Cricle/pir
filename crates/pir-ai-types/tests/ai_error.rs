@@ -105,6 +105,29 @@ fn exhausted_retryable_http_status_is_retryable_turn() {
     );
 }
 
+/// A gateway serves an unknown model as `503` with `model_not_found` in the
+/// body. The status alone says "transient", but the body says the
+/// configuration is wrong — no retry can fix a model that is not served.
+/// Measured against the ds41 gateway: three backoff waits (~14s) before the
+/// same error, so the body verdict has to outrank the status.
+#[test]
+fn a_503_carrying_model_not_found_is_terminal() {
+    let body =
+        r#"{"error":{"code":"model_not_found","message":"No available channel for model nope"}}"#;
+    let e = AiError::NonRetryable(format!("HTTP 503: {body}"));
+    assert_eq!(
+        e.turn_retry_class(),
+        TurnRetryClass::NonRetryable,
+        "an unserved model must fail on the first attempt"
+    );
+    // The same body in upper case and under a non-5xx status stays terminal.
+    let upper = AiError::NonRetryable("HTTP 503: MODEL_NOT_FOUND".to_string());
+    assert_eq!(upper.turn_retry_class(), TurnRetryClass::NonRetryable);
+    // A genuine transient 503 keeps its retry disposition.
+    let transient = AiError::NonRetryable("HTTP 503: service unavailable".to_string());
+    assert_eq!(transient.turn_retry_class(), TurnRetryClass::RetryableTurn);
+}
+
 #[test]
 fn retry_exhausted_truncation_never_splits_a_codepoint() {
     // 360 bytes of 3-byte characters: a byte slice at index 200 lands mid

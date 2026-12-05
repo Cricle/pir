@@ -391,6 +391,14 @@ fn todo_property_schema() -> JsonValue {
 /// The TypeBox `TodoParamsSchema` as JSON Schema plus pir's `batch` extension.
 /// The upstream property set, enums and descriptions are unchanged; `updates`
 /// and `batch` are additive.
+///
+/// `updates.items` carries a COMPACT copy of the property set, not a second
+/// full one: the shape is mechanical (same fields, same enums), the per-field
+/// prose is already on the top-level properties, and a batch item can only be
+/// `create`/`update`/`delete`/`clear` (read-only and nested batch are rejected
+/// in `params.rs`), so the list/get-only fields are dropped too. The full copy
+/// cost 1 837 B of a 4 152 B `todo` declaration — 9% of the whole default tool
+/// surface — for text the model had already read one level up.
 fn todo_parameters_schema() -> JsonValue {
     let mut properties = todo_property_schema();
     if let Some(map) = properties.as_object_mut() {
@@ -400,7 +408,7 @@ fn todo_parameters_schema() -> JsonValue {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": todo_property_schema(),
+                    "properties": todo_batch_item_schema(),
                     "required": ["action"]
                 },
                 "description": "Batch only (action:\"batch\"): create/update/delete/clear operations applied in order. The whole batch commits atomically; a failing item leaves the list unchanged. list/get and nested batch are rejected. Max 100 items."
@@ -411,6 +419,43 @@ fn todo_parameters_schema() -> JsonValue {
         "type": "object",
         "properties": properties,
         "required": ["action"]
+    })
+}
+
+/// One `batch` item's properties: [`todo_property_schema`] minus the fields
+/// only `list`/`get` accept, with enums kept and prose omitted (it is on the
+/// top-level properties).
+fn todo_batch_item_schema() -> JsonValue {
+    json!({
+        "action": {
+            "type": "string",
+            "enum": ["create", "update", "delete", "clear"]
+        },
+        "subject": { "type": "string" },
+        "description": { "type": "string" },
+        "activeForm": { "type": "string" },
+        "status": {
+            "type": "string",
+            "enum": ["pending", "in_progress", "completed", "deleted"]
+        },
+        "blockedBy": {
+            "type": "array",
+            "items": { "type": "number" }
+        },
+        "addBlockedBy": {
+            "type": "array",
+            "items": { "type": "number" }
+        },
+        "removeBlockedBy": {
+            "type": "array",
+            "items": { "type": "number" }
+        },
+        "owner": { "type": "string" },
+        "metadata": {
+            "type": "object",
+            "additionalProperties": true
+        },
+        "id": { "type": "number" }
     })
 }
 

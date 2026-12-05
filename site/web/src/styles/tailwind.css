@@ -1,0 +1,365 @@
+@import 'tailwindcss';
+
+/*
+ * Brand tokens.
+ *
+ * The palette is not invented: the accent is the TUI's default `accent`
+ * (violet, `okhsl(295 50% 67%)` from crates/pir-tui/src/theme/palette.rs) and
+ * the surfaces come from the pi-phone PWA shell. Keeping the site in the same
+ * colour family as the product means the screenshots and the docs look like
+ * one thing.
+ */
+@theme {
+  --font-sans: 'Inter var', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
+    'Helvetica Neue', Arial, 'Noto Sans SC', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas,
+    'Liberation Mono', monospace;
+
+  --color-ink: oklch(0.97 0.005 280);
+  --color-ink-muted: oklch(0.72 0.012 280);
+  --color-ink-dim: oklch(0.58 0.012 280);
+
+  --color-canvas: oklch(0.145 0.004 280);
+  --color-surface: oklch(0.185 0.006 280);
+  --color-surface-raised: oklch(0.225 0.008 280);
+
+  --color-accent: oklch(0.72 0.13 295);
+  --color-accent-strong: oklch(0.78 0.15 295);
+  --color-accent-soft: oklch(0.72 0.13 295 / 0.14);
+  --color-cyan: oklch(0.78 0.11 220);
+  --color-success: oklch(0.78 0.14 160);
+  --color-warning: oklch(0.83 0.13 85);
+  --color-danger: oklch(0.7 0.17 25);
+
+  --radius-card: 0.875rem;
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/*
+ * Light theme. `data-theme` is set before first paint by an inline script in
+ * index.html, so there is never a flash of the wrong palette.
+ */
+@layer base {
+  :root {
+    color-scheme: dark;
+    --page: var(--color-canvas);
+    --card: var(--color-surface);
+    --card-hover: var(--color-surface-raised);
+    --text: var(--color-ink);
+    --text-muted: var(--color-ink-muted);
+    --text-dim: var(--color-ink-dim);
+    --line: oklch(1 0 0 / 0.09);
+    --line-strong: oklch(1 0 0 / 0.16);
+    --glow: oklch(0.72 0.13 295 / 0.18);
+    --code-bg: oklch(0.125 0.005 280);
+    --code-line: oklch(1 0 0 / 0.08);
+  }
+
+  [data-theme='light'] {
+    color-scheme: light;
+    --page: oklch(0.985 0.002 280);
+    --card: oklch(1 0 0);
+    --card-hover: oklch(0.975 0.004 280);
+    --text: oklch(0.22 0.008 280);
+    --text-muted: oklch(0.45 0.01 280);
+    --text-dim: oklch(0.58 0.01 280);
+    --line: oklch(0.22 0.01 280 / 0.1);
+    --line-strong: oklch(0.22 0.01 280 / 0.18);
+    --glow: oklch(0.72 0.13 295 / 0.12);
+    --code-bg: oklch(0.97 0.004 280);
+    --code-line: oklch(0.22 0.01 280 / 0.08);
+  }
+
+  * {
+    min-width: 0;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /*
+   * Without an animation clock (headless renderers, reduced motion) a smooth
+   * scroll never reaches its target: the tween is advanced by frames that never
+   * arrive, so the document stays put. Same verdict as `useMotion`.
+   */
+  [data-motion='off'] {
+    scroll-behavior: auto !important;
+  }
+
+  /* Anchor links from the docs TOC must not land under the sticky header. */
+  :target,
+  [id] {
+    scroll-margin-top: 6rem;
+  }
+
+  body {
+    background-color: var(--page);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    /* Never let a wide table scroll the whole document on a phone. */
+    overflow-x: hidden;
+  }
+
+  ::selection {
+    background: var(--color-accent-soft);
+    color: var(--text);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+  }
+}
+
+@layer components {
+  .shell {
+    width: 100%;
+    max-width: 78rem;
+    margin-inline: auto;
+    padding-inline: clamp(1rem, 4vw, 2.5rem);
+  }
+
+  /* Cards: a hairline border plus a soft top highlight reads as "raised"
+     without a drop shadow that turns muddy in light mode. */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: inset 0 1px 0 0 oklch(1 0 0 / 0.04);
+    transition:
+      border-color 180ms var(--ease-out-soft),
+      background-color 180ms var(--ease-out-soft),
+      transform 180ms var(--ease-out-soft);
+  }
+
+  /*
+   * Only *interactive* cards lift. A card that merely contains text should not
+   * jump when the pointer crosses it — that reads as a broken hit target. Use
+   * `.card` on static surfaces and `.card` on an `<a>`/`<button>` for the lift.
+   */
+  @media (hover: hover) {
+    a.card:hover,
+    button.card:hover {
+      background: var(--card-hover);
+      border-color: var(--line-strong);
+      transform: translateY(-2px);
+    }
+  }
+
+  /* A static card still warms up, just without moving. */
+  @media (hover: hover) {
+    .card:hover {
+      border-color: var(--line-strong);
+    }
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0.3rem 0.7rem;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.01em;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  /* Buttons keep a 44px touch target on phones. */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 2.75rem;
+    padding-inline: 1.1rem;
+    border-radius: 0.6rem;
+    font-size: 0.925rem;
+    font-weight: 550;
+    text-decoration: none;
+    transition:
+      background-color 160ms var(--ease-out-soft),
+      border-color 160ms var(--ease-out-soft),
+      color 160ms var(--ease-out-soft);
+  }
+
+  .btn-primary {
+    background: var(--color-accent);
+    color: oklch(0.16 0.03 295);
+    border: 1px solid transparent;
+  }
+
+  @media (hover: hover) {
+    .btn-primary:hover {
+      background: var(--color-accent-strong);
+    }
+  }
+
+  .btn-ghost {
+    color: var(--text);
+    border: 1px solid var(--line-strong);
+    background: transparent;
+  }
+
+  @media (hover: hover) {
+    .btn-ghost:hover {
+      background: var(--card-hover);
+      border-color: var(--text-dim);
+    }
+  }
+
+  .hairline {
+    border-top: 1px solid var(--line);
+  }
+
+  /* Section heading: small mono eyebrow over a fluid title. */
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--color-accent);
+  }
+
+  /*
+   * Wide content (tables, code, ASCII diagrams in the docs) scrolls inside its
+   * own box. The fades hint that there is more to the right without adding a
+   * visible scrollbar on mobile.
+   */
+  .scroll-x {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+  }
+
+  .scroll-x > * {
+    min-width: max-content;
+  }
+
+  /*
+   * Motion system.
+   *
+   * Three primitives, all driven by a boolean the component owns — no
+   * animation library, and no `@keyframes` for the common case:
+   *
+   *   .reveal          starts hidden + offset; `.is-in` lands it
+   *   .reveal-stagger  same, but each child delays by its own `--i`
+   *   .page-enter      the route-level fade-up
+   *
+   * The reduced-motion block in the base layer already collapses every
+   * duration to 0.001ms, so these need no separate opt-out: a reader who asked
+   * for less motion gets the final state instantly.
+   */
+  .reveal {
+    opacity: 0;
+    transform: translate3d(0, 0.75rem, 0);
+    transition:
+      opacity 620ms var(--ease-out-soft),
+      transform 620ms var(--ease-out-soft);
+    will-change: opacity, transform;
+  }
+
+  .reveal.is-in {
+    opacity: 1;
+    transform: none;
+    /* Drop the compositor hint once the motion is done, so a long page does
+       not keep dozens of promoted layers alive. */
+    will-change: auto;
+  }
+
+  /* Children stagger themselves; the container only declares the intent. Each
+     child reads its own `--i`, so a grid needs no per-item JS beyond setting
+     one custom property. */
+  .reveal-stagger > * {
+    opacity: 0;
+    transform: translate3d(0, 0.6rem, 0);
+    transition:
+      opacity 560ms var(--ease-out-soft),
+      transform 560ms var(--ease-out-soft);
+    transition-delay: calc(var(--i, 0) * 55ms);
+  }
+
+  .reveal-stagger.is-in > * {
+    opacity: 1;
+    transform: none;
+  }
+
+
+  /*
+   * Chart bars: the bar is full width and scaled on the X axis, so growing it
+   * is a compositor-only transform instead of a layout pass per frame — a
+   * width transition on a dozen bars makes a phone drop frames. The component
+   * feeds `scaleX(0)` until the figure is on screen, then `scaleX(ratio)`.
+   */
+  [data-bar] {
+    width: 100%;
+    transform-origin: left center;
+    transition: transform 900ms var(--ease-out-soft);
+  }
+
+  /*
+   * A renderer with no animation clock (some embedded webviews and headless
+   * harnesses never advance a compositor timeline) sets `data-motion="off"` on
+   * <html> before the app mounts. Everything below then goes straight to its
+   * end state: content first, motion second. `data-motion="on"` is the normal
+   * path and changes nothing here.
+   */
+  [data-motion='off'] .reveal,
+  [data-motion='off'] .reveal-stagger > *,
+  [data-motion='off'] [data-bar] {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+
+  [data-motion='off'] *,
+  [data-motion='off'] *::before,
+  [data-motion='off'] *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+
+  /* Route transition. `mode="out-in"` means only one side is mounted at a
+     time, so a short out and a slightly longer in reads as one movement. */
+  .page-enter-active,
+  .page-leave-active {
+    transition:
+      opacity 260ms var(--ease-out-soft),
+      transform 260ms var(--ease-out-soft);
+  }
+
+  .page-enter-from {
+    opacity: 0;
+    transform: translate3d(0, 0.55rem, 0);
+  }
+
+  .page-leave-to {
+    opacity: 0;
+    transform: translate3d(0, -0.3rem, 0);
+  }
+}

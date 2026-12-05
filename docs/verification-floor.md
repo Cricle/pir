@@ -24,6 +24,51 @@ gate the plan lane uses:
 - **It is bounded.** Three nudges, then the run may finish but is reported
   **UNVERIFIED** rather than as verified work.
 
+## Fabricated passes
+
+A gate is only as good as what it measures, and `--check` measures an exit
+status. Measured on a live `pir print --check "cat absent.txt"` run: the model
+created `absent.txt` and re-ran the command, so the gate legitimately saw exit
+0 while nothing was actually verified.
+
+The gate keeps the pass — a real fix and a fabricated input look identical from
+the outside (`--check "npm test"` after a build step has exactly the same
+shape), and a gate that guesses would be worse than one that reports. Two
+things make the shape visible instead:
+
+- **The prompt forbids it.** The injected block and every gate nudge say not to
+  create or edit anything for the purpose of making the check pass. With that
+  instruction present, the same live run stopped and reported the check as
+  unsatisfiable instead of creating the file (exit 3).
+- **The shape is reported.** When the check already failed once and workspace
+  writes landed before it finally passed, `pir print` prints
+
+  ```text
+  pir: VERIFIED WITH WRITES: this check already failed once in this run, and workspace writes landed before it finally passed. ...
+  ```
+
+  The run still exits 0 — it did pass — but the line says how. A first-time
+  pass, and a write-then-check build flow, stay silent: only
+  "failed → wrote → passed" is reported.
+
+## Exit status
+
+An UNVERIFIED run still prints the model's answer to stdout — the answer is
+real, only the proof is missing — so a caller that checks nothing but the exit
+status would read "claimed done" as "verified done". `pir print` therefore
+exits **3** (not 0) and prints one line to stderr naming the gate:
+
+```text
+pir: run finished UNVERIFIED — the declared --check was never satisfied. The output above is the model's claim, not a verified result.
+```
+
+`1` keeps its meaning: the request itself failed (`stopReason: "error"`, or a
+truncated final response in text mode). A run that failed **before** it could
+verify reports the failure, not `3`: "the request broke" outranks "it finished
+without proof", and a truncated answer has not finished at all. A script can
+therefore distinguish "the run broke" (1) from "the run finished without
+proving the work" (3) from "verified" (0) with nothing but the exit code.
+
 ## Why a flag, not a setting
 
 A verifier is per project — `cargo test` in this repo, `npm test` in the next —

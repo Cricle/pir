@@ -104,6 +104,35 @@ must not complete inline) is different: model it with a gate the test opens
 (a channel/semaphore) or a `yield`, so the ordering stays deterministic
 instead of depending on how fast the machine is.
 
+## A `tracing` capture can lose a record to a concurrent `with_default`
+
+`tracing::subscriber::with_default` swaps a **thread-local** dispatcher, which
+is the right tool for capturing one test's log lines without touching the rest
+of the binary. It is not fully isolated, though: every install/removal of a
+thread-local dispatcher calls `tracing_core::callsite::rebuild_interest`, which
+recomputes the *process-global* `MAX_LEVEL` from the dispatchers visible at
+that moment (`dispatchers::Rebuilder::for_each`). If another thread is inside
+its own `with_default` window at that instant, the recomputation can
+temporarily lower `MAX_LEVEL` below `WARN`, and a `warn!` on an unrelated
+thread is then short-circuited at the callsite before any subscriber sees it.
+
+Observed: `session_manager::warn_unparsed_line_preview_is_capped_and_ellipsized`
+fails roughly 1 run in 8-12 in the `g_agent` harness and **never** fails when
+run alone (`-- <that test name>`), single-threaded (`--test-threads=1`), or
+under `nextest`. It reproduces on an unmodified tree, so a failure there is not
+a regression in the change under test.
+
+What to do with such a failure:
+
+* Re-run the single test by name. If it passes alone and fails only in the
+  full binary, it is this race (or another shared-global one), not your change.
+* Do **not** paper over it with a longer deadline or a retry: the record is not
+  late, it was never created.
+* The durable fix is to make the emitter not depend on `MAX_LEVEL` for the
+  assertion — e.g. capture through a `tracing_subscriber` layer installed by
+  the harness's single global default, or assert on a value the loader returns
+  instead of on a log line.
+
 ## Why N harnesses costs N link steps
 
 Each `[[test]]` target (including each `zz_merged_N.rs`) is its own crate,
@@ -128,7 +157,7 @@ extra name multiplies the link phase.
 | `zz_merged_5` | `tests/zz_merged_5.rs` | merged harness | 52 |
 | `zz_merged_6` | `tests/zz_merged_6.rs` | merged harness | 2 |
 | `zz_merged_7` | `tests/zz_merged_7.rs` | merged harness | 2 |
-| `zz_merged_8` | `tests/zz_merged_8.rs` | merged harness | 9 (+6 shadow) |
+| `zz_merged_8` | `tests/zz_merged_8.rs` | merged harness | 10 (+6 shadow) |
 | `g_durable_integration` | `tests/g_durable_integration.rs` | standalone | 4 suites |
 | `worker_threads_real` | `tests/worker_threads_real.rs` | standalone | 0 |
 | `print_native_session` | `tests/print_native_session.rs` | standalone | 0 |

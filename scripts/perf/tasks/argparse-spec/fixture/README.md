@@ -44,8 +44,9 @@ ASCII letter. Return `{ options, positionals }`.
   "separate value" rule below.
 * `--name=value` on a boolean option throws `UNEXPECTED_VALUE`.
 * `--no-name` — boolean options only; sets `false`. `--no-name=value` throws
-  `UNEXPECTED_VALUE`. `--no-<x>` where `x` is not a declared boolean is an
-  unknown option named `no-<x>`.
+  `UNEXPECTED_VALUE` with `.option` set to the positive name (`name`), because
+  the value error belongs to the underlying option. `--no-<x>` where `x` is not
+  a declared boolean is an unknown option named `no-<x>`.
 
 ### Short options
 
@@ -113,10 +114,13 @@ Tokenize one command line into an argv array.
   `\`). A trailing `\` throws `DANGLING_ESCAPE`.
 * Single quotes make their contents literal; backslash is not special inside.
 * Inside double quotes, `\"` → `"` and `\\` → `\`; any other backslash sequence
-  is kept literally.
+  is kept literally. A trailing `\` here throws `DANGLING_ESCAPE`, checked
+  before the unclosed-quote rule, so `"abc\` is `DANGLING_ESCAPE`, not
+  `UNMATCHED_QUOTE`.
 * Quotes concatenate with adjacent text (`ab"c d"` → `abc d`). Empty quotes
   produce an empty token (`""` → `['']`).
-* An unclosed quote throws `UNMATCHED_QUOTE`.
+* An unclosed quote throws `UNMATCHED_QUOTE` (`'abc` is `UNMATCHED_QUOTE` —
+  a trailing backslash inside single quotes is literal, not an escape).
 * No variable expansion, globbing or comment handling.
 
 ## Visible tests

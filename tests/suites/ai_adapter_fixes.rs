@@ -1700,6 +1700,40 @@ fn transport_retryable_statuses_match_upstream() {
     }
 }
 
+/// A gateway reports an unknown model as `503` + `model_not_found` in the
+/// body. The status says "transient" but the body is a configuration verdict,
+/// so the in-band classifier must not treat it as retryable — otherwise the
+/// run pays three backoff waits (~14s, measured against the ds41 gateway) to
+/// receive the identical error.
+#[test]
+fn an_in_band_model_not_found_is_not_retryable_despite_a_503() {
+    use pir::ai::api::in_band_error_is_retryable;
+
+    assert!(
+        !in_band_error_is_retryable(
+            Some(503),
+            Some("model_not_found"),
+            Some("new_api_error"),
+            "No available channel for model nope"
+        ),
+        "an unserved model must be terminal on the first attempt"
+    );
+    // A genuine transient 503 keeps retrying.
+    assert!(in_band_error_is_retryable(
+        Some(503),
+        Some("server_error"),
+        None,
+        "service unavailable"
+    ));
+    // An unserved model behind a 429 is terminal too.
+    assert!(!in_band_error_is_retryable(
+        Some(429),
+        Some("model_not_found"),
+        None,
+        "no channel"
+    ));
+}
+
 #[test]
 fn transport_retry_after_ms_wins_over_retry_after() {
     // P2-23: retry-after-ms is honored first.

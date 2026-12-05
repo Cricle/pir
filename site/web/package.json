@@ -1,0 +1,33 @@
+{
+  "name": "pir-site-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The pir marketing site: Vue 3 + TypeScript single-page app.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "build:only": "vite build",
+    "watch": "vite build --watch",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@vicons/ionicons5": "^0.13.0",
+    "@vueuse/core": "^13.9.0",
+    "minisearch": "^7.2.0",
+    "naive-ui": "^2.43.1",
+    "shiki": "^3.13.0",
+    "vue": "^3.5.22",
+    "vue-i18n": "^11.1.12",
+    "vue-router": "^4.5.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.16",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "tailwindcss": "^4.1.16",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.12",
+    "vue-tsc": "^3.1.2"
+  }
+}

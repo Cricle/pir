@@ -130,8 +130,27 @@ pub(super) async fn run_print_mode(request: PrintModeRequest<'_>) -> Result<()> 
     // Upstream print-mode.ts leaves the truncation exit code to the CLI
     // (`process.exitCode = exitCode`): the partial text above is already on
     // stdout and the warning already on stderr, so exit nonzero here.
+    //
+    // A run that FAILED outranks one that merely finished unverified: the
+    // stronger claim is "the request itself broke", not "it completed without
+    // proving the work". Checking `exit_code` first keeps the two meanings
+    // disjoint, so `1` never gets reported as `3`.
     if outcome.exit_code != 0 {
         std::process::exit(outcome.exit_code);
+    }
+    // An UNVERIFIED run gets the same treatment as a truncation. The declared
+    // `--check` floor settles the run normally and leaves the model's answer on
+    // stdout; without this mapping a caller that only checks the exit status
+    // reads "claimed done" as "verified done". (This host never runs the
+    // foreman reviewer gate — it refuses that lane — so the floor is the only
+    // gate `unverified` can come from.) The message names what failed so the
+    // result is actionable rather than a bare code.
+    if outcome.unverified {
+        eprintln!(
+            "pir: run finished UNVERIFIED — the declared --check was never satisfied. The output \
+             above is the model's claim, not a verified result."
+        );
+        std::process::exit(pir::coding_agent::print::UNVERIFIED_EXIT_CODE);
     }
     #[cfg(feature = "subagent")]
     if let Some(session) = strict_session {
