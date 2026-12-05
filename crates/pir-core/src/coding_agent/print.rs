@@ -5617,19 +5617,23 @@ pub async fn run_print_with_environment(
     // when no journal was opened — a plain normal run with `--check` arms the
     // floor without ever writing `.foreman.jsonl`. Read it while the host is
     // still alive, before `shutdown` clears the cells.
-    let phase_status = plugins.as_ref().and_then(|plugins| {
+    //
+    // The gate itself lives in the mode builtin, which is compiled only with
+    // `subagent`; a `print`-only host has no gate to have failed.
+    #[cfg(feature = "subagent")]
+    let unverified = plugins.as_ref().is_some_and(|plugins| {
         plugins
             .statuses()
             .into_iter()
             .find(|(key, _)| key == crate::plugins::builtin::mode::PHASE_STATUS_KEY)
-            .map(|(_, text)| text)
+            .is_some_and(|(_, text)| text.contains("UNVERIFIED"))
     });
-    let unverified = phase_status
-        .as_deref()
-        .is_some_and(|text| text.contains("UNVERIFIED"));
+    #[cfg(not(feature = "subagent"))]
+    let unverified = false;
     // A verification note the gate could not deliver through `notify` (print
     // has no UI): "the check passed only after workspace writes". Printed on
     // stderr so a verified run still tells the human how it got there.
+    #[cfg(feature = "subagent")]
     if let Some(plugins) = &plugins {
         if let Some((_, note)) = plugins
             .statuses()
