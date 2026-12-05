@@ -39,6 +39,33 @@ impl Drop for TempDir {
     }
 }
 
+/// Set `FAKE` for the lifetime of one test and restore the previous value.
+///
+/// `Fake::api_key_auth` declares `FAKE` as its credential env var, and
+/// `pi.setModel` answers `false` (leaving the model unchanged) when no
+/// credential is configured — that is the documented reflection of
+/// `hasConfiguredAuth`, so a test that wants `setModel` to apply has to make
+/// the provider look configured. These two tests never did, and the change
+/// was dropped before their assertions ran.
+struct FakeKeyEnv(Option<std::ffi::OsString>);
+
+impl FakeKeyEnv {
+    fn set() -> Self {
+        let previous = std::env::var_os("FAKE");
+        std::env::set_var("FAKE", "test-key");
+        Self(previous)
+    }
+}
+
+impl Drop for FakeKeyEnv {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("FAKE", value),
+            None => std::env::remove_var("FAKE"),
+        }
+    }
+}
+
 fn test_config_at(cwd: &Path) -> ExtensionConfig {
     ExtensionConfig {
         cwd: cwd.to_path_buf(),
@@ -1438,6 +1465,10 @@ async fn set_model_and_thinking_level_apply_and_emit_events() {
         }
     }
 
+    // `pi.setModel` refuses an unauthenticated provider; the Fake provider's
+    // declared credential env var is `FAKE`, so the test has to configure it
+    // or the switch never happens (and no `model_select` is emitted).
+    let _fake_key = FakeKeyEnv::set();
     let temp = TempDir::new("setmodel");
     let runtime = load_runtime(
         &temp,
@@ -2925,6 +2956,11 @@ async fn model_thinking_and_name_mutations_share_one_entry_and_source() {
         }
     }
 
+    // Same contract as `set_model_and_thinking_level_apply_and_emit_events`:
+    // the session_start handler's `pi.setModel` needs the Fake provider to
+    // look authenticated, or the model mutation is refused and the extension
+    // mutator assertions see no `model` event.
+    let _fake_key = FakeKeyEnv::set();
     let temp = TempDir::new("mutator-entry");
     let runtime = load_runtime(
         &temp,

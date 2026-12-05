@@ -1,11 +1,17 @@
 //! Print-host integration regressions for the builtin plugin surfaces:
-//! native slash commands (PIR-BIN-001) and transcript replay on `--continue`
-//! (PIR-BIN-002).
+//! native slash commands (PIR-BIN-001), transcript replay on `--continue`
+//! (PIR-BIN-002), and the `--check` verification floor's exit status
+//! (PIR-QE-003).
 //!
-//! Both tests drive the REAL `pir print` binary against a loopback
+//! Every test drives the REAL `pir print` binary against a loopback
 //! OpenAI-compatible mock provider, so the assertions cover the whole host:
 //! CLI routing, plugin host dispatch, builtin `todo` state, session JSONL
 //! persistence and replay.
+//!
+//! PIR-QE-003 is why the exit code matters: an UNVERIFIED run still prints the
+//! model's answer to stdout, so a caller that reads only the exit status would
+//! record "claimed done" as "verified done". The floor now exits 3, distinct
+//! from 1 ("the request itself failed").
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -16,6 +22,9 @@ use std::sync::{Arc, Mutex};
 enum Step {
     Text(&'static str),
     Tool(&'static str, &'static str),
+    /// A reply cut off at the model's output limit (`finish_reason: "length"`),
+    /// which text mode reports as a nonzero exit.
+    Truncated(&'static str),
 }
 
 fn sse_chunk(delta: serde_json::Value, finish: serde_json::Value) -> String {
@@ -129,6 +138,29 @@ fn spawn_scripted_mock(script: Vec<Step>) -> (u16, Arc<Mutex<Vec<String>>>) {
                     events
                 }
                 None => "data: [DONE]\n\n".to_owned(),
+                Some(Step::Truncated(text)) => {
+                    let mut events = String::new();
+                    events.push_str(&sse_chunk(
+                        serde_json::json!({"role": "assistant", "content": ""}),
+                        serde_json::Value::Null,
+                    ));
+                    events.push_str(&sse_chunk(
+                        serde_json::json!({"content": text}),
+                        serde_json::Value::Null,
+                    ));
+                    let mut final_chunk: serde_json::Value = serde_json::from_str(
+                        sse_chunk(serde_json::json!({}), serde_json::json!("length"))
+                            .trim_start_matches("data: ")
+                            .trim_end(),
+                    )
+                    .unwrap();
+                    final_chunk["usage"] = serde_json::json!({
+                        "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+                    });
+                    events.push_str(&format!("data: {final_chunk}\n\n"));
+                    events.push_str("data: [DONE]\n\n");
+                    events
+                }
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -182,6 +214,117 @@ fn run_pir(dir: &Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .output()
         .expect("run pir")
+}
+
+/// PIR-QE-003: a `--check` run that never executes its command must NOT exit
+/// 0. The mock only ever answers with text, so the gate spends its three
+/// nudges and settles UNVERIFIED — the answer is still on stdout, but the
+/// process must say "not verified".
+#[test]
+fn print_exits_3_when_the_declared_check_never_runs() {
+    let (port, _bodies) =
+        spawn_scripted_mock(vec![Step::Text("I have fixed the duration parser. Done.")]);
+    let dir = temp_dir("unverified");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "an unverified run must exit 3, not success: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("UNVERIFIED"),
+        "the failure must name the gate: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that both failed AND never verified reports the failure. The two exit
+/// codes are disjoint on purpose: `1` means "the request broke", `3` means "it
+/// completed without proving the work". A truncated run has not completed, so
+/// reporting it as 3 would tell a script to retry a request that never
+/// finished — and would hide the truncation, which is the actionable fact.
+#[test]
+fn print_reports_a_failure_before_an_unverified_gate() {
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Truncated("I have fixed the")]);
+    let dir = temp_dir("truncated-unverified");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        output.status.code(),
+        Some(3),
+        "a failed run must not be reported as merely unverified: stderr={stderr}"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "a truncated run must never exit 0: stderr={stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The floor arms only when `--check` is declared: the same text-only run is a
+/// plain success without it. This is the byte-for-byte-no-change guarantee for
+/// every caller that never opted into a verifier.
+#[test]
+fn print_still_exits_0_without_a_declared_check() {
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Text("All done.")]);
+    let dir = temp_dir("no-check");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Say hello.",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a run with no declared check keeps its historical exit: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// PIR-BIN-001: a leading native builtin command (`/todos`) must be

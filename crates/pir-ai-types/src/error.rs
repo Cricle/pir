@@ -232,11 +232,22 @@ impl AiError {
     /// and lets the agent layer re-issue the turn, so the class is
     /// [`TurnRetryClass::RetryableTurn`]. Every other `NonRetryable`
     /// (authentication/configuration/parse/adapter text) stays terminal.
+    ///
+    /// The status is not the whole verdict: a gateway reports an unknown model
+    /// as `503` with `{"code":"model_not_found"}` in the body, which is a
+    /// configuration error that no retry can fix. Retrying it burned three
+    /// backoff waits (~14s) before failing with the same message (measured
+    /// against the ds41 gateway), so that body verdict outranks the status.
     pub fn turn_retry_class(&self) -> TurnRetryClass {
         match self {
             AiError::RetryExhausted { .. } => TurnRetryClass::TransportExhausted,
             AiError::NonRetryable(_) => match self.provider_http_error() {
-                Some(http) if is_retryable(http.status) => TurnRetryClass::RetryableTurn,
+                Some(http)
+                    if is_retryable(http.status)
+                        && !http.body.to_ascii_lowercase().contains("model_not_found") =>
+                {
+                    TurnRetryClass::RetryableTurn
+                }
                 _ => TurnRetryClass::NonRetryable,
             },
             AiError::Aborted

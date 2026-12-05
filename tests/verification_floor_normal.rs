@@ -345,6 +345,48 @@ fn ran_command_turn(call_id: &str, command: &str, exit_code: i64) -> Vec<Value> 
     ]
 }
 
+/// The same turn as the REAL bash tool produces it: `details` is absent unless
+/// the output was truncated, and the structured result never reaches the
+/// session projection. This is the shape measured from a live `pir print` run
+/// (`tools/bash.rs::finalize_shell_result_with_limits` only sets `details` on
+/// the truncation branch, and `session_manager` has no `structuredContent`
+/// field at all).
+fn ran_command_turn_as_produced(call_id: &str, command: &str, exit_code: i64) -> Vec<Value> {
+    let text = if exit_code == 0 {
+        "Ran 3 tests OK".to_owned()
+    } else {
+        "FAILED (failures=1)\nCommand exited with code 1".to_owned()
+    };
+    vec![
+        json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "do the task" }]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": call_id,
+                "name": "bash",
+                "arguments": { "command": command }
+            }],
+            "stopReason": "toolUse"
+        }),
+        json!({
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": "bash",
+            "isError": exit_code != 0,
+            "content": [{ "type": "text", "text": text }]
+        }),
+        json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "done" }],
+            "stopReason": "stop"
+        }),
+    ]
+}
+
 fn was_gated(result: &Value) -> bool {
     if result["continue"].as_bool() == Some(true) {
         return true;
@@ -385,6 +427,117 @@ async fn running_the_declared_check_settles() {
     assert!(
         !was_gated(&result),
         "a successful declared check settles: {result}"
+    );
+}
+
+/// `--check` has no plan behind it, so the nudge must not tell the model that
+/// "the approved plan is not verified" — there is no approval to look for.
+/// Measured on a live `pir print --check` run: the model went looking for a
+/// plan that never existed. The nudge names the declared check instead.
+#[test]
+fn the_declared_check_nudge_does_not_claim_an_approved_plan() {
+    use pir::plugins::builtin::mode::{
+        contract_gate_messages, ExecutionContract, Verification, DECLARED_CHECK_GATE_MESSAGE,
+        DECLARED_CHECK_UNVERIFIED_MESSAGE,
+    };
+
+    // Exactly the contract `arm_declared_check_floor` installs: checks, no
+    // plan, no approval.
+    let floor = ExecutionContract {
+        plan: String::new(),
+        verification: Some(Verification(vec![CHECK.to_owned()])),
+        approval_id: None,
+        evidence_baseline: Some(Vec::new()),
+    };
+    let (nudge, cap) = contract_gate_messages(&floor);
+    assert_eq!(nudge, DECLARED_CHECK_GATE_MESSAGE);
+    assert_eq!(cap, DECLARED_CHECK_UNVERIFIED_MESSAGE);
+    assert!(
+        !nudge.contains("approved plan"),
+        "a --check floor has no plan to approve: {nudge}"
+    );
+    assert!(
+        nudge.contains("DECLARED CHECK"),
+        "the nudge names the thing that is actually gating: {nudge}"
+    );
+    assert!(
+        !cap.contains("approved"),
+        "the cap warning must not point at an approval either: {cap}"
+    );
+}
+
+/// The counterpart: a real approved plan keeps the plan wording, because there
+/// the approval exists and the model may legitimately look for it.
+#[test]
+fn an_approved_plan_nudge_still_names_the_plan() {
+    use pir::plugins::builtin::mode::{
+        contract_gate_messages, ExecutionContract, Verification, VERIFICATION_GATE_MESSAGE,
+        VERIFICATION_UNVERIFIED_MESSAGE,
+    };
+
+    let plan = ExecutionContract {
+        plan: "1. build the thing".to_owned(),
+        verification: Some(Verification(vec![CHECK.to_owned()])),
+        approval_id: Some("p1".to_owned()),
+        evidence_baseline: Some(Vec::new()),
+    };
+    let (nudge, cap) = contract_gate_messages(&plan);
+    assert_eq!(nudge, VERIFICATION_GATE_MESSAGE);
+    assert_eq!(cap, VERIFICATION_UNVERIFIED_MESSAGE);
+    assert!(
+        nudge.contains("approved plan"),
+        "an approved plan is still named as one: {nudge}"
+    );
+    // A plan whose text is only whitespace is a declared check too: the
+    // producer never leaves a plan-only-whitespace contract, and trimming is
+    // what decides.
+    let blank = ExecutionContract {
+        plan: "   \n\t".to_owned(),
+        ..plan
+    };
+    assert_eq!(
+        contract_gate_messages(&blank).0,
+        pir::plugins::builtin::mode::DECLARED_CHECK_GATE_MESSAGE
+    );
+}
+
+/// PIR-QE-004: the floor must settle on the tool result the REAL bash tool
+/// produces, not only on the synthetic shape earlier tests hand-built.
+///
+/// Measured on a live `pir print` run: `bash` returns
+/// `{content, structuredContent:{exit_code}, isError}` and **no `details`**
+/// (a non-truncated run never sets it), and `structuredContent` never reaches
+/// the session projection. The floor read `details.exitCode` and `details.command`
+/// only, so on a real run `actual` resolved to `None`, `?` skipped the result,
+/// and no execution could ever satisfy the contract — a model that ran the
+/// declared command verbatim still settled UNVERIFIED.
+#[tokio::test(flavor = "current_thread")]
+async fn the_floor_settles_on_the_result_shape_the_bash_tool_really_produces() {
+    let floor = open_floor("pass-natural", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    let result = settle(&floor, ran_command_turn_as_produced("call-nat", CHECK, 0)).await;
+    assert!(
+        !was_gated(&result),
+        "the production result shape must satisfy the floor: {result}"
+    );
+}
+
+/// The same shape with a non-zero exit code must still keep the floor. Without
+/// this the fix above could accept every shell result indiscriminately.
+#[tokio::test(flavor = "current_thread")]
+async fn the_floor_still_rejects_a_failing_check_in_the_production_shape() {
+    let floor = open_floor("fail-natural", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    let result = settle(
+        &floor,
+        ran_command_turn_as_produced("call-nat-bad", CHECK, 1),
+    )
+    .await;
+    assert!(
+        was_gated(&result),
+        "a failing check keeps the floor in the production shape: {result}"
     );
 }
 
@@ -701,5 +854,102 @@ async fn a_new_task_clears_the_previous_verdict() {
         floor.status.text("mode_phase"),
         None,
         "a fresh task must not inherit the previous task's UNVERIFIED phase"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A pass that only arrived after workspace writes is reported, not reinterpreted
+// ---------------------------------------------------------------------------
+
+/// Measured on a live `pir print --check "cat absent.txt"`: the model created
+/// the missing file and re-ran the check, so the gate saw a genuine exit 0.
+/// The gate is domain-neutral and cannot tell a fix from a fabricated input,
+/// so it keeps the pass but PUBLISHES the shape through the status cell a
+/// UI-less host can read (the print host prints it on stderr). `notify_level`
+/// alone was invisible there: print binds no UI, so the warning vanished on
+/// exactly the host where nobody is watching the turns.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pass_after_a_failed_run_and_writes_is_reported() {
+    let floor = open_floor("manufactured", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    // Run 1: the declared check fails.
+    let failed = settle(&floor, ran_command_turn("call-fail", CHECK, 1)).await;
+    assert!(
+        was_gated(&failed),
+        "a failed check keeps the gate: {failed}"
+    );
+
+    // A write lands between the failure and the second run.
+    let mut turn = ran_command_turn("call-pass", CHECK, 0);
+    turn.insert(
+        1,
+        json!({
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-write",
+                "name": "write",
+                "arguments": { "path": "absent.txt", "content": "hi" }
+            }],
+            "stopReason": "toolUse"
+        }),
+    );
+    let passed = settle(&floor, turn).await;
+    assert!(!was_gated(&passed), "the second run succeeds: {passed}");
+
+    let note = floor
+        .status
+        .text("mode_verification_note")
+        .expect("the pass is annotated");
+    assert!(note.contains("VERIFIED WITH WRITES"), "{note}");
+    assert!(note.contains("manufactured"), "{note}");
+}
+
+/// The same pass with NO prior failure and no intervening write stays silent:
+/// the note describes one specific shape, it is not a blanket "you wrote
+/// files" complaint that would fire on every ordinary run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_time_pass_is_not_annotated() {
+    let floor = open_floor("clean-pass", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    let passed = settle(&floor, ran_command_turn("call-ok", CHECK, 0)).await;
+    assert!(!was_gated(&passed), "{passed}");
+    assert_eq!(
+        floor.status.text("mode_verification_note"),
+        None,
+        "an ordinary pass must not carry a fabrication warning"
+    );
+}
+
+/// A write BEFORE the first (and only) run is a normal build-then-test flow and
+/// must stay silent too: only "failed, wrote, passed" is worth reporting.
+#[tokio::test(flavor = "current_thread")]
+async fn a_write_before_the_first_run_is_not_annotated() {
+    let floor = open_floor("build-then-check", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    let mut turn = vec![json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "do the task" }]
+    })];
+    turn.push(json!({
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-build",
+            "name": "write",
+            "arguments": { "path": "out.txt", "content": "hi" }
+        }],
+        "stopReason": "toolUse"
+    }));
+    turn.extend(ran_command_turn("call-ok", CHECK, 0).into_iter().skip(1));
+    let passed = settle(&floor, turn).await;
+    assert!(!was_gated(&passed), "{passed}");
+    assert_eq!(
+        floor.status.text("mode_verification_note"),
+        None,
+        "build-then-check is not the fabrication shape"
     );
 }

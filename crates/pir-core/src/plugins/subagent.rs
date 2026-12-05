@@ -466,31 +466,35 @@ fn task_item_json_schema(task_description: &str) -> JsonValue {
     // Upstream `TaskItem` / `ChainItem` (`index.ts:440-450`): the two differ
     // only in the `task` description; the item object itself carries no
     // `description` (that stays on the array schema).
+    //
+    // The five pass-through options keep their TYPE and enums but not their
+    // prose: the same options are described once at the top level, and an
+    // item-level copy only means "override the default for this task".
+    // Repeating the sentences cost 1 250 B — a third of this tool's
+    // declaration — in a request paid on every turn. `agent`/`task` keep
+    // theirs because they are the required pair and mean different things in
+    // `tasks` (parallel) vs `chain` (sequential).
     serde_json::json!({
         "type": "object",
         "properties": {
             "agent": { "type": "string", "description": "Name of the agent to invoke" },
             "task": { "type": "string", "description": task_description },
-            "cwd": { "type": "string", "description": "Working directory for the agent process" },
+            "cwd": { "type": "string" },
             "isolation": {
                 "type": "string",
                 "enum": ["none", "worktree"],
-                "description": "Run this task in a git worktree (requires a clean repository)",
             },
             "worktreeMerge": {
                 "type": "string",
                 "enum": ["auto", "none"],
-                "description": "Merge the worktree back on success (default: auto)",
             },
             "executor": {
                 "type": "string",
                 "enum": ["inline", "process"],
-                "description": "Run the task in-process (default) or as a separate pir process",
             },
             "tools": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Tool allowlist override for this task's child (narrows the agent's own tools)",
             },
         },
         "required": ["agent", "task"],

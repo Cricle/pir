@@ -62,7 +62,10 @@ mod submit_plan;
 
 pub(crate) use approvals::ApprovalKind as ModeApprovalKind;
 use approvals::{now_ms, ApprovalKind, ApprovalRecord, ApprovalState};
-use journal::{ExecutionContract, JournalEvent, JournalState, Verification};
+/// Re-exported so integration tests can build the exact contracts the gate
+/// distinguishes (declared check vs approved plan).
+pub use journal::{ExecutionContract, Verification};
+use journal::{JournalEvent, JournalState};
 pub(crate) use settings::{ApprovalMode, ModeSettings, RouterMode};
 
 pub(crate) use journal::decide_approval_for_session;
@@ -117,6 +120,10 @@ pub const APPROVALS_WIDGET_KEY: &str = "foreman_approvals";
 pub const STATUS_KEY: &str = "mode";
 /// Footer status key for the mode phase.
 pub const PHASE_STATUS_KEY: &str = "mode_phase";
+/// Status cell carrying a post-hoc verification note ("verified only after
+/// workspace writes"). A UI-less host (`pir print`) reads it where `notify`
+/// would have been dropped.
+pub const VERIFICATION_NOTE_STATUS_KEY: &str = "mode_verification_note";
 /// Footer text while foreman mode is active.
 pub const FOREMAN_STATUS: &str = "MODE: FOREMAN";
 /// Footer text while plan mode is active.
@@ -147,6 +154,15 @@ pub const VERIFICATION_GATE_CUSTOM_TYPE: &str = "verification_gate";
 pub const VERIFICATION_GATE_MESSAGE: &str = "EXECUTION CONTRACT: the approved plan is not verified yet. Run a real verification command with the available tools and confirm it succeeded (zero exit status) before reporting done. Reasoning or claiming 'verified' does not count; a successful tool result is required. Fix any failure and run it again.";
 /// Cap-warning for the contract verification gate.
 pub const VERIFICATION_UNVERIFIED_MESSAGE: &str = "EXECUTION CONTRACT UNVERIFIED: the verification gate reached its 3-nudge limit. The run may finish, but the approved plan's verification criteria were not confirmed by a tool result. Next: run one of the approved verification commands; a success still retires the contract. If it cannot pass, send a new message describing the remaining failure.";
+
+/// Model-facing nudge for a DECLARED check (`--check`), which has no plan
+/// behind it. The plan wording ("the approved plan is not verified") sent the
+/// model looking for an approval that never happened; on a one-shot print run
+/// that is the whole difference between "the check failed" and "someone
+/// approved a plan I have to honour".
+pub const DECLARED_CHECK_GATE_MESSAGE: &str = "DECLARED CHECK: the command below has not succeeded yet in this run. Run it EXACTLY as written with a shell tool and confirm a zero exit status before reporting done. A pre-approval run of the same command does NOT count as evidence; only a result produced now does. If it fails, fix the WORK you were asked to do — do not create or edit files just to make the check pass. Reasoning or claiming 'verified' does not substitute for a successful tool result.";
+/// Cap-warning for a DECLARED check's gate.
+pub const DECLARED_CHECK_UNVERIFIED_MESSAGE: &str = "DECLARED CHECK UNVERIFIED: the gate reached its 3-nudge limit. The run may finish, but this invocation's declared check never produced a successful result, so the output is the model's claim and not a verified run. Next: run the declared command exactly as written; a success still retires the gate.";
 
 /// Model-facing nudge when the latest worker failed or was aborted.
 pub const WORKER_FAILURE_GATE_MESSAGE: &str = "FOREMAN GATE: the latest worker call failed or was aborted (error, non-zero exit, or stderr). A reviewer cannot pass failed work. Delegate a concrete fix to a worker, confirm it succeeds, then run the reviewer again before finishing.";
@@ -423,6 +439,12 @@ enum ForemanUnavailable {
     /// Every worker delegation would queue a human decision, and a
     /// non-interactive run has nobody to make it.
     ManualApprovals,
+    /// The host is a one-shot `pir print` run: no terminal, no follow-up turn,
+    /// nobody to answer the reviewer gate. It keeps the declared-check floor
+    /// instead. Keyed on [`ExtensionMode::Print`](crate::plugins::services::ExtensionMode::Print),
+    /// not on `has_ui` — an embedded SDK session also has no UI yet can act on
+    /// a worker transcript, and must keep the lane.
+    HeadlessHost,
     /// The host's active tool set has no `subagent`, so foreman would block
     /// every mutation with no way to delegate it.
     NoSubagentTool,
@@ -433,6 +455,9 @@ impl ForemanUnavailable {
         match self {
             Self::ManualApprovals => {
                 "foreman needs manual worker approvals, which an unattended run cannot decide"
+            }
+            Self::HeadlessHost => {
+                "this is a one-shot print run, so no reviewer gate can be answered"
             }
             Self::NoSubagentTool => "the subagent tool is not active, so foreman cannot delegate",
         }
@@ -946,6 +971,28 @@ impl ModeState {
             // introduce.
             return Some(ForemanUnavailable::ManualApprovals);
         }
+        // The one-shot `pir print` host has no terminal and no user: nobody
+        // can answer the reviewer gate, and nothing renders `/subagents`.
+        // Measured on a real task against this host, a large prompt that
+        // routed here either produced a dead end (when the tool selection had
+        // no `subagent`) or ran past the caller's wall clock while delegating
+        // (`RESULTS.md` records the same 96-turn nested cost for foreman).
+        //
+        // The test is the host MODE, not `has_ui`: a session-service fixture or
+        // an SDK host may also have no UI while still being driven by some
+        // caller that can act on a worker transcript, and demoting every such
+        // host would silently change those guarantees. `Print` is the exact
+        // one-shot invocation that has no follow-up at all. The declared-check
+        // floor still gates a print run, so this costs a weaker guarantee, not
+        // no guarantee.
+        if context.session().is_some_and(|session| {
+            matches!(
+                session.mode(),
+                crate::plugins::services::ExtensionMode::Print
+            )
+        }) {
+            return Some(ForemanUnavailable::HeadlessHost);
+        }
         let active = context
             .session()
             .map(|session| session.active_tools())
@@ -1342,6 +1389,14 @@ impl ModeState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.gate_nudges.store(0, Ordering::SeqCst);
+        // The contract is satisfied: move the phase out of any Rework/Unverified
+        // state and republish it. Without this the status cell kept the last
+        // gate phase, so a run that DID verify still read as UNVERIFIED to a
+        // host that inspects the live cells (the print host's exit mapping).
+        // `set_phase` calls `refresh_status`, which publishes a phase cell only
+        // for a Normal run with an active contract — now cleared, so the cell
+        // is removed and a success can no longer read as UNVERIFIED.
+        self.set_phase(Phase::Verified);
         self.journal_append(
             JournalEvent::ContractCompleted {
                 approval_id: approval_id.to_owned(),
@@ -1778,19 +1833,63 @@ impl ModeState {
             .approval_id
             .clone()
             .unwrap_or_else(|| "plan".to_owned());
+        // A `--check` floor carries an empty plan: name the declared check
+        // rather than an approval that never happened.
+        let (gate_message, unverified_message) = contract_gate_messages(&contract);
+        // Always state the commands. Matching is verbatim, so a model that has
+        // to recall the exact text from the prompt it read several turns ago
+        // guesses — and a guessed rewrite never satisfies the gate.
+        let commands = verification.display();
+        let gate_message = format!("{gate_message}\n\nCommands that satisfy it:\n{commands}");
+        let gate_message = gate_message.as_str();
         // Without a durable boundary we cannot tell investigation-time
         // evidence from execution-time evidence. Fail closed: never accept a
         // command whose provenance we cannot prove.
         let Some(baseline) = contract.evidence_baseline.as_deref() else {
             return self.gate_nudge(
-                VERIFICATION_GATE_MESSAGE,
+                gate_message,
                 VERIFICATION_GATE_CUSTOM_TYPE,
-                VERIFICATION_UNVERIFIED_MESSAGE,
+                unverified_message,
             );
         };
+        // Whether the gate has already asked for evidence. A nudge means a
+        // previous settle saw the contract unsatisfied, i.e. the check did
+        // NOT pass the first time it was tried. That is the only failure
+        // signal that survives: each settle gets its own projection, so the
+        // earlier failed RESULT is gone by the time it passes.
+        let failed_earlier = self.gate_nudges.load(Ordering::SeqCst) > 0;
         if let Some(call_id) =
             verification_evidence_passed(payload, verification.commands(), baseline)
         {
+            // The gate is satisfied, but HOW it became satisfied matters: a
+            // check that already failed once and only passed after the model
+            // wrote files is either a real fix or a manufactured input. The
+            // gate cannot tell them apart (it is domain-neutral by design), so
+            // it reports the shape and leaves the judgement to the human.
+            if let Some(note) = workspace_writes_after_failure(
+                payload,
+                verification.commands(),
+                &call_id,
+                failed_earlier,
+            )
+            .then(manufactured_note)
+            .flatten()
+            {
+                // Journal first: the note must survive a headless run, and
+                // `notify_level` returns early without a UI (print has none).
+                self.journal_append(
+                    JournalEvent::Verification {
+                        approval_id: approval_id.clone(),
+                        pass: true,
+                        call: Some(format!(
+                            "{call_id} (with workspace writes after a failed run)"
+                        )),
+                    },
+                    true,
+                );
+                self.notify_level(NotifyLevel::Warning, &note);
+                self.publish_verification_note(&note);
+            }
             self.set_phase(Phase::Verified);
             self.journal_append(
                 JournalEvent::Verification {
@@ -1810,9 +1909,9 @@ impl ModeState {
             return None;
         }
         self.gate_nudge(
-            VERIFICATION_GATE_MESSAGE,
+            gate_message,
             VERIFICATION_GATE_CUSTOM_TYPE,
-            VERIFICATION_UNVERIFIED_MESSAGE,
+            unverified_message,
         )
     }
 
@@ -2129,6 +2228,23 @@ impl ModeState {
             return;
         };
         ui.notify(level, message);
+    }
+
+    /// Publish a verification note where a UI-less host can still read it.
+    ///
+    /// `notify_level` needs a UI, and `pir print` has none, so a warning that
+    /// only went to `notify` disappeared on exactly the host where the
+    /// fabricated-pass risk is highest (a one-shot run has no human watching
+    /// the turns). The status cell is bound on both hosts (`PrintStatusService`
+    /// exists for this reason) and is what the print host reads afterwards.
+    fn publish_verification_note(&self, note: &str) {
+        let Some(context) = self.context() else {
+            return;
+        };
+        let Some(status) = context.status() else {
+            return;
+        };
+        status.set_status(VERIFICATION_NOTE_STATUS_KEY, Some(note));
     }
 }
 
@@ -3269,6 +3385,26 @@ pub fn sidecar_path_for(session_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// The model-facing (nudge, cap-warning) pair for a contract's verification
+/// gate.
+///
+/// A contract from an approved plan carries that plan, and the plan wording is
+/// correct there. A declared-check floor (`--check`, `PIR_CHECK`) has NO plan —
+/// telling the model that "the approved plan is not verified" sends it looking
+/// for an approval that never happened (observed on a live `pir print --check`
+/// run). Keying the wording off the plan's presence keeps each gate honest
+/// without adding a second state flag.
+pub fn contract_gate_messages(contract: &ExecutionContract) -> (&'static str, &'static str) {
+    if contract.plan.trim().is_empty() {
+        (
+            DECLARED_CHECK_GATE_MESSAGE,
+            DECLARED_CHECK_UNVERIFIED_MESSAGE,
+        )
+    } else {
+        (VERIFICATION_GATE_MESSAGE, VERIFICATION_UNVERIFIED_MESSAGE)
+    }
+}
+
 /// Find the first successful shell-command result that can satisfy the active
 /// contract, returning its tool-call id. This is deliberately domain-neutral:
 /// it checks tool facts only (call/result pairing, tool name, error flag, exit
@@ -3394,6 +3530,129 @@ fn verification_evidence_passed(
         ok.then(|| call_id.to_owned())
     })
 }
+
+/// Whether the transcript shows a declared check FAILING before a write, and
+/// the contract then passing.
+///
+/// Measured on a live `pir print --check "cat absent.txt"`: the model created
+/// the missing file and re-ran the check, so the gate legitimately saw exit 0.
+/// The gate is domain-neutral and cannot know whether `absent.txt` was the
+/// work product or a fabricated input, so it keeps the pass and reports the
+/// shape instead.
+///
+/// Two independent triggers, because the failure can be in either place:
+///
+/// - `failed_earlier`: a previous settle already gated this contract, so the
+///   check did not pass the first time. The earlier failed RESULT is gone by
+///   now (each settle gets its own projection), so this flag is the only
+///   trace of it.
+/// - A failed declared-command result still IN this projection.
+///
+/// Either one, plus a workspace write before the passing result, is the shape.
+fn workspace_writes_after_failure(
+    payload: &Value,
+    declared: &[String],
+    passed_call: &str,
+    failed_earlier: bool,
+) -> bool {
+    let Some(messages) = payload
+        .pointer("/context/llmMessages")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    // Position of the successful call that settled the contract; a write and a
+    // failure only count if they landed BEFORE that result.
+    let Some(passed_at) = messages
+        .iter()
+        .position(|message| message.get("toolCallId").and_then(Value::as_str) == Some(passed_call))
+    else {
+        return false;
+    };
+    let before = &messages[..passed_at];
+    // The command each call id asked for, from the assistant's `toolCall`
+    // block: a real bash RESULT carries no `details.command` (only the
+    // truncation branch sets `details`), so the command cannot be read there.
+    let mut shell_calls: HashMap<&str, &str> = HashMap::new();
+    for message in before {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("toolCall")
+                || !matches!(
+                    block.get("name").and_then(Value::as_str),
+                    Some("bash" | "shell" | "powershell" | "sh")
+                )
+            {
+                continue;
+            }
+            let (Some(id), Some(command)) = (
+                block.get("id").and_then(Value::as_str),
+                block
+                    .get("arguments")
+                    .and_then(|args| args.get("command"))
+                    .and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if declared.iter().any(|d| d.trim() == command.trim()) {
+                shell_calls.insert(id, command.trim());
+            }
+        }
+    }
+    let failed_in_projection = before.iter().any(|message| {
+        let Some(id) = message.get("toolCallId").and_then(Value::as_str) else {
+            return false;
+        };
+        if !shell_calls.contains_key(id) {
+            return false;
+        }
+        let lower = text_content(message.get("content")).to_ascii_lowercase();
+        message
+            .pointer("/details/exitCode")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code != 0)
+            || message.get("isError").and_then(Value::as_bool) == Some(true)
+            || (lower.contains("command exited with code ")
+                && !lower.contains("command exited with code 0"))
+    });
+    if !(failed_earlier || failed_in_projection) {
+        return false;
+    }
+    before.iter().any(message_names_a_workspace_write)
+}
+
+/// Whether one transcript message is a `write` / `edit` / `apply_patch`
+/// tool call. Reads the assistant's `toolCall` block: the RESULT carries only
+/// the paired id, never the tool name.
+fn message_names_a_workspace_write(message: &Value) -> bool {
+    let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    blocks.iter().any(|block| {
+        block.get("type").and_then(Value::as_str) == Some("toolCall")
+            && matches!(
+                block.get("name").and_then(Value::as_str),
+                Some("write" | "edit" | "apply_patch")
+            )
+    })
+}
+
+/// The note for a pass that only arrived after an earlier failed attempt plus
+/// workspace writes.
+fn manufactured_note() -> Option<String> {
+    Some(
+        concat!(
+            "VERIFIED WITH WRITES: this check already failed once in this run, and ",
+            "workspace writes landed before it finally passed. That is what a real fix ",
+            "looks like — and also what fabricating the check's input looks like. ",
+            "Confirm the written files are the task's work, not a manufactured pass."
+        )
+        .to_owned(),
+    )
+}
+
 /// Whether the worker tool result for `call_id` failed or was aborted. Used by
 /// the foreman gate so a failed worker cannot be followed by a reviewer PASS
 /// that lets the run settle as verified. Reads only generic tool-result facts.
@@ -4009,6 +4268,12 @@ const DECLARED_CHECK_PROMPT_TAIL: &str = r#"
 A tool result with a zero exit status is required. Saying "verified" or
 reasoning about correctness does not count. If the check fails, fix the cause
 and run the exact command again.
+
+NEVER create, generate or edit a file, directory or environment variable for
+the purpose of making this check pass. If the command cannot succeed on the
+work you were asked to do, say so and stop: a check that only passes because
+you manufactured its input is worse than an unverified run, and it will be
+reported as such.
 </declared_verification>"#;
 
 /// Apply an approval decision's side effects: send the follow-up message and,
@@ -4019,6 +4284,17 @@ and run the exact command again.
 /// as the evidence baseline when a plan is approved, so investigation-time
 /// commands can never satisfy the execution contract even if the approval
 /// message later disappears from the compacted context.
+///
+/// `None` means "this host cannot tell me", which fails the gate closed. A
+/// host that HAS a session identity but cannot enumerate its entries is that
+/// same case, so the whole chain is `?`: an unknown transcript must not be
+/// read as "nothing happened before" (`an_unknown_transcript_fails_closed`).
+/// A session that reports an empty projection is different — it enumerates
+/// successfully and the baseline is the empty set.
+///
+/// `pir print` used to hit the `None` branch on every run because it never
+/// bound `SessionService`; it now binds `PrintSessionService`, which keeps the
+/// entries from each snapshot push and answers this call.
 fn shell_call_baseline(context: &PluginContext) -> Option<Vec<u64>> {
     let session = context.session()?;
     let entries = session.entries()?;

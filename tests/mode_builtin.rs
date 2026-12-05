@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::{json, Value};
 
 use pir::plugins::services::{
-    CustomMessage, DeliverAs, DialogOptions, MessageService, NotifyLevel, PluginServices,
-    SelectOption, SendMessageOptions, SendUserMessageOptions, ServiceFuture, ServiceResult,
-    SessionService, StatusService, ToolInfo, UiService, UserContent,
+    CustomMessage, DeliverAs, DialogOptions, ExtensionMode, MessageService, NotifyLevel,
+    PluginServices, SelectOption, SendMessageOptions, SendUserMessageOptions, ServiceFuture,
+    ServiceResult, SessionService, StatusService, ToolInfo, UiService, UserContent,
 };
 use pir::plugins::{
     instantiate_builtin, AgentPlugin, EventInterest, PluginHost, PluginRegistrations,
@@ -209,6 +209,16 @@ struct FakeSession {
     all: Vec<ToolInfo>,
     path: Option<PathBuf>,
     entries: RwLock<Option<Value>>,
+    /// The host mode this fixture reports. `Headless` (the trait default) keeps
+    /// every existing test on its historical behavior; a one-shot print host
+    /// reports [`ExtensionMode::Print`] so the mode builtin can tell it apart
+    /// from an SDK host that merely has no UI attached.
+    mode: ExtensionMode,
+    /// `SessionService::has_ui`. Separate from the bound `UiService`: the
+    /// point of the print refusal is that this flag cannot distinguish a
+    /// one-shot host from an embedded one, so a test must be able to set it
+    /// independently of the mode.
+    has_ui: AtomicBool,
 }
 
 const ALL_TOOLS: &[&str] = &[
@@ -238,6 +248,34 @@ impl FakeSession {
         Self::build(idle, active, Some(path))
     }
 
+    /// A session whose host reports `mode` — how a test distinguishes the
+    /// one-shot print host from an SDK host that merely has no UI.
+    fn with_host_mode(
+        idle: bool,
+        active: &[&str],
+        path: PathBuf,
+        mode: ExtensionMode,
+    ) -> Arc<Self> {
+        let mut session = Self::build(idle, active, Some(path));
+        Arc::get_mut(&mut session).expect("fresh Arc").mode = mode;
+        session
+    }
+
+    /// [`Self::with_host_mode`] with an explicit `has_ui`. The print host has
+    /// no UI in practice; a test that supplies `true` proves the refusal does
+    /// not depend on that flag.
+    fn with_host_mode_and_ui(
+        idle: bool,
+        active: &[&str],
+        path: PathBuf,
+        mode: ExtensionMode,
+        has_ui: bool,
+    ) -> Arc<Self> {
+        let session = Self::with_host_mode(idle, active, path, mode);
+        session.has_ui.store(has_ui, Ordering::SeqCst);
+        session
+    }
+
     fn build(idle: bool, active: &[&str], path: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             idle: AtomicBool::new(idle),
@@ -250,6 +288,8 @@ impl FakeSession {
                 .collect(),
             path,
             entries: RwLock::new(None),
+            mode: ExtensionMode::Headless,
+            has_ui: AtomicBool::new(false),
         })
     }
 
@@ -268,6 +308,14 @@ impl FakeSession {
 impl SessionService for FakeSession {
     fn is_idle(&self) -> bool {
         self.idle.load(Ordering::SeqCst)
+    }
+
+    fn mode(&self) -> ExtensionMode {
+        self.mode.clone()
+    }
+
+    fn has_ui(&self) -> bool {
+        self.has_ui.load(Ordering::SeqCst)
     }
 
     fn active_tools(&self) -> Arc<[Arc<str>]> {
@@ -3302,6 +3350,81 @@ async fn a_large_prompt_routes_to_foreman_and_announces_the_change() {
     let value: Value = serde_json::from_str(&recorded).expect("lane json");
     assert_eq!(value["lane"], json!("large"), "{recorded}");
     assert_eq!(value["mode"], json!("foreman"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_prompt_never_enters_foreman_on_the_print_host() {
+    // `pir print` is one-shot: no terminal, no follow-up turn, nobody to answer
+    // the reviewer gate and nothing to render `/subagents`. Measured on a real
+    // task, a large prompt routed here either dead-ended (`Tool subagent not
+    // found` when the selection was narrow) or ran past the caller's wall
+    // clock while delegating. The host MODE is the signal — not `has_ui`, which
+    // an SDK fixture also lacks while a caller can still act on a worker
+    // transcript.
+    let (dir, path) = temp_session("lane-print");
+    let session = FakeSession::with_host_mode_and_ui(
+        true,
+        &["subagent", "read"],
+        path.clone(),
+        ExtensionMode::Print,
+        // Deliberately WITH a UI: the refusal must key off the host mode, and a
+        // print host that somehow had a UI attached is still one-shot.
+        true,
+    );
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "the one-shot print host must never carry a foreman badge"
+    );
+    let notices = ui.notices();
+    let notice = notices
+        .iter()
+        .find(|notice| notice.contains("Task lane:"))
+        .unwrap_or_else(|| panic!("no lane notice: {notices:?}"));
+    assert!(notice.contains("demoted from foreman"), "{notice}");
+    assert!(
+        notice.contains("one-shot print run"),
+        "the stated reason must name the host, not a generic 'no UI': {notice}"
+    );
+
+    let recorded = std::fs::read_to_string(lane_sidecar(&path)).expect("lane sidecar");
+    let value: Value = serde_json::from_str(&recorded).expect("lane json");
+    assert_eq!(value["lane"], json!("large"), "{recorded}");
+    assert_eq!(value["mode"], json!("normal"), "{recorded}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_headless_sdk_host_is_not_demoted_like_the_print_host() {
+    // The counterfactual: `ExtensionMode::Headless` is the SDK/embed default.
+    // Such a session may drive a worker transcript itself, so it keeps the
+    // foreman lane. Without this test the `Print` check could be widened to
+    // "no UI" without anything failing.
+    let (dir, path) = temp_session("lane-headless");
+    let session = FakeSession::with_host_mode(
+        true,
+        &["subagent", "read"],
+        path.clone(),
+        ExtensionMode::Headless,
+    );
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "a headless SDK host keeps the lane; only the one-shot print host is refused"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

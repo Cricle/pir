@@ -26,6 +26,8 @@ mod production_safety;
 mod protocol;
 #[path = "suites/schema_generator_w11.rs"]
 mod schema_generator_w11;
+#[path = "suites/site_stats.rs"]
+mod site_stats;
 #[path = "suites/source_hygiene.rs"]
 mod source_hygiene;
 #[path = "suites/upstream_examples.rs"]
