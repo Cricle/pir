@@ -76,7 +76,8 @@ fn site_oauth_list_matches_the_real_registry() {
 
 #[test]
 fn catalog_count_matches_the_catalog_directory() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-core/src/ai/providers/catalog");
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-core/src/ai/providers/catalog");
     let files: Vec<_> = std::fs::read_dir(&directory)
         .unwrap_or_else(|error| panic!("{} must be readable: {error}", directory.display()))
         .filter_map(Result::ok)
