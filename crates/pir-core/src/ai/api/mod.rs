@@ -250,12 +250,26 @@ pub fn trailing_event_error(error: AiError) -> AiError {
 /// text are scanned. Authentication/authorization/validation/billing verdicts
 /// win over generic transient words, so an `invalid_request_error` that
 /// mentions a rate limit stays non-retryable.
+///
+/// A terminal verdict in the error BODY beats a transient status: gateways
+/// report an unknown model as `503` + `{"code":"model_not_found"}`, and
+/// retrying that costs three backoff waits and ~14s to reach the same answer
+/// (measured against the ds41 gateway). `model_not_found` is a configuration
+/// error, so it joins 401/403 as a status-independent terminal verdict.
 pub fn in_band_error_is_retryable(
     status: Option<u16>,
     code: Option<&str>,
     kind: Option<&str>,
     message: &str,
 ) -> bool {
+    let code = code.unwrap_or("").to_ascii_lowercase();
+    let kind = kind.unwrap_or("").to_ascii_lowercase();
+    let message = message.to_ascii_lowercase();
+    // Checked before the status shortcut below: a gateway's 503 for a model it
+    // does not serve is not transient.
+    if code.contains("model_not_found") || message.contains("model_not_found") {
+        return false;
+    }
     if let Some(status) = status {
         if status == 401 || status == 403 {
             return false;
@@ -267,9 +281,6 @@ pub fn in_band_error_is_retryable(
             return false;
         }
     }
-    let code = code.unwrap_or("").to_ascii_lowercase();
-    let kind = kind.unwrap_or("").to_ascii_lowercase();
-    let message = message.to_ascii_lowercase();
     let signals = [code.as_str(), kind.as_str(), message.as_str()];
     const NON_RETRYABLE: &[&str] = &[
         "authentication",

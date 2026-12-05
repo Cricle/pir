@@ -44,9 +44,14 @@ Three rules keep the routing from surprising anyone:
   the task, so a long conversation cannot flip guarantees mid-flight.
 - **A user-typed `/mode` outranks the sizer**, permanently. `/mode auto` hands
   the decision back.
-- **A large task never enters a lane that needs a human.** `manual` approvals
-  and an inactive `subagent` tool both demote it to `normal` with a stated
-  reason, because a headless run has nobody to decide an approval.
+- **A large task never enters a lane that needs a human.** `manual` approvals,
+  an inactive `subagent` tool, and the one-shot `pir print` host all demote it
+  to `normal` with a stated reason: a headless run has nobody to decide an
+  approval or answer a reviewer gate. `pir print` reports
+  `ExtensionMode::Print`, so it stays in `normal` no matter how large the
+  prompt is, and the `--check` floor still applies. The test is that mode, not
+  "has a UI": the SDK's `Headless` default is *not* demoted, because an
+  embedded session can act on a worker transcript itself.
 
 Leaving a chosen `foreman` lane mid-run is refused with the recorded reason:
 that lane's guarantee is the independent reviewer, and dropping it before the

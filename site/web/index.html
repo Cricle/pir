@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>pir — Pi in Rust</title>
+    <meta
+      name="description"
+      content="Pi coding agent reimplemented in pure Rust — a full Rust equivalent of pi, with no Node.js/V8/WASM runtime dependency."
+    />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0a0a0a" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="pir — Pi in Rust" />
+    <meta
+      property="og:description"
+      content="Pi coding agent reimplemented in pure Rust. One binary, task-sized lanes, and a verification floor that cannot be claimed."
+    />
+    <meta property="og:image" content="./og.svg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      // Apply the stored theme before first paint so the page never flashes
+      // the wrong background. Mirrors the pi-phone PWA shell's approach.
+      try {
+        var stored = localStorage.getItem('pir-site-theme')
+        var dark = stored ? stored === 'dark' : true
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        var meta = document.querySelector('meta[name="theme-color"]')
+        if (meta) meta.setAttribute('content', dark ? '#0a0a0a' : '#fafaf8')
+      } catch (_) {}
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

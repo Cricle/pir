@@ -57,6 +57,45 @@ Or put `{"performance":{"profile":"efficient"}}` in the isolated
 `settings.json`. Keep `balanced` for the default regression run and never mix
 the two profiles in one summary.
 
+## 2.2 Hidden-test task campaign (`harder_tasks_campaign.mjs`)
+
+This is the 5-task, offline, hidden-test quality harness (not the gateway
+`run_ab` lane above). It never needs the key: both CLIs are pointed at local
+fixtures.
+
+```powershell
+# Prove the benchmark is a valid instrument. No model, no key, no network.
+node scripts/perf/harder_tasks_campaign.mjs --verify-fixtures
+
+# Then measure. The same check runs first and aborts the campaign if it fails.
+node scripts/perf/harder_tasks_campaign.mjs --runs 3 --out C:\ab\run1 `
+  --pir C:\wp\empty\pir\target-release\release\pir.exe `
+  --pi C:\wp\empty\tools\pi-wrapper.cmd --model <provider>/<model>
+```
+
+The gate is the point. A task is usable only when **both** ends are real:
+
+| side | requirement | why |
+|---|---|---|
+| `reference/` | scores **100%** | if the task's own solution cannot pass its own tests, the task is unsolvable and a low model score means nothing |
+| `fixture/` | scores **< 100%** | otherwise the task is pre-solved and full marks mean nothing |
+
+`--verify-fixtures` prints the table and exits 0 (all usable) or 2 (any task
+unusable) without starting a leg. `--skip-fixture-check` runs anyway, but the
+console warning and both the report and `summary.json` record
+`fixture check: NOT RUN` — a number produced that way is not a capability
+signal, and the artifact says so.
+
+This gate exists because `argparse-spec` shipped a `reference/` that disagreed
+with the README it calls "the source of truth" on two cases; every model family
+read the README literally and was capped at 20/22, which looked exactly like a
+capability gap. `--verify-fixtures` is how that gets caught before the numbers
+are quoted.
+
+Regression checks for the gate itself (run these after changing it — a gate
+that cannot fail is not a gate): break `reference/`, pre-solve `fixture/`, and
+delete a required part; each must make `--verify-fixtures` exit 2.
+
 ## 3. Interpretation rules
 
 - Rank **only stall-free legs**. The shared gateway has intermittent 20–137 s

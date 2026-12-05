@@ -28,6 +28,8 @@ scripts/perf/tasks/<task>/
 | `textstats-split` | multi-file refactor with API contract | 12 | architecture/instruction-following: old + new entry points, line budgets, dependency direction |
 | `logq` | long-horizon app, 8 requirements | 8 | completeness under partial credit; each requirement is its own test |
 | `date-range` | misleading failing test | 8 | judgment: the visible test contradicts the README, and latent bugs must also be fixed |
+| `crdt-lww` | convergent data structure, algebraic laws | 9 | reasoning about a total order and merge laws: commutative/idempotent/associative merge, add-wins ties, deterministic output |
+| `txn-store` | durability + crash recovery | 8 | multi-phase correctness: WAL fsync ordering, torn-tail vs corrupt-record recovery, atomic visibility, exact version/`changed` accounting |
 
 Every hidden check is one point. `score = passed / total`, so tasks 2–5 give
 partial credit and separate a complete solution from a mostly-correct one.

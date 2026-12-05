@@ -439,6 +439,12 @@ fn every_path_dependency_version_matches_the_workspace_version() {
     let workspace_version = section_value(&manifest, "workspace.package", "version")
         .expect("[workspace.package] version");
     for (member, text) in manifests_to_check(&root, &manifest) {
+        // crates.io only demands versioned path deps for crates it indexes;
+        // an unpublished member (publish = false, e.g. the docs site server)
+        // is never uploaded, so a bare path dep there is legitimate.
+        if section_value(&text, "package", "publish").as_deref() == Some("false") {
+            continue;
+        }
         for dep in declared_dependencies(&text) {
             // Only PUBLISHED dependencies need a version pin: a dev/build path
             // dep may point at an unpublished helper (and cargo never indexes

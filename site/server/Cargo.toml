@@ -1,0 +1,33 @@
+[package]
+name = "pir-site"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The pir website: a small axum server that hosts the Vue SPA and renders docs/*.md on request"
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[[bin]]
+name = "pir-site"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+comrak = { version = "1.3", default-features = false }
+mime_guess = "2"
+# The protocol version is read from the crate that defines it, so the site
+# cannot advertise a number the binary does not implement.
+pir-protocol = { path = "../../crates/pir-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "signal"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

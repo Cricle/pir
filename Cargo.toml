@@ -706,6 +706,7 @@ members = [
     "crates/pir-core",
     "crates/pir-tui",
     "crates/pi-phone-server",
+    "site/server",
     "crates/pir-native-shell",
     "crates/pir-plugin-api",
     "crates/pir-telemetry",

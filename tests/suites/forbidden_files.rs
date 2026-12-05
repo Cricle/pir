@@ -48,6 +48,13 @@ fn tracked_repository_contains_no_forbidden_upstream_artifacts() {
             if path.starts_with("crates/pir-core/src/plugins/builtin/phone/assets/")
                 || path.starts_with("clients/pi-phone-pwa/")
                 || path.starts_with("crates/pir-native-shell/assets/")
+                // The marketing site (`pir-site`, served by `site/server`) is a
+                // Vue 3 + TypeScript app, so its source is `.ts`/`.vue` with a
+                // `package.json`. It is product source, not an upstream Node
+                // artifact: the dependency tree and the build output are
+                // gitignored (`site/web/node_modules/`, `site/web/dist/`), so
+                // nothing here can drag a Node runtime into the repository.
+                || path.starts_with("site/")
             {
                 return false;
             }

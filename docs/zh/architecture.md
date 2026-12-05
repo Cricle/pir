@@ -1,0 +1,244 @@
+# 工作区架构
+
+pir 是一个小型 Cargo 工作区。引擎、终端前端和公共 facade 是独立的 crate，
+因此可以在不触碰引擎的情况下新增另一个 UI——同时嵌入方仍然只依赖
+一个 crate。
+
+## Crates
+
+| Crate | 目录 | 它拥有什么 |
+|---|---|---|
+| `pir-sdk`（lib `pir`，bins `pir`/`pir-minimal`） | `src/` | facade 以历史 `pir::...` 路径重新导出引擎，以及 `pir` 二进制 + CLI/pre-flight 代码，还有 `pir-minimal` profile。 |
+| `pir-core`（lib `pir_core`） | `crates/pir-core/src/` | UI 无关的引擎：agent loop、providers、sessions、tools、config、plugins、extension runtime、protocol。不依赖终端或剪贴板。以历史路径重新导出 `pir-ai-types`、`pir-telemetry` 以及（在默认开启的 `durable` feature 背后）`pir-durable`。 |
+| `pir-tui`（lib `pir_tui`） | `crates/pir-tui/src/` | 终端前端：crossterm 事件循环、渲染器、编辑器、主题、剪贴板。依赖 `pir-core`；引擎从不依赖它。 |
+| `pir-phone-server` | `crates/pi-phone-server/` | 独立的 pi-phone session 多用户中继。不依赖 agent 引擎。 |
+| `pir-plugin-api` | `crates/pir-plugin-api/` | 无引擎的 builtin/plugin 协议：身份、生命周期 DTO、catalog 描述符和运行时中立的结果类型。不依赖任何工作区 crate。 |
+| `pir-protocol` | `crates/pir-protocol/` | 线协议：严格的 CBOR 子集编解码器、四字节长度前缀分帧，以及每个 client/server 信封的 schema 校验器。纯 `serde` + `serde_json` + `ciborium` + `thiserror`；无引擎类型，也无工作区依赖。`pir-core` 将其重新导出为 `pub use pir_protocol as protocol;`，因此 `crate::protocol::…` 和 `pir::protocol::…` 保持不变。可选 `server` feature（由 `pir-core` 的同名 feature 转发）为 RPC 分发所用的类型化编码器助手提供支持。 |
+| `pir-telemetry` | `crates/pir-telemetry/` | 厂商中立的可观测性核心：span、属性、counter/histogram、W3C 传播以及可移植的 trace store。纯 `std` + `serde_json` + `uuid`；无引擎类型。`pir-core` 将其重新导出为 `pir::telemetry`（内部为 `crate::telemetry`）。可选 `store`（默认）和 `testing`（仅测试）feature。 |
+| `pir-ai-types` | `crates/pir-ai-types/` | Provider 中立的 AI 值类型（`Message`、`Model`、`Usage`、`StreamOptions`、assistant 事件流）、AI 错误、provider HTTP 传输*接缝*、文本截断助手、磁盘 session 记录类型与摘要常量，以及流式工具参数镜像。`pir-core` 在其历史 `crate::ai::{types,error,transport,util,event_stream}`、`crate::text` 和 `crate::session_manager::types` 路径上逐一重新导出（`projection` 留在引擎中：它与 `SessionManager` 耦合）。 |
+| `pir-durable` | `crates/pir-durable/` | 持久化对话/任务/文档运行时（`@earendil-works/pi-durable` 的原生移植）：JSONL + memory + SQLite 存储、session 内核、harness/scheduler 以及 pi 格式桥。仅依赖 `pir-ai-types`/`pir-telemetry`——绝不依赖引擎——并由默认开启的 `durable` feature 在 `crate::durable` 重新导出。自带 `sqlite` feature（默认）。 |
+| `pir-builtins` | `crates/pir-builtins/` | 聚合 catalog：builtin 注册顺序、默认启用标志和宿主 feature 映射，从一张 `KNOWN_BUILTINS` 表投影而来。不依赖 `pir-core`。 |
+| `pir-builtin-*` | `crates/pir-builtin-*/` | 独立的 builtin 实现包。仅依赖 `pir-plugin-api` 和第三方 crate；不依赖 `pir`、`pir-sdk`、`pir-core` 或 `pir-tui`。 |
+| `pir-native-shell` | `crates/pir-native-shell/` | 可选的 Native Shell/NSH 前端。其无头 reducer/bridge 依赖 `pir-core`；`desktop` 增加 GPUI 窗口宿主；`mobile` 暴露按目标设闸的 iOS UIKit/Android JNI 适配器边界，复用相同的 JSON 状态/命令契约。 |
+
+依赖方向是单向的：
+
+```text
+pir-sdk ──▶ pir-core ──adapts──▶ pir-plugin-api
+   │            │                     ▲
+   │            ├──▶ pir-telemetry ───┤
+   │            │        ▲            │
+   │            ├──▶ pir-ai-types ────┤   (text, session types, partial mirror)
+   │            │        ▲            │
+   │            ├──▶ pir-durable ─────┤   (the whole durable runtime)
+   │            ├──▶ pir-protocol     │
+   │            └──▶ pir-builtins ──▶ pir-builtin-*
+   └──▶ pir-tui ──▶ pir-core
+```
+
+`pir-telemetry → pir-ai-types → pir-durable` 链是严格单向的
+（每一层只构建在其上方的层上）；`pir-protocol` 是叶子节点，没有
+工作区依赖。`pir-core` 在其历史路径重新导出全部四个，因此不会有消费者看到这种拆分。
+
+没有任何抽取出的 crate 依赖引擎：方向始终是
+`extracted ──▶ third party (+ pir-plugin-api)`，绝不 `extracted ──▶ pir-core`。
+只有 `pir-tui` 和 `pir-native-shell` 指向 `pir-core`，而它们是前端，
+而非引擎被抽取出的半边。`tests/version_consistency.rs` 的
+`extracted_crates_never_depend_on_the_engine` 强制这一点，因此新的
+抽取无法悄悄产生一条回边，从而重建单体并
+颠倒发布顺序。
+
+`pir-core` 在历史 `crate::telemetry`
+路径（`pub use pir_telemetry as telemetry;`）重新导出 `pir-telemetry`，因此代码移出后，没有任何内部调用点、
+也没有任何 `pir::telemetry` 消费者发生变化。该 crate 的可选
+`store`（默认）和 `testing`（仅测试）feature 决定 trace
+store 和内存 recorder 是否编译。
+
+`pir-core` 依赖 `pir-builtin-*` crate 的纯逻辑（
+修复流水线、todo 领域、BM25 排序器、mode/plan 状态、
+fetch/chunk 助手、MCP 命名规则、agent 发现和结果
+格式化）。运行时部分——QuickJS、SQLite/FTS5、rmcp 传输、
+`AgentSession`、工具注册——留在 `pir-core`。`pir-core` 在其历史 `pir::plugins::...` 路径重新导出
+每个 crate 的模块，因此没有任何嵌入方需要改动。
+
+两层之间的接缝是 `crates/pir-core/src/plugins/builtin_bridge.rs`
+（`BuiltinPluginAdapter`）：它把无引擎的
+`pir_plugin_api::BuiltinPlugin` 呈现为引擎的 `AgentPlugin`，转换
+身份、session 快照和事件结果。因此应用层可以
+安装自己的 catalog（`install_builtin_catalog`），而宿主无需
+了解任何具体的 builtin 类型。其余的 host↔builtin 需求
+（`mcp` 的 manager 句柄、`phone` 的 session 桥接、`tool-repair` 的配置）
+在 `plugins/capabilities.rs` 中以 capability trait 表达，通过
+默认的 `AgentPlugin` 访问器触达——绝不使用具体类型的向下转型。
+
+`pir-core` 绝不能提及 `pir-tui`、`pir-native-shell`、任何渲染器或终端 crate。少数
+带有天然 UI 半边 的引擎路径通过 `pir_core::host_hooks` 走。
+
+## 保持单 crate 导入
+
+外部代码和仓库的集成测试仍然书写
+`use pir::...`：
+
+```toml
+# Cargo.toml of a consumer
+[dependencies]
+pir-sdk = "0.3"
+```
+
+```rust
+use pir::sdk::AgentBuilder;
+use pir::tui::TuiOverrides; // only with the `tui` feature
+```
+
+facade（`src/lib.rs`）执行 `pub use pir_core::*;`，并在 `tui` 背后执行
+`pub use pir_tui as tui;`。`pir-sdk` 上的 feature 名称保持不变，并被
+转发给拥有它的 crate（`session = ["pir-core/session",
+"pir-tui?/session"]`，等等），因此每一个有文档记载的 `cargo build
+--features ...` 命令仍然可用。
+
+facade 还会把仅终端模块折叠回其历史
+路径：
+
+- `pir::coding_agent::session_pick` / `pir::coding_agent::bug_report`——实现
+  位于 `pir-tui`，由 facade 的 `coding_agent` 模块重新导出。
+- `pir::sdk::run_interactive_mode`、`InteractiveModeOptions`、`Keybindings`、
+  主题助手——引擎拥有非终端 SDK；`pir_tui::sdk_parity`
+  提供终端半边，facade 将其重新导出。
+
+## 新增另一个 UI
+
+新的前端就是一个新的工作区 crate。引擎中不会有任何变化。
+
+1. 创建 `crates/pir-web`（或 `pir-gui`、`pir-remote`，……）：
+
+   ```toml
+   [package]
+   name = "pir-web"
+   version.workspace = true
+   edition = "2021"
+
+   [dependencies]
+   pir-core = { path = "../pir-core", version = "0.3.2", default-features = false }
+   ```
+
+2. 通过其公共表面驱动引擎：
+   - `pir_core::sdk`——精选的嵌入 API（`AgentBuilder`、`Agent`、
+     `SdkEvent`），与任何外部嵌入方相同。
+   - `pir_core::agent_session` / `agent` / `ai`——当 UI 需要直接控制时使用的
+     更低层 session 和事件 API。
+   - 只读宿主数据（`SessionManager`、settings、extension 句柄）是
+     公开的；UI 代码不会通过 `pub(crate)` 垫片深入引擎内部。
+
+3. 如果 UI 应参与引擎的可选宿主钩子，在启动时安装它们：
+
+   ```rust
+   use pir_core::host_hooks::{set_export_palette_provider, set_theme_registrar};
+
+   pub fn install_host_hooks() {
+       set_export_palette_provider(my_palette);       // session → HTML export colors
+       set_theme_registrar(my_theme_registrar);       // contributed theme files
+       set_keypress_waiter(my_keypress_wait);         // CLI migration pause
+   }
+   ```
+
+   钩子是可选的；每条核心路径都有文档记载的无头回退。
+
+4. 若要通过单一 SDK crate 将 UI 暴露为 `pir::web`（或类似名称），
+   给 `pir-sdk` 增加一个可选依赖 + feature，并在 `src/lib.rs` 中重新导出该 crate：
+
+   ```toml
+   [features]
+   web = ["dep:pir-web"]
+   ```
+
+   ```rust
+   #[cfg(feature = "web")]
+   pub use pir_web as web;
+   ```
+
+   这一步只是为了方便；UI crate 本身可以独立使用。
+
+现有的 `pir-native-shell` crate 遵循这一模式：`--no-default-features` 暴露其平台中立的
+`GuiState`/`NativeShellBridge` reducer 供测试和嵌入使用；`--features desktop` 增加 Native Shell/NSH + GPUI 窗口。
+reducer 消费 `pir_core::sdk::SdkEvent` 并发出 JSON 安全的状态快照，
+而 desktop 适配器只拥有 Native Shell 窗口和 `nsh/host` 消息边界。其发布者使用最新胜出的
+`watch` 通道，因此缓慢的 GUI 消费者无法对 agent 施加背压；终端结算具有权威性，
+且每次运行都携带单调递增的 id，以拒绝陈旧事件。
+
+## 宿主钩子（引擎 → UI 接缝）
+
+`pir_core::host_hooks` 是引擎提及 UI 关注点的唯一位置：
+
+| 钩子 | 引擎用途 | 无头回退 |
+|---|---|---|
+| `ExportPaletteProvider` | session → HTML 导出主题颜色 | 内置深色样式表颜色 |
+| `ThemeRegistrar` | `register_theme_files`（package/extension 主题） | 诊断信息：“loaded but not registered” |
+| `KeypressWaiter` | 迁移通知“press any key” | 立即返回 |
+
+`pir_tui::install_host_hooks()` 提供终端实现；`pir`
+二进制在分发前调用它（且 `pir_tui::run` 会防御性地再次调用）。`ImageResizeOptions`/`resize_image` 移到引擎中，位于
+`image-resize` 背后（由 `image-tools` 隐含，并由 `tui` feature 启用），
+因此 TUI 的图像路径不再需要引擎了解 TUI。
+
+## Feature 归属
+
+- 引擎 feature 位于 `crates/pir-core/Cargo.toml`（名称与之前相同，
+  去掉 `tui`/`image-protocol`）。两个内部 capability feature 让
+  前端支持显式化，而不将前端拉入引擎：
+  `image-resize`（`image` 编解码器）和 `ui-support`（编辑预览引擎
+  与约束助手）。
+- 终端 feature 位于 `crates/pir-tui/Cargo.toml`：`image-protocol`，
+  加上转发到 core 的 `session`/`extensions`。
+- `pir-sdk` 拥有面向用户的 feature 名称并转发它们；对消费者而言没有任何 feature
+  改变含义。
+
+## 测试与脚本路径
+
+过去遍历 `src/` 的闸门现在知道新的根：
+
+- `tests/unsafe_gate.rs` 使用完整的工作区相对键扫描 facade、引擎、TUI、phone-server 和
+  native-shell 源根。
+- `tests/suites/source_hygiene.rs` 覆盖 facade、引擎和 TUI 根；
+  phone-server/native-shell 由 crate 级 `deny(unsafe_code)` 保护。
+- 读源码的测试显式使用 `crates/pir-core/src/...` / `crates/pir-tui/src/...`。
+- 编译进二进制的资源留在引擎的 `crates/pir-core/assets/` 处；引擎的
+  `include_bytes!`/`include_str!` 路径是包本地的。
+
+## 文件大小：既有债务与针对新工作的规则
+
+三十个源文件超过 3,000 行（在此树上测量；`wc -l` 覆盖
+`crates/*/src` 和 `src`）。最大的是 `pir-tui/src/terminal.rs`（32.7k）、
+`pir-core/src/session_manager/mod.rs`（7.5k）、`pir-core/src/coding_agent/print.rs`
+（7.2k）、`pir-tui/src/messages.rs`（5.7k）、`pir-core/src/plugins/builtin/mcp.rs`
+（5.7k）、`pir-core/src/agent/agent_loop.rs`（5.5k）、`pir-tui/src/core.rs`（5.5k）
+以及 `pir-tui/src/altscreen_search.rs`（5.2k）。
+
+`terminal.rs` 是极端案例：它在同一个文件中承载了外部 overlay、overlay
+部件、作用域模型选择器和 session picker *以及* 无关的关注点
+（`grep '^pub struct'` 能找到 `ExternalOverlay`、`ExternalOverlaySlot`、
+`ScopedModelsSelector`、`Overlay`，……）。
+
+**针对新工作的规则：不要向这些文件添加内容。** 把新代码放入新
+模块，并让大文件只保留被移出的调用点。让现有 `impl` 保持连贯的几行
+是狭窄的例外。
+
+**拆分它们刻意不在此处排期。** 这是一项大型机械性
+改动，会淹没与它一同落地的任何评审。如果要这么做，只从 `terminal.rs` 开始：
+把 overlay 类型移到 `overlay.rs`（约 2,000 行，可独立测试），同一改动中不落地
+任何其他内容。
+
+## 验证拆分
+
+```sh
+# Engine only (no terminal dependency)
+cargo check -p pir-core --no-default-features --features sdk
+
+# Engine + terminal UI
+cargo check -p pir-tui
+
+# The single-crate consumer surface (library)
+cargo check -p pir-sdk --lib --no-default-features --features "tui,sdk"
+
+# The binary
+cargo check -p pir-sdk --bin pir
+```

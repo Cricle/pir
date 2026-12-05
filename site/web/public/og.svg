@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630">
+  <defs>
+    <radialGradient id="glow" cx="28%" cy="0%" r="80%">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#0a0a0a" />
+  <rect width="1200" height="630" fill="url(#glow)" />
+  <g transform="translate(96 190)">
+    <path
+      d="M0 0h58c31 0 52 20 52 50s-21 50-52 50H29v31H0V0zm29 27v46h28c17 0 27-9 27-23s-10-23-27-23H29z"
+      fill="#a78bfa"
+    />
+    <text x="0" y="215" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="30" fill="#ededed">
+      pir — Pi in Rust
+    </text>
+    <text x="0" y="266" font-family="ui-sans-serif, system-ui, Segoe UI, sans-serif" font-size="24" fill="#8b8b93">
+      Pi coding agent reimplemented in pure Rust
+    </text>
+    <text x="0" y="306" font-family="ui-sans-serif, system-ui, Segoe UI, sans-serif" font-size="24" fill="#8b8b93">
+      No Node.js / V8 / WASM runtime · one binary
+    </text>
+  </g>
+</svg>
