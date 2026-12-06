@@ -424,7 +424,7 @@ MiB, +0.063 MiB/round).
 | `new_session()` / `attach_session(path)` / `continue_session()` / `reset()` | Start fresh storage, resume an explicit file, resume the directory's most recent session, or replace the transcript with an empty in-memory one. All require session storage and an idle agent (except `reset`, which also requires storage); usage totals follow the switch. |
 | `transcript()` / `transcript_json()` / `ephemeral_transcript()` | Current branch messages (or the in-memory history when there is no storage). All three are `async`; call `agent.transcript().await`, `agent.transcript_json().await`, etc. |
 | `is_paged_session()` / `paged_window()` / `transcript_cursor()` / `older_transcript_messages(cursor, bytes, entries)` / `next_older_page(cursor)` / `older_transcript_json(...)` | Whether a large attached session holds only a resident tail window and that `PagedWindow`'s bounds; walk the skipped prefix one bounded page at a time. All paged reads are `async` (`paged_window().await`, `older_transcript_messages(..).await`, ...). |
-| `history_trimmed_messages()` | Total messages the EPHEMERAL history cap has dropped on this store-less agent (1024 messages / 100 000 estimated tokens; see `docs/FEATURES.md` §5b). Always 0 for a store-backed agent. Each trim also emits `SdkEvent::HistoryTrimmed` with the delta, the retained count and which cap forced it — an embedded app has no stderr reader, so the event is its only drop signal. |
+| `history_trimmed_messages()` | Total messages the EPHEMERAL history cap has dropped on this store-less agent (1024 messages / 100 000 estimated tokens; see `docs/archive/superseded/FEATURES.md` §5b). Always 0 for a store-backed agent. Each trim also emits `SdkEvent::HistoryTrimmed` with the delta, the retained count and which cap forced it — an embedded app has no stderr reader, so the event is its only drop signal. |
 | `session_stats()` / `context_usage()` | Whole-session token/cost/message totals (`SessionStats`; paged prefix included without widening) and current `ContextUsage`. Both are `async`: `session_stats().await`, `context_usage().await`. |
 | `clear_queue()` / `queued_messages()` / `steering_messages()` / `follow_up_messages()` | Drain or peek the queued steering/follow-up messages; `clear_queue` returns `ClearedQueue`. |
 | `steering_mode()` / `set_steering_mode(mode)` / `follow_up_mode()` / `set_follow_up_mode(mode)` | Queue delivery-order mode (`SteeringMode` / `FollowUpMode`) for steering and follow-ups. |
@@ -688,7 +688,7 @@ framework — compiles without any UI/JS/phone stack (no tui/ratatui/crossterm/q
 deliberate heavyweight in the bare core is `reqwest` (with native-tls): it backs the provider HTTP transport
 (`ai::transport`), every OAuth flow (`ai::auth::http`), the remote catalog refreshers and the core
 OpenAI-compatible adapter — and the core adapter is intentionally compiled without a feature gate so the
-`--no-default-features` minimal profile stays a runnable wire agent (see docs/FEATURES.md §2). An SDK embed
+`--no-default-features` minimal profile stays a runnable wire agent (see docs/archive/superseded/FEATURES.md §2). An SDK embed
 therefore inherits the HTTP stack even with no `provider-*` feature; recorded as PIR-SDK-029.
 The `pir` binary requires only `cli`, which does **not** imply `tools`.
 
@@ -712,11 +712,11 @@ Recommended combinations:
 | Full CLI-equivalent surface | `full` (an embed rarely needs it) |
 
 There is no standalone `sqlite` feature (the node:sqlite/better-sqlite3 host shims ride `extensions`). `tui`,
-`env`, `server`, `cli`, and `mcp-sd` are host features an embed does not need; [`docs/FEATURES.md`](FEATURES.md)
+`env`, `server`, `cli`, and `mcp-sd` are host features an embed does not need; [`docs/FEATURES.md`](architecture.md#features)
 has the full matrix, the gating map and the measured per-feature optionality/minimality matrix (§4.1).
 
 Per-feature measured cost — release binary delta, packages added by `cargo tree`, and first-prompt / 100-round
-heap and WorkingSet — is tabulated in [`docs/FEATURES.md`](FEATURES.md) §4.1. Its measurement vehicle is an
+heap and WorkingSet — is tabulated in [`docs/FEATURES.md`](architecture.md#features) §4.1. Its measurement vehicle is an
 external consumer crate kept as local evaluation evidence at
 `.play/lanes/lane-sdk-dev/apps/quickstart-copy/` (gitignored working material, not part of the shipped
 package; not linked because `.play/` is absent from a fresh clone).
@@ -742,7 +742,7 @@ startup cost, and the loop is provider-I/O-bound. Numbers include the consumer's
 recorded measurement (the packaging round's `logs/lane-sdk-package/REPORT.md` is no longer in the tree); the
 surviving external-consumer pins are PIR-SDK-029 and
 `.play/evidence/lane-sdk-dev/round27-debug-budget/REPORT.md` (release quickstart 35,094,016 B; support-bot
-45,366,784 B). **Not comparable with [`FEATURES.md`](FEATURES.md) §4.1**: that matrix reports a GNU
+45,366,784 B). **Not comparable with [`FEATURES.md`](architecture.md#features) §4.1**: that matrix reports a GNU
 consumer binary with fat tables (sdk-only ≈ 38 MB), while this table is Windows x64, fat LTO, one CGU,
 symbols stripped — same features, different artifact. Copy-paste profile:
 
@@ -803,7 +803,7 @@ tree. `session,skills` is the tail-page reader (`memmap2`) plus discovery;
 `provider-openai` adds the Responses/Codex/`pi-messages` adapters (10 packages);
 `tools` is the seven core tools. `extensions` is the large step and is
 deliberately absent from this ladder: no embed should pull it without choosing
-to (its cost is recorded per-feature in [`FEATURES.md`](FEATURES.md) §4.1, a GNU
+to (its cost is recorded per-feature in [`FEATURES.md`](architecture.md#features) §4.1, a GNU
 consumer measurement — another artifact, so the two are not directly
 comparable).
 

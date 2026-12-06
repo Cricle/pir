@@ -4,6 +4,9 @@ import { NCard, NTag } from 'naive-ui'
 import { featureGroups } from '@/data/features'
 import { useLocalized } from '@/i18n/useLocalized'
 import { fillSiteFacts, useSiteInfo } from '@/composables/useSiteInfo'
+import CompareTable from '@/components/home/CompareTable.vue'
+import PerformanceSection from '@/components/home/PerformanceSection.vue'
+import ABMatrix from '@/components/home/ABMatrix.vue'
 
 const { t } = useI18n()
 const localize = useLocalized()
@@ -54,6 +57,14 @@ const text = (value: { en: string; zh: string }): string =>
           </NCard>
         </div>
       </section>
+    </div>
+
+    <!-- The full row-by-row comparison and the measurements are reference
+         material; the landing page carries a six-row strip and links here. -->
+    <div class="mt-16 border-t border-[var(--line)]">
+      <CompareTable />
+      <PerformanceSection />
+      <ABMatrix />
     </div>
   </div>
 </template>

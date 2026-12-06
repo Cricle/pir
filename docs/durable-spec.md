@@ -5,7 +5,7 @@ Normative reference for `crates/pir-durable/src/`: a **pir-side digest** of upst
 `2ec55d808` (package `1.3.0`) and was re-checked against `38ff99177` for the ported modules. Upstream remains
 authoritative for anything not restated here; §12 lists deliberate Rust differences. This page is **pinned to
 1.4.0 by design** — drift after that point (including the v1.5.2 audit) is tracked in
-[`upstream-drift-status.md`](upstream-drift-status.md), not restated here. This is
+[`upstream-drift-status.md`](archive/upstream-drift-status.md), not restated here. This is
 separate from the JS durable shim, which ports upstream `packages/durable` at
 1.2.0 (`7d75a0e3e`); re-pinning that shim is deferred.
 

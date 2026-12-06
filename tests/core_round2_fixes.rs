@@ -274,6 +274,15 @@ async fn print_transport_hooks_dispatch_through_the_extension_runtime() {
         "the extension must have observed the after_provider_response status"
     );
 
+    // Release the QuickJS actor thread before the test ends. Dropping the
+    // handle alone leaves `pir-ext-actor` parked on its mailbox, so libtest
+    // prints `ok` but the process never exits — under nextest that surfaced as
+    // a 120 s TIMEOUT for a test that had passed in 0.10 s. An explicit
+    // shutdown tears the actor (and its runtime) down deterministically.
+    handle
+        .shutdown()
+        .await
+        .expect("shut the extension runtime down");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -293,6 +302,10 @@ async fn print_transport_hooks_absent_without_a_runtime_or_handlers() {
     let hooks = extension_transport_hooks(Some(&handle));
     assert!(hooks.before_provider_request.is_none());
     assert!(hooks.after_provider_response.is_none());
+    handle
+        .shutdown()
+        .await
+        .expect("shut the extension runtime down");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

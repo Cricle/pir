@@ -190,9 +190,28 @@ impl AgentTool for WriteTool {
             };
             let payload: std::borrow::Cow<'_, [u8]> = if append {
                 use tokio::io::AsyncReadExt;
+                // Do not let append materialize an arbitrarily large existing
+                // file just to add a suffix. The resulting file must fit the
+                // same source ceiling as edit/read paths.
+                let limit = super::util::max_source_bytes();
                 let mut existing = Vec::new();
                 match target.open_read() {
                     Ok(file) => {
+                        match file.metadata() {
+                            Ok(metadata) if metadata.len() > limit => {
+                                return ToolResult::error(format!(
+                                    "Cannot append to '{path}': {}",
+                                    super::util::source_limit_error(metadata.len())
+                                ));
+                            }
+                            Err(error) => {
+                                return ToolResult::error(format!(
+                                    "Cannot append to '{path}': {}",
+                                    error
+                                ));
+                            }
+                            _ => {}
+                        }
                         if let Err(error) = tokio::fs::File::from_std(file)
                             .read_to_end(&mut existing)
                             .await
@@ -207,6 +226,12 @@ impl AgentTool for WriteTool {
                     Err(error) => {
                         return ToolResult::error(format!("Cannot append to '{path}': {}", error))
                     }
+                }
+                if existing.len().saturating_add(content.len()) as u64 > limit {
+                    return ToolResult::error(format!(
+                        "Cannot append to '{path}': resulting file exceeds {} bytes",
+                        limit
+                    ));
                 }
                 existing.extend_from_slice(content.as_bytes());
                 std::borrow::Cow::Owned(existing)

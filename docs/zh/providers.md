@@ -1,61 +1,61 @@
-# Provider 与认证
+# 模型、Provider 与凭据
 
-pir 如何解析凭据，以及哪些 provider 随附。模型*定义*
-（models.json、思考等级、成本）在 [`models.md`](models.md) 中；内置的
-`anthropic` Claude Code 环境也在那里有记载。
+pir 内置一份冻结的 provider 目录，并按四层顺序解析每次请求：CLI 参数、设置、
+`models.json`、内置目录。本文覆盖模型解析、自定义网关、凭据与 Claude Code
+环境。43 个 provider / 1,767 个模型条目由
+`tests/suites/ai_catalog_full_w10.rs` 逐条锁定。
+
+## 解析顺序
+
+模型与 provider 按以下顺序解析：
+
+1. `--provider` / `--model`（或 `PI_PROVIDER` / `PI_MODEL`）。
+2. `--models` 模式，或设置 `enabledModels` 范围。
+3. 设置 `defaultProvider` / `defaultModel`。
+4. 内置目录。
+
+`models.json` 按 provider 覆盖或扩展目录。目录是快照，不是 models.dev 的实时镜像；
+`pir update --models` 刷新可用的远程覆盖。
 
 ## 凭据优先级
 
-对于每个请求，第一个可用的来源胜出：
+每次请求按以下顺序取第一个可用来源：
 
-1. `~/.pi/agent/auth.json` 中存储的凭据——存储的 OAuth 优先于
-   存储的 API key。
-2. Provider 的环境变量（见下文）。
-3. `models.json` provider 条目中显式的 `apiKey`
-   （[`models.md`](models.md)），或 `--api-key`。
+1. `~/.pi/agent/auth.json` 中的存储凭据——存储的 OAuth 优先于存储的 API key。
+2. provider 的环境变量（见下表）。
+3. `models.json` 中 provider 条目的显式 `apiKey`，或 `--api-key`。
 
-Session 作用域的动态/OAuth overlay 隔离父/子 provider 解析；
-原生 auth 钩子保持进程范围，后者胜出。
-
-`pir auth status` 会打印两个面：`OAuth providers` 及其登录
-状态，然后是 `API-key providers` 及其每个环境变量的设置/未设置状态，以及是否
-存在存储的凭据。
-
-裸 `pir auth` 在未配置任何内容时是一个**选择器**——三种按优先排序的获取凭据方式，
-每种都以一条可粘贴的命令结束——否则打印 `status`
-报告。该报告面向在若干 provider 之间做决定的人；
-一台什么都没配置的机器需要知道下一步该做什么，而不是全部 45 个 provider
-叫什么。
-
-## 命令
+会话级的动态/OAuth 覆盖会隔离父/子 provider 解析；原生认证钩子是进程级、
+后写者胜。token 不会写入会话记录，也不会写日志；只有
+`pir auth print-api-key` 会打印。
 
 ```bash
-pir auth                   # chooser when unconfigured, else the status report
-pir auth status            # OAuth + API-key state per provider
-pir auth login <provider>  # run the provider's OAuth flow (browser/device code)
-pir auth logout <provider> # clear the stored credential
-pir auth check             # resolve credentials without sending a request
-pir auth print-api-key     # print the resolved key for the current model
+pir auth                   # 未配置时引导，否则显示状态
+pir auth status            # 逐 provider 的 OAuth + API key 状态
+pir auth login <provider>  # 运行 OAuth 流程
+pir auth logout <provider> # 清除存储凭据
+pir auth check             # 只解析凭据，不发送请求
+pir auth print-api-key     # 打印当前模型的解析结果
 ```
 
-## OAuth provider
+### OAuth provider
 
-`pir auth login <provider>` 可用于九个具有已注册流程的
-provider（`crates/pir-core/src/ai/auth/resolve.rs`，`OAUTH_PROVIDERS`）：
+有注册流程的九个 provider（`crates/pir-core/src/ai/auth/resolve.rs` 的
+`OAUTH_PROVIDERS`）：
 
 ```text
 anthropic, github-copilot, kimi-coding, meta, openai, openai-codex,
 openrouter, radius, xai
 ```
 
-Token 连同其到期时间落入 `~/.pi/agent/auth.json`；`pir` 在使用时刷新它们。
+token 连同过期时间写入 `~/.pi/agent/auth.json`，pir 在需要时刷新。
 
-## API-key provider
+### API key provider
 
-每个 provider 的环境变量（`crates/pir-core/src/ai/auth/mod.rs`，`env_api_keys`）。
-`anthropic` 把 `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_OAUTH_TOKEN` 解析为
-`Authorization: Bearer` 头，把 `ANTHROPIC_API_KEY` 解析为 `x-api-key`；其
-优先级在 [`models.md`](models.md#authentication-header-precedence) 中有记载。
+每个 provider 的环境变量（`crates/pir-core/src/ai/auth/mod.rs` 的
+`env_api_keys`）。`anthropic` 把 `ANTHROPIC_AUTH_TOKEN` /
+`ANTHROPIC_OAUTH_TOKEN` 作为 `Authorization: Bearer`，把
+`ANTHROPIC_API_KEY` 作为 `x-api-key`。
 
 | Provider | 环境变量 |
 |---|---|
@@ -65,8 +65,7 @@ Token 连同其到期时间落入 `~/.pi/agent/auth.json`；`pir` 在使用时�
 | `azure` | `AZURE_OPENAI_API_KEY` |
 | `baseten` | `BASETEN_API_KEY` |
 | `cerebras` | `CEREBRAS_API_KEY` |
-| `cloudflare-ai-gateway` | `CLOUDFLARE_API_KEY` |
-| `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` |
+| `cloudflare-ai-gateway` / `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `fireworks` | `FIREWORKS_API_KEY` |
 | `github-copilot` | `COPILOT_GITHUB_TOKEN` |
@@ -76,11 +75,9 @@ Token 连同其到期时间落入 `~/.pi/agent/auth.json`；`pir` 在使用时�
 | `huggingface` | `HF_TOKEN` |
 | `kimi-coding` | `KIMI_API_KEY` |
 | `meta` | `META_API_KEY` |
-| `minimax` | `MINIMAX_API_KEY` |
-| `minimax-cn` | `MINIMAX_CN_API_KEY` |
+| `minimax` / `minimax-cn` | `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY` |
 | `mistral` | `MISTRAL_API_KEY` |
-| `moonshotai` | `MOONSHOT_API_KEY` |
-| `moonshotai-cn` | `MOONSHOT_API_KEY` |
+| `moonshotai` / `moonshotai-cn` | `MOONSHOT_API_KEY` |
 | `nvidia` | `NVIDIA_API_KEY` |
 | `openai` | `OPENAI_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
@@ -93,26 +90,185 @@ Token 连同其到期时间落入 `~/.pi/agent/auth.json`；`pir` 在使用时�
 | `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
 | `xai` | `XAI_API_KEY` |
 | `xiaomi` | `XIAOMI_API_KEY` |
-| `xiaomi-token-plan-ams` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
-| `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
-| `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
-| `zai` | `ZAI_API_KEY` |
-| `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` |
+| `xiaomi-token-plan-ams` / `-cn` / `-sgp` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` / `_CN_` / `_SGP_` |
+| `zai` / `zai-coding-cn` | `ZAI_API_KEY` / `ZAI_CODING_CN_API_KEY` |
 
-此表涵盖具有有文档记载的环境变量的 provider；冻结的 catalog
-更大。见下方的 catalog。
+上表覆盖有文档环境变量的 provider；冻结目录更大。实时权威列表见
+`pir auth status`。
 
-## 内置 catalog
+## `models.json`
 
-pir 随附上游 provider catalog 的冻结快照：**43 个 provider /
-1,767 个模型条目**，从
-`crates/pir-core/src/ai/providers/catalog/*.json` 嵌入，并由
-`tests/suites/ai_catalog_full_w10.rs` 逐条目固定。它是快照，不是实时的 models.dev
-镜像。
+文件位于 agent 目录：`~/.pi/agent/models.json`，或
+`$PIR_AGENT_DIR/models.json`。它是 JSONC——接受注释、尾逗号与 UTF-8 BOM——
+上限 8 MiB。
 
-`pir models list` 和 `--list-models [search]` 显示解析后的注册表；
-`pir models` 打印已配置的模型。`models.json` 条目会按 provider 覆盖或
-扩展 catalog。
+provider 条目按四层合成（`crates/pir-core/src/ai/providers/pi_config.rs` 的
+`compose_provider_models`）：
 
-适配器选择（`api`）和 OpenAI 兼容自动侦测在
-[`models.md`](models.md) 中有记载。
+| 层 | 贡献 |
+|---|---|
+| 内置目录 | 该 provider 已发布的模型（id 匹配时） |
+| provider 字段 | `baseUrl`、`api`、`headers`、`compat`，作用于该 provider 的所有模型 |
+| `models[]` 条目 | 按 `id` 插入或替换：匹配目录模型则整体替换，新 id 则追加 |
+| `modelOverrides` | 最后按 `id` 打补丁，仅聊天模型 |
+
+实际结果是：`models[]` 整体替换目录模型，而 `modelOverrides` 只改一个字段，
+不必重述整个模型。
+
+```json
+{
+  "providers": {
+    "my-gateway": {
+      "name": "My Gateway",
+      "baseUrl": "https://gw.example.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MY_GATEWAY_KEY",
+      "models": [
+        {
+          "id": "my-model",
+          "name": "My Model",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 200000,
+          "maxTokens": 8192,
+          "cost": { "input": 3.0, "output": 15.0, "cacheRead": 0.3, "cacheWrite": 3.75 }
+        }
+      ]
+    }
+  }
+}
+```
+
+`apiKey` 接受字面量、`$ENV`、`${ENV}` 或 `!command`。省略 `api` 时依次回退到
+provider、该模型 id 的目录默认值、`openai-chat`；pir 不会探测端点来猜协议。
+
+### 适配器
+
+| `api` 值 | 协议 |
+|---|---|
+| `openai-completions`（别名 `openai-chat`） | OpenAI Chat Completions |
+| `openai-responses` | OpenAI Responses |
+| `anthropic-messages` | Anthropic Messages |
+| `google-generative-ai` | Gemini API |
+| `google-vertex` | Vertex AI |
+| `mistral-conversations` | Mistral |
+| `bedrock-converse-stream` | AWS Bedrock |
+| `azure-openai-responses` | Azure OpenAI |
+| `openai-codex-responses` | Codex responses |
+| `pi-messages` | Radius |
+
+### `cost` 对象
+
+`cost` 不是装饰：`/session` 用它报告花费，schema 校验会拒绝缺少四个每 Mtok
+费率（`input`、`output`、`cacheRead`、`cacheWrite`）的定义。分层定价用
+`cost.tiers[]`，每层必须同时带 `inputTokensAbove` 与四个费率。
+`modelOverrides` 是例外：那里每个 cost 字段都可选，因为它是补丁。
+
+### 请求头与兼容性
+
+请求头先 provider 后 per-model 合并，同名时模型胜出。JSON `null` 表示抑制同名
+默认头，而不是发送空值。provider 级 `authHeader: true` 会把解析出的 key 作为
+`Authorization: Bearer` 发送。
+
+对已知 provider id 与主机，pir 会从 id 和 base URL 推导 OpenAI 兼容的线格式
+（`crates/pir-core/src/ai/api/openai/compat_detect.rs` 的 `detect_compat`）：
+token 上限字段名、旧式 tool-call 形状、reasoning 载荷、cache-control/会话亲和
+头，以及 `stream_options.include_usage`。显式 `compat` 块按字段胜出。对无法识别
+的端点，只声明不同的字段：
+
+```json
+"compat": { "supportsReasoningEffort": true, "supportsStrictMode": false }
+```
+
+默认偏保守：`supportsStrictMode` 默认关闭，因为 OpenAI 兼容不代表 JSON schema
+严格模式。
+
+`settings.httpProxy`（或 `PI_HTTP_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`）作用于
+所有请求，包括自定义 provider。
+
+### 虚拟模型
+
+虚拟模型是只为路由而存在的目录条目。JS 扩展用
+`pi.registerVirtualModel` 注册：
+
+```js
+export default function (pi) {
+  pi.registerVirtualModel({
+    provider: "my-gateway",
+    id: "my-router",
+    name: "My Router",
+    physical: { provider: "my-gateway", id: "my-model" },
+  });
+}
+```
+
+可选的 `route(request)` 回调可以按请求选择物理模型，覆盖 `physical`。它返回
+`{ model: { provider, id }, thinkingLevel?, state? }`；没有非空
+`model.provider` 与 `model.id` 的回调会被拒绝，请求回退到静态 `physical`。
+`state` 按注册持久，作为后续路由的 `request.state` 回传。
+
+虚拟模型会加入会话模型注册表，因此 `/model` 循环与 TUI 模型列表都能看到它。
+用量与花费走被路由 provider 的账目。注册会以 `pi.virtual-model-state` 条目持久化，
+并在每次提示时重新同步，移除扩展即移除其虚拟模型。
+
+## Claude Code 环境
+
+Claude Code 的 Anthropic 协议环境无需 `models.json`：
+
+```bash
+ANTHROPIC_BASE_URL=https://gateway.example
+ANTHROPIC_AUTH_TOKEN=<token>
+ANTHROPIC_MODEL=gpt-5
+ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-5
+ANTHROPIC_DEFAULT_SONNET_MODEL=gpt-5
+ANTHROPIC_DEFAULT_HAIKU_MODEL=gpt-5
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536
+```
+
+这些值只从进程环境读取，从不写盘。它们配置内置 `anthropic` provider，因此
+`--model anthropic/<id>`、`/model`、`pir print` 与 `--list-models` 都能看到
+合成条目。
+
+`anthropic-messages` 请求的**请求头优先级**：
+
+1. 显式 `models.json` `apiKey`（以及 `--api-key` 或存储凭据）作为 `x-api-key`；
+   含 `sk-ant-oat` 的 OAuth token 则作为 `Authorization: Bearer`。
+   `models.json` `headers` 中显式的 `authorization` 或 `x-api-key` 总是最后胜出。
+2. `ANTHROPIC_AUTH_TOKEN`，其次 `ANTHROPIC_OAUTH_TOKEN`，作为
+   `Authorization: Bearer`。
+3. `ANTHROPIC_API_KEY` 作为 `x-api-key`。
+
+没有显式 key、token 或认证头时，请求在发送前失败。
+
+**引导优先级**：显式 provider `baseUrl` 优先于 `ANTHROPIC_BASE_URL`；环境模型
+id 只在目录或 `models.json` 尚未定义时加入；`ANTHROPIC_MODEL` 只在设置与
+`models.json` 都未声明默认值时成为默认。合成模型为 `reasoning: true`，接受文本
+与图片，上下文/输出上限取 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` /
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS`（默认 200000 / 32000）。
+
+## 思考等级
+
+`thinkingLevelMap` 把请求的等级映射到模型支持的等级：
+
+```json
+"thinkingLevelMap": { "minimal": null, "low": "low", "medium": "low", "high": "high" }
+```
+
+`null` 表示禁用该等级；shift+tab 会按映射钳制。页脚显示钳制后的请求，worker
+报告真实结果。
+
+## 模型元数据
+
+- `input: ["text", "image"]` — 视觉支持；`read` 的内联图片路径会为非视觉模型降级。
+- `inputLimits.images.resize` — 内联图片缩放配置
+  （`maxWidth` / `maxHeight` / `maxBytes` / `jpegQuality`）。
+- `cost` — 每 Mtok 费率，用于 `/session` 花费与用量计费。
+- `--list-models [search]` 列出解析后的注册表并支持模糊过滤；`pir models`
+  打印当前配置模型；`pir models list` 列出全部。
+
+## 另见
+
+- [`extensions.md`](extensions.md) — `registerVirtualModel` 与 JS API。
+- [`settings.md`](settings.md) — `defaultProvider`、`enabledModels`、`httpProxy`。
+- [`environment-variables.md`](environment-variables.md) — 全部 provider 环境变量。

@@ -188,6 +188,46 @@ approval the run hands off to normal execution, and the plan text and decision
 are stored durably in the journal. Detached plan approvals switch both the
 journal and the sidecar to normal mode.
 
+## Verification floor (`--check`)
+
+A plain `normal` run had no correctness guarantee: a tool error was a result
+and the loop continued. `--check` adds one — the run is not complete until the
+declared command has actually run and succeeded.
+
+```bash
+pir -p "fix the duration parser" --check "cargo test duration"
+pir -c --check "cargo test" --check "cargo clippy -- -D warnings"
+```
+
+The declared command becomes the run's execution contract:
+
+- **It must actually run.** A tool result with exit 0 is required; saying
+  "verified" or reasoning about correctness does not count.
+- **It must run after the last mutation.** Verify → edit → claim done is
+  rejected; evidence only counts when nothing changed after it.
+- **It must match verbatim.** The executed string must equal one of the
+  declared strings (trimmed); `cargo test` does not satisfy
+  `cargo test --all`.
+- **It is bounded.** Three nudges, then the run may finish but is reported
+  **UNVERIFIED**, not as verified work.
+
+An UNVERIFIED run still prints the model's answer, so `pir print` exits **3**
+(not 0) and prints one stderr line naming the gate. `1` keeps its meaning: the
+request itself failed. A run that failed before it could verify reports the
+failure, not `3`.
+
+A fabricated pass is possible in principle — `--check "cat absent.txt"` passes
+if the model creates the file. The gate keeps the pass (a real fix and a
+fabricated input look identical from the outside), but the prompt forbids
+creating or editing anything to make the check pass, and `pir print` prints
+`VERIFIED WITH WRITES` when a check already failed once and workspace writes
+landed before it finally passed.
+
+`--check` persists with the session: pass it again on `-c`/`--resume` to
+replace the stored list; without it, the session keeps its checks. There is no
+`settings.json` key. It does not gate `foreman` or `plan`: foreman has its own
+independent reviewer, and plan installs the approved plan's contract.
+
 ## Known constraints
 
 - **Approval waiting blocks the turn.** The approval gate returns

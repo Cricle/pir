@@ -571,6 +571,26 @@ const PROVIDER_STREAM_EVENT_BACKLOG_BOUND: usize = 1;
 const PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT: std::time::Duration =
     crate::extensions::DEFAULT_CALL_TIMEOUT;
 
+/// The dispatch budget above, with a test-only override.
+///
+/// The bound's *property* is "a wedged handler is cut off and later events are
+/// dropped", not the 30 s figure itself; the timeout-path tests would otherwise
+/// each burn the full production budget. `PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS`
+/// exists only so those tests can prove the same contract in milliseconds.
+/// Unset (every production run) it is the constant above, read once.
+fn provider_stream_event_dispatch_timeout() -> std::time::Duration {
+    static OVERRIDE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| {
+            std::env::var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .map(std::time::Duration::from_millis)
+        })
+        .unwrap_or(PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT)
+}
+
 /// Dispatch counters of one [`ProviderStreamEventDispatcher`] (diagnostics and
 /// tests read them; every field is a relaxed atomic so the hot path stays
 /// lock-free).
@@ -723,7 +743,7 @@ impl ProviderStreamEventDispatcher {
                 // `SyncSender::send_timeout` is still unstable, so this is the
                 // stable bounded handoff.)
                 self.stats.blocked_sends.fetch_add(1, Ordering::Relaxed);
-                let deadline = started + PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT;
+                let deadline = started + provider_stream_event_dispatch_timeout();
                 loop {
                     let now = std::time::Instant::now();
                     if now >= deadline {
@@ -731,7 +751,7 @@ impl ProviderStreamEventDispatcher {
                         crate::ext_diag!(
                             "[ext] provider_stream_event handoff timed out after {:?} \
                              (dispatcher queue full); releasing the provider stream",
-                            PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT
+                            provider_stream_event_dispatch_timeout()
                         );
                         self.note_unavailable();
                         return;
@@ -764,7 +784,7 @@ impl ProviderStreamEventDispatcher {
         // the event is counted as failed ONCE and the dispatcher stops
         // accepting later events, so the stream returns instead of paying the
         // budget again for every following event.
-        let remaining = PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT
+        let remaining = provider_stream_event_dispatch_timeout()
             .checked_sub(started.elapsed())
             .unwrap_or_default();
         // Poll the abort signal while waiting for the handler ack: a handler
@@ -804,7 +824,7 @@ impl ProviderStreamEventDispatcher {
                 crate::ext_diag!(
                     "[ext] provider_stream_event dispatch timed out after {:?}; releasing the \
                      provider stream",
-                    PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT
+                    provider_stream_event_dispatch_timeout()
                 );
                 self.note_unavailable();
             }
@@ -903,7 +923,7 @@ fn start_provider_stream_event_worker(
                 let dispatch = plugins.emit("provider_stream_event", &mut event);
                 let mut timed_out = false;
                 match runtime.block_on(async {
-                    tokio::time::timeout(PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT, dispatch).await
+                    tokio::time::timeout(provider_stream_event_dispatch_timeout(), dispatch).await
                 }) {
                     Ok(Ok(outcome)) => {
                         // A native handler is already bounded by the host's
@@ -950,7 +970,7 @@ fn start_provider_stream_event_worker(
                         timed_out = true;
                         crate::ext_diag!(
                             "[ext] provider_stream_event dispatch timed out after {:?}",
-                            PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT
+                            provider_stream_event_dispatch_timeout()
                         );
                     }
                 }

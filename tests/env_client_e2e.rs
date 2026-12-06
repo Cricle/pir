@@ -139,30 +139,21 @@ async fn wait_for_process_gone(pid: i32) {
     }
 }
 
-/// Windows twin of the Unix probe: `tasklist` is the OS view a surviving
-/// daemon/command must disappear from.
+/// Windows twin of the Unix probe: the OS process view a surviving
+/// daemon/command must disappear from. Queried through the shared
+/// `OpenProcess`-based probe, so a poll costs no child process.
 #[cfg(windows)]
 async fn wait_for_process_gone(pid: i32) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
-            .expect("run tasklist");
-        let text = String::from_utf8_lossy(&output.stdout);
-        let alive = text.lines().any(|line| {
-            line.split_whitespace()
-                .nth(1)
-                .is_some_and(|field| field == pid.to_string())
-        });
-        if !alive {
+        if !crate::common::process_alive(pid as u32) {
             return;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "process {pid} survived after its connection was dropped/closed: {text}"
+            "process {pid} survived after its connection was dropped/closed"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -536,10 +527,13 @@ async fn exec_reports_timeouts_aborts_and_non_zero_exit_codes() {
 async fn settled_exec_requests_do_not_linger_for_cleanup() {
     let tree = Tree::new("exec-running");
     let environment = local_environment(Some(tree.root()));
+    // Long enough to outlive every wait below (a 0.3 s timeout, a 300 ms abort,
+    // a 1 s drop), short enough that the daemon's teardown at `close()` does
+    // not hold the test for the command's natural lifetime.
     let slow = if cfg!(windows) {
-        "ping -n 30 127.0.0.1 > nul"
+        "ping -n 3 127.0.0.1 > nul"
     } else {
-        "sleep 30"
+        "sleep 2"
     };
     for _ in 0..3 {
         let error = environment

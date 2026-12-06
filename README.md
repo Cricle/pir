@@ -7,81 +7,43 @@ dependency.
 ## Status
 
 0.3.4. End-to-end functional: agent loop, providers, sessions, extensions, TUI,
-RPC, server/client, SDK, builtins, durable multi-phase tasks. Final result:
-[`RESULTS.md`](RESULTS.md); per-module truth: [MAPPING.md](MAPPING.md); feature
-contract: [`docs/FEATURES.md`](docs/FEATURES.md). Settled scope: chord delta
-subset only; llama.cpp N/A; library-first.
+RPC, server/client, SDK, builtins, and durable multi-phase tasks. Settled scope:
+chord delta subset only; llama.cpp N/A; library-first.
 
-Install from crates.io with `cargo install pir-sdk` (the package is `pir-sdk`;
-the installed binary is `pir`). CI tags also attach `pir-<tag>-windows-x86_64.zip`
-(MSVC), `pir-<tag>-linux-x86_64-musl.tar.gz`, `pir-<tag>-macos-arm64.tar.gz` and
-`pir-<tag>-macos-x86_64.tar.gz`, each containing `pir` and
-`pir-phone-server`; download the macOS archive for your own architecture (the
-single-arch archives are roughly half the size of a universal binary); local
-Windows verification in `RESULTS.md` is GNU-only.
+- Current status, gates, performance, and residuals: [`RESULTS.md`](RESULTS.md).
+- Per-module TS → Rust port map: [`MAPPING.md`](MAPPING.md).
+- Feature contract: [`docs/architecture.md#features`](docs/architecture.md#features).
+- User handbook: [`docs/README.md`](docs/README.md).
 
-The release gate is green on 2026-11-15 (`v0.3.2`): the full local battery on
-the release commit is 16/16 EXIT 0 — `cargo fmt --all -- --check`, the version
-consistency gate, `cargo clippy --all-targets --all-features --locked -- -D
-warnings`, the lib/bins target, all 8 merged nextest harnesses, the standalone
-and profiling targets, doctests, and `cargo check --no-default-features
---features sdk` (`RUST_MIN_STACK=8388608`) — and the release workflow re-runs
-the full CI suite on the tag. Release-commit counts: 7501 tests (0 failed, 46
-skipped) and 33 doctests (0 failed, 7 ignored); both grow as tests are added.
-Evidence: `.play/evidence/release-v032/` (`summary.txt`, `gates.log`; local
-working material, not tracked).
-
-> The 7501/33 figures are a **snapshot of that release commit**, not a live
-> count of the current tree. They go stale the moment a test lands, and they are
-> deliberately not re-measured on every edit — the release gate re-measures them
-> on the tag. For a rough current size, `cargo nextest list` (or `cargo test
-> -- --list` per harness) is the authority; anything quoted here is historical.
-
-## Building
+## Install
 
 ```bash
-cargo build          # debug build (default)
+cargo install pir-sdk      # package `pir-sdk`; installed binary `pir`
 ```
 
-## SDK and feature flags
+Release tags also attach `pir-<tag>-windows-x86_64.zip` (MSVC),
+`pir-<tag>-linux-x86_64-musl.tar.gz`, `pir-<tag>-macos-arm64.tar.gz`, and
+`pir-<tag>-macos-x86_64.tar.gz`, each containing `pir` and `pir-phone-server`.
+Download the macOS archive for your own architecture; the single-arch archives
+are roughly half the size of a universal binary. Local Windows verification in
+`RESULTS.md` is GNU-only.
 
-The crate is a library first. `pir::sdk` (`features = ["sdk"]`) embeds the
-agent loop without the CLI; the bare core (`default-features = false`) keeps
-providers, sessions, config, prompt/skills and the plugin framework.
-
-The workspace splits the engine (`pir-core`, no terminal dependency), the
-terminal front end (`pir-tui`), and this single-crate facade (`pir-sdk`).
-Consumers keep depending on one crate and `use pir::...`; another UI is another
-crate that depends on `pir-core`.
-
-Four engine layers are their own published crates, each re-exported by
-`pir-core` under its historical module path so no downstream `use` changes:
-`pir-protocol` (CBOR wire protocol and framing, `crate::protocol`),
-`pir-telemetry` (`crate::telemetry`), `pir-ai-types` (the provider-neutral
-message/event types, `crate::ai::{types,error,event_stream,util}`) and
-`pir-durable` (checkpoint/persistence, `crate::durable`).
-
-The builtins are published support crates too
-(`pir-plugin-api` for the engine-free protocol, one `pir-builtin-*` per builtin,
-`pir-builtins` for the catalog), so the engine consumes one implementation
-instead of carrying duplicates while embedders still see the same historical
-`pir::plugins::...` paths. See [`docs/architecture.md`](docs/architecture.md).
-
-```toml
-# Package name `pir-sdk`; the library is still imported as `pir`.
-pir-sdk = { version = "0.3.4", default-features = false, features = ["sdk"] }
-```
-
-Every optional surface is a cargo feature; `full` is the default, and the
-binary requires only `cli` (which implies `print`/`rpc`/`export-html` but not
-`tools`). Authoritative list and off-error contract:
-[`docs/FEATURES.md`](docs/FEATURES.md).
-
-## Running
+## Build
 
 ```bash
-pir                    # interactive TUI agent (default)
-pir print "<prompt>"   # non-interactive single execution
+cargo build            # debug, default `full` features
+cargo build --release
+```
+
+Rust 1.97 or newer. The binary requires only the `cli` feature; every optional
+surface is a cargo feature, and `full` is the default. See
+[`docs/architecture.md`](docs/architecture.md) for the graph and slim profiles.
+
+## Run
+
+```bash
+pir                    # interactive TUI agent
+pir print "<prompt>"   # non-interactive single run
 pir print --mode json "<prompt>"
 pir rpc                # JSON-lines RPC over stdin/stdout
 pir server / pir client
@@ -90,28 +52,30 @@ pir auth / pir models list / pir session / pir jobs / pir config / pir version
 pir grep|sed <args>
 ```
 
-`pir grep|sed` forward argv, fall back to the system tool, and keep GNU
-exit codes; `--no-fallback` / `PIR_NATIVE_FALLBACK=0` disables that. `pir task`
-runs durable multi-phase work; its transcript is exempt from `pir sessions
-prune` while `.task-session-path` references it.
+`pir grep|sed` forward argv, fall back to the system tool, and keep GNU exit
+codes; `--no-fallback` / `PIR_NATIVE_FALLBACK=0` disables that. `pir task` runs
+durable multi-phase work; its transcript is exempt from `pir sessions prune`
+while `.task-session-path` references it.
 
-### Remote server security
+### SDK
 
-`pir server` requires `PIR_SERVER_AUTH_TOKEN`. `--allow-unauthenticated` is a
-local-development escape hatch only: without a token any local process can
-create sessions, use the server's model credentials, and read/write files
-under its working directory. Loopback binding does **not** isolate other local
-users; never use the flag on a shared host. Tokens are compared in constant
-time and never logged.
+The crate is a library first. `pir::sdk` (`features = ["sdk"]`) embeds the agent
+loop without the CLI; the bare core (`default-features = false`) keeps
+providers, sessions, config, prompt/skills, and the plugin framework.
 
-### Rust SDK
+```toml
+# Package name `pir-sdk`; the library is still imported as `pir`.
+pir-sdk = { version = "0.3.4", default-features = false, features = ["sdk"] }
+```
 
-[`pir::sdk`](docs/sdk.md) builds an agent from an endpoint, the environment, or
-your own `ProviderRegistry` + `Provider`; extends it with typed/closure tools,
-inline plugins, `on_event` handlers or builtins; and runs `prompt`
-(`AgentOutcome`) or `prompt_stream` (bounded `SdkEvent`). Quickstart:
-[docs/sdk.md#quickstart](docs/sdk.md#quickstart); runnable examples:
-[`examples/README.md`](examples/README.md).
+The workspace splits the engine (`pir-core`, no terminal dependency), the
+terminal front end (`pir-tui`), and the facade (`pir-sdk`). Consumers depend on
+one crate and `use pir::...`; another UI is another crate that depends on
+`pir-core`. Four engine layers are published crates re-exported at their
+historical paths: `pir-protocol` (`crate::protocol`), `pir-telemetry`
+(`crate::telemetry`), `pir-ai-types` (`crate::ai::{types,error,event_stream,util}`),
+and `pir-durable` (`crate::durable`). See [`docs/sdk.md`](docs/sdk.md) and
+[`docs/architecture.md`](docs/architecture.md).
 
 ### Sessions
 
@@ -127,8 +91,9 @@ pir -e ./my-ext.ts          # load an extension
 
 Sessions are JSONL under `<agent-dir>/sessions/<encoded-cwd>/`, byte-compatible
 with pi; `PIR_SESSION_DIR` overrides. Interactive mode loads
-`AGENTS.override.md`/`AGENTS.md`/`CLAUDE.md` and supports `/model`,
-`/thinking`, `/compact`, `/sessions`, `/help` plus extension commands.
+`AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` and supports `/model`,
+`/thinking`, `/compact`, `/sessions`, `/help`, plus extension commands. See
+[`docs/sessions-and-jobs.md`](docs/sessions-and-jobs.md).
 
 ### Background jobs
 
@@ -140,16 +105,14 @@ pir jobs start -- <command...>   # detached run, prints the job id
 pir jobs list                    # newest first (--json)
 pir jobs status <id>             # persisted status (--json)
 pir jobs wait <id> [--timeout S] # wait for a terminal state (default 600s)
-pir jobs log <id> [--lines N]    # output tail (defaults 4096 lines / 262144 bytes)
-pir jobs reap <id>               # status + output, mark reaped (--json)
+pir jobs log <id> [--lines N]    # output tail
+pir jobs reap <id>               # status + output, mark reaped
 pir jobs kill <id>               # kill the supervisor process tree
-pir jobs clean [--older-than-days D | --all]  # prune job dirs (default 7 days, --json)
+pir jobs clean [--older-than-days D | --all]
 ```
 
 Each job is `<agent-dir>/jobs/<job-id>/` with `meta.json` and an `output.log`
-capped at 256 MiB, written by a detached supervisor. `start` takes
-`--cwd <dir>` and `--shell <path>` (a `-c` shell is required) and must receive
-the command after `--`.
+capped at 256 MiB, written by a detached supervisor.
 
 ### Providers
 
@@ -157,61 +120,35 @@ the command after `--`.
 (**43 providers / 1,767 model entries**, pinned by
 `tests/suites/ai_catalog_full_w10.rs`) plus OAuth flows; credentials live in
 `~/.pi/agent/auth.json` (stored OAuth > stored API key > environment).
-`~/.pi/agent/models.json` overrides the catalog. Details:
-[docs/models.md](docs/models.md).
+`~/.pi/agent/models.json` overrides the catalog. See
+[`docs/providers.md`](docs/providers.md).
 
 ### Extensions and builtins
 
 Builtins compile behind their features (`subagent`, `tool-repair`,
-`tool-search`, `todo`, `mcp-sd`); `--only-builtin` loads Rust-only,
+`tool-search`, `todo`, `mcp-sd`, …); `--only-builtin` loads Rust-only,
 `--no-extensions` wins if both are given. `pir --help-extensions` lists the CLI
-flags extensions registered with `registerFlag` (it loads them; plain
-`--help` never executes extension code). JS limits live in
-`extensionLimits` + `PI_EXT_*` (project settings cannot loosen them). The
-default-off JS `phone` package is not required by the native path. The native
-phone plugin is an agent client for the standalone central relay:
-`cargo build -p pir-phone-server`, then
-`/phone-start wss://<server> <device-token>`. The relay never executes the
-agent; it stores only user/device/session metadata and the latest status line,
-and routes messages without retaining transcripts or images. Details:
-[`docs/phone-server.md`](docs/phone-server.md).
-
-## Development
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-powershell -NoProfile -File scripts/test_select.ps1 -Files crates/pir-core/src/ai/api/openai/mod.rs  # changed-area loop
-powershell -NoProfile -File scripts/test_fast.ps1 -UseNextest   # full suite, nextest runner
-# Full merged-harness builds disable Cargo incremental state to avoid low-value
-# multi-gigabyte caches; targeted test_select/test_fast -Tests loops keep the
-# existing incremental setting for fast edit-test cycles.
-# `autotests = false` merges tests/*.rs into the generated zz_merged_N harnesses;
-# a merged binary shares ONE process across its tests, so the whole suite must run
-# under nextest (process per test): `cargo nextest run --profile local`.
-bash scripts/run_examples.sh        # offline SDK examples
-bash scripts/run_benchmarks.sh      # manual benchmarks (dev profile)
-```
-
-Integration gates cover CLI/RPC framing, remote-session policy/limits,
-persistence and forbidden upstream artifacts. Feature matrix:
-`bash scripts/feature_matrix.sh`.
+flags extensions registered with `registerFlag` (it loads them; plain `--help`
+never executes extension code). JS limits live in `extensionLimits` +
+`PI_EXT_*` (project settings cannot loosen them). The native phone plugin is an
+agent client for the standalone relay: `cargo build -p pir-phone-server`, then
+`/phone-start wss://<server> <device-token>`. See
+[`docs/extensions.md`](docs/extensions.md) and [`docs/remote.md`](docs/remote.md).
 
 ## Security boundaries
 
-The remote-server token (`PIR_SERVER_AUTH_TOKEN`) is required and provides
-pre-handshake authentication, **not TLS**: keep `PIR_SERVER_ADDRESS` on
-loopback/private networks or behind an authenticated TLS proxy/VPN, and note
-that loopback alone does not isolate other local users.
-`--allow-unauthenticated` is local-development only. Remote bash is off by
-default; body limits are enforced; `PIR_ALLOW_REMOTE_AGENT=false` disables
-remote agent execution. Credentials: `~/.pi/agent/auth.json` — see
-[MAPPING.md](MAPPING.md).
+`pir server` requires `PIR_SERVER_AUTH_TOKEN`. The token provides pre-handshake
+authentication, **not TLS**: keep `PIR_SERVER_ADDRESS` on loopback/private
+networks or behind an authenticated TLS proxy/VPN, and note that loopback alone
+does not isolate other local users. `--allow-unauthenticated` is
+local-development only. Remote bash is off by default; body limits are
+enforced; `PIR_ALLOW_REMOTE_AGENT=false` disables remote agent execution.
+Credentials: `~/.pi/agent/auth.json` — see [`docs/remote.md`](docs/remote.md).
 
 ## Compatibility
 
 From-scratch reimplementation. Public JSON uses camelCase and matches upstream
-field names, missing/null semantics and status codes. Protocol version 8.
+field names, missing/null semantics, and status codes. Protocol version 8.
 
 ## License
 

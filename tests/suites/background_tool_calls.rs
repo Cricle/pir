@@ -3091,9 +3091,18 @@ fn bash_pid_probe_command() -> &'static str {
     "sleep 300 &\nsub=${BASHPID:-$$}\n{\necho \"$$:$(cat /proc/$$/winpid 2>/dev/null)\"\necho \"$sub:$(cat /proc/$sub/winpid 2>/dev/null)\"\necho \"$!:$(cat /proc/$!/winpid 2>/dev/null)\"\n} > pid.tmp\nmv -f pid.tmp pid.txt\nwait\n"
 }
 
-/// The in-shell observation body shared by [`pid_observe_command`] and the
-/// pooled liveness command: read the `<msys pid>:<OS pid>` pairs published in
-/// `pid.txt` and fill two views.
+/// The in-shell observation body used by the POOLED liveness command below.
+///
+/// This stays in-shell because its whole point is to prove that a *fresh
+/// pooled member* serves the next call after the aborted one's processes are
+/// gone: the shell itself has to observe the death before printing the marker.
+///
+/// The parent-side polling path ([`wait_for_probe_alive`] /
+/// [`wait_for_probe_gone`]) deliberately does NOT use this body: it used to
+/// spawn a checker bash per poll and one `tasklist` per published pid, which on
+/// a loaded box cost ~19 s per `tasklist` and dominated those tests' wall time
+/// (a 10 s test measured 80 s in the full run). The parent now reads the same
+/// `pid.txt` and asks the OS directly via [`crate::common::process_alive`].
 ///
 /// - `os` — the OS process view, the AUTHORITATIVE one:
 ///   * on a Windows host (where `tasklist` exists) the probe's Windows pid
@@ -3124,14 +3133,6 @@ while IFS= read -r line; do
 done < pid.txt
 if [ "$total" -eq 0 ]; then echo NO_PIDS_PUBLISHED; exit 8; fi
 "#;
-
-/// One single-shot observation of the probe's processes (prints
-/// [`PID_SCAN_BODY`]'s totals).
-fn pid_observe_command() -> String {
-    format!(
-        "{PID_SCAN_BODY}echo \"TOTAL=$total\"\necho \"OS_ALIVE=$os\"\necho \"MSYS_ALIVE=$msys\"\n"
-    )
-}
 
 /// The foreground command for the pool-liveness test: wait in-shell (bounded)
 /// until the OS process view reports the aborted command's processes gone,
@@ -3179,27 +3180,6 @@ impl PidVerdict {
     }
 }
 
-/// Parse [`pid_observe_command`]'s output.
-fn pid_verdict(output: &str) -> PidVerdict {
-    let mut verdict = PidVerdict {
-        total: 0,
-        os_alive: Vec::new(),
-        msys_alive: Vec::new(),
-        raw: output.to_owned(),
-    };
-    for line in output.lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("TOTAL=") {
-            verdict.total = value.trim().parse().unwrap_or(0);
-        } else if let Some(value) = line.strip_prefix("OS_ALIVE=") {
-            verdict.os_alive = value.split_whitespace().map(str::to_owned).collect();
-        } else if let Some(value) = line.strip_prefix("MSYS_ALIVE=") {
-            verdict.msys_alive = value.split_whitespace().map(str::to_owned).collect();
-        }
-    }
-    verdict
-}
-
 /// Poll (bounded) until the probe published its `<pid>:<winpid>` pairs: the
 /// file is written by the detached command once it is really running.
 async fn wait_for_probe_pids(path: &std::path::Path, deadline: Duration) -> Vec<String> {
@@ -3228,20 +3208,60 @@ async fn wait_for_probe_pids(path: &std::path::Path, deadline: Duration) -> Vec<
     }
 }
 
-/// Run one [`pid_observe_command`] through the checker session's out-of-loop
-/// bash (the per-call spawn path, independent of the pool under test).
-async fn observe_probe(checker: &AgentSession) -> PidVerdict {
-    let result = checker.execute_bash(&pid_observe_command()).await;
-    pid_verdict(&result.output)
+/// Read `pid.txt` (the `<msys pid>:<OS pid>` pairs the probe published) and
+/// ask the OS directly which of those pids are alive.
+///
+/// This is the parent-side twin of [`PID_SCAN_BODY`], and it is the one the
+/// polling waiters use. The shell version needed a checker-bash **and** one
+/// `tasklist` per pid per poll; on a loaded box that was the dominant cost of
+/// these tests. Reading a small file and calling `OpenProcess` replaces it.
+fn observe_probe_in_process(dir: &std::path::Path) -> PidVerdict {
+    let path = dir.join("pid.txt");
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut verdict = PidVerdict {
+        total: 0,
+        os_alive: Vec::new(),
+        msys_alive: Vec::new(),
+        raw: raw.clone(),
+    };
+    for line in raw.lines() {
+        let Some((pid, win)) = line.split_once(':') else {
+            continue;
+        };
+        let pid = pid.trim();
+        let win = win.trim();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        verdict.total += 1;
+        // The OS view is the authoritative one. A published pair without a
+        // Windows pid cannot be judged by the OS, so it is reported through
+        // `raw` and left out of `os_alive` (a MISSING_WINPID condition in the
+        // shell version, which failed loudly at the assertion instead).
+        if !win.is_empty() {
+            if let Ok(win_pid) = win.parse::<u32>() {
+                if crate::common::process_alive(win_pid) {
+                    verdict.os_alive.push(win.to_owned());
+                }
+            }
+        }
+        // The git-bash view, for diagnosis only.
+        if let Ok(msys_pid) = pid.parse::<u32>() {
+            if crate::common::process_alive(msys_pid) {
+                verdict.msys_alive.push(pid.to_owned());
+            }
+        }
+    }
+    verdict
 }
 
 /// Poll (bounded) until the OS process view reports every probe process alive:
 /// the pre-abort self-validation of the observation mechanism (a mismatch here
 /// means the probe's pids are not observable, not that a process leaked).
-async fn wait_for_probe_alive(checker: &AgentSession, deadline: Duration) -> PidVerdict {
+async fn wait_for_probe_alive(dir: &std::path::Path, deadline: Duration) -> PidVerdict {
     let started = Instant::now();
     loop {
-        let verdict = observe_probe(checker).await;
+        let verdict = observe_probe_in_process(dir);
         if verdict.all_alive() {
             return verdict;
         }
@@ -3255,10 +3275,10 @@ async fn wait_for_probe_alive(checker: &AgentSession, deadline: Duration) -> Pid
 }
 
 /// Poll (bounded) until the OS process view reports no surviving probe process.
-async fn wait_for_probe_gone(checker: &AgentSession, deadline: Duration) -> PidVerdict {
+async fn wait_for_probe_gone(dir: &std::path::Path, deadline: Duration) -> PidVerdict {
     let started = Instant::now();
     loop {
-        let verdict = observe_probe(checker).await;
+        let verdict = observe_probe_in_process(dir);
         if verdict.gone() {
             return verdict;
         }
@@ -3334,11 +3354,6 @@ async fn abort_background_kills_the_detached_bash_process() {
     let fixture = ProbeFixture::new("abort-kill");
     // A second, store-less session runs the OS-level checks out of the loop
     // (the fresh-spawn bash path), independently of the pool under test.
-    let checker = probe_session_at(
-        probe_session_config(&fixture.dir, ToolRegistry::new(), None),
-        agent_dir.path(),
-    );
-
     let turns = vec![
         scripted_message(
             vec![tool_call_block(
@@ -3386,7 +3401,7 @@ async fn abort_background_kills_the_detached_bash_process() {
     // this is a deadline-based settle too — each poll spawns a checker bash
     // and one `tasklist` per published pid, which a loaded host can stretch
     // well past the old 15 s bound. The verdict asserted below is unchanged.
-    let live = wait_for_probe_alive(&checker, Duration::from_secs(60)).await;
+    let live = wait_for_probe_alive(&fixture.dir, Duration::from_secs(60)).await;
     assert_eq!(
         live.os_alive.len(),
         live.total,
@@ -3416,7 +3431,7 @@ async fn abort_background_kills_the_detached_bash_process() {
     // probe's 300 s lifetime means `gone()` can only come from the kill: a
     // genuine leak never reaches it and trips the deadline with the survivor
     // named in the panic.
-    let gone = wait_for_probe_gone(&checker, Duration::from_secs(60)).await;
+    let gone = wait_for_probe_gone(&fixture.dir, Duration::from_secs(60)).await;
     assert!(
         gone.gone(),
         "abort_background must kill the detached command's processes {pids:?}: {}",
@@ -3530,11 +3545,6 @@ async fn dropping_the_session_kills_the_detached_bash_process() {
         return;
     }
     let fixture = ProbeFixture::new("drop-kill");
-    let checker = probe_session_at(
-        probe_session_config(&fixture.dir, ToolRegistry::new(), None),
-        agent_dir.path(),
-    );
-
     let turns = vec![
         scripted_message(
             vec![tool_call_block(
@@ -3568,7 +3578,7 @@ async fn dropping_the_session_kills_the_detached_bash_process() {
     let pids = wait_for_probe_pids(&fixture.path("pid.txt"), Duration::from_secs(30)).await;
     // PIR-QE-001: deadline-based settle (was 15 s); the strict verdict below
     // (every published pid visible alive) is unchanged.
-    let live = wait_for_probe_alive(&checker, Duration::from_secs(60)).await;
+    let live = wait_for_probe_alive(&fixture.dir, Duration::from_secs(60)).await;
     assert_eq!(
         live.os_alive.len(),
         live.total,
@@ -3586,7 +3596,7 @@ async fn dropping_the_session_kills_the_detached_bash_process() {
     // the probe's 300 s lifetime means `gone()` can only come from teardown:
     // a genuine leak never reaches it and trips the deadline with the
     // survivor named in the panic.
-    let gone = wait_for_probe_gone(&checker, Duration::from_secs(60)).await;
+    let gone = wait_for_probe_gone(&fixture.dir, Duration::from_secs(60)).await;
     assert!(
         gone.gone(),
         "dropping the session must kill the detached command's processes {pids:?}: {}",
@@ -3616,11 +3626,6 @@ async fn a_foreground_bash_still_runs_after_an_aborted_background_bash() {
         "the hermetic defaults must leave the persistent shell pool enabled"
     );
     let fixture = ProbeFixture::new("pool-liveness");
-    let checker = probe_session_at(
-        probe_session_config(&fixture.dir, ToolRegistry::new(), None),
-        agent_dir.path(),
-    );
-
     let gate = Arc::new(tokio::sync::Notify::new());
     let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     // PIR-QE-001: a load-tolerant anti-hang net (was 15 s; the teardown under a
@@ -3676,7 +3681,7 @@ async fn a_foreground_bash_still_runs_after_an_aborted_background_bash() {
     // PIR-QE-001: deadline-based settle (was 15 s; audit flaky-hunt C0a names
     // this self-validation site — the same thin bound as the abort tests).
     // The strict verdict is unchanged.
-    let live = wait_for_probe_alive(&checker, Duration::from_secs(60)).await;
+    let live = wait_for_probe_alive(&fixture.dir, Duration::from_secs(60)).await;
     assert_eq!(live.os_alive.len(), live.total, "{}", live.describe());
     assert_eq!(
         session.background_call_count(),
@@ -4083,11 +4088,6 @@ async fn abort_background_kills_the_detached_bash_process_without_the_pool() {
         "the pinned settings must disable the persistent shell pool"
     );
     let fixture = ProbeFixture::new("abort-kill-nopool");
-    let checker = probe_session_at(
-        probe_session_config(&fixture.dir, ToolRegistry::new(), None),
-        agent_dir.path(),
-    );
-
     let turns = vec![
         scripted_message(
             vec![tool_call_block(
@@ -4125,7 +4125,7 @@ async fn abort_background_kills_the_detached_bash_process_without_the_pool() {
     let pids = wait_for_probe_pids(&fixture.path("pid.txt"), Duration::from_secs(30)).await;
     // PIR-QE-001: deadline-based settle (was 15 s; the gate tripped this
     // self-validation under load). The strict verdict is unchanged.
-    let live = wait_for_probe_alive(&checker, Duration::from_secs(60)).await;
+    let live = wait_for_probe_alive(&fixture.dir, Duration::from_secs(60)).await;
     assert_eq!(live.os_alive.len(), live.total, "{}", live.describe());
 
     assert!(
@@ -4139,7 +4139,7 @@ async fn abort_background_kills_the_detached_bash_process_without_the_pool() {
     // and strict, and the probe's 300 s lifetime means `gone()` can only come
     // from the per-call kill: a genuine leak never reaches it and trips the
     // deadline with the survivor named in the panic.
-    let gone = wait_for_probe_gone(&checker, Duration::from_secs(60)).await;
+    let gone = wait_for_probe_gone(&fixture.dir, Duration::from_secs(60)).await;
     assert!(
         gone.gone(),
         "the per-call abort must kill the detached command's processes {pids:?}: {}",
@@ -4172,7 +4172,7 @@ async fn abort_bash_kills_the_out_of_loop_command_tree() {
     let pids = wait_for_probe_pids(&fixture.path("pid.txt"), Duration::from_secs(30)).await;
     // PIR-QE-001: deadline-based settle (was 15 s); the strict verdict below
     // (every published pid visible alive) is unchanged.
-    let live = wait_for_probe_alive(&session, Duration::from_secs(60)).await;
+    let live = wait_for_probe_alive(&fixture.dir, Duration::from_secs(60)).await;
     assert_eq!(
         live.os_alive.len(),
         live.total,
@@ -4202,7 +4202,7 @@ async fn abort_bash_kills_the_out_of_loop_command_tree() {
     // settle bound must carry the load tolerance). The assertion is unchanged
     // and strict: a genuine leak never reaches `gone()` and trips the
     // deadline with the survivor named in the panic.
-    let gone = wait_for_probe_gone(&session, Duration::from_secs(60)).await;
+    let gone = wait_for_probe_gone(&fixture.dir, Duration::from_secs(60)).await;
     assert!(
         gone.gone(),
         "abort_bash must kill the whole command tree {pids:?}: {}",

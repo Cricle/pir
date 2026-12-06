@@ -67,9 +67,21 @@ use pir::session_manager::SessionManager;
 // ---------------------------------------------------------------------------
 
 fn hooks_doc() -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/hooks.md");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    // `hooks.md` moved under `docs/archive/superseded/` when the handbook was
+    // restructured (docs/archive/README.md points readers at extensions.md),
+    // but the hook/event coverage matrix still lives there and remains the
+    // artifact `crates/pir-core/src/plugins/coverage.rs` is checked against.
+    // Read it where it is; moving it again means updating this one path.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        root.join("docs/archive/superseded/hooks.md"),
+        root.join("docs/hooks.md"),
+    ];
+    let path = candidates
+        .iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(|| panic!("hooks coverage doc not found at any of {candidates:?}"));
+    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
 /// The events of one `<!-- marker --> ... <!-- /marker -->` block, in file

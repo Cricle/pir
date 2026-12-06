@@ -15,6 +15,11 @@
 //! without a session environment (bare `ToolContext`, tool-level unit tests)
 //! never construct a ledger, so they keep the pre-existing behavior.
 //!
+//! The mode decides what a non-[`ReadCheck::Allowed`] result means: the
+//! default `edit-partial` lets `edit` proceed with a warning (the edit tool
+//! reads the current file and matches `oldText` itself) while `write` stays
+//! strict; `enforce` refuses both.
+//!
 //! The mode comes from `PIR_READ_BEFORE_EDIT` and is resolved ONCE when the
 //! owning session is built ([`ReadBeforeEditMode::from_env`]); the ledger never
 //! re-reads the environment per turn.
@@ -39,9 +44,12 @@ pub enum ReadBeforeEditMode {
     /// refused.
     EditWarn,
     /// Balanced/efficient default: `write` still requires a full, unchanged
-    /// read; `edit` proceeds with a warning after a partial read, but a stale
-    /// or never-read file is still refused. Exact `oldText` matching remains
-    /// the edit operation's own safety check.
+    /// read; `edit` proceeds with a warning for any incomplete read — partial,
+    /// stale or never read. Exact `oldText` matching plus the edit tool's own
+    /// read of the current file is the safety check. The hard refusal that
+    /// used to apply here cost a full extra turn per hit in the 2026-11 A/B
+    /// runs (including batches that contained a `read` of the same file), so
+    /// the warning keeps the nudge without the extra turn.
     EditPartial,
 }
 
@@ -108,6 +116,12 @@ pub struct Entry {
     pub ranges: Vec<(usize, usize)>,
     /// Whether the coalesced ranges cover `0..total_lines`.
     pub full_read: bool,
+    /// True once the edit tool itself read this file to apply a mutation.
+    /// That read satisfies the gate for later `edit`s of the same unchanged
+    /// file (the exact `oldText` match is still the check), but NOT for
+    /// `write`: the model never saw the content, and a whole-file replacement
+    /// must not ride on the tool's own read.
+    pub tool_read: bool,
     /// When this entry was last updated by a read.
     pub last_read: SystemTime,
 }
@@ -225,6 +239,7 @@ impl ReadLedger {
             total_lines,
             ranges: Vec::new(),
             full_read: total_lines == 0,
+            tool_read: false,
             last_read: now,
         });
         if entry.mtime != mtime || entry.size != size || entry.total_lines != total_lines {
@@ -283,29 +298,70 @@ impl ReadLedger {
                 total_lines,
                 ranges: vec![(0, total_lines)],
                 full_read: true,
+                tool_read: true,
                 last_read: SystemTime::now(),
             },
         );
     }
 
     /// Refresh an entry after a successful `edit`. The previous read coverage
-    /// (and therefore `full_read`) is preserved; only the file identity that
-    /// the mutation itself changed is refreshed.
-    pub fn record_edit(&self, path: &Path) {
+    /// (and therefore `full_read`) is preserved; the identity the mutation
+    /// changed is refreshed and `tool_read` is set. When the file had no entry
+    /// at all, one is inserted with `tool_read` only — a later `edit` does not
+    /// warn again, while `write` stays strict.
+    pub fn record_edit(&self, path: &Path, total_lines: usize) {
         let key = canonical_key(path);
         let Ok(metadata) = std::fs::metadata(&key) else {
             return;
         };
         let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = metadata.len();
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = entries.get_mut(&key) {
-            entry.mtime = mtime;
-            entry.size = metadata.len();
-            entry.last_read = SystemTime::now();
+        if !entries.contains_key(&key) {
+            evict_if_needed(&mut entries);
         }
+        let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+            canonical_path: key,
+            mtime,
+            size,
+            total_lines,
+            ranges: Vec::new(),
+            full_read: false,
+            tool_read: true,
+            last_read: SystemTime::now(),
+        });
+        entry.mtime = mtime;
+        entry.size = size;
+        entry.total_lines = total_lines;
+        entry.ranges.clear();
+        entry.full_read = false;
+        entry.tool_read = true;
+        entry.last_read = SystemTime::now();
+    }
+
+    /// Whether a previous successful `edit` read this exact file version.
+    /// The identity check matters: a file changed since that edit is stale
+    /// again and must produce a warning.
+    fn tool_read_matches(&self, path: &Path) -> bool {
+        let key = canonical_key(path);
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = entries.get(&key) else {
+            return false;
+        };
+        if !entry.tool_read {
+            return false;
+        }
+        let Ok(metadata) = std::fs::metadata(&key) else {
+            return false;
+        };
+        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        mtime == entry.mtime && metadata.len() == entry.size
     }
 
     /// Check whether `path` may be mutated by `edit`/`write`.
@@ -350,6 +406,13 @@ impl ReadLedger {
         if check == ReadCheck::Allowed {
             return EditGate::Allowed;
         }
+        // The edit tool read the current file when it last mutated it. For a
+        // later `edit` of the same unchanged file that is enough: the tool
+        // reads it again and the exact oldText match is the safety check.
+        // `write` deliberately ignores this — the model still has not seen it.
+        if action == "edit" && self.tool_read_matches(path) {
+            return EditGate::Allowed;
+        }
         let reason = match check {
             ReadCheck::NotRead => "the file has not been read in this session; read the whole file first (use the read tool with no offset/limit), then retry".to_string(),
             ReadCheck::Partial => "only part of the file has been read in this session; read the whole file (no offset/limit) so every line is covered, then retry".to_string(),
@@ -386,11 +449,29 @@ impl ReadLedger {
                 }
             }
             ReadBeforeEditMode::EditPartial => {
-                if action == "edit" && check == ReadCheck::Partial {
-                    EditGate::Warn(format!(
-                        "Warning: editing '{}' after a partial read. The edit proceeds because the exact oldText match is the safety check; read the whole file if the change touches lines you have not seen.",
-                        display.display()
-                    ))
+                if action == "edit" {
+                    // The edit tool reads the current file itself before it
+                    // matches `oldText`, so the safety property (apply only to
+                    // the bytes on disk now) does not depend on the model
+                    // having called `read` first. Refusing here only bought a
+                    // full extra model turn; warn instead and let the exact
+                    // match decide.
+                    let warning = match check {
+                        ReadCheck::NotRead => format!(
+                            "Warning: editing '{}' without a prior read in this session. The edit proceeds because the edit tool reads the current file and the exact oldText match is the safety check; read the file if you need surrounding context.",
+                            display.display()
+                        ),
+                        ReadCheck::Stale => format!(
+                            "Warning: editing '{}' after it changed since the last read. The edit proceeds because the edit tool reads the current file and the exact oldText match is the safety check; re-read if you need the changed context.",
+                            display.display()
+                        ),
+                        ReadCheck::Partial => format!(
+                            "Warning: editing '{}' after a partial read. The edit proceeds because the exact oldText match is the safety check; read the whole file if the change touches lines you have not seen.",
+                            display.display()
+                        ),
+                        ReadCheck::Allowed => unreachable!("Allowed handled above"),
+                    };
+                    EditGate::Warn(warning)
                 } else {
                     EditGate::Blocked(format!(
                         "Cannot {action} '{}': {reason}.",

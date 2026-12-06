@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import { NTag } from 'naive-ui'
-import { releaseTargets } from '@/data/providers'
+import { releaseTargets } from '@/data/releases'
 
 /**
  * The fallbacks, in one compact block at the foot of the page.

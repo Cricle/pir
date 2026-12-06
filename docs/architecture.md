@@ -121,7 +121,7 @@ A new front end is a new workspace crate. Nothing in the engine changes.
    edition = "2021"
 
    [dependencies]
-   pir-core = { path = "../pir-core", version = "0.3.2", default-features = false }
+   pir-core = { path = "../pir-core", version = "0.3.4", default-features = false }
    ```
 
 2. Drive the engine through its public surface:
@@ -194,7 +194,64 @@ the TUI's image path no longer needs the engine to know about the TUI.
 - `pir-sdk` owns the user-facing feature names and forwards them; no feature
   changes meaning for consumers.
 
+## Features
+
+`default = ["full"]`. The agent loop and its direct plumbing are always
+compiled; every other surface is a cargo feature. A feature-off build must stay
+usable: the command is absent or returns the documented off-error
+(``this build was built without the `X` feature``), never a panic or a silent
+no-op. The `pir grep|sed` native fallback is the one deliberate silent swap.
+
+| Feature | Gates |
+|---|---|
+| `cli` | clap argv; the binary minimum; implies `print`/`rpc`/`export-html`, not `tools` |
+| `tui` | terminal UI: loop, editor, renderers, clipboard, themes |
+| `session` | JSONL persistence, tail-page reader, discovery |
+| `skills` | skill discovery/loading |
+| `extensions` | QuickJS, JS/TS + SWC, `node:*`, codemode, hooks/widgets |
+| `context-mode` | `ctx_*` Code Mode + FTS5/BM25 (implies `extensions`) |
+| `mcp` / `mcp-sd` | MCP client + builtin / `pir mcp-sd` stdio server |
+| `server` / `client` | in-tree server / remote client |
+| `subagent` | native `subagent` builtin + `/subagents` overlay; `mode` is its alias and adds `/mode`, approvals, worktrees, detached foreman |
+| `todo`, `memory`, `tool-search`, `tool-repair`, `phone` | the matching builtin |
+| `jobs` | `pir jobs` + detached supervisor; implied by `cli` |
+| `checkpoint-cli` | the `pir checkpoint` argv surface; implied by `cli` |
+| `provider-openai`, `provider-anthropic`, `provider-google`, `provider-bedrock`, `provider-mistral` | the named wire adapters; the plain OpenAI-compatible chat adapter is core |
+| `catalog` | the embedded provider catalog; implied by `sdk` |
+| `tools` | the seven `tool-*` leaves (`read`, `bash`, `powershell`, `edit`, `write`, `ls`, `background`) |
+| `grep-find` | in-process ripgrep `grep`/`find`; an independent leaf, not implied by `tools` |
+| `image-tools` / `image-protocol` | inline images in `read` / TUI half-block previews |
+| `sdk` | `pir::sdk` facade |
+| `full` | all of the above |
+
+**Default tool loadout.** A full build with no `--tools` / `defaultTools`
+declares 12 tools: the core nine (`bg_abort`, `bg_status`, `bash`, `edit`,
+`find`, `grep`, `ls`, `read`, `write`; `powershell` is registered but inactive)
+plus the default-on builtins `todo`, `subagent`, `submit_plan`. Upstream pi
+declares four (`read`, `bash`, `edit`, `write`); pir lists those first, then the
+rest. `--no-extensions` leaves the core nine. `--perf-profile efficient` is the
+opt-in path to the upstream four; an explicit `--tools` wins.
+
+**Slim profiles:**
+
+| Profile | Feature set |
+|---|---|
+| `full` | `default = ["full"]` |
+| `minimal` | `--no-default-features`; builds `pir-minimal` (one OpenAI-compatible provider, `read_file`, in-memory session) |
+| `no-js` | `cli,tui,env,env-daemon,server,client,subagent,tool-repair,tool-search,todo,memory,context-mode,phone,provider-*,tools,grep-find,image-tools,session,skills` |
+| `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
+| `sdk-headless` | bare + the needed `provider-*` / `sdk` |
+
+**Verification.** `bash scripts/feature_matrix.sh` asserts 125 cargo
+invocations: 89 root-package rows and 36 support-crate rows. Every selectable
+feature except `default`/`full` has its own
+`cargo check --lib --no-default-features --features <f>` row.
+
 ## Test and script paths
+
+`python -I scripts/check_docs.py` verifies the handbook against the code
+(links, settings/env coverage, protocol version, catalog counts, CLI surface).
+
 
 The gates that used to walk `src/` know the new roots:
 

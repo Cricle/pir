@@ -56,8 +56,9 @@ watch(
   () => route.fullPath,
   () => {
     const key = (route.meta.titleKey as string | undefined) ?? 'nav.home'
-    const section = t(key)
-    document.title = section === 'Home' ? 'pir — Pi in Rust' : `${section} · pir`
+    // Compare the key, not the translated string: `t('nav.home')` is 首页 in zh,
+    // so matching on 'Home' silently fell back to the section form there.
+    document.title = key === 'nav.home' ? `pir — ${t('site.tagline')}` : `${t(key)} · pir`
   },
   { immediate: true },
 )

@@ -257,6 +257,95 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 `terminal.hyperlinks` 和 `terminal.trueColor` 在 TUI 启动时固定（`set_global_hyperlinks` +
 `set_color_mode_override`）。pir 目前还没有 settings 重载钩子，因此之后的更改会在下一次 TUI 启动时应用。
 
+## 快捷键
+
+pir 从 `<agentDir>/keybindings.json` 与设置 `keybindings`（设置优先）解析快捷键，
+覆盖内置注册表——上游 `tui.*` 命名空间（32 个 id）加 `app.*` 组。
+
+```json
+{
+  "keybindings": {
+    "tui.input.submit": "enter",
+    "app.editor.external": "ctrl+g",
+    "tui.select.up": ["up", "k"]
+  }
+}
+```
+
+值是 chord 字符串或字符串数组。未知 id 静默忽略；显式空列表（`[]`）解绑默认值。
+
+chord 语法：`ctrl+` / `alt+` / `shift+`（按此顺序），然后命名键（`enter`、`esc`、
+`tab`、`space`、`backspace`、`delete`、`home`、`end`、`pageUp`、`pageDown`、
+`up`/`down`/`left`/`right`）或单个字符。
+
+| 来源 | 优先级 | 能否重绑注册表 id？ |
+|---|---|---|
+| `settings.keybindings` | 最高 | 能 |
+| `<agentDir>/keybindings.json` | 次之 | 能 |
+| `pi.registerShortcut`（扩展） | 高于内置动作 | 否——注册表 id 固定 |
+| 内置注册表 | 最低 | — |
+
+id 组：`tui.editor.*`（移动、kill-ring、undo）、`tui.input.*`（提交、换行、历史）、
+`tui.select.*`（上下、翻页、确认/取消、过滤）、`tui.autocomplete.*`、
+`tui.altScreen.*`（搜索）、`app.*`（中断、退出、思考、模型、剪贴板、外部编辑器），
+以及 `models.*`、`tree.*`、`session.*`。
+
+默认值会跨 id 故意冲突——`ctrl+d` 同时是 `tui.editor.deleteCharForward` 与
+`exit`；`enter` 同时是 `tui.input.submit` 与 `tui.select.confirm`。匹配由焦点
+上下文决定，所以注册表不是全局 chord → action 表。`/hotkeys` 渲染应用了设置的
+实时表；扩展快捷键出现在那里，不在 `--help`。
+
+`tui.editor.undo` 保留 tui 包默认值（`ctrl+-`），但 coding-agent 层按平台重绑：
+原生 Windows 用 `ctrl+z`，WSL 用 `alt+z`，其他平台用 `ctrl+-`。
+
+## 主题
+
+自定义主题是 `<agentDir>/themes` 与包贡献中的 JSON 文件。文件在主题解析前启动时
+加载；非法文件报告并跳过；冲突先到先得。
+
+```json
+{
+  "name": "my-theme",
+  "appearance": "dark",
+  "vars": {
+    "brand": "oklch(0.72 0.13 180)",
+    "surface": "okhsl(229 8% 18%)"
+  },
+  "colors": {
+    "accent": "brand",
+    "toolTitle": "brand",
+    "toolOutput": "surface",
+    "error": "#ff5555"
+  },
+  "export": {
+    "pageBg": "surface",
+    "cardBg": "surface",
+    "infoBg": "brand"
+  }
+}
+```
+
+| 字段 | 必填 | 含义 |
+|---|---|---|
+| `name` | 是 | `settings.theme` 与 `/theme` 选择的主题 id |
+| `appearance` | 否 | `"dark"` 或 `"light"`；省略时从主题颜色检测 |
+| `vars` | 否 | 其他键可按名引用的颜色值 |
+| `colors` | 是 | 语义角色 |
+| `export` | 否 | HTML 导出用的三个背景色 |
+
+颜色接受 `oklch()`、`okhsl()`、hex 与普通名称；角色也可引用 `vars` 条目。未知
+字段会被拒绝（fail-closed）。五个角色可省略并继承默认值：`scrollbarTrack`、
+`scrollbarThumb`、`searchMatchBg`、`searchMatchText`、`thinkingMax`。
+
+角色族：表面与文本（`pageBg`、`cardBg`、`text`、`muted`、`dim`）、消息、工具
+（`toolPendingBg`、`toolSuccessBg`、`toolErrorBg`、`toolTitle`、`toolOutput`、
+diff 颜色）、markdown（`mdHeading`、`mdLink`、`mdCode` 等）、语法高亮、每个思考
+等级一个角色，以及 chrome（`accent`、`error`、`scrollbar*`、`searchMatch*`）。
+
+主题文档上限 1 MiB，读取前按文件元数据检查。`settings.theme` 选择启动主题；
+终端报告背景色时 OSC 11 自动检测选择深/浅默认；扩展用
+`ctx.ui.setTheme(name)` 切换；`/theme` 渲染当前主题。
+
 ## 与上游的刻意偏差
 
 这些是刻意为之，绝不能由对等性检查“修复”回去。每个都命名了

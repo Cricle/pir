@@ -41,7 +41,7 @@
 | `PIR_CODEMODE_TIMEOUT_MS` / `PIR_CODEMODE_MAX_OUTPUT_CHARS` / `PIR_CODEMODE_MAX_OUTPUT_ITEMS` | Codemode sandbox limits |
 | `PIR_CODEMODE_MEMORY_MB` | Codemode sandbox heap cap override (`0` = no cap; default 128) |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | Whole-file source ceiling for `edit`, image decode and grep context reads (default 67108864 = 64 MiB; `read` streams and is not capped). A positive byte count overrides; `0`/malformed falls back rather than disabling the guard |
-| `PIR_READ_BEFORE_EDIT` | Gate for `edit`/`write` on an existing file: `off` (no check), `warn` (proceed with a warning), `edit-warn` (edit may proceed with a warning for partial/stale reads; write stays strict), `edit-partial` (edit may proceed with a warning after a partial read; stale/never-read targets and `write` stay strict; default), or `enforce` (refuse any incomplete read). Case-insensitive; `0`/`false`/`disabled` = `off`, `warning` = `warn`; unset/unrecognized = `edit-partial` in both balanced and efficient. A partial read must still be unchanged (mtime/size); new-file writes bypass the check; successful writes/edits refresh the ledger; resolved once at session build |
+| `PIR_READ_BEFORE_EDIT` | Gate for `edit`/`write` on an existing file: `off` (no check), `warn` (proceed with a warning), `edit-warn` (edit may proceed with a warning for partial/stale reads; write stays strict), `edit-partial` (edit proceeds with a warning for partial, stale or never-read targets; `write` stays strict; default), or `enforce` (refuse any incomplete read). Case-insensitive; `0`/`false`/`disabled` = `off`, `warning` = `warn`; unset/unrecognized = `edit-partial` in both balanced and efficient. A partial read must still be unchanged (mtime/size); new-file writes bypass the check; successful writes/edits refresh the ledger; resolved once at session build |
 | `PIR_TOOL_OUTPUT_MAX_LINES` / `PIR_TOOL_OUTPUT_MAX_BYTES` | `read`/`bash` output truncation caps. Positive integers override; otherwise `PIR_PERF_PROFILE=efficient` uses 1,000 lines / 24 KiB, and every other profile uses the historical 2,000 lines / 50 KiB. The `read` continuation footer and the `bash` tail footer report the effective limit |
 | `PIR_NATIVE_FALLBACK=0` | Disable the `pir grep\|sed` fallback to the system tool (`0`/`false`; unset or any other value keeps it enabled) |
 | `PIR_CONTEXT_MODE_ROUTING` / `PIR_CONTEXT_MODE_INDEX_RESULTS` | `context-mode` `tool_call` routing / `tool_result` auto-indexing. Both default on; disabled by `0`, `false`, `off` or `no` (unset or any other value keeps it on) |
@@ -74,7 +74,7 @@
 | `PIR_SERVER_MAX_CONNECTIONS`, `PIR_SERVER_MAX_CONNECTION_BODY_BYTES`, `PIR_SERVER_MAX_REQUEST_BODY_BYTES` | Server limits |
 | `PIR_SERVER_MAX_SESSIONS` / `PIR_SERVER_MAX_SUBSCRIPTIONS` | Live session cap (default 256) / `pir.session` subscriptions per connection (default 64). Accepted `1..=1000000`; malformed/out-of-range keeps the default |
 | `PIR_SERVER_IDLE_TIMEOUT_SECS` | Per-read idle timeout after handshake, in seconds, reset on activity (default 300). Accepted `1..=86400`; malformed/out-of-range keeps the default |
-| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` / `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | Remote capability gates, each enabled by exactly `true` or `1`. `PIR_ALLOW_REMOTE_BASH` and `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` default OFF; `PIR_ALLOW_REMOTE_AGENT` defaults **ON** (historical `Server::bind` behavior) — set it to `false` to refuse prompts from remote clients. See [security.md](security.md) |
+| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` / `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | Remote capability gates, each enabled by exactly `true` or `1`. `PIR_ALLOW_REMOTE_BASH` and `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` default OFF; `PIR_ALLOW_REMOTE_AGENT` defaults **ON** (historical `Server::bind` behavior) — set it to `false` to refuse prompts from remote clients. See [remote.md](remote.md#security-model) |
 
 `pir server` requires `PIR_SERVER_AUTH_TOKEN`; `--allow-unauthenticated` is the
 explicit local-development opt-in (no environment-variable spelling). Loopback
@@ -90,6 +90,11 @@ and never logged.
 | `PIR_ENV_DAEMON_WORKERS` / `PIR_ENV_DAEMON_MAX_LONG_REQUESTS` | `pir env-daemon` file-operation worker threads (unset = detected parallelism clamped to `2..=8`; positive clamped to `1..=64`; `0`/malformed keeps the adaptive value) / concurrent `exec`/`watch`/`pty` requests per daemon (default 32; positive clamped to `1..=256`; `0`/malformed keeps 32; past the cap gives a structured `EAGAIN`) |
 | `PIR_EXECUTABLE` | Override the pir image for the local `env-daemon`, remote daemon upload, and child-session re-entry (unset/empty = running executable) |
 | `PI_ENV_DAEMON` | Absolute path to a standalone `pi-env` daemon binary of any version (protocol 1 is the contract) used for a remote system instead of shipping pir's own image. Lets a cross-platform deploy work, which pir otherwise refuses rather than guessing a daemon it did not build |
+| `PI_ENV_SSH_HOST` | Enables the remote SSH environment for tools when non-empty. This is the tools' single decision point: unset/empty keeps every tool on the local path |
+| `PI_ENV_SSH_USER` / `PI_ENV_SSH_PORT` / `PI_ENV_SSH_KEY` / `PI_ENV_SSH_PROGRAM` | SSH target user, port, identity file, and program |
+| `PI_ENV_SSH_KNOWN_HOSTS` | Host-key file; defaults to `<agent-dir>/mobile/known_hosts`, never the user's `~/.ssh/known_hosts` |
+| `PI_ENV_SSH_ALIAS` | Connection alias; defaults to `pi-env-<host>` |
+| `PI_ENV_REMOTE_CWD` / `PI_ENV_REMOTE_SHELL_PATH` | Working directory and shell **on the remote machine**; unset uses the daemon's own hello cwd/probe. The local settings `shellPath` is deliberately not forwarded |
 
 ## TUI & misc
 
@@ -119,7 +124,7 @@ and never logged.
 | Variable | Meaning |
 |---|---|
 | `PIR_PREFER_NATIVE=0` | Opt OUT of native-first: keep an installed/selected JS package over its full native port (`subagent`, `mcp`, `codemode`, `tool-search`, `todo`, `context-mode`). On by default, because the point of a native port is that the unmodified plugin gets native throughput. The `tool-repair` and `phone` single-face rules apply regardless |
-| `PIR_SYSTEM_PROMPT_FILE` | Read the system prompt from this file instead of the discovered `SYSTEM.md`. A failed read aborts a print run (see [`system-prompt-audit.md`](system-prompt-audit.md) B17) |
+| `PIR_SYSTEM_PROMPT_FILE` | Read the system prompt from this file instead of the discovered `SYSTEM.md`. A failed read aborts a print run (see [`system-prompt-audit.md`](archive/system-prompt-audit.md) B17) |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | Ceiling for a tool read that must materialize a whole file (`edit`, image decode, grep context); default 64 MiB. Malformed or `0` falls back to the default instead of disabling the guard |
 
 ## Builtins
@@ -143,6 +148,8 @@ and never logged.
 | `PIR_PHONE_SERVER_PEPPER` | Server secret used to hash device tokens. Must be at least 32 characters. Falls back to `<data-dir>/secret`, which `pir-phone-server init --data-dir …` writes; the server refuses to start when neither exists |
 | `PIR_PHONE_SERVER_METRICS_TOKEN` | Bearer token for the metrics endpoint. Empty/unset disables authenticated metrics access |
 | `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | Cap on sessions resident in memory at once (default `100000`). A positive integer overrides; malformed keeps the default |
+| `PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES` | Per-client outbound queue cap (default `16777216` = 16 MiB) |
+| `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | Cap on commands awaiting an agent reply (default `100000`) |
 
 ## Diagnostics (internal)
 
@@ -171,7 +178,7 @@ instead of passing a directory. A process-wide pin is only race-free when one
 test owns the process, so those tests call
 `tests/common/mod.rs::skip_without_nextest` and print a `SKIP` line unless they
 are running under `cargo nextest` (one process per test — the CI runner, see
-[`test-harness-map.md`](test-harness-map.md)). Each variable family has its own
+[`test-harness-map.md`](archive/test-harness-map.md)). Each variable family has its own
 opt-in for a single-process run that knows what it is doing:
 
 | Variable | Meaning |

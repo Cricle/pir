@@ -877,7 +877,10 @@ impl AgentTool for EditTool {
             {
                 Ok(true) => {
                     if let Some(ledger) = read_ledger.as_ref() {
-                        ledger.record_edit(&cwd.join(&ledger_path));
+                        ledger.record_edit(
+                            &cwd.join(&ledger_path),
+                            transformed.final_content.lines().count(),
+                        );
                     }
                     super::util::append_read_gate_warning(
                         edit_success_result(&path, &edits, &transformed),

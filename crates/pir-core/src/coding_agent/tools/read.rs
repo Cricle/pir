@@ -16,7 +16,7 @@ use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
 use crate::ai::types::AbortSignal;
 use crate::coding_agent::truncate::{
-    format_size, tool_output_limits, TruncatedBy, TruncationResult, DEFAULT_MAX_BYTES,
+    format_size, tool_output_limits, TruncatedBy, TruncationResult,
 };
 use tokio::io::AsyncReadExt;
 
@@ -44,9 +44,11 @@ const HEAD_SNIFF_BYTES: usize = 8192;
 /// is raced with the abort signal.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-/// One line is captured up to this many bytes; longer lines are measured but
-/// never retained (they cannot fit the 50 KB output budget anyway).
-const LINE_CAPTURE_BYTES: usize = DEFAULT_MAX_BYTES + 4096;
+/// One line is captured up to the effective output budget plus a small UTF-8
+/// margin; longer lines are measured but never retained. The cap is derived
+/// per scan because `PIR_TOOL_OUTPUT_MAX_BYTES` may raise the budget above the
+/// historical default.
+const LINE_CAPTURE_MARGIN_BYTES: usize = 4096;
 
 /// A leading UTF-8 BOM is stripped for display and line counting (the edit
 /// tool's `splitBom`, edit.rs:32-41).
@@ -551,6 +553,17 @@ async fn read_with_operations(request: ReadRequest) -> ToolResult {
         Ok(bytes) => bytes,
         Err(error) => return custom_read_error(&path, &target, &error),
     };
+    // Injected/remote-style backends return an owned buffer, so enforce the
+    // same source ceiling before MIME detection or text shaping. Backends that
+    // can stream should reject earlier; this guard keeps the public tool
+    // contract safe even for a simple Vec-backed implementation.
+    if bytes.len() as u64 > max_source_bytes() {
+        return ToolResult::error(format!(
+            "Cannot read '{}': {}",
+            path,
+            source_limit_error(bytes.len() as u64)
+        ));
+    }
     if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
         return ToolResult::error("Operation aborted");
     }
@@ -1123,6 +1136,8 @@ struct TextScan {
     /// Effective `read` output budget for this process/profile.
     max_lines: usize,
     max_bytes: usize,
+    /// Per-line capture ceiling derived from the effective byte budget.
+    capture_bytes: usize,
 }
 
 impl TextScan {
@@ -1131,6 +1146,7 @@ impl TextScan {
         Self {
             max_lines,
             max_bytes,
+            capture_bytes: max_bytes + LINE_CAPTURE_MARGIN_BYTES,
             start_line,
             end_line,
             kept: Vec::new(),
@@ -1165,7 +1181,7 @@ impl TextScan {
     fn push_part(&mut self, bytes: &[u8]) {
         self.current_len += bytes.len();
         if !self.current_capped {
-            let remaining = LINE_CAPTURE_BYTES.saturating_sub(self.current.len());
+            let remaining = self.capture_bytes.saturating_sub(self.current.len());
             if bytes.len() <= remaining {
                 self.current.extend_from_slice(bytes);
             } else {
