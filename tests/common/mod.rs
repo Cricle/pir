@@ -475,3 +475,73 @@ pub fn wait_for_file<T>(path: &Path, timeout: Duration, mut check: impl FnMut() 
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Process-liveness probes
+// ---------------------------------------------------------------------------
+
+/// Is the OS process `pid` still running?
+///
+/// This used to shell out to `tasklist` on Windows. That is a **process spawn
+/// per poll**: on a loaded box a single invocation measured ~19 s, and the
+/// suites poll this in a 25 ms loop until a killed child disappears — so the
+/// poll cost dominated those tests' wall time (one 10 s test measured 80 s in
+/// the full run). `OpenProcess` + `GetExitCodeProcess` answer the same
+/// question with two syscalls.
+#[cfg(windows)]
+#[allow(unsafe_code)] // two Win32 existence probes; SAFETY is documented inline
+pub fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: `OpenProcess` only inspects the pid; the returned handle is
+    // closed below on every path that receives one. A null handle means the
+    // pid is gone (ERROR_INVALID_PARAMETER) or inaccessible; the latter is
+    // reported as alive, matching the `tasklist` probe this replaces.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(5); // ERROR_ACCESS_DENIED
+    }
+    let mut code = 0u32;
+    // SAFETY: `handle` is a live process handle owned by this call, and
+    // `&mut code` is a valid out-parameter for as long as the call runs.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+    // SAFETY: `handle` came from `OpenProcess` and is closed exactly once.
+    unsafe { CloseHandle(handle) };
+    ok && code == STILL_ACTIVE as u32
+}
+
+/// Is the OS process `pid` still running?
+#[cfg(unix)]
+pub fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Poll `process_alive` until the pid is gone or `timeout` elapses.
+/// Returns whether the process was still alive at the end.
+///
+/// The poll interval starts tight (the common case is a child that has just
+/// been killed) and backs off to 50 ms, so a fast exit costs ~1 probe and a
+/// genuine survivor still gets checked frequently enough to keep the deadline
+/// honest.
+pub fn wait_process_gone(pid: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut interval = Duration::from_millis(1);
+    loop {
+        if !process_alive(pid) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(interval.min(remaining));
+        interval = (interval * 2).min(Duration::from_millis(50));
+    }
+}

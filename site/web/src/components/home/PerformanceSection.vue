@@ -8,7 +8,8 @@ import { useReveal } from '@/composables/useReveal'
 /**
  * Two charts, not five.
  *
- * The full measurement set lives in `docs/sdk.md` and `docs/0.3.4-plan.md`.
+ * The full measurement set lives in `docs/sdk.md` and
+ * `docs/archive/0.3.4-plan.md`.
  * What belongs on the landing page is only what changes a decision: what a run
  * costs (why the lane choice matters) and what the binary costs to ship. The
  * per-request payload, the 1,000-round memory soak and the session-listing
@@ -36,7 +37,7 @@ const scaled = computed(() =>
 </script>
 
 <template>
-  <section class="shell py-14 sm:py-20">
+  <section id="performance" class="shell scroll-mt-24 py-14 sm:py-20">
     <div class="mb-8 max-w-2xl">
       <p class="eyebrow">{{ t('home.perfEyebrow') }}</p>
       <h2

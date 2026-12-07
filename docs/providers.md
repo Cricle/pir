@@ -1,8 +1,23 @@
-# Providers and authentication
+# Models, providers, and credentials
 
-How pir resolves credentials and which providers ship. Model *definitions*
-(models.json, thinking levels, cost) are in [`models.md`](models.md); the
-built-in `anthropic` Claude Code environment is documented there too.
+pir ships a frozen provider catalog and resolves every request through the same
+four layers: CLI flags, settings, `models.json`, and the built-in catalog. This
+page covers model resolution, custom gateways, credentials, and the Claude Code
+environment. The 43-provider / 1,767-entry catalog is pinned by
+`tests/suites/ai_catalog_full_w10.rs`.
+
+## Resolution order
+
+Model and provider are resolved in this order:
+
+1. `--provider` / `--model` (or `PI_PROVIDER` / `PI_MODEL`).
+2. `--models` patterns, or the settings `enabledModels` scope.
+3. Settings `defaultProvider` / `defaultModel`.
+4. The built-in catalog.
+
+A `models.json` entry overrides or extends the catalog per provider. The catalog
+is a snapshot, not a live models.dev mirror; `pir update --models` refreshes the
+remote overlays where available.
 
 ## Credential precedence
 
@@ -10,53 +25,42 @@ For a request, the first available source wins:
 
 1. A stored credential in `~/.pi/agent/auth.json` — stored OAuth before a
    stored API key.
-2. The provider's environment variables (below).
-3. An explicit `apiKey` in an `models.json` provider entry
-   ([`models.md`](models.md)), or `--api-key`.
+2. The provider's environment variables (table below).
+3. An explicit `apiKey` in a `models.json` provider entry, or `--api-key`.
 
 Session-scoped dynamic/OAuth overlays isolate parent/child provider resolution;
-native auth hooks stay process-wide, last-wins.
-
-`pir auth status` prints both faces: `OAuth providers` with their sign-in
-state, then `API-key providers` with each env var's set/unset state and whether
-a stored credential exists.
-
-Bare `pir auth` is a **chooser** when nothing is configured — three ranked ways
-to get a credential, each ending in a command you can paste — and the `status`
-report otherwise. The report is aimed at somebody deciding between providers;
-a machine with none needs to know what to do next, not what all 45 providers
-are called.
-
-## Commands
+native auth hooks stay process-wide, last-wins. Tokens are never written to
+session transcripts and never logged; `pir auth print-api-key` is the only
+command that prints one.
 
 ```bash
 pir auth                   # chooser when unconfigured, else the status report
 pir auth status            # OAuth + API-key state per provider
-pir auth login <provider>  # run the provider's OAuth flow (browser/device code)
+pir auth login <provider>  # run the provider's OAuth flow
 pir auth logout <provider> # clear the stored credential
 pir auth check             # resolve credentials without sending a request
 pir auth print-api-key     # print the resolved key for the current model
 ```
 
-## OAuth providers
+### OAuth providers
 
 `pir auth login <provider>` works for the nine providers with a registered flow
-(`crates/pir-core/src/ai/auth/resolve.rs`, `OAUTH_PROVIDERS`):
+(`OAUTH_PROVIDERS` in `crates/pir-core/src/ai/auth/resolve.rs`):
 
 ```text
 anthropic, github-copilot, kimi-coding, meta, openai, openai-codex,
 openrouter, radius, xai
 ```
 
-Tokens land in `~/.pi/agent/auth.json` with their expiry; `pir` refreshes them
-on use.
+Tokens land in `~/.pi/agent/auth.json` with their expiry; pir refreshes them on
+use.
 
-## API-key providers
+### API-key providers
 
-Env vars per provider (`crates/pir-core/src/ai/auth/mod.rs`, `env_api_keys`).
-`anthropic` resolves `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_OAUTH_TOKEN` to an
-`Authorization: Bearer` header and `ANTHROPIC_API_KEY` to `x-api-key`; the
-precedence is documented in [`models.md`](models.md#authentication-header-precedence).
+Environment variables per provider (`env_api_keys` in
+`crates/pir-core/src/ai/auth/mod.rs`). `anthropic` resolves
+`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_OAUTH_TOKEN` to an
+`Authorization: Bearer` header and `ANTHROPIC_API_KEY` to `x-api-key`.
 
 | Provider | Environment variables |
 |---|---|
@@ -66,8 +70,7 @@ precedence is documented in [`models.md`](models.md#authentication-header-preced
 | `azure` | `AZURE_OPENAI_API_KEY` |
 | `baseten` | `BASETEN_API_KEY` |
 | `cerebras` | `CEREBRAS_API_KEY` |
-| `cloudflare-ai-gateway` | `CLOUDFLARE_API_KEY` |
-| `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` |
+| `cloudflare-ai-gateway` / `cloudflare-workers-ai` | `CLOUDFLARE_API_KEY` |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `fireworks` | `FIREWORKS_API_KEY` |
 | `github-copilot` | `COPILOT_GITHUB_TOKEN` |
@@ -77,11 +80,9 @@ precedence is documented in [`models.md`](models.md#authentication-header-preced
 | `huggingface` | `HF_TOKEN` |
 | `kimi-coding` | `KIMI_API_KEY` |
 | `meta` | `META_API_KEY` |
-| `minimax` | `MINIMAX_API_KEY` |
-| `minimax-cn` | `MINIMAX_CN_API_KEY` |
+| `minimax` / `minimax-cn` | `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY` |
 | `mistral` | `MISTRAL_API_KEY` |
-| `moonshotai` | `MOONSHOT_API_KEY` |
-| `moonshotai-cn` | `MOONSHOT_API_KEY` |
+| `moonshotai` / `moonshotai-cn` | `MOONSHOT_API_KEY` |
 | `nvidia` | `NVIDIA_API_KEY` |
 | `openai` | `OPENAI_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
@@ -94,26 +95,198 @@ precedence is documented in [`models.md`](models.md#authentication-header-preced
 | `vercel-ai-gateway` | `AI_GATEWAY_API_KEY` |
 | `xai` | `XAI_API_KEY` |
 | `xiaomi` | `XIAOMI_API_KEY` |
-| `xiaomi-token-plan-ams` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
-| `xiaomi-token-plan-cn` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
-| `xiaomi-token-plan-sgp` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
-| `zai` | `ZAI_API_KEY` |
-| `zai-coding-cn` | `ZAI_CODING_CN_API_KEY` |
+| `xiaomi-token-plan-ams` / `-cn` / `-sgp` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` / `_CN_` / `_SGP_` |
+| `zai` / `zai-coding-cn` | `ZAI_API_KEY` / `ZAI_CODING_CN_API_KEY` |
 
 This table covers providers with a documented env var; the frozen catalog is
-larger. See the catalog below.
+larger. Run `pir auth status` for the authoritative live list.
 
-## The built-in catalog
+## `models.json`
 
-pir ships a frozen snapshot of upstream's provider catalog: **43 providers /
-1,767 model entries**, embedded from
-`crates/pir-core/src/ai/providers/catalog/*.json` and pinned entry-by-entry by
-`tests/suites/ai_catalog_full_w10.rs`. It is a snapshot, not a live models.dev
-mirror.
+The file lives in the agent directory: `~/.pi/agent/models.json`, or
+`$PIR_AGENT_DIR/models.json`. It is JSONC — comments, trailing commas and a
+UTF-8 BOM are accepted — and capped at 8 MiB.
 
-`pir models list` and `--list-models [search]` show the resolved registry;
-`pir models` prints the configured model. An `models.json` entry overrides or
-extends the catalog per provider.
+A provider entry is composed in four layers
+(`compose_provider_models` in `crates/pir-core/src/ai/providers/pi_config.rs`):
 
-Adapter selection (`api`) and the OpenAI-compatible auto-detect are documented
-in [`models.md`](models.md).
+| Layer | What it contributes |
+|---|---|
+| Built-in catalog | The provider's shipped models, if the id matches one |
+| Provider fields | `baseUrl`, `api`, `headers`, `compat` applied to every model of the provider |
+| `models[]` entries | Upserted by `id`: a matching catalog model is replaced, a new id is appended |
+| `modelOverrides` | Patched onto the merged list by `id` last, chat models only |
+
+The practical consequence: a `models[]` entry replaces a catalog model
+wholesale, while `modelOverrides` patches one field without restating the model.
+
+```json
+{
+  "providers": {
+    "my-gateway": {
+      "name": "My Gateway",
+      "baseUrl": "https://gw.example.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MY_GATEWAY_KEY",
+      "models": [
+        {
+          "id": "my-model",
+          "name": "My Model",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 200000,
+          "maxTokens": 8192,
+          "cost": { "input": 3.0, "output": 15.0, "cacheRead": 0.3, "cacheWrite": 3.75 }
+        }
+      ]
+    }
+  }
+}
+```
+
+`apiKey` accepts a literal, `$ENV`, `${ENV}`, or `!command`. An omitted `api`
+falls back to the provider, then a catalog default for that model id, then
+`openai-chat`; pir never probes the endpoint to discover the protocol.
+
+### Adapters
+
+| `api` value | Wire protocol |
+|---|---|
+| `openai-completions` (alias `openai-chat`) | OpenAI Chat Completions |
+| `openai-responses` | OpenAI Responses |
+| `anthropic-messages` | Anthropic Messages |
+| `google-generative-ai` | Gemini API |
+| `google-vertex` | Vertex AI |
+| `mistral-conversations` | Mistral |
+| `bedrock-converse-stream` | AWS Bedrock |
+| `azure-openai-responses` | Azure OpenAI |
+| `openai-codex-responses` | Codex responses |
+| `pi-messages` | Radius |
+
+### The `cost` object
+
+`cost` is not optional decoration: `/session` reports spend from it, and the
+schema validator rejects a definition that omits any of the four per-Mtok rates
+(`input`, `output`, `cacheRead`, `cacheWrite`). Tiered pricing uses
+`cost.tiers[]`, where each tier must carry `inputTokensAbove` **and** all four
+rates. `modelOverrides` is the exception: every cost field there is optional,
+because an override is a patch.
+
+### Headers and compatibility
+
+Headers merge provider-first, then per-model; a model's `headers` win for the
+same name. A JSON `null` value suppresses a same-named default header rather
+than sending it empty. `authHeader: true` at the provider level sends the
+resolved key as `Authorization: Bearer` instead of the adapter's default
+placement.
+
+For known provider ids and hosts, pir derives the OpenAI-compatible wire shapes
+from the id and base URL (`detect_compat` in
+`crates/pir-core/src/ai/api/openai/compat_detect.rs`): token-cap field name,
+legacy tool-call shape, reasoning payload, cache-control/session-affinity
+headers, and `stream_options.include_usage`. An explicit `compat` block wins per
+field. For an unrecognised endpoint, state only what differs:
+
+```json
+"compat": { "supportsReasoningEffort": true, "supportsStrictMode": false }
+```
+
+Defaults are conservative: `supportsStrictMode` is off unless you say so,
+because OpenAI compatibility does not imply JSON-schema strictness.
+
+`settings.httpProxy` (or `PI_HTTP_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`) applies
+to every request, including custom providers.
+
+### Virtual models
+
+A virtual model is a catalog entry that exists only to route. JS extensions
+register one with `pi.registerVirtualModel`:
+
+```js
+export default function (pi) {
+  pi.registerVirtualModel({
+    provider: "my-gateway",
+    id: "my-router",
+    name: "My Router",
+    physical: { provider: "my-gateway", id: "my-model" },
+  });
+}
+```
+
+An optional `route(request)` callback can pick the physical model per request,
+overriding `physical`. It returns
+`{ model: { provider, id }, thinkingLevel?, state? }`; a callback without a
+non-empty `model.provider` and `model.id` is rejected and the request falls back
+to the static `physical` model. `state` is sticky per registration and fed back
+as `request.state` on later routes.
+
+The virtual model joins the session's model registry, so `/model` cycling and
+the TUI model list see it. Usage and cost flow through the routed provider's
+accounting. Registrations are persisted as `pi.virtual-model-state` entries and
+re-synced on every prompt, so removing an extension removes its virtual models.
+
+## Claude Code environment
+
+The Claude Code Anthropic-protocol environment works without `models.json`:
+
+```bash
+ANTHROPIC_BASE_URL=https://gateway.example
+ANTHROPIC_AUTH_TOKEN=<token>
+ANTHROPIC_MODEL=gpt-5
+ANTHROPIC_DEFAULT_OPUS_MODEL=gpt-5
+ANTHROPIC_DEFAULT_SONNET_MODEL=gpt-5
+ANTHROPIC_DEFAULT_HAIKU_MODEL=gpt-5
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536
+```
+
+Values are read from the process environment only, never written to disk. They
+configure the built-in `anthropic` provider, so `--model anthropic/<id>`,
+`/model`, `pir print`, and `--list-models` see the synthesized entries.
+
+**Header precedence** for `anthropic-messages` requests:
+
+1. An explicit `models.json` `apiKey` (also `--api-key` or a stored credential)
+   is sent as `x-api-key`, or as `Authorization: Bearer` for an OAuth token
+   containing `sk-ant-oat`. An explicit `authorization` or `x-api-key` in
+   `models.json` `headers` always wins.
+2. `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_OAUTH_TOKEN`, is sent as
+   `Authorization: Bearer`.
+3. `ANTHROPIC_API_KEY` is sent as `x-api-key`.
+
+With no explicit key, token, or auth header, the request fails before sending.
+
+**Bootstrap precedence**: an explicit provider `baseUrl` wins over
+`ANTHROPIC_BASE_URL`; env model ids are added only when the catalog or
+`models.json` does not already define them; `ANTHROPIC_MODEL` becomes the
+default only when neither settings nor `models.json` declares a default.
+Synthesized models are `reasoning: true`, accept text and images, and take their
+context/output limits from `CLAUDE_CODE_MAX_CONTEXT_TOKENS` /
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS` (defaults 200000 / 32000).
+
+## Thinking levels
+
+`thinkingLevelMap` maps a requested level to what the model supports:
+
+```json
+"thinkingLevelMap": { "minimal": null, "low": "low", "medium": "low", "high": "high" }
+```
+
+A `null` value disables that level; shift+tab clamps to the map. The footer shows
+the clamped request, and the worker reports the truth.
+
+## Model metadata
+
+- `input: ["text", "image"]` — vision support; `read`'s inline-image path
+  downgrades for non-vision models.
+- `inputLimits.images.resize` — inline-image resize profile
+  (`maxWidth` / `maxHeight` / `maxBytes` / `jpegQuality`).
+- `cost` — per-Mtok rates for `/session` cost rendering and usage rebilling.
+- `--list-models [search]` lists the resolved registry with a fuzzy filter;
+  `pir models` prints the configured model; `pir models list` lists all.
+
+## See also
+
+- [`extensions.md`](extensions.md) — `registerVirtualModel` and the JS API.
+- [`settings.md`](settings.md) — `defaultProvider`, `enabledModels`, `httpProxy`.
+- [`environment-variables.md`](environment-variables.md) — every provider env var.

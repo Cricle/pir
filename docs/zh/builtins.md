@@ -1,0 +1,123 @@
+# 内置能力
+
+pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每个内置能力注册与其
+替代的包相同的工具/命令表面，因此已安装的 JS 包可以换成原生实现，而无需改动提示
+词或设置。
+
+| 内置能力 | Feature | 注册内容 |
+|---|---|---|
+| `subagent` | `subagent` | `subagent` 工具、foreman/plan 模式 |
+| `mode` | `subagent` | `/mode`、分道选择 |
+| `mcp` | `mcp` | MCP 客户端与 `mcp` 工具 |
+| `codemode` | `extensions` | `codemode` 沙箱工具 |
+| `context-mode` | `context-mode` | 十二个 `ctx_*` 工具、两个钩子 |
+| `tool-search` | `tool-search` | `tool_search` |
+| `tool-repair` | `tool-repair` | 无工具；修复 assistant 消息与请求 |
+| `todo` | `todo` | `todo` 工具、`/todos`、dock 组件 |
+| `memory` | `memory` | `memory` 工具、`/memory`、自动回忆 |
+| `phone` | `phone` | 手机中继客户端 |
+
+启用/禁用：`--only-builtin`（不加载 JS 扩展）、`--no-extensions`（JS 与内置都不
+加载），或设置 `disabledBuiltinExtensions: ["todo", …]`。默认构建全部启用；裁剪
+构建会报告“未编译”诊断，而不是静默缺失。内置能力是 `replaceable`：用户扩展注册
+同名工具或命令时，内置实现会让位。
+
+## `todo`
+
+基于会话记录的任务列表。一个 `todo` 工具，动作 `create`、`update`、`batch`、
+`list`、`get`、`delete`、`clear`。`batch` 按顺序原子应用 `create`/`update`/
+`delete`/`clear` 数组（上限 100），让模型一次请求里完成一个任务并开始下一个。
+`delete` 做墓碑，历史 `blockedBy` 边仍可解析；`clear` 重置 id 计数器。状态转换：
+`pending` ↔ `in_progress` → `completed` → `deleted`。
+
+状态持久化在会话记录本身：每次调用把完整变更后快照放进 `details`，重放取最后一条
+匹配的 `todo` 结果。压缩保留最新幸存快照；把全部结果都裁掉的切分会重置为空。
+交互式 `/todos` 覆盖层支持选择/展开/推进/删除，dock 组件显示截断摘要
+（`ctrl+shift+t` 切换单行计数）。限制：每会话 1,000 个任务、每任务 16 KiB
+metadata、每批 100 项。
+
+## `memory`
+
+把 cm-memory 引擎（`cm-memory` crate）内嵌为原生 Rust，不启动外部 `cm` 进程。
+一个 `memory` 工具，`action` 名称与 `cm` CLI 一致——`init`、`append`、`remember`、
+`recall`、`context`、`search`、`brief`、`pack`、`get`、`scan`、`status`、`frame`、
+`claim`、`release`、`finish`、`feedback`、`govern`、`audit`、`conflicts`、
+`similar`、`merge`、`forget`、`purge`、`explore`、`wiki`、`absorb`、
+`checkpoint`、`reindex`、`verify`、`doctor`、`import`、`export`、`skill`、
+`version`、`help`。`/memory` 接受与 `cm` CLI 相同的参数。
+
+存储策略（`settings.memory.store`）：
+
+| 值 | 路径 |
+|---|---|
+| `session`（默认） | `<session-dir>/cm`，同一 cwd 的所有会话共享 |
+| `workspace` | `<project-root>/cm`（团队共享；`cm` CLI 可读） |
+| `agentDir` | `<agent-dir>/memory/<fnv1a64(project-root)>/cm`（个人） |
+| `path` | 显式 `memory.path` 文件 |
+
+自动回忆（`memory.autoRecall`，默认开）：问题与长提示得到 `cm brief`（默认 600
+token / 3 条）；短编辑提示不注入；短续接提示只注入活动任务 frame。注入块会做 XML
+转义并标记为不可信。`memory.autoBrief`（默认关）把稳定 frame 摘要注入系统提示词。
+写入是显式的：除了写入后的检查点（`checkpointOnSettle`），不会自动写。
+
+## `context-mode`
+
+Think-in-code 执行加 FTS5 知识库。模型写 JavaScript/TypeScript，在内嵌 QuickJS
+沙箱运行；只有 stdout 进入会话记录。十二个工具：`ctx_execute_tool`、`ctx_execute`、
+`ctx_execute_file`、`ctx_batch_execute`、`ctx_batch`、`ctx_index`、`ctx_search`、
+`ctx_resume`、`ctx_fetch_and_index`、`ctx_stats`、`ctx_purge`、`ctx_doctor`。
+
+两个钩子，默认都开：
+
+- `tool_call` 阻止 `curl`/`wget`/`Invoke-WebRequest`，以及超过 64 KiB 的单文件
+  非图片 `cat`/`head`/`tail`/`read`，并提示改用 `ctx_fetch_and_index` /
+  `ctx_execute_file`。
+- `tool_result` 把超过 20 KiB 的最终文本结果按会话来源索引，供 `ctx_search` 回忆。
+
+保留按会话计算：2,000 条 journal / 32 MiB / 7 天，4,000 个 chunk / 64 MiB，
+项目级 fetch 缓存 256 条 / 64 MiB。`ctx_stats` 与 `ctx_doctor` 报告限制与当前
+会话用量。`PIR_CONTEXT_MODE_ROUTING=0` 关闭路由；
+`PIR_CONTEXT_MODE_INDEX_RESULTS=0` 关闭自动索引。
+
+## `tool-search`
+
+对“可调用但尚未激活”的工具（`codemode` 与 `deferred` 暴露）做 BM25 发现。一个
+`tool_search` 工具，参数 `query` 与可选 `limit`（默认 8）。匹配会写入会话活动集，
+因此同一次运行的下一请求即可调用。没有匹配是成功，返回空 `loaded` 列表，不是
+错误。工具默认启用，通常由 MCP 的 `deferred` 层自动激活。
+
+## `tool-repair`
+
+不注册工具、命令或参数。它在 assistant 工具调用被持久化并重发之前修复畸形调用：
+
+1. GLM token 泄漏剥离。
+2. Anchor-bleed 剥离。
+3. 语法泄漏恢复/剥离。
+4. 按真实工具 schema 做 live-schema 修复（改别名、数字字符串转换、删除未知字段）。
+5. Phantom `toolUse` 规范化。
+
+`before_provider_request` 处理器还会为 `anchorBleedModels` 中的模型剥离请求
+payload 里的 anchor-bleed 文本。无法修复的调用保留原始错误。调试日志：
+`PI_TOOL_REPAIR_DEBUG`（每次修复一行 stderr）。配置：
+`<agent-dir>/extensions/pi-tool-repair.json`。
+
+## `subagent`、`mode`、`mcp`、`codemode`、`phone`
+
+- **`subagent`** — `subagent` 工具，用于单个/链式/并行子会话；foreman 与 plan
+  模式的委派接缝。见 [`foreman.md`](foreman.md)。
+- **`mode`** — `/mode normal|plan|foreman|auto` 与首次提示分道。见
+  [`foreman.md`](foreman.md)。
+- **`mcp`** — MCP 服务客户端与工具暴露。见 [`mcp.md`](mcp.md)。
+- **`codemode`** — 沙箱 QuickJS 脚本，唯一桥是
+  `await executeTool(name, params)`。默认在 worker 进程运行
+  （`PIR_CODEMODE_WORKER=0` 用线程）；限制为 `PIR_CODEMODE_TIMEOUT_MS`、
+  `PIR_CODEMODE_MAX_OUTPUT_CHARS`、`PIR_CODEMODE_MAX_OUTPUT_ITEMS` 与
+  `codemode.sandboxMemoryMb`（默认 128 MiB）。见 [`extensions.md`](extensions.md)。
+- **`phone`** — 中央中继的原生客户端。见 [`remote.md`](remote.md#手机中继)。
+
+## 另见
+
+- [`settings.md`](settings.md) — `disabledBuiltinExtensions`、`memory`、
+  `codemode`、`extensionLimits`。
+- [`extensions.md`](extensions.md) — 编写或替换扩展。
+- [`archive/superseded/`](archive/superseded/) — 完整内部规范与上游偏差表。

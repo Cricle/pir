@@ -2068,6 +2068,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                 older_than_days
             };
             let report = store.clean(std::time::Duration::from_secs(days * 86_400), all);
+            let had_errors = !report.errors.is_empty();
             if json {
                 println!(
                     "{}",
@@ -2091,7 +2092,11 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                     println!("  warning: {error}");
                 }
             }
-            Ok(())
+            if had_errors {
+                Err(anyhow::anyhow!("one or more jobs could not be cleaned"))
+            } else {
+                Ok(())
+            }
         }
     }
 }

@@ -353,7 +353,7 @@ async fn edit_partial_allows_a_partial_read_with_a_warning() {
 }
 
 #[tokio::test]
-async fn edit_partial_keeps_write_and_stale_targets_strict() {
+async fn edit_partial_keeps_write_strict_and_warns_on_a_stale_edit() {
     let dir = TempDir::new("edit-partial-strict");
     dir.write("note.txt", "alpha\nbeta\n");
     let ctx = tool_context(
@@ -370,12 +370,28 @@ async fn edit_partial_keeps_write_and_stale_targets_strict() {
     assert!(!full.is_error, "read failed: {}", full.content);
     dir.write("note.txt", "alpha\nbeta\ngamma\n");
     let edit_result = edit(&ctx, "note.txt", "gamma", "GAMMA").await;
-    assert_refused_mentioning(&edit_result, "changed since it was last read");
-    assert_eq!(dir.read("note.txt"), "alpha\nbeta\ngamma\n");
+    assert!(
+        !edit_result.is_error,
+        "a stale edit should proceed with a warning: {}",
+        edit_result.content
+    );
+    assert!(edit_result.content.contains("Warning:"));
+    assert_eq!(dir.read("note.txt"), "alpha\nbeta\nGAMMA\n");
+
+    // The warning is a one-per-version nudge: the tool read this version
+    // while applying the edit, so the next edit is silent.
+    let second = edit(&ctx, "note.txt", "beta", "BETA").await;
+    assert!(!second.is_error, "second edit failed: {}", second.content);
+    assert!(
+        !second.content.contains("Warning:"),
+        "a later edit of the unchanged file must not warn again: {}",
+        second.content
+    );
+    assert_eq!(dir.read("note.txt"), "alpha\nBETA\nGAMMA\n");
 }
 
 #[tokio::test]
-async fn edit_partial_still_refuses_a_never_read_file() {
+async fn edit_partial_allows_a_never_read_file_with_a_warning() {
     let dir = TempDir::new("edit-partial-never-read");
     dir.write("note.txt", "alpha\nbeta\n");
     let ctx = tool_context(
@@ -384,8 +400,67 @@ async fn edit_partial_still_refuses_a_never_read_file() {
     );
 
     let result = edit(&ctx, "note.txt", "beta", "BETA").await;
-    assert_refused_mentioning(&result, "has not been read in this session");
-    assert_eq!(dir.read("note.txt"), "alpha\nbeta\n");
+    assert!(
+        !result.is_error,
+        "a never-read edit should proceed with a warning: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains("Warning:") && result.content.contains("without a prior read"),
+        "expected the never-read warning, got: {}",
+        result.content
+    );
+    assert_eq!(dir.read("note.txt"), "alpha\nBETA\n");
+
+    // The edit tool read the file to apply that mutation; a second edit of
+    // the same unchanged file must not warn again.
+    let second = edit(&ctx, "note.txt", "alpha", "ALPHA").await;
+    assert!(!second.is_error, "second edit failed: {}", second.content);
+    assert!(
+        !second.content.contains("Warning:"),
+        "the tool's own read must satisfy later edits: {}",
+        second.content
+    );
+
+    // ... but it must not satisfy `write`: the model still never saw the
+    // content, and a whole-file replacement has no oldText to match.
+    let write_result = write(&ctx, "note.txt", "replacement\n").await;
+    assert!(
+        write_result.is_error,
+        "write must stay strict after an edit the model never read: {}",
+        write_result.content
+    );
+    assert_eq!(dir.read("note.txt"), "ALPHA\nBETA\n");
+}
+
+/// A model may batch `read` and `edit` in one assistant message; the batch
+/// runs tools concurrently, so the edit can reach the gate before the read
+/// records its entry. The edit must still succeed — the exact oldText match
+/// is the safety check — instead of costing the model another turn.
+#[tokio::test]
+async fn edit_batched_with_a_read_of_the_same_file_still_succeeds() {
+    let dir = TempDir::new("edit-partial-batched");
+    dir.write("note.txt", "alpha\nbeta\n");
+    let ctx = tool_context(
+        dir.path(),
+        Arc::new(ReadLedger::new(ReadBeforeEditMode::EditPartial)),
+    );
+
+    let (read_result, edit_result) = tokio::join!(
+        read(&ctx, "note.txt", None, None),
+        edit(&ctx, "note.txt", "beta", "BETA"),
+    );
+    assert!(
+        !read_result.is_error,
+        "read failed: {}",
+        read_result.content
+    );
+    assert!(
+        !edit_result.is_error,
+        "a batched read must not race the edit into a refusal: {}",
+        edit_result.content
+    );
+    assert_eq!(dir.read("note.txt"), "alpha\nBETA\n");
 }
 
 #[tokio::test]

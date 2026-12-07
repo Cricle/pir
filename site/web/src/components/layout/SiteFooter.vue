@@ -70,7 +70,7 @@ const site = useSiteInfo()
               </LocalLink>
             </li>
             <li>
-              <LocalLink class="inline-flex min-h-9 items-center text-[var(--text-muted)] hover:text-[var(--text)]" to="/docs/verification-floor">
+              <LocalLink class="inline-flex min-h-9 items-center text-[var(--text-muted)] hover:text-[var(--text)]" to="/docs/foreman">
                 Verification floor
               </LocalLink>
             </li>
@@ -84,7 +84,7 @@ const site = useSiteInfo()
       </div>
     </div>
     <div class="shell flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] py-5 text-xs text-[var(--text-dim)]">
-      <span>© {{ year }} Earendil Works</span>
+      <span>© {{ year }} Cricle</span>
       <NButton text tag="a" href="https://github.com/Cricle/pir" target="_blank" rel="noreferrer">
         {{ t('actions.viewSource') }}
       </NButton>

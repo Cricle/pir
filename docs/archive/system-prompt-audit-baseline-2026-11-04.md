@@ -101,7 +101,7 @@ You help users by reading files, executing commands, editing code, and writing n
 
 **默认工具集（23 = 9 核心 + 14 内置，上游 4）同样是刻意偏差**，2026-11-14 由
 `.play/live-assist/x10-tool-loadout.md` 定案（Option B：保留装载，修正文档）；见
-[`FEATURES.md`](../FEATURES.md) § 3.1：`balanced` 扩展默认集（grep/find/ls/background_*
+[`FEATURES.md`](superseded/FEATURES.md) § 3.1：`balanced` 扩展默认集（grep/find/ls/background_*
 五个核心 + `ctx_*`/`todo`/`memory`/`subagent` 十四个默认启用的内置工具）是
 产品能力，`efficient` profile 或 `--tools read,bash,edit,write` 都可切回上游四工具集，
 `--no-extensions` 保留核心九工具，且注册表从不被选择过滤（F12）。之前的“9”只统计了

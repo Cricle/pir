@@ -4,16 +4,18 @@
  * Every claim here is checkable against this repository or against the
  * upstream checkout the port was audited against (pi v1.5.2, commit
  * b4afdddf44). Facts that cannot be sourced are not on this page — that is
- * why there is no "N× faster" headline anywhere: the model-token A/B matrix in
- * RESULTS.md came out *in upstream's favour* on several task classes, and
- * quoting it as a win would be a lie.
+ * why there is no "N× faster at coding" headline: the model-token A/B matrix
+ * in RESULTS.md came out *in upstream's favour* on several task classes, and
+ * quoting it as a win would be a lie. The one multiplier on the landing page
+ * is process overhead — session reopen and first-token latency — which is a
+ * separate, repeatable measurement and is labelled as such.
  *
  *   - --check absent upstream: packages/coding-agent/src/cli/args.ts
  *   - no foreman / lane / jobs / task subcommand upstream: same file, plus
  *     grep -r foreman packages/ returns nothing
  *   - Node >= 22.19.0: packages/coding-agent/package.json engines
  *   - binary sizes / packages / startup / request payload:
- *     docs/0.3.4-plan.md §1.3–1.4
+ *     docs/archive/0.3.4-plan.md §1.3–1.4
  *   - SDK embed sizes: docs/sdk.md §Packaging and size
  *   - 1000-round residency: docs/sdk.md (R56 arms)
  *   - session-listing RSS: CHANGELOG.md 0.0.2
@@ -130,8 +132,8 @@ export const compareRows: CompareRow[] = [
       zh: 'JSON Lines RPC',
     },
     pir: {
-      en: 'JSON Lines RPC, protocol v8',
-      zh: 'JSON Lines RPC，协议 v8',
+      en: 'JSON Lines RPC, protocol v{protocol}',
+      zh: 'JSON Lines RPC，协议 v{protocol}',
     },
     edge: false,
   },
@@ -187,7 +189,7 @@ export const charts: Chart[] = [
       { label: { en: 'plan — 21 turns', zh: 'plan — 21 轮' }, value: 484315, display: '484k tok' },
       { label: { en: 'foreman — 47 turns', zh: 'foreman — 47 轮' }, value: 724832, display: '725k tok' },
     ],
-    source: 'RESULTS.md via docs/0.3.4-plan.md §1.2 · N=1, debug, 2026-11-20',
+    source: 'RESULTS.md via docs/archive/0.3.4-plan.md §1.2 · N=1, debug, 2026-11-20',
     lowerIsBetter: true,
   },
   {
@@ -208,7 +210,7 @@ export const charts: Chart[] = [
       { label: { en: 'pir-minimal, zero features', zh: 'pir-minimal，零 feature' }, value: 13.7, display: '13.7 MiB' },
       { label: { en: 'pir, full (default)', zh: 'pir，full（默认）' }, value: 73.3, display: '73.3 MiB' },
     ],
-    source: 'docs/sdk.md (opt-level "s", fat LTO, stripped) · docs/0.3.4-plan.md §1.3',
+    source: 'docs/sdk.md (opt-level "s", fat LTO, stripped) · docs/archive/0.3.4-plan.md §1.3',
     lowerIsBetter: true,
   },
   {
@@ -245,7 +247,397 @@ export const charts: Chart[] = [
       { label: { en: 'small-task lane (4–6 tools)', zh: '小任务路线（4–6 个工具）' }, value: 9000, display: '≈9,000 B', emphasis: true },
       { label: { en: 'full default (12 tools)', zh: 'full 默认（12 个工具）' }, value: 20381, display: '20,381 B' },
     ],
-    source: 'docs/0.3.4-plan.md §1.3–1.4',
+    source: 'docs/archive/0.3.4-plan.md §1.3–1.4',
     lowerIsBetter: true,
   },
 ]
+
+/**
+ * The landing-page "pi vs pir" strip.
+ *
+ * Deliberately narrower than `compareRows`: six rows a reader can scan in one
+ * pass, each with a short noun phrase on both sides. The full matrix stays on
+ * Features; this is the pitch.
+ */
+export interface VersusRow {
+  dimension: Localized
+  upstream: Localized
+  pir: Localized
+  /** True when upstream has no such surface at all. */
+  absent?: boolean
+}
+
+export const versusRows: VersusRow[] = [
+  {
+    dimension: { en: 'Runtime', zh: '运行时' },
+    upstream: { en: 'Node.js ≥ 22.19.0 + npm tree', zh: 'Node.js ≥ 22.19.0 加 npm 依赖树' },
+    pir: { en: 'One native binary — no V8 in the process', zh: '单个原生二进制，进程里没有 V8' },
+  },
+  {
+    dimension: { en: 'Install', zh: '安装' },
+    upstream: { en: 'npm install + bin shim', zh: 'npm install 加 bin shim' },
+    pir: { en: 'One script or one archive', zh: '一条脚本或一个压缩包' },
+  },
+  {
+    dimension: { en: '“Done” means', zh: '「做完了」意味着' },
+    upstream: { en: 'The model says so', zh: '模型说做完了' },
+    pir: { en: '--check exited 0 after the last edit, else 3', zh: '--check 在最后一次修改后以 0 退出，否则 3' },
+  },
+  {
+    dimension: { en: 'Long tasks', zh: '长任务' },
+    upstream: { en: 'Library only — no ordered-phase CLI', zh: '只有库，没有按阶段编排的 CLI' },
+    pir: { en: 'pir task: phases, budget, checks, resumable', zh: 'pir task：阶段、预算、检查、可恢复' },
+  },
+  {
+    dimension: { en: 'Detached runs', zh: '脱离式运行' },
+    upstream: { en: 'Not available', zh: '不存在' },
+    pir: { en: 'jobs and foreman survive the agent exiting', zh: 'jobs 与 foreman 在智能体退出后继续运行' },
+    absent: true,
+  },
+  {
+    dimension: { en: 'Review gate', zh: '审查门禁' },
+    upstream: { en: 'Not available', zh: '不存在' },
+    pir: { en: 'An independent reviewer returns PASS/FAIL', zh: '独立 reviewer 给出 PASS/FAIL' },
+    absent: true,
+  },
+]
+
+export interface VersusStat {
+  value: string
+  label: Localized
+}
+
+export const versusStats: VersusStat[] = [
+  { value: '0', label: { en: 'V8 processes in the runtime', zh: '运行时里的 V8 进程' } },
+  { value: '1', label: { en: 'binary to install', zh: '个二进制要安装' } },
+  { value: '3', label: { en: 'exit code for an unverified run', zh: '未验证运行的退出码' } },
+]
+
+export const versusCopy = {
+  eyebrow: { en: 'pi vs pir', zh: 'pi 与 pir' },
+  title: {
+    en: 'Same agent. No Node. A different definition of done.',
+    zh: '同一个智能体，不要 Node，也不接受口头完成。',
+  },
+  lead: {
+    en: 'pir tracks pi commit for commit and keeps its sessions, protocol and extension model. What changes is the runtime, and what decides a run is finished.',
+    zh: 'pir 逐提交跟随 pi，并保留它的会话、协议与扩展模型。改变的是运行时，以及「一次运行算不算完成」的判定。',
+  },
+  upstream: { en: 'pi / upstream', zh: 'pi / 上游' },
+  ours: { en: 'pir', zh: 'pir' },
+  absent: { en: 'not present upstream', zh: '上游不存在' },
+  cta: { en: 'See the full comparison', zh: '查看完整对比' },
+  costNote: {
+    en: 'The same task in three lanes costs 273k / 484k / 725k tokens — a 3–5× spread. Lane choice is a measured function, not a guess.',
+    zh: '同一个任务在三条路线上的成本是 273k / 484k / 725k token——3–5 倍差距。选路线是一个被测过的函数，不是猜的。',
+  },
+}
+
+/**
+ * The inherited ecosystem.
+ *
+ * The landing page says what changed; this says what deliberately did not.
+ * The claim is structural, not aspirational: extensions are modules against
+ * the same `pi` API, discovered from the same paths, packaged with the same
+ * `package.json` "pi" manifest — so a pi extension or npm package is installed
+ * with `pir install` and loads without a port. The Node surface those modules
+ * touch is implemented in Rust behind QuickJS; the landing page does not need
+ * the shim matrix, only the fact that no Node process exists.
+ */
+export const ecosystem = {
+  eyebrow: { en: 'Inherited, not ported', zh: '继承，不是移植' },
+  title: {
+    en: 'The plugin ecosystem is inherited, not rewritten.',
+    zh: '插件生态是继承的，不是重写的。',
+  },
+  lead: {
+    en: 'An extension is a JS/TS module written against the same `pi` API, discovered from the same directories, and packaged with the same `package.json` manifest. There is no pir-specific plugin format and no porting step.',
+    zh: '扩展就是针对同一套 pi API 写的 JS/TS 模块：从同样的目录发现，用同一份 package.json 清单打包。没有 pir 专属的插件格式，也没有移植步骤。',
+  },
+  items: [
+    {
+      k: 'API',
+      v: {
+        en: 'registerTool, registerCommand, hooks, ctx — same names and shapes',
+        zh: 'registerTool、registerCommand、hooks、ctx——名字与形状都一样',
+      },
+    },
+    {
+      k: 'Packages',
+      v: {
+        en: 'package.json “pi” manifest; npm, git or local sources',
+        zh: 'package.json 的 pi 清单；npm、git 或本地来源',
+      },
+    },
+    {
+      k: 'Discovery',
+      v: {
+        en: '.pi/extensions, the agent dir, installed packages',
+        zh: '.pi/extensions、智能体目录、已安装的包',
+      },
+    },
+  ],
+  note: {
+    en: 'Extensions run on an embedded QuickJS runtime, with the Node built-ins they use — fs, path, child_process, zlib, sqlite — implemented in Rust. No Node, no npm at runtime.',
+    zh: '扩展跑在内嵌 QuickJS 上，它们用到的 Node 内置模块——fs、path、child_process、zlib、sqlite——由 Rust 实现。运行时不需要 Node，也不需要 npm。',
+  },
+  href: '/docs/extensions',
+  cta: { en: 'Read the extension API', zh: '扩展 API' },
+}
+
+/**
+ * The task-cost A/B matrix (2026-11-17, N=3 per task).
+ *
+ * This is the measurement the landing page deliberately does not headline,
+ * because it does not favour pir: both arms completed 30/30, and upstream used
+ * fewer tokens, turns, tools and wall-clock time in total. It is on the site
+ * anyway — a benchmark page that hides the unflattering run is not evidence.
+ * The one class pir won on tokens is long tasks, and it lost on wall time
+ * there; the verdict copy says exactly that.
+ */
+export interface AbArm {
+  tokens: number
+  turns: number
+  tools: number
+  seconds: number
+}
+
+export interface AbRow {
+  id: string
+  label: Localized
+  /** Completed runs out of attempted runs, e.g. 6/6. */
+  runs: string
+  pir: AbArm
+  pi: AbArm
+  /** Emphasize the all-tasks total row. */
+  total?: boolean
+}
+
+export interface AbMatrixData {
+  eyebrow: Localized
+  title: Localized
+  lead: Localized
+  columns: {
+    taskClass: Localized
+    runs: Localized
+    tokens: Localized
+    time: Localized
+  }
+  rows: AbRow[]
+  verdictLabel: Localized
+  verdict: Localized
+  qualityLabel: Localized
+  quality: Localized
+  limit: Localized
+  source: Localized
+}
+
+export const abMatrix: AbMatrixData = {
+  eyebrow: { en: 'A/B · the same 30 tasks', zh: 'A/B · 同样 30 个任务' },
+  title: {
+    en: 'Both agents, the same 30 tasks, one matrix.',
+    zh: '两个智能体，同样 30 个任务，一张矩阵。',
+  },
+  lead: {
+    en: 'Four task classes, three repetitions each, one model and gateway, isolated agent dirs. Both arms completed every run — the difference is what it cost.',
+    zh: '四类任务、每类三次重复、同一模型与网关、隔离的 agent 目录。两臂都完成了每一次运行——差别在成本。',
+  },
+  columns: {
+    taskClass: { en: 'task class', zh: '任务类别' },
+    runs: { en: 'runs', zh: '通过' },
+    tokens: { en: 'tokens', zh: 'token' },
+    time: { en: 'wall time', zh: '墙钟时间' },
+  },
+  rows: [
+    {
+      id: 'short',
+      label: { en: 'Short tasks', zh: '短任务' },
+      runs: '6/6',
+      pir: { tokens: 87200, turns: 33, tools: 35, seconds: 77.7 },
+      pi: { tokens: 62625, turns: 27, tools: 26, seconds: 59.8 },
+    },
+    {
+      id: 'long',
+      label: { en: 'Long tasks', zh: '长任务' },
+      runs: '6/6',
+      pir: { tokens: 880827, turns: 72, tools: 93, seconds: 573.4 },
+      pi: { tokens: 1214427, turns: 65, tools: 89, seconds: 446.3 },
+    },
+    {
+      id: 'qa',
+      label: { en: 'QA', zh: 'QA' },
+      runs: '9/9',
+      pir: { tokens: 2696004, turns: 118, tools: 175, seconds: 553.2 },
+      pi: { tokens: 1741543, turns: 104, tools: 162, seconds: 475.0 },
+    },
+    {
+      id: 'real',
+      label: { en: 'Real projects', zh: '真实项目' },
+      runs: '9/9',
+      pir: { tokens: 528869, turns: 66, tools: 71, seconds: 206.0 },
+      pi: { tokens: 393543, turns: 57, tools: 68, seconds: 191.3 },
+    },
+    {
+      id: 'total',
+      label: { en: 'All 30', zh: '合计 30' },
+      runs: '30/30',
+      pir: { tokens: 4192900, turns: 289, tools: 374, seconds: 1410.3 },
+      pi: { tokens: 3412138, turns: 253, tools: 345, seconds: 1172.4 },
+      total: true,
+    },
+  ] satisfies AbRow[],
+  verdictLabel: { en: 'Cost.', zh: '成本.' },
+  verdict: {
+    en: 'Relative to pir’s total, upstream used 19% fewer tokens and 17% less wall time — and fewer turns (253 vs 289 across all 60 runs) and tools (345 vs 374). Relative to pi, pir spent 23% more tokens and 20% more wall time. The one class where pir spent fewer tokens was long tasks — 881k against 1.21M — but it took 29% longer there.',
+    zh: '以上游相对 pir 的总量计算，上游少用 19% 的 token、少花 17% 的墙钟时间，轮次（253 对 289，60 次运行合计）与工具调用（345 对 374）也更少。换算成 pi 的基准，pir 多用 23% token、多花 20% 墙钟时间。pir 唯一在 token 上更省的一类是长任务——881k 对 1.21M——但耗时多 29%。',
+  },
+  qualityLabel: { en: 'Quality.', zh: '质量。' },
+  quality: {
+    en: 'Both arms passed 30/30; every coding fixture verified with exit 0 and no test files were modified. QA citations were slightly more accurate for pir: 10.6% invalid (37/349) versus 13.0% (51/391).',
+    zh: '两臂都是 30/30；每个编码 fixture 都以退出码 0 通过验证，未修改测试文件。QA 引用准确率 pir 略高：无效 10.6%（37/349），pi 为 13.0%（51/391）。',
+  },
+  limit: {
+    en: 'N=3 per task, one model and gateway. Task-level direction flips between runs — an earlier N=1 run had pir ahead — so this is not a general performance claim, only what these 30 tasks cost on this date.',
+    zh: '每个任务 N=3，单一模型与网关。任务级方向会在不同运行间翻转——更早的一次 N=1 运行里 pir 反而领先——所以这不是普遍性能结论，只是这 30 个任务在当天的成本。',
+  },
+  source: {
+    en: 'RESULTS.md · 2026-11-17 four-class matrix · N=3 · tinygate / deepseek-v4.1-flash',
+    zh: 'RESULTS.md · 2026-11-17 四类任务矩阵 · N=3 · tinygate / deepseek-v4.1-flash',
+  },
+}
+
+/**
+ * The recent single-run A/Bs, for contrast with the N=3 matrix above.
+ *
+ * Same task, same two arms, one run each. The direction flips: the 2026-11-20
+ * provider-2 run put pir normal at 38% of pi's tokens, and the next three runs
+ * put pi ahead. That spread is exactly why the matrix — not the newest row —
+ * is the headline.
+ */
+export interface AbRecentArm {
+  tokens: number
+  turns: number
+  seconds: number
+}
+
+export interface AbRecentRow {
+  id: string
+  date: string
+  context: Localized
+  pir: AbRecentArm
+  pi: AbRecentArm
+}
+
+export const abRecent = {
+  title: { en: 'The newest single runs disagree', zh: '最新的单次运行并不一致' },
+  lead: {
+    en: 'Same task, same two arms, one run each. The 2026-11-20 provider-2 run put pir normal at 38% of pi’s tokens; the next three runs went the other way. That is the variance the N=3 matrix above averages out. Each cell is tokens / turns / wall time.',
+    zh: '同一任务、同样两臂，每次只跑一遍。2026-11-20 的 provider-2 那一轮里，pir normal 的 token 只有 pi 的 38%；随后三轮又翻向另一边。这就是上面的 N=3 矩阵在平均掉的方差。每格依次是 token / 轮次 / 墙钟时间。',
+  },
+  columns: {
+    run: { en: 'run', zh: '运行' },
+    pir: { en: 'pir normal', zh: 'pir normal' },
+    pi: { en: 'pi', zh: 'pi' },
+    winner: { en: 'lower tok', zh: 'token 更低' },
+  },
+  rows: [
+    {
+      id: 'provider2',
+      date: '2026-11-20',
+      context: { en: 'provider-2', zh: 'provider-2' },
+      pir: { tokens: 1602721, turns: 17, seconds: 635 },
+      pi: { tokens: 4177643, turns: 67, seconds: 1162 },
+    },
+    {
+      id: 'tinygate',
+      date: '2026-11-20',
+      context: { en: 'tinygate', zh: 'tinygate' },
+      pir: { tokens: 472076, turns: 19, seconds: 511 },
+      pi: { tokens: 139389, turns: 10, seconds: 211 },
+    },
+    {
+      id: 'gatefix',
+      date: '2026-11-21',
+      context: { en: 'gate fix', zh: '门禁修复' },
+      pir: { tokens: 418733, turns: 15, seconds: 356 },
+      pi: { tokens: 251933, turns: 12, seconds: 183 },
+    },
+    {
+      id: 'planrun',
+      date: '2026-11-21',
+      context: { en: 'plan runtime', zh: 'plan 运行时验证' },
+      pir: { tokens: 452144, turns: 16, seconds: 611 },
+      pi: { tokens: 242571, turns: 14, seconds: 240 },
+    },
+  ] satisfies AbRecentRow[],
+  source: {
+    en: 'RESULTS.md · 2026-11-20/21 single-run A/Bs · normal lane vs pi · N=1',
+    zh: 'RESULTS.md · 2026-11-20/21 单次运行 A/B · normal 路线对 pi · N=1',
+  },
+}
+
+/**
+ * Process overhead, measured against upstream pi.
+ *
+ * This is deliberately not the task-cost matrix: on the 30-task coding A/B,
+ * pir spent more tokens and wall time than pi. What is consistently cheaper is
+ * the cost of getting a session ready and getting the first token out — spawn,
+ * parse the transcript, build the request. Those are the numbers below, from
+ * the 2026-11 endurance and streaming lanes; the scope note says so on the
+ * page so the two results are never conflated.
+ */
+export interface PerfRow {
+  size: Localized
+  pi: number
+  pir: number
+}
+
+export const perfCompare = {
+  eyebrow: { en: 'Measured · process overhead', zh: '实测 · 进程开销' },
+  title: {
+    en: 'The runtime is the difference you feel first.',
+    zh: '运行时是第一个能感觉到的差别。',
+  },
+  lead: {
+    en: 'Reopening a session — spawn to the first model request — on the same machine, against the same session files. Median of three runs.',
+    zh: '同一台机器、同一批会话文件，从启动进程到发出第一个模型请求的重开耗时。三次运行的中位数。',
+  },
+  piLabel: { en: 'pi / Node', zh: 'pi / Node' },
+  pirLabel: { en: 'pir / native', zh: 'pir / 原生' },
+  axis: { en: 'session size', zh: '会话大小' },
+  rows: [
+    { size: { en: '26 KB', zh: '26 KB' }, pi: 910, pir: 152 },
+    { size: { en: '118 KB', zh: '118 KB' }, pi: 910, pir: 152 },
+    { size: { en: '578 KB', zh: '578 KB' }, pi: 899, pir: 199 },
+    { size: { en: '2.31 MB', zh: '2.31 MB' }, pi: 925, pir: 345 },
+  ] satisfies PerfRow[],
+  stats: [
+    {
+      value: '2.7–6.0×',
+      label: {
+        en: 'faster session reopen — 345 ms vs 925 ms at 2.31 MB',
+        zh: '会话重开更快——2.31 MB 时 345 ms 对 925 ms',
+      },
+    },
+    {
+      value: '≈ ½',
+      label: {
+        en: 'peak RSS while open — 57–63 MB vs 121–140 MB',
+        zh: '打开时峰值 RSS——57–63 MB 对 121–140 MB',
+      },
+    },
+    {
+      value: '6–8×',
+      label: {
+        en: 'lower first-token overhead — 110–210 ms vs 880–1320 ms',
+        zh: '更低的首字开销——110–210 ms 对 880–1320 ms',
+      },
+    },
+  ],
+  scope: {
+    en: 'Scope: process and streaming overhead, not model cost. On the 30-task coding matrix pir spent 23% more tokens and 20% more wall time than pi in total — that matrix is on Features in full. These numbers come from the 2026-11 endurance and streaming lanes.',
+    zh: '范围：进程与流式开销，不是模型成本。在 30 项编码任务矩阵里，pir 总计多用 23% 的 token、多花 20% 的墙钟时间——完整矩阵在 Features 页。上面的数字来自 2026-11 的耐久与流式实测。',
+  },
+  source: 'RESULTS.md · docs/archive/results-history-2026-11.md · lane-ab-endurance / lane-ab-streamux · 3-run median for reopen · 2026-11',
+  cta: { en: 'See task-cost measurements', zh: '查看任务成本实测' },
+}

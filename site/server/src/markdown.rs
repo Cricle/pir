@@ -305,8 +305,15 @@ fn summarise(paragraph: &str) -> String {
     if flat.is_empty() {
         return String::new();
     }
-    let sentence = match flat.find(". ") {
-        Some(at) => flat.get(..at + 1).unwrap_or(&flat).to_owned(),
+    // ASCII sentences end with ". "; CJK ones end with a full stop that is not
+    // followed by a space. Both are boundaries for a one-sentence blurb.
+    let ascii = flat.find(". ").map(|at| at + 1);
+    let cjk = ["。", "！", "？"]
+        .into_iter()
+        .filter_map(|marker| flat.find(marker).map(|at| at + marker.len()))
+        .min();
+    let sentence = match ascii.into_iter().chain(cjk).min() {
+        Some(end) => flat.get(..end).unwrap_or(&flat).to_owned(),
         None => flat,
     };
     if sentence.chars().count() <= MAX {
@@ -316,5 +323,30 @@ fn summarise(paragraph: &str) -> String {
     match head.rfind(' ') {
         Some(at) => format!("{}…", head.get(..at).unwrap_or(&head).trim_end()),
         None => format!("{head}…"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarise;
+
+    #[test]
+    fn cuts_at_an_ascii_sentence_boundary() {
+        assert_eq!(
+            summarise("First sentence. Second sentence."),
+            "First sentence."
+        );
+    }
+
+    #[test]
+    fn cuts_at_a_cjk_sentence_boundary() {
+        assert_eq!(summarise("第一句。第二句还在继续。"), "第一句。");
+    }
+
+    #[test]
+    fn caps_a_sentence_with_no_boundary() {
+        let summary = summarise(&"word ".repeat(80));
+        assert!(summary.ends_with('…'), "{summary}");
+        assert!(summary.chars().count() <= 201, "{summary}");
     }
 }

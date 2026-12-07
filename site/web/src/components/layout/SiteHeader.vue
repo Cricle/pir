@@ -83,7 +83,7 @@ function go(to: string): void {
         </svg>
         <span class="flex items-baseline gap-2">
           <span class="font-mono text-[0.95rem] font-semibold tracking-tight">pir</span>
-          <span class="hidden text-xs text-[var(--text-dim)] sm:inline">Pi in Rust</span>
+          <span class="hidden text-xs text-[var(--text-dim)] sm:inline">{{ t('site.tagline') }}</span>
         </span>
       </RouterLink>
 

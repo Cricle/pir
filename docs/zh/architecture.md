@@ -192,6 +192,56 @@ reducer 消费 `pir_core::sdk::SdkEvent` 并发出 JSON 安全的状态快照，
 - `pir-sdk` 拥有面向用户的 feature 名称并转发它们；对消费者而言没有任何 feature
   改变含义。
 
+## Features
+
+`default = ["full"]`。agent 循环及其直接管线始终编译；其余表面都是 cargo
+feature。关闭 feature 的构建必须可用：命令缺失或返回文档化的 off-error
+（``this build was built without the `X` feature``），绝不 panic 或静默无效。
+`pir grep|sed` 的原生回退是唯一有意的静默替换。
+
+| Feature | 门控内容 |
+|---|---|
+| `cli` | clap argv；二进制最低要求；隐含 `print`/`rpc`/`export-html`，但不隐含 `tools` |
+| `tui` | 终端 UI：事件循环、编辑器、渲染器、剪贴板、主题 |
+| `session` | JSONL 持久化、尾页读取、发现 |
+| `skills` | 技能发现/加载 |
+| `extensions` | QuickJS、JS/TS + SWC、`node:*`、codemode、钩子/组件 |
+| `context-mode` | `ctx_*` Code Mode + FTS5/BM25（隐含 `extensions`） |
+| `mcp` / `mcp-sd` | MCP 客户端 + 内置能力 / `pir mcp-sd` stdio 服务 |
+| `server` / `client` | 内置服务端 / 远程客户端 |
+| `subagent` | 原生 `subagent` 内置能力 + `/subagents` 覆盖层；`mode` 是它的别名，增加 `/mode`、审批、worktree、脱离式 foreman |
+| `todo`、`memory`、`tool-search`、`tool-repair`、`phone` | 对应内置能力 |
+| `jobs` | `pir jobs` + 脱离式 supervisor；由 `cli` 隐含 |
+| `checkpoint-cli` | `pir checkpoint` argv 表面；由 `cli` 隐含 |
+| `provider-openai`、`provider-anthropic`、`provider-google`、`provider-bedrock`、`provider-mistral` | 对应线适配器；纯 OpenAI 兼容 chat 适配器是核心 |
+| `catalog` | 内嵌 provider 目录；由 `sdk` 隐含 |
+| `tools` | 七个 `tool-*` 叶子（`read`、`bash`、`powershell`、`edit`、`write`、`ls`、`background`） |
+| `grep-find` | 进程内 ripgrep `grep`/`find`；独立叶子，不由 `tools` 隐含 |
+| `image-tools` / `image-protocol` | `read` 内联图片 / TUI 半块预览 |
+| `sdk` | `pir::sdk` facade |
+| `full` | 以上全部 |
+
+**默认工具装载。** 没有 `--tools` / `defaultTools` 的 full 构建声明 12 个工具：
+核心九个（`bg_abort`、`bg_status`、`bash`、`edit`、`find`、`grep`、`ls`、`read`、
+`write`；`powershell` 注册但不激活）加默认启用的内置工具 `todo`、`subagent`、
+`submit_plan`。上游 pi 声明四个（`read`、`bash`、`edit`、`write`）；pir 先列这
+四个，再列其余。`--no-extensions` 留下核心九个。`--perf-profile efficient`
+是选择上游四个的显式路径；显式 `--tools` 优先。
+
+**精简 profile：**
+
+| Profile | Feature 集 |
+|---|---|
+| `full` | `default = ["full"]` |
+| `minimal` | `--no-default-features`；构建 `pir-minimal`（一个 OpenAI 兼容 provider、`read_file`、内存会话） |
+| `no-js` | `cli,tui,env,env-daemon,server,client,subagent,tool-repair,tool-search,todo,memory,context-mode,phone,provider-*,tools,grep-find,image-tools,session,skills` |
+| `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
+| `sdk-headless` | 裸核心 + 所需 `provider-*` / `sdk` |
+
+**验证。** `bash scripts/feature_matrix.sh` 断言 125 次 cargo 调用：89 个根包行与
+36 个支持 crate 行。除 `default`/`full` 外，每个可选 feature 都有自己的
+`cargo check --lib --no-default-features --features <f>` 行。
+
 ## 测试与脚本路径
 
 过去遍历 `src/` 的闸门现在知道新的根：

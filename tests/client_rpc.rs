@@ -122,7 +122,7 @@ async fn jsonl_client_round_trips_commands_events_and_close() {
     let server = RpcServer::new(temp.0.clone(), idle_factory());
     let (client_end, server_end) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server_end);
-    tokio::spawn(async move {
+    let server_task = tokio::spawn(async move {
         let _ = server.serve(server_read, server_write).await;
     });
     let (client_read, client_write) = tokio::io::split(client_end);
@@ -218,6 +218,10 @@ async fn jsonl_client_round_trips_commands_events_and_close() {
     }
     // close is idempotent.
     client.close().await.expect("second close");
+    // Join the server as well: a spawned `serve` task that outlives the test
+    // body is not awaited by libtest and can hold the process past nextest's
+    // bound under load (see `jsonl_client_correlates_concurrent_requests`).
+    server_task.await.expect("server task joins");
 }
 
 /// R1-L2-005: a subscriber that falls behind the 1024-entry ring must observe
@@ -1133,7 +1137,7 @@ async fn jsonl_client_correlates_concurrent_requests() {
     let server = RpcServer::new(temp.0.clone(), idle_factory());
     let (client_end, server_end) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server_end);
-    tokio::spawn(async move {
+    let server_task = tokio::spawn(async move {
         let _ = server.serve(server_read, server_write).await;
     });
     let (client_read, client_write) = tokio::io::split(client_end);
@@ -1155,6 +1159,13 @@ async fn jsonl_client_correlates_concurrent_requests() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 8);
     client.close().await.expect("close");
+    // Closing the client drops its halves of the duplex, so the server's read
+    // loop sees EOF and `serve` returns. Awaiting it here keeps the task from
+    // being the last thing alive when the test function returns: a spawned
+    // task that outlives the body is not joined by libtest, and under load it
+    // was observed to keep the process (and its writer thread) alive past the
+    // 120 s nextest bound even though the test itself had printed `ok`.
+    server_task.await.expect("server task joins");
 }
 
 /// The command bodies match upstream `rpc-client.ts`: steering/follow-up

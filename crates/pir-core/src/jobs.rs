@@ -528,7 +528,11 @@ impl JobStore {
                 if !path.is_dir() {
                     return None;
                 }
-                read_meta(&path)
+                // Reconcile each record through the same path as `status` so
+                // a crashed supervisor cannot remain visible as Starting or
+                // Running forever in `jobs list`.
+                let id = entry.file_name().to_str()?.to_owned();
+                self.status(&id)
             })
             .collect();
         jobs.sort_by_key(|job| std::cmp::Reverse(job.created_at_ms));

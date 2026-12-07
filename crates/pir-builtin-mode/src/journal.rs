@@ -799,7 +799,7 @@ pub fn decide_approval_for_session(
     } else {
         Vec::new()
     };
-    if approved || !approved_worker_ids.is_empty() {
+    if !approved || !approved_worker_ids.is_empty() {
         // A deny clears ALL outstanding allowances (a stale approval must not
         // survive a later deny), matching the live plugin's decide_approval.
         if !approved {

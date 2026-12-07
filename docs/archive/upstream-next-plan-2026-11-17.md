@@ -2,14 +2,14 @@
 
 Scope: what remains from the 2026-11-15 v1.5.2 audit after the 2026-11-16
 batches and the 2026-11-17 TUI work. Per-commit evidence lives in
-[`upstream-drift-status.md`](../upstream-drift-status.md) and `CHANGELOG.md`;
+[`upstream-drift-status.md`](upstream-drift-status.md) and `CHANGELOG.md`;
 this page is only the remaining plan.
 
 ## Landed since the audit
 
 The 2026-11-16 passes closed the compatibility/wire, tools/runtime, and TUI
 batches from the v1.5.2 audit; the per-item record is in `CHANGELOG.md` and
-[`upstream-drift-status.md`](../upstream-drift-status.md). Two later landings are
+[`upstream-drift-status.md`](upstream-drift-status.md). Two later landings are
 the current baseline:
 
 - **#11630 host-resolved keybinding hints**: the TUI pushes `keyText`/

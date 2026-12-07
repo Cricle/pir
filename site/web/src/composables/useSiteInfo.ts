@@ -42,10 +42,12 @@ export type SiteFacts = {
   version: string
   protocol_version: number
   catalog: { providers: number; models: number }
+  oauth_providers: number
 }
 
 /**
- * Fill `{providers}` / `{models}` / `{version}` / `{protocol}` in a string.
+ * Fill `{providers}` / `{models}` / `{oauth}` / `{version}` / `{protocol}` in a
+ * string.
  *
  * Data modules keep their copy as plain strings so the bilingual catalogs stay
  * declarative; the repository-dependent numbers are substituted here, at render
@@ -55,6 +57,7 @@ export function fillSiteFacts(text: string, info: SiteFacts): string {
   return text
     .replaceAll('{providers}', String(info.catalog.providers))
     .replaceAll('{models}', info.catalog.models.toLocaleString('en-US'))
+    .replaceAll('{oauth}', String(info.oauth_providers))
     .replaceAll('{version}', info.version)
     .replaceAll('{protocol}', String(info.protocol_version))
 }

@@ -3,14 +3,15 @@
 `pir` reads settings from three scopes, later winning:
 
 1. user — `~/.pi/agent/settings.json`
-2. project — `<cwd>/.pi/settings.json` (trust-gated; see [security.md](security.md))
+2. project — `<cwd>/.pi/settings.json` (trust-gated; see
+   [remote.md](remote.md#project-trust))
 3. local project — the same file with `-l`/`--local` writes
 
 The authoritative shape is [`schemas/settings.schema.json`](../schemas/settings.schema.json)
-(67 top-level keys, validated with `deny_unknown_fields` where noted). This page
-groups them by purpose; the schema's `description` fields carry the exact
-semantics. Unknown keys are preserved, not rejected, except inside MCP server
-config.
+(67 top-level keys besides `$schema`, validated with `deny_unknown_fields` where
+noted). This page groups them by purpose; the schema's `description` fields
+carry the exact semantics. Unknown keys are preserved, not rejected, except
+inside MCP server config.
 
 ## Models and thinking
 
@@ -30,7 +31,7 @@ config.
 |---|---|
 | `tools` | Per-tool execution settings. `commandTimeoutMs` (default 120000; `0` restores upstream's no-default timeout), `broadSearchGuard` (default true) |
 | `defaultTools` | Default tool selection (same as `--tools`) |
-| `performance` | `profile: "balanced" \| "efficient"` and its overrides ([performance-profiles.md](performance-profiles.md)) |
+| `performance` | `profile: "balanced" \| "efficient"` and its overrides ([settings.md](#performance-profiles)) |
 | `npmCommand` | argv form used for npm lookup/install |
 | `doubleEscapeAction` | What a double Escape does |
 
@@ -74,7 +75,7 @@ config.
 | `theme` | Theme name or path |
 | `tuiMode` | Fullscreen vs inline |
 | `fullscreenExitOutput`, `fullscreenScrollbar`, `fullscreenCopyOnSelect`, `fullscreenWheelScrollLines` | Fullscreen behavior |
-| `keybindings` | Keybinding overrides ([keybindings.md](keybindings.md)) |
+| `keybindings` | Keybinding overrides ([tui.md](tui.md#keybindings)) |
 | `terminal` | Terminal capability overrides |
 | `images` | Inline-image limits and resize |
 | `markdown` | Markdown rendering options |
@@ -96,9 +97,64 @@ config.
 
 | Key | Purpose |
 |---|---|
-| `memory` | `memory` builtin store policy ([memory-builtin.md](memory-builtin.md)) |
-| `codemode` | `codemode` sandbox limits ([codemode.md](codemode.md)) |
+| `memory` | `memory` builtin store policy ([builtins.md](builtins.md#memory)) |
+| `codemode` | `codemode` sandbox limits ([extensions.md](extensions.md#code-mode)) |
 | `treeFilterMode` | `/tree` filtering |
+
+## Performance profiles
+
+`performance.profile` selects `balanced` (the default) or `efficient`.
+`efficient` is intended for cost/latency-sensitive unattended runs. It selects
+these defaults (each field can be overridden):
+
+| Setting | Efficient default |
+|---|---:|
+| `toolResultMaxBytes` | 24 KiB |
+| `read`/`bash` output cap | 1,000 lines / 24 KiB |
+| `softTurnBudget` | 24 turns |
+| `hardTurnBudget` | 48 turns |
+| `maxTotalTokens` | 250,000 |
+| `subagentMaxTurns` | 100 |
+| `subagentMaxTotalTokens` | 100,000 |
+| `contextFilesMaxBytes` | 64 KiB |
+| bash command timeout | 30 s |
+| broad-search guard | on in every profile |
+
+Three ways to select it, in increasing scope:
+
+| Where | How | Reaches output caps? |
+|---|---|---|
+| Per invocation | `pir --perf-profile efficient …` | yes |
+| Per process | `PIR_PERF_PROFILE=efficient pir …` | yes |
+| Per project | `"performance": {"profile": "efficient"}` | **no** |
+
+The settings-file form selects the turn, token and context budgets but not the
+tool-output caps, because those are applied by the CLI layer before a settings
+file is resolved. Set `PIR_TOOL_OUTPUT_MAX_*` if a settings-file profile must
+also shrink tool output.
+
+`efficient`'s implicit tool selection is the upstream core four (`read`,
+`bash`, `edit`, `write`); every other registered tool remains reachable through
+`--tools`, `tool_search`, MCP, or nested calls. `tools.broadSearchGuard`
+(default `true`) rejects whole-filesystem searches; set it to `false` only when
+a workflow intentionally needs them.
+
+`PIR_READ_BEFORE_EDIT` controls the read gate in both profiles:
+
+| Value | Behavior |
+|---|---|
+| `off` | no check |
+| `warn` | proceed with a warning |
+| `edit-partial` *(default)* | partial/stale/never-read edit: warns; `write` strict |
+| `edit-warn` | partial and stale reads warn; `write` strict |
+| `enforce` | a full, fresh read is required for every edit |
+
+The soft turn budget only injects a transient convergence instruction; it is
+never written to the transcript. The hard turn and token budgets terminate an
+incomplete run with an identifiable `StopReason::Error`, so a truncated run is
+never reported as success. `subagentMaxTurns` / `subagentMaxTotalTokens` bound
+every child run and do not replace the per-run budgets — a child stops at
+whichever limit is lower.
 
 ## Environment overrides
 

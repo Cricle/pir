@@ -1,85 +1,50 @@
 # pir 文档
 
-pir 是 `pi` 编程智能体的 Rust 重实现。每个页面都自成一体，按你当前的任务挑一篇开始，页面之间互相链接。
+pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版在 [`../`](../)；
+两边的页面一一对应，中文页缺失时站点回退到英文。
 
 ## 从这里开始
 
 | 页面 | 内容 |
 |---|---|
-| [`../../README.md`](../../README.md) | 安装、状态、发布门禁、安全摘要 |
-| [verification-floor.md](verification-floor.md) | `--check`：normal 运行的验证底线 |
-| [foreman.md](foreman.md) | Foreman 模式：分派、审批、worktree、脱离式运行 |
-| [cli.md](cli.md) | 全部子命令与全局参数 |
+| [getting-started.md](getting-started.md) | 安装、首次运行、认证、常见流程、文件位置 |
+| [cli.md](cli.md) | 全部子命令、全局参数与退出码 |
+| [sessions-and-jobs.md](sessions-and-jobs.md) | 会话、检查点、后台任务、持久任务 |
 
-## 运行智能体
+## 使用指南
 
 | 页面 | 内容 |
 |---|---|
-| [tui.md](tui.md) | 终端界面：组件、alt-screen、渲染钩子 |
-| [settings.md](settings.md) | 67 个 settings.json 键，按组说明 |
+| [providers.md](providers.md) | 模型解析、`models.json`、适配器、凭据、虚拟模型 |
+| [extensions.md](extensions.md) | JS/TS 扩展、`pi`/`ctx` API、钩子、Code Mode、资源限制 |
+| [customization.md](customization.md) | 技能、提示词模板、包 |
+| [builtins.md](builtins.md) | `todo`、`memory`、`context-mode`、`tool-search`、`tool-repair` |
+| [mcp.md](mcp.md) | MCP 配置、`pir mcp`、内置 `sd` 服务、工具暴露 |
+| [remote.md](remote.md) | RPC、server/client、安全模型、手机中继 |
+| [foreman.md](foreman.md) | 任务分道、委派、审批、worktree、`--check` |
+| [tui.md](tui.md) | 终端界面、快捷键、主题 |
+
+## 参考
+
+| 页面 | 内容 |
+|---|---|
+| [settings.md](settings.md) | 67 个 `settings.json` 键与性能预设 |
 | [environment-variables.md](environment-variables.md) | 全部 `PI_*` / `PIR_*` 变量 |
-| [keybindings.md](keybindings.md) | 快捷键 id、设置、默认值 |
-| [themes.md](themes.md) | 主题 JSON 与 OKLCH/OKHSL 颜色 |
-| [durable-spec.md](durable-spec.md) | 持久化内核：记录、存储、调度 |
-| [performance-profiles.md](performance-profiles.md) | `performance.profile` 预设与测量方法 |
+| [architecture.md](architecture.md) | 工作区 crate、feature 图、测试路径 |
+| [durable-spec.md](durable-spec.md) | 持久化内核：记录、存储、任务 |
+| [sdk.md](sdk.md) | Rust SDK：Builder、事件、嵌入、打包 |
 
-## 模型与 Provider
-
-| 页面 | 内容 |
-|---|---|
-| [models.md](models.md) | models.json、模型目录、思考等级、Claude Code 环境 |
-| [providers.md](providers.md) | 凭据优先级、OAuth 与 API key |
-| [custom-provider.md](custom-provider.md) | models.json 分层、适配器选择、cost、凭据、虚拟模型路由 |
-
-## 扩展 pir
+## 项目
 
 | 页面 | 内容 |
 |---|---|
-| [sdk.md](sdk.md) | Rust SDK：快速开始、Builder 与事件参考 |
-| [extensions.md](extensions.md) | JS/TS 扩展与 `pi`/`ctx` API |
-| [hooks.md](hooks.md) | 钩子覆盖矩阵与投递上限 |
-| [skills.md](skills.md) | SKILL.md 格式、发现规则、`/skill:name` |
-| [prompt-templates.md](prompt-templates.md) | 模板发现与 `/name` 命令 |
-| [codemode.md](codemode.md) | Codemode 沙箱与脚本全局对象 |
-| [packages.md](packages.md) | `pir install` / `list` / `remove` 与包布局 |
-| [mcp.md](mcp.md) | MCP 配置、`pir mcp`、内置 `sd` 服务端、工具暴露 |
+| [`../../README.md`](../../README.md) | 安装、状态、发布门禁、安全摘要 |
+| [`../../RESULTS.md`](../../RESULTS.md) | 当前状态、门禁、性能、遗留项 |
+| [`../../MAPPING.md`](../../MAPPING.md) | 逐模块 TS → Rust 移植映射 |
+| [`../archive/README.md`](../archive/README.md) | 历史计划、审计与被合并的旧页 |
 
-## 内置能力
+## 维护文档
 
-| 页面 | 内容 |
-|---|---|
-| [todo-builtin.md](todo-builtin.md) | `todo`：契约、`/todos`、持久化 |
-| [memory-builtin.md](memory-builtin.md) | `memory`：内嵌 cm-memory、动作、自动回忆 |
-| [context-mode-builtin.md](context-mode-builtin.md) | `context-mode`：`ctx_*` Code Mode + FTS5 知识库 |
-| [tool-search-builtin.md](tool-search-builtin.md) | `tool-search`：BM25 延迟工具发现 |
-| [tool-repair-builtin.md](tool-repair-builtin.md) | `tool-repair`：工具调用修复流水线 |
-
-## 远程与集成
-
-| 页面 | 内容 |
-|---|---|
-| [rpc.md](rpc.md) | JSON Lines RPC 接口（协议 v8） |
-| [security.md](security.md) | 服务端认证、信任门控、路径约束、远程开关 |
-| [phone-server.md](phone-server.md) | 多用户 pi-phone 中继：账号、`/agent` + `/ws`、部署 |
-| [runtime-support-matrix.md](runtime-support-matrix.md) | 支持的宿主与运行时组合 |
-
-## 内部实现
-
-| 页面 | 内容 |
-|---|---|
-| [architecture.md](architecture.md) | 工作区 crate 划分、UI 插件接缝、feature 归属 |
-| [FEATURES.md](FEATURES.md) | feature 图、配置档、关闭时报错契约、工具集 |
-| [test-harness-map.md](test-harness-map.md) | `tests/*.rs` 如何映射到合并 harness |
-| [node-test-suite-audit.md](node-test-suite-audit.md) | `node:*` shim 测试套件的覆盖与缺口 |
-| [rustdoc.md](rustdoc.md) | rustdoc 门禁与文档内链接 lint |
-| [pgo.md](pgo.md) | PGO 构建配方与测量 |
-| [phone-server-performance.md](phone-server-performance.md) | 可重复的 release 压测 |
-
-## 项目历史
-
-| 页面 | 内容 |
-|---|---|
-| [`../../RESULTS.md`](../../RESULTS.md) | 当前状态、门禁、性能、遗留问题 |
-| [`../../MAPPING.md`](../../MAPPING.md) | 模块级 TS → Rust 移植对照表 |
-| [upstream-drift-status.md](upstream-drift-status.md) | 上游漂移审计（至 v1.5.2） |
-| [system-prompt-audit.md](system-prompt-audit.md) | 系统提示与上游对比、偏差、宿主矩阵 |
+在仓库根运行 `python -I scripts/check_docs.py`。它会检查相对链接、每个
+`settings.json` 键与 `PI_*`/`PIR_*` 变量是否都有文档、协议版本、目录计数，以及
+CLI 子命令覆盖。归档页是历史材料，不检查准确性。

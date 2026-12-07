@@ -53,9 +53,10 @@ fn payload_text<'a>(payload: &'a JsonValue, key: &str) -> Result<&'a str, NodeEr
 // Path resolution + write sandbox
 // ---------------------------------------------------------------------------
 
-/// Effective sandbox roots: the loader allow-list plus the agent directory,
-/// the pi config root (`~/.pi`, extension data dirs live at `~/.pi/<ext>`),
-/// the OS temp directory and the runtime cwd, each in check-normal form.
+/// Effective sandbox roots: the loader allow-list, the pi config root and the
+/// runtime cwd. These roots govern write-side checks; Node read operations are
+/// intentionally broader for pi compatibility, so extensions are not an OS
+/// sandbox (see `docs/extensions.md`).
 pub(super) fn effective_roots(
     state: &Arc<StdMutex<RuntimeState>>,
     allowed_roots: &Arc<StdMutex<Vec<PathBuf>>>,

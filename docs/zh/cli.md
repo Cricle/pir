@@ -96,10 +96,10 @@ lane。见 [durable-spec.md](durable-spec.md)。
 
 ## RPC 与 server
 
-`rpc` 在 stdin/stdout 上讲 JSON Lines RPC（[rpc.md](rpc.md)）。
+`rpc` 在 stdin/stdout 上讲 JSON Lines RPC（[remote.md](remote.md#rpc)）。
 
 `server` 是远程 session 服务器。它需要 `PIR_SERVER_AUTH_TOKEN`；`--unix <path>` 绑定 Unix
-socket，`--allow-unauthenticated` 仅是本地开发用的逃生口（[security.md](security.md)）。
+socket，`--allow-unauthenticated` 仅是本地开发用的逃生口（[remote.md](remote.md#安全模型)）。
 
 `client` 连接远程服务器并打印其 session 数量。
 
@@ -144,7 +144,7 @@ stdout 上，因此 `pir jobs wait ID && next` 只在 job 真正结束后才继�
 
 ## Checkpoint
 
-按 session 的文件 checkpoint：`list`、`restore`、`run`。
+按 session 的文件 checkpoint：`list`、`restore`。
 
 ## Foreman
 
@@ -158,7 +158,7 @@ MCP 服务器管理：`add`、`remove`、`check`、`login`、`logout`（[mcp.md]
 ## 包管理
 
 `install` / `remove` / `uninstall` 接受一个包来源 —— git URL、`npm:<name>` 或本地路径。
-`-l` / `--local` 写入项目 settings 而不是用户 settings（[packages.md](packages.md)）。
+`-l` / `--local` 写入项目 settings 而不是用户 settings（[customization.md](customization.md#包)）。
 
 `list` 列出用户和项目 settings 中已安装的包。`update` 刷新它们：`--models`、
 `--extensions`、`--all`、`--self`、`--force`。
@@ -199,8 +199,8 @@ MCP 服务器管理：`add`、`remove`、`check`、`login`、`logout`（[mcp.md]
 | `--api-key <key>` | 显式凭据 |
 | `--thinking <LEVEL>` | 思考级别 |
 | `--system-prompt <TEXT>` / `--append-system-prompt <TEXT>` | 覆盖 / 追加系统提示 |
-| `--perf-profile <name>` | `balanced`（默认）或 `efficient`（[performance-profiles.md](performance-profiles.md)） |
-| `--check <CMD>` | 一条运行必须真正执行的校验命令 —— 退出 0，且在最后一次编辑之后 —— 才能声明完成。可重复，按字面匹配。随普通 session 持久化。对 `pir task` 而言，checks 存放在 durable checkpoint 中，且 `--check` 不能与 `--task-id` 组合（[verification-floor.md](verification-floor.md)） |
+| `--perf-profile <name>` | `balanced`（默认）或 `efficient`（[settings.md](settings.md#性能预设)） |
+| `--check <CMD>` | 一条运行必须真正执行的校验命令 —— 退出 0，且在最后一次编辑之后 —— 才能声明完成。可重复，按字面匹配。随普通 session 持久化。对 `pir task` 而言，checks 存放在 durable checkpoint 中，且 `--check` 不能与 `--task-id` 组合（[foreman.md](foreman.md)） |
 
 ### 工具与扩展
 
@@ -220,9 +220,9 @@ MCP 服务器管理：`add`、`remove`、`check`、`login`、`logout`（[mcp.md]
 
 | 参数 | 作用 |
 |---|---|
-| `--skill <PATH>` / `--no-skills` | 技能路径 / 关闭发现（[skills.md](skills.md)） |
-| `--prompt-template <PATH>` / `--no-prompt-templates` | prompt 模板（[prompt-templates.md](prompt-templates.md)） |
-| `--theme <PATH>` / `--use-theme <NAME>` / `--no-themes` | 主题（[themes.md](themes.md)） |
+| `--skill <PATH>` / `--no-skills` | 技能路径 / 关闭发现（[customization.md](customization.md#技能)） |
+| `--prompt-template <PATH>` / `--no-prompt-templates` | prompt 模板（[customization.md](customization.md#提示词模板)） |
+| `--theme <PATH>` / `--use-theme <NAME>` / `--no-themes` | 主题（[tui.md](tui.md#主题)） |
 | `--mode <MODE>` | 运行/输出宿主：`text`（默认 print）、`json`（JSONL 事件流）或 `rpc` |
 | `--tui-mode <MODE>` | TUI 布局模式 |
 
@@ -243,4 +243,4 @@ MCP 服务器管理：`add`、`remove`、`check`、`login`、`logout`（[mcp.md]
 
 - [`settings.md`](settings.md) —— 这些参数背后的 settings.json 面
 - [`environment-variables.md`](environment-variables.md) —— 每一个 `PI_*`/`PIR_*` 变量
-- [`security.md`](security.md) —— 服务器认证、信任与远程执行默认值
+- [`remote.md`](remote.md#安全模型) —— 服务器认证、信任与远程执行默认值

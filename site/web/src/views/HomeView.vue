@@ -1,39 +1,34 @@
 <script setup lang="ts">
 import HeroSection from '@/components/home/HeroSection.vue'
-import UsageSection from '@/components/home/UsageSection.vue'
+import Versus from '@/components/home/Versus.vue'
+import PerfCompare from '@/components/home/PerfCompare.vue'
 import VerifyFlow from '@/components/home/VerifyFlow.vue'
-import CommandTable from '@/components/home/CommandTable.vue'
-import CompareTable from '@/components/home/CompareTable.vue'
-import PerformanceSection from '@/components/home/PerformanceSection.vue'
+import Quickstart from '@/components/home/Quickstart.vue'
 import InstallSection from '@/components/home/InstallSection.vue'
 
 /**
- * The landing page answers three questions, in this order, and stops.
+ * The landing page makes one claim and proves it, then stops.
  *
  *   1. what is it, and how do I get it          (Hero — install, above the fold)
- *   2. how do I use it                          (UsageSection — three real commands)
- *   3. what the third one actually guarantees   (VerifyFlow, following it directly)
- *   4. why would I use it instead of pi         (CompareTable, PerformanceSection)
+ *   2. why this instead of pi                   (Versus — six rows, three numbers)
+ *   3. what does it cost to start               (PerfCompare — measured overhead)
+ *   4. what does "finished" actually mean       (VerifyFlow — the centrepiece)
+ *   5. how do I run it                          (Quickstart — three commands)
+ *   6. where do I get the binary                (InstallSection — archives + SDK)
  *
- * plus the reference list for the commands that did not earn a card.
- *
- * What is deliberately gone: the feature grid, the pillar cards, the provider
- * marquee, the stat strip, and the second install block. Between them they
- * described what the project *is* — build sizes, feature flags, catalog
- * counts — which is repository trivia, not usage. It reads as clutter because
- * a reader who wants to run the thing has to scroll past four sections about
- * how it was compiled.
+ * The full upstream matrix and the task-cost charts stay on Features: they are
+ * reference material. The strip and the overhead chart above are the scannable
+ * versions, and the overhead chart says explicitly that it is not task cost.
  */
 </script>
 
 <template>
   <div>
     <HeroSection />
-    <UsageSection />
+    <Versus />
+    <PerfCompare />
     <VerifyFlow />
-    <CommandTable />
-    <CompareTable />
-    <PerformanceSection />
+    <Quickstart />
     <InstallSection />
   </div>
 </template>

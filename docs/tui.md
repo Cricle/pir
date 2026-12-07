@@ -257,6 +257,105 @@ fallback only when the direct read cannot answer (bare setups, unusual `GIT_DIR`
 `terminal.hyperlinks` and `terminal.trueColor` are pinned at TUI start (`set_global_hyperlinks` +
 `set_color_mode_override`). pir has no settings-reload hook yet, so a later change applies on the next TUI start.
 
+## Keybindings
+
+pir resolves keybindings from `<agentDir>/keybindings.json` plus the settings
+`keybindings` map (settings win) over the built-in registry — upstream's `tui.*`
+namespace (32 ids) plus the `app.*` groups.
+
+```json
+{
+  "keybindings": {
+    "tui.input.submit": "enter",
+    "app.editor.external": "ctrl+g",
+    "tui.select.up": ["up", "k"]
+  }
+}
+```
+
+Values are a chord string or an array of chord strings. Unknown ids are
+silently ignored; an explicit empty list (`[]`) unbinds an id's default.
+
+Chord syntax: `ctrl+` / `alt+` / `shift+` (in that order), then a named key
+(`enter`, `esc`, `tab`, `space`, `backspace`, `delete`, `home`, `end`,
+`pageUp`, `pageDown`, `up`/`down`/`left`/`right`) or a single character.
+
+| Source | Precedence | Can rebind registry ids? |
+|---|---|---|
+| `settings.keybindings` | highest | yes |
+| `<agentDir>/keybindings.json` | next | yes |
+| `pi.registerShortcut` (extensions) | over built-in actions | no — registry ids are fixed |
+| built-in registry | lowest | — |
+
+ID groups: `tui.editor.*` (movement, kill-ring, undo), `tui.input.*` (submit,
+newline, history), `tui.select.*` (up/down, page, confirm/cancel, filter),
+`tui.autocomplete.*`, `tui.altScreen.*` (search), `app.*` (interrupt, exit,
+thinking, model, clipboard, external editor), plus `models.*`, `tree.*`,
+`session.*` for the pickers.
+
+Defaults intentionally collide across ids — `ctrl+d` is both
+`tui.editor.deleteCharForward` and `exit`; `enter` is both `tui.input.submit`
+and `tui.select.confirm`. A match is resolved by focus context, which is why the
+registry is not a global chord → action table. `/hotkeys` renders the live
+table with your settings applied; extension shortcuts appear there, not in
+`--help`.
+
+`tui.editor.undo` keeps the tui-package default (`ctrl+-`), but the
+coding-agent layer rebinds it per platform: `ctrl+z` on native Windows, `alt+z`
+on WSL, `ctrl+-` elsewhere.
+
+## Themes
+
+Custom themes are JSON files in `<agentDir>/themes` and package contributions.
+Files load at startup before theme resolution; invalid files are reported and
+skipped; collisions resolve first-wins.
+
+```json
+{
+  "name": "my-theme",
+  "appearance": "dark",
+  "vars": {
+    "brand": "oklch(0.72 0.13 180)",
+    "surface": "okhsl(229 8% 18%)"
+  },
+  "colors": {
+    "accent": "brand",
+    "toolTitle": "brand",
+    "toolOutput": "surface",
+    "error": "#ff5555"
+  },
+  "export": {
+    "pageBg": "surface",
+    "cardBg": "surface",
+    "infoBg": "brand"
+  }
+}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | the theme id that `settings.theme` and `/theme` select |
+| `appearance` | no | `"dark"` or `"light"`; omitted means detected from the theme's colors |
+| `vars` | no | named color values other keys can reference |
+| `colors` | yes | the semantic roles |
+| `export` | no | the three background colors used by HTML export |
+
+Colors accept `oklch()`, `okhsl()`, hex, and plain names; a role may name a
+`vars` entry. Unknown fields are rejected (fail-closed). Five roles may be
+omitted and inherit their default: `scrollbarTrack`, `scrollbarThumb`,
+`searchMatchBg`, `searchMatchText`, `thinkingMax`.
+
+Role families: surfaces and text (`pageBg`, `cardBg`, `text`, `muted`, `dim`),
+messages, tools (`toolPendingBg`, `toolSuccessBg`, `toolErrorBg`, `toolTitle`,
+`toolOutput`, diff colors), markdown (`mdHeading`, `mdLink`, `mdCode`, …),
+syntax highlighting, one role per thinking level, and chrome (`accent`,
+`error`, `scrollbar*`, `searchMatch*`).
+
+A theme document is capped at 1 MiB, checked against file metadata before
+reading. `settings.theme` selects the startup theme; OSC 11 auto-detect picks a
+dark/light default when the terminal reports its background; extensions switch
+with `ctx.ui.setTheme(name)`; `/theme` renders the current theme.
+
 ## Intentional deviations from upstream
 
 These are deliberate and must not be "fixed" back by a parity pass. Each names the

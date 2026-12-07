@@ -782,30 +782,14 @@ async fn wait_for_probe_pids(path: &std::path::Path, deadline: Duration) -> Vec<
     }
 }
 
-/// Whether one OS pid is alive, through the platform's own process view
-/// (`tasklist` on Windows, `kill -0` elsewhere).
+/// Whether one OS pid is alive, through the shared platform probe
+/// (`OpenProcess` on Windows, `kill -0` elsewhere). No child process is
+/// spawned: the callers poll this in a tight loop.
 fn os_pid_alive(pid: &str) -> bool {
-    if pid.is_empty() {
+    let Ok(pid) = pid.trim().parse::<u32>() else {
         return false;
-    }
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output();
-        match output {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).contains(pid),
-            Err(_) => true,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", pid])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
+    };
+    crate::common::process_alive(pid)
 }
 
 /// The OS pid of one `<shell pid>:<OS pid>` pair published by the probe.

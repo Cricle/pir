@@ -41,7 +41,7 @@
 | `PIR_CODEMODE_TIMEOUT_MS` / `PIR_CODEMODE_MAX_OUTPUT_CHARS` / `PIR_CODEMODE_MAX_OUTPUT_ITEMS` | Codemode 沙箱限制 |
 | `PIR_CODEMODE_MEMORY_MB` | Codemode 沙箱堆上限覆盖（`0` = 不设上限；默认 128） |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | `edit`、图像解码和 grep 上下文读取的整文件源代码上限（默认 67108864 = 64 MiB；`read` 为流式读取，不受此限）。正整数覆盖；`0`/格式错误时回退而非禁用该保护 |
-| `PIR_READ_BEFORE_EDIT` | 对已存在文件的 `edit`/`write` 门控：`off`（不检查）、`warn`（继续但给出警告）、`edit-warn`（对部分/过期读取，edit 可继续但给出警告；write 保持严格）、`edit-partial`（部分读取后 edit 可继续但给出警告；过期/从未读取的目标以及 `write` 保持严格；默认），或 `enforce`（拒绝任何不完整读取）。不区分大小写；`0`/`false`/`disabled` = `off`，`warning` = `warn`；未设置/无法识别 = balanced 和 efficient 下均为 `edit-partial`。部分读取仍须未被修改（mtime/size）；新文件写入绕过该检查；成功的写入/编辑会刷新台账；在 session 构建时解析一次 |
+| `PIR_READ_BEFORE_EDIT` | 对已存在文件的 `edit`/`write` 门控：`off`（不检查）、`warn`（继续但给出警告）、`edit-warn`（对部分/过期读取，edit 可继续但给出警告；write 保持严格）、`edit-partial`（部分、过期或从未读取时 edit 继续但给出警告；`write` 保持严格；默认），或 `enforce`（拒绝任何不完整读取）。不区分大小写；`0`/`false`/`disabled` = `off`，`warning` = `warn`；未设置/无法识别 = balanced 和 efficient 下均为 `edit-partial`。部分读取仍须未被修改（mtime/size）；新文件写入绕过该检查；成功的写入/编辑会刷新台账；在 session 构建时解析一次 |
 | `PIR_TOOL_OUTPUT_MAX_LINES` / `PIR_TOOL_OUTPUT_MAX_BYTES` | `read`/`bash` 输出截断上限。正整数覆盖；否则 `PIR_PERF_PROFILE=efficient` 使用 1,000 行 / 24 KiB，其他 profile 使用历史的 2,000 行 / 50 KiB。`read` 的继续提示脚注和 `bash` 的尾部脚注会报告生效的限制 |
 | `PIR_NATIVE_FALLBACK=0` | 禁用 `pir grep\|sed` 回退到系统工具（`0`/`false`；未设置或任何其他值保持启用） |
 | `PIR_CONTEXT_MODE_ROUTING` / `PIR_CONTEXT_MODE_INDEX_RESULTS` | `context-mode` 的 `tool_call` 路由 / `tool_result` 自动索引。两者默认开启；由 `0`、`false`、`off` 或 `no` 禁用（未设置或任何其他值保持开启） |
@@ -74,7 +74,7 @@
 | `PIR_SERVER_MAX_CONNECTIONS`, `PIR_SERVER_MAX_CONNECTION_BODY_BYTES`, `PIR_SERVER_MAX_REQUEST_BODY_BYTES` | Server 限制 |
 | `PIR_SERVER_MAX_SESSIONS` / `PIR_SERVER_MAX_SUBSCRIPTIONS` | 活跃 session 上限（默认 256）/ 每连接的 `pir.session` 订阅数（默认 64）。接受 `1..=1000000`；格式错误/越界保持默认 |
 | `PIR_SERVER_IDLE_TIMEOUT_SECS` | 握手后每次读取的空闲超时（秒），有活动时重置（默认 300）。接受 `1..=86400`；格式错误/越界保持默认 |
-| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` / `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | 远程能力门控，各自仅由精确的 `true` 或 `1` 启用。`PIR_ALLOW_REMOTE_BASH` 和 `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` 默认关闭；`PIR_ALLOW_REMOTE_AGENT` 默认**开启**（历史 `Server::bind` 行为）——设为 `false` 可拒绝来自远程客户端的 prompt。见 [security.md](security.md) |
+| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` / `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | 远程能力门控，各自仅由精确的 `true` 或 `1` 启用。`PIR_ALLOW_REMOTE_BASH` 和 `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` 默认关闭；`PIR_ALLOW_REMOTE_AGENT` 默认**开启**（历史 `Server::bind` 行为）——设为 `false` 可拒绝来自远程客户端的 prompt。见 [remote.md](remote.md#安全模型) |
 
 `pir server` 需要 `PIR_SERVER_AUTH_TOKEN`；`--allow-unauthenticated` 是显式的
 本地开发选用开关（没有对应的环境变量写法）。回环地址
@@ -89,6 +89,11 @@
 | `PIR_ENV_DAEMON_WORKERS` / `PIR_ENV_DAEMON_MAX_LONG_REQUESTS` | `pir env-daemon` 的文件操作工作线程数（未设置 = 检测到的并行度，限制在 `2..=8`；正数限制在 `1..=64`；`0`/格式错误保持自适应值）/ 每个 daemon 的并发 `exec`/`watch`/`pty` 请求数（默认 32；正数限制在 `1..=256`；`0`/格式错误保持 32；超过上限返回结构化的 `EAGAIN`） |
 | `PIR_EXECUTABLE` | 覆盖本地 `env-daemon`、远程 daemon 上传和子 session 重入所用的 pir 镜像（未设置/为空 = 运行中的可执行文件） |
 | `PI_ENV_DAEMON` | 任意版本的独立 `pi-env` daemon 二进制绝对路径（以 protocol 1 为契约），用于远程系统，替代分发 pir 自己的镜像。这让跨平台部署成为可能，否则 pir 会拒绝而非猜测一个它未构建的 daemon |
+| `PI_ENV_SSH_HOST` | 非空时启用工具的远程 SSH 环境。这是工具层的唯一决策点：未设置/空值让所有工具走本地路径 |
+| `PI_ENV_SSH_USER` / `PI_ENV_SSH_PORT` / `PI_ENV_SSH_KEY` / `PI_ENV_SSH_PROGRAM` | SSH 目标用户、端口、身份文件与程序 |
+| `PI_ENV_SSH_KNOWN_HOSTS` | 主机密钥文件；默认 `<agent-dir>/mobile/known_hosts`，从不使用用户的 `~/.ssh/known_hosts` |
+| `PI_ENV_SSH_ALIAS` | 连接别名；默认 `pi-env-<host>` |
+| `PI_ENV_REMOTE_CWD` / `PI_ENV_REMOTE_SHELL_PATH` | **远程机器**上的工作目录与 shell；未设置时用 daemon 自己的 hello cwd/probe。本地设置 `shellPath` 有意不转发 |
 
 ## TUI 与杂项
 
@@ -118,7 +123,7 @@
 | 变量 | 含义 |
 |---|---|
 | `PIR_PREFER_NATIVE=0` | 选择退出 native 优先：保留已安装/已选的 JS package 而非其完整原生移植（`subagent`、`mcp`、`codemode`、`tool-search`、`todo`、`context-mode`）。默认开启，因为原生移植的意义就在于让未修改的插件获得原生吞吐量。`tool-repair` 和 `phone` 的单面规则不受影响 |
-| `PIR_SYSTEM_PROMPT_FILE` | 从该文件读取 system prompt，而非已发现的 `SYSTEM.md`。读取失败会中止 print 运行（见 [`system-prompt-audit.md`](system-prompt-audit.md) B17） |
+| `PIR_SYSTEM_PROMPT_FILE` | 从该文件读取 system prompt，而非已发现的 `SYSTEM.md`。读取失败会中止 print 运行（见 [`system-prompt-audit.md`](archive/system-prompt-audit.md) B17） |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | 必须物化整个文件的工具读取（`edit`、图像解码、grep 上下文）的上限；默认 64 MiB。格式错误或 `0` 会回退到默认值而非禁用该保护 |
 
 ## Builtins
@@ -142,6 +147,8 @@
 | `PIR_PHONE_SERVER_PEPPER` | 用于哈希 device token 的 server 密钥。必须至少 32 个字符。回退到 `<data-dir>/secret`，由 `pir-phone-server init --data-dir …` 写入；两者都不存在时 server 拒绝启动 |
 | `PIR_PHONE_SERVER_METRICS_TOKEN` | 指标端点的 Bearer token。空/未设置会禁用需认证的指标访问 |
 | `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | 同时驻留内存的 session 数上限（默认 `100000`）。正整数覆盖；格式错误保持默认 |
+| `PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES` | 每客户端出站队列上限（默认 `16777216` = 16 MiB） |
+| `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | 等待 agent 回复的命令上限（默认 `100000`） |
 
 ## 诊断（内部）
 
@@ -167,7 +174,7 @@
 而非传入目录。进程级固定只有在单个测试独占进程时才无竞态，因此这些测试会调用
 `tests/common/mod.rs::skip_without_nextest`，并打印 `SKIP` 行，除非它们
 运行在 `cargo nextest` 下（每个测试一个进程——即 CI runner，见
-[`test-harness-map.md`](test-harness-map.md)）。每个变量族都有自己的
+[`test-harness-map.md`](archive/test-harness-map.md)）。每个变量族都有自己的
 单进程运行选项，供知道自己在做什么的场景使用：
 
 | 变量 | 含义 |

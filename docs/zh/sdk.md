@@ -407,7 +407,7 @@ MiB，+0.063 MiB/轮）。
 | `new_session()` / `attach_session(path)` / `continue_session()` / `reset()` | 开始全新存储、恢复显式文件、恢复该目录最近的 session，或用空的内存 transcript 替换当前 transcript。全部需要 session 存储和空闲 agent（`reset` 还需存储）；用量总量随切换而变。 |
 | `transcript()` / `transcript_json()` / `ephemeral_transcript()` | 当前分支的消息（或无存储时的内存历史）。三者都是 `async`；调用 `agent.transcript().await`、`agent.transcript_json().await` 等。 |
 | `is_paged_session()` / `paged_window()` / `transcript_cursor()` / `older_transcript_messages(cursor, bytes, entries)` / `next_older_page(cursor)` / `older_transcript_json(...)` | 大附加 session 是否只保留驻留尾部窗口，以及该 `PagedWindow` 的边界；一次一页有界地遍历被跳过的前缀。所有分页读取都是 `async`（`paged_window().await`、`older_transcript_messages(..).await`、……）。 |
-| `history_trimmed_messages()` | 该无存储 agent 上临时历史上限已丢弃的消息总数（1024 条消息 / 100 000 估算 token；见 `docs/FEATURES.md` §5b）。对有存储的 agent 始终为 0。每次裁剪还会 emit `SdkEvent::HistoryTrimmed`，带 delta、保留数量以及由哪个上限强制触发——嵌入式应用没有 stderr 读取方，因此该事件是其唯一的丢弃信号。 |
+| `history_trimmed_messages()` | 该无存储 agent 上临时历史上限已丢弃的消息总数（1024 条消息 / 100 000 估算 token；见 `docs/archive/superseded/FEATURES.md` §5b）。对有存储的 agent 始终为 0。每次裁剪还会 emit `SdkEvent::HistoryTrimmed`，带 delta、保留数量以及由哪个上限强制触发——嵌入式应用没有 stderr 读取方，因此该事件是其唯一的丢弃信号。 |
 | `session_stats()` / `context_usage()` | 整 session 的 token/成本/消息总量（`SessionStats`；含分页前缀而不扩宽）和当前 `ContextUsage`。两者都是 `async`：`session_stats().await`、`context_usage().await`。 |
 | `clear_queue()` / `queued_messages()` / `steering_messages()` / `follow_up_messages()` | 排空或窥视已排队的 steering/follow-up 消息；`clear_queue` 返回 `ClearedQueue`。 |
 | `steering_mode()` / `set_steering_mode(mode)` / `follow_up_mode()` / `set_follow_up_mode(mode)` | steering 和 follow-up 的排队投递顺序模式（`SteeringMode` / `FollowUpMode`）。 |
@@ -669,7 +669,7 @@ tui/ratatui/crossterm/quickjs/phone）；内置工具是独立的 `tools` 聚合
 刻意重量级是 `reqwest`（带 native-tls）：它支撑 provider HTTP transport
 （`ai::transport`）、每个 OAuth 流程（`ai::auth::http`）、远程 catalog 刷新器以及 core
 OpenAI 兼容 adapter——而且 core adapter 刻意在不带 feature 门控的情况下编译，使
-`--no-default-features` 极简 profile 保持为可运行的 wire agent（见 docs/FEATURES.md §2）。因此 SDK 嵌入即使没有
+`--no-default-features` 极简 profile 保持为可运行的 wire agent（见 docs/archive/superseded/FEATURES.md §2）。因此 SDK 嵌入即使没有
 `provider-*` feature 也会继承 HTTP 栈；记录为 PIR-SDK-029。
 `pir` 二进制只需要 `cli`，它并**不**隐含 `tools`。
 
@@ -693,11 +693,11 @@ OpenAI 兼容 adapter——而且 core adapter 刻意在不带 feature 门控的
 | 与 CLI 对等的完整接口面 | `full`（嵌入很少需要） |
 
 没有独立的 `sqlite` feature（node:sqlite/better-sqlite3 宿主 shims 依附于 `extensions`）。`tui`、
-`env`、`server`、`cli` 和 `mcp-sd` 是嵌入不需要的宿主 features；[`docs/FEATURES.md`](FEATURES.md)
+`env`、`server`、`cli` 和 `mcp-sd` 是嵌入不需要的宿主 features；[`docs/FEATURES.md`](architecture.md#features)
 有完整矩阵、门控图和实测的按 feature 可选性/最小性矩阵（§4.1）。
 
 按 feature 的实测成本——release 二进制增量、`cargo tree` 新增的 packages，以及首次 prompt / 100 轮
-堆和 WorkingSet——在 [`docs/FEATURES.md`](FEATURES.md) §4.1 中列表。其测量载体是
+堆和 WorkingSet——在 [`docs/FEATURES.md`](architecture.md#features) §4.1 中列表。其测量载体是
 一个外部消费者 crate，作为本地评估证据保留在
 `.play/lanes/lane-sdk-dev/apps/quickstart-copy/`（gitignore 的工作材料，不属于发行
 package；因新鲜克隆中不存在 `.play/` 而未链接）。
@@ -723,7 +723,7 @@ crates.io package 是 `pir-sdk`；库以 `pir` 导入，二进制为 `pir`。根
 一项记录在案的测量（打包轮的 `logs/lane-sdk-package/REPORT.md` 已不在树中）；幸存的
 外部消费者固定值是 PIR-SDK-029 和
 `.play/evidence/lane-sdk-dev/round27-debug-budget/REPORT.md`（release quickstart 35,094,016 B；support-bot
-45,366,784 B）。**不能与 [`FEATURES.md`](FEATURES.md) §4.1 直接比较**：该矩阵报告的是带 fat 表的 GNU
+45,366,784 B）。**不能与 [`FEATURES.md`](architecture.md#features) §4.1 直接比较**：该矩阵报告的是带 fat 表的 GNU
 消费者二进制（仅 sdk 约 38 MB），而本表是 Windows x64、fat LTO、一个 CGU、
 符号已剥离——相同 features，不同产物。可直接复制的 profile：
 
@@ -779,7 +779,7 @@ TUI 的图像栈是可分离的，因此纯文本前端可以在不丢失其他�
 棵树。`session,skills` 是尾部页读取器（`memmap2`）加发现；
 `provider-openai` 增加 Responses/Codex/`pi-messages` adapters（10 个 packages）；
 `tools` 是七个核心工具。`extensions` 是巨大的台阶，且刻意不在此阶梯中：没有嵌入方
-应在未主动选择时拉入它（其成本按 feature 记录在 [`FEATURES.md`](FEATURES.md) §4.1，一个 GNU
+应在未主动选择时拉入它（其成本按 feature 记录在 [`FEATURES.md`](architecture.md#features) §4.1，一个 GNU
 消费者测量——不同产物，因此两者不能直接
 比较）。
 

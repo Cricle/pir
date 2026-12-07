@@ -1253,16 +1253,20 @@ async fn prompt_within(
 /// exercises the timeout path rather than a plan that never dispatches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hanging_native_provider_stream_handler_releases_the_prompt() {
+    // The property is "a wedged handler is cut off and the prompt returns",
+    // not the production 30 s figure; the override keeps the test fast while
+    // exercising the same timeout path.
+    std::env::set_var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS", "150");
     let entered = Arc::new(AtomicUsize::new(0));
     let (session, _temp) = hanging_provider_session("provider-stream-timeout", 1, &entered);
 
-    // The dispatch budget is aligned with the 30s extension call timeout; the
-    // 45s bound exceeds one budget but stays well below two, so both a second
-    // dispatch wait and a wedged stream fail the test instead of hanging it.
+    // The 5 s bound exceeds the 150 ms budget but stays well below an unbounded
+    // wait, so both a second dispatch wait and a wedged stream fail the test
+    // instead of hanging it.
     let task = tokio::spawn(async move { session.prompt("go", Arc::new(|_event| {})).await });
     let result = prompt_within(
         task,
-        Duration::from_secs(45),
+        Duration::from_secs(5),
         "the prompt must return after the dispatch timeout",
     )
     .await;
@@ -1450,13 +1454,16 @@ async fn native_tool_result_transform_reaches_the_transcript() {
 /// entered the wedged handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_stream_events_after_a_timeout_are_dropped() {
+    // Same contract, same override as the single-event test above: proves the
+    // dispatcher closes after ONE budget rather than paying the 30 s figure.
+    std::env::set_var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS", "150");
     let entered = Arc::new(AtomicUsize::new(0));
     let (session, _temp) = hanging_provider_session("provider-stream-timeout-pair", 2, &entered);
 
     let task = tokio::spawn(async move { session.prompt("go", Arc::new(|_event| {})).await });
     let result = prompt_within(
         task,
-        Duration::from_secs(45),
+        Duration::from_secs(5),
         "the prompt must return after ONE dispatch timeout, not one per event",
     )
     .await;

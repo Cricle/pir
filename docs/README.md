@@ -1,91 +1,55 @@
 # pir documentation
 
-Reference for pir, the Rust reimplementation of the `pi` coding agent. Start
-where your task is; every page is self-contained and links onward.
-
-The upstream-relative pages that have no counterpart here are listed in
-[`../MAPPING.md`](../MAPPING.md). English pages live in this flat tree; the
-Chinese translations are in [`zh/`](zh/), and the site uses whichever language
-the URL asks for, falling back to English when a page has not been translated.
+pir is a Rust reimplementation of the `pi` coding agent. This is the English
+handbook; [`zh/`](zh/) mirrors it. Start with the task you have, not the feature
+list.
 
 ## Start here
 
 | Page | Contents |
 |---|---|
-| [`../README.md`](../README.md) | Install, status, the release gate, security summary |
-| [verification-floor.md](verification-floor.md) | `--check`: the declared-check correctness floor for `normal` runs |
-| [foreman.md](foreman.md) | Foreman mode: delegation, approvals, worktrees, detached runs |
-| [cli.md](cli.md) | Every subcommand and global flag |
+| [getting-started.md](getting-started.md) | Install, first run, auth, common flows, where files live |
+| [cli.md](cli.md) | Every subcommand, global flag, and exit code |
+| [sessions-and-jobs.md](sessions-and-jobs.md) | Sessions, checkpoints, background jobs, durable tasks |
 
-## Running the agent
-
-| Page | Contents |
-|---|---|
-| [tui.md](tui.md) | TUI components, alt-screen, renderer hooks |
-| [settings.md](settings.md) | All 67 settings.json keys, grouped |
-| [environment-variables.md](environment-variables.md) | Every `PI_*`/`PIR_*` variable |
-| [keybindings.md](keybindings.md) | Keybinding ids, settings, defaults |
-| [themes.md](themes.md) | Theme JSON, OKLCH/OKHSL colors |
-| [durable-spec.md](durable-spec.md) | Durable kernel: records, storage, harness |
-| [performance-profiles.md](performance-profiles.md) | `performance.profile` presets and measurement method |
-
-## Models and providers
+## Guides
 
 | Page | Contents |
 |---|---|
-| [models.md](models.md) | models.json, catalog, thinking levels, Claude Code env |
-| [providers.md](providers.md) | Credential precedence, OAuth and API-key providers |
-| [custom-provider.md](custom-provider.md) | Layering models.json, adapter choice, cost, credentials, virtual-model routing |
-
-## Extending pir
-
-| Page | Contents |
-|---|---|
-| [sdk.md](sdk.md) | Rust SDK: quickstart, builder/event reference |
-| [extensions.md](extensions.md) | JS/TS extensions, the `pi`/`ctx` API |
-| [hooks.md](hooks.md) | Hook/event coverage matrix and delivery limits |
-| [skills.md](skills.md) | SKILL.md format, discovery, `/skill:name` |
-| [prompt-templates.md](prompt-templates.md) | Template discovery, `/name` commands |
-| [codemode.md](codemode.md) | Codemode sandbox, script globals |
-| [packages.md](packages.md) | `pir install`/`list`/`remove`, package layout |
+| [providers.md](providers.md) | Model resolution, `models.json`, adapters, credentials, virtual models |
+| [extensions.md](extensions.md) | JS/TS extensions, the `pi`/`ctx` API, hooks, Code Mode, limits |
+| [customization.md](customization.md) | Skills, prompt templates, packages |
+| [builtins.md](builtins.md) | `todo`, `memory`, `context-mode`, `tool-search`, `tool-repair` |
 | [mcp.md](mcp.md) | MCP config, `pir mcp`, the built-in `sd` server, tool exposure |
+| [remote.md](remote.md) | RPC, server/client, security model, the phone relay |
+| [foreman.md](foreman.md) | Lane sizing, delegation, approvals, worktrees, `--check` |
+| [tui.md](tui.md) | Terminal UI, keybindings, themes |
 
-## Builtins
-
-| Page | Contents |
-|---|---|
-| [todo-builtin.md](todo-builtin.md) | `todo` builtin: contract, `/todos`, persistence |
-| [memory-builtin.md](memory-builtin.md) | `memory` builtin: embedded cm-memory, actions, auto-recall |
-| [context-mode-builtin.md](context-mode-builtin.md) | `context-mode`: `ctx_*` Code Mode + FTS5 knowledge base |
-| [tool-search-builtin.md](tool-search-builtin.md) | `tool-search`: BM25 deferred-tool discovery |
-| [tool-repair-builtin.md](tool-repair-builtin.md) | `tool-repair`: tool-call repair pipeline |
-
-## Remote and integrations
+## Reference
 
 | Page | Contents |
 |---|---|
-| [rpc.md](rpc.md) | The JSON Lines RPC surface (protocol version 8) |
-| [security.md](security.md) | Server auth, trust gating, confinement, remote gates |
-| [phone-server.md](phone-server.md) | Multi-user pi-phone relay: accounts, `/agent` + `/ws`, deployment |
-| [runtime-support-matrix.md](runtime-support-matrix.md) | Which host/runtime combinations are supported |
+| [settings.md](settings.md) | All 67 `settings.json` keys and performance profiles |
+| [environment-variables.md](environment-variables.md) | Every `PI_*` / `PIR_*` variable |
+| [architecture.md](architecture.md) | Workspace crates, feature graph, test paths |
+| [durable-spec.md](durable-spec.md) | Durable kernel: records, storage, tasks |
+| [sdk.md](sdk.md) | Rust SDK: builder, events, embedding, packaging |
 
-## Internals
-
-| Page | Contents |
-|---|---|
-| [architecture.md](architecture.md) | Workspace crates, UI plug-in seam, feature ownership |
-| [FEATURES.md](FEATURES.md) | Feature graph, profiles, off-error contract, tool loadout |
-| [test-harness-map.md](test-harness-map.md) | How `tests/*.rs` maps to merged harnesses; how to run one suite |
-| [node-test-suite-audit.md](node-test-suite-audit.md) | The `node:*` shim test suite: coverage and gaps |
-| [rustdoc.md](rustdoc.md) | Rustdoc gates: the intra-doc link lint, why it is `warn` today |
-| [pgo.md](pgo.md) | Profile-guided optimization build recipe and measurements |
-| [phone-server-performance.md](phone-server-performance.md) | Repeatable release-profile load test |
-
-## Project history
+## Project
 
 | Page | Contents |
 |---|---|
+| [`../README.md`](../README.md) | Install, status, release gate, security summary |
 | [`../RESULTS.md`](../RESULTS.md) | Current status, gates, performance, residuals (Chinese) |
 | [`../MAPPING.md`](../MAPPING.md) | Per-module TS → Rust port map |
-| [upstream-drift-status.md](upstream-drift-status.md) | Upstream drift audited through v1.5.2, plus remaining Waves B/C |
-| [system-prompt-audit.md](system-prompt-audit.md) | System prompt vs upstream: aligned, deviations, host matrix, priorities |
+| [`archive/README.md`](archive/README.md) | Historical plans, audits, and superseded specs |
+
+English is canonical. A Chinese page that does not exist yet falls back to
+English on the site.
+
+## Maintaining these docs
+
+Run `python -I scripts/check_docs.py` from the repository root. It verifies
+relative links, that every `settings.json` key and `PI_*`/`PIR_*` variable is
+documented, the protocol version, the catalog counts, and CLI subcommand
+coverage. The archive is historical and is not checked for accuracy.

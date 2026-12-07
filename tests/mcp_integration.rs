@@ -1167,24 +1167,7 @@ async fn client_rejects_unsupported_protocol_versions() {
 
 #[tokio::test]
 async fn connect_failure_closes_the_transport_and_kills_the_child() {
-    #[cfg(windows)]
-    fn process_alive(pid: u32) -> bool {
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .output();
-        match output {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")),
-            Err(_) => false,
-        }
-    }
-    #[cfg(unix)]
-    fn process_alive(pid: u32) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
+    use crate::common::process_alive;
     // A server that never answers initialize: the handshake times out, and
     // connect must tear the transport (and thereby the child process) down
     // instead of leaking a live server.

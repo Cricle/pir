@@ -108,11 +108,11 @@ with no mode-plugin lane. See [durable-spec.md](durable-spec.md).
 
 ## RPC and server
 
-`rpc` speaks JSON Lines RPC over stdin/stdout ([rpc.md](rpc.md)).
+`rpc` speaks JSON Lines RPC over stdin/stdout ([remote.md](remote.md#rpc)).
 
 `server` is the remote session server. It requires `PIR_SERVER_AUTH_TOKEN`;
 `--unix <path>` binds a Unix socket, and `--allow-unauthenticated` is a
-local-development escape hatch only ([security.md](security.md)).
+local-development escape hatch only ([remote.md](remote.md#security-model)).
 
 `client` connects to a remote server and prints its session count.
 
@@ -162,7 +162,7 @@ elapsed first. The status report stays on stdout either way, so
 
 ## Checkpoint
 
-Per-session file checkpoints: `list`, `restore`, `run`.
+Per-session file checkpoints: `list`, `restore`.
 
 ## Foreman
 
@@ -178,7 +178,7 @@ MCP server management: `add`, `remove`, `check`, `login`, `logout`
 
 `install` / `remove` / `uninstall` take a package source — a git URL,
 `npm:<name>`, or a local path. `-l` / `--local` writes project settings instead
-of user settings ([packages.md](packages.md)).
+of user settings ([customization.md](customization.md#packages)).
 
 `list` lists installed packages from user and project settings. `update`
 refreshes them: `--models`, `--extensions`, `--all`, `--self`, `--force`.
@@ -220,8 +220,8 @@ Accepted by every subcommand (`global = true`).
 | `--api-key <key>` | Explicit credential |
 | `--thinking <LEVEL>` | Thinking level |
 | `--system-prompt <TEXT>` / `--append-system-prompt <TEXT>` | Override / append the prompt |
-| `--perf-profile <name>` | `balanced` (default) or `efficient` ([performance-profiles.md](performance-profiles.md)) |
-| `--check <CMD>` | A verification command the run must actually execute — exit 0, after the last edit — before it may report done. Repeatable and matched verbatim. Persisted with an ordinary session. For `pir task`, checks live in the durable checkpoint and `--check` cannot be combined with `--task-id` ([verification-floor.md](verification-floor.md)) |
+| `--perf-profile <name>` | `balanced` (default) or `efficient` ([settings.md](settings.md#performance-profiles)) |
+| `--check <CMD>` | A verification command the run must actually execute — exit 0, after the last edit — before it may report done. Repeatable and matched verbatim. Persisted with an ordinary session. For `pir task`, checks live in the durable checkpoint and `--check` cannot be combined with `--task-id` ([foreman.md](foreman.md#verification-floor-check)) |
 
 ### Tools and extensions
 
@@ -241,9 +241,9 @@ Accepted by every subcommand (`global = true`).
 
 | Flag | Effect |
 |---|---|
-| `--skill <PATH>` / `--no-skills` | Skill paths / disable discovery ([skills.md](skills.md)) |
-| `--prompt-template <PATH>` / `--no-prompt-templates` | Prompt templates ([prompt-templates.md](prompt-templates.md)) |
-| `--theme <PATH>` / `--use-theme <NAME>` / `--no-themes` | Themes ([themes.md](themes.md)) |
+| `--skill <PATH>` / `--no-skills` | Skill paths / disable discovery ([customization.md](customization.md#skills)) |
+| `--prompt-template <PATH>` / `--no-prompt-templates` | Prompt templates ([customization.md](customization.md#prompt-templates)) |
+| `--theme <PATH>` / `--use-theme <NAME>` / `--no-themes` | Themes ([tui.md](tui.md#themes)) |
 | `--mode <MODE>` | Run/output host: `text` (default print), `json` (JSONL event stream), or `rpc` |
 | `--tui-mode <MODE>` | TUI layout mode |
 
@@ -264,4 +264,4 @@ Accepted by every subcommand (`global = true`).
 
 - [`settings.md`](settings.md) — the settings.json surface behind these flags
 - [`environment-variables.md`](environment-variables.md) — every `PI_*`/`PIR_*` var
-- [`security.md`](security.md) — server auth, trust, and remote-execution defaults
+- [`remote.md`](remote.md#security-model) — server auth, trust, and remote-execution defaults

@@ -129,7 +129,15 @@ async function copyCommand(): Promise<void> {
         </div>
 
         <div class="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-sm">
-          <a href="#usage" class="text-[var(--text-muted)] transition-colors hover:text-[var(--text)]">
+          <a href="#versus" class="text-[var(--text-muted)] transition-colors hover:text-[var(--text)]">
+            {{ t('home.jumpVersus') }}
+          </a>
+          <span class="text-[var(--line-strong)]">·</span>
+          <a href="#performance" class="text-[var(--text-muted)] transition-colors hover:text-[var(--text)]">
+            {{ t('home.jumpPerf') }}
+          </a>
+          <span class="text-[var(--line-strong)]">·</span>
+          <a href="#verify" class="text-[var(--text-muted)] transition-colors hover:text-[var(--text)]">
             {{ t('home.jumpUsage') }}
           </a>
           <span class="text-[var(--line-strong)]">·</span>

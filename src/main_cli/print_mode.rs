@@ -145,7 +145,7 @@ pub(super) async fn run_print_mode(request: PrintModeRequest<'_>) -> Result<()> 
     // foreman reviewer gate — it refuses that lane — so the floor is the only
     // gate `unverified` can come from.) The message names what failed so the
     // result is actionable rather than a bare code.
-    if outcome.unverified {
+    if outcome.unverified && !json_output {
         eprintln!(
             "pir: run finished UNVERIFIED — the declared --check was never satisfied. The output \
              above is the model's claim, not a verified result."

@@ -224,25 +224,7 @@ fn serve_frame_overflow(mode: &str) {
 // Process helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
-    let output = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output();
-    match output {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")),
-        Err(_) => false,
-    }
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
+use crate::common::process_alive;
 
 fn read_pid_file(path: &Path) -> u32 {
     for _ in 0..100 {

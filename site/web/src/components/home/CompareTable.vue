@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { compareRows } from '@/data/compare'
 import { useLocalized } from '@/i18n/useLocalized'
 import { useReveal } from '@/composables/useReveal'
+import { fillSiteFacts, useSiteInfo } from '@/composables/useSiteInfo'
 
 /**
  * Upstream vs pir — as a matrix that can be scanned, not read.
@@ -20,6 +21,11 @@ import { useReveal } from '@/composables/useReveal'
  */
 const { t } = useI18n()
 const localize = useLocalized()
+const site = useSiteInfo()
+
+/** Fill `{protocol}` and the other live repository facts at render time. */
+const text = (value: { en: string; zh: string }): string =>
+  fillSiteFacts(localize(value), site.value)
 const { revealed: headIn } = useReveal('compare-head')
 const { revealed: tableIn } = useReveal('compare-table')
 
@@ -62,10 +68,10 @@ const differs = computed(() => compareRows.filter((row) => row.upstream !== null
           class="card border-[var(--color-accent)]/25 p-4"
         >
           <p class="text-[0.82rem] font-semibold text-[var(--text)]">
-            {{ localize(row.dimension) }}
+            {{ text(row.dimension) }}
           </p>
           <p class="mt-1.5 text-[0.78rem] leading-relaxed text-[var(--text-muted)]">
-            {{ localize(row.pir) }}
+            {{ text(row.pir) }}
           </p>
           <p class="mt-2 font-mono text-[0.66rem] uppercase tracking-[0.08em] text-[var(--color-accent)]">
             {{ t('home.compareAbsent') }}
@@ -100,13 +106,13 @@ const differs = computed(() => compareRows.filter((row) => row.upstream !== null
               class="border-b border-[var(--line)] last:border-0"
             >
               <td class="px-4 py-2.5 text-[0.8rem] font-medium text-[var(--text)]">
-                {{ localize(row.dimension) }}
+                {{ text(row.dimension) }}
               </td>
               <td class="px-4 py-2.5 text-[0.8rem] leading-snug text-[var(--text-dim)]">
-                {{ localize(row.upstream!) }}
+                {{ text(row.upstream!) }}
               </td>
               <td class="px-4 py-2.5 text-[0.8rem] leading-snug text-[var(--text-muted)]">
-                {{ localize(row.pir) }}
+                {{ text(row.pir) }}
               </td>
             </tr>
           </tbody>
