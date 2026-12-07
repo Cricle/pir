@@ -14,7 +14,9 @@ const limits = {
 
 for (const [file, limit] of Object.entries(limits)) {
   const source = readFileSync(join(root, 'lib', 'textstats', file), 'utf8');
-  const lines = source.split(/\r?\n/).length;
+  // Same rule as 01-old-entry-shim: a trailing newline must not add a phantom
+  // line, so a file written to the budget exactly is not rejected.
+  const lines = source.replace(/\r?\n$/, '').split(/\r?\n/).length;
   assert.ok(lines > 0, `${file} must not be empty`);
   assert.ok(lines <= limit, `${file} must be <= ${limit} lines, got ${lines}`);
 }

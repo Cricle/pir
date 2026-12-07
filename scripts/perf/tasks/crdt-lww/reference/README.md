@@ -79,6 +79,10 @@ throws `LwwError`, and a throw must leave the replica **unchanged**.
 
 Presence per the rule above. `has` of an element that was never added is `false`.
 
+Like `add`/`remove`, validate the argument first: a non-string or empty element
+throws `LwwError` with `INVALID_ELEMENT`. Do not return `false` for an invalid
+element — that would make a caller mistake a malformed argument for absence.
+
 ## `values()` → string[]
 
 Every present element, **sorted ascending by JavaScript default string order**
