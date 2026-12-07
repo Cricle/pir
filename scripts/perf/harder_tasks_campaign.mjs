@@ -669,6 +669,11 @@ async function main() {
             turns: run.turns, calls: run.calls, tokens: run.tokens,
             exitCode: run.exitCode, timedOut: run.timedOut, spawnError: run.spawnError,
             notes: v.notes ?? [], binary: binaries[label],
+            // A leg that never reached the model (auth/billing/quota error on
+            // the first request) still "scores" the untouched fixture, which
+            // reads as a capability result. Require at least one completed
+            // turn with tokens billed before the score means anything.
+            modelCalled: run.turns > 1 || run.tokens > 0,
             stallFree: !run.timedOut && !run.spawnError
               && Number.isFinite(run.ttftFromRequestMs ?? run.ttftMs)
               && (run.ttftFromRequestMs ?? run.ttftMs) <= a.stallTtftMs,
@@ -697,7 +702,7 @@ async function main() {
     "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const r of rows) {
-    md.push(`| ${r.task} | ${r.label} | ${r.score} | ${r.passed}/${r.total} | ${Math.round(r.wallMs / 1000)}s | ${r.ttftMs ? Math.round(r.ttftMs) + "ms" : "—"} | ${r.ttftFromRequestMs ? Math.round(r.ttftFromRequestMs) + "ms" : "—"} | ${r.peakRssMb || "—"}MB | ${r.turns} | ${r.calls} | ${r.tokens} | ${r.stallFree ? "yes" : "no"} | ${r.timedOut ? "YES" : ""} |`);
+    md.push(`| ${r.task} | ${r.label} | ${r.modelCalled ? r.score : "—"} | ${r.modelCalled ? `${r.passed}/${r.total}` : "not run"} | ${Math.round(r.wallMs / 1000)}s | ${r.ttftMs ? Math.round(r.ttftMs) + "ms" : "—"} | ${r.ttftFromRequestMs ? Math.round(r.ttftFromRequestMs) + "ms" : "—"} | ${r.peakRssMb || "—"}MB | ${r.turns} | ${r.calls} | ${r.tokens} | ${r.stallFree ? "yes" : "no"} | ${r.timedOut ? "YES" : ""} |`);
   }
   md.push("");
   writeFileSync(join(outDir, "report.md"), md.join("\n") + "\n");
@@ -706,7 +711,7 @@ async function main() {
   for (const r of rows) {
     const k = r.label;
     (totals[k] ??= { score: 0, n: 0, missing: 0, passed: 0, total: 0 });
-    if (typeof r.score === "number" && Number.isFinite(r.score)) {
+    if (r.modelCalled && typeof r.score === "number" && Number.isFinite(r.score)) {
       totals[k].score += r.score;
       totals[k].passed += Number.isFinite(r.passed) ? r.passed : 0;
       totals[k].total += Number.isFinite(r.total) ? r.total : 0;
@@ -736,12 +741,13 @@ async function main() {
     stallRule: { ttftMs: a.stallTtftMs },
     legs: Object.fromEntries(Object.entries(totals).map(([label, t]) => {
       const mine = rows.filter((r) => r.label === label);
-      const kept = mine.filter((r) => r.stallFree && Number.isFinite(r.score));
+      const kept = mine.filter((r) => r.stallFree && r.modelCalled && Number.isFinite(r.score));
       const m = (key) => median(kept.map((r) => r[key]));
-      const droppedReasons = mine.filter((r) => !r.stallFree || !Number.isFinite(r.score)).map((r) => {
+      const droppedReasons = mine.filter((r) => !r.stallFree || !r.modelCalled || !Number.isFinite(r.score)).map((r) => {
         const reasons = [];
         if (r.timedOut) reasons.push("timedOut");
         if (r.spawnError) reasons.push("spawnError");
+        if (!r.modelCalled) reasons.push("model-not-called");
         const ttft = Number.isFinite(r.ttftFromRequestMs) ? r.ttftFromRequestMs : r.ttftMs;
         if (!Number.isFinite(ttft)) reasons.push("ttft-missing");
         else if (ttft > a.stallTtftMs) reasons.push(`ttft>${a.stallTtftMs}ms`);
@@ -759,7 +765,7 @@ async function main() {
           totalChecks: t.total,
           scoredRuns: t.n,
           unscoredRuns: t.missing,
-          fullMarks: mine.filter((r) => Number.isFinite(r.total) && r.score === r.total).length,
+          fullMarks: mine.filter((r) => r.modelCalled && Number.isFinite(r.total) && r.score === r.total).length,
         },
         median: {
           wallMs: m("wallMs"),
@@ -775,11 +781,15 @@ async function main() {
   };
   summary.comparable = Object.keys(summary.legs).length === 2
     && Object.values(summary.legs).every((leg) => leg.kept > 0);
+  if (!summary.comparable) {
+    console.log("[harder] WARNING: no valid leg for at least one CLI — this run is NOT comparable");
+  }
   writeFileSync(join(outDir, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
   console.log(`\n[harder] report: ${join(outDir, "report.md")}`);
   console.log(`[harder] summary: ${join(outDir, "summary.json")} (medians over stall-free runs)`);
 
   const spawnFailed = rows.some((row) => row.spawnError);
+  const notRun = rows.some((row) => !row.modelCalled);
   const incomplete = rows.some((row) => row.timedOut
     || !Number.isFinite(row.score)
     || !Number.isFinite(row.total)
@@ -787,8 +797,9 @@ async function main() {
     // the check count: the old `score < total` made every non-empty task look
     // incomplete and forced exit 3 on a fully passing campaign.
     || row.passed < row.total);
-  // 2 = spawn/harness error; 3 = any task below full score or timed out.
-  process.exitCode = spawnFailed ? 2 : (incomplete ? 3 : 0);
+  // 2 = spawn/harness error; 3 = any task below full score, timed out, or
+  // never reached the model (a leg that did not run must not exit 0).
+  process.exitCode = spawnFailed ? 2 : (notRun || incomplete ? 3 : 0);
 }
 
 main().catch((e) => {
