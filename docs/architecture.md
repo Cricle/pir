@@ -274,6 +274,22 @@ feature except `default`/`full` has its own
 is that profile); `mimalloc-alloc`'s switch lives in `src/main.rs`, so its
 row is `bin(cli,mimalloc-alloc)`.
 
+The rows run across `MATRIX_JOBS` parallel shards (default 4), each with its
+own target dir; the row set, flags and assertions are identical to a serial
+run. A single row costs 22–26 s even warm because a different feature set
+rebuilds `pir-core`, so overlapping rows is the only lever (`MATRIX_JOBS=1`
+restores serial).
+
+The Windows CI test job applies the same idea: eight parallel matrix jobs, one
+group each, instead of eight sequential groups on one runner. Group `N` owns the
+same `i % 8 == N-1` slice of `pir-sdk`'s integration targets that its sequential
+slot used to, and the nineteen workspace crates are partitioned by that rule as
+well — sharding only the integration step would have left every runner executing
+all nineteen crates, so the slowest crate would still have set the wall time.
+`CI_FULL_SERIAL=1` collapses the matrix to a single job that loops the same group
+list, so the serial fallback is the same code rather than a second copy of the
+job.
+
 ## Test and script paths
 
 `python -I scripts/check_docs.py` verifies the handbook against the code

@@ -456,14 +456,20 @@ negative_feature_names = "warn"
 missing_const_for_thread_local = "allow"
 
 [dev-dependencies]
-# Tests and examples were written against the pre-split single crate and use
-# the engine's third-party crates directly. They are dev-only: a consumer of
-# `pir-sdk` does not pull them in.
+# Tests and examples reach engine dependency crates through `pir::…`: `pir-core`
+# re-exports what it uses (serde, similar, grep-searcher, the swc parser, brush,
+# …), so a test that needs one gets it from the engine's public surface and must
+# NOT declare it again here. Re-declaring them only made `pir-core`'s OPTIONAL
+# features look mandatory to the test build — nineteen such entries were dead,
+# including every swc crate, brush, similar, ciborium, encoding_rs and strum.
+# A dev-dependency below is therefore something the *test target itself* names
+# (criterion, dhat, insta, proptest, reqwest as a mock client, …).
 #
 # `testing` is enabled here (not in any published feature): the integration
 # suites construct `pir::telemetry::TestTelemetry`, and a dev-dependency
 # feature-union makes that available to `cargo test` without putting the
-# in-memory recorder in a release build.
+# in-memory recorder in a release build. That entry exists solely to turn a
+# feature on for the engine, which is the one legitimate use of this table.
 pir-telemetry = { workspace = true, features = ["testing"] }
 criterion = "0.5"
 pir-phone-server = { workspace = true }
@@ -485,33 +491,18 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 sha2 = "0.10"
 hmac = "0.12"
-md-5 = "0.10"
 sha1 = "0.10"
-getrandom = "0.3"
 pbkdf2 = "0.12"
 flate2 = "1.1"
 brotli = "8"
 zstd = "0.13"
-cm-memory = { version = "0.3.1", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }
-ciborium = "0.2.2"
 unicode-width = "0.2.2"
-similar = "2"
 memchr = "2"
-swc_ecma_parser = "46.0.0"
-swc_ecma_codegen = "32.0.3"
-swc_ecma_ast = "29.0.2"
-swc_ecma_transforms_base = "50.0.0"
-swc_ecma_transforms_typescript = "56.0.0"
-swc_common = "26.0.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
-grep-searcher = "0.1"
-grep-regex = "0.1"
 ignore = "0.4"
-encoding_rs = "0.8"
 notify = "8.2"
 tokio-util = "0.7"
-strum = { version = "0.27", features = ["derive"] }
 derive_more = { version = "2", features = ["display", "from"] }
 globset = "0.4"
 semver = "1"
@@ -527,11 +518,7 @@ rmcp = { version = "3.5", default-features = false, features = [
 aes = "0.8"
 scrypt = "0.11"
 rusqlite = { version = "0.31", features = ["bundled"] }
-brush-core = "0.5.0"
-brush-builtins = "0.2.0"
 crossterm = "0.29.0"
-arboard = { version = "3", default-features = false, features = ["image-data"] }
-mermaid-text = "0.57"
 
 [target.'cfg(unix)'.dev-dependencies]
 # Integration tests (`env_client_pty.rs`) probe processes with libc directly.
@@ -552,11 +539,11 @@ windows-sys = { version = "0.52", features = [
 ] }
 
 [package.metadata.cargo-machete]
-# The package is `md-5`; the code imports its crate as `md5` (node:crypto
-# hash/hmac backend), which cargo-machete cannot see as a package use.
-# `openssl-sys` is target-only: the musl release enables its `vendored` feature
-# for native-tls, with no Rust-side import.
-ignored = ["md-5", "openssl-sys"]
+# The root package (`pir-sdk`) declares no dependency machete would flag as
+# unused: the engine's crate list lives in `crates/pir-core/Cargo.toml`, which
+# carries the `md-5`/`openssl-sys` exception itself (they are unnamed imports
+# and a target-only vendored edge, respectively). The ignore list that used to
+# sit here named two crates this package no longer depends on.
 
 # Criterion owns `main` (its own runner + report); without `harness = false`
 # cargo compiles the bench under libtest and runs 0 benchmarks.

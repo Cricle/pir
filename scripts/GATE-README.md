@@ -154,8 +154,22 @@ bash scripts/feature_matrix.sh
   list of broken configurations). **Exit 1** if any row fails, naming every
   failed row; **exit 0** only when all 131 compile. **Exit 2** = wrong cwd,
   row-count mismatch, or target dir could not be created.
-- Row output goes to `$CARGO_TARGET_DIR/feature-matrix.log` (last row only);
-  each failed row prints its own tail.
+- Row output: each shard writes `<label>.log` / `<label>.status` /
+  `<label>.tail` inside its own target dir, and the parent replays every row in
+  plan order once the shards finish — a four-way parallel run still prints one
+  deterministic transcript, with each failed row's tail under its `FAIL` line.
+- **Rows run in parallel by default.** `MATRIX_JOBS` (default **4**) splits the
+  queue round-robin across that many shards, each with its own
+  `$CARGO_TARGET_DIR/matrix-shard-<n>`; cargo locks a target dir per
+  invocation, so a shared dir would serialize the shards regardless. The rows,
+  flags, `--locked` and the OK/FAIL transcript are the same as a serial run —
+  only the scheduling changes. `MATRIX_JOBS=1` reproduces the old
+  strictly-serial behaviour; `MATRIX_KEEP_SHARDS=1` keeps the shard target
+  dirs (deleted afterwards by default).
+  Why it matters: a single row costs 22–26 s even with a warm target dir,
+  because a different feature set rebuilds `pir-core` and its dependents;
+  `CARGO_INCREMENTAL=1` does not rescue that across feature sets (measured), so
+  overlapping four rows is the only real lever.
 
 ### `scripts/gate_run_bins.ps1` / `gate_run_serial.ps1` / `gate_extract_failures.ps1`
 

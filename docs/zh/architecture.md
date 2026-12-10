@@ -267,6 +267,18 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 东西的 `minimal` 标记（裸 `minimal` 行就是该 profile）。
 `mimalloc-alloc` 的开关在 `src/main.rs`，所以它的行是 `bin(cli,mimalloc-alloc)`。
 
+各行按 `MATRIX_JOBS`（默认 4）分片并行，每片有自己的 target 目录；
+行集合、flags 与断言和串行运行完全一致。单行即使 target 目录已热也要
+22–26 秒，因为 feature 变化会重建 `pir-core`，所以并行是唯一的手段
+（`MATRIX_JOBS=1` 恢复串行）。
+
+Windows 的 CI 测试 job 用的是同一个思路：八个并行的 matrix job，各跑一组，
+而不是在一个 runner 上串行跑八组。第 `N` 组仍占据 `pir-sdk` 集成目标里
+`i % 8 == N-1` 的那一片，和它原来的串行位置完全相同；19 个工作区 crate 也按
+同一条规则分桶——只并行集成步骤的话，每个 runner 还是会跑全部 19 个 crate，
+最慢的那个 crate 依旧决定整体墙钟。`CI_FULL_SERIAL=1` 把矩阵收成一个 job、
+循环同一份分组列表，所以串行回退走的是同一段代码，而不是另抄一份会走样的 job。
+
 ## 测试与脚本路径
 
 过去遍历 `src/` 的闸门现在知道新的根：

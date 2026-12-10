@@ -96,13 +96,51 @@
 # configurations — and any failed row makes the script exit 1 with the failing
 # rows named. Exit 2 = wrong working directory / missing manifest.
 set -u
-cd "$(dirname "$0")/.." || exit 2
+# Resolve the repo root from this script's own location, then verify it really
+# holds the workspace manifest. Walking up until `Cargo.toml` appears makes the
+# script independent of how deep in `scripts/` it is invoked from (a copied or
+# relocated checkout still works), and the guard turns a wrong root into a clear
+# exit 2 instead of a pile of "could not find Cargo.toml in some parent" rows.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)" || exit 2
+REPO_ROOT="$SCRIPT_DIR"
+while [ ! -f "$REPO_ROOT/Cargo.toml" ] && [ "$REPO_ROOT" != "$(dirname "$REPO_ROOT")" ]; do
+  REPO_ROOT="$(dirname "$REPO_ROOT")"
+done
+[ -f "$REPO_ROOT/Cargo.toml" ] || { echo "FEATURE MATRIX: no Cargo.toml above $SCRIPT_DIR" >&2; exit 2; }
+cd "$REPO_ROOT" || exit 2
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target-alt}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
 export CARGO_INCREMENTAL=0
-LOG="$TARGET_DIR/feature-matrix.log"
 mkdir -p "$TARGET_DIR" || exit 2
+
+# Parallelism. Every row is an independent `cargo check`/`cargo test` over the
+# SAME package with a different feature set, so the verification is identical
+# whether the rows run one at a time or at once — only the scheduling changes.
+#
+# Why parallelising needs separate target dirs: cargo takes a lock on
+# `CARGO_TARGET_DIR` per invocation, so N rows against one dir serialize
+# regardless of how many workers exist. Each worker therefore gets its own
+# `<TARGET_DIR>/matrix-shard-<n>` (derived from TARGET_DIR, so a caller's dir
+# selection still governs where the bytes land, and the whole shard set can be
+# deleted as one unit).
+#
+# Why parallelising actually helps: a row costs ~22-26 s even on a warm dir, and
+# it is dominated by REBUILDING `pir-core` and its dependents because the
+# feature set changed. Incremental compilation does not rescue that
+# (measured: `CARGO_INCREMENTAL=1` still spent 22 s on the next row), so the
+# only lever is overlapping different feature sets on different cores.
+#
+# Default 4: the host has 8 physical cores, and each shard's `cargo` already
+# runs several rustc processes in parallel, so 4 shards keep every core busy
+# without oversubscribing memory (a full dependency build per shard). Override
+# with `MATRIX_JOBS=<n>`; `MATRIX_JOBS=1` keeps the old strictly serial
+# behaviour.
+MATRIX_JOBS="${MATRIX_JOBS:-4}"
+case "$MATRIX_JOBS" in
+  ''|*[!0-9]*) echo "FEATURE MATRIX: MATRIX_JOBS must be a positive integer" >&2; exit 2 ;;
+  0) echo "FEATURE MATRIX: MATRIX_JOBS must be >= 1" >&2; exit 2 ;;
+esac
 
 CONFIGS=(
   "minimal|"
@@ -230,13 +268,112 @@ fi
 FAILED_ROWS=()
 RUN=0
 
-# run_row NAME ARGS... — one cargo invocation, its full output into $LOG.
-# A failed row prints the tail of its own log (overwritten per row), so the
-# failure is readable without hunting through the script's stdout.
+# The queue. A row is appended as one line of tab-separated fields:
+#   `<label>\t<arg1>\t<arg2>\t…`
+# Nothing queued here may contain a tab or newline, which holds for every
+# feature/package/test name in the tables above.
+PLAN_FILE="$TARGET_DIR/matrix-plan.tsv"
+: > "$PLAN_FILE" || exit 2
+
+queue_row() {
+  label="$1"; shift
+  RUN=$((RUN + 1))
+  # Join with tabs. `printf` per field keeps a leading `-` safe (no echo/printf
+  # option parsing) and preserves an empty argument list for the bare rows.
+  {
+    printf '%s' "$label"
+    for arg in "$@"; do printf '\t%s' "$arg"; done
+    printf '\n'
+  } >> "$PLAN_FILE"
+}
+
+# Execute one plan line. The caller has already exported CARGO_TARGET_DIR to
+# this shard's own dir, so the cargo invocation never contends with another
+# worker's lock.
+#
+# Output discipline: the worker writes `<label>.status` / `<label>.tail` inside
+# its shard dir — never to the terminal directly, because interleaved stdout
+# from several concurrent cargo runs is unreadable. The parent replays every
+# result in plan order at the end, so the transcript matches the serial run.
+run_one() {
+  local line="$1"
+  local out_dir="$2"
+  local label fields
+  IFS=$'\t' read -r -a fields <<< "$line"
+  label="${fields[0]}"
+  local log="$out_dir/$label.log"
+  local rc=0
+  if [ "${SEPARATOR_ARGS[$label]+set}" = set ]; then
+    # shellcheck disable=SC2086 # the stored value is the test binary's argv
+    cargo "${fields[@]:1}" --locked -- ${SEPARATOR_ARGS[$label]} >"$log" 2>&1 || rc=$?
+  else
+    cargo "${fields[@]:1}" --locked >"$log" 2>&1 || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf 'FAIL (rc=%s)\n' "$rc" > "$out_dir/$label.status"
+    tail -20 "$log" > "$out_dir/$label.tail"
+  else
+    printf 'OK\n' > "$out_dir/$label.status"
+  fi
+}
+
+# Split the plan round-robin into MATRIX_JOBS bucket files, so each bucket is a
+# stable slice whose rows run serially inside one target dir. Round-robin keeps
+# the expensive tail rows (support crates, `all-features`, `full`) from all
+# landing in the same bucket.
+split_plan() {
+  local n="$1"; shift
+  local i=0
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >> "${PLAN_BUCKETS[$((i % n))]}"
+    i=$((i + 1))
+  done < "$PLAN_FILE"
+}
+
+# Worker: drain one bucket serially. Exported CARGO_TARGET_DIR is this shard's.
+run_bucket() {
+  local bucket="$1" out_dir="$2"
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && run_one "$line" "$out_dir"
+  done < "$bucket"
+}
+
+# Human-readable replay of every shard's result files, in plan order.
+report_plan() {
+  local i=0 line label
+  while IFS= read -r line; do
+    label="${line%%$'\t'*}"
+    shard="${MATRIX_SHARDS[$((i % ${#MATRIX_SHARDS[@]}))]}"
+    printf '%-28s ' "$label"
+    if [ -f "$shard/$label.status" ]; then
+      cat "$shard/$label.status"
+      [ -s "$shard/$label.tail" ] && cat "$shard/$label.tail"
+    else
+      echo "NO RESULT"
+    fi
+    if ! grep -q '^OK$' "$shard/$label.status" 2>/dev/null; then
+      FAILED_ROWS+=("$label")
+    fi
+    i=$((i + 1))
+  done < "$PLAN_FILE"
+}
+
+# `--`-separated test arguments are kept aside per label; only the smoke and
+# consumer rows have them.
+declare -A SEPARATOR_ARGS=()
+
+# run_row NAME ARGS... — queue one cargo invocation. Kept as the single
+# entry point every row uses, so adding a row stays a one-line change.
 run_row() {
   label="$1"; shift
-  printf '%-28s ' "$label"
-  RUN=$((RUN + 1))
+  queue_row "$label" "$@"
+}
+
+# Split ARGS on `--`: cargo args go to the plan line, the test filter is stashed
+# for run_one. (Cargo's `--` separates the test binary's argv.)
+split_row() {
+  label="$1"; shift
   cargo_args=()
   test_args=()
   after_separator=0
@@ -250,22 +387,16 @@ run_row() {
     fi
   done
   if [ "$after_separator" -eq 1 ]; then
-    if cargo "${cargo_args[@]}" --locked -- "${test_args[@]}" >"$LOG" 2>&1; then
-      echo "OK"
-    else
-      rc=$?
-      echo "FAIL (rc=$rc)"
-      tail -20 "$LOG"
-      FAILED_ROWS+=("$label")
-    fi
-  elif cargo "${cargo_args[@]}" --locked >"$LOG" 2>&1; then
-    echo "OK"
-  else
-    rc=$?
-    echo "FAIL (rc=$rc)"
-    tail -20 "$LOG"
-    FAILED_ROWS+=("$label")
+    SEPARATOR_ARGS["$label"]="${test_args[*]}"
   fi
+  queue_row "$label" "${cargo_args[@]}"
+}
+
+queue_or_split() {
+  case " $* " in
+    *" -- "*) split_row "$@" ;;
+    *) run_row "$@" ;;
+  esac
 }
 
 for row in "${CONFIGS[@]}"; do
@@ -278,9 +409,9 @@ for row in "${CONFIGS[@]}"; do
   [ "$name" = "all-features" ] && args="--all-features"
   if [ -n "$flags" ]; then
     # shellcheck disable=SC2086 # the flags string is a deliberate word list
-    run_row "$name" check --lib $args $flags
+    queue_or_split "$name" check --lib $args $flags
   else
-    run_row "$name" check --lib $args
+    queue_or_split "$name" check --lib $args
   fi
 done
 
@@ -291,9 +422,9 @@ for row in "${BIN_CONFIGS[@]}"; do
   [ "$name" = "bin(full)" ] && args=""
   if [ -n "$flags" ]; then
     # shellcheck disable=SC2086
-    run_row "$name" check --bin pir $args $flags
+    queue_or_split "$name" check --bin pir $args $flags
   else
-    run_row "$name" check --bin pir $args
+    queue_or_split "$name" check --bin pir $args
   fi
 done
 
@@ -325,7 +456,7 @@ else
     FAILED_ROWS+=("consumer:count")
   fi
   for t in "${consumers[@]}"; do
-    run_row "consumer:$(basename "$t" .rs)" test --no-default-features --features sdk --test "$(basename "$t" .rs)" -- "$(basename "$t" .rs)"
+    queue_or_split "consumer:$(basename "$t" .rs)" test --no-default-features --features sdk --test "$(basename "$t" .rs)" -- "$(basename "$t" .rs)"
   done
 fi
 
@@ -339,7 +470,7 @@ for row in "${SMOKE_CONFIGS[@]}"; do
   target="${rest#*|}"
   args="--no-default-features"
   [ "$name" = "smoke(full)" ] && args=""
-  run_row "$name" test $args $flags --test "$target"
+  queue_or_split "$name" test $args $flags --test "$target"
  done
 
 # Extracted support crates. They are separate workspace packages, so every row
@@ -375,17 +506,56 @@ SUPPORT_CRATES=(
 EXPECTED_SUPPORT_ROWS=36
 SUPPORT_ROWS=0
 for crate in "${SUPPORT_CRATES[@]}"; do
-  run_row "crate:$crate" check -p "$crate" --no-default-features --lib
+  queue_or_split "crate:$crate" check -p "$crate" --no-default-features --lib
   SUPPORT_ROWS=$((SUPPORT_ROWS + 1))
   # The all-features twin covers the gated rows (`grep-find` aliases in
   # tool-repair, the catalog's per-builtin features).
-  run_row "crate:$crate(full)" check -p "$crate" --all-features --lib
+  queue_or_split "crate:$crate(full)" check -p "$crate" --all-features --lib
   SUPPORT_ROWS=$((SUPPORT_ROWS + 1))
 done
 if [ "$SUPPORT_ROWS" -ne "$EXPECTED_SUPPORT_ROWS" ]; then
   printf '%-28s ' "crate:count"
   echo "MISMATCH ($SUPPORT_ROWS/$EXPECTED_SUPPORT_ROWS support-crate rows — update the header)"
   FAILED_ROWS+=("crate:count")
+fi
+
+# --- execute the plan -------------------------------------------------------
+# Every row is now queued in $PLAN_FILE. This is where the work actually
+# happens: split into buckets, run each bucket in its own target dir.
+
+PLAN_BUCKETS=()
+MATRIX_SHARDS=()
+for ((n = 0; n < MATRIX_JOBS; n++)); do
+  PLAN_BUCKETS+=("$TARGET_DIR/matrix-bucket-$n.tsv")
+  # A stale shard would replay last run's status files; start clean.
+  d="$TARGET_DIR/matrix-shard-$n"
+  rm -rf "$d"
+  mkdir -p "$d" || exit 2
+  MATRIX_SHARDS+=("$d")
+done
+
+split_plan "$MATRIX_JOBS"
+
+echo "FEATURE MATRIX: $RUN rows across $MATRIX_JOBS parallel shard(s) (target dir: $TARGET_DIR)"
+
+for ((n = 0; n < MATRIX_JOBS; n++)); do
+  (
+    cd "$REPO_ROOT" || exit 2
+    export CARGO_TARGET_DIR="${MATRIX_SHARDS[$n]}"
+    run_bucket "${PLAN_BUCKETS[$n]}" "${MATRIX_SHARDS[$n]}"
+  ) &
+done
+wait
+
+echo ""
+report_plan
+
+# Reclaim the shard target dirs: each is a full `pir-sdk` dependency build, and
+# nothing needs them once the per-row status/tail files are folded into the
+# report above. The parent `$TARGET_DIR` is the caller's and is left alone.
+if [ "${MATRIX_KEEP_SHARDS:-0}" != "1" ]; then
+  for d in "${MATRIX_SHARDS[@]}"; do rm -rf "$d"; done
+  for b in "${PLAN_BUCKETS[@]}"; do rm -f "$b"; done
 fi
 
 echo ""

@@ -43,6 +43,42 @@ gained a single version anchor: every intra-workspace edge now inherits
   its only registrar requires; `bin(cli,subagent)` did not compile without it.
 - Dropped a dead `strum` dependency from `pir-core` (no `strum::` reference
   in its sources; the derive is still used by `pir-ai-types`' `image` types).
+- **19 dead dev-dependencies removed from the root package.** `pir-sdk`'s test
+  build re-declared crates the engine already exports through `pir::…` (the
+  whole `swc_*` family, `brush-core`/`brush-builtins`, `similar`, `ciborium`,
+  `encoding_rs`, `grep-searcher`/`grep-regex`, `arboard`, `mermaid-text`,
+  `cm-memory`, `getrandom`, `md-5`, `strum`). None had a single reference in
+  `src/`, `tests/`, `benches/` or `examples/`, and `--all-targets` compiles
+  without them; re-declaring them only made `pir-core`'s optional features look
+  mandatory to the test build. The table's header now states the rule (tests
+  reach those crates through `pir::`, not their own dev-dependency).
+- `fix(ci)`: the Windows test job is eight parallel matrix shards instead of
+  eight sequential groups on one runner. The partition is unchanged — group
+  `N` owns the same `i % 8 == N-1` slice of the enumerated integration targets
+  and group 1 still carries `--lib --bins` — so each shard runs exactly the
+  tests its sequential slot used to, and the wall time is the slowest shard
+  instead of the sum of eight. The nineteen workspace crates are partitioned by
+  the same rule: previously **every** shard would have run all nineteen, so the
+  slowest crate would have set each shard's wall time and parallelising only
+  the integration step would have bought almost nothing. The crate list is
+  load-balanced rather than alphabetical — index `i % 8` decides the group — so
+  the cheap leaf crates share group 1 with its extra `rpc_export_off` run while
+  `pir-core`, `pir-tui`, `pir-builtins` and `pir-phone-server` each head a group.
+  `CI_FULL_SERIAL=1` collapses the matrix to one job that loops the same group
+  list, so the fallback is the same code path instead of a second job that can
+  drift. That is a matrix expression, not a job-level `if:`: the earlier draft
+  gated the job off entirely and would have run no tests at all in serial mode.
+  The variable is `TEST_GROUPS`, not `GROUPS`, because bash overwrites an
+  inherited `GROUPS` with its own process-group ids, which silently turned the
+  loop into a no-op (`GROUPS="1 2 3"` reads back as a single numeric id).
+- `fix(matrix)`: `scripts/feature_matrix.sh` runs its 131 rows across
+  `MATRIX_JOBS` (default 4) parallel shards, each with its own target dir so
+  cargo's per-dir lock does not serialize them. Rows, flags, assertions and the
+  final OK/FAIL transcript are unchanged; only the scheduling is. Measured:
+  a row costs 22-26 s even warm (it rebuilds `pir-core` because the feature set
+  changed, and `CARGO_INCREMENTAL=1` does not help across feature sets), so
+  overlapping four rows is the only lever. `MATRIX_JOBS=1` restores the old
+  strictly serial behaviour.
 
 ### Tools and builtins
 
