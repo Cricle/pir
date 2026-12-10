@@ -17,7 +17,7 @@ Per-module truth for the upstream `pi` → pir port. Current state and evidence:
 > the crate named above.
 
 **Last verified: 2026-12-09** (the v1.8.0 upstream-sync pass; the audit is
-[`docs/upstream-drift-status-v1.8.md`](docs/upstream-drift-status-v1.8.md), whose
+[`docs/archive/upstream-drift-status-v1.8.md`](docs/archive/upstream-drift-status-v1.8.md), whose
 162 port-surface commits carry a verdict. The 2026-11-25 pass re-checked the rows
 below after the builtin extraction; the 2026-11-24 pass had refreshed crate paths,
 provider counts and the audit references).

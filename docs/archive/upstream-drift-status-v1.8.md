@@ -3,10 +3,10 @@
 Static code audit of the Rust port against the upstream TypeScript tree.
 Read-only: every row is **code evidence read from this tree**, not a test run.
 This page does not replace `cargo check`, the test harnesses, or the release
-gates; current gate evidence is [`../RESULTS.md`](../RESULTS.md) and the
-module-level port map is [`../MAPPING.md`](../MAPPING.md). The previous audit
+gates; current gate evidence is [`../../RESULTS.md`](../../RESULTS.md) and the
+module-level port map is [`../../MAPPING.md`](../../MAPPING.md). The previous audit
 (through v1.5.2) is archived at
-[`archive/upstream-drift-status.md`](archive/upstream-drift-status.md).
+[`upstream-drift-status.md`](upstream-drift-status.md).
 
 ## Counts
 

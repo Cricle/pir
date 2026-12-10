@@ -256,7 +256,7 @@ is now in `docs/sdk.md`:
 ### Upstream sync (pi v1.8.0)
 
 The port's upstream baseline moved from v1.5.2 to v1.8.0. The audit is
-[`docs/upstream-drift-status-v1.8.md`](docs/upstream-drift-status-v1.8.md);
+[`docs/archive/upstream-drift-status-v1.8.md`](docs/archive/upstream-drift-status-v1.8.md);
 this list is the behavior a user can observe:
 
 - `feat(mcp)`: `mcp.json` gained `protocol` (`auto` | `2026-07-28`). `auto`
@@ -866,7 +866,8 @@ the serialized wire shape is unchanged).
   tools in a full build (9 core + 13 default-active builtins), with the
   `efficient` profile / `--tools read,bash,edit,write` parity levers and
   `--no-extensions` spelled out (PIR-BIN-062/063 closed as documented
-  deviations; `docs/FEATURES.md` §3.1, `docs/performance-profiles.md`,
+  deviations; `docs/archive/superseded/FEATURES.md` §3.1,
+  `docs/archive/superseded/performance-profiles.md`,
   `docs/system-prompt-audit.md` §4.1).
 
 ### tests and infrastructure
@@ -883,7 +884,8 @@ the serialized wire shape is unchanged).
 
 A/B parity pass against upstream `pi` 1.4.0 (TUI, CLI, sessions, providers,
 streaming, SDK) plus a Windows portability pass. No breaking changes;
-`docs/FEATURES.md` §5b records the resource bounds this release makes visible.
+`docs/archive/superseded/FEATURES.md` §5b records the resource bounds this release
+makes visible.
 
 ### performance
 

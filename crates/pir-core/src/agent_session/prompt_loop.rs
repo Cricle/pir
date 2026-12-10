@@ -20,7 +20,7 @@ const MAX_EPHEMERAL_HISTORY_MESSAGES: usize = 1_024;
 
 /// [`MAX_EPHEMERAL_HISTORY_TOKENS`] in its public form: the estimated-token
 /// ceiling of a store-less session's in-memory transcript. Documented in
-/// `docs/FEATURES.md` (`--no-session` / SDK-without-storage) and reported on
+/// `docs/sdk.md` (`--no-session` / SDK-without-storage) and reported on
 /// every `history_trimmed` notice (PIR-BIN-075).
 pub const EPHEMERAL_HISTORY_MAX_TOKENS: u64 = MAX_EPHEMERAL_HISTORY_TOKENS;
 

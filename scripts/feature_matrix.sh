@@ -3,7 +3,7 @@
 # bin profiles must run.
 #
 # Rows (count is asserted below so this comment cannot drift):
-#   core   63 library rows: the boundary cases `docs/FEATURES.md` promises first
+#   core   63 library rows: the boundary cases `docs/architecture.md#features` promises first
 #          (bare minimal core, minimal + CLI, tui/extensions/...), then each
 #          non-provider feature alone — every selectable feature in Cargo.toml
 #          except `default`/`full` has its own row (including the seven
@@ -43,7 +43,7 @@
 #          (tui-slim), and the default `full` build.
 #          `cli,mcp` is also one of the per-builtin slim rows: the other
 #          `cli,<builtin>` rows (subagent/tool-repair/tool-search/extensions)
-#          pin the same slim-profile promise as `cli,todo` in docs/FEATURES.md
+#          pin the same slim-profile promise as `cli,todo` in docs/architecture.md
 #          §6 (only the named builtin compiles in; the rest report the
 #          documented "not compiled into this build" error).
 #          The `cli` row is the real toolless binary; `cli` itself implies
@@ -161,7 +161,7 @@ CONFIGS=(
 )
 # The first two rows are spelled explicitly: "minimal" is the bare crate and
 # "minimal+cli" is the bare crate plus the CLI argument surface. The "no-js"
-# and "tui-slim" rows mirror the documented library profiles (docs/FEATURES.md
+# and "tui-slim" rows mirror the documented library profiles (docs/architecture.md
 # §"slimming profiles"); "full" is the default build (it includes
 # `image-protocol`); "all-features" is `--all-features`.
 # The `tui` row (no `image-protocol`) compiles the text-fallback arm of

@@ -23,7 +23,8 @@ use tokio::io::AsyncReadExt;
 // The MIME sniffer is crate-free and always available; the decode/resize half
 // exists only when the `image` crate is compiled in for the read TOOL
 // (`image-tools`). `tui` also carries `dep:image`, but for its own preview /
-// settings code — it must not enable read's attachment path (docs/FEATURES.md).
+// settings code — it must not enable read's attachment path
+// (docs/architecture.md#features).
 use super::confine::ConfinedTarget;
 use super::image::{detect_supported_image_mime_type, IMAGE_TYPE_SNIFF_BYTES};
 #[cfg(feature = "image-tools")]

@@ -19,7 +19,7 @@ pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版�
 | [extensions.md](extensions.md) | JS/TS 扩展、`pi`/`ctx` API、Code Mode、资源限制 |
 | [hooks.md](../hooks.md) | 全部钩子/事件：两个面、载荷、派发预算、机器校验矩阵（英文，暂无中文版） |
 | [customization.md](customization.md) | 技能、提示词模板、包 |
-| [builtins.md](builtins.md) | `todo`、`memory`、`context-mode`、`tool-search`、`tool-repair` |
+| [builtins.md](builtins.md) | 每个 builtin 及其 cargo feature，以及模式族（`mode`、`foreman`、`plan`） |
 | [mcp.md](mcp.md) | MCP 配置、`pir mcp`、内置 `sd` 服务、工具暴露 |
 | [remote.md](remote.md) | RPC、server/client、安全模型、手机中继 |
 | [foreman.md](foreman.md) | 任务分道、委派、审批、worktree、`--check` |

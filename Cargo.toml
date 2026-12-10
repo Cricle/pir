@@ -81,8 +81,8 @@ path = "src/main.rs"
 # front end and the core loop. The built-in tools are their own aggregate
 # `tools` feature (NOT implied by `cli`), so `--features cli` builds a real
 # toolless `pir`; TUI/RPC/server/MCP/extensions are separately gated
-# (`docs/FEATURES.md` documents the slim profiles); omitting `cli` builds only
-# the library.
+# (`docs/architecture.md#features` documents the slim profiles); omitting `cli`
+# builds only the library.
 required-features = ["cli"]
 
 # Test-only stdio MCP fixture. Keeping it a tiny bin (instead of re-executing

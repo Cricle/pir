@@ -693,11 +693,12 @@ OpenAI 兼容 adapter——而且 core adapter 刻意在不带 feature 门控的
 | 与 CLI 对等的完整接口面 | `full`（嵌入很少需要） |
 
 没有独立的 `sqlite` feature（node:sqlite/better-sqlite3 宿主 shims 依附于 `extensions`）。`tui`、
-`env`、`server`、`cli` 和 `mcp-sd` 是嵌入不需要的宿主 features；[`docs/FEATURES.md`](architecture.md#features)
-有完整矩阵、门控图和实测的按 feature 可选性/最小性矩阵（§4.1）。
+`env`、`server`、`cli` 和 `mcp-sd` 是嵌入不需要的宿主 features；[`docs/architecture.md#features`](architecture.md#features)
+有完整的 git feature 矩阵与门控图，实测的按 feature 可选性/最小性矩阵（§4.1）在
+[`docs/archive/superseded/FEATURES.md`](archive/superseded/FEATURES.md)。
 
 按 feature 的实测成本——release 二进制增量、`cargo tree` 新增的 packages，以及首次 prompt / 100 轮
-堆和 WorkingSet——在 [`docs/FEATURES.md`](architecture.md#features) §4.1 中列表。其测量载体是
+堆和 WorkingSet——在 [`docs/archive/superseded/FEATURES.md`](archive/superseded/FEATURES.md) §4.1 中列表。其测量载体是
 一个外部消费者 crate，作为本地评估证据保留在
 `.play/lanes/lane-sdk-dev/apps/quickstart-copy/`（gitignore 的工作材料，不属于发行
 package；因新鲜克隆中不存在 `.play/` 而未链接）。

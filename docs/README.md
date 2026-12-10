@@ -20,7 +20,7 @@ list.
 | [extensions.md](extensions.md) | JS/TS extensions, the `pi`/`ctx` API, Code Mode, limits |
 | [hooks.md](hooks.md) | Every hook/event: both faces, payloads, dispatch budgets, the machine-checked matrix |
 | [customization.md](customization.md) | Skills, prompt templates, packages |
-| [builtins.md](builtins.md) | `todo`, `memory`, `context-mode`, `tool-search`, `tool-repair` |
+| [builtins.md](builtins.md) | Every builtin, its cargo feature, and the mode family (`mode`, `foreman`, `plan`) |
 | [mcp.md](mcp.md) | MCP config, `pir mcp`, the built-in `sd` server, tool exposure |
 | [remote.md](remote.md) | RPC, server/client, security model, the phone relay |
 | [foreman.md](foreman.md) | Lane sizing, delegation, approvals, worktrees, `--check` |
@@ -45,7 +45,7 @@ list.
 | [`../MAPPING.md`](../MAPPING.md) | Per-module TS → Rust port map |
 | [`archive/README.md`](archive/README.md) | Historical plans, audits, and superseded specs |
 | [`../UPDATING.md`](../UPDATING.md) | Procedure for absorbing a new upstream release |
-| [upstream-drift-status-v1.8.md](upstream-drift-status-v1.8.md) | Per-commit audit of `v1.5.2..v1.8.0` |
+| [archive/upstream-drift-status-v1.8.md](archive/upstream-drift-status-v1.8.md) | Per-commit audit of `v1.5.2..v1.8.0` (historical) |
 
 English is canonical. A Chinese page that does not exist yet falls back to
 English on the site.

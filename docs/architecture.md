@@ -244,8 +244,9 @@ opt-in path to the upstream four; an explicit `--tools` wins.
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | bare + the needed `provider-*` / `sdk` |
 
-**Verification.** `bash scripts/feature_matrix.sh` asserts 125 cargo
-invocations: 89 root-package rows and 36 support-crate rows. Every selectable
+**Verification.** `bash scripts/feature_matrix.sh` asserts 127 cargo
+invocations: 91 root-package rows (63 library, 18 binary, 2 SDK-consumer,
+8 runtime-smoke) and 36 support-crate rows. Every selectable
 feature except `default`/`full` has its own
 `cargo check --lib --no-default-features --features <f>` row.
 

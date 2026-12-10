@@ -170,7 +170,7 @@ fn diagnostics_name_the_leaf_feature_for_each_disabled_tool() {
 /// `image-tools` ALONE. `tui` also compiles the `image` crate (preview /
 /// settings), but it must not turn read into an image-attaching tool: the
 /// documented `tui`-without-`image-tools` shape reports the image type/size and
-/// attaches nothing (docs/FEATURES.md §5).
+/// attaches nothing (docs/architecture.md#features).
 #[cfg(feature = "tool-read")]
 #[tokio::test]
 async fn read_image_attachment_is_gated_on_image_tools_not_tui() {

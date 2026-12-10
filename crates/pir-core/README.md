@@ -56,7 +56,7 @@ zero-optional-feature profile that is still a runnable agent. `Cargo.toml`
 ## Documentation
 
 - [Architecture](https://github.com/Cricle/pir/blob/master/docs/architecture.md) — the workspace split and the dependency direction.
-- [Features](https://github.com/Cricle/pir/blob/master/docs/FEATURES.md) — every cargo feature and the off-error contract.
+- [Features](https://github.com/Cricle/pir/blob/master/docs/architecture.md#features) — every cargo feature and the off-error contract.
 - [SDK guide](https://github.com/Cricle/pir/blob/master/docs/sdk.md) — embedding through the facade.
 
 ## License

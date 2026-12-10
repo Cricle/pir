@@ -78,8 +78,7 @@
 //! `grep-find`, `image-tools`, `mcp-sd`, `client`) lives in `Cargo.toml`;
 //! `scripts/feature_matrix.sh` compiles every documented configuration.
 //!
-//! Design and acceptance criteria: `docs/FEATURES.md`,
-//! `docs/architecture.md`.
+//! Design and acceptance criteria: `docs/architecture.md`.
 
 // Unsafe-code gate: no new `unsafe` may enter the crate. The only exceptions
 // are platform/FFI boundaries, each of which opts in at its module with a
@@ -192,7 +191,7 @@ pub mod logging;
 // `AgentSession` + one OpenAI-compatible provider + one `read_file` tool +
 // an in-memory transcript. Compiled unconditionally so
 // `--no-default-features` is still a runnable agent, while the default `full`
-// build keeps every existing surface. Design: docs/FEATURES.md §4.
+// build keeps every existing surface. Design: docs/architecture.md#features.
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod minimal;
