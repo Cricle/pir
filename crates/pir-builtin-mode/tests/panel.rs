@@ -430,11 +430,20 @@ fn an_idle_panel_keeps_the_mode_setup_it_was_configured_with() {
     assert!(joined.contains("round 2"), "{joined}");
     // The panel prints the checks' count and source; the commands themselves
     // are the plan section's job.
-    assert!(joined.contains("checks: 1 declared (flag)"), "{joined}");
+    assert!(joined.contains("checks: 1 (flag)"), "{joined}");
     // And the band still shows the same facts.
     let band = status_band(&snapshot, 200).unwrap_or_default();
     assert!(band.contains("lane large"), "{band}");
     assert!(band.contains("1 check (flag)"), "{band}");
+    // An unrecognized source falls back to the same word on both surfaces.
+    // The old panel row said `1 declared (none)` — it contradicted itself,
+    // because the checks are present and only their producer is unknown.
+    snapshot.check_source = Some("something-from-a-newer-build".to_owned());
+    let joined = panel_lines(&snapshot, 100).join("\n");
+    assert!(joined.contains("checks: 1 (declared)"), "{joined}");
+    assert!(!joined.contains("(none)"), "{joined}");
+    let band = status_band(&snapshot, 200).unwrap_or_default();
+    assert!(band.contains("1 check (declared)"), "{band}");
     // No two consecutive blank rows anywhere.
     assert!(
         !lines

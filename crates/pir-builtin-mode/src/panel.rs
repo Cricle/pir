@@ -542,13 +542,17 @@ pub fn panel_lines(snapshot: &ForemanSnapshot, width: usize) -> Vec<String> {
     if !snapshot.checks.is_empty() {
         lines.push(clip(
             &format!(
-                "  checks: {} declared ({})",
+                "  checks: {} ({})",
                 snapshot.checks.len(),
                 // One tag vocabulary for both surfaces; see the band's map.
+                // `declared` is the fallback on both, so a sidecar whose
+                // `source` says something this build does not know still reads
+                // as "declared checks of unknown producer" instead of
+                // `1 declared (none)`, which contradicted itself.
                 match snapshot.check_source.as_deref() {
                     Some("flag") => "flag",
                     Some("planned_task") | Some("plan") => "plan",
-                    _ => "none",
+                    _ => "declared",
                 },
             ),
             width,
