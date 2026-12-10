@@ -292,19 +292,37 @@ pub fn clip(line: &str, width: usize) -> String {
 /// of them. That keeps the two things a user must never lose: which mode they
 /// are in and how to open its panel. A mid-priority detail can fall off a
 /// narrow terminal; the alternative is a row that says `Foreman · dele…`.
+///
+/// Every fit check reserves the hint's own columns. Leaving it out made a row
+/// that "fitted" twelve columns too wide, and the final `clip` then cut the
+/// tail — the hint first, the activity at narrower widths — which is exactly
+/// the loss the order was supposed to prevent.
 pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
     let mode = snapshot.display_name()?;
-    // The core the band may never drop, in order. Everything after is
-    // best-effort: it is added only while the row still fits.
-    let mut core: Vec<String> = vec![mode];
-    if let Some(activity) = snapshot.activity() {
-        core.push(activity.to_owned());
-    }
+    // The hint is reserved in every measurement, so appending it last can
+    // never overflow. If even `mode · hint` does not fit, the terminal is too
+    // narrow for a shortcut and the mode alone is what survives.
     let key_hint = if snapshot.accepts_plans {
         "ctrl+shift+n"
     } else {
         "ctrl+shift+m"
     };
+    let fits_with_hint = |parts: &[String]| {
+        let mut candidate = parts.to_vec();
+        candidate.push(key_hint.to_owned());
+        UnicodeWidthStr::width(candidate.join(" · ").as_str()) <= width
+    };
+    // The core the band may never drop: the mode, and the activity when the
+    // row has room for both. The activity is the first thing to give up — it
+    // describes the mode, it does not get you into its panel.
+    let mut core: Vec<String> = vec![mode];
+    if let Some(activity) = snapshot.activity() {
+        let mut candidate = core.clone();
+        candidate.push(activity.to_owned());
+        if fits_with_hint(&candidate) {
+            core = candidate;
+        }
+    }
     let mut optional: Vec<String> = Vec::new();
     // The plan's own progress first: how far the checklist got is the whole
     // point of plan mode, and a narrow terminal should drop review chatter
@@ -388,20 +406,17 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
     }
     optional.extend(snapshot.non_default_settings());
 
-    let fits = |parts: &[String]| {
-        let joined = parts.join(" · ");
-        UnicodeWidthStr::width(joined.as_str()) <= width
-    };
     let mut parts = core.clone();
     for segment in optional {
         let mut candidate = parts.clone();
         candidate.push(segment);
-        if fits(&candidate) {
+        if fits_with_hint(&candidate) {
             parts = candidate;
         }
     }
-    // The hint is appended even when it alone overflows: `clip` will shorten
-    // the whole row, and the mode at the front survives the cut.
+    // The hint was reserved by every check above, so this can only overflow
+    // when even `mode · hint` is wider than the terminal; `clip` then shortens
+    // the row and the mode at the front survives the cut.
     parts.push(key_hint.to_owned());
     Some(clip(&parts.join(" · "), width))
 }

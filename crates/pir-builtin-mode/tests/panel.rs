@@ -203,6 +203,37 @@ fn a_narrow_band_keeps_the_mode_and_the_key_hint() {
     let band = status_band(&snapshot(), 24).unwrap_or_default();
     assert!(band.starts_with("Foreman"), "{band}");
     assert!(band.chars().count() <= 24, "{band}");
+    // The name promises the hint survives, and `clip` truncates from the tail:
+    // a row that only fits because the hint was cut is not a row that kept it.
+    assert!(band.contains("ctrl+shift"), "{band}");
+}
+
+#[test]
+fn a_band_never_overflows_because_the_hint_was_left_out_of_the_fit_check() {
+    // The fit loop measured the optional segments without the hint that is
+    // appended afterwards, so a row that "fit" was really 12 columns over and
+    // `clip` cut the tail — the hint and, at narrow widths, the activity.
+    let mut snapshot = snapshot();
+    snapshot.pending.push(ApprovalRecord::requested(
+        "w1".to_owned(),
+        "call-1".to_owned(),
+        "delegate a worker".to_owned(),
+    ));
+    for width in 24..=200 {
+        let Some(band) = status_band(&snapshot, width) else {
+            panic!("a foreman snapshot must always render a band");
+        };
+        let rendered = band.chars().count();
+        assert!(
+            rendered <= width,
+            "width {width}: band is {rendered} columns: {band:?}"
+        );
+        assert!(band.starts_with("Foreman"), "width {width}: {band:?}");
+        assert!(
+            band.contains("ctrl+shift"),
+            "width {width}: the hint was dropped: {band:?}"
+        );
+    }
 }
 
 #[test]
