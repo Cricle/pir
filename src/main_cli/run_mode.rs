@@ -1450,7 +1450,7 @@ pub(super) async fn run() -> Result<()> {
         }
         #[cfg(feature = "jobs")]
         Some(Command::Jobs { command }) => run_jobs_command(command),
-        #[cfg(feature = "subagent")]
+        #[cfg(feature = "foreman")]
         Some(Command::Foreman { command }) => foreman_mode::run(command, &config).await,
         #[cfg(all(feature = "durable", feature = "session"))]
         Some(Command::Task {

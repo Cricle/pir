@@ -223,7 +223,10 @@ stream and enforces the same turn/wall-clock/abort budgets as the inline path.
 `pir foreman run/status/logs/abort/approve/deny/resume/clean` reuses the `jobs`
 supervisor (`pir jobs`). A detached run is a normal `pir --mode json` process;
 the mode plugin restores `foreman` from the `.mode.json` sidecar, so no separate
-daemon protocol exists.
+daemon protocol exists. The group is compiled with the `foreman` builtin, not
+with `subagent` alone: `run`, and the continuation `approve`/`deny` start, both
+need the mode definition — a build without it has no `pir foreman` at all
+instead of a command whose child would settle back to normal mode.
 
 Manual approvals are asynchronous: the first run may settle at the blocked
 delegation, then `approve`/`deny` appends the decision and starts a new run.

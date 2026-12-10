@@ -9,7 +9,7 @@ changing prompts or settings.
 |---|---|---|
 | `subagent` | `subagent` | the `subagent` tool |
 | `mode` | `mode` | `/mode`, `/approvals`, lane selection, the mode panel — the mode **host** |
-| `foreman` | `foreman` | the `foreman` mode definition, `/foreman`, `ctrl+shift+m` |
+| `foreman` | `foreman` | the `foreman` mode definition, `/foreman`, `ctrl+shift+m`, `pir foreman` |
 | `plan` | `plan` | the `plan` mode definition, `submit_plan`, `/plan`, `ctrl+shift+n` |
 | `mcp` | `mcp` | MCP clients and the `mcp` tool |
 | `codemode` | `extensions` | the `codemode` sandbox tool |

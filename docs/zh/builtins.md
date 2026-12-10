@@ -8,7 +8,7 @@ pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每�
 |---|---|---|
 | `subagent` | `subagent` | `subagent` 工具 |
 | `mode` | `mode` | `/mode`、`/approvals`、分道选择、模式面板 —— 模式**宿主** |
-| `foreman` | `foreman` | `foreman` 模式定义、`/foreman`、`ctrl+shift+m` |
+| `foreman` | `foreman` | `foreman` 模式定义、`/foreman`、`ctrl+shift+m`、`pir foreman` |
 | `plan` | `plan` | `plan` 模式定义、`submit_plan`、`/plan`、`ctrl+shift+n` |
 | `mcp` | `mcp` | MCP 客户端与 `mcp` 工具 |
 | `codemode` | `extensions` | `codemode` 沙箱工具 |

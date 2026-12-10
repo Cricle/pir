@@ -1112,8 +1112,13 @@ pub enum Command {
         #[command(subcommand)]
         command: JobsCommand,
     },
+    // Gated on `foreman`, not on the `subagent` tool it delegates through:
+    // every subcommand that touches a run needs the `foreman` mode compiled
+    // in. `run` starts one, and `approve`/`deny` start the continuation that
+    // restores the mode from the sidecar. With `subagent` alone the command
+    // would exist while its child settles back to normal mode.
     /// Detached foreman runs and approvals
-    #[cfg(feature = "subagent")]
+    #[cfg(feature = "foreman")]
     Foreman {
         #[command(subcommand)]
         command: ForemanCommand,

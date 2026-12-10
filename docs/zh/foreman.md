@@ -201,7 +201,10 @@ Journal 版本 `1`；审批历史上限为 64 条记录。
 `pir foreman run/status/logs/abort/approve/deny/resume/clean` 复用 `jobs`
 supervisor（`pir jobs`）。脱离式运行是一个普通的 `pir --mode json` 进程；
 mode 插件会从 `.mode.json` 附属文件恢复 `foreman`，因此不存在单独的
-daemon 协议。
+daemon 协议。这组子命令随 `foreman` builtin 一起编译，而不是只随
+`subagent`：`run` 以及 `approve`/`deny` 启动的后续运行都需要模式定义——
+没有它的构建干脆不提供 `pir foreman`，而不是提供一个子进程会退回 normal
+模式的命令。
 
 手动审批是异步的：第一次运行可能在受阻的委派处收尾，然后 `approve`/`deny`
 追加决定并启动新的运行。不存在长期存活的多客户端 daemon，也没有
