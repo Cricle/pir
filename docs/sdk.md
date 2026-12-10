@@ -765,15 +765,20 @@ in the table above; the tier-to-tier deltas are what the script is for.
 
 | Artifact | Features | Bytes | MiB | Deps |
 |---|---|---:|---:|---:|
-| `pir-minimal` | (none) | 18,651,648 | 17.79 | 147 |
-| `quickstart` | `sdk` | 19,526,656 | 18.62 | 147 |
-| `quickstart` | `sdk,session,skills` | 20,368,896 | 19.43 | 148 |
-| `quickstart` | `sdk,session,skills,provider-openai` | 21,976,576 | 20.96 | 158 |
-| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,641,536 | 23.50 | 161 |
+| `pir-minimal` | (none) | 18,625,536 | 17.76 | 149 |
+| `quickstart` | `sdk` | 19,949,568 | 19.03 | 149 |
+| `quickstart` | `sdk,session,skills` | 20,559,360 | 19.61 | 150 |
+| `quickstart` | `sdk,session,skills,provider-openai` | 22,369,792 | 21.33 | 160 |
+| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,688,128 | 23.54 | 163 |
 | `pir` (full CLI + TUI + extensions + all builtins) | `default` | 97,080,320 | 92.58 | 436 |
 
-The step from `pir-minimal` to `sdk` is now almost entirely the embedded
-provider catalog (`catalog`: 44 JSON resources, 852 KB of `include_str!`
+Measured 2026-12-10; the `pir` row is the earlier `default`-feature
+measurement, not re-run in that pass. `Deps` is the distinct normal-dependency
+package count (`cargo tree -e normal`), not the linked-code size, so a row can
+carry a package and strip all of its code.
+
+The step from `pir-minimal` to `sdk` is 1.26 MiB, most of it the embedded
+provider catalog (`catalog`: 43 JSON resources, 859 KB of `include_str!`
 behind `CATALOG_FILES`). `sdk` implies it because the facade resolves models
 from the builtin catalog before layering `models.json`. An embed that builds
 its own `Model` in code and never calls the builtin registry — what

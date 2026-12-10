@@ -5,13 +5,17 @@
 //! `ProviderStreamHooks` owns the request/response hooks). The built-in
 //! `reqwest` implementation, the retry loop and the streaming body plumbing
 //! stay in `pir-core`'s `ai::transport`, which re-exports these items.
+//!
+//! The request method and header types come from `http`, the crate `reqwest`
+//! re-exports them from — so this seam does not make every embedder of the
+//! value types link hyper and a TLS stack just to name a verb and a header map.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::Stream;
-use reqwest::header::HeaderMap;
-use reqwest::Method;
+use http::header::HeaderMap;
+use http::Method;
 
 use crate::error::{AiError, AiResult};
 use crate::stream::ProviderStreamHooks;

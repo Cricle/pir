@@ -5,20 +5,20 @@ features. Each builtin registers the same tool/command surface as the package it
 replaces, so an installed JS package can be swapped for the native one without
 changing prompts or settings.
 
-| Builtin | Feature | Registers |
-|---|---|---|
-| `subagent` | `subagent` | the `subagent` tool |
-| `mode` | `mode` | `/mode`, `/approvals`, lane selection, the mode panel — the mode **host** |
-| `foreman` | `foreman` | the `foreman` mode definition, `/foreman`, `ctrl+shift+m`, `pir foreman` |
-| `plan` | `plan` | the `plan` mode definition, `submit_plan`, `/plan`, `ctrl+shift+n` |
-| `mcp` | `mcp` | MCP clients and the `mcp` tool |
-| `codemode` | `extensions` | the `codemode` sandbox tool |
-| `context-mode` | `context-mode` | twelve `ctx_*` tools, two hooks |
-| `tool-search` | `tool-search` | `tool_search` |
-| `tool-repair` | `tool-repair` | no tool; repairs assistant messages and requests |
-| `todo` | `todo` | `todo` tool, `/todos`, dock widget |
-| `memory` | `memory` | `memory` tool, `/memory`, auto-recall |
-| `phone` | `phone` | phone relay client |
+| Builtin | Feature | Default | Registers |
+|---|---|---|---|
+| `subagent` | `subagent` | on | the `subagent` tool |
+| `mode` | `mode` | on | `/mode`, `/approvals`, lane selection, the mode panel — the mode **host** |
+| `foreman` | `foreman` | on | the `foreman` mode definition, `/foreman`, `ctrl+shift+m`, `pir foreman` |
+| `plan` | `plan` | on | the `plan` mode definition, `submit_plan`, `/plan`, `ctrl+shift+n` |
+| `mcp` | `mcp` | off | MCP clients and the `mcp` tool |
+| `codemode` | `extensions` | off | the `codemode` sandbox tool |
+| `context-mode` | `context-mode` | off | twelve `ctx_*` tools, two hooks |
+| `tool-search` | `tool-search` | off | `tool_search` |
+| `tool-repair` | `tool-repair` | off | no tool; repairs assistant messages and requests |
+| `todo` | `todo` | on | `todo` tool, `/todos`, dock widget |
+| `memory` | `memory` | off | `memory` tool, `/memory`, auto-recall |
+| `phone` | `phone` | off | phone relay client |
 
 The mode family is three builtins on purpose. `mode` owns the singular state —
 the active mode, the approval queue, the journal, the execution contract, the
@@ -32,10 +32,12 @@ unknown mode while `/mode foreman` keeps working, and vice versa.
 
 Enable/disable with `--only-builtin` (load no JS extensions), `--no-extensions`
 (load no JS extensions or builtins), or the settings key
-`disabledBuiltinExtensions: ["todo", …]`. The default build enables all of them;
-a trimmed build reports a not-compiled diagnostic instead of silently missing
-the name. Builtins are `replaceable`: a user extension registering the same tool
-or command omits the builtin.
+`disabledBuiltinExtensions: ["todo", …]`. The default plan is the `on` rows;
+`mcp` joins on its own once `mcp.json` defines a server, and an `off` builtin
+joins when named — `-e builtin:<name>`, or `--tools <tool>` / `defaultTools`
+for the builtin owning that tool. A trimmed build reports a not-compiled
+diagnostic instead of silently missing the name. Builtins are `replaceable`: a
+user extension registering the same tool or command omits the builtin.
 
 ## `todo`
 
@@ -112,8 +114,9 @@ BM25 discovery over tools that are callable but not yet active (`codemode` and
 `deferred` exposure). One tool, `tool_search`, with `query` and an optional
 `limit` (default 8). Matches are written into the session's active set, so they
 are callable on the next request of the same run. No matches is a success with
-an empty `loaded` list, not an error. The tool is enabled by default and is
-usually activated automatically by the MCP `deferred` reach layer.
+an empty `loaded` list, not an error. The tool is never default-active: name it
+(`--tools tool_search` / `defaultTools`), or let the MCP `deferred` reach layer
+activate it.
 
 ## `tool-repair`
 

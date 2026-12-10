@@ -93,3 +93,21 @@ fn name_sets_are_identical() {
         .collect();
     assert_eq!(engine, catalog);
 }
+
+/// `--tools <name>` for a non-default builtin must bring that builtin with it,
+/// or the declared surface silently loses the tool the user asked for.
+///
+/// `memory` is the case this can regress on: it is not default-on, and the tool
+/// it registers is named `memory`, which is not a core tool name. The mapping
+/// therefore has to name it explicitly.
+#[test]
+fn an_explicit_memory_tool_selection_brings_its_builtin() {
+    let paths =
+        pir::coding_agent::tool_selection::builtin_paths_for_selected_tools(&["memory".to_owned()]);
+    assert_eq!(
+        paths,
+        vec![std::path::PathBuf::from("builtin:memory")],
+        "`--tools memory` must enable `builtin:memory`: the tool is registered by that builtin \
+         only, and the builtin is not on the default plan"
+    );
+}

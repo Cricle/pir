@@ -117,12 +117,20 @@ A new front end is a new workspace crate. Nothing in the engine changes.
    ```toml
    [package]
    name = "pir-web"
+   # Inherit the workspace single-source version/edition and the one declared
+   # `pir-core` alias (version + `default-features = false`), so the new member
+   # spells no version itself and a release bump touches none of it.
    version.workspace = true
-   edition = "2021"
+   edition.workspace = true
+   rust-version.workspace = true
 
    [dependencies]
-   pir-core = { path = "../pir-core", version = "0.3.4", default-features = false }
+   pir-core = { workspace = true }
    ```
+
+   Then add the directory to `[workspace] members`. Every intra-workspace edge
+   is already declared once in `[workspace.dependencies]`, so a new member
+   inherits the versioned alias instead of hand-writing a path+version pair.
 
 2. Drive the engine through its public surface:
    - `pir_core::sdk` — the curated embedding API (`AgentBuilder`, `Agent`,
@@ -200,7 +208,10 @@ the TUI's image path no longer needs the engine to know about the TUI.
 compiled; every other surface is a cargo feature. A feature-off build must stay
 usable: the command is absent or returns the documented off-error
 (``this build was built without the `X` feature``), never a panic or a silent
-no-op. The `pir grep|sed` native fallback is the one deliberate silent swap.
+no-op. Two fallbacks are deliberate silent swaps: `pir grep|sed` runs the system
+binary when the feature is off, and the `bash` tool spawns the external shell
+without `brush`. `otel` off is not a swap: requests simply leave without trace
+headers.
 
 | Feature | Gates |
 |---|---|
@@ -218,12 +229,21 @@ no-op. The `pir grep|sed` native fallback is the one deliberate silent swap.
 | `todo`, `memory`, `tool-search`, `tool-repair`, `phone` | the matching builtin |
 | `jobs` | `pir jobs` + detached supervisor; implied by `cli` |
 | `checkpoint-cli` | the `pir checkpoint` argv surface; implied by `cli` |
-| `provider-openai`, `provider-anthropic`, `provider-google`, `provider-bedrock`, `provider-mistral` | the named wire adapters; the plain OpenAI-compatible chat adapter is core |
+| `provider-openai`, `provider-anthropic`, `provider-google`, `provider-bedrock`, `provider-mistral` | the named wire adapters. `provider-openai` is also what builds the plain OpenAI-compatible chat adapter from `models.json`/the catalog for the normal binary; its *type* is core so `pir-minimal` streams with no `provider-*` feature |
 | `catalog` | the embedded provider catalog; implied by `sdk` |
 | `tools` | the seven `tool-*` leaves (`read`, `bash`, `powershell`, `edit`, `write`, `ls`, `background`) |
 | `grep-find` | in-process ripgrep `grep`/`find`; an independent leaf, not implied by `tools` |
 | `image-tools` / `image-protocol` | inline images in `read` / TUI half-block previews |
+| `brush` | embedded bash-compatible shell for the `bash` tool (`pir __brush`); off, the tool spawns the external shell |
+| `env` | file-watch dependencies only (`notify`, `ignore`); no surface of its own |
+| `env-daemon` | `pir env-daemon` file-op workers (implies `env`) |
+| `js-jit` | QuickJS JIT backend for extensions; off by default, and even on it attaches nothing until `PIR_EXT_JIT=1` picks a policy |
+| `otel` | W3C trace-context injection on provider requests; no extra dependency |
+| `mimalloc-alloc` | swap the process allocator to mimalloc (the perf harness's A/B) |
+| `durable` | the `pir-durable` conversation/task/document runtime re-exported at `crate::durable`; default-on, and a slim embed can leave it off |
 | `sdk` | `pir::sdk` facade |
+| `minimal` | marker only: the minimal profile is `--no-default-features` (it builds `pir-minimal`); naming this feature adds nothing |
+| `telemetry-testing` | test-only telemetry hooks (never a shipping surface) |
 | `full` | all of the above |
 
 **Default tool loadout.** A full build with no `--tools` / `defaultTools`
@@ -244,11 +264,15 @@ opt-in path to the upstream four; an explicit `--tools` wins.
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | bare + the needed `provider-*` / `sdk` |
 
-**Verification.** `bash scripts/feature_matrix.sh` asserts 127 cargo
-invocations: 91 root-package rows (63 library, 18 binary, 2 SDK-consumer,
-8 runtime-smoke) and 36 support-crate rows. Every selectable
+**Verification.** `bash scripts/feature_matrix.sh` asserts 131 cargo
+invocations: 95 root-package rows (66 library, 19 binary, 2 SDK-consumer,
+8 runtime-smoke) and 36 support-crate rows. Every selectable root-package
 feature except `default`/`full` has its own
-`cargo check --lib --no-default-features --features <f>` row.
+`cargo check --lib --no-default-features --features <f>` row, apart from
+`js-jit` (covered by the `all-features` row), the test-only
+`telemetry-testing`, and the inert `minimal` marker (the bare `minimal` row
+is that profile); `mimalloc-alloc`'s switch lives in `src/main.rs`, so its
+row is `bin(cli,mimalloc-alloc)`.
 
 ## Test and script paths
 

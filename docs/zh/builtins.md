@@ -4,20 +4,20 @@ pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每�
 替代的包相同的工具/命令表面，因此已安装的 JS 包可以换成原生实现，而无需改动提示
 词或设置。
 
-| 内置能力 | Feature | 注册内容 |
-|---|---|---|
-| `subagent` | `subagent` | `subagent` 工具 |
-| `mode` | `mode` | `/mode`、`/approvals`、分道选择、模式面板 —— 模式**宿主** |
-| `foreman` | `foreman` | `foreman` 模式定义、`/foreman`、`ctrl+shift+m`、`pir foreman` |
-| `plan` | `plan` | `plan` 模式定义、`submit_plan`、`/plan`、`ctrl+shift+n` |
-| `mcp` | `mcp` | MCP 客户端与 `mcp` 工具 |
-| `codemode` | `extensions` | `codemode` 沙箱工具 |
-| `context-mode` | `context-mode` | 十二个 `ctx_*` 工具、两个钩子 |
-| `tool-search` | `tool-search` | `tool_search` |
-| `tool-repair` | `tool-repair` | 无工具；修复 assistant 消息与请求 |
-| `todo` | `todo` | `todo` 工具、`/todos`、dock 组件 |
-| `memory` | `memory` | `memory` 工具、`/memory`、自动回忆 |
-| `phone` | `phone` | 手机中继客户端 |
+| 内置能力 | Feature | 默认 | 注册内容 |
+|---|---|---|---|
+| `subagent` | `subagent` | 开 | `subagent` 工具 |
+| `mode` | `mode` | 开 | `/mode`、`/approvals`、分道选择、模式面板 —— 模式**宿主** |
+| `foreman` | `foreman` | 开 | `foreman` 模式定义、`/foreman`、`ctrl+shift+m`、`pir foreman` |
+| `plan` | `plan` | 开 | `plan` 模式定义、`submit_plan`、`/plan`、`ctrl+shift+n` |
+| `mcp` | `mcp` | 关 | MCP 客户端与 `mcp` 工具 |
+| `codemode` | `extensions` | 关 | `codemode` 沙箱工具 |
+| `context-mode` | `context-mode` | 关 | 十二个 `ctx_*` 工具、两个钩子 |
+| `tool-search` | `tool-search` | 关 | `tool_search` |
+| `tool-repair` | `tool-repair` | 关 | 无工具；修复 assistant 消息与请求 |
+| `todo` | `todo` | 开 | `todo` 工具、`/todos`、dock 组件 |
+| `memory` | `memory` | 关 | `memory` 工具、`/memory`、自动回忆 |
+| `phone` | `phone` | 关 | 手机中继客户端 |
 
 模式家族故意是三个内置能力。`mode` 持有唯一的那份状态 —— 当前模式、审批队列、
 journal、执行契约、`mode`/`mode_phase` 状态栏单元格、band 与面板；`foreman` 与
@@ -28,9 +28,11 @@ journal、执行契约、`mode`/`mode_phase` 状态栏单元格、band 与面板
 `/mode foreman` 照常工作，反之亦然。
 
 启用/禁用：`--only-builtin`（不加载 JS 扩展）、`--no-extensions`（JS 与内置都不
-加载），或设置 `disabledBuiltinExtensions: ["todo", …]`。默认构建全部启用；裁剪
-构建会报告“未编译”诊断，而不是静默缺失。内置能力是 `replaceable`：用户扩展注册
-同名工具或命令时，内置实现会让位。
+加载），或设置 `disabledBuiltinExtensions: ["todo", …]`。默认计划就是“开”的那几
+行；`mcp` 在 `mcp.json` 定义了服务器后自动加入，“关”的内置能力需显式点名才加
+入 —— `-e builtin:<名称>`，或对拥有该工具的 builtin 用 `--tools <工具>` /
+`defaultTools`。裁剪构建会报告“未编译”诊断，而不是静默缺失。内置能力是
+`replaceable`：用户扩展注册同名工具或命令时，内置实现会让位。
 
 ## `todo`
 
@@ -94,7 +96,8 @@ Think-in-code 执行加 FTS5 知识库。模型写 JavaScript/TypeScript，在�
 对“可调用但尚未激活”的工具（`codemode` 与 `deferred` 暴露）做 BM25 发现。一个
 `tool_search` 工具，参数 `query` 与可选 `limit`（默认 8）。匹配会写入会话活动集，
 因此同一次运行的下一请求即可调用。没有匹配是成功，返回空 `loaded` 列表，不是
-错误。工具默认启用，通常由 MCP 的 `deferred` 层自动激活。
+错误。该工具从不默认激活：点名（`--tools tool_search` / `defaultTools`）才会
+激活，或由 MCP 的 `deferred` 层自动激活。
 
 ## `tool-repair`
 

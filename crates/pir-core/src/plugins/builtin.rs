@@ -183,9 +183,10 @@ pub struct BuiltinExtensionDef {
     /// Optional extraction hook for session-specific paths and runtime attach.
     pub rewire: Option<BuiltinRewire>,
     /// Whether `default_builtin_paths` puts this builtin on the plan when no
-    /// explicit `builtin:<name>`/settings entry names it. Existing builtins are
-    /// on by default; `phone` is off (it binds a local port and holds a server
-    /// task until `phone-start`).
+    /// explicit `builtin:<name>`/settings entry names it. On: the mode family
+    /// and `todo`; off: the rest (`mcp` joins on its own once `mcp.json`
+    /// defines a server; `phone` binds a local port and holds a server task
+    /// until `phone-start`).
     pub default_enabled: bool,
 }
 
@@ -278,8 +279,9 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // batch (`ctx_batch`) and the 2,048-byte journal block (`ctx_resume`).
     // Execution reuses the embedded QuickJS runtime and its node compatibility
     // suite (the same engine `pir js` and JS extensions use); the index uses
-    // the bundled SQLite. Default-enabled but lazy: no runtime and no DB handle
-    // until the first execute/index call. Replaceable: a user extension
+    // the bundled SQLite. OFF by default (an opt-in builtin), but lazy once
+    // enabled: no runtime and no DB handle until the first execute/index call.
+    // Replaceable: a user extension
     // registering any of the same tool names omits it. Absent in a build without the
     // `context-mode` feature, so `builtin:context-mode` reports the
     // unknown-builtin error there.

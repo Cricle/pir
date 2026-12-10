@@ -6,7 +6,7 @@ dependency.
 
 ## Status
 
-0.3.4. End-to-end functional: agent loop, providers, sessions, extensions, TUI,
+0.3.5. End-to-end functional: agent loop, providers, sessions, extensions, TUI,
 RPC, server/client, SDK, builtins, and durable multi-phase tasks. Settled scope:
 chord delta subset only; llama.cpp N/A; library-first.
 
@@ -65,7 +65,7 @@ providers, sessions, config, prompt/skills, and the plugin framework.
 
 ```toml
 # Package name `pir-sdk`; the library is still imported as `pir`.
-pir-sdk = { version = "0.3.4", default-features = false, features = ["sdk"] }
+pir-sdk = { version = "0.3.5", default-features = false, features = ["sdk"] }
 ```
 
 The workspace splits the engine (`pir-core`, no terminal dependency), the

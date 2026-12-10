@@ -53,10 +53,11 @@ pub mod grep_engine;
 pub use grep_engine::search_budget_for_tests;
 // `pub(crate)`: the print host sniffs `@file` image attachments with the same
 // detector the read tool uses (single source of truth for the format set).
-// Only those two consumers exist, so a build with neither `print` nor
-// `tool-read` (a minimal SDK embed) compiles no image module at all — instead
-// of compiling the sniffer's helpers as dead code.
-#[cfg(any(feature = "print", feature = "tool-read"))]
+// Three consumers: `print`, the `read` tool, and the queue's resize limits
+// (`image-resize` alone still normalizes queued images, so it needs this
+// module too). A build with none of them compiles no image module at all —
+// instead of compiling the sniffer's helpers as dead code.
+#[cfg(any(feature = "print", feature = "tool-read", feature = "image-resize"))]
 pub mod image;
 #[cfg(feature = "tool-ls")]
 mod ls;

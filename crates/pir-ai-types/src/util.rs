@@ -548,7 +548,7 @@ pub fn append_chatgpt_usage_hint(message: &str) -> String {
 /// the provider id or the exact request host `openrouter.ai`.
 pub fn is_openrouter_model(model: &Model) -> bool {
     model.provider == "openrouter"
-        || reqwest::Url::parse(&model.base_url)
+        || url::Url::parse(&model.base_url)
             .ok()
             .and_then(|url| url.host_str().map(|host| host == "openrouter.ai"))
             .unwrap_or(false)

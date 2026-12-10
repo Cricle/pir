@@ -31,8 +31,10 @@ const DEFAULT_INPUT_SOURCE: &str = "interactive";
 /// The tiny model surface the shared `@file` resize-limit resolver reads
 /// (`Model.compat.inputLimits`, else `Model.inputLimits`). The impl lives here
 /// because `coding_agent::tools::image` must stay free of crate-internal paths
-/// (an integration test includes it verbatim).
-#[cfg(any(feature = "print", feature = "tool-read"))]
+/// (an integration test includes it verbatim). It follows the same three
+/// consumers as that module: `print`, `tool-read`, and the queue's
+/// `image-resize` normalization.
+#[cfg(any(feature = "print", feature = "tool-read", feature = "image-resize"))]
 impl crate::coding_agent::tools::image::ImageResizeLimitsSource for crate::ai::types::Model {
     fn image_resize_input_limits(&self) -> Option<&serde_json::Value> {
         self.compat

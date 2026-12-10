@@ -183,12 +183,88 @@ struct DeclaredDependency {
 ///
 /// Returns the `is_development` flag. `target.'cfg(..)'.dependencies` and the
 /// `[dependencies.x]` sub-table form are both recognised.
+///
+/// `[workspace.dependencies]` is NOT a package's dependency table: it is the
+/// alias block that members inherit from. Treating it as a sub-table named
+/// `dependencies` would invent a bogus dependency for the root package, and
+/// hide the aliases from the version gate that actually has to read them.
 fn dependency_section(header: &str) -> Option<bool> {
     let normalized = header.replace('"', "");
+    if normalized.trim() == "workspace.dependencies" {
+        return None;
+    }
     let is_dev =
         normalized.contains("dev-dependencies") || normalized.contains("build-dependencies");
     let is_any = is_dev || normalized.contains("dependencies");
     is_any.then_some(is_dev)
+}
+
+/// Every `[workspace.dependencies]` alias, as `(key, declared version)`.
+///
+/// Members write `pir-ai-types = { workspace = true }`, so the version they
+/// publish and resolve against lives HERE, not in their own manifest. Cargo
+/// requires the literal spelling in this table (`version = { workspace = true }`
+/// is rejected), which is exactly why this is the one place a stale version can
+/// still hide after the members were unified.
+fn workspace_dependency_aliases(manifest: &str) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let mut in_block = false;
+    let mut open_inline: Option<usize> = None;
+
+    for raw in manifest.lines() {
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Any table header leaves the block (the block has no sub-tables).
+        if line.starts_with('[') {
+            in_block = false;
+            open_inline = None;
+            if line.trim_end_matches(']') == "[workspace.dependencies" {
+                in_block = true;
+            }
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if let Some(index) = open_inline {
+            let Some((field, value)) = line.split_once('=') else {
+                continue;
+            };
+            if field.trim() == "version" {
+                out[index].1 = Some(value.trim().trim_matches('"').to_owned());
+            }
+            if line.ends_with('}') {
+                open_inline = None;
+            }
+            continue;
+        }
+        let Some((key, rest)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('"').to_owned();
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('{') {
+            let mut version = None;
+            for field in inner.trim_end_matches('}').split(',') {
+                let Some((name, value)) = field.split_once('=') else {
+                    continue;
+                };
+                if name.trim() == "version" {
+                    version = Some(value.trim().trim_matches('"').to_owned());
+                }
+            }
+            out.push((key, version));
+            if !rest.contains('}') {
+                open_inline = Some(out.len() - 1);
+            }
+        } else {
+            out.push((key, Some(rest.trim_matches('"').to_owned())));
+        }
+    }
+
+    out
 }
 
 /// Parse every declared dependency of `manifest`, for all three TOML shapes.
@@ -467,6 +543,47 @@ fn every_path_dependency_version_matches_the_workspace_version() {
             );
         }
     }
+}
+
+/// The `[workspace.dependencies]` aliases carry the workspace version.
+///
+/// This is the half a member's own manifest cannot show any more: members write
+/// `pir-core = { workspace = true }`, so the version crates.io indexes comes
+/// from the alias block. A member-side-only check would pass while every
+/// published crate pointed at a version that does not exist.
+#[test]
+fn workspace_dependency_aliases_carry_the_workspace_version() {
+    let root = workspace_root();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read root manifest");
+    let workspace_version = section_value(&manifest, "workspace.package", "version")
+        .expect("[workspace.package] version");
+    let aliases = workspace_dependency_aliases(&manifest);
+    assert!(
+        !aliases.is_empty(),
+        "no [workspace.dependencies] aliases parsed; the parser is broken, not the block"
+    );
+    let mut workspace_edges = 0usize;
+    for (name, version) in aliases {
+        // An alias for a registry crate is version-pinned by its own semver
+        // requirement; only the path aliases (the workspace's own packages)
+        // must carry the exact workspace version.
+        let Some(version) = version else {
+            continue;
+        };
+        if !version.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        workspace_edges += 1;
+        assert_eq!(
+            version, workspace_version,
+            "[workspace.dependencies] `{name}` pins {version}, but the workspace version is \
+             {workspace_version}; a published crate would resolve a version that does not exist"
+        );
+    }
+    assert!(
+        workspace_edges > 0,
+        "no versioned workspace aliases found; the alias block lost its version pins"
+    );
 }
 
 #[test]

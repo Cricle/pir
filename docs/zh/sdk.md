@@ -747,15 +747,19 @@ strip = "symbols"
 
 | 产物 | Features | 字节 | MiB | 依赖 |
 |---|---|---:|---:|---:|
-| `pir-minimal` | （无） | 18,651,648 | 17.79 | 147 |
-| `quickstart` | `sdk` | 19,526,656 | 18.62 | 147 |
-| `quickstart` | `sdk,session,skills` | 20,368,896 | 19.43 | 148 |
-| `quickstart` | `sdk,session,skills,provider-openai` | 21,976,576 | 20.96 | 158 |
-| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,641,536 | 23.50 | 161 |
+| `pir-minimal` | （无） | 18,625,536 | 17.76 | 149 |
+| `quickstart` | `sdk` | 19,949,568 | 19.03 | 149 |
+| `quickstart` | `sdk,session,skills` | 20,559,360 | 19.61 | 150 |
+| `quickstart` | `sdk,session,skills,provider-openai` | 22,369,792 | 21.33 | 160 |
+| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,688,128 | 23.54 | 163 |
 | `pir`（完整 CLI + TUI + extensions + 所有 builtins） | `default` | 97,080,320 | 92.58 | 436 |
 
-从 `pir-minimal` 到 `sdk` 的增量现在几乎完全来自内嵌的
-provider catalog（`catalog`：44 个 JSON 资源，`CATALOG_FILES` 背后 852 KB 的 `include_str!`）。
+测量日期 2026-12-10；`pir` 那一行是更早的 `default` 构建结果，该轮没有重测。
+`依赖` 是正规依赖闭包里的去重包数（`cargo tree -e normal`），不是链接后的代码量：
+一行可以包含某个包，却把它的代码全部剥掉。
+
+从 `pir-minimal` 到 `sdk` 的增量是 1.26 MiB，其中大部分来自内嵌的
+provider catalog（`catalog`：43 个 JSON 资源，`CATALOG_FILES` 背后 859 KB 的 `include_str!`）。
 `sdk` 隐含它，因为 facade 在叠加 `models.json` 之前先从内置 catalog 解析模型。
 在代码中构建自己的 `Model` 且从不调用内置 registry 的嵌入——即
 `pir::minimal` 和 `pir-minimal` 的做法——会关闭它并少发布 0.83 MiB；

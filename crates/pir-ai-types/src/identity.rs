@@ -151,7 +151,7 @@ pub fn format_user_agent(identity: Option<&ClientIdentity>) -> String {
 
 /// Hostname equality against a request base URL (upstream `matchesHost`).
 fn matches_host(base_url: &str, expected_host: &str) -> bool {
-    reqwest::Url::parse(base_url)
+    url::Url::parse(base_url)
         .ok()
         .and_then(|url| url.host_str().map(|host| host == expected_host))
         .unwrap_or(false)

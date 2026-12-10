@@ -3,7 +3,7 @@
 
 /// Look up an embedded catalog file body by file name.
 ///
-/// Every resource is an `include_str!`, so the whole catalog (852 KB today,
+/// Every resource is an `include_str!`, so the whole catalog (859 KB today,
 /// `openrouter.json` alone 244 KB) is compiled into the binary that names it.
 /// The `catalog` feature owns that: an embed that brings its own
 /// `models.json` and never calls the builtin registry (the `pir-minimal`

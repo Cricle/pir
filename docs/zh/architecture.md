@@ -114,12 +114,20 @@ facade 还会把仅终端模块折叠回其历史
    ```toml
    [package]
    name = "pir-web"
+   # 继承工作区单源版本/edition，以及唯一声明的 `pir-core` 别名
+   # （版本 + `default-features = false`）：新成员自己不写版本号，
+   # 一次发版不会改到它。
    version.workspace = true
-   edition = "2021"
+   edition.workspace = true
+   rust-version.workspace = true
 
    [dependencies]
-   pir-core = { path = "../pir-core", version = "0.3.2", default-features = false }
+   pir-core = { workspace = true }
    ```
+
+   然后把目录加进 `[workspace] members`。每条工作区内依赖边都已在
+   `[workspace.dependencies]` 里声明过一次，新成员继承那个带版本的别名即可，
+   不需要手写 path + version。
 
 2. 通过其公共表面驱动引擎：
    - `pir_core::sdk`——精选的嵌入 API（`AgentBuilder`、`Agent`、
@@ -197,7 +205,9 @@ reducer 消费 `pir_core::sdk::SdkEvent` 并发出 JSON 安全的状态快照，
 `default = ["full"]`。agent 循环及其直接管线始终编译；其余表面都是 cargo
 feature。关闭 feature 的构建必须可用：命令缺失或返回文档化的 off-error
 （``this build was built without the `X` feature``），绝不 panic 或静默无效。
-`pir grep|sed` 的原生回退是唯一有意的静默替换。
+两处静默替换是有意的：`pir grep|sed` 在 feature 关闭时运行系统二进制；`brush`
+关闭时 `bash` 工具启动外部 shell。`otel` 关闭不算替换：请求只是不带 trace 头
+离开。
 
 | Feature | 门控内容 |
 |---|---|
@@ -215,12 +225,21 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `todo`、`memory`、`tool-search`、`tool-repair`、`phone` | 对应内置能力 |
 | `jobs` | `pir jobs` + 脱离式 supervisor；由 `cli` 隐含 |
 | `checkpoint-cli` | `pir checkpoint` argv 表面；由 `cli` 隐含 |
-| `provider-openai`、`provider-anthropic`、`provider-google`、`provider-bedrock`、`provider-mistral` | 对应线适配器；纯 OpenAI 兼容 chat 适配器是核心 |
+| `provider-openai`、`provider-anthropic`、`provider-google`、`provider-bedrock`、`provider-mistral` | 对应线适配器。`provider-openai` 还负责在普通二进制里从 `models.json`/目录构造纯 OpenAI 兼容 chat 适配器；该适配器的*类型*是核心，`pir-minimal` 无需任何 `provider-*` feature 即可流式运行 |
 | `catalog` | 内嵌 provider 目录；由 `sdk` 隐含 |
 | `tools` | 七个 `tool-*` 叶子（`read`、`bash`、`powershell`、`edit`、`write`、`ls`、`background`） |
 | `grep-find` | 进程内 ripgrep `grep`/`find`；独立叶子，不由 `tools` 隐含 |
 | `image-tools` / `image-protocol` | `read` 内联图片 / TUI 半块预览 |
+| `brush` | `bash` 工具的内嵌 bash 兼容 shell（`pir __brush`）；关闭时工具启动外部 shell |
+| `env` | 仅文件监视依赖（`notify`、`ignore`），自身没有表面 |
+| `env-daemon` | `pir env-daemon` 文件操作 worker（隐含 `env`） |
+| `js-jit` | extensions 的 QuickJS JIT 后端；默认关闭，开启后也要 `PIR_EXT_JIT=1` 选策略才生效 |
+| `otel` | provider 请求上的 W3C trace-context 注入；不新增依赖 |
+| `mimalloc-alloc` | 进程分配器换成 mimalloc（性能 A/B 用） |
+| `durable` | `pir-durable` 会话/任务/文档运行时，再导出为 `crate::durable`；默认开启，精简嵌入可关闭 |
 | `sdk` | `pir::sdk` facade |
+| `minimal` | 仅标记：最小 profile 是 `--no-default-features`（构建 `pir-minimal`），点名这个 feature 不会改变任何东西 |
+| `telemetry-testing` | 仅测试用的 telemetry 钩子（从不是发行表面） |
 | `full` | 以上全部 |
 
 **默认工具装载。** 没有 `--tools` / `defaultTools` 的 full 构建声明 12 个工具：
@@ -240,9 +259,13 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | 裸核心 + 所需 `provider-*` / `sdk` |
 
-**验证。** `bash scripts/feature_matrix.sh` 断言 125 次 cargo 调用：89 个根包行与
-36 个支持 crate 行。除 `default`/`full` 外，每个可选 feature 都有自己的
-`cargo check --lib --no-default-features --features <f>` 行。
+**验证。** `bash scripts/feature_matrix.sh` 断言 131 次 cargo 调用：95 个根包行
+（66 库、19 二进制、2 个 SDK 消费者、8 个运行时 smoke）与 36 个支持 crate 行。
+除 `default`/`full` 外，每个可选根包 feature 都有自己的
+`cargo check --lib --no-default-features --features <f>` 行；例外是 `js-jit`
+（由 `all-features` 行覆盖）、仅测试用的 `telemetry-testing`，以及不改变任何
+东西的 `minimal` 标记（裸 `minimal` 行就是该 profile）。
+`mimalloc-alloc` 的开关在 `src/main.rs`，所以它的行是 `bin(cli,mimalloc-alloc)`。
 
 ## 测试与脚本路径
 

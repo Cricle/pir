@@ -3,15 +3,16 @@
 # bin profiles must run.
 #
 # Rows (count is asserted below so this comment cannot drift):
-#   core   63 library rows: the boundary cases `docs/architecture.md#features` promises first
+#   core   66 library rows: the boundary cases `docs/architecture.md#features` promises first
 #          (bare minimal core, minimal + CLI, tui/extensions/...), then each
-#          non-provider feature alone — every selectable feature in Cargo.toml
-#          except `default`/`full` has its own row (including the seven
-#          per-tool leaves `tool-read`/`tool-bash`/`tool-powershell`/
-#          `tool-edit`/`tool-write`/`tool-ls`/`tool-background`, their
-#          `tool-leaves` union, the `tools` meta-feature, `grep-find`,
-#          `print`, `rpc`, `export-html`, `env`, `env-daemon`, `session`,
-#          `skills`, `sdk`, `client`), then each `provider-*` family alone,
+#          non-provider feature alone — every selectable root-package feature in
+#          Cargo.toml except `default`/`full`/`js-jit`/`telemetry-testing` has
+#          its own row (including the seven per-tool leaves
+#          `tool-read`/`tool-bash`/`tool-powershell`/`tool-edit`/`tool-write`/
+#          `tool-ls`/`tool-background`, their `tool-leaves` union, the `tools`
+#          meta-feature, `grep-find`, `print`, `rpc`, `export-html`, `env`,
+#          `env-daemon`, `session`, `skills`, `sdk`, `client`, `durable`,
+#          `catalog`, `otel`), then each `provider-*` family alone,
 #          then high-risk pairs/triples (`tui,extensions`, `tui,tool-edit`
 #          for the edit tool + preview seam, `tui,image-tools` for the read
 #          attach path + the preview, `tools,grep-find` for the two
@@ -21,7 +22,7 @@
 #          `server,phone`, `subagent,tool-search,todo`, `sdk,provider-openai`
 #          for the documented sdk-headless profile, `sdk,session,skills`),
 #          the documented slim profiles (`no-js`, `tui-slim`), and finally
-#          `--all-features` and the default `full` build. `rpc` alone
+#          `all-features` and the default `full` build. `rpc` alone
 #          deliberately does NOT imply `export-html` (see the smoke row
 #          below); `env-daemon` implies `env`, and `env` alone is a
 #          dependency-only row (no daemon, no ops). `tui-slim` deliberately
@@ -30,8 +31,12 @@
 #          `no-js` keeps it. `tools` is the meta-feature over the seven
 #          leaves; `grep-find` is an INDEPENDENT leaf (it does not imply
 #          `tools` or any `tool-*`; the `tool-grep`/`tool-find` split is
-#          deferred).
-#   bin     18 binary rows: the CLI binary's manifest minimum is `cli`
+#          deferred). `js-jit` (a tier of the `extensions` runtime) is covered
+#          by the `all-features` row; the test-only `telemetry-testing` gets
+#          no row, and neither does the inert `minimal` marker — the bare
+#          `minimal` row IS that profile (`--no-default-features` builds
+#          `pir-minimal`), so naming the feature would only duplicate it.
+#   bin     19 binary rows: the CLI binary's manifest minimum is `cli`
 #          (Cargo.toml `required-features`); `cli,tool-read` (the partial
 #          leaf build), `cli,tools`, `cli,tools,image-tools` (the inline image
 #          attach path), `cli,grep-find` (the independent search leaf),
@@ -40,7 +45,9 @@
 #          `cli,extensions` (the codemode builtin's cargo feature),
 #          `cli,brush`, `cli,client`, `cli,env-daemon`,
 #          `cli,provider-openai` (headless), `cli,tui,provider-openai`
-#          (tui-slim), and the default `full` build.
+#          (tui-slim), `cli,mimalloc-alloc` (the allocator switch, which lives
+#          in `src/main.rs` and has no `--lib` shape), and the default
+#          `full` build.
 #          `cli,mcp` is also one of the per-builtin slim rows: the other
 #          `cli,<builtin>` rows (subagent/tool-repair/tool-search/extensions)
 #          pin the same slim-profile promise as `cli,todo` in docs/architecture.md
@@ -74,10 +81,13 @@
 #          arm; the slim `--tools grep`/`--tools <core>` diagnostics live in
 #          the same target (`#[cfg(not(feature = "grep-find"))]` and the
 #          per-leaf `#[cfg(not(feature = "tool-*"))]` arms), because `g_tools`
-#          pulls sibling suites that need `tui`/`extensions`.
+#          pulls sibling suites that need `tui`/`extensions`. Those diagnostic
+#          runs ride the `pir rpc` host, not print: `cli` profiles do not build
+#          the embedded catalog, so print fails at model resolution before the
+#          loadout the diagnostics come from.
 #          `smoke(cli,tool-read)` pins the partial build: `read` is available
 #          while every other leaf reports its own missing feature.
-#   TOTAL 125 cargo invocations (89 root-package rows + 36 support-crate rows).
+#   TOTAL 131 cargo invocations (95 root-package rows + 36 support-crate rows).
 #
 # It runs in the cargo target dir the caller selects (`CARGO_TARGET_DIR`,
 # default `target-alt`); lanes run it in their own `target-lane-*` dir so an
@@ -142,6 +152,9 @@ CONFIGS=(
   "provider-google|--features provider-google"
   "provider-bedrock|--features provider-bedrock"
   "provider-mistral|--features provider-mistral"
+  "catalog|--features catalog"
+  "durable|--features durable"
+  "otel|--features otel"
   "providers-rest|--features provider-anthropic,provider-google,provider-bedrock,provider-mistral"
   "tui+extensions|--features tui,extensions"
   "tui+tool-edit|--features tui,tool-edit"
@@ -185,6 +198,7 @@ BIN_CONFIGS=(
   "bin(cli,brush)|--features cli,brush"
   "bin(cli,provider-openai)|--features cli,provider-openai"
   "bin(cli,tui,provider-openai)|--features cli,tui,provider-openai"
+  "bin(cli,mimalloc-alloc)|--features cli,mimalloc-alloc"
   "bin(full)|"
 )
 SMOKE_CONFIGS=(
@@ -202,8 +216,8 @@ SMOKE_CONFIGS=(
 # a row added without updating the header (or a stale header) fails the gate
 # before it spends any time compiling. The consumer count is asserted in the
 # consumer phase below (its glob is only known there).
-EXPECTED_LIB_ROWS=63
-EXPECTED_BIN_ROWS=18
+EXPECTED_LIB_ROWS=66
+EXPECTED_BIN_ROWS=19
 EXPECTED_CONSUMER_ROWS=2
 EXPECTED_SMOKE_ROWS=8
 if [ "${#CONFIGS[@]}" -ne "$EXPECTED_LIB_ROWS" ] ||

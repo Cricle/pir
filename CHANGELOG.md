@@ -1,53 +1,90 @@
 # Changelog
 
-## 0.3.4 (unreleased)
+## 0.3.5 (unreleased)
 
-The release that gives a task a shape: `pir task` runs ordered phases with a
-declared budget, sessions pick a lane by task size, and a run that claims
-success must show a verification command that exited 0 after the last
-mutation. Still **one binary** — there is no light profile, and no feature was
-removed from `full`.
+Modes became plugins, a subagent call stopped blocking the parent's turn,
+and foreman/plan grew a surface that says what the mode is doing. Packaging
+gained a single version anchor: every intra-workspace edge now inherits
+`[workspace.dependencies]`, so a release bump is one edit.
 
-### Durable tasks (§B)
+### Packaging
 
-`pir task` now carries a real record instead of a single prompt:
+- **One version anchor.** Every intra-workspace dependency was declaring
+  `path = "…", version = "0.3.4"` in twenty manifests. They now inherit
+  `[workspace.dependencies]`, so a release bump is `[workspace.package]
+  version` plus that one block — `scripts/bump_version.py 0.3.5` does the
+  whole edit, `--check` verifies it. The release workflow still cross-checks
+  the tag against the manifest and `.migration-info`.
+- **`default-features = false` now actually applies.** On an inherited
+  dependency, a member's `default-features = false` override is silently
+  ignored ("requires Rust 1.99+ and the 2024 edition"), which would have
+  turned every slim profile into a `full` one the moment the edges were
+  unified. The flag is declared on the `pir-core`/`pir-builtins` aliases
+  themselves, which is the shape cargo honours.
+- `pir-ai-types` is off the `reqwest` graph. The crate is pure value types
+  plus the transport *seam*, and it named `reqwest::Method`,
+  `reqwest::header::HeaderMap` and `reqwest::Url` only for those types.
+  `http` and `url` are the crates `reqwest` re-exports them from, so naming
+  them directly drops hyper, the TLS stack and tokio-net from every embedder
+  of the value types: the crate's normal-dependency closure goes 94 → 65
+  packages. The concrete client stays in `pir-core`'s `ai::transport`.
+- **Build break, fixed**: `pir-builtin-mode` is a non-optional `pir-core`
+  dependency. `plugins::mode_registry` re-exports its
+  `ModeDefinition`/`Settings`/`Phase` types unconditionally and the registry
+  is always part of `PluginHost`, so the optional declaration was wrong the
+  moment plugin-defined modes landed: `--features sdk` and even
+  `--no-default-features` (the `pir-minimal` binary) did not compile at all —
+  `unresolved import pir_builtin_mode`, six errors.
+- `fix(build)`: the `image` module and its `ImageResizeLimitsSource` impl are
+  gated `print | tool-read | image-resize`. `image-resize` alone normalizes
+  queued images and needs both, but neither was compiled for it, so the
+  `image-tools`/`image-resize` matrix rows failed with eleven errors.
+- `fix(build)`: the `capabilities` plugin surface needed the `subagent` gate
+  its only registrar requires; `bin(cli,subagent)` did not compile without it.
+- Dropped a dead `strum` dependency from `pir-core` (no `strum::` reference
+  in its sources; the derive is still used by `pir-ai-types`' `image` types).
 
-- `feat(durable)`: a task record holds one objective, ordered phases and one
-  budget (B1); a task can schedule its own continuation (B4).
-- `feat(task)`: multi-phase tasks are wired into the full host, with the
-  cancellation outcome separated into "stopped by the caller" and "the process
-  went away".
-- A parked task is recoverable: `--retry` restarts it, and every refusal now
-  names why it could not (a restart-limit park, a stale checkpoint, a terminal
-  record that is only resumable when it says so). The per-task pointer
-  survives a restart.
-- `fix(task)`: the repair turn draws from the task budget instead of a fresh
-  one, declared checks are capped, the spec is validated before the store is
-  created, and `--no-session` / session-selection flags the durable host cannot
-  honour are refused rather than silently ignored.
-- `fix(durable)`: `wait_for_task` no longer hangs on a parked task, and a parked
-  task no longer keeps the host out of its idle wait.
-- `fix(jobs)`: `jobs wait` exits non-zero when it hits its deadline.
+### Tools and builtins
 
-### Task sizing lanes (§D)
+- `fix(tools)`: `--tools memory` silently dropped the tool. `builtin:memory`
+  owns the only `memory` tool in any shipped build and is not default-on, but
+  the name was missing from both the tool→feature and tool→builtin maps, so
+  the selection resolved to nothing and no plugin registered it. Added to
+  both, with a regression test in `builtin_catalog_agreement`.
+- `docs(builtins)`: the builtin table gained a **Default** column. "The
+  default build enables all of them" was wrong: the default plan is
+  `subagent`, `mode`, `foreman`, `plan`, `todo`; `mcp` joins on its own once
+  `mcp.json` defines a server, and the rest join only when named.
+- `docs(tool-search)`: `tool_search` is never default-active — it is loaded
+  by `--tools`/`defaultTools` or by the MCP `deferred` reach layer. The page
+  said "enabled by default".
 
-- `feat(mode)`: task size is a regression-tested pure function (D2a), a lane
-  declares its own tools (D5), and every normal run gets a verification floor
-  with `--check` (D1). The floor is an **execution** contract: a lane is not
-  done until a declared verification command exits 0 *after the last
-  mutation* — a claim of "verified" does not count. Three nudges, then
-  UNVERIFIED.
-- `feat(mode)`: an ordinary session auto-selects Small/Large by task size with
-  the guarantee attached (D3), Medium is a lane in its own right (D3-medium),
-  a lane that fails twice escalates (D4), and a task that lost the gate makes
-  the next one size up (D2b).
+### Foreman and modes
 
-### CLI
+- `fix(cli)`: `pir foreman` is gated on the `foreman` builtin, not on the
+  `subagent` tool it delegates through, so a build without `subagent` no
+  longer exposes a subcommand group it cannot serve.
+- `fix(tui)`: the mode band reserves its key hint in every width measurement
+  (a wide mode setting could clip away the key), speaks one checks vocabulary
+  across band and panel, and a decided plan record survives a capped approval
+  history.
 
-- `feat(cli)`: a first-five-minutes path — a guided route from install to a
-  first completed task (C1/C2).
-- `feat(tui)`: 61 settings rows fold behind one keypress (C3), so `/config`
-  starts on a category list instead of a 61-row scroll.
+### Verification
+
+- The feature matrix is 131 rows: 95 root-package rows (66 library, 19
+  binary, 2 SDK-consumer, 8 runtime-smoke) and 36 support-crate rows. The
+  library/binary counts are new rows for `catalog`, `durable`, `otel` and
+  `bin(cli,mimalloc-alloc)` — every selectable root feature now has a row
+  apart from `js-jit` (covered by `all-features`), the test-only
+  `telemetry-testing`, and the inert `minimal` marker.
+- `fix(test)`: the six `(cli,…)` smoke rows were failing because their
+  compiled-out-tool diagnostics ran under print, and those profiles do not
+  build the provider catalog, so the run died at model resolution before the
+  loadout. They now run under `pir rpc`, which resolves the selection and
+  exits cleanly on closed stdin.
+- `fix(test)`: the `s57` foreman proof read the call row, not the result, so
+  a still-running background subagent looked like success. It now holds the
+  grep response and asserts the on-disk `worker.txt`.
 
 ### Subagents run in the background, and both agents can talk
 
@@ -199,60 +236,6 @@ plugin can define.
   W3C `traceparent` is injected on outbound requests; inbound parsing, spans and
   metrics stay compiled. Enable with `--features otel`.
 
-### Correctness and cross-platform
-
-- `fix(node)`: the Windows `err.errno` table carried seven wrong libuv
-  constants (`ENOTEMPTY` was `-4060`, which is `ENOBUFS`; `ELOOP` was `-4054`,
-  which is `ENOSYS`). It is now verbatim from `uv/errno.h`, and the private
-  override table `fs` kept as a workaround is gone.
-- `fix`: cross-platform review gaps — the auth lock is released on every path,
-  Windows session paths are fenced against the extended-prefix split, and
-  inline `#[test]` modules left `src/`.
-- `fix(retention)`: a symlink is no longer counted as a session file.
-- `fix(cli)`: `preprocess_args` builds without the `cli` feature.
-- `fix(shell)`: a truncated result whose full-output file could not be written
-  now says why. `BashResult.fullOutputError` (upstream v1.6.1) rides the
-  result's `structuredContent.full_output_error`, the plain `details`
-  `fullOutputError`, the persisted `bashExecution` entry, the model-facing
-  footer (`[Output truncated. Could not save the full output: <reason>]`, else
-  the bare `[Output truncated]`), and the TUI warning line. The failure reason
-  is the real OS error, so an unwritable temp directory is diagnosable instead
-  of a silent loss.
-
-### Refactors (no behaviour change unless stated)
-
-- One process-liveness probe for the crate. The four copies had drifted: three
-  asked the kernel, while the spill sweep spawned `tasklist.exe` once per pid.
-- One libuv errno table, one `normalize_for_check`/`lexical_normalize` pair,
-  one `GenerateContent` body builder for Gemini and Vertex, and the JS host ops
-  now use `pir_node`'s error plumbing instead of a second copy of it.
-- The fuzzy scoring kernel is shared, which fixed a byte-path drift between the
-  two callers.
-- `pir-durable`'s in-memory indexed scans walk the cursor once.
-- 27 public items nothing in the workspace reached are deleted.
-
-### Packaging
-
-`catalog` and `pir-tui`'s `image` are now features instead of unconditional
-dependencies:
-
-- `catalog` gates the 44 embedded provider resources (852 KB of `include_str!`).
-  `sdk` implies it and `full` reaches it through `sdk`, so every existing
-  profile is unchanged; a zero-feature embed that builds its own `Model` saves
-  0.83 MiB.
-- `pir-tui/image` gates the codec crate and `arboard`'s `image-data`. It rides
-  `image-protocol`, so the shipped `pir` is unchanged; a text-only front end
-  saves 1.10 MiB and reports the `[Image: …]` fallback.
-
-Measured with `scripts/size_matrix.sh` on `x86_64-pc-windows-gnu`, whose table
-is now in `docs/sdk.md`:
-
-| artifact | before | after |
-|---|---:|---:|
-| `pir-minimal` (zero features) | 18.62 MiB | 17.79 MiB |
-| slim TUI without `image-protocol` | 43.22 MiB | 42.12 MiB |
-| `pir` (`full`) | 92.58 MiB | 92.58 MiB |
-
 ### Upstream sync (pi v1.8.0)
 
 The port's upstream baseline moved from v1.5.2 to v1.8.0. The audit is
@@ -325,6 +308,108 @@ this list is the behavior a user can observe:
   only OpenAI's own API gets `developer`. Other hosts' chat templates (Groq's
   Qwen, among others) reject `developer` with a 400.
 
+## 0.3.4 (2026-12-04)
+
+The release that gives a task a shape: `pir task` runs ordered phases with a
+declared budget, sessions pick a lane by task size, and a run that claims
+success must show a verification command that exited 0 after the last
+mutation. Still **one binary** — there is no light profile, and no feature was
+removed from `full`.
+
+### Durable tasks (§B)
+
+`pir task` now carries a real record instead of a single prompt:
+
+- `feat(durable)`: a task record holds one objective, ordered phases and one
+  budget (B1); a task can schedule its own continuation (B4).
+- `feat(task)`: multi-phase tasks are wired into the full host, with the
+  cancellation outcome separated into "stopped by the caller" and "the process
+  went away".
+- A parked task is recoverable: `--retry` restarts it, and every refusal now
+  names why it could not (a restart-limit park, a stale checkpoint, a terminal
+  record that is only resumable when it says so). The per-task pointer
+  survives a restart.
+- `fix(task)`: the repair turn draws from the task budget instead of a fresh
+  one, declared checks are capped, the spec is validated before the store is
+  created, and `--no-session` / session-selection flags the durable host cannot
+  honour are refused rather than silently ignored.
+- `fix(durable)`: `wait_for_task` no longer hangs on a parked task, and a parked
+  task no longer keeps the host out of its idle wait.
+- `fix(jobs)`: `jobs wait` exits non-zero when it hits its deadline.
+
+### Task sizing lanes (§D)
+
+- `feat(mode)`: task size is a regression-tested pure function (D2a), a lane
+  declares its own tools (D5), and every normal run gets a verification floor
+  with `--check` (D1). The floor is an **execution** contract: a lane is not
+  done until a declared verification command exits 0 *after the last
+  mutation* — a claim of "verified" does not count. Three nudges, then
+  UNVERIFIED.
+- `feat(mode)`: an ordinary session auto-selects Small/Large by task size with
+  the guarantee attached (D3), Medium is a lane in its own right (D3-medium),
+  a lane that fails twice escalates (D4), and a task that lost the gate makes
+  the next one size up (D2b).
+
+### CLI
+
+- `feat(cli)`: a first-five-minutes path — a guided route from install to a
+  first completed task (C1/C2).
+- `feat(tui)`: 61 settings rows fold behind one keypress (C3), so `/config`
+  starts on a category list instead of a 61-row scroll.
+
+### Correctness and cross-platform
+
+- `fix(node)`: the Windows `err.errno` table carried seven wrong libuv
+  constants (`ENOTEMPTY` was `-4060`, which is `ENOBUFS`; `ELOOP` was `-4054`,
+  which is `ENOSYS`). It is now verbatim from `uv/errno.h`, and the private
+  override table `fs` kept as a workaround is gone.
+- `fix`: cross-platform review gaps — the auth lock is released on every path,
+  Windows session paths are fenced against the extended-prefix split, and
+  inline `#[test]` modules left `src/`.
+- `fix(retention)`: a symlink is no longer counted as a session file.
+- `fix(cli)`: `preprocess_args` builds without the `cli` feature.
+- `fix(shell)`: a truncated result whose full-output file could not be written
+  now says why. `BashResult.fullOutputError` (upstream v1.6.1) rides the
+  result's `structuredContent.full_output_error`, the plain `details`
+  `fullOutputError`, the persisted `bashExecution` entry, the model-facing
+  footer (`[Output truncated. Could not save the full output: <reason>]`, else
+  the bare `[Output truncated]`), and the TUI warning line. The failure reason
+  is the real OS error, so an unwritable temp directory is diagnosable instead
+  of a silent loss.
+
+### Refactors (no behaviour change unless stated)
+
+- One process-liveness probe for the crate. The four copies had drifted: three
+  asked the kernel, while the spill sweep spawned `tasklist.exe` once per pid.
+- One libuv errno table, one `normalize_for_check`/`lexical_normalize` pair,
+  one `GenerateContent` body builder for Gemini and Vertex, and the JS host ops
+  now use `pir_node`'s error plumbing instead of a second copy of it.
+- The fuzzy scoring kernel is shared, which fixed a byte-path drift between the
+  two callers.
+- `pir-durable`'s in-memory indexed scans walk the cursor once.
+- 27 public items nothing in the workspace reached are deleted.
+
+### Packaging
+
+`catalog` and `pir-tui`'s `image` are now features instead of unconditional
+dependencies:
+
+- `catalog` gates the 44 embedded provider resources (852 KB of `include_str!`).
+  `sdk` implies it and `full` reaches it through `sdk`, so every existing
+  profile is unchanged; a zero-feature embed that builds its own `Model` saves
+  0.83 MiB.
+- `pir-tui/image` gates the codec crate and `arboard`'s `image-data`. It rides
+  `image-protocol`, so the shipped `pir` is unchanged; a text-only front end
+  saves 1.10 MiB and reports the `[Image: …]` fallback.
+
+Measured with `scripts/size_matrix.sh` on `x86_64-pc-windows-gnu`, whose table
+is now in `docs/sdk.md`:
+
+| artifact | before | after |
+|---|---:|---:|
+| `pir-minimal` (zero features) | 18.62 MiB | 17.79 MiB |
+| slim TUI without `image-protocol` | 43.22 MiB | 42.12 MiB |
+| `pir` (`full`) | 92.58 MiB | 92.58 MiB |
 ## 0.3.3 (2026-11-27)
 
 
