@@ -310,9 +310,9 @@ The gates that used to walk `src/` know the new roots:
 ## File size: existing debt and a rule for new work
 
 Thirty source files are over 3,000 lines (measured on this tree; `wc -l` over
-`crates/*/src` and `src`). The largest are `pir-tui/src/terminal.rs` (32.7k),
-`pir-core/src/session_manager/mod.rs` (7.5k), `pir-core/src/coding_agent/print.rs`
-(7.2k), `pir-tui/src/messages.rs` (5.7k), `pir-core/src/plugins/builtin/mcp.rs`
+`crates/*/src` and `src`). The largest are `pir-tui/src/terminal.rs` (33.4k),
+`pir-core/src/session_manager/mod.rs` (7.6k), `pir-core/src/coding_agent/print.rs`
+(7.4k), `pir-tui/src/messages.rs` (5.7k), `pir-core/src/plugins/builtin/mcp.rs`
 (5.7k), `pir-core/src/agent/agent_loop.rs` (5.5k), `pir-tui/src/core.rs` (5.5k)
 and `pir-tui/src/altscreen_search.rs` (5.2k).
 

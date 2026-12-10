@@ -2,7 +2,7 @@
 
 > **Central relay:** this copy is the standalone PWA client. The central
 > multi-user relay protocol (accounts, devices, `/agent`, multi-client catalog)
-> is documented in [`../../docs/phone-server.md`](../../docs/phone-server.md).
+> is documented in [`../../docs/archive/superseded/phone-server.md`](../../docs/archive/superseded/phone-server.md).
 > The browser-facing envelopes below are still used by the relay, with the
 > additional `sessions/catalog`, `sessions/selected`, `server/device-offline`,
 > `server/session-gone`, `server/ping`/`server/pong`, and `server/error`

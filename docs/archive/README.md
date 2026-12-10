@@ -40,5 +40,5 @@ handbook deliberately leaves out.
 | [skills.md](superseded/skills.md), [prompt-templates.md](superseded/prompt-templates.md), [packages.md](superseded/packages.md) | [customization.md](../customization.md) |
 | [todo-builtin.md](superseded/todo-builtin.md), [memory-builtin.md](superseded/memory-builtin.md), [context-mode-builtin.md](superseded/context-mode-builtin.md), [tool-search-builtin.md](superseded/tool-search-builtin.md), [tool-repair-builtin.md](superseded/tool-repair-builtin.md) | [builtins.md](../builtins.md) |
 | [rpc.md](superseded/rpc.md), [security.md](superseded/security.md), [phone-server.md](superseded/phone-server.md) | [remote.md](../remote.md) |
-| [verification-floor.md](superseded/verification-floor.md) | [foreman.md](../foreman.md#verification-floor-check) |
+| [verification-floor.md](superseded/verification-floor.md) | [foreman.md](../foreman.md#verification-floor---check) |
 | [FEATURES.md](superseded/FEATURES.md) | [architecture.md](../architecture.md#features) |

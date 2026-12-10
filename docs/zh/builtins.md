@@ -141,7 +141,7 @@ payload 里的 anchor-bleed 文本。无法修复的调用保留原始错误。�
   工具、`/plan status|panel|clear`、`ctrl+shift+n` 打开面板，以及
   `<session>.plan.json` 计划存档。这个原生模式**取代第三方 `pi-plan` 包**：
   不识别 `pi-plan` 的 `[DONE:n]` 标记，计划步骤就是侧车里的 `tasks`。见
-  [`foreman.md`](foreman.md#plan-of-record)。
+  [`foreman.md`](foreman.md#计划存档)。
 - **`mcp`** — MCP 服务客户端与工具暴露。见 [`mcp.md`](mcp.md)。
 - **`codemode`** — 沙箱 QuickJS 脚本，唯一桥是
   `await executeTool(name, params)`。默认在 worker 进程运行

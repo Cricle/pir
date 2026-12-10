@@ -221,7 +221,7 @@ Accepted by every subcommand (`global = true`).
 | `--thinking <LEVEL>` | Thinking level |
 | `--system-prompt <TEXT>` / `--append-system-prompt <TEXT>` | Override / append the prompt |
 | `--perf-profile <name>` | `balanced` (default) or `efficient` ([settings.md](settings.md#performance-profiles)) |
-| `--check <CMD>` | A verification command the run must actually execute — exit 0, after the last edit — before it may report done. Repeatable and matched verbatim. Persisted with an ordinary session. For `pir task`, checks live in the durable checkpoint and `--check` cannot be combined with `--task-id` ([foreman.md](foreman.md#verification-floor-check)) |
+| `--check <CMD>` | A verification command the run must actually execute — exit 0, after the last edit — before it may report done. Repeatable and matched verbatim. Persisted with an ordinary session. For `pir task`, checks live in the durable checkpoint and `--check` cannot be combined with `--task-id` ([foreman.md](foreman.md#verification-floor---check)) |
 
 ### Tools and extensions
 

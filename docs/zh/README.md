@@ -1,7 +1,10 @@
 # pir 文档
 
-pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版在 [`../`](../)；
-两边的页面一一对应，中文页缺失时站点回退到英文。
+pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版在 [`../`](../)。
+大多数页面有中文对应；少数页面目前只有英文版（例如 `hooks.md`，其事件矩阵与
+机器校验内容更新频繁），这种情况下中文读者直接阅读英文页。`python -I
+scripts/check_docs.py` 会校验每个成对页面的导航行仍然一致，所以中文导航不会悄悄
+少掉一页。
 
 ## 从这里开始
 
@@ -29,7 +32,7 @@ pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版�
 
 | 页面 | 内容 |
 |---|---|
-| [settings.md](settings.md) | 67 个 `settings.json` 键与性能预设 |
+| [settings.md](settings.md) | 68 个 `settings.json` 键与性能预设 |
 | [environment-variables.md](environment-variables.md) | 全部 `PI_*` / `PIR_*` 变量 |
 | [architecture.md](architecture.md) | 工作区 crate、feature 图、测试路径 |
 | [durable-spec.md](durable-spec.md) | 持久化内核：记录、存储、任务 |
@@ -42,10 +45,12 @@ pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版�
 | [`../../README.md`](../../README.md) | 安装、状态、发布门禁、安全摘要 |
 | [`../../RESULTS.md`](../../RESULTS.md) | 当前状态、门禁、性能、遗留项 |
 | [`../../MAPPING.md`](../../MAPPING.md) | 逐模块 TS → Rust 移植映射 |
+| [`../../UPDATING.md`](../../UPDATING.md) | 吸收一次上游新版本的流程 |
 | [`../archive/README.md`](../archive/README.md) | 历史计划、审计与被合并的旧页 |
+| [`../archive/upstream-drift-status-v1.8.md`](../archive/upstream-drift-status-v1.8.md) | `v1.5.2..v1.8.0` 的逐提交审计（历史，英文） |
 
 ## 维护文档
 
 在仓库根运行 `python -I scripts/check_docs.py`。它会检查相对链接、每个
-`settings.json` 键与 `PI_*`/`PIR_*` 变量是否都有文档、协议版本、目录计数，以及
-CLI 子命令覆盖。归档页是历史材料，不检查准确性。
+`settings.json` 键与 `PI_*`/`PIR_*` 变量是否都有文档、协议版本、目录计数、
+CLI 子命令覆盖，以及中英文成对页面的导航行是否一致。归档页是历史材料，不检查准确性。

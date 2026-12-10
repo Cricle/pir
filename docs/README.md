@@ -30,7 +30,7 @@ list.
 
 | Page | Contents |
 |---|---|
-| [settings.md](settings.md) | All 67 `settings.json` keys and performance profiles |
+| [settings.md](settings.md) | All 68 `settings.json` keys and performance profiles |
 | [environment-variables.md](environment-variables.md) | Every `PI_*` / `PIR_*` variable |
 | [architecture.md](architecture.md) | Workspace crates, feature graph, test paths |
 | [durable-spec.md](durable-spec.md) | Durable kernel: records, storage, tasks |

@@ -7682,7 +7682,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "similar",
  "textwrap",
  "tokio",
  "tracing",

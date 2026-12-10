@@ -6,11 +6,6 @@ use super::*;
 // conventional `| head` behavior); stderr diagnostics are dropped when their
 // stream is gone.
 macro_rules! println {
-    () => {{
-        if let Err(error) = pir::coding_agent::output::write_stdout_line("") {
-            pir::coding_agent::output::exit_stdout_error(error);
-        }
-    }};
     ($($arg:tt)*) => {{
         if let Err(error) = pir::coding_agent::output::write_stdout_line(&format!($($arg)*)) {
             pir::coding_agent::output::exit_stdout_error(error);

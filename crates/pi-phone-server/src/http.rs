@@ -577,8 +577,6 @@ struct QuotaQuery {
     model_id: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
-    #[allow(dead_code)]
-    force: Option<String>,
 }
 
 async fn quota(

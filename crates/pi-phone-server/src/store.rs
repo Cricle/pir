@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableTable, TableDefinition};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -213,12 +213,6 @@ impl Store {
         drop(names);
         drop(read);
         self.find_user_by_id(&id)
-    }
-
-    pub fn count_users(&self) -> anyhow::Result<u64> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(USERS)?;
-        Ok(table.len()?)
     }
 
     pub fn create_token(
@@ -500,12 +494,6 @@ impl Store {
         }
         txn.commit()?;
         Ok(())
-    }
-
-    pub fn count_devices(&self) -> anyhow::Result<u64> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(DEVICES)?;
-        Ok(table.len()?)
     }
 
     pub fn upsert_session(
@@ -885,14 +873,6 @@ impl Store {
         }
         txn.commit()?;
         Ok(())
-    }
-
-    pub fn count_sessions(&self) -> anyhow::Result<u64> {
-        let read = self.db.begin_read()?;
-        let table = read.open_table(SESSIONS)?;
-        // O(1) table length; soft-deleted tombstones remain in the table but
-        // never appear in catalog pages.
-        Ok(table.len()?)
     }
 
     pub fn audit(&self, user_id: Option<&str>, action: &str, detail: Option<&str>) {

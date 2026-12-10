@@ -312,4 +312,4 @@ AB_BASE_URL=http://api.tinygate.top AB_WIRE_API=anthropic-messages \
 - 旧 fixtures A/B（N=3、N=5）原始数据路径见
   [`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
 - 历史发版/旧 profiling：[`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
-- 测试映射：`docs/test-harness-map.md`
+- 测试映射：[`docs/archive/test-harness-map.md`](docs/archive/test-harness-map.md)

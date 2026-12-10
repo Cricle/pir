@@ -117,7 +117,7 @@ capped at 256 MiB, written by a detached supervisor.
 ### Providers
 
 `pir auth status|login|logout|check|print-api-key`. Ships a frozen catalog
-(**43 providers / 1,767 model entries**, pinned by
+(**43 providers / 1,775 model entries**, pinned by
 `tests/suites/ai_catalog_full_w10.rs`) plus OAuth flows; credentials live in
 `~/.pi/agent/auth.json` (stored OAuth > stored API key > environment).
 `~/.pi/agent/models.json` overrides the catalog. See

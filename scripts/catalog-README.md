@@ -21,8 +21,9 @@ The generator auto-detects, in order:
    `%APPDATA%/npm/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/providers/data`
    (or `$npm_config_prefix/node_modules/@earendil-works/pi-ai/dist/providers/data`)
 
-The snapshot this repository currently carries comes from
-`@earendil-works/pi-ai@1.3.0` (data manifest generated 2026-10-15). Pass
+The snapshot this repository currently carries tracks upstream pi 1.8.0 (see
+`upstream_pi_version` in `.migration-info`); the models it holds, including the
+1.8-era additions, are pinned by `tests/suites/ai_catalog_full_w10.rs`. Pass
 `--data-dir` explicitly when refreshing from a newer checkout or package.
 
 ## Commands

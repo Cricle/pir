@@ -88,14 +88,14 @@ export interface SiteInfo {
 export const SITE_INFO_FALLBACK: SiteInfo = {
   name: 'pir',
   description: 'Pi coding agent, reimagined in Rust',
-  version: '0.3.4',
+  version: '0.3.5',
   license: 'MIT OR Apache-2.0',
   protocol_version: 8,
   repository: 'https://github.com/Cricle/pir',
   docs_url: 'https://docs.rs/pir-sdk',
   crates_url: 'https://crates.io/crates/pir-sdk',
   langs: ['en', 'zh'],
-  catalog: { providers: 43, models: 1767 },
+  catalog: { providers: 43, models: 1775 },
   oauth_providers: 9,
 }
 

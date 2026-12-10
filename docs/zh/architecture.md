@@ -294,9 +294,9 @@ Windows 的 CI 测试 job 用的是同一个思路：八个并行的 matrix job�
 ## 文件大小：既有债务与针对新工作的规则
 
 三十个源文件超过 3,000 行（在此树上测量；`wc -l` 覆盖
-`crates/*/src` 和 `src`）。最大的是 `pir-tui/src/terminal.rs`（32.7k）、
-`pir-core/src/session_manager/mod.rs`（7.5k）、`pir-core/src/coding_agent/print.rs`
-（7.2k）、`pir-tui/src/messages.rs`（5.7k）、`pir-core/src/plugins/builtin/mcp.rs`
+`crates/*/src` 和 `src`）。最大的是 `pir-tui/src/terminal.rs`（33.4k）、
+`pir-core/src/session_manager/mod.rs`（7.6k）、`pir-core/src/coding_agent/print.rs`
+（7.4k）、`pir-tui/src/messages.rs`（5.7k）、`pir-core/src/plugins/builtin/mcp.rs`
 （5.7k）、`pir-core/src/agent/agent_loop.rs`（5.5k）、`pir-tui/src/core.rs`（5.5k）
 以及 `pir-tui/src/altscreen_search.rs`（5.2k）。
 

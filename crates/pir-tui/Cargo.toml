@@ -42,7 +42,6 @@ crossterm = "0.29.0"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.13"
 unicode-normalization = "0.1"
-similar = "2"
 memchr = "2"
 memmap2 = { version = "0.9", optional = true }
 textwrap = { version = "0.15", default-features = false, features = ["unicode-width", "unicode-linebreak"] }

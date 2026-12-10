@@ -73,8 +73,6 @@ fn try_acquire_child_runtime_slot() -> Option<ChildRuntimeSlot> {
 /// `run_child`.
 #[doc(hidden)]
 pub struct ChildRuntime {
-    #[allow(dead_code)]
-    session_id: SubagentSessionId,
     handle: ExtensionHandle,
     _slot: ChildRuntimeSlot,
 }
@@ -213,7 +211,6 @@ pub async fn spawn_child_runtime(
                 );
             }
             Some(ChildRuntime {
-                session_id,
                 handle,
                 _slot: slot,
             })

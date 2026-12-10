@@ -277,6 +277,20 @@ id 只在目录或 `models.json` 尚未定义时加入；`ANTHROPIC_MODEL` 只�
 - `--list-models [search]` 列出解析后的注册表并支持模糊过滤；`pir models`
   打印当前配置模型；`pir models list` 列出全部。
 
+### 图片生成 API
+
+图片模型的 `api` 字段决定由哪个 provider 接口来生成：
+
+| `api` | 端点 | 请求体 |
+|---|---|---|
+| `openrouter-chat-images` | `POST {baseUrl}/chat/completions` | chat completions；图片随 assistant 消息返回 |
+| `openrouter-images` | `POST {baseUrl}/images` | OpenRouter 的图片端点：`model`、`prompt`（文本部分用空行连接）、`response_format: b64_json`，图片输入走 `input_references` |
+
+内置的 OpenRouter 图片条目全部是 `openrouter-chat-images`：catalog 不保留
+models.dev 的 `endpoints` 元数据，所以上游据此推导的按模型 `/api/v1/images`
+选择无法离线复现。对于声明了 `openrouter-images` 的条目（`models.json` 覆盖可以
+做到），该接口是完整实现的，两条路径都有单元测试覆盖。
+
 ## 另见
 
 - [`extensions.md`](extensions.md) — `registerVirtualModel` 与 JS API。

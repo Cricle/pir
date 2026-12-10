@@ -280,7 +280,7 @@ unchanged). The alt-screen/windowed renderer clamps every frame to the visible r
 visible effect there — the setting is main-screen only, matching the separate upstream alt-screen renderer.
 
 The footer's git branch comes from `.git/HEAD` read directly — polled every 5 s (`GIT_BRANCH_POLL_INTERVAL`,
-`src/tui/terminal.rs:4769`), walking parent directories and following `gitdir:` indirection used by
+`crates/pir-tui/src/terminal.rs`), walking parent directories and following `gitdir:` indirection used by
 worktrees/submodules. `git rev-parse --abbrev-ref HEAD` is a one-shot
 fallback only when the direct read cannot answer (bare setups, unusual `GIT_DIR` layouts).
 

@@ -99,7 +99,9 @@ static PENDING_STDIN_BYTES: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 /// part of a recognized reply. Empty unless a byte the reader had to take was
 /// ordinary input — the typed line that raced the query window, or a reply
 /// string that ran out its hold unterminated; always empty on Windows.
-#[allow(dead_code)] // process-wide hand-back channel (re-exported by `theme`), no in-crate consumer yet
+///
+/// Read by `terminal.rs`'s input gate, which re-queues the bytes as typed
+/// input before crossterm's reader would otherwise have consumed them.
 pub(crate) fn take_pending_stdin_bytes() -> Vec<u8> {
     match PENDING_STDIN_BYTES
         .get_or_init(|| Mutex::new(Vec::new()))

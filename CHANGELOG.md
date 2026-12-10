@@ -80,6 +80,71 @@ gained a single version anchor: every intra-workspace edge now inherits
   overlapping four rows is the only lever. `MATRIX_JOBS=1` restores the old
   strictly serial behaviour.
 
+### Dead weight
+
+- **Two orphaned files removed from `pir-tui`.** `src/terminal/run.rs` (4,073
+  lines) and `src/terminal/overlay.rs` (1,892 lines) were a half-finished split
+  of `terminal.rs`: they carry their own `TuiRunOptions`/`run`/`ExternalOverlay`/
+  `Overlay`/`ScopedModelsSelector`, but no `mod` declaration ever named them, so
+  nothing compiled them, and `terminal.rs` still held the originals the crate
+  actually uses. Both were added by the same commit that landed the plugin-mode
+  work and never touched again; removing them changed no compile unit.
+- `pir-tui` declared `similar`, but only `pir-core` uses it (`tool-edit` /
+  `ui-support`); the member-level declaration was dead and is gone.
+- `pir-tui`'s `search_trace::Scope` was entirely unreferenced — `Timer`
+  replaced it, and a `#[allow(dead_code)]` on `Scope::finish` was keeping a
+  whole struct alive on paper. Removed, along with the stale attribute.
+- Four `#[allow(dead_code)]` attributes whose stated reason had become false
+  are gone, because the code is live: `JitStatus` (constructed and matched),
+  `osc11::take_pending_stdin_bytes` (called by `terminal.rs`'s input gate;
+  both the function and its `theme` re-export carried "no in-crate consumer
+  yet"), and `BackgroundDelivery::with_plugins` (the comment claimed the call
+  site "had not landed", but `agent_session/build.rs` had been chaining it).
+- `run_mode.rs`'s shadowed `println!` lost its zero-argument arm: all 44 call
+  sites pass format arguments, so the arm was unreachable (the compiler said
+  so under `-W unused`).
+- `ChildRuntime::session_id` was written and never read (the id that matters is
+  the one copied into the child's config); `QuotaQuery::force` was parsed off
+  the query string and silently discarded, and no layer below reads it either,
+  so a client passing `?force=true` was being ignored — both removed rather
+  than left as documentation of a feature that does not exist.
+- `pi-phone-server` lost `protocol::HelloOk` (a serializable shape nothing
+  serialized), `Store::count_users`/`count_devices`/`count_sessions` (no
+  callers, no tests), and the `ReadableTableMetadata` import the last of those
+  was the only user of.
+
+### Docs
+
+- `check_docs.py` gained the checks that would have caught the drift this
+  release fixed: dead `page.md#anchor` fragments (a renamed heading silently
+  turned every cross-reference into a jump to the top), zh/en nav-row parity
+  (a `../page.md` row is a working link the site sidebar cannot list), zh/en
+  section-count parity (a whole section can go untranslated), coverage of
+  every `PI_*`/`PIR_*` row in the zh env page, and the site's offline
+  fallback (`SITE_INFO_FALLBACK`) quoting the workspace version and the pinned
+  catalog count. Each was verified to fire by mutating the tree and watching it
+  fail.
+- Fixed what those checks found: the zh handbook had no `hooks`/`UPDATING.md`/
+  v1.8-audit nav rows, was missing three environment variables (`PI_BASH_COMMAND`,
+  `PIR_EXT_JIT`, `PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS`), and dropped the
+  whole image-generation API section from `providers.md`. `docs/zh/README.md`
+  claimed the two trees were one-to-one, which was not true.
+- Removed `docs/zh/archive/superseded/hooks.md`: a stale Chinese copy that still
+  described `pi.on` as **fail-closed** while the live page says **fail-open**.
+  The English side has no such archived copy (the page was promoted out of the
+  archive), so the Chinese one was the only place the wrong semantics survived.
+- Stale pointers repaired: `docs/durable-spec.md` pointed at the v1.5.2 drift
+  audit as if it were current (v1.8 supersedes it); `MAPPING.md`, `RESULTS.md`,
+  the PWA `PROTOCOL.md` and `scripts/catalog-README.md` referenced archived
+  paths, a `.audit` `.md` that only exists as `.log`, and a `1.3.0` catalog
+  provenance while the tree is on 1.8.0. Two `#verification-floor-check`
+  anchors resolved to nothing after the heading gained its `` (`--check`) ``
+  suffix.
+- Counts that had drifted: the root README and the site fallback said 1,767
+  models (pinned test and `providers.md` say 1,775), the docs indexes said 67
+  settings keys (the schema has 68 besides `$schema`), and the
+  `terminal.rs` line count in `architecture.md` was 32.7k against 33.4k.
+
 ### Tools and builtins
 
 - `fix(tools)`: `--tools memory` silently dropped the tool. `builtin:memory`

@@ -47,7 +47,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Outcome of offering the runtime to the backend, for callers that surface it
 /// (`/status`, tests). The runtime is usable in every case.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub enum JitStatus {
     /// The feature is compiled out; the engine is the plain interpreter.
     FeatureOff,

@@ -166,16 +166,6 @@ pub struct AgentHello {
     pub custom_events: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HelloOk {
-    pub r#type: &'static str,
-    pub protocol_version: u32,
-    pub device_id: String,
-    pub session_ids: Vec<String>,
-    pub capabilities: Vec<&'static str>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEnvelope {

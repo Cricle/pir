@@ -2,8 +2,9 @@
 
 `crates/pir-durable/src/` 的规范性参考：上游 `@earendil-works/pi-durable`
 `docs/spec.md` 的 **pir 侧摘要**。参考树为上游提交 `38ff99177`（包 `1.4.0`）；摘要起自
-`2ec55d808`（包 `1.3.0`），并针对已移植模块对照 `38ff99177` 重新核对。任何此处未重述的内容以上游为准；§12 列出有意保留的 Rust 差异。本页**按设计固定于 1.4.0** —— 该点之后的漂移（包括 v1.5.2 审计）记录在
-[`upstream-drift-status.md`](archive/upstream-drift-status.md)，不在此重述。这与 JS durable shim 是两回事，后者移植的是
+`2ec55d808`（包 `1.3.0`），并针对已移植模块对照 `38ff99177` 重新核对。任何此处未重述的内容以上游为准；§12 列出有意保留的 Rust 差异。本页**按设计固定于 1.4.0** —— 该点之后的漂移不在此重述。中文归档只有覆盖到 v1.5.2 的
+[`upstream-drift-status.md`](archive/upstream-drift-status.md)；覆盖到 v1.8.0、取代它的最新审计目前只有英文版，见
+[`docs/archive/upstream-drift-status-v1.8.md`](../../docs/archive/upstream-drift-status-v1.8.md)。这与 JS durable shim 是两回事，后者移植的是
 1.2.0 版本的上游 `packages/durable`（`7d75a0e3e`）；重新固定该 shim 的工作被推迟。
 
 ```text

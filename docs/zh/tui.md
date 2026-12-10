@@ -280,7 +280,7 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 没有可见效果——该设置仅主屏幕有效，与上游独立的 alt-screen 渲染器一致。
 
 页脚的 git 分支直接来自读取 `.git/HEAD`——每 5 秒轮询（`GIT_BRANCH_POLL_INTERVAL`，
-`src/tui/terminal.rs:4769`），遍历父目录并跟随 worktree/submodule 使用的 `gitdir:`
+`crates/pir-tui/src/terminal.rs`），遍历父目录并跟随 worktree/submodule 使用的 `gitdir:`
 间接。`git rev-parse --abbrev-ref HEAD` 仅在直接读取无法回答时作为一次性
 回退（裸设置、异常的 `GIT_DIR` 布局）。
 
