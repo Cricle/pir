@@ -601,7 +601,12 @@ def sanitized_settings_config(provider=SANITIZED_PROVIDER,
         # "max" here made every real-model probe run a non-default config.
         "defaultThinkingLevel": "medium",
         "hideThinkingBlock": False,
-        "showCacheMissNotices": True,
+        "notices": {
+            "cacheMisses": True,
+            "cacheWarming": True,
+            "compactionCosts": True,
+            "reasoningDrops": True,
+        },
         "enableInstallTelemetry": False,
     }
 

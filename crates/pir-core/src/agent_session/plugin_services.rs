@@ -777,11 +777,12 @@ impl SessionService for LiveSessionService {
 
     /// `ctx.newSession` (native face): queue a
     /// [`SessionCommandAction::NewSession`] stamped with this binding's
-    /// origin. The trait cannot carry a `withSession` callback token, so the
-    /// action always runs with `with_session: None`.
+    /// origin. The trait cannot carry a `setup`/`withSession` callback token,
+    /// so the action always runs with both `None`.
     fn new_session(&self, options: NewSessionOptions) {
         self.record_command_action(SessionCommandAction::NewSession {
             parent_session: options.parent_session.as_deref().map(str::to_owned),
+            setup: None,
             with_session: None,
         });
     }
@@ -1574,6 +1575,11 @@ impl AgentSession {
                 as Arc<dyn crate::agent::tool_execution::BackgroundControl>),
             read_ledger: Arc::clone(&self.read_ledger),
             performance: self.performance_settings(),
+            session: self
+                .self_weak
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         });
         let sink: crate::agent::nested_tool_calls::NestedEventSink =
             Arc::new(|_event| Box::pin(async {}));
@@ -1807,7 +1813,11 @@ struct NativeUiPrompt {
     host: Arc<PluginHost>,
     /// Set once the depth entry is registered: only then may a drop balance
     /// it with the matching end.
-    armed: bool,
+    depth_registered: bool,
+    /// Set once `ui_prompt_start` was actually dispatched for the outermost
+    /// prompt. `ui_prompt_end` must never be emitted when the start never was
+    /// (a drop during the start emit would otherwise pair an end with nothing).
+    start_emitted: bool,
     /// Set once the end was emitted (or scheduled by a drop): exactly-once.
     ended: bool,
 }
@@ -1816,7 +1826,8 @@ impl NativeUiPrompt {
     fn new(host: Arc<PluginHost>) -> Self {
         Self {
             host,
-            armed: false,
+            depth_registered: false,
+            start_emitted: false,
             ended: false,
         }
     }
@@ -1825,10 +1836,14 @@ impl NativeUiPrompt {
     /// this dialog is the outermost one.
     async fn start(&mut self, kind: &str, title: &str) {
         let outermost = self.host.begin_ui_prompt(kind, title);
-        self.armed = true;
+        self.depth_registered = true;
         if outermost {
             let mut payload = ui_prompt_payload("ui_prompt_start", kind, title);
             self.host.emit_native("ui_prompt_start", &mut payload).await;
+            // Only now is there a start for an end to balance. A drop while
+            // the start emit was in flight balances the depth without
+            // fabricating an end.
+            self.start_emitted = true;
         }
     }
 
@@ -1840,31 +1855,34 @@ impl NativeUiPrompt {
             return;
         }
         self.ended = true;
-        if !self.armed {
+        if !self.depth_registered {
             return;
         }
         if let Some((kind, title)) = self.host.end_ui_prompt() {
-            let mut payload = ui_prompt_payload("ui_prompt_end", &kind, &title);
-            self.host.emit_native("ui_prompt_end", &mut payload).await;
+            if self.start_emitted {
+                let mut payload = ui_prompt_payload("ui_prompt_end", &kind, &title);
+                self.host.emit_native("ui_prompt_end", &mut payload).await;
+            }
         }
     }
 }
 
 impl Drop for NativeUiPrompt {
     fn drop(&mut self) {
-        if self.ended || !self.armed {
+        if self.ended || !self.depth_registered {
             return;
         }
         self.ended = true;
         // The dialog future was dropped (caller cancellation): the depth must
-        // still be balanced and the end event must reach the native face when
-        // this was the outermost prompt. `Drop` cannot await, so schedule the
-        // dispatch on the caller's runtime; without one there is no executor
-        // to deliver it (the dialog itself could not have run either), so the
-        // drop is logged rather than fabricated.
+        // still be balanced and, when the start actually reached the native
+        // face, the end event must reach it too. `Drop` cannot await, so
+        // schedule the dispatch on the caller's runtime; without one there is
+        // no executor to deliver it (the dialog itself could not have run
+        // either), so the drop is logged rather than fabricated.
         let host = Arc::clone(&self.host);
         let end_payload = host
             .end_ui_prompt()
+            .filter(|_| self.start_emitted)
             .map(|(kind, title)| ui_prompt_payload("ui_prompt_end", &kind, &title));
         match (end_payload, tokio::runtime::Handle::try_current()) {
             (Some(mut payload), Ok(handle)) => {
@@ -1875,8 +1893,8 @@ impl Drop for NativeUiPrompt {
             (Some(_), Err(_)) => crate::ext_diag!(
                 "[ext] ui_prompt_end for a dropped native dialog had no runtime to dispatch on"
             ),
-            // A nested prompt closed: the outermost dialog still owns the
-            // eventual end event.
+            // A nested prompt closed, or the start never reached the native
+            // face: the outermost dialog still owns the eventual end event.
             (None, _) => {}
         }
     }
@@ -2036,6 +2054,25 @@ fn insert_dialog_timeout(
             serde_json::json!(timeout.as_millis() as u64),
         );
     }
+}
+
+/// Carry `DialogOptions::blocked_kind` on the dialog payload as upstream's
+/// `blockedKind` (types.ts:119-128). The TUI reads it into the OSC 7501
+/// blocked status; absent means the dialog-kind default applies.
+fn insert_dialog_blocked_kind(
+    payload: &mut serde_json::Map<String, JsonValue>,
+    kind: Option<crate::plugins::services::DialogBlockedKind>,
+) {
+    use crate::plugins::services::DialogBlockedKind;
+    let Some(kind) = kind else {
+        return;
+    };
+    let name = match kind {
+        DialogBlockedKind::Permission => "permission",
+        DialogBlockedKind::Question => "question",
+        DialogBlockedKind::Auth => "auth",
+    };
+    payload.insert("blockedKind".to_owned(), JsonValue::String(name.to_owned()));
 }
 
 /// The TUI dock slot for a native widget placement (the prelude-normalized
@@ -2275,6 +2312,7 @@ impl UiService for LiveUiService {
         payload.insert("title".to_owned(), JsonValue::String(title.to_owned()));
         payload.insert("options".to_owned(), JsonValue::Array(choices));
         insert_dialog_timeout(&mut payload, dialog.timeout);
+        insert_dialog_blocked_kind(&mut payload, dialog.blocked_kind);
         let request = self.start_dialog(
             "select",
             "select",
@@ -2295,6 +2333,7 @@ impl UiService for LiveUiService {
         payload.insert("title".to_owned(), JsonValue::String(title.to_owned()));
         payload.insert("message".to_owned(), JsonValue::String(message.to_owned()));
         insert_dialog_timeout(&mut payload, dialog.timeout);
+        insert_dialog_blocked_kind(&mut payload, dialog.blocked_kind);
         let request = self.start_dialog(
             "confirm",
             "confirm",
@@ -2327,6 +2366,7 @@ impl UiService for LiveUiService {
             );
         }
         insert_dialog_timeout(&mut payload, dialog.timeout);
+        insert_dialog_blocked_kind(&mut payload, dialog.blocked_kind);
         let request = self.start_dialog(
             "input",
             "input",
@@ -2353,6 +2393,7 @@ impl UiService for LiveUiService {
         // editor wrapper does not forward opts, so only native requests carry
         // it there).
         insert_dialog_timeout(&mut payload, dialog.timeout);
+        insert_dialog_blocked_kind(&mut payload, dialog.blocked_kind);
         let request = self.start_dialog(
             "editor",
             "editor",

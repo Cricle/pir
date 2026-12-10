@@ -291,11 +291,20 @@ mod ops;
 // Allocator/runtime-construction seam (`PIR_QJS_ALLOC`); see the module docs.
 #[cfg(feature = "extensions")]
 mod qjs_alloc;
+// Tiered JIT attach for the `js-jit` feature. The module docs record the
+// measured policy choice and the interpreter fallback contract. `pub(crate)` so
+// [`ExtensionRuntime`] can name its handle field without re-exporting it.
+#[cfg(feature = "extensions")]
+pub mod jit;
 mod state;
 
 // The engine and the crate's unit tests are the callers; keep the
 // re-export present in every configuration.
 pub(crate) use state::lock_state;
+// Minimal current-thread `block_on`, used by the runtime's own async unit
+// tests (the `js-jit` seam exercises a genuinely async attach).
+#[cfg(feature = "extensions")]
+pub use engine::block_on;
 #[cfg(feature = "extensions")]
 pub(crate) use state::recover_interrupted;
 // Bounded fire-and-forget dispatch backlog (one worker task per instance, not
@@ -781,4 +790,11 @@ pub struct ExtensionRuntime {
     /// [`engine::RejectionLog::MAX`]), never an unbounded `Vec` a rejection
     /// storm would grow for the process lifetime.
     unhandled_rejections: Arc<StdMutex<engine::RejectionLog>>,
+    /// The attached tiered-JIT backend, when `js-jit` compiled it in and the
+    /// engine accepted it. `None` on every other build and on targets the engine
+    /// marks experimental: the interpreter is the fallback, never an error.
+    /// Dropping it detaches the backend, which is what `/reload` wants for the
+    /// discarded generation.
+    #[cfg(feature = "js-jit")]
+    jit_handle: Option<jit::JitHandle>,
 }

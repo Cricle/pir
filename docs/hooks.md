@@ -125,13 +125,15 @@ faces observe `compaction_start → session_before_compact → session_compact �
 Native-only presentation events (no upstream `on` counterpart; headless projection of `ctx.ui.*`
 notifications): `status`, `extension_ui_request` (`agent_session/notifications.rs:357`, `:365`).
 
-`pi.on` is fail-closed against the central registry (`crates/pir-core/src/plugins/coverage.rs::is_known_event`; the
+`pi.on` consults the central registry (`crates/pir-core/src/plugins/coverage.rs::is_known_event`; the
 prelude calls `isKnownEvent`). The accepted set is exactly `WIRED_NATIVE_EVENTS` +
 `NATIVE_ONLY_EVENTS` (`status`, `extension_ui_request`) + `SYNTHETIC_EVENTS` (`entry_appended`,
 `thinking_level_changed`, `history_trimmed` (PIR-BIN-075: the store-less ephemeral-history trim
 notice), the three `summarization_retry_*` names, `run_failed`,
-`provider:refreshModels`) + hidden `TEST_ONLY_EVENTS` used by in-tree harnesses. An unknown name is
-a load-time `TypeError` (`pi.on: unknown event name ...`); custom bus events use `pi.events.on`.
+`provider:refreshModels`) + hidden `TEST_ONLY_EVENTS` used by in-tree harnesses. Registration is
+fail-open for unknown names: `pi.on` warns once and registers the handler (so an extension built
+against a newer SDK still loads) but the handler never fires; only a non-string or empty name is a
+load-time `TypeError`. Custom bus events use `pi.events.on`.
 
 ## Marker blocks (machine-checked)
 
@@ -221,7 +223,7 @@ cells.
 
 1. **No npm module loading.** QuickJS shims the SDK packages (`@earendil-works/pi-coding-agent`,
    `pi-agent-core`, `pi-tui`, `pi-ai`, …) as virtual modules; Node built-ins and npm deps do not
-   resolve ([packages.md](packages.md), [extensions.md](../../extensions.md)). Hook names/payloads are unaffected.
+   resolve ([customization.md](customization.md), [extensions.md](extensions.md)). Hook names/payloads are unaffected.
 2. **`session_start` reasons.** `startup` (first prompt / print start), `reload` (native reload
    face; the JS actor reloads itself), and `new`/`resume`/`fork` when storage is replaced
    (`session_store.rs:1123`); `session_shutdown` reasons: `quit`, `reload`, and the same

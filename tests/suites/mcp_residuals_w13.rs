@@ -1038,17 +1038,20 @@ fn a_never_answering_server_cannot_hold_startup_past_the_budget() {
     register_mock(&manager, "silent", MOCK_SILENT, 60, 0, &[]);
     register_mock(&manager, "healthy", MOCK_HEALTHY, 60, 0, &[]);
     runtime().block_on(async {
-        // 3 s: the silent server's own timeout is 60 s, so only the aggregate
-        // budget can end the batch; the healthy sibling's spawn+handshake
-        // measured ~1.1 s, leaving ~1.9 s of margin on a loaded box (the
-        // deadline itself is pure test wall time, hence kept as tight as the
-        // fixture safely allows).
-        let budget = Duration::from_secs(3);
+        // The silent server's own timeout is 60 s, so ONLY the aggregate budget
+        // can end this batch — that is the property under test. The budget has
+        // to stay comfortably above the healthy sibling's own spawn+handshake
+        // (measured ~1.1 s, but a loaded debug-build box can take several
+        // times that): a tighter 3 s figure made the "healthy discovered inside
+        // the budget" assertion fail on nothing but machine load. The upper
+        // bound below is what still proves the silent server never held the
+        // batch: 60 s would be its own timeout.
+        let budget = Duration::from_secs(15);
         let started = Instant::now();
         let report = manager.discover_all_bounded(budget).await;
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(20),
+            elapsed < Duration::from_secs(40),
             "the aggregate budget bounds startup (per-server timeout is 60 s), took {elapsed:?}"
         );
         assert!(

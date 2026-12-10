@@ -60,7 +60,7 @@ pub struct KnownBuiltin {
 
 /// Every builtin this workspace knows about, in registration order, regardless
 /// of which features are enabled.
-pub const KNOWN_BUILTINS: [KnownBuiltin; 10] = [
+pub const KNOWN_BUILTINS: [KnownBuiltin; 12] = [
     KnownBuiltin {
         name: "subagent",
         host_feature: "subagent",
@@ -72,6 +72,21 @@ pub const KNOWN_BUILTINS: [KnownBuiltin; 10] = [
         host_feature: "subagent",
         default_enabled: true,
         feature: "mode",
+    },
+    KnownBuiltin {
+        name: "foreman",
+        // Its own host feature: enabling it implies `subagent` (both modes
+        // delegate or fence delegation), but the name stays one-to-one so a
+        // build can drop one mode without dropping the other.
+        host_feature: "foreman",
+        default_enabled: true,
+        feature: "foreman",
+    },
+    KnownBuiltin {
+        name: "plan",
+        host_feature: "plan",
+        default_enabled: true,
+        feature: "plan",
     },
     KnownBuiltin {
         name: "mcp",
@@ -137,6 +152,10 @@ fn factory_for(name: &str) -> Option<pir_plugin_api::BuiltinPluginFactory> {
         "subagent" => Some(subagent),
         #[cfg(feature = "mode")]
         "mode" => Some(mode),
+        #[cfg(feature = "foreman")]
+        "foreman" => Some(foreman),
+        #[cfg(feature = "plan")]
+        "plan" => Some(plan),
         #[cfg(feature = "mcp")]
         "mcp" => Some(mcp),
         #[cfg(feature = "codemode")]
@@ -184,8 +203,9 @@ pub fn names() -> Vec<&'static str> {
     descriptors().iter().map(|entry| entry.name).collect()
 }
 
-/// Names the default plan enables: `todo`, `subagent`, `mode`. Every other
-/// builtin joins a session only when something names it explicitly.
+/// Names the default plan enables: `todo`, `subagent`, `mode` and the two mode
+/// plugins (`foreman`, `plan`). Every other builtin joins a session only when
+/// something names it explicitly.
 pub fn default_names() -> Vec<&'static str> {
     descriptors()
         .into_iter()
@@ -215,6 +235,17 @@ fn subagent() -> Arc<dyn BuiltinPlugin> {
 #[cfg(feature = "mode")]
 fn mode() -> Arc<dyn BuiltinPlugin> {
     pir_builtin_mode::new_mode_plugin()
+}
+// The two mode plugins are engine-side (`pir-core/src/plugins/builtin/`), so
+// their protocol-facing shell is the domain crate's: this catalog only needs
+// the identity a JS face asks about, and the domain crate owns that.
+#[cfg(feature = "foreman")]
+fn foreman() -> Arc<dyn BuiltinPlugin> {
+    pir_builtin_mode::new_foreman_plugin()
+}
+#[cfg(feature = "plan")]
+fn plan() -> Arc<dyn BuiltinPlugin> {
+    pir_builtin_mode::new_plan_plugin()
 }
 #[cfg(feature = "mcp")]
 fn mcp() -> Arc<dyn BuiltinPlugin> {

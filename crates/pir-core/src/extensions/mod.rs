@@ -24,6 +24,10 @@
 //! Everything below [`types`] is the engine and sits behind the `extensions`
 //! cargo feature (rquickjs + the swc transpile stack). See SDK-SCOPE.md.
 
+/// Compile-only primitives (stub resolver/loader + bytecode write options)
+/// shared by the shim generator and the install-time warm pass.
+#[cfg(feature = "extensions")]
+pub mod aot;
 #[cfg(feature = "extensions")]
 pub mod api;
 /// Persistent QuickJS bytecode cache for on-disk extension modules (see the
@@ -61,6 +65,11 @@ pub mod types;
 /// handlers (upstream `UserBashEventResult.operations`). Engine-free: the
 /// executor drives the runtime through [`ExtensionHandle`].
 pub mod user_bash;
+/// Install-time warm pass: compile a package's extension graph to bytecode so
+/// the first session after an install pays no SWC/compile cost
+/// (`PIR_EXT_WARM`).
+#[cfg(feature = "extensions")]
+pub mod warm;
 
 pub use handle::ExtensionHandle;
 pub use limits::{

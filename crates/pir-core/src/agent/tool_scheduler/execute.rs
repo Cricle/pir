@@ -573,6 +573,15 @@ impl ToolScheduler {
                             .await;
                         }
                         // The batch cannot hand the call's future anywhere it
+                        // outlives the turn (a borrowed-hook host). A tool that
+                        // only defaulted to the background (no explicit
+                        // `background: true`) falls back to a foreground run:
+                        // the model never asked to detach, and refusing would
+                        // make the tool unusable on a host that cannot detach.
+                        _ if !prepared.background_explicit => {
+                            // Fall through to the foreground path below.
+                        }
+                        // The batch cannot hand the call's future anywhere it
                         // outlives the turn (a borrowed-hook host). Running it in
                         // the foreground anyway would block the turn for up to the
                         // command timeout while the model was told not to wait —

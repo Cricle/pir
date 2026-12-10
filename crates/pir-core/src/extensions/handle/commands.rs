@@ -71,6 +71,14 @@ pub enum Command {
         token: u64,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Invoke one deferred `newSession({setup})` callback (upstream
+    /// agent-session-runtime.ts:273-279): same token table as
+    /// [`Command::CallSessionCallback`], but the callback receives the
+    /// replacement session's manager and runs BEFORE the `withSession` one.
+    CallSessionSetup {
+        token: u64,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Run a JS `user_bash` handler's custom `BashOperations.exec`
     /// (upstream `UserBashEventResult.operations`, extensions/types.ts:
     /// 1466-1476). `token` names the exported closure in the prelude's state

@@ -12,9 +12,18 @@ MOCK_SCRIPT = [
     {"tool_call": {"name": "subagent",
                    "arguments": {"agent": "worker",
                                  "task": "sleep for a long time"}}},
-    {"tool_call": {"name": "bash",
-                   "arguments": {"command": "sleep 30"}}},
-    {"text": "parent saw the abort"},
+    # The child's turn must carry the `route`: its first user message is the
+    # delegation's task, while the parent's is the prompt. Without the route the
+    # child was served this `sleep 30` only by accident of arrival order (one
+    # shared counter), so the parent could take it instead — which is exactly
+    # what happened once routing was per-route: the parent slept, the child got
+    # the closing text, and the run was "done" before `s56_running`.
+    {"route": "worker",
+     "tool_call": {"name": "bash", "arguments": {"command": "sleep 30"}}},
+    {"route": "worker", "text": "the sleep was aborted"},
+    # The parent's own answer. `hold_ms` keeps the turn open so the running /
+    # aborted state is still on screen for the snapshots.
+    {"hold_ms": 4000, "text": "parent saw the abort"},
 ]
 OPS = [
     ("wait_quiet", 4),

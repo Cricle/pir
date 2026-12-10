@@ -70,19 +70,19 @@ export function getBuiltinProviders() {
 const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
   "schemaVersion": 6,
   "generatedAt": "2026-10-25T00:00:00.000Z",
-  "structureHash": "305aad049f7072474c1e58bd6049d9fc42ee2000fce850ee2fa78f8117f06296",
+  "structureHash": "c961d32a28eee529aa7d29fdefef8b2f21f74b7e092fe3c1ff3611968e9fbb5c",
   "files": {
     "amazon-bedrock.json": "91e6ac138f1274720788af67cd7518b6dc05869f6f64b4e32d5fbdb3d14d11f0",
     "ant-ling.json": "a13ffcfc4da96be48049c5a521390747b4eec1966f3039d02cbaf8ec53aba47f",
     "anthropic.json": "07955a0ee22ff6b3bb0dc421e9084a9986cf0364348faee4e49754e37662eef1",
-    "azure.json": "df618edbebaa9071f69af29b32abb93a5bc036a1bf7d87584d5cee5ff348c100",
+    "azure.json": "952e70ac2c4b01e2803071cc383516ad3a82f2e54365f00cf83c3f8a886553e5",
     "baseten.json": "29ca5f31f63e5d6f1e2a6d4c1ea573145f9042351edfaaeb6efc3a2b52edd762",
     "cerebras.json": "d0dacd9dcbeaa26a1b0d37d822f3efed24ec8874ec2c820a43a7fa2d00b95641",
     "cloudflare-ai-gateway.json": "3eb831ad61768aeea204bb974e920c805b89760688ee8a03b58d3a25841c4926",
     "cloudflare-workers-ai.json": "915eb65008ab57afe2eeea747c216f0f678e19b7f7416b01434a8ccf97404020",
     "deepseek.json": "77c64ca04d89fdc87e956e985d1572feaa30ecfb51ed8bcfa45adb6e0d827009",
     "fireworks.json": "885a181a468ab3b4b532a60acf1aea2a3a8df72701e2d9d60214da2e114b5ace",
-    "github-copilot.json": "73980d153c929876ced3a0172a1b12b36dc3e7e95e9a6dd62ca3dff509697f3b",
+    "github-copilot.json": "f6292fb2810fd170fce30aeabe01a6984a11c328a4787020668d6e08d518f5d3",
     "google-vertex.json": "c4b174a6d41e2cd064c5e6aeb3dd99fd21ba62c0900672682effc89e18d62a71",
     "google.json": "c6665bf3e1b46f1d667946c011ccf6d81fb9d780f7229253304a0ab8b55e5492",
     "groq.json": "967a985ec41d9dadc6618959a40bcf59f5328cd92118721edb8abeb8c0c6619e",
@@ -95,11 +95,11 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
     "moonshotai-cn.json": "e773cb478d7731a6024b0f004894a04bc11e30df41ef7ec81d58d9e88abb844a",
     "moonshotai.json": "4116350aada4dc9c1ee07b2cc0be7c5ef54eb0c11be9ed96580d27a32b734c05",
     "nvidia.json": "76846a933e91c726bb54ebd0cf397d093357b1ab2a08db34ec8ace11bfcc111b",
-    "openai-codex.json": "c76ee11d792b4a4fa6d3a03545dc43a900b890f6a715e887c39bca86377f1a6f",
-    "openai.json": "39a39ce10e3c4444bd8815cacc2b16d4a53ef689e0163aeed3f62e61f3af4f0c",
+    "openai-codex.json": "0b251b0d3d2d7f294f3550bd6bd7de6cf38f7e0980208da571a2b8390f682b00",
+    "openai.json": "6d09900810b393a78e097c361e58c4c77f4f12f9bd4d35752dc061f96d5715b1",
     "opencode-go.json": "9a368a88c1bd704ebf1cbe09ae8f4f2b5385a39d8416ac2f88bd0e08ae0da1bd",
     "opencode.json": "0bfa2ec3628648302684999dd6ab97b9c5a1967df1d8808e2e54b57992b85315",
-    "openrouter.json": "617c4e5878278b85e9a811e7b0cb0f9e013fd4783b60125f90671a27d8f432e6",
+    "openrouter.json": "708cc27f2bc1447b2eeb8e25254349ba8c89234d39ae3514bc1c1209bb3cd10c",
     "qwen-token-plan-cn.json": "b5a751dedaf5e51d74cb45a2151aa6c513f0e73020cd947589839c9225fc31e1",
     "qwen-token-plan-individual-cn.json": "efb1ce23f7197b0f1baaa7192381e6da3f1c6531e40427a12336323bb771628c",
     "qwen-token-plan-individual.json": "c4c2b8ced5b34e26348b5db89619860c2dd9aa806c87e3b33fd2d45b9b21faf1",
@@ -120,7 +120,7 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
 
 // FNV-1a 64 content fingerprint of every embedded catalog resource
 // (`builtin_catalog_version()`, same value as `getBuiltinModelDataVersion`).
-const PIR_BUILTIN_MODEL_DATA_VERSION = "a42815e3964c9807";
+const PIR_BUILTIN_MODEL_DATA_VERSION = "5365a1c2c537a13b";
 
 /** Upstream `getBuiltinModelDataGeneratedAt`: `generatedAt` in Unix ms. */
 export function getBuiltinModelDataGeneratedAt() {

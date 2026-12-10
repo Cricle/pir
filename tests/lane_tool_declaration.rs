@@ -35,7 +35,7 @@ use pir::coding_agent::ToolSelection;
 use pir::config::settings::PerformanceProfile;
 use pir::plugins::builtin::mode::{new_mode_plugin, COMMAND_NAME};
 use pir::plugins::plugin::AgentPlugin;
-use pir::plugins::PluginHost;
+use pir::plugins::{instantiate_builtin, PluginHost};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -288,6 +288,10 @@ fn fixture(
         vec![
             Arc::new(LaneToolsPlugin) as Arc<dyn AgentPlugin>,
             new_mode_plugin(),
+            // Foreman is its own plugin now: the state owner (`mode`) does not
+            // define it, so a fixture that drives `/mode foreman` has to load
+            // the plugin that does.
+            instantiate_builtin("foreman").expect("foreman builtin is compiled in"),
         ],
     );
     Fixture {

@@ -22,6 +22,23 @@ pir 以 builtin 插件的形式运行 MCP servers（rmcp 3.5 客户端）。在 
 }
 ```
 
+## 协议版本
+
+每个 server 条目可固定 `protocol`（上游 v1.8.0 `McpProtocolMode`）：
+
+- `"auto"`（默认，键缺失时也是此行为）——走常规 `initialize` 握手，仅对**拒绝** `initialize` 的 server
+  回退到无状态 `2026-07-28` 版本（是拒绝，不是超时：忽略 `initialize` 的 server 保持握手版本）。
+  拒绝后即退出的 stdio server 会用 `2026-07-28` 再启动一次，因为该版本的 rmcp server 确实会退出。
+- `"2026-07-28"`——只使用无状态版本：每个请求在 `_meta` 中携带协议版本与客户端信息/能力，
+  没有 `initialize`，也没有 session。用于没有握手流程的 server。
+
+```json
+{ "mcpServers": { "docs": { "command": "npx", "args": ["…"], "protocol": "2026-07-28" } } }
+```
+
+其他取值是配置错误，并会点名该字段（`invalid "protocol": expected "auto" or "2026-07-28"`），
+而不是静默回退到 `auto`。`schemas/mcp.schema.json` 声明同样的两个取值。
+
 ## CLI
 
 - `pir mcp list [--json]` / `pir mcp check [<server>] [--json]` —— 列出已配置的 servers 及其作用域、exposure、

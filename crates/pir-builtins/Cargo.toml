@@ -30,6 +30,11 @@ pir-builtin-phone = { path = "../pir-builtin-phone", version = "0.3.4", optional
 default = ["full"]
 subagent = ["dep:pir-builtin-subagent"]
 mode = ["dep:pir-builtin-mode"]
+# The two mode plugins are engine-side (their definitions carry a prompt
+# builder and an allowlist), so the catalog only needs the empty domain crate
+# for their rows.
+foreman = ["dep:pir-builtin-mode"]
+plan = ["dep:pir-builtin-mode"]
 mcp = ["dep:pir-builtin-mcp"]
 codemode = ["dep:pir-builtin-codemode"]
 context-mode = ["dep:pir-builtin-context-mode"]
@@ -41,6 +46,8 @@ phone = ["dep:pir-builtin-phone"]
 full = [
     "subagent",
     "mode",
+    "foreman",
+    "plan",
     "mcp",
     "codemode",
     "context-mode",

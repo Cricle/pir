@@ -300,7 +300,10 @@ fn bind_context_hands_typed_services_and_sync_reads_are_zero_copy() {
     assert_eq!(host.context_epoch(), 1);
     assert!(ctx.is_active());
     assert!(ctx.check_active().is_ok());
-    assert_eq!(ctx.bound_services(), 1);
+    // The host also binds the mode registry, which every context carries even
+    // when the session loaded no mode plugins, so one service is not one
+    // bound slot. See `bound_services`: `modes` is counted like the others.
+    assert_eq!(ctx.bound_services(), 2);
 
     // Typed, allocation-free accessors plus Arc-preserving sync reads.
     let service = ctx.session().expect("session service");

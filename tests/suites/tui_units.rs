@@ -1193,3 +1193,58 @@ fn admission_sweeps_expired_queued_dialogs() {
     assert_eq!(queue.len(), 1, "the expired dialog is swept");
     assert_eq!(queue.front().map(|dialog| dialog.id), Some(2));
 }
+
+// ---------------------------------------------------------------------------
+// dialogs.rs — blocked_kind_tests (upstream `dialogBlockedStatus`)
+// ---------------------------------------------------------------------------
+
+/// Upstream `dialogBlockedStatus(opts?.blockedKind ?? default, title)`
+/// (interactive-mode.ts:3000-3060): a confirm defaults to `permission`,
+/// select/input to `question`, and an explicit `blockedKind` wins.
+#[test]
+fn dialog_blocked_kind_follows_upstream_defaults_and_overrides() {
+    use pir::tui::dialogs::DialogOverlay;
+    use pir::tui::program_status::ProgramStatusKind;
+    use serde_json::json;
+
+    let confirm = DialogOverlay::from_request(
+        1,
+        "confirm",
+        &json!({ "title": "Allow?", "message": "run it" }),
+    );
+    assert_eq!(confirm.blocked_kind, ProgramStatusKind::Permission);
+
+    let select =
+        DialogOverlay::from_request(2, "select", &json!({ "title": "Pick", "options": [] }));
+    assert_eq!(select.blocked_kind, ProgramStatusKind::Question);
+
+    let input = DialogOverlay::from_request(3, "input", &json!({ "title": "Name" }));
+    assert_eq!(input.blocked_kind, ProgramStatusKind::Question);
+
+    let overridden = DialogOverlay::from_request(
+        4,
+        "confirm",
+        &json!({ "title": "Login", "message": "m", "blockedKind": "auth" }),
+    );
+    assert_eq!(overridden.blocked_kind, ProgramStatusKind::Auth);
+
+    let question_confirm = DialogOverlay::from_request(
+        5,
+        "confirm",
+        &json!({ "title": "Sure?", "message": "m", "blockedKind": "question" }),
+    );
+    assert_eq!(
+        question_confirm.blocked_kind,
+        ProgramStatusKind::Question,
+        "an explicit kind overrides the confirm-permission default"
+    );
+
+    // Unknown values fall back to the dialog-kind default rather than
+    // inventing a kind.
+    let bogus = DialogOverlay::from_request(
+        6,
+        "confirm",
+        &json!({ "title": "Sure?", "message": "m", "blockedKind": "nonsense" }),
+    );
+    assert_eq!(bogus.blocked_kind, ProgramStatusKind::Permission);
+}

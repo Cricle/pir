@@ -1348,7 +1348,17 @@ pub(super) async fn run() -> Result<()> {
                 AuthCommand::Login {
                     provider,
                     agent_name,
-                } => pir::ai::auth::cli::login(&provider, agent_name).await?,
+                    api_key,
+                    no_browser,
+                } => {
+                    pir::ai::auth::cli::login(pir::ai::auth::cli::LoginRequest {
+                        provider: &provider,
+                        agent_name,
+                        api_key,
+                        no_browser,
+                    })
+                    .await?
+                }
                 AuthCommand::Logout { provider } => pir::ai::auth::cli::logout(&provider)?,
                 AuthCommand::Check {
                     provider,
@@ -1906,12 +1916,29 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                     "the selected shell uses stdin transport; `pir jobs start` requires a `-c` shell"
                 ));
             }
+            // Git Bash on Windows carries the command in `PI_BASH_COMMAND`
+            // (`commandTransport == "env"`): a long command appended to argv
+            // overflows the Win32 command line, so the `-c` runner evals the
+            // variable instead. Every other shell takes the trailing `-c`
+            // argument.
+            let command = pir::jobs::shell_command_from_argv(&command);
+            let (command, env) = if config.env_transport() {
+                (
+                    String::new(),
+                    vec![(
+                        pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+                        command,
+                    )],
+                )
+            } else {
+                (command, Vec::new())
+            };
             let spec = JobSpec {
-                command: pir::jobs::shell_command_from_argv(&command),
+                command,
                 cwd,
                 program: config.program().to_owned(),
                 args: config.args().iter().map(|arg| (*arg).to_owned()).collect(),
-                env: Vec::new(),
+                env,
             };
             let meta = store.spawn(&spec).map_err(|error| anyhow::anyhow!(error))?;
             println!("{}", meta.id);

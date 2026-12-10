@@ -268,7 +268,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The AOT bytecode generator (`pir-gen-bytecode`) compiles the embedded shims
 # with rquickjs directly; nothing else in this facade crate touches the engine.
 # The feature set matches `pir-core`'s edge so Cargo resolves one shape.
-rquickjs = { version = "0.14.0", features = [
+# Same package swap as `pir-core`: the library name stays `rquickjs` so the
+# generator's `use rquickjs::...` is unchanged, while the C sources gain the
+# versioned JIT ABI the `js-jit` feature attaches a backend to.
+rquickjs = { package = "quickjs-jit", version = "=0.14.2", features = [
     "futures",
     "loader",
     "parallel",
@@ -298,6 +301,7 @@ full = [
     "env-daemon",
     "server",
     "subagent",
+    "mode",
     "tool-repair",
     "tool-search",
     "todo",
@@ -385,6 +389,11 @@ tools = [
 ]
 grep-find = ["pir-core/grep-find"]
 extensions = ["pir-core/extensions", "pir-tui?/extensions", "dep:rquickjs"]
+# Tiered JIT for the JS extension runtime. Forwards to the engine, which
+# attaches the Cranelift backend to the extension runtime it already builds.
+# Deliberately *not* in `default`, so debug/test builds keep the interpreter's
+# fast compile loop; the release CI lane below turns it on per target.
+js-jit = ["pir-core/js-jit", "extensions"]
 brush = ["pir-core/brush"]
 context-mode = ["pir-core/context-mode"]
 # Allocator A/B switch for the `pir` binary only (`src/main.rs`). OFF by
@@ -400,7 +409,11 @@ client = ["pir-core/client"]
 subagent = ["pir-core/subagent"]
 # Alias of `subagent` (see `pir-core/Cargo.toml`): the foreman/plan modes need
 # the subagent tool, and the explicit name keeps one feature per builtin.
-mode = ["subagent"]
+mode = ["foreman", "plan"]
+# `foreman` and `plan` are the two builtins that used to be branches of `mode`;
+# each registers a plugin-defined session mode (see `docs/builtins.md`).
+foreman = ["pir-core/foreman"]
+plan = ["pir-core/plan"]
 tool-repair = ["pir-core/tool-repair"]
 tool-search = ["pir-core/tool-search"]
 todo = ["pir-core/todo"]
@@ -410,6 +423,9 @@ phone = ["pir-core/phone"]
 # integration suites under `tests/` reach it through `pir::telemetry`; the
 # workspace dev-dependencies enable it, production builds never do.
 telemetry-testing = ["pir-core/telemetry-testing"]
+# Outbound trace propagation + span/metric recording. OFF by default and not
+# in `full`: with it off the engine sends no `traceparent` and records nothing.
+otel = ["pir-core/otel"]
 
 # a pir-sdk dependency or published facade feature; build it directly with
 # `cargo build -p pir-native-shell --features desktop`.
@@ -610,11 +626,17 @@ opt-level = 3
 [profile.release-size.package.pir-tui]
 opt-level = 3
 
-[profile.release-size.package.rquickjs]
+# The engine edge is `quickjs-jit*` since the package swap (the dependency is
+# still imported as `rquickjs`). Same reason as before: the QuickJS C runtime
+# is the worst hit by `opt-level = "s"`, so it keeps instruction-level
+# parallelism even in the size-first profile. The `quickjs-jit-runtime` row is
+# absent on purpose — it is only compiled in behind `js-jit`, and a JIT build
+# rebuilds this profile rather than shrinking the compiler itself.
+[profile.release-size.package.quickjs-jit]
 opt-level = 3
-[profile.release-size.package.rquickjs-core]
+[profile.release-size.package.quickjs-jit-core]
 opt-level = 3
-[profile.release-size.package.rquickjs-sys]
+[profile.release-size.package.quickjs-jit-sys]
 opt-level = 3
 
 [profile.release-size.package.regex]
@@ -779,6 +801,16 @@ path = "tests/zz_merged_7.rs"
 name = "zz_merged_8"
 path = "tests/zz_merged_8.rs"
 
+# The extension subsystem's own link unit. It existed as `tests/g_extensions.rs`
+# and was listed by `scripts/test_select.ps1`, but was never declared here, so
+# `autotests = false` kept cargo from discovering it and CI never ran it: the
+# fifteen suites below (extension wiring/AOT bytecode, limits, JS API, npm
+# resolution, codemode, subagent, ...) were silently dead. Declaring it is the
+# fix; the harness's modules are all gated on `extensions` only.
+[[test]]
+name = "g_extensions"
+path = "tests/g_extensions.rs"
+
 [[test]]
 name = "worker_threads_real"
 path = "tests/worker_threads_real.rs"
@@ -825,3 +857,40 @@ required-features = ["rpc"]
 # trees agree on the test profile.
 [profile.test]
 debug-assertions = false
+
+# The tiered JIT backend is used from a vendored fork, not the registry build.
+#
+# Four fixes are carried here, each measured on this host before the patch:
+#
+#  * `quickjs-jit-core/src/safe_ref.rs` + `runtime/jit.rs`: teardown could abort
+#    the process. A panic landing while the runtime lock was held poisoned it,
+#    and the guard's `Drop` re-unwrapped that poison inside a destructor, which
+#    Rust makes non-unwinding (`jit` exit 101 where the interpreter exits 0).
+#    The lock is now poison-tolerant and the detach is a non-blocking,
+#    non-panicking courtesy (correctness belongs to `RawRuntime::drop`, which
+#    already detaches).
+#  * `quickjs-jit-runtime/src/runtime/coordinator.rs`: a compiler panic now
+#    terminally blacklists on the first attempt instead of spending the
+#    4-attempt backoff budget re-running a Cranelift pass that unwinds the same
+#    way every time. Graceful rejections keep their backoff.
+#  * `quickjs-jit-runtime/src/lib.rs`: under `BaselineOnly` (the policy this
+#    repository selects) a function with no loop and no call was compiled by
+#    Tier 1 and then paid the generic call bridge on every entry — measured
+#    0.15x for a captured arrow and 0.66x for a wrapper. Upstream gates those
+#    only inside the Tier 2 scan, which `BaselineOnly` never runs. They are now
+#    refused before the queue and stay on the interpreter, which is what they
+#    are fastest at.
+#  * `quickjs-jit-runtime/src/lib.rs`: likewise, the "average entry time is
+#    dominated by native bookkeeping" check (`ENTRY_DOMINATED_BASELINE_NS`)
+#    lived only in that same skipped Tier 2 scan, so an installed Baseline whose
+#    body is shorter than its entry cost stayed compiled forever — a helper
+#    called as `leaf(3)` from a driver loop measured 0.60x. `maintenance` now
+#    runs that demotion on the `BaselineOnly` path (keyed on the average, not
+#    the minimum, body time), returning such functions to the interpreter while
+#    keeping the measured 1.2–2.4x loop kernels native.
+#
+# `pir` only reaches these crates when `js-jit` is enabled, so keeping the patch
+# unconditional costs nothing on the default build and keeps the opt-in honest.
+[patch.crates-io]
+quickjs-jit-core = { path = "vendor/quickjs-jit-core" }
+quickjs-jit-runtime = { path = "vendor/quickjs-jit-runtime" }

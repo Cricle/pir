@@ -50,6 +50,7 @@ pub mod coverage;
 pub mod host;
 pub mod loader;
 pub mod merge;
+pub mod mode_registry;
 pub mod plugin;
 pub mod registry;
 pub mod services;

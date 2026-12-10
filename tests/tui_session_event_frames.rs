@@ -11,8 +11,9 @@
 use pir::agent_session::SessionEvent;
 use pir::tui::app::{ChatEntry, NoticeKind, SessionTab};
 use pir::tui::terminal::{
-    apply_session_info_changed, entry_appended_user_text, user_message_already_rendered,
-    SessionBridgeEvent, SessionEventBridgeProbe,
+    apply_session_info_changed, clear_submitted_echoes, entry_appended_user_text,
+    note_submitted_echo, take_submitted_echo, user_message_already_rendered, SessionBridgeEvent,
+    SessionEventBridgeProbe,
 };
 
 fn tab(path: &str, title: &str) -> SessionTab {
@@ -237,6 +238,119 @@ fn an_already_visible_user_bubble_is_not_appended_twice() {
     ];
     assert!(!user_message_already_rendered(&entries, "hello", "hello"));
     assert!(!user_message_already_rendered(&[], "hello", "hello"));
+}
+
+/// The reported duplicate-prompt bug: Enter painted the optimistic bubble,
+/// a system notice line landed next, and the `entry_appended` echo then
+/// rendered the SAME input a second time.
+///
+/// `user_message_already_rendered` is a text scan over the trailing run of
+/// User rows, so the interleaved Notice defeats it (the assertion below). The
+/// submit-ordered identity registry is what keeps the echo suppressed.
+#[test]
+fn an_interleaved_notice_does_not_duplicate_the_submitted_prompt() {
+    let pending = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    // Enter: register the display spelling, then paint the optimistic bubble.
+    note_submitted_echo(&pending, "hello");
+    let entries = vec![ChatEntry::User("hello".to_string())];
+
+    // A system line arrives before the echo — the case that used to win.
+    let entries = {
+        let mut entries = entries;
+        entries.push(ChatEntry::Notice {
+            kind: NoticeKind::Status,
+            text: "Session: /sessions/x.jsonl".to_string(),
+        });
+        entries
+    };
+    assert!(
+        !user_message_already_rendered(&entries, "hello", "hello"),
+        "the text scan bails at the interleaved notice — this is the bug's precondition"
+    );
+
+    // Identity still recognises the echo, so the input must NOT re-render.
+    assert!(take_submitted_echo(&pending, &["hello"]));
+    assert!(
+        pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "a matched echo spends its registration"
+    );
+    // A second echo of the same text is a genuinely NEW message: no record
+    // remains, so it is appended.
+    assert!(!take_submitted_echo(&pending, &["hello"]));
+}
+
+/// The transformed spelling is what the transcript stores, so the registry has
+/// to match it as well as the raw wire text.
+#[test]
+fn the_registry_matches_both_the_raw_and_transformed_spellings() {
+    let pending = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    note_submitted_echo(&pending, "*HELLO*");
+    // The fast path sees only the raw wire text, which does not match.
+    assert!(!take_submitted_echo(&pending, &["hello"]));
+    // The post-transform attempt carries both; the display spelling matches.
+    assert!(take_submitted_echo(&pending, &["hello", "*HELLO*"]));
+}
+
+/// Submission order is FIFO on both faces, so each echo spends exactly its own
+/// record and a repeated text in the same run is not swallowed.
+#[test]
+fn repeated_prompts_in_one_run_spend_one_record_each() {
+    let pending = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    note_submitted_echo(&pending, "ping");
+    note_submitted_echo(&pending, "ping");
+
+    assert!(take_submitted_echo(&pending, &["ping"]));
+    assert!(take_submitted_echo(&pending, &["ping"]));
+    assert!(!take_submitted_echo(&pending, &["ping"]));
+}
+
+/// One unreconciled record must not stall every later prompt: the scan covers
+/// the whole queue, so an echo that arrives after a dropped one still matches
+/// (and only its own record is spent).
+#[test]
+fn an_unreconciled_record_does_not_stall_later_echoes() {
+    let pending = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    note_submitted_echo(&pending, "lost");
+    note_submitted_echo(&pending, "second");
+
+    // The "lost" echo never arrives; the second one still matches.
+    assert!(take_submitted_echo(&pending, &["second"]));
+    assert_eq!(
+        pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len(),
+        1,
+        "only the matched record is spent"
+    );
+    assert!(take_submitted_echo(&pending, &["lost"]));
+}
+
+/// A settling run drops registrations its echoes never reconciled, so a stale
+/// record cannot suppress a later, unrelated prompt of the same text.
+#[test]
+fn a_settled_run_clears_unreconciled_registrations() {
+    let pending = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    note_submitted_echo(&pending, "hello");
+    clear_submitted_echoes(&pending);
+    assert!(!take_submitted_echo(&pending, &["hello"]));
+}
+
+/// An extension's `sendUserMessage` never went through `note_submitted_echo`:
+/// the registry must not mistake its echo for a typed prompt.
+#[test]
+fn an_unregistered_echo_is_appended() {
+    let pending = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    assert!(!take_submitted_echo(&pending, &["from an extension"]));
 }
 
 #[test]

@@ -263,7 +263,7 @@ async fn navigate_tree_happy_path_still_moves_leaf() {
     let temp = TempDir::new("navigate");
     let agent = session_with_storage(&temp.0);
 
-    let first_id = agent
+    agent
         .with_session_manager(|session| session.append_message(user_message("first")))
         .await
         .expect("storage present")
@@ -323,5 +323,94 @@ async fn navigate_tree_happy_path_still_moves_leaf() {
 
     // Silence the unused-variable lint for the first append (its id only
     // anchors the tree shape).
-    let _ = first_id;
+}
+
+// ---------------------------------------------------------------------------
+// P2-f: navigate_tree refuses while a prompt is still in preflight, and must
+// not block a prompt that genuinely runs
+// ---------------------------------------------------------------------------
+
+/// Upstream agent-session.ts:4195-4200 refuses a navigation for BOTH an
+/// in-flight run and a prompt that is still between its admission and its run
+/// claim (`_promptPreflightCount > 0`), and refuses separately while a
+/// compaction is running.
+///
+/// The preflight window is real: the `input` hook and the auth/model check
+/// await between "a prompt was accepted" and "a run exists", so an
+/// `isStreaming()`-only guard let a `/tree` action move the leaf while the
+/// prompt was about to append to it.
+#[tokio::test]
+async fn navigate_tree_is_refused_during_a_prompt_preflight_and_a_compaction() {
+    let temp = TempDir::new("navigate-preflight");
+    let agent = session_with_storage(&temp.0);
+
+    agent
+        .with_session_manager(|session| session.append_message(user_message("first")))
+        .await
+        .expect("storage present")
+        .expect("append first");
+    // A non-user entry so the target selects ITSELF as the new leaf (a user
+    // message target would put the leaf on its parent, upstream
+    // `resolveTreeNavigationTarget`).
+    let level_id = agent
+        .with_session_manager(|session| session.append_thinking_level_change("high"))
+        .await
+        .expect("storage present")
+        .expect("append thinking level");
+    let second_id = agent
+        .with_session_manager(|session| session.append_message(user_message("second")))
+        .await
+        .expect("storage present")
+        .expect("append second");
+
+    // Baseline: idle, not compacting, no preflight -> navigation works.
+    assert!(!agent.is_streaming());
+    assert!(!agent.is_compacting());
+    assert!(!agent.is_prompt_preflight());
+    agent
+        .navigate_tree(&level_id, false, None, false, 0)
+        .await
+        .expect("storage present")
+        .expect("an idle navigation succeeds");
+    let leaf = agent
+        .with_session_manager(|session| session.leaf_id().map(str::to_owned))
+        .await
+        .expect("storage present");
+    assert_eq!(leaf.as_deref(), Some(level_id.as_str()));
+
+    // A prompt counted as in preflight keeps navigations out, with the RUN
+    // wording (upstream distinguishes it from the compaction message).
+    let preflight = agent.enter_prompt_preflight();
+    assert!(agent.is_prompt_preflight());
+    let error = agent
+        .navigate_tree(&second_id, false, None, false, 0)
+        .await
+        .expect("storage present")
+        .expect_err("a navigation during a prompt preflight is refused");
+    assert_eq!(
+        error,
+        "Wait for the current response to finish before navigating the session tree."
+    );
+    drop(preflight);
+    assert!(!agent.is_prompt_preflight(), "the guard is RAII");
+
+    // A running compaction has its own message (it may be rewriting the very
+    // entries the navigation would collect).
+    agent.set_compacting_for_tests(true);
+    assert!(agent.is_compacting());
+    let error = agent
+        .navigate_tree(&second_id, false, None, false, 0)
+        .await
+        .expect("storage present")
+        .expect_err("a navigation during a compaction is refused");
+    assert_eq!(
+        error,
+        "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+    );
+    agent.set_compacting_for_tests(false);
+    agent
+        .navigate_tree(&second_id, false, None, false, 0)
+        .await
+        .expect("storage present")
+        .expect("the navigation works again once the compaction settles");
 }

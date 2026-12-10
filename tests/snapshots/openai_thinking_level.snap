@@ -7,7 +7,7 @@ expression: canonical(&body)
   "messages": [
     {
       "content": "You are helpful.",
-      "role": "developer"
+      "role": "system"
     },
     {
       "content": "Weather in Paris?",

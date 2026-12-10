@@ -45,6 +45,7 @@ use serde_json::{Map, Value};
 
 use super::builtin_extension_def;
 use crate::extensions::CommandOutcome;
+use crate::plugins::mode_registry::SubagentPolicy;
 use crate::plugins::plugin::{
     AgentPlugin, CommandBackend, CommandHandler, EventInterest, PluginContext, PluginEvent,
     PluginEventOutcome, PluginFuture, RegistrationContext,
@@ -54,11 +55,13 @@ use crate::plugins::services::{
     WidgetPlacement,
 };
 use crate::plugins::source::PluginInfo;
+use crate::plugins::ShortcutBackend;
 
 mod approvals;
 mod journal;
+mod overlay;
+pub mod panel;
 mod settings;
-mod submit_plan;
 
 pub(crate) use approvals::ApprovalKind as ModeApprovalKind;
 use approvals::{now_ms, ApprovalKind, ApprovalRecord, ApprovalState};
@@ -68,6 +71,35 @@ pub use journal::{ExecutionContract, Verification};
 use journal::{JournalEvent, JournalState};
 pub(crate) use settings::{ApprovalMode, ModeSettings, RouterMode};
 
+/// The foreman panel, built around a supplied snapshot source. Exposed for
+/// the integration tests that pin the panel's own behaviour (render, key
+/// handling, live refresh); production opens it through `/foreman panel` or
+/// `ctrl+shift+m`, which build the source from the live [`ModeState`].
+#[doc(hidden)]
+pub use overlay::foreman_panel_for_tests;
+
+/// Whether the boundary payload holds a passing reviewer verdict for `call_id`.
+///
+/// A test seam: the two accepted payload shapes (the synchronous shell and the
+/// background `custom_message`) are exactly what a real run produces, and
+/// getting this wrong settles every foreman run `UNVERIFIED`, so the shape
+/// handling is pinned directly instead of only through an end-to-end run.
+#[doc(hidden)]
+pub fn reviewer_passed_for_tests(payload: &Value, call_id: &str) -> bool {
+    reviewer_passed(payload, call_id)
+}
+
+/// Whether the boundary payload shows the worker for `call_id` as failed.
+///
+/// The sibling seam: `worker_failed` decides whether a reviewer PASS may
+/// certify the run, and the failure signals a background worker produces
+/// (`details.status`, a refusal with no children) are easy to miss with only
+/// an end-to-end test.
+#[doc(hidden)]
+pub fn worker_failed_for_tests(payload: &Value, call_id: &str) -> bool {
+    worker_failed(payload, call_id)
+}
+
 pub(crate) use journal::decide_approval_for_session;
 
 /// Begin a detached foreman run: set the sidecar AND the journal to a fresh
@@ -75,9 +107,9 @@ pub(crate) use journal::decide_approval_for_session;
 /// sidecar would silently drop CLI flags on sessions that already have one.
 pub fn start_foreman_session(session_path: &Path, settings: ModeSettings) -> std::io::Result<()> {
     let sidecar = sidecar_path_for(session_path);
-    persist_mode_path(&sidecar, Mode::Foreman, settings);
+    persist_mode_path(&sidecar, ModeId::new(FOREMAN_LABEL), settings);
     let state = JournalState {
-        mode: Mode::Foreman,
+        mode: ModeId::new(FOREMAN_LABEL),
         phase: Phase::Planning,
         settings,
         ..JournalState::default()
@@ -95,12 +127,37 @@ pub fn mark_normal_after_plan(session_path: &Path) {
         .map(|state| state.settings)
         .unwrap_or_default();
     let sidecar = sidecar_path_for(session_path);
-    persist_mode_path(&sidecar, Mode::Normal, settings);
+    persist_mode_path(&sidecar, ModeId::normal(), settings);
 }
 
 /// Read a session journal for the detached CLI.
 pub fn read_journal_state(session_path: &Path) -> Option<JournalState> {
     journal::read_state(session_path)
+}
+
+/// How the user decided the plan approval `id`, as the journal recorded it.
+///
+/// `"approved"` / `"denied"` for a decided record, `None` when the journal has
+/// no record of that id at all (a legacy sidecar, or a decision another process
+/// made). Callers must treat `None` as "unknown", never as approval: the
+/// sidecar's `approval` field is written at submission, so it cannot tell a
+/// rejection from an acceptance.
+///
+/// Shared by the mode host and the plan plugin so both surfaces read one
+/// source; the plan plugin is a separate crate consumer of the engine, so this
+/// lives here rather than in `pir-builtin-mode`.
+pub fn plan_decision(session_path: &Path, id: &str) -> Option<&'static str> {
+    let state = read_journal_state(session_path)?;
+    let record = state
+        .approvals
+        .iter()
+        .find(|record| record.id == id && record.kind == ApprovalKind::Plan)?;
+    match record.state {
+        ApprovalState::Approved => Some("approved"),
+        ApprovalState::Denied => Some("denied"),
+        ApprovalState::Expired => Some("expired"),
+        ApprovalState::Requested => None,
+    }
 }
 
 /// `builtin:mode` name (the `builtin:` prefix is added by [`PluginInfo`]).
@@ -114,8 +171,18 @@ pub const FOREMAN_COMMAND_NAME: &str = "foreman";
 pub const APPROVALS_COMMAND_NAME: &str = "approvals";
 /// Footer status key for the pending-approval count.
 pub const APPROVALS_STATUS_KEY: &str = "foreman_approvals";
-/// Widget key for the pending-approval badge.
-pub const APPROVALS_WIDGET_KEY: &str = "foreman_approvals";
+/// The chord that opens the foreman panel. No upstream meaning; `ctrl+shift+a`
+/// (subagent run list), `ctrl+shift+s` (agent view) and `ctrl+shift+t` (todo
+/// dock) are taken, `ctrl+t` is thinking, and the alt-screen search chords are
+/// the host's own.
+pub const FOREMAN_PANEL_SHORTCUT: &str = "ctrl+shift+m";
+
+/// Widget key for the dedicated foreman status band (mode · activity · the
+/// key that opens the full panel). Factory text under the editor: the footer
+/// already carries `MODE:`/`PHASE:`/`APPROVALS:` as generic statuses, so this is
+/// the mode-specific row a user reads at a glance — it says what the mode is
+/// *doing*, not what it is configured to do.
+pub const FOREMAN_BAND_WIDGET_KEY: &str = "foreman_band";
 /// Footer status key for the mode badge.
 pub const STATUS_KEY: &str = "mode";
 /// Footer status key for the mode phase.
@@ -124,14 +191,12 @@ pub const PHASE_STATUS_KEY: &str = "mode_phase";
 /// workspace writes"). A UI-less host (`pir print`) reads it where `notify`
 /// would have been dropped.
 pub const VERIFICATION_NOTE_STATUS_KEY: &str = "mode_verification_note";
-/// Footer text while foreman mode is active.
-pub const FOREMAN_STATUS: &str = "MODE: FOREMAN";
-/// Footer text while plan mode is active.
-pub const PLAN_STATUS: &str = "MODE: PLAN";
-/// Prompt section key used by the foreman `before_agent_start` hook.
+/// The mode label the `foreman` builtin defines. Used only by the detached CLI
+/// bootstrap (`start_foreman_session`) — the live path reads the registry.
+pub const FOREMAN_LABEL: &str = "foreman";
+/// Prompt section key the `foreman` builtin registers. Kept as a constant for
+/// the CLI bootstrap; the live path reads it from the definition.
 pub const FOREMAN_SECTION: &str = "foreman_mode";
-/// Prompt section key used by the plan `before_agent_start` hook.
-pub const PLAN_SECTION: &str = "plan_mode";
 /// Custom-message type used by the settle gate continuation.
 pub const GATE_CUSTOM_TYPE: &str = "foreman_gate";
 /// Maximum settle-gate continuations for one worker generation.
@@ -172,7 +237,9 @@ pub const WORKER_FAILURE_GATE_MESSAGE: &str = "FOREMAN GATE: the latest worker c
 ///
 /// The allowlist and the plan/reviewer child sets are owned by the engine-free
 /// crate (they are the delegation contract); re-exported here.
-pub use pir_builtin_mode::{MODE_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_TOOLS};
+pub use pir_builtin_mode::{
+    FOREMAN_ALLOWED_TOOLS, PLAN_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_TOOLS,
+};
 
 /// Whether `name` is a tool this build ships rather than one an extension or
 /// the user installed.
@@ -187,7 +254,8 @@ pub use pir_builtin_mode::{MODE_ALLOWED_TOOLS, PLAN_CHILD_TOOLS, REVIEWER_CHILD_
 /// from a lane set is a decision rather than an oversight.
 fn is_standard_tool(name: &str) -> bool {
     crate::coding_agent::tools::CORE_TOOL_NAMES.contains(&name)
-        || MODE_ALLOWED_TOOLS.contains(&name)
+        || FOREMAN_ALLOWED_TOOLS.contains(&name)
+        || PLAN_ALLOWED_TOOLS.contains(&name)
         || pir_builtin_mode::SMALL_LANE_TOOLS.contains(&name)
         || pir_builtin_mode::MEDIUM_LANE_TOOLS.contains(&name)
         || matches!(
@@ -295,15 +363,46 @@ Your job is to investigate and produce a concrete plan:
 
 const BUSY_MESSAGE: &str =
     "Cannot switch mode while a run is in progress; finish it, abort it, or use /mode normal --force.";
-const USAGE_MESSAGE: &str = "Usage: /mode foreman | /mode plan | /mode normal [--force]";
+
+/// The `/mode` usage line, built from the modes this host actually loaded.
+///
+/// Hardcoding `foreman | plan` here would have made the engine the authority
+/// on which modes exist, which is exactly what the registry removes: a host
+/// with only `builtin:plan` must not advertise foreman, and a plugin's own
+/// label must appear without an engine change.
+fn mode_usage(state: &ModeState) -> String {
+    let labels = state.mode_labels();
+    if labels.is_empty() {
+        return "Usage: /mode normal | /mode auto [--force]".to_owned();
+    }
+    let mut usage = String::from("Usage: /mode ");
+    for label in &labels {
+        usage.push_str(label);
+        usage.push_str(" | ");
+    }
+    usage.push_str("/mode normal | /mode auto [--force]");
+    usage
+}
 // `Mode` / `Phase` are the host-neutral state labels; the single definition
 // lives in the engine-free `pir-builtin-mode` crate.
-pub use pir_builtin_mode::{Mode, Phase};
+pub use pir_builtin_mode::{ModeId, Phase};
 
 /// Per-plugin mode state. The parent session and each worker child session get
 /// their own `ModePlugin` instance, so the state is naturally session-local.
 struct ModeState {
-    mode: AtomicU8,
+    /// The active mode, by label. A lock rather than an `AtomicU8`: the label
+    /// space is open now (a plugin defines its mode), so there is no
+    /// discriminant to pack into a byte.
+    mode: RwLock<ModeId>,
+    /// Every mode definition this host loaded, snapshotted when the context
+    /// binds. Read on the hot paths (`tool_call`, `before_agent_start`) where a
+    /// service downcast per event would be pure overhead.
+    mode_definitions: RwLock<
+        std::collections::BTreeMap<
+            std::sync::Arc<str>,
+            crate::plugins::mode_registry::ModeDefinition,
+        >,
+    >,
     phase: AtomicU8,
     context: RwLock<Option<PluginContext>>,
     /// Session identity currently bound; a rebind to another session must
@@ -347,6 +446,14 @@ struct ModeState {
     verification_passed_id: RwLock<Option<String>>,
     /// Tool-call id whose successful result completed the contract.
     verified_call: RwLock<Option<String>>,
+    /// The band's latest snapshot, shared with the registered
+    /// [`ForemanBandWidget`] so it re-renders at the host's real width without
+    /// the plugin having to reach an `Arc<Self>`.
+    band_snapshot: Arc<RwLock<panel::ForemanSnapshot>>,
+    /// Whether the band widget is currently registered with the host, so an
+    /// unchanged status refresh does not re-register (and invalidate the
+    /// host's cached render) on every call.
+    band_registered: AtomicBool,
     /// One-shot note announcing a mode transition on the next turn. A
     /// probabilistic model must be told the rules changed; swapping the
     /// system-prompt section alone leaves the old instructions in history.
@@ -375,7 +482,7 @@ struct ModeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneChoice {
     pub size: size::TaskSize,
-    pub mode: Mode,
+    pub mode: ModeId,
     /// The `TaskSize::reason` text, kept as data so a wrong guess is visible.
     pub reason: &'static str,
     /// Where the lane's verification comes from (D3-medium).
@@ -483,7 +590,8 @@ fn lane_summary(choice: &LaneChoice, demoted: Option<ForemanUnavailable>) -> Str
 impl ModeState {
     fn new() -> Self {
         Self {
-            mode: AtomicU8::new(Mode::Normal as u8),
+            mode: RwLock::new(ModeId::normal()),
+            mode_definitions: RwLock::new(std::collections::BTreeMap::new()),
             phase: AtomicU8::new(Phase::Idle as u8),
             context: RwLock::new(None),
             session_id: RwLock::new(None),
@@ -501,6 +609,8 @@ impl ModeState {
             active_contract: RwLock::new(None),
             verification_passed_id: RwLock::new(None),
             verified_call: RwLock::new(None),
+            band_snapshot: Arc::new(RwLock::new(panel::ForemanSnapshot::default())),
+            band_registered: AtomicBool::new(false),
             pending_transition: RwLock::new(None),
             declared_checks: RwLock::new(Vec::new()),
             check_source: RwLock::new(CheckSource::None),
@@ -510,12 +620,248 @@ impl ModeState {
         }
     }
 
-    fn mode(&self) -> Mode {
-        Mode::from_u8(self.mode.load(Ordering::SeqCst))
+    fn mode(&self) -> ModeId {
+        self.mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    fn set_mode(&self, mode: Mode) {
-        self.mode.store(mode as u8, Ordering::SeqCst);
+    fn set_mode(&self, mode: ModeId) {
+        let changed = {
+            let mut guard = self
+                .mode
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == mode {
+                false
+            } else {
+                *guard = mode;
+                true
+            }
+        };
+        if changed {
+            // The band names the mode, and a foreman↔plan switch keeps the
+            // same PLANNING phase, so `set_phase`'s change check alone would
+            // leave the band on the old label. Repaint here.
+            self.refresh_status();
+        }
+    }
+
+    /// The definition for the active mode, when a loaded plugin contributed
+    /// one. `None` is the baseline, which restricts nothing.
+    fn active_definition(&self) -> Option<crate::plugins::mode_registry::ModeDefinition> {
+        let label = self.mode();
+        self.definition(label.label())
+    }
+
+    /// The definition for `label`, cloned out of the snapshot so callers do not
+    /// hold a lock across a tool gate.
+    fn definition(&self, label: &str) -> Option<crate::plugins::mode_registry::ModeDefinition> {
+        self.mode_definitions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(label)
+            .cloned()
+    }
+
+    /// The verification guarantee a mode promises, if any.
+    ///
+    /// 0 is "no extra guarantee", 1 is "an independent reviewer gates the
+    /// result". Only a mode whose definition installs a settle handler makes a
+    /// promise a lane could lose, so the number is derived from that flag
+    /// rather than from a label: a plugin that gates its own work gets the same
+    /// protection the built-in foreman has.
+    fn lane_guarantee(&self, mode: &ModeId) -> Option<u8> {
+        if mode.is_normal() {
+            return None;
+        }
+        let definition = self.definition(mode.label())?;
+        Some(u8::from(definition.wants_settle_handler))
+    }
+
+    /// The mode with the strongest guarantee this host defines.
+    ///
+    /// Later definitions win a tie, so a plugin that registers after a builtin
+    /// can offer a stronger lane without the engine naming it.
+    fn strongest_mode(&self) -> Option<ModeId> {
+        let mut best: Option<(u8, ModeId)> = None;
+        for label in self.mode_labels() {
+            let Some(definition) = self.definition(&label) else {
+                continue;
+            };
+            let strength = u8::from(definition.wants_settle_handler);
+            if strength == 0 {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(current, _)| strength >= *current)
+            {
+                best = Some((strength, ModeId::new(label)));
+            }
+        }
+        best.map(|(_, mode)| mode)
+    }
+
+    /// Write `<session>.plan.json` for a submission.
+    ///
+    /// A session without a file has nowhere to put it; the journal still has
+    /// the plan, so this is a missing convenience rather than a failure.
+    fn write_plan_file(
+        &self,
+        plan: &str,
+        verification: Option<&Verification>,
+        tasks: &[pir_builtin_mode::PlanTask],
+        approval: Option<&str>,
+    ) {
+        let Some(path) = self.plan_file_path() else {
+            return;
+        };
+        let file = pir_builtin_mode::PlanFile::submitted(
+            plan,
+            verification
+                .map(|verification| verification.commands().to_vec())
+                .unwrap_or_default(),
+            tasks.to_vec(),
+            approval.map(str::to_owned),
+        );
+        if let Err(error) = file.write(&path) {
+            crate::ext_diag!(
+                "[mode] failed to write plan file {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    /// `<session>.plan.json`, when this session has a transcript path.
+    fn plan_file_path(&self) -> Option<PathBuf> {
+        self.session_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|path| pir_builtin_mode::plan_path(path))
+    }
+
+    /// The plan of record as display data, read from the sidecar.
+    ///
+    /// Reads the file rather than the in-memory submission so the panel and the
+    /// execution contract agree with what a resumed process would see.
+    fn plan_view(&self) -> Option<panel::PlanView> {
+        let path = self.plan_file_path()?;
+        let file = pir_builtin_mode::PlanFile::read(&path).ok().flatten();
+        let file = file?;
+        // `file.approval` is the decision id written at submission, so it
+        // cannot say whether anyone decided. The live queue can: a plan-kind
+        // record still pending is the only "awaiting" there is.
+        let awaiting = self
+            .approvals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|record| record.kind == ApprovalKind::Plan && record.is_pending());
+        // The sidecar keeps the submission-time id, so the *decision* has to
+        // come from the journal: a deny clears the in-memory submission and
+        // never rewrites the file, and reading "id present, nothing queued" as
+        // approval rendered a rejected plan as `approval p1`.
+        let decision = {
+            let session_path = self
+                .session_path
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            file.approval
+                .as_deref()
+                .zip(session_path.as_deref())
+                .and_then(|(id, session_path)| plan_decision(session_path, id))
+                .filter(|decision| *decision != "expired")
+        };
+        Some(panel::PlanView {
+            path: path.display().to_string(),
+            submitted: !file.plan.trim().is_empty() || !file.tasks.is_empty(),
+            tasks: file
+                .tasks
+                .iter()
+                .map(|task| panel::PlanTaskLine {
+                    id: task.id,
+                    subject: task.subject.clone(),
+                    status: task.status.label().to_owned(),
+                })
+                .collect(),
+            approval: file.approval,
+            awaiting,
+            decision: decision.map(str::to_owned),
+            verification: file.verification,
+        })
+    }
+
+    /// Whether `label` is a mode this host can enter.
+    ///
+    /// The baseline always resolves; anything else needs a definition. A
+    /// persisted label whose plugin is not loaded must be refused rather than
+    /// entered in a mode nobody governs.
+    fn knows_mode(&self, label: &str) -> bool {
+        label == pir_builtin_mode::NORMAL_LABEL || self.definition(label).is_some()
+    }
+
+    /// Every mode this host loaded, in registration order (the baseline is not
+    /// listed: it is the absence of a definition).
+    fn mode_labels(&self) -> Vec<String> {
+        self.mode_definitions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .map(|label| label.to_string())
+            .collect()
+    }
+
+    /// Refresh the snapshot from the bound context.
+    ///
+    /// Called on bind and on `/reload`: the registry is derived from the
+    /// plugin list, so it changes exactly when the plugin list does.
+    fn refresh_mode_definitions(&self) {
+        let definitions = self
+            .context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|context| context.modes_arc())
+            .and_then(|service| {
+                service
+                    .as_any()
+                    .downcast_ref::<crate::plugins::mode_registry::ModeRegistry>()
+                    .map(|registry| registry.snapshot())
+            })
+            .unwrap_or_default();
+        *self
+            .mode_definitions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = definitions;
+        // A mode whose definition disappeared (its plugin was dropped by a
+        // reload) must not stay active: fall back to the baseline the way an
+        // unknown persisted label does.
+        let current = self.mode();
+        if !current.is_normal() && self.definition(current.label()).is_none() {
+            self.set_mode_silent(ModeId::normal());
+        }
+    }
+
+    /// Set the mode without publishing a refresh.
+    ///
+    /// Bulk restores (`restore_journal`) assign several fields in sequence and
+    /// publish once at the end. A refresh in the middle would render the band
+    /// from a half-restored state — most visibly an approval queue the journal
+    /// has not been loaded into yet.
+    fn set_mode_silent(&self, mode: ModeId) {
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    /// [`Self::set_phase`] without the repaint, for bulk restores.
+    fn set_phase_silent(&self, phase: Phase) {
+        self.phase.store(phase as u8, Ordering::SeqCst);
     }
 
     fn phase(&self) -> Phase {
@@ -607,6 +953,7 @@ impl ModeState {
                     kind: ApprovalKind::Worker,
                     plan: None,
                     verification: None,
+                    tasks: Vec::new(),
                     created_at_ms: now_ms(),
                 },
                 true,
@@ -634,6 +981,7 @@ impl ModeState {
                 kind: ApprovalKind::Worker,
                 plan: None,
                 verification: None,
+                tasks: Vec::new(),
                 created_at_ms: now_ms(),
             },
             true,
@@ -684,6 +1032,7 @@ impl ModeState {
                 kind: record.kind,
                 plan: record.plan.clone(),
                 verification: record.verification.clone(),
+                tasks: record.tasks.clone(),
                 created_at_ms: record.created_at_ms,
             },
             true,
@@ -701,12 +1050,17 @@ impl ModeState {
         call: &str,
         plan: &str,
         verification: Option<Verification>,
+        tasks: Vec<pir_builtin_mode::PlanTask>,
     ) -> (String, bool) {
         let id = plan_approval_id(plan, verification.as_ref());
         *self
             .submitted_plan
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan.to_owned());
+        // The plan of record is a file, not just a journal line: it is the one
+        // artefact that survives compaction, resume and a plugin reload, so it
+        // is written at submission time rather than when someone asks for it.
+        self.write_plan_file(plan, verification.as_ref(), &tasks, Some(&id));
         let mut approvals = self
             .approvals
             .write()
@@ -718,13 +1072,16 @@ impl ModeState {
             return (id, false);
         }
         let summary = plan_summary(plan);
-        approvals.push(ApprovalRecord::plan_with_verification(
-            id.clone(),
-            call.to_owned(),
-            summary.clone(),
-            plan.to_owned(),
-            verification.clone(),
-        ));
+        approvals.push(
+            ApprovalRecord::plan_with_verification(
+                id.clone(),
+                call.to_owned(),
+                summary.clone(),
+                plan.to_owned(),
+                verification.clone(),
+            )
+            .with_tasks(tasks.clone()),
+        );
         if approvals.len() > 64 {
             let excess = approvals.len() - 64;
             approvals.drain(0..excess);
@@ -747,6 +1104,7 @@ impl ModeState {
                 kind: ApprovalKind::Plan,
                 plan: Some(plan.to_owned()),
                 verification: verification.clone(),
+                tasks: tasks.clone(),
                 created_at_ms: now_ms(),
             },
             true,
@@ -1028,9 +1386,11 @@ impl ModeState {
         self.gate_nudges.store(0, Ordering::SeqCst);
         // Clear a verdict left over from the previous task so the footer does
         // not claim the new task is already verified (or already failed).
-        // Plan mode's phase describes the plan, not an attempt, so it is left
-        // alone.
-        if self.mode() != Mode::Plan
+        // A mode whose phase describes something other than an attempt (plan
+        // mode's describes the plan) opts out by not resetting it here.
+        if !self
+            .active_definition()
+            .is_some_and(|definition| definition.accepts_plans)
             && matches!(
                 self.phase(),
                 Phase::Verified | Phase::Unverified | Phase::Rework
@@ -1100,7 +1460,17 @@ impl ModeState {
         let Some(choice) = self.chosen_lane() else {
             return false;
         };
-        if choice.mode == Mode::Foreman || choice.size == size::TaskSize::Large {
+        // The strongest lane any installed mode declares, not a named one: a
+        // host without the mode that owns the gate has nowhere higher to go.
+        // Compare *guarantees*, not identities — a small task's lane is normal,
+        // which declares no guarantee at all, and testing `is_none` would read
+        // that as "already the strongest" and never escalate.
+        let Some(target) = self.strongest_mode() else {
+            return false;
+        };
+        if choice.size == size::TaskSize::Large
+            || self.lane_guarantee(&choice.mode) >= self.lane_guarantee(&target)
+        {
             return false;
         }
         // A human typed `/mode …` for this session. Their instruction outranks
@@ -1121,7 +1491,7 @@ impl ModeState {
 
         let escalated = LaneChoice {
             size: size::TaskSize::Large,
-            mode: Mode::Foreman,
+            mode: target,
             reason: "escalated after two failed attempts in this session",
             // A foreman lane verifies through its reviewer, not through D1's
             // declared-check floor, so there is no check source to record.
@@ -1131,11 +1501,12 @@ impl ModeState {
         // Same order as `maybe_choose_lane`: apply the guarantee, then record
         // it, so a crash between the two re-sizes on the next prompt instead of
         // leaving a lane claiming a guarantee the mode is not enforcing.
-        apply_mode_with_notice(self, Mode::Foreman, Some(&notice));
+        let escalated_mode = escalated.mode.clone();
+        apply_mode_with_notice(self, escalated_mode.clone(), Some(&notice));
         self.set_pending_transition(format!(
             "MODE CHANGED to {} by lane escalation after {failed} failed tasks. This supersedes \
              every earlier mode instruction in this conversation.\n{notice}",
-            Mode::Foreman.label()
+            escalated_mode.label()
         ));
         *self
             .chosen_lane
@@ -1166,7 +1537,7 @@ impl ModeState {
         }
         // Auto-selection only ever escalates a *plain* run. If the session is
         // already in foreman or plan, something else decided it.
-        if self.mode() != Mode::Normal {
+        if !self.mode().is_normal() {
             return None;
         }
         let prompt = event
@@ -1202,9 +1573,14 @@ impl ModeState {
         };
         let choice = LaneChoice {
             size,
+            // The strongest lane this host defines is the escalation target;
+            // the baseline when the task is smaller or the host cannot sustain
+            // it.
             mode: match (size, demoted) {
-                (size::TaskSize::Large, None) => Mode::Foreman,
-                _ => Mode::Normal,
+                (size::TaskSize::Large, None) => {
+                    self.strongest_mode().unwrap_or_else(ModeId::normal)
+                }
+                _ => ModeId::normal(),
             },
             reason: size.reason(),
             // The lane name is the task's *size*; this records the guarantee
@@ -1220,15 +1596,16 @@ impl ModeState {
         // leaves a mode with no lane record, which re-sizes on the next prompt
         // and reproduces the same answer; the reverse order would leave a lane
         // claiming a guarantee the mode is not enforcing.
-        if choice.mode == Mode::Foreman {
+        if !choice.mode.is_normal() {
             // Foreman's prompt section is added later in this same dispatch,
             // but the transcript still holds the old mode's instructions: say
             // so, exactly as a user-typed `/mode` does.
-            apply_mode_with_notice(self, choice.mode, Some(&notice));
+            let target = choice.mode.clone();
+            apply_mode_with_notice(self, target.clone(), Some(&notice));
             self.set_pending_transition(format!(
                 "MODE CHANGED to {} by lane selection. This supersedes every earlier mode \
                  instruction in this conversation.\n{notice}",
-                choice.mode.label()
+                target.label()
             ));
         } else {
             // Small and Medium stay in the mode the session already had: no
@@ -1252,9 +1629,16 @@ impl ModeState {
     /// which is the one thing the lane promised. With nothing in flight there
     /// is nothing to protect, and the user is always right — they may be done
     /// with the task and starting another.
-    fn lane_switch_block_reason(&self, target: Mode) -> Option<String> {
+    fn lane_switch_block_reason(&self, target: &ModeId) -> Option<String> {
         let choice = self.chosen_lane()?;
-        if choice.mode == Mode::Normal || target == Mode::Foreman {
+        // Leaving a lane that promises nothing loses nothing, and moving to one
+        // that promises at least as much cannot lower it.
+        if choice.mode.is_normal()
+            || self
+                .lane_guarantee(target)
+                .zip(self.lane_guarantee(&choice.mode))
+                .is_some_and(|(target, current)| target <= current)
+        {
             return None;
         }
         if !self.run_in_flight() {
@@ -1308,7 +1692,7 @@ impl ModeState {
     ///
     /// Returns `true` when a contract was installed.
     fn arm_declared_check_floor(&self, context: &PluginContext) -> bool {
-        if self.mode() != Mode::Normal {
+        if !self.mode().is_normal() {
             // Foreman and plan have their own gates; plan installs the real
             // contract on approval. Only plain Normal needs this floor.
             return false;
@@ -1335,6 +1719,8 @@ impl ModeState {
             verification: Some(journal::Verification(checks)),
             approval_id: None,
             evidence_baseline: shell_call_baseline(context),
+            // A declared-check floor has no plan, so it has no steps either.
+            tasks: Vec::new(),
         });
         true
     }
@@ -1446,6 +1832,7 @@ impl ModeState {
                     kind: record.kind,
                     plan: record.plan,
                     verification: record.verification,
+                    tasks: record.tasks,
                     created_at_ms: record.created_at_ms,
                 },
                 true,
@@ -1569,9 +1956,11 @@ impl ModeState {
     }
 
     fn restore_journal(&self, state: JournalState) {
-        self.set_mode(state.mode);
+        // Every assignment below is part of one restore; publish once the
+        // whole journal is in place (the caller does the refresh).
+        self.set_mode_silent(state.mode);
         self.set_settings(state.settings);
-        self.set_phase(state.phase);
+        self.set_phase_silent(state.phase);
         self.worker_generation
             .store(state.generation, Ordering::SeqCst);
         *self
@@ -1617,32 +2006,20 @@ impl ModeState {
     fn refresh_approval_status(&self) {
         let pending_all = self.pending_approvals();
         let pending = pending_all.len();
-        let has_plan = pending_all
-            .iter()
-            .any(|record| record.kind == ApprovalKind::Plan);
         let Some(context) = self.context() else {
             return;
         };
+        // One cell, one number: the footer's `APPROVALS:` is the record. A
+        // separate static badge painted the same count one row above it, and
+        // three lines said the same thing. The band names the *action*
+        // (`/approvals`) instead; when the queue empties it drops that segment.
         if let Some(status) = context.status() {
             let text = (pending > 0).then(|| format!("APPROVALS: {pending}"));
             status.set_status(APPROVALS_STATUS_KEY, text.as_deref());
         }
-        if let Some(ui) = context.ui() {
-            if pending == 0 {
-                ui.clear_widget(APPROVALS_WIDGET_KEY);
-            } else {
-                let label = if has_plan {
-                    "PLAN APPROVALS"
-                } else {
-                    "FOREMAN APPROVALS"
-                };
-                ui.set_widget_static(
-                    APPROVALS_WIDGET_KEY,
-                    &[format!("{label}: {pending} pending — run /approvals")],
-                    WidgetPlacement::AboveEditor,
-                );
-            }
-        }
+        // The band's `/approvals` segment moves with this counter, and the
+        // approval queue changes outside `refresh_status`'s other callers.
+        self.refresh_foreman_band(&context);
     }
 
     /// Clear all worker/reviewer tracking and the nudge budget.
@@ -1742,10 +2119,13 @@ impl ModeState {
     /// A plain Normal run with no contract is never gated.
     fn gate_continuation(&self, payload: &Value) -> Option<Value> {
         let mode = self.mode();
-        if mode == Mode::Foreman {
+        if self
+            .definition(mode.label())
+            .is_some_and(|definition| definition.wants_settle_handler)
+        {
             return self.foreman_gate_continuation(payload);
         }
-        if mode == Mode::Normal {
+        if mode.is_normal() {
             return self.contract_gate_continuation(payload);
         }
         None
@@ -2053,7 +2433,16 @@ impl ModeState {
 
     /// Restore the persisted mode and, for foreman, the durable gate state.
     fn restore_from_context(&self, context: &PluginContext) {
+        self.refresh_mode_definitions();
         self.close_journal();
+        // A rebind starts a new session's surface. Drop the previous session's
+        // band cache so the dedupe in `refresh_foreman_band` cannot mistake a
+        // new session's identical-looking state for an already-rendered one.
+        *self
+            .band_snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = panel::ForemanSnapshot::default();
+        self.band_registered.store(false, Ordering::SeqCst);
         let (mode, settings) = persisted_mode_settings(context);
         let journaled = context
             .session()
@@ -2062,21 +2451,26 @@ impl ModeState {
         if let Some(state) = journaled {
             self.restore_journal(state);
         } else {
-            self.set_mode(mode);
+            self.set_mode_silent(mode.clone());
             self.set_settings(settings);
-            match mode {
-                Mode::Normal => {
-                    self.reset_gate();
-                    self.set_phase(Phase::Idle);
+            // The definition says what a restore looks like: a mode that gates
+            // its own work rebuilds that gate from the transcript, anything
+            // else starts clean at its declared entry phase.
+            match self.definition(mode.label()) {
+                Some(definition) if definition.wants_settle_handler => {
+                    self.reconstruct_gate(context)
                 }
-                Mode::Plan => {
+                Some(definition) => {
                     self.reset_gate();
-                    self.set_phase(Phase::Planning);
+                    self.set_phase_silent(definition.initial_phase);
                 }
-                Mode::Foreman => self.reconstruct_gate(context),
+                None => {
+                    self.reset_gate();
+                    self.set_phase_silent(Phase::Idle);
+                }
             }
         }
-        if self.mode() != Mode::Normal || self.active_contract().is_some() {
+        if !self.mode().is_normal() || self.active_contract().is_some() {
             self.open_journal(context);
         } else {
             self.clear_approvals();
@@ -2088,10 +2482,14 @@ impl ModeState {
         // session's lane. Auto selection is only disabled by a recorded user
         // choice — a lane the sizer chose in the previous process was not an
         // instruction, so a resumed task keeps the guarantee it started with.
-        *self
-            .chosen_lane
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = persisted_lane(context);
+        {
+            let lane =
+                persisted_lane(context).filter(|choice| self.knows_mode(choice.mode.label()));
+            *self
+                .chosen_lane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = lane;
+        }
         if persisted_user_chose_mode(context) {
             self.note_user_chose_mode();
         } else {
@@ -2112,31 +2510,31 @@ impl ModeState {
     /// explicitly which mode is active and whether the approved contract is
     /// still open. Plain Normal sessions have nothing to announce.
     fn resume_transition_message(&self) -> Option<String> {
-        match self.mode() {
-            Mode::Foreman => Some(
-                "SESSION RESUMED in foreman mode. Foreman rules are active: delegate \
-                 mutations via subagent and obtain an independent reviewer PASS before \
-                 finishing."
-                    .to_owned(),
-            ),
-            Mode::Plan => Some(
-                "SESSION RESUMED in plan mode. Stay read-only; submit a plan for approval \
-                 when investigation is complete."
-                    .to_owned(),
-            ),
-            Mode::Normal => {
-                let contract = self.active_contract()?;
-                if contract.plan.trim().is_empty() {
-                    return None;
-                }
-                Some(
-                    "SESSION RESUMED in normal mode with an approved plan still awaiting \
-                     verification. Continue that plan and run its verification command \
-                     before reporting done."
-                        .to_owned(),
-                )
+        let mode = self.mode();
+        if let Some(definition) = self.definition(mode.label()) {
+            if !definition.announce_on_resume {
+                return None;
             }
+            // The definition owns the wording: the host does not know what a
+            // given mode asks of the model.
+            return Some(format!(
+                "SESSION RESUMED in {} mode. {}",
+                mode.label(),
+                definition.switch_message
+            ));
         }
+        // The baseline has nothing to announce unless an approved plan is still
+        // open, which is the one piece of engine state a plain session carries.
+        let contract = self.active_contract()?;
+        if contract.plan.trim().is_empty() {
+            return None;
+        }
+        Some(
+            "SESSION RESUMED in normal mode with an approved plan still awaiting \
+             verification. Continue that plan and run its verification command \
+             before reporting done."
+                .to_owned(),
+        )
     }
 
     fn context(&self) -> Option<PluginContext> {
@@ -2188,32 +2586,123 @@ impl ModeState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
     }
 
-    /// Publish the mode and phase cells. A host without a status service
-    /// simply observes a no-op; the mode itself still works.
+    /// The live state the foreman panel and band render from, as pure data.
+    ///
+    /// The shapes live in `pir-builtin-mode` (`panel.rs`) so a front end that
+    /// compiles without this builtin still has the text renderer; this method
+    /// is the one place that gathers the engine-side state into it.
+    fn foreman_snapshot(&self) -> panel::ForemanSnapshot {
+        let lane = self.chosen_lane().map(|choice| panel::LaneLine {
+            size: choice.size.label().to_owned(),
+            reason: choice.reason.to_owned(),
+        });
+        panel::ForemanSnapshot {
+            mode: Some(self.mode()),
+            phase: Some(self.phase()),
+            settings: self.settings(),
+            pending: self.pending_approvals(),
+            lane,
+            checks: self.declared_checks(),
+            check_source: Some(self.check_source().as_str().to_owned()),
+            // The mode's own promise, not the sidecar's presence: a plan-mode
+            // session that has not submitted yet still opens the plan panel,
+            // so the band must point at `ctrl+shift+n` from the first frame.
+            accepts_plans: self
+                .active_definition()
+                .is_some_and(|definition| definition.accepts_plans),
+            plan: self
+                .active_definition()
+                .is_some_and(|definition| definition.accepts_plans)
+                .then(|| self.plan_view())
+                .flatten(),
+            worker_generation: self.worker_generation.load(Ordering::SeqCst),
+            review_passed: self
+                .review_passed_generation
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some(),
+        }
+    }
+
+    /// Publish the mode and phase cells, plus the dedicated foreman band.
+    ///
+    /// The band is published even when the host has no status service: it is a
+    /// UI widget, and a host can bind `ui` without `status`. A host without
+    /// either simply observes a no-op and the mode itself still works.
     fn refresh_status(&self) {
         let Some(context) = self.context() else {
             return;
         };
-        let Some(status) = context.status() else {
+        if let Some(status) = context.status() {
+            // The badge is the label the definition chose, upper-cased, so a
+            // plugin-defined mode reads like the builtins always did.
+            let mode = self.mode();
+            let mode_text = self
+                .definition(mode.label())
+                .map(|_| format!("MODE: {}", mode.label().to_ascii_uppercase()));
+            status.set_status(STATUS_KEY, mode_text.as_deref());
+            let phase_text = if mode.is_normal() {
+                // An approved plan keeps executing in Normal mode under a
+                // verification contract; its gate phase must stay visible even
+                // though the mode badge is gone.
+                (self.active_contract().is_some() && self.phase() != Phase::Idle)
+                    .then(|| format!("PHASE: {}", self.phase().label()))
+            } else {
+                Some(format!("PHASE: {}", self.phase().label()))
+            };
+            status.set_status(PHASE_STATUS_KEY, phase_text.as_deref());
+        }
+        self.refresh_foreman_band(&context);
+    }
+
+    /// Keep the dedicated foreman band in step with the mode state.
+    ///
+    /// The footer already carries `MODE:`/`PHASE:` as generic statuses; the
+    /// band is the mode-specific surface the user asked for: one line under
+    /// the editor naming the mode, the phase, the routing settings, the
+    /// pending-approval count and the key that opens the full panel.
+    ///
+    /// A `WidgetFactory` (not static text) because the band must fit the
+    /// terminal: static lines are padded to width but never clipped, so a
+    /// long settings row would shove the dock's layout on a narrow terminal.
+    /// The factory receives the real width every render and clips to it.
+    ///
+    /// `None` mode: the widget is cleared, so a normal session grows no
+    /// foreman row.
+    fn refresh_foreman_band(&self, context: &PluginContext) {
+        let Some(ui) = context.ui() else {
             return;
         };
-        let mode_text = match self.mode() {
-            Mode::Normal => None,
-            Mode::Foreman => Some(FOREMAN_STATUS),
-            Mode::Plan => Some(PLAN_STATUS),
-        };
-        status.set_status(STATUS_KEY, mode_text);
-        let phase_text = match self.mode() {
-            // An approved plan keeps executing in Normal mode under a
-            // verification contract; its gate phase must stay visible even
-            // though the mode badge is gone.
-            Mode::Normal if self.active_contract().is_some() && self.phase() != Phase::Idle => {
-                Some(format!("PHASE: {}", self.phase().label()))
+        let next = self.foreman_snapshot();
+        let active = !self.mode().is_normal();
+        let registered = self.band_registered.load(Ordering::SeqCst);
+        {
+            let mut current = self
+                .band_snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A change in either the data or the registration state needs a
+            // push. An unchanged normal snapshot needs none: the band is
+            // already absent, and re-clearing would leak a second removal
+            // notification into the host's queue.
+            if *current == next && registered == active {
+                return;
             }
-            Mode::Normal => None,
-            Mode::Foreman | Mode::Plan => Some(format!("PHASE: {}", self.phase().label())),
-        };
-        status.set_status(PHASE_STATUS_KEY, phase_text.as_deref());
+            *current = next;
+        }
+        if !active {
+            ui.clear_widget(FOREMAN_BAND_WIDGET_KEY);
+            self.band_registered.store(false, Ordering::SeqCst);
+            return;
+        }
+        ui.set_widget(
+            FOREMAN_BAND_WIDGET_KEY,
+            Arc::new(ForemanBandWidget {
+                snapshot: Arc::clone(&self.band_snapshot),
+            }),
+            WidgetPlacement::BelowEditor,
+        );
+        self.band_registered.store(true, Ordering::SeqCst);
     }
 
     fn notify(&self, message: &str) {
@@ -2248,6 +2737,30 @@ impl ModeState {
     }
 }
 
+/// The dedicated foreman status band: one line under the editor.
+///
+/// A `WidgetFactory` rather than static text because static lines are padded
+/// to the terminal width but never clipped — a long settings row would shove
+/// the dock layout on a narrow terminal. A factory receives the real width on
+/// every render, so [`panel::status_band`] can clip exactly once.
+struct ForemanBandWidget {
+    /// The latest state, refreshed by the plugin on every status change.
+    snapshot: Arc<RwLock<panel::ForemanSnapshot>>,
+}
+
+impl crate::plugins::services::WidgetFactory for ForemanBandWidget {
+    fn render(&self, context: &crate::plugins::services::FactoryRenderContext<'_>) -> Vec<String> {
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        panel::status_band(&snapshot, context.width)
+            .into_iter()
+            .collect()
+    }
+}
+
 /// The native `mode` builtin.
 pub struct ModePlugin {
     info: PluginInfo,
@@ -2271,7 +2784,9 @@ impl AgentPlugin for ModePlugin {
     }
 
     fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
-        submit_plan::register_submit_plan_tool(ctx)?;
+        // `submit_plan` is NOT registered here. It belongs to the mode that
+        // accepts plans (`builtin:plan` registers it), so a build or a plan
+        // without that plugin has no phantom plan tool in its available set.
         let state = Arc::clone(&self.state);
         let handler: CommandHandler = Arc::new(move |args: &str| {
             let state = Arc::clone(&state);
@@ -2281,7 +2796,14 @@ impl AgentPlugin for ModePlugin {
         ctx.register_command(
             COMMAND_NAME,
             Some(
-                "Switch session mode: /mode foreman | /mode plan | /mode normal [--force].                  Foreman routes mutations to workers and requires a reviewer; plan is read-only                  until a submitted plan is approved. Run /approvals to decide pending approvals,                  /foreman to tune settings. Use --force to leave a busy session in an emergency.",
+                // Deliberately no mode labels: which modes exist is whatever
+                // the loaded plugins define, so a fixed list here would
+                // advertise modes a host may not have (and miss a plugin's).
+                // `/mode` with no argument lists them from the registry.
+                "Switch the session's mode: /mode <label> | normal | auto [--force]. \
+                 A restricting mode blocks direct mutations and narrows the tool surface; \
+                 a mode that accepts plans exits by submitting one. Run /approvals to decide \
+                 pending approvals. Use --force to leave a busy session in an emergency.",
             ),
             Some(CommandBackend::Rust(handler)),
         );
@@ -2289,13 +2811,13 @@ impl AgentPlugin for ModePlugin {
         let settings_handler: CommandHandler = Arc::new(move |args: &str| {
             let state = Arc::clone(&settings_state);
             let args = args.to_owned();
-            Box::pin(async move { handle_foreman_command(&state, &args) })
+            Box::pin(async move { handle_foreman_command(&state, &args).await })
         });
         ctx.register_command(
             FOREMAN_COMMAND_NAME,
             Some(
-                "Foreman settings: /foreman [worktree on|off] [router inline|process] \
-                 [approvals auto|manual] [status|clean]",
+                "Foreman settings: /foreman [panel|status|clean] or /foreman worktree on|off, \
+                 /foreman router inline|process, /foreman approvals auto|manual",
             ),
             Some(CommandBackend::Rust(settings_handler)),
         );
@@ -2309,6 +2831,26 @@ impl AgentPlugin for ModePlugin {
             APPROVALS_COMMAND_NAME,
             Some("Review pending foreman worker and plan approvals"),
             Some(CommandBackend::Rust(approvals_handler)),
+        );
+        // `ctrl+shift+m` opens the full-screen panel. The shortcut and the
+        // `/foreman panel` command share one opener: a keyboard user learns the
+        // chord from the band's hint, and a user who prefers typing has the
+        // same surface under a name.
+        let shortcut_state = Arc::clone(&self.state);
+        let shortcut: crate::plugins::ShortcutHandler = Arc::new(move || {
+            let state = Arc::clone(&shortcut_state);
+            Box::pin(async move {
+                open_foreman_panel(&state).await;
+                CommandOutcome {
+                    ok: true,
+                    error: None,
+                }
+            })
+        });
+        ctx.register_shortcut(
+            FOREMAN_PANEL_SHORTCUT,
+            Some("Open the foreman mode panel"),
+            Some(ShortcutBackend::Rust(shortcut)),
         );
         Ok(())
     }
@@ -2328,8 +2870,11 @@ impl AgentPlugin for ModePlugin {
         // execution contract have a settle handler; ordinary normal/plan
         // sessions keep the no-handler fast path.
         event != "agent_before_settle"
-            || self.state.mode() == Mode::Foreman
-            || (self.state.mode() == Mode::Normal && self.state.active_contract().is_some())
+            || self
+                .state
+                .active_definition()
+                .is_some_and(|definition| definition.wants_settle_handler)
+            || (self.state.mode().is_normal() && self.state.active_contract().is_some())
     }
 
     fn hidden_tool_declarations(&self) -> Vec<String> {
@@ -2355,29 +2900,33 @@ impl AgentPlugin for ModePlugin {
             return Vec::new();
         };
         let lane_set = self.state.lane_declared_set();
+        // The definition decides: a restricting mode hides everything it does
+        // not allow, the baseline hides only what the lane itself chose not to
+        // advertise. Nothing here knows a mode by name.
+        let definition = self
+            .state
+            .definition(mode.label())
+            .filter(|definition| definition.read_only);
+        let accepts_plans = self
+            .state
+            .active_definition()
+            .is_some_and(|definition| definition.accepts_plans);
         session
             .all_tools()
             .iter()
-            // A tool is hidden when it is NOT allowed for the current mode.
-            // `submit_plan` is only allowed in plan mode; the rest of
-            // MODE_ALLOWED_TOOLS are allowed in both foreman and plan but not
-            // in normal (where no mode gating applies to real sessions).
             .filter(|tool| {
                 let name = tool.name.as_str();
-                match mode {
-                    // Normal sessions gate nothing except the plan-exit tool
-                    // (registered in every session) and whatever the lane
-                    // chose not to advertise.
-                    Mode::Normal => {
-                        name == submit_plan::SUBMIT_PLAN_TOOL
-                            || lane_set
-                                .as_ref()
-                                .is_some_and(|allowed| !allowed.contains(name))
-                    }
-                    Mode::Foreman => {
-                        !MODE_ALLOWED_TOOLS.contains(&name) || name == submit_plan::SUBMIT_PLAN_TOOL
-                    }
-                    Mode::Plan => !MODE_ALLOWED_TOOLS.contains(&name),
+                // The approval-exit tool is callable only under the mode that
+                // accepts plans; the hard gate refuses it everywhere else, so
+                // never advertise it there either.
+                if name == pir_builtin_mode::SUBMIT_PLAN_TOOL && !accepts_plans {
+                    return true;
+                }
+                match &definition {
+                    Some(definition) => !definition.allows_tool(name),
+                    None => lane_set
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(name)),
                 }
             })
             .map(|tool| tool.name.clone())
@@ -2394,13 +2943,14 @@ impl AgentPlugin for ModePlugin {
         // Only the mode-appropriate allowlist: in normal mode the lane narrows
         // the DECLARATION instead (`hidden_tool_declarations`), which leaves
         // every tool callable and only stops advertising it.
-        if self.state.mode() == Mode::Normal {
+        let definition = self.state.active_definition()?;
+        if !definition.read_only {
             return None;
         }
         Some(
-            MODE_ALLOWED_TOOLS
+            definition
+                .allowed_tools
                 .iter()
-                .filter(|name| **name != submit_plan::SUBMIT_PLAN_TOOL)
                 .map(|name| (*name).to_owned())
                 .collect(),
         )
@@ -2419,10 +2969,10 @@ impl AgentPlugin for ModePlugin {
                         self.state.restore_from_context(context);
                     } else {
                         self.state.close_journal();
-                        self.state.set_mode(Mode::Normal);
+                        self.state.set_mode_silent(ModeId::normal());
                         self.state.reset_gate();
                         self.state.clear_approvals();
-                        self.state.set_phase(Phase::Idle);
+                        self.state.set_phase_silent(Phase::Idle);
                     }
                     // Declared checks: `--check` on this invocation wins, else the session's
                     // own persisted list. A resumed task keeps the check it was
@@ -2488,16 +3038,14 @@ impl AgentPlugin for ModePlugin {
                         }
                     }
                     let transition = self.state.take_pending_transition();
-                    let outcome = match self.state.mode() {
-                        Mode::Foreman => {
-                            let prompt = format!(
-                                "{FOREMAN_PROMPT}{}",
-                                self.state.settings().prompt_addendum()
-                            );
-                            mode_prompt(event, FOREMAN_SECTION, &prompt)
-                        }
-                        Mode::Plan => mode_prompt(event, PLAN_SECTION, PLAN_PROMPT),
-                        Mode::Normal => match self.state.active_contract() {
+                    let mode = self.state.mode();
+                    let outcome = if let Some(definition) = self.state.definition(mode.label()) {
+                        // The definition owns both halves of the contract: the
+                        // section key it writes into and the text it writes.
+                        let prompt = definition.prompt_for(&self.state.settings());
+                        mode_prompt(event, &definition.section, &prompt)
+                    } else {
+                        match self.state.active_contract() {
                             // A declared-check floor has an empty plan. The
                             // model still has to be told which command
                             // satisfies the gate (matching is verbatim), so
@@ -2547,7 +3095,7 @@ impl AgentPlugin for ModePlugin {
                                 mode_prompt(event, EXECUTION_CONTRACT_SECTION, &prompt)
                             }
                             _ => PluginEventOutcome::None,
-                        },
+                        }
                     };
                     with_transition(outcome, transition)
                 }
@@ -2557,10 +3105,15 @@ impl AgentPlugin for ModePlugin {
                         return PluginEventOutcome::None;
                     };
                     let tool = tool_name.as_str();
-                    // `submit_plan` is registered in every session, so it must
-                    // be blocked even in normal/foreman mode as defense in
-                    // depth (the model cannot normally see it there).
-                    if tool == submit_plan::SUBMIT_PLAN_TOOL && mode != Mode::Plan {
+                    let definition = self.state.definition(mode.label());
+                    let accepts_plans = definition
+                        .as_ref()
+                        .is_some_and(|definition| definition.accepts_plans);
+                    // The plan tool exists only while the mode that produces
+                    // plans is active. The hard gate stays even when the tool is
+                    // hidden from the declaration: a model that guesses the name
+                    // must not reach an approval queue nobody armed.
+                    if tool == pir_builtin_mode::SUBMIT_PLAN_TOOL && !accepts_plans {
                         return PluginEventOutcome::ToolCall {
                             block: true,
                             reason: Some(
@@ -2570,7 +3123,7 @@ impl AgentPlugin for ModePlugin {
                             terminate: false,
                         };
                     }
-                    if mode == Mode::Normal {
+                    if mode.is_normal() {
                         // A contract-backed Normal run may still delegate to a
                         // worker. Track worker generations so new output
                         // invalidates earlier verification evidence (the same
@@ -2596,7 +3149,7 @@ impl AgentPlugin for ModePlugin {
                     // The tool call is blocked (never executed) while the
                     // approval queue takes over; the same select/follow-up
                     // machinery as foreman worker approvals drives the result.
-                    if mode == Mode::Plan && tool == submit_plan::SUBMIT_PLAN_TOOL {
+                    if accepts_plans && tool == pir_builtin_mode::SUBMIT_PLAN_TOOL {
                         let call_id = event.str_field("toolCallId").unwrap_or_default().to_owned();
                         let plan = event
                             .payload
@@ -2635,7 +3188,14 @@ impl AgentPlugin for ModePlugin {
                                 terminate: false,
                             };
                         }
-                        let (id, created) = self.state.submit_plan(&call_id, &plan, verification);
+                        let tasks = parse_plan_tasks(
+                            event
+                                .payload
+                                .get("input")
+                                .and_then(|input| input.get("tasks")),
+                        );
+                        let (id, created) =
+                            self.state.submit_plan(&call_id, &plan, verification, tasks);
                         if created {
                             self.state.notify_level(
                                 NotifyLevel::Warning,
@@ -2652,23 +3212,33 @@ impl AgentPlugin for ModePlugin {
                             terminate: false,
                         };
                     }
-                    if !MODE_ALLOWED_TOOLS.contains(&tool) {
+                    // The definition draws the direct-tool fence. `None` is the
+                    // baseline, which restricts nothing.
+                    if !definition
+                        .as_ref()
+                        .is_none_or(|definition| definition.allows_tool(tool))
+                    {
+                        let label = mode_label_sentence_case(mode.label());
                         return PluginEventOutcome::ToolCall {
                             block: true,
-                            reason: Some(match mode {
-                                Mode::Plan => format!(
-                                    "Plan mode: direct tool `{tool}` is blocked. Investigate with \
-                                     read-only tools and produce a plan."
-                                ),
-                                _ => format!(
-                                    "Foreman mode: direct tool `{tool}` is blocked. Delegate this \
+                            reason: Some(if accepts_plans {
+                                format!(
+                                    "{label} mode: direct tool `{tool}` is blocked. Investigate \
+                                     with read-only tools and produce a plan."
+                                )
+                            } else {
+                                format!(
+                                    "{label} mode: direct tool `{tool}` is blocked. Delegate this \
                                      work to a subagent, or use a read-only tool."
-                                ),
+                                )
                             }),
                             terminate: false,
                         };
                     }
-                    if mode == Mode::Plan && tool == "subagent" {
+                    if definition.as_ref().is_some_and(|definition| {
+                        definition.subagent == SubagentPolicy::ReadOnlyChildren
+                            && tool == "subagent"
+                    }) {
                         let agents = event
                             .payload
                             .get("input")
@@ -2696,7 +3266,9 @@ impl AgentPlugin for ModePlugin {
                             force_readonly_subagent_tools(input);
                         }
                     }
-                    if mode == Mode::Foreman && tool == "subagent" {
+                    if definition.as_ref().is_some_and(|definition| {
+                        definition.subagent == SubagentPolicy::Delegate && tool == "subagent"
+                    }) {
                         let agents: Vec<String> = event
                             .payload
                             .get("input")
@@ -2766,9 +3338,15 @@ impl AgentPlugin for ModePlugin {
             })
             .unwrap_or((None, None));
         self.state.set_context(ctx.clone());
+        // The mode registry is derived from the plugin list, so it is only
+        // correct after the host has merged every plugin's registrations —
+        // which is exactly what a bind means. Snapshot it before any mode is
+        // resolved, or `restore_from_context` would see an empty registry and
+        // coerce a persisted mode to the baseline.
+        self.state.refresh_mode_definitions();
         // A first bind or a bind to another session reloads that session's
         // mode. A same-session rebind keeps the live gate state in memory.
-        if (identity != next_identity || self.state.mode() == Mode::Normal) && ctx.is_active() {
+        if (identity != next_identity || self.state.mode().is_normal()) && ctx.is_active() {
             self.state.restore_from_context(ctx);
         }
         self.state.set_session_identity(ctx);
@@ -2783,17 +3361,17 @@ impl AgentPlugin for ModePlugin {
                     self.state.restore_from_context(&context);
                 } else {
                     self.state.close_journal();
-                    self.state.set_mode(Mode::Normal);
+                    self.state.set_mode_silent(ModeId::normal());
                     self.state.reset_gate();
                     self.state.clear_approvals();
-                    self.state.set_phase(Phase::Idle);
+                    self.state.set_phase_silent(Phase::Idle);
                 }
             } else {
                 self.state.close_journal();
-                self.state.set_mode(Mode::Normal);
+                self.state.set_mode_silent(ModeId::normal());
                 self.state.reset_gate();
                 self.state.clear_approvals();
-                self.state.set_phase(Phase::Idle);
+                self.state.set_phase_silent(Phase::Idle);
             }
             self.state.refresh_status();
             Ok(())
@@ -2806,10 +3384,10 @@ impl AgentPlugin for ModePlugin {
             // in-memory state is cleared.
             self.state.journal_snapshot(true);
             self.state.close_journal();
-            self.state.set_mode(Mode::Normal);
+            self.state.set_mode_silent(ModeId::normal());
             self.state.reset_gate();
             self.state.clear_approvals();
-            self.state.set_phase(Phase::Idle);
+            self.state.set_phase_silent(Phase::Idle);
             self.state.refresh_status();
             Ok(())
         })
@@ -2837,18 +3415,31 @@ fn handle_mode_command(state: &ModeState, args: &str) -> CommandOutcome {
         "" => CommandOutcome {
             ok: true,
             error: Some(format!(
-                "Current mode: {}. Switch with /mode foreman | /mode plan | /mode normal [--force], \
-                 or /mode auto to let the task be sized and routed automatically.",
-                state.mode().label()
+                "Current mode: {}. {}. Or /mode auto to let the task be sized and routed \
+                 automatically.",
+                state.mode().label(),
+                mode_usage(state)
             )),
         },
         "auto" => resume_auto_lane_selection(state),
-        "foreman" => user_mode_switch(state, Mode::Foreman, false),
-        "normal" => user_mode_switch(state, Mode::Normal, force),
-        "plan" => user_mode_switch(state, Mode::Plan, false),
+        "normal" => user_mode_switch(state, ModeId::normal(), force),
+        // Any other argument is a mode label. The registry decides whether it
+        // exists, which is the whole point of plugin-defined modes: `/mode
+        // audit` works the moment a plugin registers it, with no engine change.
+        label if state.knows_mode(label) => {
+            // Entering a mode that gates its own work is the case a busy
+            // session must refuse; a plain mode can be switched mid-run the way
+            // `/mode normal` always could only with `--force`.
+            let gated = state
+                .definition(label)
+                .is_some_and(|definition| definition.wants_settle_handler);
+            user_mode_switch(state, ModeId::new(label), force && !gated)
+        }
+        // `--force` is a suffix, so strip it before declaring the label
+        // unknown: `/mode plan --force` must report an unknown *mode*.
         _ => CommandOutcome {
             ok: false,
-            error: Some(USAGE_MESSAGE.to_owned()),
+            error: Some(mode_usage(state)),
         },
     }
 }
@@ -2860,7 +3451,7 @@ fn handle_mode_command(state: &ModeState, args: &str) -> CommandOutcome {
 /// for the session, so recording it on a *refused* switch would leave a session
 /// that auto-selected a lane and then lost auto selection without ever changing
 /// mode.
-fn user_mode_switch(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
+fn user_mode_switch(state: &ModeState, target: ModeId, force: bool) -> CommandOutcome {
     let outcome = switch_mode(state, target, force);
     if outcome.ok {
         state.leave_chosen_lane();
@@ -2904,11 +3495,12 @@ fn resume_auto_lane_selection(state: &ModeState) -> CommandOutcome {
     }
 }
 
-fn switch_mode(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
+fn switch_mode(state: &ModeState, target: ModeId, force: bool) -> CommandOutcome {
     if state.mode() == target {
+        let label = target.label().to_owned();
         return CommandOutcome {
             ok: true,
-            error: Some(format!("Already in {} mode.", target.label())),
+            error: Some(format!("Already in {label} mode.")),
         };
     }
 
@@ -2917,7 +3509,7 @@ fn switch_mode(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
     // reason instead of silently changing what the run promises. An idle
     // session has nothing in flight to protect.
     if !force {
-        if let Some(reason) = state.lane_switch_block_reason(target) {
+        if let Some(reason) = state.lane_switch_block_reason(&target) {
             return CommandOutcome {
                 ok: false,
                 error: Some(reason),
@@ -2933,13 +3525,16 @@ fn switch_mode(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
             };
         }
         if let Some(session) = context.session() {
-            if !session.is_idle() && !(force && target == Mode::Normal) {
+            if !session.is_idle() && !(force && target.is_normal()) {
                 return CommandOutcome {
                     ok: false,
                     error: Some(BUSY_MESSAGE.to_owned()),
                 };
             }
-            if target == Mode::Foreman {
+            if state
+                .definition(target.label())
+                .is_some_and(|definition| definition.subagent == SubagentPolicy::Delegate)
+            {
                 let active = session.active_tools();
                 // An empty snapshot means this host does not expose active
                 // tools; do not reject a mode the host may support.
@@ -2960,11 +3555,11 @@ fn switch_mode(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
     state.reset_gate();
     let discarded = state.pending_approvals().len();
     state.clear_approvals();
-    let mut notice = mode_switch_message(target).to_owned();
+    let mut notice = mode_switch_message(state, &target);
     if discarded > 0 {
         notice = format!("Discarded {discarded} pending approval(s). {notice}");
     }
-    apply_mode_with_notice(state, target, Some(&notice));
+    apply_mode_with_notice(state, target.clone(), Some(&notice));
     // Tell the model the rules changed. Without this, a probabilistic model
     // can keep following the previous mode's instructions that are still in
     // the transcript even though the system prompt already changed.
@@ -2984,17 +3579,19 @@ fn switch_mode(state: &ModeState, target: Mode, force: bool) -> CommandOutcome {
 /// Normal while the submit-plan run is still active (the busy check would
 /// otherwise reject the transition and the execution follow-up would run in
 /// plan mode).
-fn apply_mode_with_notice(state: &ModeState, target: Mode, notice: Option<&str>) {
+fn apply_mode_with_notice(state: &ModeState, target: ModeId, notice: Option<&str>) {
     state.reset_gate();
-    state.set_mode(target);
-    state.set_phase(match target {
-        Mode::Normal => Phase::Idle,
-        Mode::Foreman | Mode::Plan => Phase::Planning,
-    });
+    let entry_phase = state
+        .definition(target.label())
+        .map(|definition| definition.initial_phase)
+        .unwrap_or(Phase::Idle);
+    let switch_text = mode_switch_message(state, &target);
+    state.set_mode(target.clone());
+    state.set_phase(entry_phase);
     if let Some(context) = state.context() {
         if context.is_active() {
-            persist_mode(&context, target, state.settings());
-            if target != Mode::Normal {
+            persist_mode(&context, target.clone(), state.settings());
+            if !target.is_normal() {
                 state.open_journal(&context);
                 state.journal_append(
                     JournalEvent::Mode {
@@ -3017,17 +3614,15 @@ fn apply_mode_with_notice(state: &ModeState, target: Mode, notice: Option<&str>)
     }
     state.refresh_status();
     state.refresh_approval_status();
-    state.notify(notice.unwrap_or_else(|| mode_switch_message(target)));
+    state.notify(notice.unwrap_or(&switch_text));
 }
 
-fn mode_switch_message(target: Mode) -> &'static str {
-    match target {
-        Mode::Foreman => {
-            "Foreman mode enabled. Direct mutations are blocked; delegate via subagent."
-        }
-        Mode::Normal => "Normal mode restored.",
-        Mode::Plan => "Plan mode enabled. Mutations are blocked; investigate and produce a plan.",
-    }
+/// The activation notice: the definition's own wording, or the baseline's.
+fn mode_switch_message(state: &ModeState, target: &ModeId) -> String {
+    state
+        .definition(target.label())
+        .map(|definition| definition.switch_message.to_string())
+        .unwrap_or_else(|| "Normal mode restored.".to_owned())
 }
 
 /// Add the active mode contract to this run's prompt. Prefer the shared
@@ -3109,21 +3704,23 @@ fn with_transition(outcome: PluginEventOutcome, transition: Option<String>) -> P
 
 /// Read the persisted mode/settings from `<session>.mode.json`. Missing or
 /// invalid state loads as normal/default.
-fn persisted_mode_settings(context: &PluginContext) -> (Mode, ModeSettings) {
+fn persisted_mode_settings(context: &PluginContext) -> (ModeId, ModeSettings) {
     let Some(path) = sidecar_path(context) else {
-        return (Mode::Normal, ModeSettings::default());
+        return (ModeId::normal(), ModeSettings::default());
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Mode::Normal, ModeSettings::default());
+        return (ModeId::normal(), ModeSettings::default());
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return (Mode::Normal, ModeSettings::default());
+        return (ModeId::normal(), ModeSettings::default());
     };
-    let mode = match value.get("mode").and_then(Value::as_str) {
-        Some("foreman") => Mode::Foreman,
-        Some("plan") => Mode::Plan,
-        _ => Mode::Normal,
-    };
+    // Any label parses; whether this host can *enter* it is the registry's
+    // question, answered in `restore_from_context`.
+    let mode = value
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(ModeId::from_label)
+        .unwrap_or_else(ModeId::normal);
     let settings = value
         .get("settings")
         .cloned()
@@ -3132,7 +3729,7 @@ fn persisted_mode_settings(context: &PluginContext) -> (Mode, ModeSettings) {
     (mode, settings)
 }
 
-pub fn persist_mode(context: &PluginContext, mode: Mode, settings: ModeSettings) {
+pub fn persist_mode(context: &PluginContext, mode: ModeId, settings: ModeSettings) {
     let Some(path) = sidecar_path(context) else {
         return;
     };
@@ -3311,11 +3908,15 @@ fn persisted_lane(context: &PluginContext) -> Option<LaneChoice> {
         Some("large") => size::TaskSize::Large,
         _ => return None,
     };
-    let mode = match value.get("mode").and_then(Value::as_str) {
-        Some("foreman") => Mode::Foreman,
-        Some("plan") => Mode::Plan,
-        _ => Mode::Normal,
-    };
+    // Any label parses here. Whether this host can honour the lane is a
+    // registry question the caller asks when it restores, so this stays a pure
+    // parse (and a lane recorded by a plugin that is no longer loaded reads as
+    // the baseline there rather than pretending a guarantee is armed).
+    let mode = value
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(ModeId::from_label)
+        .unwrap_or_else(ModeId::normal);
     Some(LaneChoice {
         size,
         mode,
@@ -3360,7 +3961,7 @@ fn persist_lane_record(context: &PluginContext, value: &Value) {
     }
 }
 
-pub fn persist_mode_path(path: &Path, mode: Mode, settings: ModeSettings) {
+pub fn persist_mode_path(path: &Path, mode: ModeId, settings: ModeSettings) {
     let value = serde_json::json!({
         "version": 2,
         "mode": mode.label(),
@@ -3656,28 +4257,42 @@ fn manufactured_note() -> Option<String> {
 /// Whether the worker tool result for `call_id` failed or was aborted. Used by
 /// the foreman gate so a failed worker cannot be followed by a reviewer PASS
 /// that lets the run settle as verified. Reads only generic tool-result facts.
+///
+/// Three failure signals a background worker actually produces, none of which
+/// is the entry-level `isError`:
+///
+/// * `details.status == "error"` on the `backgroundToolResult` notice
+///   (`agent_session::background` builds it from the slot's `is_error`); the
+///   synchronous shell this replaced is always `ToolResult::ok`, so the
+///   `isError` check below is dead for background calls and this field is the
+///   one that carries the failure.
+/// * `exitCode != 0`, `stopReason`, `stderr`, `errorMessage` on the child
+///   result, the per-child facts.
+/// * A refusal that never ran a child at all: `subagent`'s parameter and trust
+///   gates answer `ok` with an *empty* `results` array, which used to read as
+///   "the worker ran fine" and let a later reviewer PASS verify work nobody
+///   did. An empty child list on a call that was admitted is not a success.
 fn worker_failed(payload: &Value, call_id: &str) -> bool {
-    let Some(messages) = payload
-        .pointer("/context/llmMessages")
-        .and_then(Value::as_array)
-    else {
+    let Some(result) = subagent_result(payload, call_id) else {
         return false;
     };
-    let Some(result) = messages
-        .iter()
-        .rev()
-        .find(|message| message.get("toolCallId").and_then(Value::as_str) == Some(call_id))
-    else {
-        return false;
-    };
-    if result.get("toolName").and_then(Value::as_str) != Some("subagent") {
-        return false;
-    }
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+    if result.entry.get("isError").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    let results = result.pointer("/details/results").and_then(Value::as_array);
+    if result
+        .status
+        .is_some_and(|status| !status.eq_ignore_ascii_case("ok"))
+    {
+        return true;
+    }
+    let results = result.results;
     if let Some(results) = results {
+        // A `subagent` call that was admitted with a child list but produced
+        // none ran nothing: a parameter/trust refusal. Absence of work is not
+        // success, and the gate must not let a reviewer certify it.
+        if results.is_empty() {
+            return true;
+        }
         return results.iter().any(|entry| {
             // Reviewers inside a shared call are not the worker.
             if entry.get("agent").and_then(Value::as_str) == Some("reviewer") {
@@ -3696,34 +4311,157 @@ fn worker_failed(payload: &Value, call_id: &str) -> bool {
         });
     }
     // No structured details: fall back to the result's failure text.
-    let text = text_content(result.get("content")).to_ascii_lowercase();
+    // `content` is already re-rooted for a background entry.
+    let text = text_content(result.content).to_ascii_lowercase();
     text.contains("subagent was aborted")
         || text.contains("agent error:")
         || text.contains("agent aborted:")
+        || text.contains("invalid parameters")
+        || text.contains("require approval before running")
+}
+
+/// The `subagent` result for `call_id`, normalized so `details`/`isError`
+/// sit at the same depth whichever place the payload kept it in.
+///
+/// `llmMessages` carries the synchronous `toolResult` shell (`details.results`
+/// absent, content = "running in the background (callId: …)") and, on a shared
+/// call, the inline result. A `custom_message` entry cannot appear there: the
+/// projection renders it as plain `role: "user"` text and drops `details`
+/// (`session_manager::projection::custom_context_message`), so a background
+/// result is only reachable through `contextEntries[].sourceEntry`. That is
+/// why the gate used to settle `UNVERIFIED` after a passing reviewer: it looked
+/// for a `toolCallId` match in `llmMessages` alone and could only ever find the
+/// shell.
+///
+/// Both lists are searched newest-first; an entry that actually carries
+/// `details.results` wins over the shell it replaced.
+fn subagent_result<'a>(payload: &'a Value, call_id: &str) -> Option<SubagentResult<'a>> {
+    // `contextEntries` first: it is the only place a background result keeps
+    // its structured `details`. `llmMessages` merely mirrors the projection,
+    // where a `custom_message` became a text user turn, so its matching entry
+    // is the synchronous shell with `details.results` absent.
+    let mut fallback: Option<SubagentResult<'a>> = None;
+    for pointer in ["/context/contextEntries", "/context/llmMessages"] {
+        let Some(entries) = payload.pointer(pointer).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries.iter().rev() {
+            if !subagent_result_names(entry, call_id) {
+                continue;
+            }
+            // Three depths, because the shapes nest differently:
+            //   message          → /details/results
+            //   background msg   → /details/results        (llmMessages shape)
+            //   background entry → /sourceEntry/details/details/results
+            // The last level exists because the background notice wraps the
+            // tool's own `details` one layer deeper inside the notice's.
+            //
+            // `Some(&[])` is kept distinct from `None`: `subagent`'s refusal
+            // paths answer `ok` with a *present but empty* `results`, and that
+            // is the only signal that nothing ran.
+            let found_results = [
+                "/details/details/results",
+                "/sourceEntry/details/details/results",
+                "/details/results",
+                "/sourceEntry/details/results",
+                "/sourceEntry/message/details/details/results",
+                "/sourceEntry/message/details/results",
+            ]
+            .iter()
+            .find_map(|pointer| entry.pointer(pointer).and_then(Value::as_array));
+            let found = SubagentResult {
+                entry,
+                results: found_results.map(Vec::as_slice),
+                // The notice's own `status: "ok"|"error"` is the background
+                // worker's only failure flag (its synchronous shell was built
+                // as a successful result).
+                status: entry
+                    .pointer("/details/status")
+                    .or_else(|| entry.pointer("/sourceEntry/details/status"))
+                    .and_then(Value::as_str),
+                content: entry
+                    .get("content")
+                    .or_else(|| entry.pointer("/sourceEntry/content"))
+                    .or_else(|| entry.pointer("/sourceEntry/message/content")),
+            };
+            // A non-empty list wins immediately. A present-but-empty one is
+            // still a real answer ("no children ran"), so it is kept as the
+            // fallback rather than skipped; only a *missing* list falls
+            // through to the next entry.
+            if found_results.is_some_and(|results| !results.is_empty()) {
+                return Some(found);
+            }
+            if found_results.is_none() {
+                fallback.get_or_insert(found);
+            } else {
+                // A refusal answers this call directly; it beats the shell,
+                // which only says "running in the background".
+                return Some(found);
+            }
+        }
+    }
+    fallback
+}
+
+/// A `subagent` result normalized across its two payload shapes.
+struct SubagentResult<'a> {
+    /// The transcript entry itself, for `isError`.
+    entry: &'a Value,
+    /// The per-agent results, when the entry carries any.
+    results: Option<&'a [Value]>,
+    /// The background notice's `details.status` (`ok` / `error`), the only
+    /// failure flag a background call actually has.
+    status: Option<&'a str>,
+    /// The model-facing text, already re-rooted for a background entry.
+    content: Option<&'a Value>,
+}
+
+/// Whether this transcript entry is the `subagent` result for `call_id`.
+///
+/// A `subagent` call runs in the background by default, so the synchronous
+/// `toolResult` keyed by `toolCallId` is only a shell; the real result arrives
+/// as a `backgroundToolResult` custom message keyed by `details.callId`. Both
+/// name the same call and both are recognized.
+///
+/// A projected `contextEntries` element wraps a persisted entry as
+/// `{sourceEntry, messages}`, where a message entry's real fields live under
+/// `sourceEntry.message.*` — so the tool name and call id are read from there
+/// too, not only from the `details` shapes.
+fn subagent_result_names(message: &Value, call_id: &str) -> bool {
+    let tool = message
+        .pointer("/details/toolName")
+        .or_else(|| message.get("toolName"))
+        .or_else(|| message.pointer("/sourceEntry/details/toolName"))
+        .or_else(|| message.pointer("/sourceEntry/message/toolName"))
+        .and_then(Value::as_str);
+    if tool != Some("subagent") {
+        return false;
+    }
+    message.get("toolCallId").and_then(Value::as_str) == Some(call_id)
+        || message.pointer("/details/callId").and_then(Value::as_str) == Some(call_id)
+        || message
+            .pointer("/sourceEntry/details/callId")
+            .and_then(Value::as_str)
+            == Some(call_id)
+        || message
+            .pointer("/sourceEntry/message/toolCallId")
+            .and_then(Value::as_str)
+            == Some(call_id)
 }
 
 /// Whether the reviewer tool result matching `call_id` is a non-error PASS.
+///
+/// See [`subagent_result`] for why both the synchronous shell and the
+/// background `custom_message` must be considered: with the shell alone the
+/// gate could never see a verdict and every foreman run settled `UNVERIFIED`.
 fn reviewer_passed(payload: &Value, call_id: &str) -> bool {
-    let Some(messages) = payload
-        .pointer("/context/llmMessages")
-        .and_then(Value::as_array)
-    else {
+    let Some(result) = subagent_result(payload, call_id) else {
         return false;
     };
-    let Some(result) = messages
-        .iter()
-        .rev()
-        .find(|message| message.get("toolCallId").and_then(Value::as_str) == Some(call_id))
-    else {
-        return false;
-    };
-    if result.get("toolName").and_then(Value::as_str) != Some("subagent") {
+    if result.entry.get("isError").and_then(Value::as_bool) == Some(true) {
         return false;
     }
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    let text = match result.pointer("/details/results").and_then(Value::as_array) {
+    let text = match result.results {
         Some(results) => {
             let Some(reviewer) = results
                 .iter()
@@ -3754,8 +4492,9 @@ fn reviewer_passed(payload: &Value, call_id: &str) -> bool {
             }
         }
         // No structured details: the result's model-facing text is the only
-        // evidence available.
-        None => text_content(result.get("content")),
+        // evidence available. `content` is already re-rooted for a background
+        // entry.
+        None => text_content(result.content),
     };
     verdict_is_pass(&text)
 }
@@ -3785,6 +4524,12 @@ fn text_content(content: Option<&Value>) -> String {
 
 /// The reviewer verdict contract: a structured JSON verdict wins; plain text
 /// `PASS`/`FAIL` remains accepted for older/simple reviewers.
+///
+/// The JSON is only looked for on the **first line**, which is exactly what
+/// the gate's own `FOREMAN GATE` text asks the reviewer for. Scanning the whole
+/// message let a reviewer whose first line says `FAIL` and whose later prose
+/// quotes the format example (`{"verdict":"PASS","evidence":"..."}`) — or an
+/// embedded CI/tool result keyed `result`/`status` — be read as a pass.
 fn verdict_is_pass(text: &str) -> bool {
     if let Some(pass) = structured_verdict(text) {
         return pass;
@@ -3808,29 +4553,79 @@ fn verdict_is_pass(text: &str) -> bool {
     // The first line must be a CLEAN PASS verdict. Text like
     // "PASS criteria not met, verdict FAIL" starts with PASS but is a failure —
     // checking only whole-text "NOT PASS" missed it. Reject explicit verdict
-    // reversals on the same line. Keep the markers narrow: an evidence clause
-    // like "PASS {not valid json" or "evidence: no failure found" must still
-    // count as PASS, so generic words ("NOT", "BUT", "?") are NOT reversals.
-    const REVERSALS: &[&str] = &["NOT PASS", "PASS?", "FAIL", "VERDICT", "CRITERIA"];
-    !REVERSALS.iter().any(|marker| first.contains(marker))
+    // reversals on the same line.
+    //
+    // The markers are matched as words, not substrings: `PASS: all criteria
+    // met; no failures found` contains "FAIL" inside "failures" and was read
+    // as a reversal. A word boundary keeps an evidence clause out of the
+    // verdict while still catching the deliberate `verdict FAIL` /
+    // `PASS criteria not met` shapes.
+    !has_reversal_word(first)
 }
 
-/// Parse `{"verdict":"PASS"|"FAIL", ...}` (optionally inside a Markdown fence)
-/// from the reviewer text.
+/// Whether a first line that leads with `PASS` still contains a verdict
+/// reversal, read as words rather than substrings.
+///
+/// `contains("FAIL")` read `PASS: all criteria met; no failures found` as a
+/// failure. Splitting on non-alphanumeric characters keeps `failures` a single
+/// word while `FAIL`, `NOT PASS`, `PASS criteria not met` and `verdict FAIL`
+/// stay recognizable — the shapes this check exists for.
+fn has_reversal_word(first_line: &str) -> bool {
+    let mut words = first_line
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        if word == "FAIL" || word == "VERDICT" {
+            return true;
+        }
+        if word == "NOT" && words.peek() == Some(&"PASS") {
+            return true;
+        }
+        if word == "PASS" && words.peek() == Some(&"CRITERIA") {
+            return true;
+        }
+    }
+    // `PASS?` and `PASS!` are doubts, not verdicts: punctuation survives the
+    // split, so look at the raw line for them.
+    first_line.contains("PASS?") || first_line.contains("PASS!")
+}
+
+/// Parse `{"verdict":"PASS"|"FAIL", ...}` from the reviewer's **first verdict
+/// line**, optionally inside a Markdown fence.
+///
+/// Only the first line that is not a bare fence marker is examined. That keeps
+/// a `FAIL` verdict from being overridden by JSON quoted further down the
+/// message (a reviewer quoting the format example, or an embedded CI/tool
+/// result) while still accepting the fenced shape the contract recommends:
+///
+/// ```text
+/// ```json
+/// {"verdict":"PASS","evidence":"…"}
+/// ```
+/// ```
+///
+/// A first line that merely starts with `PASS` and then contains `{` (e.g.
+/// `PASS {not valid json`) is not a JSON verdict; it returns `None` so the
+/// text rule decides.
 fn structured_verdict(text: &str) -> Option<bool> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .map(|line| {
+            line.trim_start_matches(|character: char| {
+                matches!(character, '*' | '#' | '`' | '_' | '>' | '-') || character.is_whitespace()
+            })
+        })
+        .map(|line| line.trim_start_matches("json").trim())
+        .find(|line| !line.is_empty())?;
+    let start = line.find('{')?;
+    let end = line.rfind('}')?;
     if end <= start {
         return None;
     }
-    let value: Value = serde_json::from_str(&text[start..=end]).ok()?;
-    let verdict = value
-        .get("verdict")
-        .or_else(|| value.get("result"))
-        .or_else(|| value.get("status"))?
-        .as_str()?
-        .trim()
-        .to_ascii_uppercase();
+    let value: Value = serde_json::from_str(&line[start..=end]).ok()?;
+    let verdict = value.get("verdict")?.as_str()?.trim().to_ascii_uppercase();
     match verdict.as_str() {
         "PASS" => Some(true),
         "FAIL" => Some(false),
@@ -3859,6 +4654,50 @@ fn parse_verification(input: Option<&Value>) -> Option<Verification> {
     }
 }
 
+/// Parse a submitted plan's check-list.
+///
+/// Lenient on purpose: a model that omits `tasks` still submits a valid plan
+/// (the prose and the verification commands are the contract), and a malformed
+/// entry is dropped rather than failing the whole submission. Ids are assigned
+/// by position so the panel's ordinals match the order the model wrote.
+/// A mode label as it starts a sentence: `plan` -> `Plan`, `audit-log` ->
+/// `Audit-log`.
+///
+/// Sentence case rather than upper case because these strings are prose a user
+/// reads ("Plan mode: ..."), while the status cell is an uppercase badge. The
+/// two served different purposes and must not share one transform.
+fn mode_label_sentence_case(label: &str) -> String {
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn parse_plan_tasks(input: Option<&Value>) -> Vec<pir_builtin_mode::PlanTask> {
+    let Some(items) = input.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let subject = item
+                .as_str()
+                .or_else(|| item.get("subject").and_then(Value::as_str))?
+                .trim();
+            if subject.is_empty() {
+                return None;
+            }
+            let mut task = pir_builtin_mode::PlanTask::new(index as u64 + 1, subject);
+            if let Some(status) = item.get("status").and_then(Value::as_str) {
+                task.status = pir_builtin_mode::PlanTaskStatus::from_label(status);
+            }
+            Some(task)
+        })
+        .collect()
+}
+
 /// Delegation pure functions (approval ids/summaries, subagent-call scanning,
 /// routing, child tool forcing) plus the per-session `Verification`
 /// accessor: all owned by the engine-free crate so the plugin and the crate
@@ -3870,8 +4709,39 @@ pub use pir_builtin_mode::{
     truncate_chars, PromptShape, TaskInputs, TaskSize,
 };
 
-fn handle_foreman_command(state: &Arc<ModeState>, args: &str) -> CommandOutcome {
+/// Open the full-screen foreman panel.
+///
+/// The panel rides `UiService::custom`, the same admission path `/todos` and
+/// `/subagents` use: one visible overlay, a bounded queue, Esc closes, and a
+/// session switch dismisses it. A host without a UI reports that the mode
+/// works but the panel needs an interactive session.
+async fn open_foreman_panel(state: &Arc<ModeState>) -> CommandOutcome {
+    let Some(context) = state.context() else {
+        return command_error("Session changed; run /foreman again.");
+    };
+    let Some(ui) = context.ui_arc() else {
+        return command_error(
+            "The foreman panel needs interactive mode; use `/foreman status` for the same state as text.",
+        );
+    };
+    let source_state = Arc::clone(state);
+    let factory = Arc::new(overlay::ForemanPanelFactory {
+        source: Arc::new(move || source_state.foreman_snapshot()),
+    });
+    match ui.custom(factory, overlay::panel_options()).await {
+        Ok(_) => CommandOutcome {
+            ok: true,
+            error: None,
+        },
+        Err(error) => command_error(&format!("Foreman panel: {error}")),
+    }
+}
+
+async fn handle_foreman_command(state: &Arc<ModeState>, args: &str) -> CommandOutcome {
     let args = args.trim().to_ascii_lowercase();
+    if args == "panel" {
+        return open_foreman_panel(state).await;
+    }
     if args.is_empty() || args == "status" {
         let settings = state.settings();
         let pending = state.pending_approvals().len();
@@ -4352,15 +5222,19 @@ fn apply_decision(
                     verification: record.verification.clone(),
                     approval_id: Some(record.id.clone()),
                     evidence_baseline: state.context().as_ref().and_then(shell_call_baseline),
+                    tasks: record.tasks.clone(),
                 });
             }
             // Persist + announce the mode switch before the follow-up message
             // is pumped, so the execution run starts in Normal mode. Bypass
             // the busy guard (the submit-plan run is still active here).
-            if state.mode() == Mode::Plan {
+            if state
+                .active_definition()
+                .is_some_and(|definition| definition.accepts_plans)
+            {
                 apply_mode_with_notice(
                     state,
-                    Mode::Normal,
+                    ModeId::normal(),
                     Some("Plan approved. Leaving plan mode; the verification contract is active."),
                 );
             }

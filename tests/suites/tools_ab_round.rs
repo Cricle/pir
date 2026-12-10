@@ -88,7 +88,7 @@ fn truncated_shell_footer_uses_one_space_before_full_output() {
         .collect::<Vec<_>>()
         .join("\n");
     let truncation = truncate_tail(&content, 2000, 50 * 1024);
-    let rendered = format_shell_output(&truncation, Some("/tmp/spill"), "(no output)");
+    let rendered = format_shell_output(&truncation, Some("/tmp/spill"), None, "(no output)");
     assert!(
         rendered.contains("[Showing lines 3001-5000 of 5000. Full output: /tmp/spill]"),
         "one space between the sentence and the pointer: {}",
@@ -101,7 +101,7 @@ fn truncated_shell_footer_uses_one_space_before_full_output() {
     );
 
     // No spill path (degraded capture): the footer ends at the period.
-    let no_path = format_shell_output(&truncation, None, "(no output)");
+    let no_path = format_shell_output(&truncation, None, None, "(no output)");
     assert!(
         no_path.contains("[Showing lines 3001-5000 of 5000.]"),
         "footer without a path must not carry a stray space: {}",
@@ -119,7 +119,8 @@ fn truncated_shell_footer_uses_one_space_before_full_output() {
         byte_truncation.truncated_by,
         Some(pir::coding_agent::truncate::TruncatedBy::Bytes)
     );
-    let byte_rendered = format_shell_output(&byte_truncation, Some("/tmp/spill2"), "(no output)");
+    let byte_rendered =
+        format_shell_output(&byte_truncation, Some("/tmp/spill2"), None, "(no output)");
     assert!(
         byte_rendered.contains("(50.0KB limit). Full output: /tmp/spill2]"),
         "byte-limit footer uses the same single space: {}",

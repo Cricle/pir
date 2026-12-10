@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use pir::coding_agent::cli::{mcp_config_remove, mcp_config_upsert};
-use pir::config::mcp::{load_mcp_configs, parse_mcp_config, McpServerConfig};
+use pir::config::mcp::{load_mcp_configs, parse_mcp_config, McpProtocolMode, McpServerConfig};
 
 /// A temp directory removed on drop.
 struct TempDir(PathBuf);
@@ -252,5 +252,89 @@ fn writers_reject_non_wrapper_roots() {
             .to_string()
             .contains("expected an object with an \"mcpServers\" object"),
         "{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v1.8.0 `protocol` (upstream `McpProtocolMode`)
+// ---------------------------------------------------------------------------
+
+/// `protocol` parses on both transports, defaults to "auto" when absent, and an
+/// unknown value is rejected rather than silently ignored.
+#[test]
+fn the_protocol_mode_parses_and_defaults_to_auto() {
+    // Absent: the entry stays distinguishable as "not set", and the effective
+    // policy is auto (initialize first, stateless only on rejection).
+    let text = serde_json::json!({
+        "mcpServers": {
+            "unset": { "command": "node", "args": ["server.js"] },
+            "forced": {
+                "command": "node",
+                "args": ["server.js"],
+                "protocol": "2026-07-28"
+            },
+            "auto": { "url": "https://example.test/mcp", "protocol": "auto" }
+        }
+    })
+    .to_string();
+    let (config, diagnostics) = parse_mcp_config(&text);
+    assert!(
+        diagnostics.is_empty(),
+        "well-formed config: {diagnostics:?}"
+    );
+    match config.get("unset").expect("unset entry") {
+        McpServerConfig::Stdio(entry) => {
+            assert_eq!(entry.base.protocol, None, "an absent protocol stays unset");
+            assert_eq!(
+                entry.base.protocol.unwrap_or_default(),
+                McpProtocolMode::Auto,
+                "the effective default is auto"
+            );
+        }
+        other => panic!("expected a stdio entry, got {other:?}"),
+    }
+    match config.get("forced").expect("forced entry") {
+        McpServerConfig::Stdio(entry) => assert_eq!(
+            entry.base.protocol,
+            Some(McpProtocolMode::Stateless),
+            "an explicit stateless revision must survive the parse"
+        ),
+        other => panic!("expected a stdio entry, got {other:?}"),
+    }
+    match config.get("auto").expect("auto entry") {
+        McpServerConfig::Http(entry) => assert_eq!(
+            entry.base.protocol,
+            Some(McpProtocolMode::Auto),
+            "the HTTP transport carries the same field"
+        ),
+        other => panic!("expected an http entry, got {other:?}"),
+    }
+
+    // The wire spelling round-trips (schema/docs parity).
+    assert_eq!(McpProtocolMode::Auto.wire_name(), "auto");
+    assert_eq!(McpProtocolMode::Stateless.wire_name(), "2026-07-28");
+    assert_eq!(
+        serde_json::to_value(McpProtocolMode::Stateless).expect("serialize"),
+        serde_json::json!("2026-07-28")
+    );
+
+    // A misspelled revision is an unknown enum value, not a silent fallback:
+    // the entry is dropped and reported, so callers cannot run a server on an
+    // unintended revision.
+    let text = serde_json::json!({
+        "mcpServers": {
+            "bogus": { "command": "node", "protocol": "2026-13-01" }
+        }
+    })
+    .to_string();
+    let (config, diagnostics) = parse_mcp_config(&text);
+    assert!(
+        config.is_empty(),
+        "an invalid entry must not be accepted: {config:?}"
+    );
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("protocol"),
+        "the problem must name the offending field: {diagnostics:?}"
     );
 }

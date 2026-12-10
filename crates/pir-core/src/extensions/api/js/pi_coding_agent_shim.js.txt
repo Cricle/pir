@@ -4402,7 +4402,16 @@ export class ModelRuntime {
     const snapshot = pirModelRuntimeSnapshot();
     this._pirModels = snapshot.models;
     this._pirProviders = snapshot.providers;
+    // Upstream `ModelRuntime.getError()` (model-runtime.ts:512-520) reports the
+    // `models.json` load error; the snapshot's own error is the "no catalog in
+    // this host" case, so the more specific one wins when both exist.
     this._pirError = snapshot.error;
+    if (typeof __pir_host !== "undefined" && typeof __pir_host.modelsJsonError === "function") {
+      try {
+        const modelsJsonError = __pir_host.modelsJsonError();
+        if (typeof modelsJsonError === "string" && modelsJsonError) this._pirError = modelsJsonError;
+      } catch { /* diagnostic pull is best-effort */ }
+    }
   }
 
   providerIds() {

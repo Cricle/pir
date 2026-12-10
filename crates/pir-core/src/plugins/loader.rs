@@ -63,6 +63,11 @@ pub const NATIVE_PRECEDENCE: &[(&str, &str)] = &[
     ("codemode", "pi-codemode"),
     ("tool-search", "pi-tool-search"),
     ("todo", "rpiv-todo"),
+    // The native plan mode replaces the third-party `pi-plan` extension
+    // (`/plan`, `Ctrl+Alt+P`, a plan of record). Both on one path plan would
+    // offer two plan tools and two plan files, so the native face wins.
+    ("plan", "pi-plan"),
+    ("plan", "@zx06/pi-plan"),
     ("context-mode", "context-mode"),
 ];
 

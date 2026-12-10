@@ -75,6 +75,18 @@ pub struct ToolSchedulerConfig {
     /// run inside a parent call that owns its budget. Only a top-level
     /// model-issued call is bounded.
     pub call_timeout: Option<Duration>,
+    /// Whether `subagent` runs detached when the model left the shared
+    /// `background` argument out.
+    ///
+    /// Only an INTERACTIVE host turns this on: there the user watches the
+    /// subagent in its own view while the main turn keeps going, which is
+    /// exactly what the tool description promises. Headless hosts (print, SDK,
+    /// RPC) keep the historical behaviour — the tool call blocks and the
+    /// caller reads the result from the returned tool result — because they
+    /// have no view to switch to and their callers await the outcome inline.
+    /// An explicit `background: true` is honored everywhere a detach sink is
+    /// installed; an explicit `background: false` is always foreground.
+    pub subagent_background_default: bool,
 }
 
 impl Default for ToolSchedulerConfig {
@@ -85,6 +97,7 @@ impl Default for ToolSchedulerConfig {
             fail_fast: false,
             allow_parallel_side_effects: false,
             call_timeout: None,
+            subagent_background_default: false,
         }
     }
 }
@@ -150,6 +163,16 @@ impl ToolScheduler {
             callable: None,
             tool_events: None,
         }
+    }
+
+    /// Turn on the interactive-host default: `subagent` runs detached when the
+    /// model left `background` out.
+    ///
+    /// Only the TUI session builder calls this. Headless hosts (print, SDK,
+    /// RPC) keep the tool call blocking because they have no view to switch to.
+    pub fn with_subagent_background_default(mut self, enable: bool) -> Self {
+        self.config.subagent_background_default = enable;
+        self
     }
 
     /// Install the extension/plugin faces that observe `tool_call` and
@@ -281,6 +304,7 @@ impl ToolScheduler {
                     aborted_flag: &aborted_flag,
                     progress: self.progress.as_ref(),
                     faces: self.tool_events.as_ref(),
+                    subagent_background_default: self.config.subagent_background_default,
                 })
                 .await;
 

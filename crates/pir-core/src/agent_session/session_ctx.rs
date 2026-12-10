@@ -1395,6 +1395,7 @@ session does not have"
             cancelled: outcome.cancelled,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
         };
         self.record_bash_result_at_generation(command, &result, exclude_from_context, generation)
             .await;

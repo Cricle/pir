@@ -224,7 +224,10 @@ async fn open_floor_in(dir: PathBuf, label: &str) -> Floor {
     session.set_message_views(&[]);
     let status = Arc::new(FakeStatus::default());
     let plugin = instantiate_builtin("mode").expect("mode builtin is compiled in");
-    let host = PluginHost::build(None, vec![Arc::clone(&plugin)]);
+    // `builtin:mode` owns the state; the mode under test (`plan`) is defined by
+    // its own plugin, so a floor fixture that enters plan mode loads both.
+    let plan = instantiate_builtin("plan").expect("plan builtin is compiled in");
+    let host = PluginHost::build(None, vec![Arc::clone(&plugin), plan]);
     host.bind_context(
         PluginServices::new()
             .with_session(Arc::clone(&session) as Arc<dyn SessionService>)
@@ -448,6 +451,7 @@ fn the_declared_check_nudge_does_not_claim_an_approved_plan() {
         verification: Some(Verification(vec![CHECK.to_owned()])),
         approval_id: None,
         evidence_baseline: Some(Vec::new()),
+        tasks: Vec::new(),
     };
     let (nudge, cap) = contract_gate_messages(&floor);
     assert_eq!(nudge, DECLARED_CHECK_GATE_MESSAGE);
@@ -480,6 +484,7 @@ fn an_approved_plan_nudge_still_names_the_plan() {
         verification: Some(Verification(vec![CHECK.to_owned()])),
         approval_id: Some("p1".to_owned()),
         evidence_baseline: Some(Vec::new()),
+        tasks: Vec::new(),
     };
     let (nudge, cap) = contract_gate_messages(&plan);
     assert_eq!(nudge, VERIFICATION_GATE_MESSAGE);

@@ -94,6 +94,8 @@ fn unknown_builtins_are_absent() {
         vec![
             "subagent",
             "mode",
+            "foreman",
+            "plan",
             "mcp",
             "codemode",
             "context-mode",
@@ -259,17 +261,20 @@ fn cli_paths_come_first_then_project_then_global() {
     // paths (upstream package-manager.ts:986-1001): `builtin:subagent` dedups
     // into its CLI position, the default paths follow, then the remaining
     // DEFAULT-ON builtins in factory order. The default plan is deliberately
-    // `subagent`, `mode`, `todo` — every other builtin (`mcp`, `codemode`,
-    // `context-mode`, `tool-search`, `tool-repair`, `memory`, `phone`) is
-    // named-on-demand and therefore absent here.
-    assert_eq!(ordered.len(), 6);
+    // `subagent`, `mode` and the two mode plugins (`foreman`, `plan`), plus
+    // `todo` — every other builtin (`mcp`, `codemode`, `context-mode`,
+    // `tool-search`, `tool-repair`, `memory`, `phone`) is named-on-demand and
+    // therefore absent here.
+    assert_eq!(ordered.len(), 8);
     assert_eq!(ordered[0], PathBuf::from("cli.ts"));
     assert_eq!(ordered[1], builtin("subagent"));
     assert_eq!(ordered[2], PathBuf::from("D:/proj/.pi/extensions"));
     assert_eq!(ordered[3], PathBuf::from("C:/u/.pi/agent/extensions"));
 
     assert_eq!(ordered[4], builtin("mode"));
-    assert_eq!(ordered[5], builtin("todo"));
+    assert_eq!(ordered[5], builtin("foreman"));
+    assert_eq!(ordered[6], builtin("plan"));
+    assert_eq!(ordered[7], builtin("todo"));
 
     let cli_only = order_extension_paths(&cli, &defaults, true);
     assert_eq!(cli_only, cli);

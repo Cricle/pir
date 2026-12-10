@@ -549,6 +549,7 @@ fn native_session_commands_record_one_action_for_the_owning_session() {
         vec![
             SessionCommandAction::NewSession {
                 parent_session: Some("parent-session".to_owned()),
+                setup: None,
                 with_session: None,
             },
             SessionCommandAction::Fork {

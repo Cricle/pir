@@ -693,7 +693,7 @@ fn keybindings_schema_enumerates_every_rust_action_id() {
 
 /// Legacy keys the schema keeps for migration but the struct no longer stores
 /// (`queueMode` → `steeringMode`, `websockets` → `transport`).
-const LEGACY_SETTINGS_KEYS: &[&str] = &["queueMode", "websockets"];
+const LEGACY_SETTINGS_KEYS: &[&str] = &["queueMode", "websockets", "showCacheMissNotices"];
 
 #[test]
 fn settings_schema_properties_match_settings_struct() {
@@ -729,6 +729,7 @@ fn settings_schema_nested_objects_match_their_structs() {
         ("ImageSettings", "images"),
         ("MarkdownSettings", "markdown"),
         ("WarningSettings", "warnings"),
+        ("NoticeSettings", "notices"),
         ("CodemodeSettings", "codemode"),
         ("ExtensionLimitsSettings", "extensionLimits"),
         ("ToolsSettings", "tools"),
@@ -774,7 +775,6 @@ fn settings_schema_defaults_match_documented_constants() {
 
     let bool_cases: &[(&str, &str, bool)] = &[
         ("hideThinkingBlock", "HIDE_THINKING_BLOCK", false),
-        ("showCacheMissNotices", "SHOW_CACHE_MISS_NOTICES", false),
         ("collapseChangelog", "COLLAPSE_CHANGELOG", false),
         ("enableInstallTelemetry", "ENABLE_INSTALL_TELEMETRY", true),
         ("enableAnalytics", "ENABLE_ANALYTICS", false),
@@ -1167,8 +1167,8 @@ fn catalog_files_load_through_the_production_loader() {
         chat_models += provider.models.len();
     }
     assert_eq!(
-        chat_models, 1666,
-        "the snapshot exposes 1666 chat models to the registry"
+        chat_models, 1674,
+        "the snapshot exposes 1674 chat models to the registry"
     );
 }
 

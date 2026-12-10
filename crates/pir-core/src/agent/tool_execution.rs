@@ -960,9 +960,21 @@ pub struct ToolSessionEnv {
     /// resolving it here keeps settings-file values working without a process
     /// environment round-trip.
     pub performance: crate::config::settings::PerformanceSettings,
+    /// The live session these tools run in, when the host bound one.
+    ///
+    /// Weak on purpose: the session owns its tool executions, so a strong
+    /// handle here would be a cycle. The `subagent` builtin upgrades it to
+    /// hand a child the parent side of the agent-to-agent conversation
+    /// (`send_to_parent`); a detached queue run has no bound session and
+    /// leaves this `None`.
+    pub session: Option<std::sync::Weak<crate::agent_session::AgentSession>>,
 }
 
 impl ToolSessionEnv {
+    /// The bound live session, when it is still alive.
+    pub fn live_session(&self) -> Option<Arc<crate::agent_session::AgentSession>> {
+        self.session.as_ref().and_then(std::sync::Weak::upgrade)
+    }
     /// The model a tool should route child work to: the live session model
     /// when this host has one (upstream `ctx.model`), else the snapshot.
     pub fn dispatch_model(&self) -> crate::ai::types::Model {

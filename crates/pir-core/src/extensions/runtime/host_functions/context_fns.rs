@@ -375,6 +375,15 @@ pub(super) fn register_context_host_fns(
         });
     }
     {
+        // Backs `ctx.modelRegistry.getError()` (upstream model-registry.ts:60-62):
+        // the `models.json` load error, the same string the CLI warning prints.
+        // It is process state rather than part of the pushed catalog snapshot,
+        // so it is read here instead of riding `getModelsJson`.
+        sync_fn!("modelsJsonError", || -> Option<String> {
+            crate::ai::providers::models_json_load_error()
+        });
+    }
+    {
         let st = state.clone();
         sync_fn!("getScopedModelsJson", move || -> String {
             lock_state(&st).scoped_models.to_string()

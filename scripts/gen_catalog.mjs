@@ -487,6 +487,21 @@ function deriveModel(entry, providerBaseUrl, warnings) {
         ? source.output
         : ["image"],
     );
+    // v1.8.0 split OpenRouter's image API: `openrouter-images` now means
+    // `POST <baseUrl>/images`, and chat-completions image models carry
+    // `openrouter-chat-images`. Upstream picks per model from its `endpoints`
+    // list (`catalog/sources/openrouter.ts:97-106`): the `/images` endpoint
+    // wins only when the model advertises it and NOT chat/completions. The
+    // checked-in snapshot predates the rename, so its entries name the chat
+    // API; map those to the renamed value (the split is derivable again as
+    // soon as a source that carries `endpoints` is generated).
+    if (entry.apiId === "openrouter-images" || entry.apiId === "openrouter-chat-images") {
+      const endpoints = Array.isArray(source.endpoints) ? source.endpoints : [];
+      const usesImagesEndpoint =
+        endpoints.includes("/api/v1/images") &&
+        !endpoints.includes("/api/v1/chat/completions");
+      model.api = usesImagesEndpoint ? "openrouter-images" : "openrouter-chat-images";
+    }
   }
   model.cost = convertCost(source.cost);
   const compat = deriveCompat(source, warnings, `${entry.model.id}`);

@@ -109,6 +109,9 @@ enum Action {
     ThinkingSelector,
     ToolExpand,
     CopyMessage,
+    /// `ctrl+shift+s`: cycle the transcript area between the main agent and
+    /// the known subagent runs (see [`AgentView`](super::app::AgentView)).
+    AgentViewCycle,
 }
 
 /// Bound for extension dialogs waiting behind the visible modal. Each queued
@@ -2174,6 +2177,19 @@ pub(crate) struct App {
     /// `updatePendingMessagesDisplay`); shared with the dock.
     pending_steering: Arc<Mutex<Vec<String>>>,
     pending_follow_up: Arc<Mutex<Vec<String>>>,
+    /// Display spellings of prompts submitted in this run that the optimistic
+    /// `submit_prompt` bubble already painted, consumed one-for-one by the
+    /// matching `WorkerEvent::EntryAppended` echo.
+    ///
+    /// Text-only dedupe (`user_message_already_rendered`) scans the trailing
+    /// RUN of `ChatEntry::User` rows, so any row appended between the
+    /// optimistic bubble and the echo — a `Status`/`Warning` notice from a
+    /// `session_start` handler, a retry line, a compaction notice — makes it
+    /// answer `false` and the input renders a SECOND time. Identity survives
+    /// interleaving: the entry is registered here at submit and spent by the
+    /// echo, so no inserted row can defeat it. Insertion order is the run's
+    /// prompt order, which is the order the echoes arrive in.
+    pending_echoes: Arc<Mutex<std::collections::VecDeque<String>>>,
     /// The live `app.message.dequeue` chord text shown by the pending list
     /// (upstream `getAppKeyDisplay`): `alt+q` on Windows, `alt+up` elsewhere.
     /// Shared with the dock so `/reload`'s keybinding swap repaints the hint.
@@ -2206,6 +2222,20 @@ pub(crate) struct App {
     /// The session file of the active tab (`None` before the first attach or
     /// for an in-memory session such as `--no-session`).
     active_path: Option<String>,
+    /// Which agent's conversation the transcript shows (main vs subagent).
+    agent_view: super::app::AgentView,
+    /// Session plugin host, handed over once by
+    /// [`WorkerEvent::PluginServicesReady`]. The agent-view cycle reads the
+    /// subagent run board through it (`subagent_run_rows`); `None` before the
+    /// handoff or on a host without plugins.
+    plugin_host: Option<Arc<pir_core::plugins::PluginHost>>,
+    /// Which arm the transcript component renders (`None` = no switchable
+    /// transcript installed yet). The component reads it every frame, so a
+    /// switch needs no component-tree rebuild.
+    agent_view_cell: Arc<std::sync::RwLock<Option<super::app::AgentView>>>,
+    /// The subagent view's rendered state, rebuilt by the app when the focused
+    /// run or its transcript changes.
+    agent_view_subagent: Arc<Mutex<SubagentChatView>>,
     /// Running background tool calls, reported by the worker as the session
     /// registry's snapshot (`bg: N` status marker; shared with the dock).
     background_running: Arc<AtomicUsize>,
@@ -2815,6 +2845,14 @@ impl App {
         }));
         let chat_revision = Arc::new(AtomicU64::new(0));
         let transcript_epoch = Arc::new(AtomicU64::new(0));
+        // The transcript's per-view switch: `None` (pre-handoff) keeps the main
+        // agent view; the agent-view cycle flips it to a subagent run. The
+        // subagent arm's state is rebuilt by the app when the focused run or
+        // its transcript changes.
+        let agent_view_cell: Arc<std::sync::RwLock<Option<super::app::AgentView>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let agent_view_subagent: Arc<Mutex<SubagentChatView>> =
+            Arc::new(Mutex::new(SubagentChatView::default()));
         let editor = Arc::new(Editor::new());
         let autocomplete_provider = Arc::new(CombinedAutocompleteProvider::with_builtin_commands(
             std::env::current_dir().unwrap_or_default(),
@@ -2925,10 +2963,14 @@ impl App {
             keybindings: keybindings.clone(),
             custom: Arc::clone(&factory_header),
         });
-        content.add_child(SharedChat {
-            chat: Arc::clone(&chat),
-            revision: Arc::clone(&chat_revision),
-            blocks: Arc::clone(&chat_blocks),
+        content.add_child(AgentViewComponent {
+            main: SharedChat {
+                chat: Arc::clone(&chat),
+                revision: Arc::clone(&chat_revision),
+                blocks: Arc::clone(&chat_blocks),
+            },
+            view: Arc::clone(&agent_view_cell),
+            subagent: Arc::clone(&agent_view_subagent),
         });
         // Upstream `createChatViewport` wraps the document container in the
         // transcript `ScrollView`; with `scrollbar: "always"` that view renders
@@ -2969,6 +3011,10 @@ impl App {
         let factory_widgets: Arc<Mutex<Vec<FactoryWidget>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_steering: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_follow_up: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        // See `App::pending_echoes`: submit-ordered display spellings whose
+        // `entry_appended` echo the optimistic bubble already painted.
+        let pending_echoes: Arc<Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let dequeue_hint: Arc<Mutex<String>> =
             Arc::new(Mutex::new(keybindings.hint_key_text("app.message.dequeue")));
         let working_message: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3171,6 +3217,7 @@ impl App {
             working_visible,
             pending_steering,
             pending_follow_up,
+            pending_echoes,
             dequeue_hint,
             footer,
             footer_cwd: std::env::current_dir()
@@ -3184,6 +3231,10 @@ impl App {
             session_name: None,
             tabs: Vec::new(),
             active_path: None,
+            agent_view: super::app::AgentView::Main,
+            plugin_host: None,
+            agent_view_cell: Arc::clone(&agent_view_cell),
+            agent_view_subagent: Arc::clone(&agent_view_subagent),
             background_running: Arc::clone(&background_running),
             bash_running: Arc::new(AtomicBool::new(false)),
             bash_request_seq: 0,
@@ -3249,6 +3300,158 @@ impl App {
     /// The dirty flag background threads raise to force a repaint.
     fn request_ui_refresh(&self) {
         self.ui_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// The subagent run ids the agent-view cycle walks: one row per run the
+    /// activity board currently holds, in board order.
+    fn agent_run_ids(&self) -> Vec<u64> {
+        self.plugin_host
+            .as_ref()
+            .map(|host| {
+                host.subagent_run_rows()
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(serde_json::Value::as_u64))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Rebuild the subagent view's rendered state for the currently focused
+    /// run: the bounded transcript is deserialized back into `Message`s (the
+    /// host's JSON is the same wire form a replay reads) and run through the
+    /// main transcript's entry builder, so the subagent view looks exactly
+    /// like the main one.
+    fn sync_agent_view(&mut self) {
+        let view = self.agent_view;
+        {
+            let mut cell = self
+                .agent_view_cell
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *cell == Some(view) {
+                // Same arm as the last frame: the caller only needs a repaint
+                // when the focused run's transcript actually moved, and that
+                // decision is made below.
+            } else {
+                *cell = Some(view);
+            }
+        }
+        let super::app::AgentView::Subagent(id) = view else {
+            self.request_ui_refresh();
+            return;
+        };
+        let Some(row) = self.plugin_host.as_ref().and_then(|host| {
+            host.subagent_run_rows()
+                .into_iter()
+                .find(|row| row.get("id").and_then(serde_json::Value::as_u64) == Some(id))
+        }) else {
+            self.request_ui_refresh();
+            return;
+        };
+        let messages = row
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let chat = row
+            .get("chat")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        // A live run streams new messages; unchanged counts with the same
+        // focused run mean this frame has nothing new to show (a re-render
+        // would rebuild the whole arm for identical bytes).
+        let unchanged = {
+            let view = self
+                .agent_view_subagent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            view.run == Some(id)
+                && view.message_count == messages.len()
+                && view.chat_count == chat.len()
+        };
+        if unchanged {
+            return;
+        }
+        let parsed: Vec<pir_core::ai::types::Message> = messages
+            .iter()
+            .filter_map(|message| serde_json::from_value(message.clone()).ok())
+            .collect();
+        let entries = transcript_entries_from_messages(parsed);
+        let mut chat_container = ChatContainer::new();
+        chat_container.set_tools_expanded(Arc::clone(&self.tools_expanded));
+        chat_container.set_entries(&entries);
+        let agent = row
+            .get("agent")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("subagent");
+        let state = row
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("running");
+        let elapsed = row
+            .get("elapsed_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let turns = row
+            .get("turns")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let tokens = row
+            .get("tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let header = format!(
+            "● {agent} · {state} · {}s · {turns} turns / {} tok",
+            elapsed / 1000,
+            pir_core::text::format_tokens(tokens)
+        );
+        let footer = "Esc back · ctrl+shift+s next".to_owned();
+        // The coordination thread: a parent instruction (`↦`) and a child
+        // report (`↤`) are marked apart from the child's model turns, so a
+        // reader can tell "the parent asked for this" from "the child decided
+        // this". Each line names its delivery mode.
+        let coordination: Vec<String> = chat
+            .iter()
+            .map(|entry| {
+                let from = entry
+                    .get("from")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("parent");
+                let kind = entry
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("steer");
+                let text = entry
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let (arrow, label) = if from == "child" {
+                    ("↤", "child → parent")
+                } else {
+                    ("↦", "parent → child")
+                };
+                with_theme(|theme| {
+                    theme.fg(
+                        super::theme::ThemeColor::Dim,
+                        &format!("{arrow} {label} · {kind} · {text}"),
+                    )
+                })
+            })
+            .collect();
+        let mut view = self
+            .agent_view_subagent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        view.run = Some(id);
+        view.message_count = messages.len();
+        view.chat_count = chat.len();
+        view.header = header;
+        view.footer = footer;
+        view.coordination = coordination;
+        view.chat = chat_container;
+        drop(view);
+        self.request_ui_refresh();
     }
 
     /// Apply `outputPad` live (upstream `onOutputPadChange`): move the app
@@ -4102,7 +4305,9 @@ impl App {
                 .dialog
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            dialog.as_ref().map(DialogOverlay::blocked_title)
+            dialog
+                .as_ref()
+                .map(|overlay| (overlay.blocked_title(), overlay.blocked_kind))
         };
         // A `ctx.ui.custom` component that opted into `blocked` reports for as
         // long as its interaction runs. v1.5.2 keeps that status while
@@ -4122,13 +4327,9 @@ impl App {
         };
         let mut reporter = self.core.program_status_reporter();
         match (open_title, custom_blocked) {
-            (Some(message), _) => reporter.set_blocked(
-                "extension-dialog",
-                Some(BlockedStatus {
-                    kind: ProgramStatusKind::Question,
-                    message,
-                }),
-            ),
+            (Some((message, kind)), _) => {
+                reporter.set_blocked("extension-dialog", Some(BlockedStatus { kind, message }))
+            }
             (None, Some(blocked)) => {
                 reporter.set_blocked("extension-dialog", Some(blocked));
             }
@@ -8639,7 +8840,15 @@ impl ChatBlockCache {
                 // buffers can be a different allocation than the slot-owned
                 // clone the container's tags point at, and a feed would only
                 // force a rebuild.
-                old.take().expect("checked above")
+                // The reuse test above already proved the slot present. An
+                // absent slot is impossible here; the fresh slot keeps this
+                // production source infallible.
+                old.take().unwrap_or_else(|| ChatBlockSlot {
+                    entry: entry.clone(),
+                    revision,
+                    user_before,
+                    container: self.fresh_container(),
+                })
             } else {
                 let mut container = match old {
                     // A changed entry at the same absolute index reuses its
@@ -9129,6 +9338,142 @@ impl Component for SharedChat {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invalidate();
+    }
+}
+
+/// Switchable transcript view: the main agent's chat or one subagent's
+/// bounded conversation.
+///
+/// Two independent `ChatContainer`s (one per view) render through the same
+/// entry-building pipeline, so a subagent conversation looks exactly like the
+/// main transcript. The switch reads the shared view cell every frame: no
+/// component-tree rebuild, and each view keeps its own content, so switching
+/// back to the main agent never costs a re-install of the parent transcript.
+struct AgentViewComponent {
+    /// Main-agent transcript (the app's own container; always installed).
+    main: SharedChat,
+    /// Per-view cell: `Some(view)` selects the arm, `None` keeps the main view
+    /// (the pre-handoff default).
+    view: Arc<std::sync::RwLock<Option<super::app::AgentView>>>,
+    /// The subagent view's state, rebuilt by the app when the focused run or
+    /// its transcript changes.
+    subagent: Arc<Mutex<SubagentChatView>>,
+}
+
+/// The subagent arm's rendered state.
+#[derive(Default)]
+struct SubagentChatView {
+    /// The focused run id, so a repaint can tell "same run, new snapshot" from
+    /// "different run".
+    run: Option<u64>,
+    /// Number of messages the last build rendered, so a same-run frame with an
+    /// unchanged count skips the rebuild.
+    message_count: usize,
+    /// Number of coordination messages the last build rendered (the
+    /// parent↔child thread, which moves independently of the model turns).
+    chat_count: usize,
+    /// Header line: `agent · state · elapsed · turns/tokens`.
+    header: String,
+    /// Footer hint line (`Esc` back, `ctrl+shift+s` next).
+    footer: String,
+    /// The agent-to-agent thread, pre-rendered: `↦` for a parent instruction,
+    /// `↤` for a child report, each with its delivery mode. Rendered ABOVE the
+    /// child's own turns so an instruction is read before what it changed.
+    coordination: Vec<String>,
+    /// The conversation, committed into its own container so the shared entry
+    /// renderer (and its wrap/markdown rules) is reused verbatim.
+    chat: ChatContainer,
+}
+
+impl Component for AgentViewComponent {
+    fn render_into(&self, width: usize, out: &mut super::core::Rows<'_>) {
+        let view = *self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match view {
+            None | Some(super::app::AgentView::Main) => self.main.render_into(width, out),
+            Some(super::app::AgentView::Subagent(_)) => {
+                let subagent = self
+                    .subagent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                out.push(&subagent.header);
+                out.push("");
+                if !subagent.coordination.is_empty() {
+                    for line in &subagent.coordination {
+                        out.push(line);
+                    }
+                    out.push("");
+                }
+                subagent.chat.render_into(width, out);
+                out.push("");
+                out.push(&subagent.footer);
+            }
+        }
+    }
+
+    fn render(&self, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        {
+            let mut rows = super::core::Rows::new(&mut lines);
+            self.render_into(width, &mut rows);
+            rows.trim();
+        }
+        lines
+    }
+
+    /// The main arm keeps the transcript's block cache; the subagent arm is a
+    /// whole-container render (its conversation is already bounded, so the
+    /// per-entry cache would add bookkeeping without saving rows).
+    fn content_revision(&self) -> Option<u64> {
+        match *self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            None | Some(super::app::AgentView::Main) => self.main.content_revision(),
+            Some(super::app::AgentView::Subagent(_)) => None,
+        }
+    }
+
+    fn content_blocks(&self) -> Option<std::sync::Arc<[u64]>> {
+        match *self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            None | Some(super::app::AgentView::Main) => self.main.content_blocks(),
+            Some(super::app::AgentView::Subagent(_)) => None,
+        }
+    }
+
+    fn content_blocks_origin(&self) -> Option<u64> {
+        match *self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            None | Some(super::app::AgentView::Main) => self.main.content_blocks_origin(),
+            Some(super::app::AgentView::Subagent(_)) => None,
+        }
+    }
+
+    fn render_block_into(&self, index: usize, width: usize, out: &mut Rows<'_>) {
+        match *self
+            .view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            None | Some(super::app::AgentView::Main) => {
+                self.main.render_block_into(index, width, out)
+            }
+            Some(super::app::AgentView::Subagent(_)) => self.render_into(width, out),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.main.invalidate();
     }
 }
 
@@ -9918,24 +10263,56 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     );
 
     let mut session_cwd_override: Option<String> = None;
+    // `fork` on a missing-cwd resume replaces the plan itself (upstream
+    // `switchToForkedSession`): the interactive start then opens the NEW
+    // session, not the one it was asked for.
+    let mut session = session;
     if let pir_core::coding_agent::session_resolve::SessionPlan::Open(path) = &session {
         // Upstream `main.ts` startup flow (getMissingSessionCwdIssue →
         // promptForMissingSessionCwd): a stored session whose cwd vanished is
-        // either continued in the CURRENT cwd (cwdOverride) or the interactive
-        // start is cancelled. Detection reads only the bounded header probe,
-        // so a huge resumed session is not fully parsed just to check its cwd.
+        // continued in the CURRENT cwd (cwdOverride), forked into a NEW session
+        // there, or the interactive start is cancelled. Detection reads only
+        // the bounded header probe, so a huge resumed session is not fully
+        // parsed just to check its cwd.
         if let Some(issue) = super::session_cwd::detect_missing_session_cwd(path) {
             let fallback = current_cwd_text();
             let _vt_picker = crate::stdin_buffer::suspend_windows_vt_input_for_picker();
             let choice = super::session_cwd::prompt_missing_session_cwd(&issue, &fallback);
             drop(_vt_picker);
-            match choice {
-                super::session_cwd::MissingCwdChoice::Continue => {
-                    session_cwd_override = Some(fallback);
+            match super::session_cwd::missing_cwd_resolution(choice, &fallback) {
+                super::session_cwd::MissingCwdResolution::ContinueIn { cwd } => {
+                    session_cwd_override = Some(cwd);
+                }
+                super::session_cwd::MissingCwdResolution::ForkInto { cwd } => {
+                    // An explicit `--session-dir` is a real custom store; the
+                    // default layout follows the FORK's cwd (upstream passes
+                    // `getCustomSessionDir()`, undefined for a default store).
+                    let fork_dir = match &session_dir_source {
+                        SessionDirSource::Pinned(dir) => Some(std::path::Path::new(dir)),
+                        SessionDirSource::AgentDirDefault => None,
+                    };
+                    match super::session_cwd::fork_missing_session_into(path, &cwd, fork_dir) {
+                        Ok(fork) => match fork.session_file() {
+                            Some(fork_path) => {
+                                session =
+                                    pir_core::coding_agent::session_resolve::SessionPlan::Open(
+                                        fork_path.to_path_buf(),
+                                    );
+                            }
+                            None => {
+                                eprintln!("cannot fork session: the fork has no file");
+                                return Ok(());
+                            }
+                        },
+                        Err(error) => {
+                            eprintln!("cannot fork session: {error}");
+                            return Ok(());
+                        }
+                    }
                 }
                 // Upstream exits without starting the interactive TUI; the
                 // session file is untouched.
-                super::session_cwd::MissingCwdChoice::Cancel => return Ok(()),
+                super::session_cwd::MissingCwdResolution::Cancel => return Ok(()),
             }
         }
     }
@@ -10204,6 +10581,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // could sit out an idle sleep each. The label is what makes the startup
     // prompt behave exactly like a typed one.
     for message in initial_messages {
+        // Positional startup prompts are typed prompts as far as the echo
+        // reconciliation is concerned: they paint the bubble here and their
+        // persisted entry comes back as `entry_appended` exactly like an
+        // editor submit (see `App::pending_echoes`).
+        note_submitted_echo(&app.pending_echoes, message.as_str());
         entries.push(ChatEntry::User(message.clone()));
         worker.submit(message);
         if prompt_arms_working_label(
@@ -11704,6 +12086,19 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     let entry = render_custom_entry(&app, payload, is_message);
                     entries.push(entry);
                 }
+                WorkerEvent::ExtensionUsage(payload) => {
+                    // `pi.appendUsage`: fold the recorded usage into the
+                    // footer totals; nothing enters the transcript (upstream
+                    // only shows a notice for cache warming, which pir's
+                    // warmer emits on its own path).
+                    if let Some(usage) = payload
+                        .get("usage")
+                        .and_then(pir_core::agent::tool_execution::parse_usage_json)
+                    {
+                        app.usage_totals.add(&usage);
+                        dirty = true;
+                    }
+                }
                 WorkerEvent::AutocompleteItems { prefix, items } => {
                     apply_extension_completions(&app, &prefix, items);
                 }
@@ -11718,9 +12113,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // extension dispatcher thread. The dialog cell is consumed
                     // by `settle_dialog` (native request/reply correlation).
                     // The plugin host backs the raw-terminal-input dispatch
-                    // (`ctx.ui.onTerminalInput`, native + JS faces).
+                    // (`ctx.ui.onTerminalInput`, native + JS faces) and the
+                    // agent-view cycle's subagent run board.
                     if let Some(host) = plugins {
-                        terminal_input = TerminalInputRouter::with_host(host);
+                        terminal_input = TerminalInputRouter::with_host(Arc::clone(&host));
+                        app.plugin_host = Some(host);
                     }
                     let native_factories_present = renderers
                         .as_ref()
@@ -11766,6 +12163,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // The delivered texts enter the transcript now — upstream
                     // adds the user message on `message_start`, which pir's
                     // agent loop does not emit for injected prompts.
+                    //
+                    // No echo registration here: a steered/follow-up prompt is
+                    // queued as a `PromptMessage` with no persistence sink
+                    // (`agent_session::build::steer_message`), so it produces NO
+                    // `entry_appended` — registering it would leave a record
+                    // that a later prompt of the same text would wrongly claim.
                     for text in delivered_steering {
                         if let Some(text) =
                             collect_user_display_text(std::iter::once(text.as_str()))
@@ -11794,7 +12197,13 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                         // and a queue-delivered bubble both already carry the
                         // raw text, so the visible-projection check needs no
                         // renderer round-trip.
-                        let already_visible = user_message_already_rendered(&entries, &raw, &raw);
+                        //
+                        // The IDENTITY check runs first: it is the only one that
+                        // survives a notice row interleaved between the optimistic
+                        // bubble and this echo (see `App::pending_echoes`), which
+                        // is exactly how the typed input used to render twice.
+                        let already_visible = take_submitted_echo(&app.pending_echoes, &[&raw])
+                            || user_message_already_rendered(&entries, &raw, &raw);
                         let display = if already_visible {
                             None
                         } else {
@@ -11822,7 +12231,9 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             // A transformed typed prompt stores the display
                             // spelling; compare it before deciding this is a
                             // new message.
-                            if user_message_already_rendered(&entries, &raw, &display) {
+                            if take_submitted_echo(&app.pending_echoes, &[&raw, &display])
+                                || user_message_already_rendered(&entries, &raw, &display)
+                            {
                                 None
                             } else {
                                 Some(display)
@@ -13475,6 +13886,13 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             }
             ui_heartbeat.beat(UI_PHASE_RENDER);
             input_trace.frames += 1;
+            // A live subagent view must follow the focused run's streaming
+            // transcript: rebuild the arm once per frame while it is on
+            // screen (a parent-side install path would never see the child's
+            // messages, which live on the plugin's activity board).
+            if !matches!(app.agent_view, super::app::AgentView::Main) {
+                app.sync_agent_view();
+            }
             // PIR-TUI-027: keep the renderer's `3J` gate in step with the window
             // actually installed for THIS frame. The sync paths above set it on
             // install; this per-frame assignment also covers frames where the
@@ -14603,6 +15021,8 @@ fn handle_key(
         Some(Action::ModelCycle { forward: false })
     } else if kb.matches(TuiAction::ToolExpand, key) {
         Some(Action::ToolExpand)
+    } else if kb.matches(TuiAction::AgentViewCycle, key) {
+        Some(Action::AgentViewCycle)
     } else if kb.matches_app_id("app.clipboard.pasteImage", key)
         || kb.matches(TuiAction::Paste, key)
     {
@@ -16123,8 +16543,31 @@ fn handle_import_confirm_key(
                 // `renderInitialMessages`).
                 app.program_status_session_reset();
                 reset_session_transcript(app, entries);
+                // Upstream `importFromJsonl` copies the file into the session
+                // dir FIRST and only then checks the cwd of the COPY; a missing
+                // cwd there offers the same continue/fork/cancel prompt, and a
+                // refusal drops the copy so nothing stray is left behind.
+                let cwd = current_cwd_text();
+                let import_path = match resolve_missing_session_cwd(
+                    app,
+                    entries,
+                    &path,
+                    &app.session_dir.clone(),
+                    &cwd,
+                ) {
+                    CwdRecovery::Attach {
+                        path: recovered, ..
+                    } => recovered,
+                    CwdRecovery::Cancelled => {
+                        entries.push(ChatEntry::Notice {
+                            kind: super::app::NoticeKind::Status,
+                            text: "Import cancelled".to_string(),
+                        });
+                        return;
+                    }
+                };
                 let switch_epoch = app.session_switch.begin();
-                let sent = worker.import_session(path, switch_epoch);
+                let sent = worker.import_session(import_path, switch_epoch);
                 arm_session_switch(app, sent, switch_epoch);
             }
         }
@@ -19689,6 +20132,14 @@ fn run_action(
             false
         }
         Action::Interrupt => {
+            // Esc in a subagent view returns to the main agent first: the key
+            // must not abort the run the user is only looking at (that stays
+            // `/subagents` → x).
+            if !matches!(app.agent_view, super::app::AgentView::Main) {
+                app.agent_view = super::app::AgentView::Main;
+                app.sync_agent_view();
+                return false;
+            }
             // Esc during a `/tree` branch summarization cancels the
             // summarization (upstream `defaultEditor.onEscape = () =>
             // session.abortBranchSummary()`, interactive-mode.ts:5653-5655):
@@ -19914,6 +20365,14 @@ fn run_action(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .bump_render_epoch();
             app.chat_revision.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        Action::AgentViewCycle => {
+            // Cycle the transcript area between the main agent and the
+            // subagent runs the activity board currently holds.
+            let run_ids = app.agent_run_ids();
+            app.agent_view = super::app::next_agent_view(app.agent_view, &run_ids);
+            app.sync_agent_view();
             false
         }
     }
@@ -21833,33 +22292,96 @@ fn switch_to_session_path(
 /// cwd exists; `Ok(Some(cwd))` = continue with this override; `Err(())` = the
 /// user cancelled (the status notice is already pushed and the outgoing
 /// session stays live).
-fn resolve_session_cwd_override(
+/// What a missing-cwd prompt resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CwdRecovery {
+    /// Attach this path, with this cwd override (`None` = the stored cwd
+    /// exists or the fork already carries the current one).
+    Attach {
+        path: String,
+        cwd_override: Option<String>,
+    },
+    /// The user cancelled: the outgoing session stays live.
+    Cancelled,
+}
+
+/// Resolve a session's missing stored cwd into an attach target.
+///
+/// Upstream (`main.ts` startup flow and `handleResumeSession`'s
+/// `MissingSessionCwdError` catch) offers three choices: continue in the
+/// current cwd (`cwdOverride`, asks again next time), fork into it (a NEW
+/// session id, the original kept, no prompt on the next resume), or cancel.
+fn resolve_missing_session_cwd(
     app: &mut App,
     entries: &mut Vec<ChatEntry>,
     path: &str,
-) -> Result<Option<String>, ()> {
+    session_dir_source: &SessionDirSource,
+    cwd: &str,
+) -> CwdRecovery {
     let Some(issue) = super::session_cwd::detect_missing_session_cwd(std::path::Path::new(path))
     else {
-        return Ok(None);
+        // The stored cwd still exists: attach as-is.
+        return CwdRecovery::Attach {
+            path: path.to_string(),
+            cwd_override: None,
+        };
     };
-    let cwd_text = current_cwd_text();
+    let cwd_text = cwd.to_string();
     let _vt_picker = crate::stdin_buffer::suspend_windows_vt_input_for_picker();
     let choice = super::session_cwd::prompt_missing_session_cwd(&issue, &cwd_text);
     drop(_vt_picker);
-    match choice {
-        super::session_cwd::MissingCwdChoice::Continue => {
-            // The prompt owned the alternate screen: restore the TUI surface
-            // before the switch notices repaint.
-            restore_tui_surface_after_prompt(app);
-            Ok(Some(cwd_text))
+    let resolution = super::session_cwd::missing_cwd_resolution(choice, &cwd_text);
+    // The prompt owned the alternate screen: restore the TUI surface before
+    // the switch notices repaint.
+    restore_tui_surface_after_prompt(app);
+    match resolution {
+        super::session_cwd::MissingCwdResolution::ContinueIn { cwd } => CwdRecovery::Attach {
+            path: path.to_string(),
+            cwd_override: Some(cwd),
+        },
+        super::session_cwd::MissingCwdResolution::ForkInto { cwd } => {
+            // An explicit `--session-dir` is a real custom store and stays
+            // pinned; the default layout follows the FORK's cwd, not the
+            // source's (upstream passes `getCustomSessionDir()`, undefined for
+            // a default store).
+            let session_dir = match session_dir_source {
+                SessionDirSource::Pinned(dir) => Some(std::path::Path::new(dir)),
+                SessionDirSource::AgentDirDefault => None,
+            };
+            match super::session_cwd::fork_missing_session_into(
+                std::path::Path::new(path),
+                &cwd,
+                session_dir,
+            ) {
+                Ok(fork) => match fork.session_file() {
+                    Some(fork_path) => CwdRecovery::Attach {
+                        path: fork_path.to_string_lossy().into_owned(),
+                        // The fork's header already stores the current cwd.
+                        cwd_override: None,
+                    },
+                    None => {
+                        entries.push(ChatEntry::Notice {
+                            kind: super::app::NoticeKind::Error,
+                            text: "cannot fork session: the fork has no file".to_string(),
+                        });
+                        CwdRecovery::Cancelled
+                    }
+                },
+                Err(error) => {
+                    entries.push(ChatEntry::Notice {
+                        kind: super::app::NoticeKind::Error,
+                        text: format!("cannot fork session: {error}"),
+                    });
+                    CwdRecovery::Cancelled
+                }
+            }
         }
-        super::session_cwd::MissingCwdChoice::Cancel => {
-            restore_tui_surface_after_prompt(app);
+        super::session_cwd::MissingCwdResolution::Cancel => {
             entries.push(ChatEntry::Notice {
                 kind: super::app::NoticeKind::Status,
                 text: "Resume cancelled".to_string(),
             });
-            Err(())
+            CwdRecovery::Cancelled
         }
     }
 }
@@ -21881,11 +22403,27 @@ fn attach_session_path(
     worker: &WorkerHandle,
     path: &str,
 ) {
-    let cwd_override = match resolve_session_cwd_override(app, entries, path) {
-        Ok(cwd_override) => cwd_override,
-        Err(()) => return,
-    };
-    attach_session_path_with_override(app, worker, path, cwd_override);
+    let session_dir = app.session_dir.clone();
+    attach_session_path_with(app, entries, worker, path, &session_dir);
+}
+
+/// [`attach_session_path`] with an explicit session-dir source (the startup
+/// hop already resolved one and has not built [`App`] yet).
+fn attach_session_path_with(
+    app: &mut App,
+    entries: &mut Vec<ChatEntry>,
+    worker: &WorkerHandle,
+    path: &str,
+    session_dir_source: &SessionDirSource,
+) {
+    let cwd = current_cwd_text();
+    match resolve_missing_session_cwd(app, entries, path, session_dir_source, &cwd) {
+        CwdRecovery::Attach {
+            path: attach_path,
+            cwd_override,
+        } => attach_session_path_with_override(app, worker, &attach_path, cwd_override),
+        CwdRecovery::Cancelled => {}
+    }
 }
 
 /// [`attach_session_path`] once the cwd recovery (if any) was resolved. Used
@@ -22172,16 +22710,27 @@ fn close_active_session_tab(app: &mut App, entries: &mut Vec<ChatEntry>, worker:
         return;
     };
     // Resolve the survivor's cwd BEFORE the close mutates the tab model: a
-    // cancelled Continue/Cancel prompt must leave the outgoing tab in place.
-    let preview_override = {
+    // cancelled Continue/Fork/Cancel prompt must leave the outgoing tab in
+    // place. A `fork` resolution returns the NEW file, which the attach then
+    // opens instead of the survivor.
+    let cwd = current_cwd_text();
+    let recovery = {
         let mut preview_tabs = app.tabs.clone();
         let mut preview_active = app.active_path.clone();
         let preview_next = super::app::close_tab(&mut preview_tabs, &mut preview_active, &active);
         match &preview_next {
-            Some(path) => match resolve_session_cwd_override(app, entries, path) {
-                Ok(cwd_override) => Some(cwd_override),
-                Err(()) => return,
-            },
+            Some(path) => {
+                match resolve_missing_session_cwd(
+                    app,
+                    entries,
+                    path,
+                    &app.session_dir.clone(),
+                    &cwd,
+                ) {
+                    CwdRecovery::Attach { path, cwd_override } => Some((path, cwd_override)),
+                    CwdRecovery::Cancelled => return,
+                }
+            }
             None => None,
         }
     };
@@ -22189,14 +22738,15 @@ fn close_active_session_tab(app: &mut App, entries: &mut Vec<ChatEntry>, worker:
     // Session switch: the tab indicator and (for a factory footer) the
     // extension-visible snapshot both move.
     app.refresh_footer_caches();
-    match next {
+    match (next, recovery) {
         // The closed tab's draft dies with it; the survivor's stored draft is
         // restored by `SessionAttached`, so this attach must NOT save the
-        // (empty) editor into it. The cwd recovery was already resolved above.
-        Some(path) => {
-            attach_session_path_with_override(app, worker, &path, preview_override.unwrap_or(None))
+        // (empty) editor into it.
+        (Some(_), Some((path, cwd_override))) => {
+            attach_session_path_with_override(app, worker, &path, cwd_override)
         }
-        None => start_new_session_tab(app, entries, worker),
+        (Some(path), None) => attach_session_path_with_override(app, worker, &path, None),
+        (None, _) => start_new_session_tab(app, entries, worker),
     }
 }
 
@@ -22504,13 +23054,19 @@ fn submit_prompt(
             // COMPACT-INPUT §5: the session would reject a direct prompt
             // while its `SESSION_COMPACTING` claim is held. Queue it in the
             // worker command channel (FIFO) and tell the user it will run
-            // once the compaction completes.
+            // once the compaction completes. The queued run's echo still
+            // needs the identity registration or it would render the input
+            // a second time once the compaction releases.
+            note_submitted_echo(&app.pending_echoes, &display);
             entries.extend(compaction_queued_entries(display));
             worker.submit(to_model);
             return;
         }
         PromptRoute::Submit => {}
     }
+    // Register the bubble BEFORE the push so the echo can never be spent
+    // against a later submit; see `App::pending_echoes`.
+    note_submitted_echo(&app.pending_echoes, &display);
     entries.push(ChatEntry::User(display));
     worker.submit(to_model);
     if prompt_arms_working_label(
@@ -22910,6 +23466,7 @@ fn spawn_ext_dispatcher(
                                     pir_core::extensions::Notification::WorkingMessage(_)
                                     | pir_core::extensions::Notification::WorkingVisible(_)
                                     | pir_core::extensions::Notification::AppendEntry { .. }
+                                    | pir_core::extensions::Notification::AppendUsage { .. }
                                     | pir_core::extensions::Notification::Notify { .. } => true,
                                     // Only a DISPLAYED custom message maps to
                                     // a real event here; a hidden one belongs
@@ -22938,6 +23495,13 @@ fn spawn_ext_dispatcher(
                                             payload,
                                             is_message: false,
                                         }
+                                    }
+                                    // `pi.appendUsage`: no transcript entry
+                                    // (upstream renders only the cache-warming
+                                    // notice); the footer's totals pick the
+                                    // usage up from the persisted entry.
+                                    pir_core::extensions::Notification::AppendUsage { payload } => {
+                                        WorkerEvent::ExtensionUsage(payload)
                                     }
                                     pir_core::extensions::Notification::SendMessage { payload } => {
                                         // The predicate admits only
@@ -23908,6 +24472,12 @@ enum WorkerEvent {
         context_percent: Option<f64>,
         context_window: u64,
     },
+    /// `pi.appendUsage` drained from the extension queue: the footer's totals
+    /// count the recorded usage (upstream `_emit({type: "entry_appended"})`
+    /// for a usage entry requests a render, interactive-mode.ts:3825-3829).
+    /// The payload is the same `{kind, provider, model, usage, note}` the
+    /// session host persists, so the two faces never see different numbers.
+    ExtensionUsage(serde_json::Value),
     ToolUpdate {
         /// Provider tool-call id when the update pairs with a live pending
         /// block (upstream `pendingTools` lookup by `toolCallId`); `None` for
@@ -25263,7 +25833,11 @@ fn build_agent_session(
         &configured.settings,
         &pir_core::coding_agent::print::threshold_model_for(&provider_registry, &configured.model),
     );
-    let agent_session = pir_core::agent_session::AgentSession::new_arc(
+    // The TUI is the interactive host: `subagent` runs detached when the
+    // model leaves `background` out, so the main turn keeps going while the
+    // user watches the child in its own view (ctrl+shift+s).
+    let agent_session = pir_core::agent_session::AgentSession::
+        new_arc_with_plugins_and_host_in_and_prompt_discovery_and_subagent_background(
         pir_core::agent_session::AgentSessionConfig {
             provider_registry,
             // The worker's configured snapshot moves in: no second Model /
@@ -25295,6 +25869,11 @@ fn build_agent_session(
             tool_selection,
             phone_child: None,
         },
+        Vec::new(),
+        None,
+        None,
+        true,
+        true,
     );
     if let Some(scoped_models) = scoped_models {
         agent_session.set_scoped_models(scoped_models);
@@ -28780,6 +29359,12 @@ fn end_run_state(app: &App) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
+    // Every `entry_appended` echo is emitted from the run's preamble, i.e.
+    // before it settles, so anything still registered here belongs to a run
+    // that never appended its prompt (aborted before the first write). A
+    // leftover record would make a LATER, unrelated prompt of the same text
+    // look already-painted.
+    clear_submitted_echoes(&app.pending_echoes);
 }
 
 /// Safety-net re-read interval for the native plugin status publisher.
@@ -29086,6 +29671,76 @@ pub fn user_message_already_rendered(entries: &[ChatEntry], raw: &str, display: 
         }
     }
     false
+}
+
+/// Record a display spelling whose optimistic bubble was just painted, so the
+/// matching `entry_appended` echo can be recognised by IDENTITY.
+///
+/// [`user_message_already_rendered`] is a TEXT scan over the trailing run of
+/// `ChatEntry::User` rows, and it bails at the first other row. Anything the
+/// transcript appends between the optimistic bubble and the echo — a
+/// `session_start` handler's `ctx.ui.notify`, a retry countdown line, a
+/// compaction notice — therefore makes the scan answer `false` and the typed
+/// input renders a second time. This registry is the interleaving-proof half:
+/// the submit registers the exact spelling it painted, and the echo spends it.
+pub fn note_submitted_echo(
+    pending: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    display: &str,
+) {
+    if display.is_empty() {
+        return;
+    }
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(display.to_string());
+}
+
+/// Spend the registration for one `entry_appended` echo: `true` (and the
+/// record is dropped) when the echo is a prompt whose optimistic bubble this
+/// run already painted.
+///
+/// `spellings` are the candidate forms of the echo — the raw wire text and,
+/// when a markdown transformer ran, the capped display spelling — and a record
+/// matching any of them is this echo.
+///
+/// FIFO is the expected order, but scanning the WHOLE queue (rather than only
+/// the front) keeps one unreconciled record from stalling every later prompt
+/// until the run settles: a dropped echo (an append that failed, a message the
+/// host never persisted) would otherwise sit at the front and make each
+/// subsequent real echo look like a fresh message — the same duplicate the
+/// registry exists to prevent.
+///
+/// A miss does NOT clear anything: the caller tries the raw spelling before
+/// rendering and the display spelling after, and the first attempt may
+/// legitimately miss a record that only the transformed spelling matches.
+/// [`clear_submitted_echoes`] drops whatever a run never reconciled.
+pub fn take_submitted_echo(
+    pending: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    spellings: &[&str],
+) -> bool {
+    let mut pending = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(index) = pending
+        .iter()
+        .position(|record| spellings.contains(&record.as_str()))
+    else {
+        return false;
+    };
+    pending.remove(index);
+    true
+}
+
+/// Drop every unreconciled submit registration. Called when a run settles: all
+/// of a run's `entry_appended` echoes are emitted from its preamble, i.e.
+/// before `Idle`/`RunSettled`, so anything still registered belongs to a run
+/// that never appended its prompt.
+pub fn clear_submitted_echoes(pending: &std::sync::Mutex<std::collections::VecDeque<String>>) {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 /// The native-status publisher loop, shared by the worker task and tests.
@@ -30165,6 +30820,7 @@ async fn run_user_bash(
                 cancelled: true,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
             };
             session
                 .record_bash_result_at_generation(
@@ -30417,9 +31073,10 @@ async fn handle_session_command(
                         result.tokens_before,
                         result.retained_tail.len()
                     )));
-                    // `showCacheMissNotices`: the compaction billed notice
-                    // (upstream `addCompactionCostNotice`,
-                    // interactive-mode.ts:4110-4126) reads the persisted
+                    // `notices.compactionCosts` (v1.6.1; the legacy
+                    // `showCacheMissNotices` migrates into it): the compaction
+                    // billed notice (upstream `addCompactionCostNotice`,
+                    // interactive-mode.ts:4425-4437) reads the persisted
                     // summary usage.
                     let show_notices = {
                         let cwd_text = current_cwd_text();
@@ -30432,7 +31089,9 @@ async fn handle_session_command(
                             pir_core::config::trust::resolve_cwd_trust(cwd, &agent_dir),
                         )
                         .settings
-                        .show_cache_miss_notices
+                        .notices
+                        .unwrap_or_default()
+                        .compaction_costs
                         .unwrap_or(false)
                     };
                     if show_notices {

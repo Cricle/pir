@@ -3413,6 +3413,12 @@ pub fn inject_trace_headers(
     headers: Option<ProviderHeaders>,
     context: Option<&TraceContext>,
 ) -> Option<ProviderHeaders> {
+    // No collector is wired in this build, so a request leaves with no trace
+    // header. The early return is before every allocation, which is also the
+    // cheapest path.
+    if !cfg!(feature = "otel") {
+        return headers;
+    }
     let Some(context) = context.filter(|context| context.is_valid()) else {
         return headers;
     };

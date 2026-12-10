@@ -164,6 +164,7 @@ fn tool_context_with_mode(
     };
     let mut ctx = ToolContext::new(dir);
     ctx.session_env = Some(Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,

@@ -3,7 +3,7 @@
 # bin profiles must run.
 #
 # Rows (count is asserted below so this comment cannot drift):
-#   core   61 library rows: the boundary cases `docs/FEATURES.md` promises first
+#   core   63 library rows: the boundary cases `docs/FEATURES.md` promises first
 #          (bare minimal core, minimal + CLI, tui/extensions/...), then each
 #          non-provider feature alone — every selectable feature in Cargo.toml
 #          except `default`/`full` has its own row (including the seven
@@ -108,6 +108,8 @@ CONFIGS=(
   "client|--features client"
   "subagent|--features subagent"
   "mode|--features mode"
+  "foreman|--features foreman"
+  "plan|--features plan"
   "tool-repair|--features tool-repair"
   "tool-search|--features tool-search"
   "todo|--features todo"
@@ -200,7 +202,7 @@ SMOKE_CONFIGS=(
 # a row added without updating the header (or a stale header) fails the gate
 # before it spends any time compiling. The consumer count is asserted in the
 # consumer phase below (its glob is only known there).
-EXPECTED_LIB_ROWS=61
+EXPECTED_LIB_ROWS=63
 EXPECTED_BIN_ROWS=18
 EXPECTED_CONSUMER_ROWS=2
 EXPECTED_SMOKE_ROWS=8

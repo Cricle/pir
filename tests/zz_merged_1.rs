@@ -72,6 +72,8 @@ mod mcp_strict;
 mod message_serde_fix;
 #[path = "mode_builtin.rs"]
 mod mode_builtin;
+#[path = "mode_registry.rs"]
+mod mode_registry;
 #[path = "native_workload_parity.rs"]
 mod native_workload_parity;
 #[path = "net_shims.rs"]

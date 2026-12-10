@@ -16,6 +16,69 @@ enum CommandWaitError {
     TimedOut(Duration),
 }
 
+/// Marks one dispatch epoch ABANDONED when dropped before it is disarmed.
+///
+/// A caller-side deadline may be enforced outside [`ExtensionHandle::emit`]
+/// (an outer `tokio::time::timeout`, a `select!`, host teardown). The future
+/// is then dropped instead of reaching the function's own timeout arm, so the
+/// marker has to be installed by `Drop`: without it the actor would keep
+/// running the wedged JS handler with a live epoch and apply its `pi.*` /
+/// `ctx.ui.*` side effects to a later run.
+struct AbandonOnDrop<'a> {
+    abandoned: &'a StdMutex<std::collections::BTreeSet<u64>>,
+    preempt_background_at_ms: &'a std::sync::atomic::AtomicU64,
+    epoch: u64,
+    armed: bool,
+}
+
+impl<'a> AbandonOnDrop<'a> {
+    fn new(
+        abandoned: &'a StdMutex<std::collections::BTreeSet<u64>>,
+        preempt_background_at_ms: &'a std::sync::atomic::AtomicU64,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            abandoned,
+            preempt_background_at_ms,
+            epoch,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut abandoned = self
+            .abandoned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Bounded: an abandoned epoch is normally cleared by the handler's
+        // own `exitDispatch`; a handler torn down by an interrupt may never
+        // settle, so cap the set (oldest evicted — its notifications are
+        // already lost with it).
+        const MAX_ABANDONED: usize = 256;
+        if abandoned.len() >= MAX_ABANDONED {
+            abandoned.pop_first();
+        }
+        abandoned.insert(self.epoch);
+        self.preempt_background_at_ms.store(
+            crate::extensions::runtime::monotonic_millis(),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 impl ExtensionHandle {
     /// Create a runtime on a dedicated actor thread and return its handle.
     ///
@@ -338,7 +401,21 @@ impl ExtensionHandle {
                 reply: reply_tx,
             });
             sent = true;
-            reply_rx.await.map_err(|_| CommandWaitError::ReplyDropped)
+            // External cancellation (an outer `tokio::time::timeout`, a
+            // `select!` drop, host teardown) unwinds this future straight past
+            // the `Err(_)` arm below, so the ABANDONED marker is installed by
+            // a drop guard: once the command is in the mailbox, a caller that
+            // stops waiting must still make the actor drop the dispatch's late
+            // side effects.
+            let mut guard = AbandonOnDrop::new(
+                &self.abandoned_dispatch_epochs,
+                &self.preempt_background_at_ms,
+                epoch,
+            );
+            guard.arm();
+            let reply = reply_rx.await.map_err(|_| CommandWaitError::ReplyDropped);
+            guard.disarm();
+            reply
         })
         .await;
         match result {
@@ -591,7 +668,17 @@ impl ExtensionHandle {
                 reply: reply_tx,
             });
             sent = true;
-            reply_rx.await.map_err(|_| CommandWaitError::ReplyDropped)
+            // Same external-cancellation guard as `emit`: the command is in
+            // the mailbox, so a dropped caller must still abandon the epoch.
+            let mut guard = AbandonOnDrop::new(
+                &self.abandoned_dispatch_epochs,
+                &self.preempt_background_at_ms,
+                epoch,
+            );
+            guard.arm();
+            let reply = reply_rx.await.map_err(|_| CommandWaitError::ReplyDropped);
+            guard.disarm();
+            reply
         })
         .await;
         match result {
@@ -875,6 +962,34 @@ impl ExtensionHandle {
         reply_rx
             .await
             .map_err(|_| anyhow::anyhow!("extension actor dropped the withSession callback reply"))?
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// [`Self::call_session_callback`] for `ctx.newSession({setup})` (upstream
+    /// `agent-session-runtime.ts:273-279`): the callback receives the
+    /// replacement session's manager and runs before the `withSession` one.
+    pub async fn call_session_setup(&self, token: u64) -> anyhow::Result<()> {
+        let Some(tx) = self.tx.clone() else {
+            return Err(anyhow::anyhow!(
+                "no extension runtime is attached; the setup callback cannot run"
+            ));
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.command_queued();
+        if let Err(error) = tx
+            .send(Command::CallSessionSetup {
+                token,
+                reply: reply_tx,
+            })
+            .await
+        {
+            self.command_cancelled();
+            let _ = error;
+            return Err(anyhow::anyhow!("extension actor is not running"));
+        }
+        reply_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("extension actor dropped the setup callback reply"))?
             .map_err(anyhow::Error::msg)
     }
 

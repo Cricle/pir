@@ -227,6 +227,15 @@ fn take_session(handle: u64) -> Option<SessionHandle> {
 /// recurse one serializer frame per entry (a ~1400-entry session overran a
 /// 2 MiB thread), so the forest is written by
 /// [`crate::session_manager::TreeNode::forest_to_json_iterative`] directly.
+/// Test seam: the `pirSession*` snapshot builder (private because only the
+/// host op calls it). The snapshot's `customSessionDir` /
+/// `usesDefaultSessionDir` fields are asserted directly by
+/// `tests/session_manager_ext.rs`.
+#[doc(hidden)]
+pub fn session_snapshot_json_text_for_tests(session: &SessionManager) -> String {
+    session_snapshot_json_text(session)
+}
+
 fn session_snapshot_json_text(session: &SessionManager) -> String {
     // Borrowed views: `entries()`/`branch_entries()` deep-clone every
     // entry (messages, tool results included) just to serialize them. The
@@ -269,6 +278,23 @@ fn session_snapshot_json_text(session: &SessionManager) -> String {
         &mut first,
         "sessionDir",
         &session.session_dir().to_string_lossy(),
+    );
+    // v1.8.0: the custom-vs-default split, so a script can tell which storage
+    // policy the manager follows (upstream `getCustomSessionDir()` /
+    // `usesDefaultSessionDir()`).
+    json_depth::push_field(
+        &mut out,
+        &mut first,
+        "customSessionDir",
+        &session
+            .get_custom_session_dir()
+            .map(|dir| dir.to_string_lossy().into_owned()),
+    );
+    json_depth::push_field(
+        &mut out,
+        &mut first,
+        "usesDefaultSessionDir",
+        &session.uses_default_session_dir(),
     );
     json_depth::push_field(&mut out, &mut first, "cwd", &session.cwd());
     json_depth::push_field(&mut out, &mut first, "leafId", &session.leaf_id());

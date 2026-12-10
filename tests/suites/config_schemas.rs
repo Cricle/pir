@@ -49,7 +49,9 @@ fn schemas_use_draft_2020_12_and_stable_ids() {
             id.contains("settings")
                 || id.contains("models")
                 || id.contains("keybindings")
-                || id.contains("theme"),
+                || id.contains("theme")
+                || id.contains("mcp"),
+            "$id {id} must name a committed schema"
         );
     }
 }
@@ -143,6 +145,7 @@ fn settings_schema_describes_the_full_upstream_surface() {
         "showHardwareCursor",
         "markdown",
         "warnings",
+        "notices",
         "codemode",
         "extensionLimits",
         "sessionDir",

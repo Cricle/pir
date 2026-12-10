@@ -49,6 +49,154 @@ removed from `full`.
 - `feat(tui)`: 61 settings rows fold behind one keypress (C3), so `/config`
   starts on a category list instead of a 61-row scroll.
 
+### Subagents run in the background, and both agents can talk
+
+A subagent call no longer blocks the parent's turn, and the two agents have a
+channel of their own.
+
+- **Behaviour change**: `subagent` defaults to `background: true` in the
+  interactive TUI host — the call returns a placeholder immediately and the
+  real result arrives as a follow-up message when the run settles. A host that
+  cannot detach (print, a borrowed-hook host) still runs the child in the
+  foreground rather than failing; an explicit `"background": false` keeps the
+  in-turn wait anywhere.
+- `feat(tui)`: the parent transcript shows a subagent run as a summary row
+  (agent · state · elapsed · turns) plus a pointer, instead of inlining the
+  child transcript; `ctrl+o` still expands the full body.
+- `feat(tui)`: `ctrl+shift+s` switches the transcript area to one subagent's
+  full conversation and cycles `main → run 1 → run 2 → main`; `Esc` returns to
+  the main agent without aborting the run.
+- `feat(subagent)`: `send_to_agent` lets the parent steer a running child, and
+  the child's `send_to_parent` reports back mid-run. Both queue on the
+  receiver's own session (`steer` lands before its next model request,
+  `followUp` once it would otherwise stop); the exchange is recorded on the run
+  board and rendered as its own thread in the subagent view, so a coordination
+  message is visibly not a model turn.
+- `feat(tui)`: `/subagents` and `ctrl+shift+a` stay the run list and now point
+  at the full view instead of repeating an 8 KB output preview.
+
+### Foreman has a surface of its own
+
+Foreman is a different regime — worktree isolation, a reviewer gate, an
+approval queue that can block a run — and the TUI showed it only as three
+abbreviations on the generic status line. It now has a dedicated surface.
+
+- `feat(tui)`: while foreman or plan mode is active, a band under the editor
+  speaks the dock's language: `Foreman · delegating · review pending ·
+  /approvals · ctrl+shift+m`. It names what the mode is *doing* rather than
+  repeating the footer's `MODE:`/`PHASE:` cells, and it names `/approvals`
+  rather than a count because the footer's `APPROVALS:` cell already carries
+  the number. A setting appears only when it is non-default, so a default
+  session's row is just the mode, its activity and the key. Built in priority
+  order, so a narrow terminal drops the details before the mode. Normal
+  sessions grow no row. In plan mode the row adds `1/2 steps`, and
+  `awaiting approval` only while a decision is still queued; it points at
+  `ctrl+shift+n`, the plan panel.
+- `feat(tui)`: `ctrl+shift+m` (or `/foreman panel`) opens a full-screen panel
+  ordered by what a user opens it for — `Now:` with the lane, worker round and
+  checks, then the plan, then the approval queue, and `Settings:` last.
+  `Esc` closes it; a UI-less host is pointed at `/foreman status`.
+- `fix(tui)`: the pending-approval count had three homes (a static badge row,
+  the footer cell, and the band's `N pending`). The badge is gone and the band
+  names the action instead; one number, one row.
+- `fix(mode)`: the band advertised `ctrl+shift+m` in plan mode, which opens the
+  foreman panel — the wrong surface. The hint now follows the active mode.
+- `fix(mode)`: a plan's acceptance commands and the declared checks were
+  counted twice (`verification=1` beside `checks=1`). They are one segment,
+  because a plan's commands *are* the checks.
+- `fix(mode)`: the plan panel and `/plan status` claimed `awaiting approval`
+  whenever the sidecar had no approval id, and claimed `approval <id>` whenever
+  it had one. Neither is a decision: the id is written at *submission*, before
+  anyone decides, and a **denial** only clears the in-memory submission — so a
+  rejected plan was reported as `approval <id>`, indistinguishable from an
+  approved one. Both surfaces now read the verdict from the journal and say
+  `approved <id>` / `denied <id>`, or `not decided (<id>)` when the journal has
+  no record, through one shared phrase helper the band uses too.
+- `fix(mode)`: the plan band suppressed `/approvals` whenever any plan record
+  was queued, so with a plan *and* a worker waiting the row named only the plan
+  decision and hid the worker's. It suppresses only when every queued decision
+  is the one `awaiting approval` already named.
+- `fix(mode)`: a finished foreman turn drops the phase to `idle`, and the panel
+  gated its lane/worker/checks rows on the phase sentence, so it hid
+  configuration the band still printed — and left two consecutive blank rows
+  when there was no plan. Those rows describe the mode's setup, not the phase,
+  so they always render now.
+- `fix(mode)`: the reviewer gate's text fallback read a first line starting
+  with `PASS` as a pass, then rejected it if the line contained `FAIL` anywhere
+  — so `PASS: all criteria met; no failures found` was a *reversal* (the `FAIL`
+  inside `failures`). The reversal markers are matched as words now; `PASS
+  criteria not met` and a same-line `verdict FAIL` are still failures.
+- `fix(mode)`: the band said the verdict twice once the gate passed (`Foreman ·
+  verified · review passed`); the activity segment already *is* the verdict, so
+  the separate `review passed` only appears while the phase says something
+  else.
+- `fix(mode)`: a foreman↔plan switch keeps the same initial `PLANNING` phase,
+  so the phase-change check alone left the old mode label on screen; the mode
+  change now repaints too. A journal restore publishes once at the end instead
+  of rendering the band from half-restored state.
+- `fix(mode)`: the reviewer gate could not see a verdict once `subagent`
+  started running in the background, so a run whose reviewer passed still
+  settled `UNVERIFIED`. The gate looked for the call's `toolCallId` in
+  `llmMessages`, where only the synchronous "running in the background" shell
+  lives; the real result arrives as a `backgroundToolResult` custom message,
+  whose agent results sit one `details` level deeper still
+  (`details.details.results`). The projection also renders a `custom_message`
+  as plain user text, dropping `details`, so the structured form is only
+  reachable through `contextEntries[].sourceEntry`. Both places are searched
+  now, and the same fix restores the worker-failure check, which had silently
+  gone quiet for the same reason.
+- `fix(mode)`: the reviewer gate's structured-verdict parser scanned the whole
+  message for `{…}`, so a reviewer whose first line said `FAIL` and whose later
+  prose quoted the format example (`{"verdict":"PASS",…}`) — or an embedded CI
+  result keyed `result`/`status` — was read as a pass. Only the first verdict
+  line is parsed now, and only its `verdict` key.
+- `fix(mode)`: a background worker's failure was invisible. The synchronous
+  shell is always a successful result, so the entry-level `isError` check never
+  fired; the notice's own `details.status` is the flag that carries it.
+  Separately, `subagent`'s parameter and trust refusals answer `ok` with an
+  **empty** child list, which read as a worker that ran fine — a later reviewer
+  PASS then certified work nobody did. A present-but-empty result counts as
+  failed now, and it is kept distinct from a missing one.
+- `fix(mode)`: a projected `contextEntries` element wraps its entry as
+  `{sourceEntry, messages}`, with the tool name and call id one level deeper at
+  `sourceEntry.message.*`; the gate only read the `details` shapes, so such an
+  entry never matched.
+
+### Modes are plugins now: `foreman` and `plan` split apart
+
+`plan` and `foreman` used to be two branches of one builtin whose mode set was
+a closed engine enum. They are three builtins now, and a mode is something a
+plugin can define.
+
+- `feat(plugins)`: `builtin:mode` is the mode **host** — the active mode, the
+  approval queue, the journal, the execution contract, the `MODE:`/`PHASE:`
+  status cells, the band and the panel. It defines no mode itself.
+- `feat(plugins)`: `builtin:foreman` and `builtin:plan` are ordinary plugins
+  that each register a `ModeDefinition` (`plugins/mode_registry.rs`: label,
+  read-only allowlist, prompt section, initial phase, subagent policy). Any
+  native plugin can do the same with `ctx.register_mode(…)`, and `/mode <label>`
+  enters it — `tests/mode_registry.rs` drives a plugin-defined `audit` mode to
+  prove the engine names no mode.
+- `feat(plan)`: the native plan mode **replaces the third-party `pi-plan`**
+  package and is preferred over it (`NATIVE_PRECEDENCE`), so the two `/plan`
+  commands no longer coexist. `pi-plan`'s `[DONE:n]` markers are not
+  understood.
+- `feat(plan)`: a submitted plan is written next to the transcript as
+  `<session>.plan.json` (plan text, acceptance commands, an ordered `tasks`
+  checklist, the approval id). `submit_plan` now requires `tasks` (its dead
+  `questions` field is gone), the checklist rides into the execution contract,
+  and a resume keeps it. A plan from before `tasks` existed still loads.
+- `feat(tui)`: plan mode has its own full-screen panel on `ctrl+shift+n`
+  (`/plan panel`), reading the sidecar every frame, and the band gains
+  `plan=1/2 verification=2 approval=plan-3` segments. `/plan status` and
+  `/plan clear` manage it without a UI.
+- `feat`: `foreman` and `plan` are their own cargo features (`mode` implies
+  both). Loading only one leaves the other's label reporting an unknown mode,
+  and a host without `builtin:plan` has no `submit_plan` tool at all.
+- `feat(otel)`: `otel` is a cargo feature and **off by default**. Without it no
+  W3C `traceparent` is injected on outbound requests; inbound parsing, spans and
+  metrics stay compiled. Enable with `--features otel`.
+
 ### Correctness and cross-platform
 
 - `fix(node)`: the Windows `err.errno` table carried seven wrong libuv
@@ -60,6 +208,14 @@ removed from `full`.
   inline `#[test]` modules left `src/`.
 - `fix(retention)`: a symlink is no longer counted as a session file.
 - `fix(cli)`: `preprocess_args` builds without the `cli` feature.
+- `fix(shell)`: a truncated result whose full-output file could not be written
+  now says why. `BashResult.fullOutputError` (upstream v1.6.1) rides the
+  result's `structuredContent.full_output_error`, the plain `details`
+  `fullOutputError`, the persisted `bashExecution` entry, the model-facing
+  footer (`[Output truncated. Could not save the full output: <reason>]`, else
+  the bare `[Output truncated]`), and the TUI warning line. The failure reason
+  is the real OS error, so an unwritable temp directory is diagnosable instead
+  of a silent loss.
 
 ### Refactors (no behaviour change unless stated)
 
@@ -94,6 +250,78 @@ is now in `docs/sdk.md`:
 | `pir-minimal` (zero features) | 18.62 MiB | 17.79 MiB |
 | slim TUI without `image-protocol` | 43.22 MiB | 42.12 MiB |
 | `pir` (`full`) | 92.58 MiB | 92.58 MiB |
+
+### Upstream sync (pi v1.8.0)
+
+The port's upstream baseline moved from v1.5.2 to v1.8.0. The audit is
+[`docs/upstream-drift-status-v1.8.md`](docs/upstream-drift-status-v1.8.md);
+this list is the behavior a user can observe:
+
+- `feat(mcp)`: `mcp.json` gained `protocol` (`auto` | `2026-07-28`). `auto`
+  runs the `initialize` handshake first and retries with `server/discover`
+  only when the server *answers* with a stateless rejection
+  (`-32020`/`-32021`/`-32022`); a stdio child is restarted once on that
+  rejection, never after a timeout. Regression suite: `mcp_integration`,
+  `mcp_strict`. `schemas/mcp.schema.json` is generated and committed.
+
+- `feat(auth)`: `pir auth login <provider>` accepts `--api-key` (store a key
+  instead of a browser sign-in) and `--no-browser` (skip the browser method;
+  the remaining methods are offered, or chosen when only one is left). The
+  combination is refused, and a successful sign-in refreshes that provider's
+  catalog and, for Radius, upserts its MCP server.
+
+- `fix(shell)`: Git Bash on Windows uses the `env` command transport
+  (`PI_BASH_COMMAND`): a long command no longer overflows the Win32 command
+  line. `pir jobs start` carries the command in that variable instead of argv
+  on the same transport.
+
+- `fix(shell)`: a timed-out shell that had already exited now reports
+  `The shell exited with code N after S seconds, but background processes it
+  started kept writing output until the timeout.` — and a timeout that killed
+  a still-running shell reports only `Command timed out after N seconds`.
+
+- `fix(queue)`: a queued steer/follow-up image is normalized at *delivery*
+  with the model current at that moment (a mid-run `/model` switch applies),
+  honoring `images.autoResize`; resize hints — or the conversion failure — are
+  appended to the first text block, and an undecodable payload is dropped with
+  that hint, as upstream does.
+
+- `fix(plugin)`: the `provider_stream_event` dispatch budget is read per call
+  instead of cached once per process, so a budget override applies to every
+  stream rather than whichever one resolved it first.
+
+- `feat(catalog)`: the built-in catalog gained `gpt-6.2-astra`/`gpt-6.2-sol`
+  for openai, openai-codex, azure and github-copilot (43 providers,
+  1,775 entries), and OpenRouter's image models are labeled
+  `openrouter-chat-images` (the v1.8.0 rename); `POST /images`
+  (`openrouter-images`) is implemented for servers that reject the chat
+  surface.
+
+- `fix(runtime)`: a `pir js` script host evaluates the host prelude again.
+  Skipping it saved ~1 ms but removed the Node-compat timers
+  (`setTimeout`/`setInterval`/`setImmediate`) and `console` that a plain
+  script needs; extensions still never see a `pi` object because none is
+  loaded, not because the prelude is skipped.
+
+- `fix(test)`: the shim-manifest literals (`structureHash`, per-file hashes,
+  version) and the deflate/AOT blobs are regenerated after the catalog and
+  prelude changes, so the pins match the sources again.
+
+- `fix(ai)`: the retry classifier gained the provider-failure wording added
+  between v1.5.2 and v1.8.0: throttling prefixes, queue `admission ceiling`s,
+  Anthropic `api_error` events without a status, gateway `temporarily
+  unavailable`/partial-response text, Mistral and Gemini `finish_reason`
+  failures, empty/partial OpenRouter responses, `Connection closed.`, bare
+  Node socket codes (`ECONNRESET`, `EPIPE`, …) behind an identifier boundary,
+  and Cloudflare 525. These previously ended the turn with no retry.
+
+- `fix(ai)`: `request_too_large` only matches as a standalone code (not inside
+  a longer identifier), and OpenCode Go's `decoded body exceeds N bytes` now
+  classifies as request-size overflow.
+
+- `fix(ai)`: an OpenAI-compatible host is sent the `system` role by default;
+  only OpenAI's own API gets `developer`. Other hosts' chat templates (Groq's
+  Qwen, among others) reject `developer` with a 400.
 
 ## 0.3.3 (2026-11-27)
 

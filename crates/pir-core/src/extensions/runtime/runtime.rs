@@ -492,6 +492,21 @@ impl ExtensionRuntime {
         }
         let ctx = AsyncContext::full(&rt).await?;
 
+        // `js-jit`: offer the freshly built runtime to the tiered backend. This
+        // sits *before* the `async_with` boot block because that closure runs
+        // while the runtime lock is held, and the attach path locks the same
+        // runtime; calling it inside would deadlock. Every failure mode (feature
+        // off, ABI marked experimental on this target, backend rejected) leaves
+        // the interpreter running and the session usable.
+        //
+        // The handle is registered with the drive loop so backend work
+        // (compilation results, retirement) is pumped from the actor's idle
+        // drain; dangling it would leave compiled code unpublished.
+        #[cfg(feature = "js-jit")]
+        let (_jit_status, jit_handle) = super::jit::try_attach(&rt).await;
+        #[cfg(not(feature = "js-jit"))]
+        let _jit_status = super::jit::try_attach(&rt).await;
+
         // Host promise-rejection tracker: record reason texts of rejections
         // that reach the engine without a handler (a later handler-attach
         // event, `is_handled == true`, removes the entry). The `pir js`
@@ -538,6 +553,12 @@ impl ExtensionRuntime {
             .map_err(|e| rquickjs::Error::new_loading_message("pir-node-globals", e.to_string()))?;
             // The prelude is embedded deflated: inflate (once per process,
             // cached) only on the source fallback; the AOT path skips it.
+            //
+            // Every mode evaluates it: the prelude carries the Node-compat
+            // surface a script needs (`setTimeout` and friends, `console`), not
+            // only the `pi` extension API. `pir js` never sees a `pi` object
+            // because `makePi` runs per loaded extension and script mode loads
+            // none — not because the file is skipped.
             if std::env::var_os("PIR_EXT_SKIP_PRELUDE").is_none() {
                 eval_shim_precompiled(&ctx, HOST_PRELUDE.name(), || {
                     HOST_PRELUDE.source().to_owned()
@@ -667,6 +688,8 @@ impl ExtensionRuntime {
             next_deadline_token: std::sync::atomic::AtomicU64::new(0),
             interrupt_flag,
             unhandled_rejections,
+            #[cfg(feature = "js-jit")]
+            jit_handle,
         })
     }
 
@@ -881,6 +904,15 @@ impl ExtensionRuntime {
                 // script through the unhandled-rejection tracker, not through
                 // this drain.
                 let progressed = self.js_runtime.execute_pending_job().await.unwrap_or(true);
+                // `js-jit`: the backend compiles on its own thread and
+                // publishes compiled code through this pump. Doing it between
+                // job rounds means a compilation that finishes while the loop
+                // is busy still lands before quiescence, without ever blocking
+                // a script job on the compiler.
+                #[cfg(feature = "js-jit")]
+                if let Some(jit) = &self.jit_handle {
+                    jit.poll();
+                }
                 if !progressed {
                     break;
                 }
@@ -1003,15 +1035,23 @@ impl ExtensionRuntime {
             if let Some(source) = classified.or_else(|| std::fs::read_to_string(&ext.path).ok()) {
                 // ESM entries key the bytecode cache on their raw bytes, the
                 // same key the loader computes for relative imports; the
-                // transpile below is only the cache-miss path.
+                // transpile below is only the cache-miss path. A source too
+                // small to repay a blob transaction is left unkeyed, so it
+                // takes the plain compile path with no cache I/O (see the
+                // cache module's docs for the measurement).
                 let cache_key = matches!(
                     kind,
                     crate::extensions::loader::npm_resolve::ModuleKind::Esm
                 )
                 .then(|| {
-                    crate::extensions::bytecode_cache::enabled().then(|| {
-                        crate::extensions::bytecode_cache::key(&ext.module_name, source.as_bytes())
-                    })
+                    crate::extensions::bytecode_cache::enabled()
+                        .then(|| {
+                            crate::extensions::bytecode_cache::key(
+                                &ext.module_name,
+                                source.as_bytes(),
+                            )
+                        })
+                        .filter(|_| crate::extensions::bytecode_cache::worth_caching(source.len()))
                 })
                 .flatten();
                 let transpiled = match kind {
@@ -1360,7 +1400,7 @@ impl ExtensionRuntime {
 /// contains no awaits, so the with-future completes on the first poll; the
 /// timeout budget is a safety net against a contaminated runtime pinning
 /// process teardown (the exit event is best-effort, like Node's exit phase).
-fn block_on<F: std::future::Future>(future: F) -> Option<F::Output> {
+pub fn block_on<F: std::future::Future>(future: F) -> Option<F::Output> {
     use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
     struct ParkWaker(std::thread::Thread);

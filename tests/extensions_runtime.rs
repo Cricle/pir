@@ -1854,6 +1854,14 @@ export default function (pi: ExtensionAPI) {
     globalThis.__bytecode_cache_probe = helper(20);
   });
 }
+// Padding: the bytecode cache only stores sources at or above
+// `bytecode_cache::MIN_CACHE_SOURCE_BYTES`, because a blob is ~2x its source
+// and a tiny module is cheaper to recompile than to reload. This fixture must
+// be above the cutoff for the test to observe a stored blob at all.
+const padding = [
+{{PADDING}}
+];
+void padding;
 "#;
     let helper_src = r#"
 export function helper(value: number): number {
@@ -1861,14 +1869,28 @@ export function helper(value: number): number {
   for (let i = 0; i < 4; i++) parts.push(`p-${value + i}`);
   return value + parts.length;
 }
+{{PADDING}}
 "#;
+    let padding_entry: String = (0..40)
+        .map(|i| format!("  \"entry-{i}-0123456789abcdef0123456789abcdef\",\n"))
+        .collect();
+    let padding_helper: String = (0..40)
+        .map(|i| format!("// helper padding line {i} 0123456789abcdef\n"))
+        .collect();
+    let entry_src = entry_src.replace("{{PADDING}}", &padding_entry);
+    let helper_src = helper_src.replace("{{PADDING}}", &padding_helper);
     let dir = write_temp_fixture(
         "bytecode-cache",
-        &[("index.ts", entry_src), ("helper.ts", helper_src)],
+        &[("index.ts", &entry_src), ("helper.ts", &helper_src)],
     );
     let entry = dir.join("index.ts");
     let name = module_name_for(&entry);
     let key = bytecode_cache::key(&name, entry_src.as_bytes());
+    assert!(
+        bytecode_cache::worth_caching(entry_src.len()),
+        "fixture must be above the cache cutoff (len {})",
+        entry_src.len()
+    );
     // Cold start for this exact source revision.
     bytecode_cache::evict(&key);
 
@@ -1907,6 +1929,130 @@ export function helper(value: number): number {
     assert_eq!(probe, json!(24), "the module ran through helper.ts");
 
     bytecode_cache::evict(&key);
+}
+
+/// The install-time warm pass compiles the same modules the runtime would,
+/// keyed identically, so the first start after an install is a cache hit.
+///
+/// This is the property the whole pass exists for: warm → both the entry's own
+/// blob and the relative import's blob are present under the runtime's keys,
+/// → a fresh runtime loads them and still executes the imported helper.
+#[tokio::test(flavor = "current_thread")]
+async fn warm_compiles_the_entry_graph_under_the_runtime_keys() {
+    use pir::extensions::{bytecode_cache, loader::module_name_for, warm};
+
+    let entry_src = r#"
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { helper } from "./helper.ts";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", () => {
+    globalThis.__warm_probe = helper(30);
+  });
+}
+// Padding: the bytecode cache only stores sources at or above
+// `bytecode_cache::MIN_CACHE_SOURCE_BYTES` (a blob is ~2x its source, so a
+// tiny module is cheaper to recompile than to reload). The fixture must be
+// above that cutoff for this test to exercise the cache at all.
+const padding = [
+{{PADDING}}
+];
+void padding;
+"#;
+    let helper_src = r#"
+export function helper(value: number): number {
+  return value + 11;
+}
+{{PADDING}}
+"#;
+    // ~1.2 KiB each, comfortably above the cutoff and still trivial to compile.
+    let padding_entry: String = (0..40)
+        .map(|i| format!("  \"entry-{i}-0123456789abcdef0123456789abcdef\",\n"))
+        .collect();
+    let padding_helper: String = (0..40)
+        .map(|i| format!("// helper padding line {i} 0123456789abcdef\n"))
+        .collect();
+    let entry_src = entry_src.replace("{{PADDING}}", &padding_entry);
+    let helper_src = helper_src.replace("{{PADDING}}", &padding_helper);
+    let dir = write_temp_fixture(
+        "warm-graph",
+        &[("index.ts", &entry_src), ("helper.ts", &helper_src)],
+    );
+    let entry = dir.join("index.ts");
+    let entry_key = bytecode_cache::key(&module_name_for(&entry), entry_src.as_bytes());
+    let helper_path = dir.join("helper.ts");
+    let helper_key = bytecode_cache::key(&module_name_for(&helper_path), helper_src.as_bytes());
+    bytecode_cache::evict(&entry_key);
+    bytecode_cache::evict(&helper_key);
+
+    let stats = warm::warm_entries(&[entry.clone()]);
+    assert_eq!(stats.compiled, 2, "{stats:?}");
+    assert_eq!(stats.cached, 0, "{stats:?}");
+    assert_eq!(stats.failed, 0, "{stats:?}");
+    assert!(stats.visited() >= 2);
+    assert!(
+        bytecode_cache::get(&entry_key).is_some(),
+        "the entry blob is warmed"
+    );
+    assert!(
+        bytecode_cache::get(&helper_key).is_some(),
+        "the relative import reached from the entry is warmed"
+    );
+
+    // A second pass sees both blobs and does no work.
+    let again = warm::warm_entries(&[entry.clone()]);
+    assert_eq!((again.compiled, again.cached), (0, 2), "{again:?}");
+
+    // The warm pass compiled without executing: the helper's side effects
+    // would be observable in a module-scope assignment, and the factory
+    // (which registers a hook) never ran.
+    let runtime = ExtensionRuntime::new(test_config_at(&dir))
+        .await
+        .expect("runtime construction");
+    runtime.allow_root(dir.clone());
+    let outcome = runtime.load(&[entry]).await.expect("load");
+    assert_eq!(outcome.loaded.len(), 1, "{:?}", outcome.errors);
+    let mut payload = json!({ "reason": "startup" });
+    runtime
+        .emit("session_start", &mut payload)
+        .await
+        .expect("emit");
+    let probe: serde_json::Value = runtime
+        .eval_json("JSON.stringify(globalThis.__warm_probe)")
+        .await
+        .expect("eval");
+    assert_eq!(probe, json!(41), "the warmed module ran through helper.ts");
+
+    bytecode_cache::evict(&entry_key);
+    bytecode_cache::evict(&helper_key);
+}
+
+/// `PIR_EXT_WARM=0` disables the pass; the cache is left untouched.
+///
+/// The switch exists for an operator who wants installs to stay off the cache.
+/// It must short-circuit before any compile work, so nothing is written even
+/// for a resolvable entry.
+#[tokio::test(flavor = "current_thread")]
+async fn warm_respects_the_disable_switch() {
+    use pir::extensions::{bytecode_cache, loader::module_name_for, warm};
+
+    let entry_src = "export default function () {}\n";
+    let dir = write_temp_fixture("warm-disabled", &[("index.ts", entry_src)]);
+    let entry = dir.join("index.ts");
+    let key = bytecode_cache::key(&module_name_for(&entry), entry_src.as_bytes());
+    bytecode_cache::evict(&key);
+
+    // The switch is process-wide state; nextest gives this test its own
+    // process, and the pin restores the previous value on drop. Without that
+    // exclusivity the assertion would race a concurrent suite.
+    let Some(_env) = crate::common::skip_without_nextest("warm_respects_the_disable_switch")
+        .then(|| crate::common::ProcessEnvPin::isolate(&[], &[(warm::ENV_WARM, "0")]))
+    else {
+        return;
+    };
+    let stats = warm::warm_entries(&[entry]);
+    assert_eq!(stats.visited(), 0, "{stats:?}");
+    assert!(bytecode_cache::get(&key).is_none(), "nothing is written");
 }
 
 // ---------------------------------------------------------------------------

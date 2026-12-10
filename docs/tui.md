@@ -145,7 +145,20 @@ while open and never take a permanent frame row beyond their compact dock widget
 ## Session modes
 
 `/mode` switches the current session's working mode. It is user-triggered; the model cannot enter or leave a
-mode. The command is registered by the `mode` builtin (gated by the `subagent` feature).
+mode. The command is registered by the `mode` builtin — the mode *host*. The modes themselves are contributed
+by plugins: `builtin:foreman` and `builtin:plan` ship as builtins, and any native plugin can register its own
+with `ctx.register_mode(ModeDefinition::…)`, which `/mode <label>` then accepts. The host owns the active mode,
+the approval queue, the journal, the execution contract and the `MODE:`/`PHASE:` cells; a definition says only
+how the session behaves while its label is active (prompt section, read-only allowlist, initial phase).
+
+While a mode is active the host also paints a band under the editor, and that row speaks the dock's language
+rather than the footer's: `Foreman · delegating · review pending · /approvals · ctrl+shift+m` — surface name,
+what it is doing now, then the details. It does not repeat `MODE:`/`PHASE:` (the footer cells one row below)
+and names `/approvals` instead of a count (the footer's `APPROVALS:` carries the number). A setting appears only
+when it is not the default, so a default session's band is just the mode, its activity and the key. The
+full-screen panel lists the same state under `Now:` and puts `Settings:` last, because configuration is
+reference rather than activity. `ctrl+shift+m` opens the foreman panel, `ctrl+shift+n` the plan panel, and the
+band's hint follows the active mode.
 
 - **`/mode foreman`** — the main agent becomes a read-only foreman/router. It plans, delegates every workspace
   mutation or command to the existing `subagent` tool, inspects results with read-only tools, and must get an
@@ -168,6 +181,19 @@ mode. The command is registered by the `mode` builtin (gated by the `subagent` f
   contract (one-shot), while the pass id and call remain journalled for audit. Denying keeps plan mode and asks
   for a revision. The plan text and decision are journalled and survive resume. The status line shows
   `MODE: PLAN` until approval or an explicit mode switch.
+
+  Plan mode is `builtin:plan`, so it is also a worked example of a plugin-defined mode: one
+  `ModeDefinition` (read-only allowlist, `plan_mode` prompt section, `Planning` phase, read-only children,
+  `accepts_plans`) plus the tool. `submit_plan` additionally takes a required `tasks` array of
+  `{subject, status}` steps; the submission is written to `<session>.plan.json` next to the transcript, and an
+  approved plan's steps ride into the execution contract so a resume keeps the checklist. The plan has its own
+  full-screen panel on `ctrl+shift+n` (or `/plan panel`): `Plan · 1/2 steps · awaiting approval` (then `· approved
+  <id>` or `· denied <id>` — the verdict comes from the journal, because the sidecar records the id at
+  submission), the sidecar path on its own row, one `✓`/`○` row per step, and the acceptance commands,
+  re-read every frame. `/plan status` prints the same thing, `/plan clear` withdraws an undecided plan. While
+  plan mode is active the band adds `1/2 steps`, and `awaiting approval` only while a decision is still queued.
+  The checks segment reads `2 checks (plan)`: a plan's acceptance commands *are* the declared checks, so they
+  are one segment rather than two counts of the same commands.
 - **Reviewer gate** — after any non-reviewer `subagent` call, the `agent_before_settle` boundary checks the latest
   reviewer result. The preferred reviewer reply is a JSON object on its first line,
   `{"verdict":"PASS"|"FAIL","evidence":"..."}`; the built-in reviewer also reports
@@ -176,6 +202,10 @@ mode. The command is registered by the `mode` builtin (gated by the `subagent` f
   `FAIL`, an errored child, or no reviewer result injects a visible `FOREMAN GATE` message and continues the run.
   A new worker invalidates an earlier PASS. The gate nudges at most 3 times per worker generation; when the
   budget is exhausted the run may settle but the footer becomes `PHASE: UNVERIFIED` and a warning is posted.
+  A `subagent` call runs in the background by default, so the verdict is read from both shapes the result takes:
+  the synchronous `toolResult` (which only says "running in the background") and the later
+  `backgroundToolResult` custom message, whose agent results sit at `details.details.results` and whose structured
+  form survives the projection only in `contextEntries[].sourceEntry`.
 - **Phases** — while a mode is active the footer carries `PHASE: PLANNING|DELEGATING|REVIEW|REWORK|VERIFIED|
   UNVERIFIED`. This is advisory state, not a separate scheduler.
 - **Boundary composition** — `turn_end`/`agent_before_settle` results from multiple plugins compose (`continue`

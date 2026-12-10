@@ -358,6 +358,7 @@ fn env_at_depth(
     base.register(Arc::new(SubagentTool::default()));
     install_subagent_depth(&mut base, depth);
     Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,

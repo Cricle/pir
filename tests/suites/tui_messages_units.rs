@@ -82,6 +82,30 @@ fn strip_shell_footer_drops_duplicated_full_output_block() {
     assert_eq!(stripped, "line one\nline two");
 }
 
+/// Upstream `renderers/bash.ts:44-50` builds `footerMarker` from the path OR
+/// the failure reason: a footer that carries the reason (`Could not save the
+/// full output: …`) is the duplicate the warning line renders, so it strips
+/// the same way.
+#[test]
+fn strip_shell_footer_drops_duplicated_full_output_error_block() {
+    let footer = "
+
+[Showing lines 91-100 of 100. Could not save the full output: disk full]";
+    let output = format!(
+        "line one
+line two{footer}"
+    );
+    let details = serde_json::json!({
+        "truncation": { "truncated": true },
+        "fullOutputError": "disk full",
+    });
+    assert_eq!(
+        strip_shell_footer(&output, Some(&details)),
+        "line one
+line two"
+    );
+}
+
 #[test]
 fn strip_shell_footer_keeps_non_matching_or_non_truncated_footers() {
     let footer = "\n\n[Full output saved to /tmp/out.log. Truncated: showing 10 of 100 lines]";
@@ -141,6 +165,44 @@ fn shell_truncation_warning_matches_upstream_wording() {
     // Nothing truncated, no path → no warning.
     assert!(shell_truncation_warning(None).is_none());
     assert!(shell_truncation_warning(Some(&serde_json::json!({}))).is_none());
+}
+
+/// Upstream `renderers/bash.ts:76-80` swaps the path clause for the failure
+/// reason when `BashToolDetails.fullOutputError` is set: a truncated result
+/// whose full output could not be saved says so instead of naming a file.
+#[test]
+fn shell_truncation_warning_reports_full_output_error_without_a_path() {
+    let details = serde_json::json!({
+        "fullOutputError": "could not create the full-output file at /tmp/x",
+        "truncation": {
+            "truncated": true,
+            "truncatedBy": "lines",
+            "outputLines": 10,
+            "totalLines": 100,
+        },
+    });
+    assert_eq!(
+        strip_ansi(&shell_truncation_warning(Some(&details)).expect("warning")),
+        "[Could not save the full output: could not create the full-output file at /tmp/x. Truncated: showing 10 of 100 lines]"
+    );
+
+    // The error alone (no truncation flag) still warns: the model-facing
+    // footer lost bytes even when the display window did not.
+    let details = serde_json::json!({ "fullOutputError": "disk full" });
+    assert_eq!(
+        strip_ansi(&shell_truncation_warning(Some(&details)).expect("warning")),
+        "[Could not save the full output: disk full]"
+    );
+
+    // A recorded path wins over a recorded error (upstream's `if / else if`).
+    let details = serde_json::json!({
+        "fullOutputPath": "/tmp/out.log",
+        "fullOutputError": "stale reason",
+    });
+    assert_eq!(
+        strip_ansi(&shell_truncation_warning(Some(&details)).expect("warning")),
+        "[Full output: /tmp/out.log]"
+    );
 }
 
 // --- read_truncation_warning (renderers/read.ts:138-147) ----------------
@@ -733,7 +795,10 @@ fn subagent_chain_running_body_lists_step_entries() {
     );
     assert!(body.contains("─── Step 1: worker ⏳"), "{body:?}");
     assert!(body.contains("─── Step 2: worker ⏳"), "{body:?}");
-    assert!(body.contains("(running...)"), "{body:?}");
+    // Collapsed no longer inlines the child conversation: the row points at
+    // the full-screen subagent view instead.
+    assert!(!body.contains("(running...)"), "{body:?}");
+    assert!(body.contains("ctrl+shift+s"), "{body:?}");
     assert!(!body.contains("Total:"), "{body:?}");
 }
 
@@ -752,7 +817,9 @@ fn subagent_parallel_running_body_lists_each_task() {
     );
     assert!(body.contains("─── alpha ⏳"), "{body:?}");
     assert!(body.contains("─── beta ⏳"), "{body:?}");
-    assert_eq!(body.matches("(running...)").count(), 2, "{body:?}");
+    // Collapsed rows point at the full-screen view; one hint per run.
+    assert!(!body.contains("(running...)"), "{body:?}");
+    assert_eq!(body.matches("ctrl+shift+s").count(), 2, "{body:?}");
 }
 
 #[test]
@@ -931,26 +998,32 @@ fn subagent_result_skips_tool_result_and_system_messages() {
             "model": "mock-model"
         }]
     });
-    for expanded in [false, true] {
-        let body = strip_ansi(
-            &pir::tui::messages::subagent_result_body(Some(&details), expanded, 120)
-                .expect("parallel body"),
-        );
-        assert!(
-            body.contains("─── p15-alpha ✓"),
-            "expanded={expanded}: {body:?}"
-        );
-        assert!(body.contains("user: run it"), "{body:?}");
-        assert!(body.contains("assistant: working"), "{body:?}");
-        assert!(body.contains("→ bash"), "{body:?}");
-        assert!(body.contains("P15-ALPHA-REPORT"), "{body:?}");
-        assert!(
-            !body.contains("toolResult"),
-            "child tool result body must not render: {body:?}"
-        );
-        assert!(!body.contains("SYSTEM-PROMPT-SECRET"), "{body:?}");
-        assert!(!body.contains("P15A row 0001"), "{body:?}");
-    }
+    // Expanded is the view that carries the child transcript; collapsed keeps
+    // only the header row and points at the full-screen view.
+    let body = strip_ansi(
+        &pir::tui::messages::subagent_result_body(Some(&details), true, 120)
+            .expect("parallel body"),
+    );
+    assert!(body.contains("─── p15-alpha ✓"), "{body:?}");
+    assert!(body.contains("user: run it"), "{body:?}");
+    assert!(body.contains("assistant: working"), "{body:?}");
+    assert!(body.contains("→ bash"), "{body:?}");
+    assert!(body.contains("P15-ALPHA-REPORT"), "{body:?}");
+    assert!(
+        !body.contains("toolResult"),
+        "child tool result body must not render: {body:?}"
+    );
+    assert!(!body.contains("SYSTEM-PROMPT-SECRET"), "{body:?}");
+    assert!(!body.contains("P15A row 0001"), "{body:?}");
+
+    let collapsed = strip_ansi(
+        &pir::tui::messages::subagent_result_body(Some(&details), false, 120)
+            .expect("parallel body"),
+    );
+    assert!(collapsed.contains("─── p15-alpha ✓"), "{collapsed:?}");
+    assert!(!collapsed.contains("P15-ALPHA-REPORT"), "{collapsed:?}");
+    assert!(!collapsed.contains("user: run it"), "{collapsed:?}");
+    assert!(collapsed.contains("ctrl+shift+s"), "{collapsed:?}");
 }
 
 #[test]
@@ -979,20 +1052,17 @@ fn subagent_collapsed_cap_counts_visual_rows_not_source_newlines() {
     let collapsed = strip_ansi(
         &pir::tui::messages::subagent_result_body(Some(&details), false, 120).expect("single body"),
     );
-    assert!(
-        collapsed.contains("more lines, ctrl+o to expand"),
-        "collapsed preview must announce the cap: {collapsed:?}"
-    );
-    assert!(
-        collapsed.lines().count() <= 33,
-        "32 visual rows plus one hint line: {collapsed:?}"
-    );
+    // Collapsed carries NO child conversation at all (it lives in the
+    // full-screen view), so the row stays a summary regardless of body size.
     assert!(!collapsed.contains("line 40"), "{collapsed:?}");
-    assert!(
-        !collapsed.contains("LONG-B"),
-        "wrapped tail is capped: {collapsed:?}"
-    );
+    assert!(!collapsed.contains("LONG-B"), "{collapsed:?}");
+    assert!(!collapsed.contains("more lines"), "{collapsed:?}");
+    assert!(collapsed.contains("● worker · done"), "{collapsed:?}");
+    assert!(collapsed.contains("ctrl+shift+s"), "{collapsed:?}");
+    assert!(collapsed.lines().count() <= 4, "{collapsed:?}");
 
+    // Expanded still renders the whole body with no row cap of its own (the
+    // 32-row preview cap is the collapsed-only contract).
     let expanded = strip_ansi(
         &pir::tui::messages::subagent_result_body(Some(&details), true, 120).expect("single body"),
     );

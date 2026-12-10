@@ -117,7 +117,9 @@ use background::{BackgroundAbortTool, BackgroundStatusTool};
 // directly testable (integration tests live in `tests/`). Core: the
 // `agent_session` bash path and the provider config-value executor resolve the
 // same shell without the tools feature.
-pub use bash::{apply_command_prefix, resolve_shell_config, ShellConfig};
+pub use bash::{
+    apply_command_prefix, resolve_shell_config, ShellCommandTransport, ShellConfig, PI_BASH_COMMAND,
+};
 // The spawn target every shell spawn site must use (see the function's own
 // doc): the resolved program, or the real MSYS bash when the resolved one is a
 // Git-for-Windows launcher shim, plus the `PATH` that spawn needs. Public
@@ -129,9 +131,14 @@ pub use bash::shell_spawn_target;
 // and the Windows PATH → MSYS spelling conversion.
 #[doc(hidden)]
 pub use bash::broad_search_violation;
+// The shell-config decision (upstream `getBashShellConfig` / `isWindowsBashPath`)
+// asserted directly by `tests/suites/coding_agent_units.rs`: which shells take
+// argv vs stdin vs the Windows Git Bash env transport.
 #[cfg(windows)]
 #[doc(hidden)]
 pub use bash::msys_path_from_windows;
+#[doc(hidden)]
+pub use bash::{bash_shell_config, is_windows_bash_path};
 // The edit preview seam (`computeEditsDiff`): the TUI computes the live edit
 // diff off-thread with the same engine that later applies the edit. Public so
 // the `pir-tui` crate can call it; core itself never renders the preview.

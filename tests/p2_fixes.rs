@@ -221,6 +221,7 @@ fn tool_context(cwd: &Path, registry: Arc<ProviderRegistry>) -> ToolContext {
         signal: None,
         nested: None,
         session_env: Some(Arc::new(ToolSessionEnv {
+            session: None,
             performance: pir::config::settings::PerformanceSettings::default(),
             live_model: None,
             live_thinking: None,

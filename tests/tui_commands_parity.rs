@@ -75,7 +75,6 @@ const UPSTREAM_SETTING_IDS: [&str; 31] = [
     "cache-warming-mode",
     "hide-thinking",
     "mermaid-rendering",
-    "cache-miss-notices",
     "collapse-changelog",
     "quiet-startup",
     "install-telemetry",
@@ -83,6 +82,7 @@ const UPSTREAM_SETTING_IDS: [&str; 31] = [
     "double-escape-action",
     "tree-filter-mode",
     "warnings",
+    "notices",
     "tui-mode",
     "fullscreen-exit-output",
     "fullscreen-scrollbar",
@@ -292,7 +292,9 @@ fn settings_paths_cover_every_row() {
     for id in UPSTREAM_SETTING_IDS {
         // "warnings" is a submenu container (its leaf rows carry the path,
         // e.g. anthropic-extra-usage → warnings.anthropicExtraUsage).
-        if id == "warnings" {
+        // Submenu rows own no single key: their child rows carry the paths
+        // (upstream `settings-selector.ts` opens a submenu for these).
+        if matches!(id, "warnings" | "notices") {
             continue;
         }
         assert!(
@@ -302,6 +304,7 @@ fn settings_paths_cover_every_row() {
     }
     assert!(settings_path_for("theme").is_none());
     assert!(settings_path_for("warnings").is_none());
+    assert!(settings_path_for("notices").is_none());
     assert!(settings_path_for("anthropic-extra-usage").is_some());
 }
 

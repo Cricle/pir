@@ -987,7 +987,7 @@ fn d23_tool_reach_matches_namespaces_like_upstream() {
 // D24 — published configuration schemas (96abe9a5a)
 // ---------------------------------------------------------------------------
 
-/// The four generated schemas declare the published `$id`s on pi.dev while the
+/// The generated schemas declare the published `$id`s on pi.dev while the
 /// committed artifacts keep their repository path (`generate-schemas.ts` keeps
 /// the URL and the output path separate).
 #[test]
@@ -1002,6 +1002,7 @@ fn d24_schemas_publish_pi_dev_urls() {
             "schemas/models.schema.json",
             "schemas/settings.schema.json",
             "schemas/keybindings.schema.json",
+            "schemas/mcp.schema.json",
             "schemas/theme.schema.json",
         ],
         "the artifacts stay committed under schemas/"

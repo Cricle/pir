@@ -42,7 +42,9 @@ use serde_json::Value as JsonValue;
 
 use crate::config::mcp::{McpExposure, McpHttpServerConfig, McpServerConfig, McpStdioServerConfig};
 
-use super::client::{DiscoveryInvalidation, McpClient, ServerEvent};
+use super::client::{
+    DiscoveryInvalidation, McpClient, McpClientOptions, ServerEvent, STATELESS_ERROR_CODES,
+};
 use super::error::McpError;
 use super::http;
 use super::log::McpLog;
@@ -2249,6 +2251,20 @@ impl ServerConnection {
             McpServerConfig::Http(_) => CONNECT_RETRY_DELAYS_MS.to_vec(),
             McpServerConfig::Stdio(_) => Vec::new(),
         };
+        // v1.8.0 `auto` for a stdio server (upstream runtime.ts:355-400): a
+        // child process cannot be retried in place, so a server that *answered*
+        // `initialize` with the stateless rejection is started once more with
+        // that revision. Never after a timeout — such a server simply ignored
+        // a request it does not know. A configured `protocol` is honored as
+        // written and never flipped.
+        let restart_protocol = match (&entry.config, entry.config.base().protocol) {
+            (McpServerConfig::Stdio(_), None) => {
+                Some(crate::config::mcp::McpProtocolMode::Stateless)
+            }
+            _ => None,
+        };
+        let mut override_protocol: Option<crate::config::mcp::McpProtocolMode> = None;
+        let mut restarted = false;
         self.set_state(ConnectionState::Connecting);
         self.log
             .write_event(&entry.name, &format!("connecting ({})", source_of(&entry)));
@@ -2266,7 +2282,7 @@ impl ServerConnection {
                 .stderr_tail
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            match self.connect_once(&entry).await {
+            match self.connect_once(&entry, override_protocol).await {
                 Ok(client) => {
                     let installed = {
                         let mut slot = self.client.lock().await;
@@ -2313,6 +2329,25 @@ impl ServerConnection {
                         _ => false,
                     };
                     if !transient {
+                        // A stateless rejection of `initialize` gets one
+                        // restart with that revision before the failure is
+                        // final (upstream's `restart` arm, runtime.ts:372-380).
+                        let stateless_rejection = matches!(
+                            (&entry.config, &last_error),
+                            (McpServerConfig::Stdio(_), McpError::Server { code, .. })
+                                if STATELESS_ERROR_CODES.contains(code)
+                        );
+                        if stateless_rejection && !restarted {
+                            if let Some(protocol) = restart_protocol {
+                                restarted = true;
+                                override_protocol = Some(protocol);
+                                self.log.write_event(
+                                    &entry.name,
+                                    "initialize was rejected; retrying with the stateless revision",
+                                );
+                                continue;
+                            }
+                        }
                         break;
                     }
                 }
@@ -2375,7 +2410,11 @@ impl ServerConnection {
         self.client.lock().await.clone()
     }
 
-    async fn connect_once(&self, entry: &McpServerEntry) -> Result<Arc<McpClient>, McpError> {
+    async fn connect_once(
+        &self,
+        entry: &McpServerEntry,
+        override_protocol: Option<crate::config::mcp::McpProtocolMode>,
+    ) -> Result<Arc<McpClient>, McpError> {
         let timeout = Duration::from_millis(entry.timeout_ms());
         let client = match &entry.config {
             McpServerConfig::Stdio(config) => {
@@ -2386,7 +2425,18 @@ impl ServerConnection {
                 let connection =
                     crate::mcp::stdio::spawn(options, Some(Arc::clone(&self.log)), &entry.name)?;
                 let tail = Arc::clone(&connection.stderr_tail);
-                let result = McpClient::connect_stdio_spawned(connection, timeout).await;
+                // v1.8.0 `protocol`: the entry's policy reaches the handshake.
+                let client_options = McpClientOptions {
+                    protocol: override_protocol
+                        .unwrap_or_else(|| config.base.protocol.unwrap_or_default()),
+                    ..McpClientOptions::default()
+                };
+                let result = McpClient::connect_stdio_spawned_with_options(
+                    connection,
+                    timeout,
+                    client_options,
+                )
+                .await;
                 let tail = {
                     let bytes = tail
                         .lock()
@@ -2414,8 +2464,20 @@ impl ServerConnection {
                     .last_auth_token
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = auth_token.clone();
-                McpClient::connect_http_with_auth(config.url.clone(), headers, auth_token, timeout)
-                    .await?
+                // v1.8.0 `protocol`: the entry's policy reaches the handshake
+                // on the HTTP transport too.
+                let client_options = McpClientOptions {
+                    protocol: config.base.protocol.unwrap_or_default(),
+                    ..McpClientOptions::default()
+                };
+                McpClient::connect_http_with_auth_and_options(
+                    config.url.clone(),
+                    headers,
+                    auth_token,
+                    timeout,
+                    client_options,
+                )
+                .await?
             }
         };
         Ok(Arc::new(client))

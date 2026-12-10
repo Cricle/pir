@@ -210,7 +210,11 @@ pub(super) async fn run(
         // gate. Strip only the mode builtin; every other extension stays.
         let plan = pir::plugins::filter_disabled_builtins(
             &runtime.path_plan(),
-            &std::collections::BTreeSet::from(["mode".to_owned()]),
+            &std::collections::BTreeSet::from([
+                "mode".to_owned(),
+                "foreman".to_owned(),
+                "plan".to_owned(),
+            ]),
         );
         runtime.set_path_plan(plan);
     }
@@ -231,7 +235,11 @@ pub(super) async fn run(
     // has. The disabled set therefore includes `mode` on both branches.
     let mut task_disabled_builtins = settings_manager
         .disabled_builtins_with_flags(&pir::plugins::disabled_from_flags(cli.no_mcp));
+    // The mode host and both mode plugins: `plan` registers `submit_plan`, so
+    // leaving any of them in the available set reintroduces the phantom tool.
     task_disabled_builtins.insert("mode".to_owned());
+    task_disabled_builtins.insert("foreman".to_owned());
+    task_disabled_builtins.insert("plan".to_owned());
     let builtin_tools = match extensions.as_ref() {
         // The stripped runtime plan is the exact plan the phase sessions'
         // plugin hosts will instantiate.

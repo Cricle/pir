@@ -40,10 +40,14 @@ fn auth_login_takes_provider_and_agent_name() {
                 Some(AuthCommand::Login {
                     provider,
                     agent_name,
+                    api_key,
+                    no_browser,
                 }),
         } => {
             assert_eq!(provider, "anthropic");
             assert_eq!(agent_name, None);
+            assert!(!api_key, "the default is the account sign-in");
+            assert!(!no_browser, "the default opens the browser");
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -53,6 +57,7 @@ fn auth_login_takes_provider_and_agent_name() {
                 Some(AuthCommand::Login {
                     provider,
                     agent_name,
+                    ..
                 }),
         } => {
             assert_eq!(provider, "openai");
@@ -60,6 +65,338 @@ fn auth_login_takes_provider_and_agent_name() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+}
+
+#[test]
+fn auth_login_parses_api_key_and_no_browser() {
+    // Upstream `cli/auth-command.ts:41` help: `pi auth login <provider>
+    // [--api-key] [--no-browser]`.
+    match parse(&["auth", "login", "openai", "--api-key"]) {
+        Command::Auth {
+            command:
+                Some(AuthCommand::Login {
+                    api_key,
+                    no_browser,
+                    ..
+                }),
+        } => {
+            assert!(api_key);
+            assert!(!no_browser);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parse(&["auth", "login", "anthropic", "--no-browser"]) {
+        Command::Auth {
+            command:
+                Some(AuthCommand::Login {
+                    api_key,
+                    no_browser,
+                    ..
+                }),
+        } => {
+            assert!(!api_key);
+            assert!(no_browser);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    // The combination parses (its validation is a runtime error, upstream
+    // `parseLoginRequest`: "--no-browser only applies to account sign-in;
+    // omit it with --api-key.").
+    match parse(&["auth", "login", "openai", "--api-key", "--no-browser"]) {
+        Command::Auth {
+            command:
+                Some(AuthCommand::Login {
+                    api_key,
+                    no_browser,
+                    ..
+                }),
+        } => {
+            assert!(api_key);
+            assert!(no_browser);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn auth_login_flags_validate_the_upstream_combination() {
+    let account = pir::ai::auth::cli::LoginRequest {
+        provider: "anthropic",
+        agent_name: None,
+        api_key: false,
+        no_browser: true,
+    };
+    assert!(
+        account.validate().is_ok(),
+        "--no-browser is an account sign-in"
+    );
+
+    let both = pir::ai::auth::cli::LoginRequest {
+        provider: "openai",
+        agent_name: None,
+        api_key: true,
+        no_browser: true,
+    };
+    let error = both
+        .validate()
+        .expect_err("the combination must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("--no-browser only applies to account sign-in"),
+        "got: {error}"
+    );
+}
+
+fn option(id: &str, label: &str) -> pir::ai::auth::SelectOption {
+    pir::ai::auth::SelectOption {
+        id: id.to_string(),
+        label: label.to_string(),
+        description: None,
+    }
+}
+
+#[test]
+fn account_sign_in_takes_the_browser_method_and_records_the_rest_as_skipped() {
+    // Upstream `selectMethod` (`cli/auth-login.ts:155-158`): the browser
+    // method is listed first, so the browser policy takes it and the others
+    // become the "To use … instead" hint.
+    let options = vec![
+        option("browser", "Browser login (default)"),
+        option("device-code", "Device code login (headless)"),
+    ];
+    let step = pir::ai::auth::cli::login_select_step(
+        pir::ai::auth::cli::LoginMethodChoice::Browser,
+        "Select login method:",
+        &options,
+    );
+    match step {
+        pir::ai::auth::cli::LoginSelectStep::Take { id, skipped } => {
+            assert_eq!(id, "browser");
+            assert_eq!(skipped, vec!["Device code login (headless)".to_string()]);
+        }
+        other => panic!("the browser policy takes the first method: {other:?}"),
+    }
+    // A provider with no method choice: the only method is taken and there is
+    // nothing to hint.
+    let only = vec![option("browser", "Browser login")];
+    match pir::ai::auth::cli::login_select_step(
+        pir::ai::auth::cli::LoginMethodChoice::Browser,
+        "Select login method:",
+        &only,
+    ) {
+        pir::ai::auth::cli::LoginSelectStep::Take { id, skipped } => {
+            assert_eq!(id, "browser");
+            assert!(skipped.is_empty(), "nothing else to offer");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn no_browser_skips_the_browser_method() {
+    // Upstream `selectMethod` (`cli/auth-login.ts:163-176`): with another
+    // method available, `--no-browser` takes it and records the browser one as
+    // skipped; the browser URL is printed but never opened.
+    let options = vec![
+        option("browser", "Browser login (default)"),
+        option("device-code", "Device code login (headless)"),
+    ];
+    match pir::ai::auth::cli::login_select_step(
+        pir::ai::auth::cli::LoginMethodChoice::Other,
+        "Select login method:",
+        &options,
+    ) {
+        pir::ai::auth::cli::LoginSelectStep::Take { id, skipped } => {
+            assert_eq!(id, "device-code");
+            assert_eq!(skipped, vec!["Browser login (default)".to_string()]);
+        }
+        other => panic!("--no-browser takes the next method: {other:?}"),
+    }
+    // Browser-only provider: still the browser method (the URL just is not
+    // opened), and no skipped hint (upstream `if (!onlyOther) return first.id`).
+    let only = vec![option("browser", "Browser login")];
+    match pir::ai::auth::cli::login_select_step(
+        pir::ai::auth::cli::LoginMethodChoice::Other,
+        "Select login method:",
+        &only,
+    ) {
+        pir::ai::auth::cli::LoginSelectStep::Take { id, skipped } => {
+            assert_eq!(id, "browser");
+            assert!(skipped.is_empty());
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    // Two or more non-browser methods: the browser one is out, the rest is
+    // asked (upstream `selectInTerminal(prompt.message, others, …)`).
+    let many = vec![
+        option("browser", "Browser login"),
+        option("device-code", "Device code login"),
+        option("paste", "Paste a code"),
+    ];
+    match pir::ai::auth::cli::login_select_step(
+        pir::ai::auth::cli::LoginMethodChoice::Other,
+        "Select login method:",
+        &many,
+    ) {
+        pir::ai::auth::cli::LoginSelectStep::Ask { options, .. } => {
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[0].id, "device-code");
+            assert_eq!(options[1].id, "paste");
+        }
+        other => panic!("two methods are asked: {other:?}"),
+    }
+}
+
+#[test]
+fn api_key_sign_in_asks_every_selection() {
+    // Upstream `selectMethod` (`cli/auth-login.ts:151`): `methodChoice` is
+    // `"ask"` for an API-key sign-in, so the full list is shown.
+    let options = vec![
+        option("browser", "Browser login (default)"),
+        option("device-code", "Device code login (headless)"),
+    ];
+    match pir::ai::auth::cli::login_select_step(
+        pir::ai::auth::cli::LoginMethodChoice::Ask,
+        "Select login method:",
+        &options,
+    ) {
+        pir::ai::auth::cli::LoginSelectStep::Ask { options: asked, .. } => {
+            assert_eq!(asked.len(), 2, "nothing is preselected");
+        }
+        other => panic!("--api-key asks every selection: {other:?}"),
+    }
+}
+
+#[test]
+fn skipped_method_hint_matches_the_upstream_wording() {
+    // `cli/auth-login.ts:175-182`: one skipped method names it and the rerun
+    // command; several list them.
+    assert_eq!(
+        pir::ai::auth::cli::skipped_methods_hint(&[], "anthropic"),
+        None
+    );
+    assert_eq!(
+        pir::ai::auth::cli::skipped_methods_hint(
+            &["Device code login (headless)".to_string()],
+            "openai-codex"
+        )
+        .as_deref(),
+        Some(
+            "To use \"Device code login (headless)\" instead, run \"pir auth login openai-codex --no-browser\""
+        )
+    );
+    let several = pir::ai::auth::cli::skipped_methods_hint(
+        &["Browser login".to_string(), "Paste a code".to_string()],
+        "anthropic",
+    )
+    .expect("several methods produce a hint");
+    assert!(
+        several
+            == "Other sign-in methods: \"Browser login\", \"Paste a code\". Run \"pir auth login anthropic --no-browser\" to choose one.",
+        "got: {several}"
+    );
+}
+
+struct TempAgentDir(std::path::PathBuf);
+
+impl TempAgentDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "pir-radius-mcp-{tag}-{}-{}",
+            std::process::id(),
+            pir::ai::util::now_ms()
+        ));
+        std::fs::create_dir_all(&path).expect("temp agent dir");
+        TempAgentDir(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempAgentDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn radius_login_plans_the_mcp_server_with_upstream_names() {
+    // Upstream `planRadiusMcpServer` (`core/radius-mcp.ts:18-45`): the server
+    // is added as `radius`, and a name whose `mcp__` namespace is taken moves
+    // to `radius-mcp`, then `radius-mcp-2`…
+    let temp = TempAgentDir::new("names");
+    let plan = pir::ai::auth::cli::plan_radius_mcp_server_for_tests(temp.path())
+        .expect("plan")
+        .expect("an empty config needs the server");
+    assert_eq!(plan, "radius");
+
+    pir::coding_agent::cli::mcp_config_upsert(
+        &pir::config::mcp::global_mcp_path(temp.path()),
+        "radius",
+        &serde_json::json!({ "command": "unrelated-stdio-server" }),
+    )
+    .expect("seed a colliding namespace");
+    let plan = pir::ai::auth::cli::plan_radius_mcp_server_for_tests(temp.path())
+        .expect("plan")
+        .expect("the namespace collision changes the name");
+    assert_eq!(
+        plan, "radius-mcp",
+        "the second attempt avoids the namespace"
+    );
+
+    pir::coding_agent::cli::mcp_config_upsert(
+        &pir::config::mcp::global_mcp_path(temp.path()),
+        "radius-mcp",
+        &serde_json::json!({ "command": "another-stdio-server" }),
+    )
+    .expect("seed the second namespace");
+    let plan = pir::ai::auth::cli::plan_radius_mcp_server_for_tests(temp.path())
+        .expect("plan")
+        .expect("still missing a Radius server");
+    assert_eq!(plan, "radius-mcp-2");
+}
+
+#[test]
+fn radius_mcp_plan_is_none_when_a_server_already_uses_the_login() {
+    // Upstream: `existing.auth?.provider === providerId` → undefined. A server
+    // pointing at the Radius MCP endpoint with this login needs no change.
+    let temp = TempAgentDir::new("already");
+    pir::coding_agent::cli::mcp_config_upsert(
+        &pir::config::mcp::global_mcp_path(temp.path()),
+        "radius-gateway",
+        &serde_json::json!({
+            "url": "https://radius.pi.dev/mcp/",
+            "auth": { "provider": "radius" }
+        }),
+    )
+    .expect("seed an already-configured Radius server");
+    assert_eq!(
+        pir::ai::auth::cli::plan_radius_mcp_server_for_tests(temp.path()).expect("plan"),
+        None,
+        "a server already using this login is left alone"
+    );
+
+    // The same endpoint with a DIFFERENT login is updated in place, keeping its
+    // name (upstream keeps `existing.name`).
+    let temp = TempAgentDir::new("other-login");
+    pir::coding_agent::cli::mcp_config_upsert(
+        &pir::config::mcp::global_mcp_path(temp.path()),
+        "radius-gateway",
+        &serde_json::json!({
+            "url": "https://radius.pi.dev/mcp",
+            "auth": { "provider": "anthropic" }
+        }),
+    )
+    .expect("seed a Radius server with another login");
+    assert_eq!(
+        pir::ai::auth::cli::plan_radius_mcp_server_for_tests(temp.path())
+            .expect("plan")
+            .as_deref(),
+        Some("radius-gateway")
+    );
 }
 
 #[test]

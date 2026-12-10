@@ -13,17 +13,32 @@ NAME = "s57_mode_foreman"
 OFFLINE = False
 TIMEOUT = 180
 MOCK_SCRIPT = [
+    # The foreman's own turns carry no `route`; a child's do. Without the split
+    # the two conversations share one cursor, so the foreman's next turn can be
+    # answered with a child's closing text (the parent then never emits the
+    # reviewer call and the gate settles UNVERIFIED).
+    #
+    # `hold_ms` keeps a turn open long enough to snapshot the state it produced.
+    # The mock otherwise answers in microseconds, so the whole run finishes
+    # between two screens and a mid-run frame (the blocked tool result, the
+    # settle gate's nudge) can never be observed. The hold belongs on the step
+    # that comes AFTER the blocked call: the block message is on screen once
+    # the bash result returns, and it stays there while this turn is held.
+    #
     # 1. The foreman tries a direct bash call: it must be blocked.
     {"tool_call": {"name": "bash", "arguments": {"command": "printf blocked"}}},
-    # 2. The foreman delegates to the real `subagent` tool.
-    {"tool_call": {"name": "subagent",
+    # 2. The foreman delegates to the real `subagent` tool. Held, so the blocked
+    #    bash result from step 1 is still on screen when `s57_blocked` is taken.
+    {"hold_ms": 2500,
+     "tool_call": {"name": "subagent",
                    "arguments": {"agent": "worker",
                                  "task": "write the worker proof file"}}},
     # 3-4. The worker child runs in normal mode and writes the proof. The
     # paced text keeps the run observable long enough for the snapshots.
-    {"tool_call": {"name": "bash",
+    {"route": "worker",
+     "tool_call": {"name": "bash",
                    "arguments": {"command": "printf WORKER_OK > worker.txt"}}},
-    {"text": "worker done", "chunks": 20, "chunk_delay_ms": 100},
+    {"route": "worker", "text": "worker done", "chunks": 20, "chunk_delay_ms": 100},
     # 5-6. The foreman greps the proof (read-only tools stay available; a
     # collapsed `read` hides its body, while grep renders the matching line).
     {"tool_call": {"name": "grep",
@@ -37,7 +52,8 @@ MOCK_SCRIPT = [
                                  "task": "verify worker.txt contains WORKER_OK and reply PASS or FAIL with evidence"}}},
     # 9. The reviewer child replies PASS (paced so the gate footer stays
     #    observable before the verdict clears it).
-    {"text": "PASS\nEvidence: worker.txt contains WORKER_OK.", "chunks": 40,
+    {"route": "reviewer",
+     "text": "PASS\nEvidence: worker.txt contains WORKER_OK.", "chunks": 40,
      "chunk_delay_ms": 100},
     # 10. The foreman can now finish.
     {"text": "review PASS: WORKER_OK verified; foreman complete", "chunks": 10,

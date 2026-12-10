@@ -1,84 +1,115 @@
 //! Mode and phase domain types.
 //!
-//! These mirror the engine's `Mode`/`Phase` wire labels exactly. The host
-//! persists labels (not the enum discriminants), so [`Mode::from_label`] and
-//! [`Phase::from_label`] must stay in sync with [`Mode::label`] /
-//! [`Phase::label`].
+//! A mode is a **label**, not a variant of a closed enum. The engine no longer
+//! knows that `foreman` or `plan` exist: each mode is a `ModeDefinition` a
+//! plugin registers (see `pir_core::plugins::mode_registry`), and this crate
+//! owns only the identity ([`ModeId`]) and the shared phase vocabulary
+//! ([`Phase`]). That is what lets a third-party plugin define a mode without
+//! touching the engine.
+//!
+//! The host persists labels, not discriminants, so [`ModeId`] serializes as a
+//! plain string and an unknown label can only ever fall back to
+//! [`ModeId::normal`] — forward/backward compatibility across builds is the
+//! parser's job, not a match arm's.
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// The user-triggered session mode.
+/// The wire label of the baseline session mode: no mode plugin is governing.
+pub const NORMAL_LABEL: &str = "normal";
+
+/// Identity of a session mode.
 ///
 /// ```
-/// use pir_builtin_mode::Mode;
+/// use pir_builtin_mode::ModeId;
 ///
-/// assert_eq!(Mode::default(), Mode::Normal);
-/// assert!(Mode::Plan.is_read_only());
-/// assert!(!Mode::Normal.is_read_only());
+/// let plan = ModeId::new("plan");
+/// assert_eq!(plan.label(), "plan");
+/// assert_eq!(plan.to_string(), "plan");
+/// assert!(!plan.is_normal());
+/// // Parsing preserves any label: the identity is the string.
+/// assert_eq!(ModeId::from_label("audit").label(), "audit");
+/// // Only an empty label has no identity to preserve.
+/// assert_eq!(ModeId::from_label(""), ModeId::normal());
 /// ```
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    Normal,
-    Foreman,
-    Plan,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModeId(String);
+
+impl Default for ModeId {
+    fn default() -> Self {
+        Self::normal()
+    }
 }
 
-impl Mode {
-    /// Every mode, in menu order.
-    pub const ALL: [Self; 3] = [Self::Normal, Self::Foreman, Self::Plan];
+impl fmt::Debug for ModeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
 
-    /// The mode for a persisted discriminant; unknown values fall back to
-    /// [`Mode::Normal`].
-    ///
-    /// ```
-    /// use pir_builtin_mode::Mode;
-    ///
-    /// assert_eq!(Mode::from_u8(1), Mode::Foreman);
-    /// assert_eq!(Mode::from_u8(99), Mode::Normal);
-    /// ```
-    pub fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Foreman,
-            2 => Self::Plan,
-            _ => Self::Normal,
-        }
+impl fmt::Display for ModeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl ModeId {
+    /// The baseline mode.
+    pub fn normal() -> Self {
+        Self(NORMAL_LABEL.to_owned())
     }
 
-    /// The wire label, as stored in settings and the journal.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Foreman => "foreman",
-            Self::Plan => "plan",
-        }
+    /// A mode by its wire label. The label is the identity: `ModeId::new("plan")`
+    /// is equal to every other `ModeId::new("plan")`.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self(label.into())
     }
 
-    /// Parse a [`Mode::label`]; `None` for an unknown label.
-    ///
-    /// ```
-    /// use pir_builtin_mode::Mode;
-    ///
-    /// assert_eq!(Mode::from_label("foreman"), Some(Mode::Foreman));
-    /// assert_eq!(Mode::from_label("nope"), None);
-    /// ```
-    pub fn from_label(value: &str) -> Option<Self> {
-        match value {
-            "normal" => Some(Self::Normal),
-            "foreman" => Some(Self::Foreman),
-            "plan" => Some(Self::Plan),
-            _ => None,
-        }
+    /// The wire label, as stored in settings, the lane sidecar and the journal.
+    pub fn label(&self) -> &str {
+        &self.0
     }
 
-    /// Whether this mode is read-only for direct tools.
-    pub fn is_read_only(self) -> bool {
-        matches!(self, Self::Foreman | Self::Plan)
+    /// Whether this is the baseline (ungoverned) mode.
+    pub fn is_normal(&self) -> bool {
+        self.0 == NORMAL_LABEL
+    }
+
+    /// Parse a label; only an empty one falls back to [`ModeId::normal`].
+    ///
+    /// An unregistered label is deliberately **not** coerced here: this crate
+    /// has no registry, so it cannot tell a plugin-defined mode from a typo.
+    /// The host resolves that question (it owns the mode registry) and coerces
+    /// an unregistered label to the baseline there, keeping the same
+    /// forward/backward compatibility rule the closed enum had.
+    pub fn from_label(value: &str) -> Self {
+        if value.trim().is_empty() {
+            Self::normal()
+        } else {
+            Self(value.to_owned())
+        }
+    }
+}
+
+impl From<&str> for ModeId {
+    fn from(value: &str) -> Self {
+        Self::from_label(value)
+    }
+}
+
+impl PartialEq<str> for ModeId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
     }
 }
 
 /// The advisory phase rendered under the mode badge.
+///
+/// Phase stays a closed vocabulary: every mode reports progress in the same
+/// terms, so a mode definition only chooses its *initial* phase. A mode that
+/// needs a richer state machine carries it in its own definition.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
@@ -128,14 +159,6 @@ impl Phase {
             "VERIFIED" => Some(Self::Verified),
             "UNVERIFIED" => Some(Self::Unverified),
             _ => None,
-        }
-    }
-
-    /// Phase shown immediately after entering `mode`.
-    pub fn initial_for(mode: Mode) -> Self {
-        match mode {
-            Mode::Normal => Self::Idle,
-            Mode::Foreman | Mode::Plan => Self::Planning,
         }
     }
 }

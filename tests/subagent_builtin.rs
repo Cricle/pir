@@ -405,6 +405,7 @@ fn env_with(
     project_trusted: bool,
 ) -> Arc<ToolSessionEnv> {
     Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1068,6 +1069,7 @@ async fn bare_workspace_child_still_gets_the_default_preamble() {
     // `agent_dir` points at the same (otherwise empty) temp dir so the
     // prompt's global skill/context discovery finds nothing either.
     let env = Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1176,6 +1178,7 @@ async fn agent_with_own_model_uses_the_default_thinking_level() {
     registry.set_provider(Arc::clone(&provider) as Arc<dyn Provider>);
     // Dispatch (parent) thinking level: high.
     let env = Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1252,6 +1255,7 @@ async fn child_resolves_models_json_from_the_parent_agent_dir() {
         calls: AtomicUsize::new(0),
     }));
     let env = Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1313,6 +1317,7 @@ async fn child_inherits_only_matching_provider_credentials() {
     assert!(format!("{credential:?}").contains("[redacted]"));
     assert!(!format!("{credential:?}").contains("endpoint-scoped-key"));
     let env = Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1400,6 +1405,7 @@ async fn chain_live_updates_show_completed_plus_one_running_entry() {
     let updates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&updates);
     let env = Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1491,6 +1497,7 @@ async fn tool_allowlist_limits_child_registry() {
         assistant(vec![text(&content)], StopReason::Stop)
     }));
     let mut env = ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -1579,6 +1586,7 @@ async fn parallel_mode_aggregates_and_emits_live_updates() {
     let updates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let updates_for_env = updates.clone();
     let mut env = ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,
@@ -2176,8 +2184,11 @@ fn subagent_builtin_is_registered_and_replaceable() {
     let mut registrations = pir::plugins::PluginRegistrations::default();
     let mut ctx = pir::plugins::RegistrationContext::new(&mut registrations);
     plugin.register(&mut ctx).expect("register");
-    assert_eq!(registrations.tools.len(), 1);
+    // The builtin owns the two halves of the agent-to-agent conversation: the
+    // `subagent` launcher and the parent's side of the message channel.
+    assert_eq!(registrations.tools.len(), 2);
     assert_eq!(registrations.tools[0].0.name, "subagent");
+    assert_eq!(registrations.tools[1].0.name, "send_to_agent");
     assert!(registrations
         .commands
         .iter()
@@ -2551,6 +2562,7 @@ mod tool_search_isolation {
         assert!(load.errors.is_empty(), "{:?}", load.errors);
         handle.set_path_plan(vec![PathBuf::from("builtin:tool-search"), ext_path]);
         let env = Arc::new(ToolSessionEnv {
+            session: None,
             performance: pir::config::settings::PerformanceSettings::default(),
             live_model: None,
             live_thinking: None,
@@ -2934,6 +2946,7 @@ mod tool_search_isolation {
         assert!(load.errors.is_empty(), "{:?}", load.errors);
         handle.set_path_plan(vec![PathBuf::from("builtin:tool-search"), ext_path]);
         let env = Arc::new(ToolSessionEnv {
+            session: None,
             performance: pir::config::settings::PerformanceSettings::default(),
             live_model: None,
             live_thinking: None,

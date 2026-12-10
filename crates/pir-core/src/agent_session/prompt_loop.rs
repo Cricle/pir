@@ -1822,6 +1822,13 @@ impl AgentSession {
         // mode change takes effect at the next turn of a running session.
         let steering = self.steering_inbox.clone();
         let follow_up = self.follow_up_inbox.clone();
+        // A drained steer/follow-up gets its images normalized with the MODEL
+        // CURRENT AT DELIVERY (upstream `#11738`), and `images.autoResize`
+        // gates the work exactly like the idle prompt path.
+        let queued_image_delivery = super::QueuedImageDelivery::new(
+            self.session_settings().settings.image_auto_resize(),
+            Arc::clone(&self.model),
+        );
 
         // The run's starting message (upstream `_prepareRun`): the user prompt,
         // or the custom message that started the run. Pending
@@ -2124,6 +2131,14 @@ impl AgentSession {
                         as Arc<dyn crate::agent::tool_execution::BackgroundControl>),
                     read_ledger: Arc::clone(&self.read_ledger),
                     performance: self.performance.clone(),
+                    // The agent-to-agent conversation's parent side
+                    // (`send_to_parent`): tools read the same weak handle the
+                    // session installed on itself at construction.
+                    session: self
+                        .self_weak
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
                 });
 
             let deps = LoopDeps {
@@ -2143,6 +2158,7 @@ impl AgentSession {
                     Arc::clone(&self.follow_up_mode),
                     Arc::clone(&self.queue_mirror),
                     Arc::clone(&self.session_events),
+                    queued_image_delivery.clone(),
                 )),
                 background_follow_up: Some({
                     let inbox = self.background_follow_up_inbox.clone();
@@ -2275,6 +2291,7 @@ impl AgentSession {
                     Arc::clone(&self.steering_mode),
                     Arc::clone(&self.queue_mirror),
                     Arc::clone(&self.session_events),
+                    queued_image_delivery.clone(),
                 )),
                 // Per-message persistence (upstream agent-session.ts:1144-1163):
                 // every message the loop appends is written to session storage
@@ -3448,6 +3465,25 @@ fn run_claim_error(owner: u8) -> anyhow::Error {
 /// [`AgentSession::run_custom_turn_admitted`] to start the admitted run. If
 /// the run never starts, dropping the guard releases the claim and wakes
 /// `compact()` / `wait_until_idle()` waiters.
+///
+/// RAII counter for a prompt that is admitted but has not claimed a run yet
+/// (upstream `_promptPreflightCount++` / `--`, agent-session.ts:2226-2238).
+///
+/// Dropping it decrements, so an abandoned prompt (an `input` handler that
+/// returned `handled`, a rejected auth check, an error in the hook) cannot
+/// leave the session looking mid-preflight forever.
+#[derive(Debug)]
+pub struct PromptPreflight {
+    pub(super) count: Arc<AtomicUsize>,
+}
+
+impl Drop for PromptPreflight {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The outcome of [`AgentSession::try_claim_run`].
 #[derive(Debug)]
 pub struct RunAdmission {
     session_state: Arc<AtomicU8>,

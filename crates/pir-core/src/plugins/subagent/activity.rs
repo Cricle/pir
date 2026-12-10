@@ -82,6 +82,23 @@ pub struct RunSnapshot {
     pub last: String,
     pub output: String,
     pub error: Option<String>,
+    /// Bounded transcript the child session produced so far.
+    ///
+    /// The overlay renders a run's preview from `output`; a full view switch
+    /// (`ctrl+shift+s`) needs the conversation itself. Each entry is the
+    /// `bounded_messages_json` projection, so this carries the same 50 KB /
+    /// per-result budget the parent tool result already pays.
+    pub messages: Arc<[JsonValue]>,
+    /// Agent-to-agent messages exchanged OUTSIDE the child's model turns:
+    /// the parent's `send_to_agent` text and the child's `send_to_parent`
+    /// replies, each with its direction.
+    ///
+    /// Kept separate from `messages` on purpose: `messages` is the child's
+    /// model transcript (what it sent to the provider), while this is the
+    /// coordination channel between the two agents. The view renders this as
+    /// its own timestamped thread so a parent instruction and a child report
+    /// are visibly not model turns.
+    pub chat: Arc<[JsonValue]>,
 }
 
 struct RunEntry {
@@ -97,6 +114,8 @@ struct RunEntry {
     model: Option<String>,
     last: String,
     output: String,
+    messages: Arc<[JsonValue]>,
+    chat: Mutex<Vec<JsonValue>>,
     error: Option<String>,
     signal: AbortSignal,
 }
@@ -125,7 +144,46 @@ impl RunEntry {
             last: self.last.clone(),
             output: self.output.clone(),
             error: self.error.clone(),
+            messages: Arc::clone(&self.messages),
+            chat: Arc::from(
+                self.chat
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            ),
         }
+    }
+}
+
+impl RunSnapshot {
+    /// Project one run into the JSON row the host hands a front end
+    /// (`PluginHost::subagent_run_rows`).
+    ///
+    /// A front end without the `subagent` feature cannot name [`RunSnapshot`],
+    /// so the trait that crosses that boundary carries JSON instead. The field
+    /// names are the wire contract; `state` is the stable label
+    /// (`running`/`done`/`failed`/`aborted`) rather than the enum, and the
+    /// duration travels in milliseconds so a consumer formats it on its own
+    /// clock (the row is a point-in-time snapshot, not a live cell).
+    pub fn to_row(&self) -> JsonValue {
+        serde_json::json!({
+            "id": self.id,
+            "agent": self.agent,
+            "task": self.task,
+            "mode": self.mode,
+            "step": self.step,
+            "state": self.state.label(),
+            "elapsed_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+            "finished": self.finished.is_some(),
+            "turns": self.turns,
+            "tokens": self.tokens,
+            "model": self.model,
+            "last": self.last,
+            "output": self.output,
+            "error": self.error,
+            "messages": self.messages.as_ref(),
+            "chat": self.chat.as_ref(),
+        })
     }
 }
 
@@ -135,11 +193,59 @@ pub struct RunHandle {
     pub signal: AbortSignal,
 }
 
+/// A live child session the parent can talk to (`send_to_agent`).
+///
+/// Holds a WEAK reference: the child owns its own lifetime (its `run_child`
+/// future), and a finished run must not be kept alive by the board that
+/// reports on it. `steer`/`follow_up` are the session's own synchronous,
+/// lock-free enqueue paths, so a message reaches a running child without
+/// blocking the sender.
+#[derive(Clone)]
+pub struct LiveChild {
+    pub run_id: u64,
+    pub agent: String,
+    session: std::sync::Weak<crate::agent_session::AgentSession>,
+}
+
+impl std::fmt::Debug for LiveChild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LiveChild")
+            .field("run_id", &self.run_id)
+            .field("agent", &self.agent)
+            .finish()
+    }
+}
+
+impl LiveChild {
+    /// Queue a message for delivery at the child's next turn boundary.
+    ///
+    /// Returns `None` when the child has already settled (its session
+    /// dropped), otherwise the real disposition. `steer` lands before the
+    /// next model request (the child can still change course this run);
+    /// `follow_up` lands once it would otherwise stop.
+    pub fn send(&self, text: &str, steer: bool) -> Option<crate::agent_session::Disposition> {
+        let session = self.session.upgrade()?;
+        Some(if steer {
+            session.steer(text)
+        } else {
+            session.follow_up(text)
+        })
+    }
+
+    /// Whether the child session is still alive (a message would reach it).
+    pub fn is_alive(&self) -> bool {
+        self.session.strong_count() > 0
+    }
+}
+
 /// The mutex-guarded board shared with the widget. Kept separate from the
 /// plugin-facing handle so the widget factory never holds a cycle back to the
 /// UI service.
 struct ActivityData {
     runs: Mutex<Vec<RunEntry>>,
+    /// Live child sessions by run id, for parent → child messages.
+    live: Mutex<Vec<LiveChild>>,
 }
 
 impl ActivityData {
@@ -175,11 +281,107 @@ impl SubagentActivity {
         Self {
             data: Arc::new(ActivityData {
                 runs: Mutex::new(Vec::new()),
+                live: Mutex::new(Vec::new()),
             }),
             next_id: AtomicU64::new(1),
             ui: RwLock::new(None),
             last_widget_repaint: Mutex::new(None),
         }
+    }
+
+    /// Register the live child session driving `run_id`, so the parent can
+    /// message it (`send_to_agent`). Replaces a stale entry for the same run.
+    pub fn bind_child(
+        &self,
+        run_id: u64,
+        agent: impl Into<String>,
+        session: std::sync::Weak<crate::agent_session::AgentSession>,
+    ) {
+        let mut live = self
+            .data
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(|child| child.run_id != run_id);
+        live.push(LiveChild {
+            run_id,
+            agent: agent.into(),
+            session,
+        });
+    }
+
+    /// Drop the live handle for a settled run.
+    pub fn unbind_child(&self, run_id: u64) {
+        self.data
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|child| child.run_id != run_id);
+    }
+
+    /// Record one agent-to-agent message on a run's coordination thread.
+    ///
+    /// `from` is `"parent"` or `"child"`; `kind` is `"steer"` (delivered
+    /// before the child's next model request) or `"follow_up"` (delivered once
+    /// it would otherwise stop). Repaints so the view switch shows the
+    /// exchange as it happens, and caps the thread so a long back-and-forth
+    /// cannot grow a run's retained state without bound.
+    pub fn note_chat(&self, run_id: u64, from: &str, kind: &str, text: &str) {
+        const MAX_CHAT_ENTRIES: usize = 64;
+        const MAX_CHAT_CHARS: usize = 4 * 1024;
+        let mut runs = self
+            .data
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(run) = runs.iter_mut().find(|run| run.id == run_id) else {
+            return;
+        };
+        let mut chat = run
+            .chat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        chat.push(serde_json::json!({
+            "from": from,
+            "kind": kind,
+            "text": cap_text(text.to_owned(), MAX_CHAT_CHARS),
+        }));
+        if chat.len() > MAX_CHAT_ENTRIES {
+            let excess = chat.len() - MAX_CHAT_ENTRIES;
+            chat.drain(0..excess);
+        }
+        drop(chat);
+        drop(runs);
+        self.repaint_throttled();
+    }
+
+    /// Every still-alive child session, in run order.
+    pub fn live_children(&self) -> Vec<LiveChild> {
+        let mut live = self
+            .data
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.retain(LiveChild::is_alive);
+        let mut children = live.clone();
+        children.sort_by_key(|child| child.run_id);
+        children
+    }
+
+    /// Resolve a run id (or an agent name) to a live child. An exact run id
+    /// wins; a name match accepts a unique live run of that agent, so a model
+    /// that only knows the agent it launched can still reach it.
+    pub fn live_child(&self, run_id: Option<u64>, agent: Option<&str>) -> Option<LiveChild> {
+        let children = self.live_children();
+        if let Some(id) = run_id {
+            return children.into_iter().find(|child| child.run_id == id);
+        }
+        let agent = agent?;
+        let mut matching = children.into_iter().filter(|child| child.agent == agent);
+        let first = matching.next()?;
+        // Ambiguous (two live runs of the same agent): report nothing rather
+        // than guess which one the caller meant.
+        matching.next().is_none().then_some(first)
     }
 
     /// Bind the session UI service (called from `SubagentPlugin::on_context`).
@@ -239,6 +441,8 @@ impl SubagentActivity {
             model: None,
             last: "starting…".to_owned(),
             output: String::new(),
+            messages: Arc::from([]),
+            chat: Mutex::new(Vec::new()),
             error: None,
             signal: signal.clone(),
         });
@@ -279,6 +483,10 @@ impl SubagentActivity {
         };
         run.usage = result.usage;
         run.model = result.model.clone();
+        // The full-view switch reads the child conversation, so keep the
+        // bounded projection here. `bounded_messages` applies the same
+        // 50 KB / per-result budget the parent tool result already carries.
+        run.messages = Arc::from(result.bounded_messages());
         let output = cap_text(
             super::get_final_output(&result.messages).unwrap_or_default(),
             MAX_OUTPUT_CHARS,
@@ -316,6 +524,9 @@ impl SubagentActivity {
         run.model = result.model.clone();
         run.state = state_of(result);
         run.finished = Some(Instant::now());
+        // Same bounded transcript the live update kept; a finished run must
+        // still serve the full-view switch.
+        run.messages = Arc::from(result.bounded_messages());
         run.output = cap_text(
             super::get_final_output(&result.messages).unwrap_or_default(),
             MAX_OUTPUT_CHARS,
@@ -752,7 +963,11 @@ impl OverlayComponent for SubagentOverlay {
                     }
                 }
                 if !snapshot.output.is_empty() {
-                    for line in wrap(&format!("output: {}", snapshot.output), width, 8) {
+                    // The conversation itself is the full-screen view's job
+                    // (`ctrl+shift+s`); repeating an 8 KB preview here would
+                    // duplicate it in a second, worse renderer. Only the
+                    // first line stays as a status glimpse.
+                    for line in wrap(&format!("last: {}", snapshot.last), width, 2) {
                         lines.push(line);
                     }
                 }
@@ -760,7 +975,7 @@ impl OverlayComponent for SubagentOverlay {
         }
         lines.push(String::new());
         lines.push(
-            "↑/↓ select · enter details · x abort · esc close"
+            "↑/↓ select · enter details · x abort · esc close · ctrl+shift+s view"
                 .chars()
                 .take(width)
                 .collect(),

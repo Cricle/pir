@@ -48,7 +48,8 @@
 | `PI_EXT_MEMORY_MB` / `PI_EXT_STACK_MB` / `PI_EXT_GC_THRESHOLD_MB` / `PI_EXT_CALL_TIMEOUT_MS` / `PI_EXT_HOOK_TIMEOUT_MS` / `PI_EXT_BEFORE_AGENT_START_TIMEOUT_MS` | Extension 运行时 QuickJS 限制与生命周期预算（覆盖 `extensionLimits`；见 [extensions.md](extensions.md)） |
 | `PIR_GC_PROFILE` | Extension 运行时的具名 GC 节奏 profile：`low` / `balanced`（4 MiB GC 阈值）/ `throughput`（16 MiB）。只设置基础默认值——settings 文件和 `PI_EXT_GC_THRESHOLD_MB` 会覆盖它。空值或未知值会被忽略并给出诊断，保持内置默认 |
 | `PIR_EXT_BYTECODE` | `0`/`false`/`off` 强制每个 JS shim 走源代码路径，而不用预编译的 QuickJS bytecode blob。开发辅助：blob 的 guard 头部记录的是 payload 而非源码，因此编辑 shim 的 `.js.txt` 而不重新生成，否则会加载旧代码 |
-| `PIR_EXT_BYTECODE_CACHE` | `0`/`false`/`off` 禁用磁盘 + 内存的 transpiled-module 缓存。默认开启：模块以 schema hash 为键，内存中上限 512 条 / 32 MiB，磁盘上 1024 个文件 / 64 MiB（淘汰至 768 条 / 48 MiB） |
+| `PIR_EXT_BYTECODE_CACHE` | `0`/`false`/`off` 禁用磁盘 + 内存的 transpiled-module 缓存。默认开启：模块以 schema hash 为键，内存中上限 512 条 / 32 MiB，磁盘上 1024 个文件 / 64 MiB（淘汰至 768 条 / 48 MiB）。小于 1 KiB 的源码不进缓存：blob 约为源码 2 倍大，微模块重新编译比读回更便宜 |
+| `PIR_EXT_WARM` | `0`/`false`/`off` 关闭安装期预热。默认开启：`pir install`/`pir update` 会把包内扩展模块及其相对导入预编译进字节码缓存，因此安装后的第一次会话不再付转译/编译成本（输出 `Warmed N extension module(s)`）。只编译不执行（`Module::declare` 不会运行插件代码），且永不让安装失败 |
 | `PIR_EXT_SHIM_SRC` | 非空（且不为 `0`/`false`/`off`）时，从 checkout 的 `src/extensions/api/js/*.js.txt` 读取每个 JS shim，而不用内嵌 blob。仅在编译时 checkout 路径仍存在时生效，因此安装后或移动过的二进制会静默继续使用 blob |
 | `PIR_QJS_ALLOC` / `PIR_QJS_ALLOC_STATS` | `PIR_QJS_ALLOC=pool`（不区分大小写）让 extension 运行时选用 pool 分配器；包括未设置在内的其他所有值保持默认分配器。`PIR_QJS_ALLOC_STATS=1`（精确值）收集 pool 分配器统计；未选择 pool 时忽略 |
 | `PIR_PACKAGE_COMMAND_TIMEOUT_MS` | 单个 package manager / git 子进程的截止时间（默认 300000 = 5 分钟）。正整数可覆盖，以便慢速网络也能完成；`0`/格式错误保持默认。注册表查询或克隆卡住时，绝不能永远阻塞启动或交互式的 `pir install` |

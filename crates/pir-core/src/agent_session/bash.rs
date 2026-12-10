@@ -248,6 +248,7 @@ impl AgentSession {
             "cancelled": result.cancelled,
             "truncated": result.truncated,
             "fullOutputPath": result.full_output_path,
+            "fullOutputError": result.full_output_error,
         });
         if self.is_streaming() || self.is_compacting() {
             // Defer to the end of the run (upstream `_pendingBashMessages`) or
@@ -310,6 +311,7 @@ impl AgentSession {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
         };
         self.record_bash_result_with_generation(command, &result, exclude_from_context, generation)
             .await;
@@ -336,6 +338,7 @@ impl AgentSession {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
         };
         self.record_bash_result(command, &result, exclude_from_context)
             .await;
@@ -355,6 +358,7 @@ impl AgentSession {
         let cancelled = details["cancelled"].as_bool().unwrap_or(false);
         let truncated = details["truncated"].as_bool().unwrap_or(false);
         let full_output_path = details["fullOutputPath"].as_str();
+        let full_output_error = details["fullOutputError"].as_str();
         let timestamp = crate::ai::util::now_ms();
         match &self.session {
             Some(session) => {
@@ -370,6 +374,7 @@ impl AgentSession {
                         cancelled,
                         truncated,
                         full_output_path,
+                        full_output_error,
                         exclude_from_context: exclude,
                         timestamp,
                     });
@@ -385,6 +390,7 @@ impl AgentSession {
                     cancelled,
                     truncated,
                     full_output_path,
+                    full_output_error,
                 );
                 let mut history = self
                     .history
@@ -465,6 +471,11 @@ pub struct BashResult {
     /// Path to the temp file holding the full output, when truncation spilled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
+    /// Why the full-output temp file could not be written, when the output was
+    /// truncated and the spill failed (upstream `BashResult.fullOutputError`,
+    /// `core/bash-executor.ts:143-158`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_output_error: Option<String>,
 }
 /// RAII guard around one out-of-loop shell's process-tree kill.
 ///
@@ -552,6 +563,7 @@ pub(crate) async fn run_shell_command(
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
         };
     }
     // Shell resolution + `shellCommandPrefix` (upstream `executeBash`,
@@ -575,6 +587,7 @@ pub(crate) async fn run_shell_command(
                 cancelled: false,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
             }
         }
     };
@@ -588,7 +601,15 @@ pub(crate) async fn run_shell_command(
         spawn.env("PATH", path);
     }
     spawn.args(shell.args());
-    if shell.stdin_transport() {
+    if shell.env_transport() {
+        // Windows Git Bash: the command travels in `PI_BASH_COMMAND`, the
+        // `-c` runner evals it (upstream `utils/shell.ts:41-47`).
+        spawn.env(
+            crate::coding_agent::tools::PI_BASH_COMMAND,
+            command.as_str(),
+        );
+        spawn.stdin(std::process::Stdio::null());
+    } else if shell.stdin_transport() {
         // Legacy WSL bash takes the command on stdin (`-s`).
         spawn.stdin(std::process::Stdio::piped());
     } else {
@@ -618,6 +639,7 @@ pub(crate) async fn run_shell_command(
                 cancelled: false,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
             }
         }
     };
@@ -645,6 +667,7 @@ pub(crate) async fn run_shell_command(
                     cancelled: false,
                     truncated: false,
                     full_output_path: None,
+                    full_output_error: None,
                 };
             }
             let _ = stdin.shutdown().await;
@@ -717,7 +740,7 @@ pub(crate) async fn run_shell_command(
             }
         }
         let status = child.wait().await.ok();
-        let (output, truncated, full_output_path) = capture.finish();
+        let (output, truncated, full_output_path, full_output_error) = capture.finish();
         // The command reached its own teardown: backgrounded descendants keep
         // running (upstream kills only on abort/timeout), so the guard must
         // not fire at scope exit.
@@ -732,10 +755,11 @@ pub(crate) async fn run_shell_command(
             cancelled,
             truncated,
             full_output_path,
+            full_output_error,
         };
     }
     let status = child.wait().await.ok();
-    let (output, truncated, full_output_path) = capture.finish();
+    let (output, truncated, full_output_path, full_output_error) = capture.finish();
     tree_kill.disarm();
     BashResult {
         output,
@@ -743,6 +767,7 @@ pub(crate) async fn run_shell_command(
         cancelled: false,
         truncated,
         full_output_path,
+        full_output_error,
     }
 }
 
@@ -787,8 +812,9 @@ static BASH_SPILL_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// Rust O_EXCL) so the call fails rather than following a symlink or
 /// overwriting a pre-planted file in the shared temp directory. On Unix the
 /// file is created with mode 0600 (owner-only, matching the coding-agent bash
-/// tool); `None` when creation fails.
-fn create_bash_spill_file() -> Option<(std::fs::File, std::path::PathBuf)> {
+/// tool). The error string is the reason a truncated result reports as
+/// `full_output_error`.
+fn create_bash_spill_file_checked() -> Result<(std::fs::File, std::path::PathBuf), String> {
     let path = std::env::temp_dir().join(format!(
         "pir-shell-{}-{}-{}",
         std::process::id(),
@@ -804,8 +830,13 @@ fn create_bash_spill_file() -> Option<(std::fs::File, std::path::PathBuf)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(&path).ok()?;
-    Some((file, path))
+    let file = options.open(&path).map_err(|error| {
+        format!(
+            "could not create the full-output file at {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok((file, path))
 }
 
 /// Bounded rolling capture for [`run_shell_command`]'s interleaved
@@ -822,8 +853,11 @@ struct BashOutputCapture {
     spill: Option<(std::fs::File, std::path::PathBuf)>,
     /// Latched spill failure: the file can no longer be the complete stream
     /// and must not be advertised as `full_output_path` (advertising a
-    /// truncated file would point the caller at silent output loss).
-    spill_failed: bool,
+    /// truncated file would point the caller at silent output loss). The
+    /// REASON rides along as `full_output_error`, which upstream reports when
+    /// the output was truncated and the file could not be written
+    /// (`BashResult.fullOutputError`, `core/bash-executor.ts:143-158`).
+    spill_failed: Option<String>,
     /// The retained `tail` was appended to the spill file, so the file now
     /// holds the complete stream; a later eviction must not re-write the
     /// buffered head.
@@ -835,7 +869,7 @@ impl BashOutputCapture {
         Self {
             tail: Vec::new(),
             spill: None,
-            spill_failed: false,
+            spill_failed: None,
             tail_flushed: false,
         }
     }
@@ -865,21 +899,25 @@ impl BashOutputCapture {
         if self.tail_flushed {
             // Defensive: the buffered head already went into the file with
             // the tail flush, so writing it again would duplicate it.
-            self.spill_failed = true;
+            self.latch_spill_failure(
+                "the full-output file already holds the flushed tail".to_owned(),
+            );
         } else {
             // Latch spill failures: a failed creation is never retried per
             // chunk, and a failed evicted-prefix write (disk full, the file
             // vanishing) marks the spill file incomplete so the result stops
             // advertising it as the full output.
-            if self.spill.is_none() && !self.spill_failed {
-                match create_bash_spill_file() {
-                    Some(spill) => self.spill = Some(spill),
-                    None => self.spill_failed = true,
+            if self.spill.is_none() && self.spill_failed.is_none() {
+                match create_bash_spill_file_checked() {
+                    Ok(spill) => self.spill = Some(spill),
+                    Err(error) => self.latch_spill_failure(error),
                 }
             }
             if let Some((file, _)) = self.spill.as_mut() {
-                if std::io::Write::write_all(file, &self.tail[..excess]).is_err() {
-                    self.spill_failed = true;
+                if let Err(error) = std::io::Write::write_all(file, &self.tail[..excess]) {
+                    self.latch_spill_failure(format!(
+                        "could not append to the full-output file: {error}"
+                    ));
                 }
             }
         }
@@ -896,24 +934,31 @@ impl BashOutputCapture {
     /// appended exactly once. A latched spill failure (or a fresh failure
     /// here) yields `None`.
     fn spill_if_needed(&mut self, full_text: &str) -> Option<String> {
-        if self.spill_failed {
+        if self.spill_failed.is_some() {
             return None;
         }
         if self.spill.is_none() {
-            let Some((mut file, path)) = create_bash_spill_file() else {
-                self.spill_failed = true;
-                return None;
+            let (mut file, path) = match create_bash_spill_file_checked() {
+                Ok(spill) => spill,
+                Err(error) => {
+                    self.latch_spill_failure(error);
+                    return None;
+                }
             };
-            if std::io::Write::write_all(&mut file, full_text.as_bytes()).is_err() {
-                self.spill_failed = true;
+            if let Err(error) = std::io::Write::write_all(&mut file, full_text.as_bytes()) {
+                self.latch_spill_failure(format!(
+                    "could not write the full output to the temp file: {error}"
+                ));
                 return None;
             }
             self.spill = Some((file, path));
             self.tail_flushed = true;
         } else if !self.tail_flushed {
             if let Some((file, _)) = self.spill.as_mut() {
-                if std::io::Write::write_all(file, &self.tail).is_err() {
-                    self.spill_failed = true;
+                if let Err(error) = std::io::Write::write_all(file, &self.tail) {
+                    self.latch_spill_failure(format!(
+                        "could not write the full output to the temp file: {error}"
+                    ));
                     return None;
                 }
             }
@@ -924,12 +969,22 @@ impl BashOutputCapture {
             .map(|(_, path)| path.to_string_lossy().into_owned())
     }
 
-    /// Final `(output, truncated, full_output_path)` triple with the same
-    /// tail-truncation semantics `truncate_tail` previously applied to the
-    /// whole buffer: the window always contains the final `2 × max_bytes`
-    /// bytes, so the retained content is byte-identical, and an evicted
-    /// prefix always implies truncation.
-    fn finish(&mut self) -> (String, bool, Option<String>) {
+    /// Record the FIRST spill failure and its reason; later failures add
+    /// nothing (the first one already explains the loss).
+    fn latch_spill_failure(&mut self, reason: String) {
+        if self.spill_failed.is_none() {
+            self.spill_failed = Some(reason);
+        }
+    }
+
+    /// Final `(output, truncated, full_output_path, full_output_error)` with
+    /// the same tail-truncation semantics `truncate_tail` previously applied
+    /// to the whole buffer: the window always contains the final
+    /// `2 × max_bytes` bytes, so the retained content is byte-identical, and
+    /// an evicted prefix always implies truncation. The error is reported only
+    /// when truncation happened and the file could not be written (upstream
+    /// gates the field on exactly that pair).
+    fn finish(&mut self) -> (String, bool, Option<String>, Option<String>) {
         let text = self.tail_string();
         let truncation = truncate_tail(&text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
         let full_output_path = if truncation.truncated {
@@ -937,7 +992,17 @@ impl BashOutputCapture {
         } else {
             None
         };
-        (truncation.content, truncation.truncated, full_output_path)
+        let full_output_error = if full_output_path.is_none() {
+            self.spill_failed.clone()
+        } else {
+            None
+        };
+        (
+            truncation.content,
+            truncation.truncated,
+            full_output_path,
+            full_output_error,
+        )
     }
 }
 

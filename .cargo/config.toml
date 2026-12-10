@@ -24,3 +24,15 @@ linker = "rust-lld"
 # reporting a stack overflow (0xc00000fd) caused only by the missing variable.
 [env]
 RUST_MIN_STACK = "8388608"
+
+# CI runs `scripts/test_parallel.ps1`, which shards the suite and gives each
+# shard `max(4, cores / shards)` libtest threads. A bare local `cargo test
+# --test zz_merged_N` uses one thread per logical CPU instead, which on a
+# many-core box turns every wall-clock assertion into a race (the per-harness
+# runs in this tree are green at 4 threads and flake at 16). Not set here as a
+# default: it would slow every ordinary `cargo test`. When a harness flakes
+# locally, re-run it the way CI does:
+#
+#   cargo test -p pir-sdk --test zz_merged_7 -- --test-threads=4
+#
+# and compare before blaming the code.

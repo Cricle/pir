@@ -3,7 +3,7 @@
 pir ships a frozen provider catalog and resolves every request through the same
 four layers: CLI flags, settings, `models.json`, and the built-in catalog. This
 page covers model resolution, custom gateways, credentials, and the Claude Code
-environment. The 43-provider / 1,767-entry catalog is pinned by
+environment. The 43-provider / 1,775-entry catalog is pinned by
 `tests/suites/ai_catalog_full_w10.rs`.
 
 ## Resolution order
@@ -37,10 +37,23 @@ command that prints one.
 pir auth                   # chooser when unconfigured, else the status report
 pir auth status            # OAuth + API-key state per provider
 pir auth login <provider>  # run the provider's OAuth flow
+pir auth login <provider> --api-key     # save an API key instead
+pir auth login <provider> --no-browser  # do not open a browser (device code)
 pir auth logout <provider> # clear the stored credential
 pir auth check             # resolve credentials without sending a request
 pir auth print-api-key     # print the resolved key for the current model
 ```
+
+`--api-key` saves an API key through the provider's api-key login instead of
+signing in with an account; a provider that exposes no such login refuses and
+names the account sign-in as the way in. `--no-browser` keeps the browser shut:
+the browser sign-in method is skipped in favour of the next one (e.g. device
+code), a flow whose only method is the browser sign-in still runs but never
+opens the URL, and the "To use … instead, run …" hint names the skipped method.
+The two flags cannot be combined (`--no-browser only applies to account
+sign-in; omit it with --api-key.`). After a successful login pir refreshes that
+provider's model catalog, and a Radius login points the global `mcp.json`'s
+Radius server at the login.
 
 ### OAuth providers
 
@@ -284,6 +297,21 @@ the clamped request, and the worker reports the truth.
 - `cost` — per-Mtok rates for `/session` cost rendering and usage rebilling.
 - `--list-models [search]` lists the resolved registry with a fuzzy filter;
   `pir models` prints the configured model; `pir models list` lists all.
+
+### Image-generation APIs
+
+An image model's `api` decides which provider surface generates it:
+
+| `api` | Endpoint | Body |
+|---|---|---|
+| `openrouter-chat-images` | `POST {baseUrl}/chat/completions` | Chat completions; the image comes back in the assistant message |
+| `openrouter-images` | `POST {baseUrl}/images` | OpenRouter's image endpoint: `model`, `prompt` (text parts joined by a blank line), `response_format: b64_json`, plus `input_references` for image inputs |
+
+Every built-in OpenRouter image entry carries `openrouter-chat-images`: the
+catalog does not retain models.dev `endpoints` metadata, so the per-model
+`/api/v1/images` selection upstream derives from it cannot be reproduced
+offline. `openrouter-images` is fully implemented for entries that declare it
+(a `models.json` override can), and both surfaces are exercised by the unit suites.
 
 ## See also
 

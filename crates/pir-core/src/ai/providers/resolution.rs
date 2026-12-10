@@ -27,15 +27,20 @@ use crate::ai::types::{Model, ThinkingLevel};
 pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 
 /// Default chat model ids per provider (upstream `defaultModelPerProvider`,
-/// model-resolver.ts:20-59 at v1.5.2).
+/// model-resolver.ts:18-62 at v1.8.0).
+///
+/// v1.8.0 moved `openai`, `azure` and `openai-codex` to `gpt-6.2-sol` (same
+/// price as 6.1 Sol) and deliberately left `github-copilot` on `gpt-6.1-sol`.
+/// `gpt-6.1-sol` stays in the catalog, and upstream ships NO settings
+/// migration for saved ids: a saved `gpt-6.1-sol` must keep resolving.
 pub fn default_model_per_provider() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
         ("ant-ling", "Ring-2.6-1T"),
         ("anthropic", "claude-opus-5-5"),
-        ("openai", "gpt-6.1-sol"),
-        ("azure", "gpt-6.1-sol"),
-        ("openai-codex", "gpt-6.1-sol"),
+        ("openai", "gpt-6.2-sol"),
+        ("azure", "gpt-6.2-sol"),
+        ("openai-codex", "gpt-6.2-sol"),
         ("radius", "balanced"),
         ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
         ("deepseek", "deepseek-v4-pro"),

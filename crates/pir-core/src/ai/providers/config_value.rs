@@ -384,11 +384,19 @@ pub fn execute_command_with_timeout_at(
 fn fallback_shell_config() -> crate::coding_agent::tools::ShellConfig {
     #[cfg(windows)]
     {
-        crate::coding_agent::tools::ShellConfig::explicit("cmd", vec!["/C"], false)
+        crate::coding_agent::tools::ShellConfig::explicit(
+            "cmd",
+            vec!["/C"],
+            crate::coding_agent::tools::ShellCommandTransport::Argv,
+        )
     }
     #[cfg(not(windows))]
     {
-        crate::coding_agent::tools::ShellConfig::explicit("sh", vec!["-c"], false)
+        crate::coding_agent::tools::ShellConfig::explicit(
+            "sh",
+            vec!["-c"],
+            crate::coding_agent::tools::ShellCommandTransport::Argv,
+        )
     }
 }
 

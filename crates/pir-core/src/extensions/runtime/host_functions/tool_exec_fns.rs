@@ -320,12 +320,24 @@ pub(super) fn register_tool_exec_host_fns(
                             }
                         },
                     };
+                    let setup = match payload.get("setup") {
+                        None | Some(JsonValue::Null) => None,
+                        Some(value) => match value.as_u64() {
+                            Some(token) => Some(token),
+                            None => {
+                                return format!(
+                                    "{{\"error\":\"{name}: setup must be a callback token\"}}"
+                                )
+                            }
+                        },
+                    };
                     let action = match name.as_str() {
                         "newSession" => crate::agent_session::SessionCommandAction::NewSession {
                             parent_session: payload
                                 .get("parentSession")
                                 .and_then(JsonValue::as_str)
                                 .map(String::from),
+                            setup,
                             with_session,
                         },
                         "fork" => crate::agent_session::SessionCommandAction::Fork {

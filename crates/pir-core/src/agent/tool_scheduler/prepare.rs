@@ -31,6 +31,17 @@ pub(super) struct PreparedCall {
     pub(super) call: PreparedToolCall,
     /// The call asked for background execution (`background: true`).
     pub(super) background: bool,
+    /// Whether the model SPELLED `background` out in the call payload.
+    ///
+    /// [`Self::background`] alone cannot answer this any more: a tool may have
+    /// an implicit background default (today only `subagent`, whose description
+    /// promises a placeholder result). An IMPLICIT background request is
+    /// degraded to a foreground run when the host installed no detach sink,
+    /// because the tool would otherwise be refused outright on every headless
+    /// embedder. An EXPLICIT `background: true` keeps the refusal: the model
+    /// asked for something the host cannot do, and silently rewriting that
+    /// intent would hide the limitation.
+    pub(super) background_explicit: bool,
 }
 
 /// One batch's preflight request: the calls to prepare and the scheduler-wide
@@ -53,6 +64,10 @@ pub(super) struct BatchPreflight<'a> {
     pub(super) progress: Option<&'a ToolExecutionProgress>,
     /// The installed extension/plugin faces (`None` = none installed).
     pub(super) faces: Option<&'a ToolEventFaces>,
+    /// Whether `subagent` runs detached when the model left `background` out
+    /// (`ToolSchedulerConfig::subagent_background_default`). Interactive hosts
+    /// turn this on; headless ones keep the tool call blocking.
+    pub(super) subagent_background_default: bool,
 }
 
 /// Preflight every call in source order (lookup, `background` extraction,
@@ -95,6 +110,7 @@ pub(super) async fn prepare_calls(
         aborted_flag,
         progress,
         faces,
+        subagent_background_default,
     } = batch;
     let mut prepared: Vec<PreparedCall> = Vec::new();
     let mut results: Vec<FinalizedToolCall> = Vec::new();
@@ -206,8 +222,13 @@ pub(super) async fn prepare_calls(
         // The shared `background` argument is the scheduler's, not the tool's:
         // take it out BEFORE validation so a tool with
         // `additionalProperties: false` never rejects it, and the tool itself
-        // never sees it.
-        let background = take_background_argument(&mut call.arguments);
+        // never sees it. `None` means the model left the key out, which lets a
+        // tool with a background-by-default description (`subagent`) run
+        // detached without an explicit flag.
+        let requested = take_background_argument(&mut call.arguments);
+        let background_explicit = requested.is_some();
+        let background = requested
+            .unwrap_or_else(|| subagent_background_default && call.tool_name == "subagent");
         // A final-parse failure reported by the provider is rejected before
         // schema validation (upstream `validateToolArguments`): the model sees
         // a normal error tool result and can retry, instead of the stream
@@ -461,6 +482,7 @@ pub(super) async fn prepare_calls(
                 execution_mode: tool.execution_mode(),
             },
             background,
+            background_explicit,
         };
         // Before hook (blocking prevents execution). A panicking host hook is
         // isolated as a block (fail closed) instead of unwinding preflight.
@@ -553,11 +575,10 @@ async fn push_failure(
 /// the scheduler: only a JSON `true` requests background execution, and the key
 /// is removed either way so tools with `additionalProperties: false` never
 /// reject it and no tool ever sees it.
-fn take_background_argument(args: &mut serde_json::Value) -> bool {
+fn take_background_argument(args: &mut serde_json::Value) -> Option<bool> {
     args.as_object_mut()
         .and_then(|object| object.remove("background"))
         .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }
 
 /// Validate arguments against the tool's declared JSON Schema.

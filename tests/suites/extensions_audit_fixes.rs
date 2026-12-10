@@ -1117,6 +1117,154 @@ async fn command_context_with_session_callbacks_ride_a_token_and_run() {
 }
 
 // ---------------------------------------------------------------------------
+// v1.8 `ctx.newSession({setup})` (upstream agent-session-runtime.ts:273-279),
+// `pi.appendUsage(record)` (types.ts:1807-1811) and the ModelRegistry
+// read-backs (`getRegisteredProviderIds` / `getRegisteredProviderConfig` /
+// `getRegisteredNativeProvider` / `getError`).
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn new_session_setup_callback_rides_a_token_and_append_usage_is_queued() {
+    let dir = fixture_dir("new-session-setup");
+    let handle = ExtensionHandle::start(handle_config(&dir, false)).expect("runtime");
+    seed_and_load(
+        &handle,
+        &dir,
+        "ext.ts",
+        r#"
+        export default function (pi) {
+            pi.registerCommand("setup-new", {
+                handler: async (_args, ctx) => {
+                    await ctx.newSession({
+                        setup: async (sessionManager) => {
+                            globalThis.__setup_runs = (globalThis.__setup_runs ?? 0) + 1;
+                            globalThis.__setup_id = sessionManager.getSessionId();
+                        },
+                    });
+                },
+            });
+            pi.registerCommand("record-usage", {
+                handler: async () => {
+                    pi.appendUsage({
+                        kind: "subagent",
+                        provider: "fake",
+                        model: "fake-model",
+                        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                        note: "explorer",
+                    });
+                },
+            });
+            pi.registerCommand("registry-probe", {
+                handler: async (_args, ctx) => {
+                    pi.registerProvider("probe-config", {
+                        api: "openai-completions",
+                        baseUrl: "http://localhost",
+                        apiKey: "probe-key",
+                    });
+                    pi.registerProvider({
+                        id: "probe-native",
+                        name: "Probe Native",
+                        baseUrl: "http://localhost",
+                        getModels: () => [],
+                    });
+                    const config = ctx.modelRegistry.getRegisteredProviderConfig("probe-config");
+                    globalThis.__registry_probe = {
+                        ids: ctx.modelRegistry.getRegisteredProviderIds().slice().sort(),
+                        configApi: config && config.api,
+                        configHasKey: !!(config && config.apiKey),
+                        nativeName: ctx.modelRegistry.getRegisteredNativeProvider("probe-native")?.name,
+                        missingNative: ctx.modelRegistry.getRegisteredNativeProvider("probe-config"),
+                        error: ctx.modelRegistry.getError() ?? null,
+                    };
+                },
+            });
+        }
+        "#,
+    )
+    .await;
+
+    handle.update_session_context(pir::extensions::SessionContextSnapshot {
+        session_id: Some("first-session".to_owned()),
+        ..Default::default()
+    });
+
+    let outcome = handle
+        .dispatch_command("setup-new", "")
+        .await
+        .expect("dispatch");
+    assert!(outcome.ok, "{:?}", outcome.error);
+    let actions = take_session_command_actions();
+    let Some(SessionCommandAction::NewSession { setup, .. }) = actions.first() else {
+        panic!("expected a NewSession action, got {actions:?}");
+    };
+    let token = setup.expect("the setup token rides the action");
+
+    handle.update_session_context(pir::extensions::SessionContextSnapshot {
+        session_id: Some("replacement-session".to_owned()),
+        ..Default::default()
+    });
+    handle
+        .call_session_setup(token)
+        .await
+        .expect("the host-side setup bridge runs the registered function");
+    assert_eq!(probe(&handle, "globalThis.__setup_runs").await, json!(1));
+    assert_eq!(
+        probe(&handle, "globalThis.__setup_id").await,
+        json!("replacement-session"),
+        "setup receives the replacement session's manager"
+    );
+    assert!(
+        handle.call_session_setup(token).await.is_err(),
+        "the setup token is one-shot"
+    );
+
+    let outcome = handle
+        .dispatch_command("record-usage", "")
+        .await
+        .expect("dispatch");
+    assert!(outcome.ok, "{:?}", outcome.error);
+    let usage = handle
+        .take_notifications(|notification| matches!(notification, Notification::AppendUsage { .. }))
+        .into_iter()
+        .find_map(|notification| match notification {
+            Notification::AppendUsage { payload } => Some(payload),
+            _ => None,
+        })
+        .expect("appendUsage queues one AppendUsage notification");
+    assert_eq!(usage["kind"], json!("subagent"));
+    assert_eq!(usage["provider"], json!("fake"));
+    assert_eq!(usage["note"], json!("explorer"));
+    assert_eq!(usage["usage"]["totalTokens"], json!(15));
+
+    let outcome = handle
+        .dispatch_command("registry-probe", "")
+        .await
+        .expect("dispatch");
+    assert!(outcome.ok, "{:?}", outcome.error);
+    let registry = probe(&handle, "globalThis.__registry_probe").await;
+    assert_eq!(
+        registry["ids"],
+        json!(["probe-config", "probe-native"]),
+        "both registration forms appear in getRegisteredProviderIds"
+    );
+    assert_eq!(registry["configApi"], json!("openai-completions"));
+    assert_eq!(registry["configHasKey"], json!(true));
+    assert_eq!(registry["nativeName"], json!("Probe Native"));
+    assert_eq!(
+        registry["missingNative"],
+        Value::Null,
+        "a config-form provider has no native Provider object"
+    );
+    assert_eq!(
+        registry["error"],
+        Value::Null,
+        "a clean models.json reports no error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // Audit §4 #29: a JS tool's declared label reaches the native AgentTool
 // contract
 // ---------------------------------------------------------------------------

@@ -689,6 +689,14 @@ pub struct PluginHost {
     /// ONE context per host, replaced wholesale on rebind; plugins receive
     /// identity-scoped clones through `on_context`.
     context: RwLock<Option<PluginContext>>,
+    /// The modes the loaded plugins defined, merged once at build time.
+    ///
+    /// Kept on the host (not in the context) because it is derived from the
+    /// registry, and re-deriving it on every `bind_context` would let a
+    /// rebind observe a half-merged registry. `bind_context` attaches it to
+    /// every context it hands out, so a plugin reads it through
+    /// [`PluginContext::modes`](crate::plugins::PluginContext::modes).
+    mode_registry: RwLock<Arc<super::mode_registry::ModeRegistry>>,
     /// The last [`SessionContextSnapshot`] pushed through
     /// [`PluginHost::update_session_context`], retained so native plugins and
     /// the live session service read the exact payload instead of rebuilding
@@ -940,24 +948,38 @@ async fn dispatch_native_event(
 /// are mirrored. Informational results (`Generic` payloads for
 /// `project_trust`, `turn_end`, ...) stay in [`EmitOutcome::result`] only.
 fn apply_merged_result_to_payload(event: &str, payload: &mut JsonValue, result: &JsonValue) {
+    // A plugin receives `&mut JsonValue` and may replace the whole event with
+    // a non-object. `serde_json`'s `IndexMut` panics on that shape, and the
+    // panic would unwind the agent loop (only `on_event` itself is isolated).
+    // The merge is host-owned, so a non-object payload means "nothing to
+    // merge": skip it and leave a diagnostic instead of crashing the run.
+    let Some(map) = payload.as_object_mut() else {
+        crate::ext_diag!(
+            "[plugins] {event} handler replaced the payload with a non-object; merge skipped"
+        );
+        return;
+    };
     match event {
         "message_end" => {
             if let Some(message) = result.get("message").filter(|value| !value.is_null()) {
-                payload["message"] = message.clone();
+                map.insert("message".to_owned(), message.clone());
             }
         }
         "context" | "context_with_system" => {
             if let Some(messages) = result.get("messages").filter(|value| !value.is_null()) {
-                payload["messages"] = messages.clone();
+                map.insert("messages".to_owned(), messages.clone());
             }
         }
         "before_agent_start" => {
             if let Some(prompt) = result.get("systemPrompt").and_then(JsonValue::as_str) {
-                payload["systemPrompt"] = JsonValue::String(prompt.to_owned());
+                map.insert(
+                    "systemPrompt".to_owned(),
+                    JsonValue::String(prompt.to_owned()),
+                );
             }
             for key in ["message", "messages"] {
                 if let Some(value) = result.get(key).filter(|value| !value.is_null()) {
-                    payload[key] = value.clone();
+                    map.insert(key.to_owned(), value.clone());
                 }
             }
         }
@@ -970,7 +992,7 @@ fn apply_merged_result_to_payload(event: &str, payload: &mut JsonValue, result: 
                 "usage",
             ] {
                 if let Some(value) = result.get(key) {
-                    payload[key] = value.clone();
+                    map.insert(key.to_owned(), value.clone());
                 }
             }
         }
@@ -980,19 +1002,18 @@ fn apply_merged_result_to_payload(event: &str, payload: &mut JsonValue, result: 
             // already mirrors its own replacement into `payload.payload`, and
             // the common native handler (`tool-repair`) mutates that same tree
             // in place and returns it. Only write when the payload still holds
-            // a different body, so the hot per-request path pays no extra
-            // full-body clone and a later handler still observes a native
+            // a different body, so a later handler still observes a native
             // replacement that did not mutate the event.
-            if !result.is_null() && payload.get("payload") != Some(result) {
-                payload["payload"] = result.clone();
+            if !result.is_null() && map.get("payload") != Some(result) {
+                map.insert("payload".to_owned(), result.clone());
             }
         }
         "input" => {
             if let Some(text) = result.get("text").and_then(JsonValue::as_str) {
-                payload["text"] = JsonValue::String(text.to_owned());
+                map.insert("text".to_owned(), JsonValue::String(text.to_owned()));
             }
             if let Some(images) = result.get("images").filter(|value| !value.is_null()) {
-                payload["images"] = images.clone();
+                map.insert("images".to_owned(), images.clone());
             }
         }
         _ => {}
@@ -1018,21 +1039,27 @@ fn sync_payload_into_result(event: &str, payload: &JsonValue, result: &mut JsonV
     if !result.is_object() {
         return;
     }
+    // `result` is host-owned and known to be an object (checked above); the
+    // `serde_json` index helper still panics on a non-object, so take the map
+    // once and write through it.
+    let Some(map) = result.as_object_mut() else {
+        return;
+    };
     match event {
         "message_end" => {
             if let Some(message) = payload.get("message") {
-                result["message"] = message.clone();
+                map.insert("message".to_owned(), message.clone());
             }
         }
         "context" | "context_with_system" => {
             if let Some(messages) = payload.get("messages") {
-                result["messages"] = messages.clone();
+                map.insert("messages".to_owned(), messages.clone());
             }
         }
         "before_agent_start" => {
             for key in ["systemPrompt", "message", "messages"] {
                 if let Some(value) = payload.get(key) {
-                    result[key] = value.clone();
+                    map.insert(key.to_owned(), value.clone());
                 }
             }
         }
@@ -1045,18 +1072,31 @@ fn sync_payload_into_result(event: &str, payload: &JsonValue, result: &mut JsonV
                 "usage",
             ] {
                 if let Some(value) = payload.get(key) {
-                    result[key] = value.clone();
+                    map.insert(key.to_owned(), value.clone());
                 }
             }
         }
         "input" => {
             for key in ["text", "images"] {
                 if let Some(value) = payload.get(key) {
-                    result[key] = value.clone();
+                    map.insert(key.to_owned(), value.clone());
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// Replace the `data` field of a terminal-input event without panicking when
+/// a handler replaced the payload with a non-object (the same hostile shape
+/// [`apply_merged_result_to_payload`] guards).
+fn set_payload_data(payload: &mut JsonValue, data: String) {
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("data".to_owned(), JsonValue::String(data));
+    } else {
+        crate::ext_diag!(
+            "[plugins] terminal_input handler replaced the payload with a non-object; `data` rewrite dropped"
+        );
     }
 }
 
@@ -1385,6 +1425,7 @@ impl PluginHost {
             mcp_plugin_index,
             shut_down: AtomicBool::new(false),
             context: RwLock::new(None),
+            mode_registry: RwLock::new(Arc::new(super::mode_registry::ModeRegistry::new())),
             session_context: RwLock::new(None),
             session_entries: RwLock::new(None),
             bind_lock: Mutex::new(()),
@@ -1407,6 +1448,33 @@ impl PluginHost {
     /// The ordered plugin list.
     pub fn plugins(&self) -> &[Arc<dyn AgentPlugin>] {
         &self.plugins
+    }
+
+    /// The subagent builtin's run board as plain JSON rows, or empty when the
+    /// build has no `subagent` feature.
+    ///
+    /// The unconditional signature is deliberate: a front end (the TUI's
+    /// full-view switch) compiles against this host with a feature set that
+    /// excludes the builtin, so naming `RunSnapshot` there would not build.
+    /// Each row carries `id`, `agent`, `task`, `mode`, `step`, `state`
+    /// (`"running" | "done" | "failed" | "aborted"`), `elapsed_ms`, `turns`,
+    /// `tokens`, `model`, `last`, `output`, `error` and `messages` (the
+    /// bounded child transcript).
+    pub fn subagent_run_rows(&self) -> Vec<JsonValue> {
+        #[cfg(feature = "subagent")]
+        {
+            self.plugins
+                .iter()
+                .filter_map(|plugin| plugin.subagent_capability())
+                // One capability per host in practice; the loop keeps a
+                // replacement builtin additive instead of last-wins.
+                .flat_map(|capability| capability.subagent_run_rows())
+                .collect()
+        }
+        #[cfg(not(feature = "subagent"))]
+        {
+            Vec::new()
+        }
     }
 
     /// The native dialog request/reply cell.
@@ -1557,7 +1625,7 @@ impl PluginHost {
                 }
                 PluginEventOutcome::TerminalInput { consume, data } => {
                     if let Some(next) = data {
-                        payload["data"] = JsonValue::String(next);
+                        set_payload_data(&mut payload, next);
                     }
                     if consume {
                         return TerminalInputAction::Consume;
@@ -1586,7 +1654,7 @@ impl PluginHost {
                             PluginEventOutcome::from_wire("terminal_input", &outcome.result)
                         {
                             if let Some(next) = data {
-                                payload["data"] = JsonValue::String(next);
+                                set_payload_data(&mut payload, next);
                             }
                             if consume {
                                 return TerminalInputAction::Consume;
@@ -1656,7 +1724,16 @@ impl PluginHost {
             .context_epoch
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let bound = ctx.with_epoch(Arc::clone(&self.context_epoch), epoch);
+        // Attach the merged mode registry before the context is stored, so a
+        // plugin's `on_context` can already resolve every mode this host
+        // loaded. The registry is rebuilt from the current plugin list on each
+        // bind: a `/reload` can add or drop a mode plugin, and a stale registry
+        // would keep advertising a mode nobody defines.
+        let bound = ctx
+            .with_epoch(Arc::clone(&self.context_epoch), epoch)
+            .with_mode_service(
+                self.current_mode_registry() as Arc<dyn crate::plugins::services::ModeService>
+            );
         // Store before notifying: an `on_context` implementation may consult
         // `host.context()` (e.g. to hand the context to a worker) and must
         // observe the new binding.
@@ -1670,6 +1747,31 @@ impl PluginHost {
             // callback: the remaining plugins (and the caller) keep running.
             let _ = run_isolated_sync(plugin, "on_context", || plugin.on_context(&plugin_ctx));
         }
+    }
+
+    /// The modes the loaded plugins define, merged from the live registry.
+    ///
+    /// Rebuilt on each call rather than cached: the plugin list changes only on
+    /// `/reload`, and the merge is a handful of map inserts, so a cache would
+    /// buy nothing and could go stale. Duplicate labels resolve first-wins
+    /// (dispatch order), matching tools and commands.
+    pub fn current_mode_registry(&self) -> Arc<super::mode_registry::ModeRegistry> {
+        let mut merged = super::mode_registry::ModeRegistry::new();
+        let registry = self.registry();
+        for plugin in registry.plugins() {
+            for definition in &plugin.registrations.modes {
+                // A duplicate (or an ill-formed label) is a plugin author's
+                // bug, not a session failure: the first definition wins and
+                // the rest are dropped, exactly like a duplicate tool name.
+                let _ = merged.install(definition.clone(), plugin.info.path.as_str());
+            }
+        }
+        let merged = Arc::new(merged);
+        *self
+            .mode_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&merged);
+        merged
     }
 
     /// The context currently bound through [`Self::bind_context`], if any.
@@ -1864,12 +1966,12 @@ impl PluginHost {
     /// from more than one lifecycle seam) is a no-op. `/reload` re-runs
     /// [`AgentPlugin::on_reload`], not this.
     pub async fn run_init_hooks(&self) -> Vec<(String, String)> {
-        if self.init_hooks_run.swap(true, Ordering::SeqCst) {
+        if self.init_hooks_run.load(Ordering::SeqCst) {
             return Vec::new();
         }
         let mut failures: Vec<(String, String)> = Vec::new();
         for plugin in &self.plugins {
-            match run_isolated_hook(plugin.on_init()).await {
+            match self.run_lifecycle_hook(plugin.on_init()).await {
                 Ok(()) => {}
                 Err(error) => {
                     let path = plugin.info().path.clone();
@@ -1878,7 +1980,28 @@ impl PluginHost {
                 }
             }
         }
+        // Set only after the pass completes: a host torn down mid-pass (or a
+        // hook that timed out) can be retried instead of silently reporting
+        // "initialized" with the remaining plugins skipped.
+        self.init_hooks_run.store(true, Ordering::SeqCst);
         failures
+    }
+
+    /// Await one lifecycle hook under the native per-call deadline, behind the
+    /// panic boundary. A hook that never resolves must not pin the agent loop
+    /// or session teardown the way an unbounded `on_init`/`on_shutdown` would;
+    /// a timeout becomes a diagnostic and the remaining plugins still run.
+    async fn run_lifecycle_hook<F>(&self, future: F) -> Result<(), String>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>> + Send,
+    {
+        let Some(timeout) = self.native_call_timeout() else {
+            return run_isolated_hook(future).await;
+        };
+        match tokio::time::timeout(timeout, run_isolated_hook(future)).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("timed out after {} ms", timeout.as_millis())),
+        }
     }
 
     /// Whether [`Self::run_init_hooks`] has already run for this host.
@@ -2100,10 +2223,16 @@ impl PluginHost {
         let mut acc = MergedEmit::new();
         for index in self.native_events.dispatch_indices(event, false) {
             let plugin = &self.plugins[index];
-            // A mutation-only `before_provider_request` handler may return
-            // `None`; only a body it actually changed may become the merged
-            // result (the tool-repair gate test: no model push, no repair).
-            let before = (event == "before_provider_request").then(|| payload.clone());
+            // A mutation-only handler (`None`) must only be pulled back into
+            // the merged result when an EARLIER handler already produced one;
+            // otherwise the merge would turn "no opinion" into "handled". For
+            // `before_provider_request` that pull-back needs a body snapshot to
+            // tell a real in-place rewrite from an untouched payload, so it is
+            // taken only after a prior result exists — the common first-handler
+            // path pays no full-body clone.
+            let had_result = !acc.result.is_null();
+            let before =
+                (had_result && event == "before_provider_request").then(|| payload.clone());
             let outcome =
                 dispatch_native_event(plugin, event, payload, self.native_call_timeout()).await;
             if let PluginEventOutcome::Error { error, .. } = &outcome {
@@ -2116,8 +2245,9 @@ impl PluginHost {
             // value in the shared payload.
             if carried {
                 apply_merged_result_to_payload(event, payload, &acc.result);
-            } else if event != "before_provider_request"
-                || before.as_ref().is_none_or(|before| before != payload)
+            } else if had_result
+                && (event != "before_provider_request"
+                    || before.as_ref().is_none_or(|before| before != payload))
             {
                 sync_payload_into_result(event, payload, &mut acc.result);
             }
@@ -2226,9 +2356,19 @@ impl PluginHost {
         let include_js = self.js_event_dispatch_enabled();
         for index in self.native_events.dispatch_indices(event, include_js) {
             let plugin = &self.plugins[index];
-            // See `emit_native`: only a `before_provider_request` body a
-            // mutation-only handler actually changed may enter the result.
-            let before = (event == "before_provider_request").then(|| payload.clone());
+            // A runtime with no handler for this event must not pay a mailbox
+            // round trip (same gate `dispatch_with_runtime` uses). The
+            // `has_handlers` staleness window is conservative: it can admit one
+            // harmless extra dispatch, never skip a live handler.
+            if is_js_adapter(plugin) && !self.js.as_ref().is_some_and(|js| js.has_handlers(event)) {
+                continue;
+            }
+            // See `emit_native`: the body snapshot exists only to tell a real
+            // in-place `before_provider_request` rewrite from an untouched
+            // payload after a previous result, so it is taken only then.
+            let had_result = !acc.result.is_null();
+            let before =
+                (had_result && event == "before_provider_request").then(|| payload.clone());
             let outcome =
                 dispatch_native_event(plugin, event, payload, self.native_call_timeout()).await;
             let carried = outcome.carries_payload_result();
@@ -2236,11 +2376,13 @@ impl PluginHost {
             // Cross-handler chaining: the next handler observes the previous
             // handler's typed replacement, exactly like the JS prelude does
             // inside one adapter dispatch (P2-01). A mutation-only handler
-            // instead pulls its in-place edits back into the merged result.
+            // instead pulls its in-place edits back into the merged result —
+            // only when there is a prior result to update.
             if carried {
                 apply_merged_result_to_payload(event, payload, &acc.result);
-            } else if event != "before_provider_request"
-                || before.as_ref().is_none_or(|before| before != payload)
+            } else if had_result
+                && (event != "before_provider_request"
+                    || before.as_ref().is_none_or(|before| before != payload))
             {
                 sync_payload_into_result(event, payload, &mut acc.result);
             }
@@ -2248,6 +2390,12 @@ impl PluginHost {
                 break;
             }
         }
+        // Kept on EVERY dispatch (not just registration-shaped events): a JS
+        // handler may register a provider/MCP server/tool at any point, and the
+        // next dispatch of any kind must observe it (`hook_coverage`'s
+        // mcp_servers_change case drives a removal through `turn_start`). The
+        // gate's cheap half is O(1) when the definitions did not move; only a
+        // real definition change pays the deep read/rebuild.
         self.refresh_registry_if_changed().await;
         // `input`: an in-place `payload` rewrite is part of the handler
         // contract (upstream handlers mutate the event they receive). The
@@ -2376,7 +2524,7 @@ impl PluginHost {
                 acc.merge(event, "<js-extensions>", outcome);
                 if carried {
                     apply_merged_result_to_payload(event, payload, &acc.result);
-                } else {
+                } else if !acc.result.is_null() {
                     sync_payload_into_result(event, payload, &mut acc.result);
                 }
             }
@@ -2427,9 +2575,12 @@ impl PluginHost {
             }
             let carried = outcome.carries_payload_result();
             acc.merge(event, &plugin.info().path, outcome);
+            // Cross-handler chaining (P2-01): same rule as `emit` — only an
+            // EARLIER result is updated by a mutation-only handler, so a first
+            // `None` never turns into "handled" and no body snapshot is needed.
             if carried {
                 apply_merged_result_to_payload(event, payload, &acc.result);
-            } else {
+            } else if !acc.result.is_null() {
                 sync_payload_into_result(event, payload, &mut acc.result);
             }
         }
@@ -3066,7 +3217,15 @@ impl PluginHost {
             .shortcut(key)
             .and_then(|(_, backend)| backend.cloned());
         match resolved {
-            Some(ShortcutBackend::Rust(handler)) => Ok(handler().await),
+            Some(ShortcutBackend::Rust(handler)) => {
+                let outcome = match self.native_call_timeout() {
+                    Some(limit) => tokio::time::timeout(limit, handler()).await.map_err(|_| {
+                        anyhow::anyhow!("shortcut `{key}` timed out after {} ms", limit.as_millis())
+                    })?,
+                    None => handler().await,
+                };
+                Ok(outcome)
+            }
             Some(ShortcutBackend::Js) | None => {
                 let Some(js) = &self.js else {
                     anyhow::bail!("shortcut `{key}` has no JS runtime");
@@ -3224,7 +3383,7 @@ impl PluginHost {
     async fn run_native_reload_hooks(&self) {
         self.emit_native_session_shutdown("reload", None).await;
         for plugin in &self.plugins {
-            if let Err(error) = run_isolated_hook(plugin.on_reload()).await {
+            if let Err(error) = self.run_lifecycle_hook(plugin.on_reload()).await {
                 crate::ext_diag!(
                     "[plugins] plugin `{}` reload failed: {error}",
                     plugin.info().path
@@ -3275,7 +3434,7 @@ impl PluginHost {
             }
         }
         for plugin in &self.plugins {
-            if let Err(error) = run_isolated_hook(plugin.on_shutdown()).await {
+            if let Err(error) = self.run_lifecycle_hook(plugin.on_shutdown()).await {
                 crate::ext_diag!(
                     "[plugins] plugin `{}` shutdown failed: {error}",
                     plugin.info().path

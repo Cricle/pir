@@ -192,6 +192,7 @@ pub use prompt_loop::ephemeral_trim_notice;
 pub use prompt_loop::trim_ephemeral_history;
 #[doc(hidden)]
 pub use prompt_loop::EphemeralTrim;
+pub use prompt_loop::PromptPreflight;
 pub use prompt_loop::RunAdmission;
 pub use prompt_loop::{EPHEMERAL_HISTORY_MAX_MESSAGES, EPHEMERAL_HISTORY_MAX_TOKENS};
 pub use providers::serialize_scoped_models;
@@ -235,6 +236,7 @@ use providers::restore_session_virtual_models;
 // physical one. Only those two hosts need it, so the bare core omits it.
 #[cfg(any(feature = "sdk", feature = "server"))]
 pub(crate) use providers::restore_virtual_models_from;
+pub use queue::QueuedImageDelivery;
 use queue::{follow_up_fn, steering_fn};
 use runtime_loader::load_settings_for;
 // ---------------------------------------------------------------------------
@@ -831,6 +833,15 @@ pub struct AgentSession {
     /// constants above). `Arc` so the run's guard and the loop's compaction
     /// hook can release/flip it.
     session_state: Arc<AtomicU8>,
+    /// Prompts currently between their admission and their run claim
+    /// (upstream `_promptPreflightCount`, agent-session.ts:2226-2238).
+    ///
+    /// The `input` hook and the auth/model check await in that window, so a
+    /// tree navigation there would move the leaf out from under a prompt that
+    /// is about to start its run. [`AgentSession::navigate_tree`] therefore
+    /// refuses while this is non-zero, not only while `is_streaming()` is
+    /// true (agent-session.ts:4195).
+    prompt_preflight_count: Arc<AtomicUsize>,
     /// Whether the in-flight run has been asked to abort (upstream
     /// `_agentRunAbortRequested`): covers the window between `abort()` and
     /// the run's future observing its signal, and lets a manual `compact()`

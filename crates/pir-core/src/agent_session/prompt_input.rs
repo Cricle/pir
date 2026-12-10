@@ -331,12 +331,19 @@ impl AgentSession {
         if !plugins.has_handlers("input") {
             return Some((text, images));
         }
+        // The `input` hook awaits, so a tree navigation issued meanwhile would
+        // move the leaf out from under the prompt that is about to start
+        // (upstream reserves this window with `_promptPreflightCount`).
+        let preflight = self.enter_prompt_preflight();
         // Mirror the pre-input part of `start_run`: the `ctx` facade carries
         // the live session/model snapshot and `session_start` fires before any
         // event handler sees this prompt.
         self.push_session_context(&self.current_model()).await;
         self.ensure_session_start().await;
-        match dispatch_prompt_input(plugins, &text, images, source, streaming_behavior).await {
+        let action =
+            dispatch_prompt_input(plugins, &text, images, source, streaming_behavior).await;
+        drop(preflight);
+        match action {
             PromptInputAction::Continue(transform) => Some((transform.text, transform.images)),
             PromptInputAction::Handled => None,
         }

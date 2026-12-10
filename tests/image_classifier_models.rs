@@ -60,7 +60,7 @@ fn image_model(base_url: &str, output: Vec<OutputModality>) -> ImageModel {
     ImageModel {
         id: "test/image-model".into(),
         name: "Test image model".into(),
-        api: ImageApi::OpenRouterImages,
+        api: ImageApi::OpenRouterChatImages,
         provider: "openrouter".into(),
         base_url: base_url.into(),
         input: vec![InputModality::Text, InputModality::Image],
@@ -177,8 +177,8 @@ fn openrouter_image_entries_deserialize() {
     let flux = catalog::load_image_model("openrouter", "black-forest-labs/flux.2-pro")
         .expect("catalog parse")
         .expect("flux.2-pro entry");
-    assert_eq!(flux.api, ImageApi::OpenRouterImages);
-    assert_eq!(flux.api.wire_name(), "openrouter-images");
+    assert_eq!(flux.api, ImageApi::OpenRouterChatImages);
+    assert_eq!(flux.api.wire_name(), "openrouter-chat-images");
     assert_eq!(flux.base_url, "https://openrouter.ai/api/v1");
     assert_eq!(flux.output, vec![OutputModality::Image]);
     assert!(flux.accepts_image_input());
@@ -398,6 +398,236 @@ fn openrouter_images_response_parsing() {
     // total = input + output + cache_read + cache_write (upstream
     // openrouter-images.ts:187) = 6 + 2 + 3 + 1.
     assert_eq!(usage.total_tokens, 12);
+}
+
+// ---------------------------------------------------------------------------
+// OpenRouter POST /images (v1.8.0 split: upstream `api/openrouter-images.ts`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn openrouter_images_endpoint_request_uses_the_post_images_shape() {
+    let mut model = image_model("https://openrouter.ai/api/v1/", vec![OutputModality::Image]);
+    model.api = ImageApi::OpenRouterImages;
+    let context = ImagesContext {
+        input: vec![
+            ImagesContent::Text {
+                text: "a red circle".into(),
+            },
+            ImagesContent::Image {
+                data: "aGk=".into(),
+                mime_type: "image/png".into(),
+            },
+        ],
+    };
+    let (url, headers, body) =
+        images::build_openrouter_images_endpoint_request(&model, &context, "secret")
+            .expect("request");
+    // The split's whole point: the OTHER endpoint, not chat/completions.
+    assert_eq!(url, "https://openrouter.ai/api/v1/images");
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        Some("Bearer secret")
+    );
+    assert_eq!(body["model"], "test/image-model");
+    // A single prompt string, base64 response format, no chat `messages`.
+    assert_eq!(body["prompt"], "a red circle");
+    assert_eq!(body["response_format"], "b64_json");
+    assert!(
+        body.get("messages").is_none(),
+        "the /images body is not the chat shape"
+    );
+    // Input images ride `input_references`, not message content blocks.
+    let references = body["input_references"]
+        .as_array()
+        .expect("input_references");
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0]["type"], "image_url");
+    assert_eq!(
+        references[0]["image_url"]["url"],
+        "data:image/png;base64,aGk="
+    );
+
+    // Text-only input omits the references array entirely.
+    let text_only = ImagesContext {
+        input: vec![ImagesContent::Text {
+            text: "just words".into(),
+        }],
+    };
+    let (_, _, body) =
+        images::build_openrouter_images_endpoint_request(&model, &text_only, "k").expect("request");
+    assert!(body.get("input_references").is_none());
+}
+
+#[test]
+fn openrouter_images_endpoint_requires_a_text_prompt() {
+    let mut model = image_model("https://openrouter.ai/api/v1", vec![OutputModality::Image]);
+    model.api = ImageApi::OpenRouterImages;
+    // An image-only context has no prompt the provider could read.
+    let context = ImagesContext {
+        input: vec![ImagesContent::Image {
+            data: "aGk=".into(),
+            mime_type: "image/png".into(),
+        }],
+    };
+    let error = images::build_openrouter_images_endpoint_request(&model, &context, "k")
+        .expect_err("image-only input must be refused");
+    assert!(
+        error.user_message().contains("text prompt"),
+        "got {}",
+        error.user_message()
+    );
+}
+
+#[test]
+fn openrouter_images_endpoint_response_parsing() {
+    // `data[i].b64_json`, with a `data:` URL form and a bare payload whose
+    // `media_type` the entry supplies itself.
+    let body: JsonValue = serde_json::json!({
+        "id": "resp-2",
+        "data": [
+            { "b64_json": "data:image/png;base64,aGk=" },
+            { "b64_json": "aGkx", "media_type": "image/jpeg" },
+            { "b64_json": "" },
+            { "not_b64": "ignored" }
+        ],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": { "cached_tokens": 4, "cache_write_tokens": 1 },
+            "cost": 0.25
+        }
+    });
+    let (output, response_id, usage) =
+        images::parse_openrouter_images_endpoint_response(&body).expect("parse");
+    assert_eq!(response_id.as_deref(), Some("resp-2"));
+    assert_eq!(
+        output,
+        vec![
+            ImagesContent::Image {
+                data: "aGk=".into(),
+                mime_type: "image/png".into()
+            },
+            ImagesContent::Image {
+                data: "aGkx".into(),
+                mime_type: "image/jpeg".into()
+            },
+        ],
+        "empty and non-b64 entries are skipped, not fabricated"
+    );
+    let usage = usage.expect("usage");
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (6, 2, 3, 1)
+    );
+}
+
+#[test]
+fn openrouter_images_endpoint_reports_provider_errors_and_empty_data() {
+    // A bare payload with no media type cannot be labelled, so it fails the
+    // whole request instead of guessing a MIME (upstream's explicit guard).
+    let body: JsonValue = serde_json::json!({ "data": [{ "b64_json": "aGk=" }] });
+    assert!(images::parse_openrouter_images_endpoint_response(&body).is_err());
+
+    // Provider-supplied errors surface their message.
+    let body: JsonValue = serde_json::json!({ "error": { "message": "quota exceeded" } });
+    let error =
+        images::parse_openrouter_images_endpoint_response(&body).expect_err("provider error");
+    assert!(
+        error.user_message().ends_with("quota exceeded"),
+        "the provider's own message must survive; got {}",
+        error.user_message()
+    );
+
+    // Code-only errors keep the code in the wording.
+    let body: JsonValue = serde_json::json!({ "error": { "code": 429 } });
+    let error =
+        images::parse_openrouter_images_endpoint_response(&body).expect_err("provider error");
+    assert!(
+        error.user_message().ends_with("Provider error (429)"),
+        "the code-only wording must survive; got {}",
+        error.user_message()
+    );
+
+    // A response with no usable image is an error, never silent empty output.
+    let body: JsonValue = serde_json::json!({ "data": [] });
+    let error = images::parse_openrouter_images_endpoint_response(&body).expect_err("empty data");
+    assert!(error.user_message().contains("no inline image data"));
+}
+
+#[test]
+fn the_image_api_wire_names_follow_the_v1_8_split() {
+    // The two faces of the same provider: the chat adapter and the dedicated
+    // `/images` endpoint. A regression that collapses them would send one
+    // family of models to the other's URL.
+    assert_eq!(
+        ImageApi::OpenRouterChatImages.wire_name(),
+        "openrouter-chat-images"
+    );
+    assert_eq!(ImageApi::OpenRouterImages.wire_name(), "openrouter-images");
+    assert_eq!(
+        serde_json::to_value(ImageApi::OpenRouterChatImages).expect("serialize"),
+        serde_json::json!("openrouter-chat-images")
+    );
+    assert_eq!(
+        serde_json::from_value::<ImageApi>(serde_json::json!("openrouter-images"))
+            .expect("deserialize"),
+        ImageApi::OpenRouterImages
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Saved-catalog migration (upstream `migrateOpenRouterChatImageApi`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_old_openrouter_image_catalog_is_rewritten_to_chat_images() {
+    // A list written before v1.8.0: chat-only image models under the old name
+    // and no renamed entry anywhere -> the whole list is pre-rename.
+    let mut models = vec![
+        serde_json::json!({ "id": "a", "api": "openrouter-images" }),
+        serde_json::json!({ "id": "b", "api": "openrouter-images" }),
+        serde_json::json!({ "id": "c", "api": "openai-completions" }),
+    ];
+    assert!(pir::ai::providers::migrate_openrouter_chat_image_api(
+        &mut models,
+        "openrouter"
+    ));
+    assert_eq!(models[0]["api"], "openrouter-chat-images");
+    assert_eq!(models[1]["api"], "openrouter-chat-images");
+    assert_eq!(
+        models[2]["api"], "openai-completions",
+        "non-image entries are untouched"
+    );
+}
+
+#[test]
+fn a_mixed_or_already_renamed_catalog_is_left_alone() {
+    // A post-rename list always holds at least one renamed entry; rewriting it
+    // would clobber models that legitimately use the new /images endpoint.
+    let mut models = vec![
+        serde_json::json!({ "id": "a", "api": "openrouter-images" }),
+        serde_json::json!({ "id": "b", "api": "openrouter-chat-images" }),
+    ];
+    let before = models.clone();
+    assert!(!pir::ai::providers::migrate_openrouter_chat_image_api(
+        &mut models,
+        "openrouter"
+    ));
+    assert_eq!(models, before);
+
+    // Other providers never carry OpenRouter's wire names.
+    let mut models = vec![serde_json::json!({ "id": "a", "api": "openrouter-images" })];
+    let before = models.clone();
+    assert!(!pir::ai::providers::migrate_openrouter_chat_image_api(
+        &mut models,
+        "openai"
+    ));
+    assert_eq!(models, before);
 }
 
 #[test]

@@ -10,10 +10,15 @@ NAME = "s59_mode_plan"
 OFFLINE = False
 TIMEOUT = 240
 MOCK_SCRIPT = [
-    # 1. The planner submits a concrete plan for approval.
+    # 1. The planner submits a concrete plan for approval. `tasks` is required
+    #    (the plan of record carries an ordered checklist), so a call without
+    #    it is refused by the schema before the gate ever sees it.
     {"tool_call": {"name": "submit_plan",
                    "arguments": {"plan": "1. write the plan proof file\n2. verify it",
-                                 "verification": ["test -f plan.txt"]}}},
+                                 "verification": ["test -f plan.txt"],
+                                 "tasks": [{"subject": "write the plan proof file",
+                                            "status": "pending"},
+                                           {"subject": "verify it", "status": "pending"}]}}},
     # 2. The planner settles and waits for the decision.
     {"text": "waiting for plan approval", "chunks": 8, "chunk_delay_ms": 100},
     # 3. After approval, the follow-up runs in NORMAL mode and implements.
@@ -43,6 +48,10 @@ OPS = [
     ("send", b"\r"),
     ("wait", 1.5),
     ("snap", "s59_approved"),
+    ("log", "read the plan back: the decision must read `approved`, not a bare id"),
+    ("send", b"/plan status\r"),
+    ("wait", 1.5),
+    ("snap", "s59_status"),
     ("log", "wait for the approved plan to execute in normal mode"),
     ("wait", 10.0),
     ("wait_quiet", 3),
@@ -54,12 +63,26 @@ OPS = [
 CHECKS = [
     ("screen_contains", "s59_plan_on", "MODE: PLAN"),
     ("screen_contains", "s59_plan_on", "Plan mode enabled"),
+    # The band names the surface, the activity and the plan panel's own chord
+    # — `ctrl+shift+n`, not the foreman panel's `ctrl+shift+m`.
+    ("screen_contains", "s59_plan_on", "Plan · planning"),
+    ("screen_contains", "s59_plan_on", "ctrl+shift+n"),
     ("screen_contains", "s59_pending", "PLAN APPROVAL"),
     ("screen_contains", "s59_pending", "Run /approvals"),
+    # The submitted plan's progress rides the band, and its acceptance
+    # commands are the checks segment (`(plan)`), not a second count.
+    ("screen_contains", "s59_pending", "2 steps"),
+    ("screen_contains", "s59_pending", "awaiting approval"),
+    ("screen_contains", "s59_pending", "1 check (plan)"),
     ("screen_contains", "s59_dialog", "Plan & approvals"),
     ("screen_contains", "s59_dialog", "plan"),
     ("screen_contains", "s59_approved", "Approved plan"),
     ("screen_not_contains", "s59_approved", "MODE: PLAN"),
+    # The sidecar keeps the submission-time id, so `/plan status` has to say
+    # how the journal decided. A bare `approval <id>` was indistinguishable from
+    # a denial (a deny only clears the in-memory submission).
+    ("screen_contains", "s59_status", "approved pa"),
+    ("screen_not_contains", "s59_status", "· approval "),
     ("screen_contains", "s59_implemented", "THE_PLAN_OK"),
     ("screen_not_contains", "s59_implemented", "MODE: PLAN"),
     ("screen_contains", "s59_normal", "Already in normal mode."),

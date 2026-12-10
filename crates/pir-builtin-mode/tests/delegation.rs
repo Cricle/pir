@@ -112,11 +112,55 @@ fn scan_advances_generation_and_tracks_calls() {
 }
 
 #[test]
-fn tool_policy_per_mode() {
-    assert!(tool_allowed_in_mode(Mode::Plan, "submit_plan"));
-    assert!(!tool_allowed_in_mode(Mode::Foreman, "submit_plan"));
-    assert!(!tool_allowed_in_mode(Mode::Foreman, "edit"));
-    assert!(tool_allowed_in_mode(Mode::Normal, "edit"));
-    assert!(tool_visible_in_mode(Mode::Plan, "submit_plan"));
-    assert!(!tool_visible_in_mode(Mode::Normal, "submit_plan"));
+fn tool_policy_follows_the_definition() {
+    use pir_builtin_mode::{
+        tool_allowed_in_definition, tool_visible_in_definition, FOREMAN_ALLOWED_TOOLS,
+        PLAN_ALLOWED_TOOLS,
+    };
+
+    // A non-restricting definition (the baseline session) allows everything.
+    assert!(tool_allowed_in_definition(false, &[], "edit"));
+    assert!(tool_visible_in_definition(false, &[], "submit_plan"));
+
+    // Foreman is read-only and does not produce plans.
+    assert!(!tool_allowed_in_definition(
+        true,
+        FOREMAN_ALLOWED_TOOLS,
+        "edit"
+    ));
+    assert!(!tool_allowed_in_definition(
+        true,
+        FOREMAN_ALLOWED_TOOLS,
+        "submit_plan"
+    ));
+    assert!(tool_allowed_in_definition(
+        true,
+        FOREMAN_ALLOWED_TOOLS,
+        "subagent"
+    ));
+
+    // Plan is read-only and does produce one.
+    assert!(tool_allowed_in_definition(
+        true,
+        PLAN_ALLOWED_TOOLS,
+        "submit_plan"
+    ));
+    assert!(tool_visible_in_definition(
+        true,
+        PLAN_ALLOWED_TOOLS,
+        "submit_plan"
+    ));
+    assert!(!tool_allowed_in_definition(
+        true,
+        PLAN_ALLOWED_TOOLS,
+        "edit"
+    ));
+
+    // The two lists differ exactly by the plan tool, which is why neither
+    // needs a per-mode special case.
+    let foreman_only: Vec<&&str> = PLAN_ALLOWED_TOOLS
+        .iter()
+        .filter(|tool| !FOREMAN_ALLOWED_TOOLS.contains(tool))
+        .collect();
+    assert_eq!(foreman_only, vec![&"submit_plan"]);
 }

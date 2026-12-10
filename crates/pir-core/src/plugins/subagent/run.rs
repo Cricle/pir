@@ -1,6 +1,16 @@
 use super::child::ChildRunInputs;
 use super::*;
 
+/// The parent session a child can message back (`send_to_parent`). `None`
+/// when the host bound no live session (print, a detached queue run), in
+/// which case the child's tool reports that instead of silently dropping the
+/// message.
+fn parent_session_of(
+    env: &Arc<crate::agent::tool_execution::ToolSessionEnv>,
+) -> Option<Arc<crate::agent_session::AgentSession>> {
+    env.live_session()
+}
+
 /// Apply the top-level isolation/executor/merge defaults to every task item
 /// and validate the resulting enum spellings before any child runs.
 fn resolve_task_defaults(params: &mut SubagentParams) -> Result<(), String> {
@@ -269,6 +279,8 @@ async fn run_single(
     }
     let run = activity.begin(agent_name.clone(), task.clone(), "single", None);
     let task_signal = combined_signal(ctx.signal.as_ref(), &run.signal);
+    // Resolved before `env` moves into the child inputs below.
+    let parent_session = parent_session_of(&env);
     let on_task_update: OnTaskUpdate = {
         let emit = emit.clone();
         let builder = builder.clone();
@@ -302,6 +314,9 @@ async fn run_single(
         worktree_merge,
         executor,
         tools: params.tools.clone(),
+        run_id: run.id,
+        activity: Arc::clone(&activity),
+        parent_session,
     })
     .await;
     activity.finish(run.id, &result);
@@ -351,6 +366,8 @@ async fn run_chain(
     }
     let completed: Arc<Mutex<Vec<Arc<SingleResult>>>> = Arc::new(Mutex::new(Vec::new()));
     let mut previous_output = String::new();
+    // Resolved once: `env` moves into each step's child inputs.
+    let parent_session = parent_session_of(&env);
 
     for (index, step) in chain.iter().enumerate() {
         if ctx.is_aborted() {
@@ -457,6 +474,9 @@ async fn run_chain(
             worktree_merge,
             executor,
             tools: step.tools.clone(),
+            run_id: run.id,
+            activity: Arc::clone(&activity),
+            parent_session: parent_session.clone(),
         })
         .await;
         activity.finish(run.id, &result);
@@ -525,6 +545,7 @@ async fn run_parallel(
     // Running placeholders (upstream `exitCode: -1` slots), updated live.
     // `Arc` slots: an update replaces a pointer instead of deep-copying the
     // child transcript into the shared list.
+    let parent_session = parent_session_of(&env);
     let shared: Arc<Mutex<Vec<Arc<SingleResult>>>> = Arc::new(Mutex::new(
         tasks
             .iter()
@@ -611,6 +632,10 @@ async fn run_parallel(
             })
         };
         let activity_finish = Arc::clone(&activity);
+        let activity_run = Arc::clone(&activity);
+        // Cloned per task: the async block below owns its copy, and the loop
+        // keeps the original for the next child.
+        let task_parent = parent_session.clone();
         let handle = children.spawn(async move {
             let _permit = semaphore.acquire_owned().await;
             let result = run_child(ChildRunInputs {
@@ -628,6 +653,9 @@ async fn run_parallel(
                 worktree_merge,
                 executor,
                 tools: task_tools,
+                run_id,
+                activity: activity_run,
+                parent_session: task_parent,
             })
             .await;
             activity_finish.finish(run_id, &result);

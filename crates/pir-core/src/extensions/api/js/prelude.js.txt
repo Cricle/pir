@@ -33,6 +33,12 @@ const state = {
   // [extId, handler]; dispatch snapshots only the relevant event list.
   handlersByEvent: Object.create(null),
   providerStreamHooks: {}, // providerId -> {extId, fn: streamSimple} (JS-callback streaming providers)
+  // Upstream `ModelRuntime.getRegisteredNativeProvider` (model-runtime.ts:531):
+  // the original `Provider` OBJECT a `registerProvider(name, provider)` call
+  // supplied, kept for the 4 registry read-backs below. Object identity is
+  // preserved (upstream hands back the same instance), so a consumer that
+  // mutates or compares it sees what it registered.
+  nativeProviderObjects: {},
   // registerProvider config values the model registry hands back to
   // extensions (`getProviderAuth` / `getApiKeyAndHeaders`, and the api-mismatch
   // guard in the stream dispatch): providerId -> {api, apiKey, baseUrl}
@@ -749,6 +755,20 @@ function takeWithSessionToken(surface, options) {
   return registerSessionCallback(callback);
 }
 
+// Upstream `newSession({setup})` (extensions/types.ts:436-440): a callback run
+// with the replacement session's manager AFTER it is live and BEFORE the
+// `withSession` callback (agent-session-runtime.ts:273-279). Same token
+// discipline as `withSession`; the host invokes it through
+// `__pir_callSessionSetup` and then refreshes the context.
+function takeSetupToken(surface, options) {
+  const callback = options?.setup;
+  if (callback === undefined || callback === null) return undefined;
+  if (typeof callback !== "function") {
+    throw new TypeError(`${surface}: options.setup must be a function`);
+  }
+  return registerSessionCallback(callback);
+}
+
 function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
   const hasUI = desc.hasUI === true;
   const ctxtMode = normalizeMode(desc.mode);
@@ -758,6 +778,35 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
   // per-delta `message_update` dispatch cost a registry-sized host call for a
   // field a streaming handler almost never reads.
   let toolsCache;
+  // Dialog options cross the JSON host-fn bridge, so an `AbortSignal` cannot
+  // ride along (it would serialize to `{}`). Upstream
+  // `ExtensionUIDialogOptions.signal` dismisses an open dialog; pir does not
+  // implement cancellation — the request lives until the caller's `timeout`
+  // or the runtime's dialog TTL. Reject it loudly once instead of silently
+  // dropping a cancellation the extension thinks it installed.
+  const warnDialogSignal = (() => {
+    let warned = false;
+    return (opts) => {
+      if (opts?.signal === undefined || opts?.signal === null || warned) return;
+      warned = true;
+      try {
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn(
+            "ctx.ui dialog: options.signal is not supported in this runtime; the dialog " +
+              "stays open until it times out. Use options.timeout to bound it.",
+          );
+        }
+      } catch { /* diagnostics are best-effort */ }
+    };
+  })();
+  // The JSON-safe half of an options bag: `signal` dropped, everything else
+  // (timeout, blockedKind, …) forwarded verbatim.
+  const dialogOptions = (opts) => {
+    warnDialogSignal(opts);
+    if (!opts || typeof opts !== "object") return {};
+    const { signal: _signal, ...rest } = opts;
+    return rest;
+  };
   const ui = {
     notify: (message, level) => { __pir_host.notify(String(message), String(level ?? "info")); },
     setStatus: (key, text) => { __pir_host.setStatus(String(key), text == null ? null : String(text)); },
@@ -768,20 +817,20 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
       const out = await __pir_host.uiDialog("select", JSON.stringify({
         title,
         options: choices,
-        ...(opts ?? {}),
+        ...dialogOptions(opts),
       }));
       const parsed = parseHostJson(out);
       return parsed === undefined || parsed === null ? undefined : parsed;
     }),
     confirm: (title, message, opts) => withUIPrompt("confirm", title, async () => {
       if (!hasUI) return undefined;
-      const out = await __pir_host.uiDialog("confirm", JSON.stringify({ title, message, ...(opts ?? {}) }));
+      const out = await __pir_host.uiDialog("confirm", JSON.stringify({ title, message, ...dialogOptions(opts) }));
       const parsed = parseHostJson(out);
       return typeof parsed === "boolean" ? parsed : undefined;
     }),
     input: (title, placeholder, opts) => withUIPrompt("input", title, async () => {
       if (!hasUI) return undefined;
-      const out = await __pir_host.uiDialog("input", JSON.stringify({ title, placeholder, ...(opts ?? {}) }));
+      const out = await __pir_host.uiDialog("input", JSON.stringify({ title, placeholder, ...dialogOptions(opts) }));
       const parsed = parseHostJson(out);
       return typeof parsed === "string" ? parsed : undefined;
     }),
@@ -1212,10 +1261,8 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
     setToolsExpanded: (expanded) => { __pir_host.setToolsExpanded(expanded === true); },
     // Theme API: the host pushes the registry ({themes, current, snapshots});
     // setTheme validates synchronously and applies live on TUI hosts.
-    get theme() {
-      const parsed = parseHostJson(__pir_host.getThemeJson());
-      return parsed ?? undefined;
-    },
+    // `theme` itself is the Theme-instance getter further down (upstream
+    // ExtensionUIContext.theme); a second key here would silently shadow it.
     getAllThemes: () => {
       const parsed = parseHostJson(__pir_host.getThemesJson());
       return parsed?.themes ?? [];
@@ -1994,6 +2041,47 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
       }
       return { aborted: false, errors };
     },
+    // Upstream `ModelRegistry.getRegisteredProviderIds()`
+    // (model-registry.ts:241-243): every provider id registered from an
+    // extension, config form and native `Provider` form alike, de-duplicated.
+    getRegisteredProviderIds: () => [
+      ...new Set([...Object.keys(state.providerConfigs), ...Object.keys(state.nativeProviderObjects)]),
+    ],
+    // Upstream `ModelRegistry.getRegisteredProviderConfig(providerName)`
+    // (model-registry.ts:233-235): the config a `registerProvider(name, config)`
+    // supplied. Upstream hands back the stored `ProviderConfigInput`; pir keeps
+    // only the JSON-serializable slice it resolves credentials from (see
+    // `state.providerConfigs`) and returns a copy so a caller cannot mutate the
+    // registry by editing it.
+    getRegisteredProviderConfig: (providerName) => {
+      const id = providerIdOf(providerName);
+      const entry = id ? state.providerConfigs[id] : undefined;
+      return entry ? { ...entry } : undefined;
+    },
+    // Upstream `ModelRegistry.getRegisteredNativeProvider(providerName)`
+    // (model-registry.ts:237-239): the `Provider` object a native-form
+    // registration supplied, same instance (see `state.nativeProviderObjects`).
+    getRegisteredNativeProvider: (providerName) => {
+      const id = providerIdOf(providerName);
+      return id ? state.nativeProviderObjects[id]?.provider : undefined;
+    },
+    // Upstream `ModelRegistry.getError()` (model-registry.ts:60-62 →
+    // model-runtime.ts:512-520): concatenated `models.json` parse error and
+    // per-provider composition errors, `undefined` when clean. The host pushes
+    // its `models.json` load error (the same string its CLI warning prints)
+    // as the snapshot's `error`; the snapshot has no composition-error
+    // channel, so that half is documented as absent rather than guessed.
+    getError: () => {
+      if (typeof __pir_host.modelsJsonError === "function") {
+        try {
+          const error = __pir_host.modelsJsonError();
+          return typeof error === "string" && error ? error : undefined;
+        } catch {
+          return undefined;
+        }
+      }
+      return undefined;
+    },
     // Upstream `ModelRegistry.generateImages` / `classify` route to the
     // provider implementation for the model's api (models.ts:234-246); a full
     // `Provider` registration's `images` / `classifiers` maps are those
@@ -2194,14 +2282,17 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
     // -------------------------------------------------------------------
     newSession: async (options) => {
       const withSession = takeWithSessionToken("newSession", options);
+      const setup = takeSetupToken("newSession", options);
       const out = await __pir_host.commandAction("newSession", JSON.stringify({
         ...(options?.parentSession != null ? { parentSession: String(options.parentSession) } : {}),
+        ...(setup !== undefined ? { setup } : {}),
         ...(withSession !== undefined ? { withSession } : {}),
       }));
       const parsed = parseHostJson(out);
       if (parsed && parsed.error !== undefined) {
-        // The host refused to record the action: the callback will never run.
+        // The host refused to record the action: the callbacks will never run.
         if (withSession !== undefined) delete state.sessionCallbacks[withSession];
+        if (setup !== undefined) delete state.sessionCallbacks[setup];
         throw new Error(parsed.error);
       }
       return parsed ?? { cancelled: false };
@@ -2613,6 +2704,7 @@ function makePi(extId) {
       const isNativeProvider =
         typeof config.getModels === "function" || typeof config.getAllModels === "function";
       if (isNativeProvider) {
+        state.nativeProviderObjects[name] = { extId, provider: config };
         let nativeModels;
         try {
           nativeModels =
@@ -2886,6 +2978,7 @@ function makePi(extId) {
       delete state.providerImageHooks[name];
       delete state.providerClassifierHooks[name];
       delete state.providerConfigs[name];
+      delete state.nativeProviderObjects[name];
       __pir_host.unregisterProvider(name);
     },
 
@@ -3146,6 +3239,29 @@ function makePi(extId) {
     appendEntry(customType, data) {
       assertActive(extId);
       __pir_host.appendEntryJson(JSON.stringify({ customType: String(customType), data: data ?? null }));
+    },
+
+    // Upstream `ExtensionAPI.appendUsage(record)` (types.ts:1807-1811): record
+    // model usage the session's own messages do not carry (a subagent's run in
+    // its own session). Session totals, the footer cost and the per-model
+    // breakdown count it; it never enters LLM context or the transcript.
+    // `kind` names the source, `note` optionally qualifies it.
+    appendUsage(record) {
+      assertActive(extId);
+      if (!record || typeof record !== "object") {
+        throw new TypeError("appendUsage requires a record object");
+      }
+      const usage = record.usage;
+      if (!usage || typeof usage !== "object") {
+        throw new TypeError("appendUsage: record.usage is required");
+      }
+      __pir_host.appendUsageJson(JSON.stringify({
+        kind: String(record.kind ?? ""),
+        provider: String(record.provider ?? ""),
+        model: String(record.model ?? ""),
+        usage,
+        note: record.note == null ? null : String(record.note),
+      }));
     },
 
     setSessionName(name) { assertActive(extId); __pir_host.setSessionName(name == null ? null : String(name)); },
@@ -4899,37 +5015,56 @@ globalThis.__pir_dispatchCommand = async (name, args, extIdJson, invocationName)
 // an explicit error, never a silent no-op.
 // ---------------------------------------------------------------------------
 
-globalThis.__pir_callSessionCallback = async (tokenJson) => {
+// Shared body of `__pir_callSessionCallback` / `__pir_callSessionSetup`:
+// consume the token, run the callback once, and report `{ok}` / `{ok:false,
+// error}`. Unknown/expired tokens are an explicit error, never a silent
+// no-op. `label` names the surface in that error.
+async function runSessionCallbackToken(tokenJson, label, invoke) {
   const token = Number(tokenJson);
   const fn = state.sessionCallbacks[token];
   if (typeof fn !== "function") {
     return JSON.stringify({
       ok: false,
-      error: `withSession callback token ${tokenJson} is not registered (already ran, or the extension runtime was reloaded)`,
+      error: `${label} callback token ${tokenJson} is not registered (already ran, or the extension runtime was reloaded)`,
     });
   }
   delete state.sessionCallbacks[token];
-  const desc = hostContext();
-  const ctx = makeCtx(desc);
-  // Upstream `ReplacedSessionContext` (types.ts:442-452) adds message
-  // injection to the command context. The callback's ctx gets it; a plain
-  // command ctx keeps the upstream `ExtensionCommandContext` shape. The host
-  // fn queues the message through the same action queue every other
-  // `pi.send*` call uses (the session host applies it on its next drain).
-  ctx.sendMessage = async (message, options) => {
-    __pir_host.sendMessageJson(JSON.stringify({ message: message ?? null, options: options ?? null }));
-  };
-  ctx.sendUserMessage = async (content, options) => {
-    __pir_host.sendUserMessageJson(JSON.stringify({ content: content ?? null, options: options ?? null }));
-  };
   try {
-    await fn(ctx);
+    await invoke(fn);
     return JSON.stringify({ ok: true });
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
     return JSON.stringify({ ok: false, error: message });
   }
-};
+}
+
+globalThis.__pir_callSessionCallback = async (tokenJson) =>
+  runSessionCallbackToken(tokenJson, "withSession", async (fn) => {
+    const desc = hostContext();
+    const ctx = makeCtx(desc);
+    // Upstream `ReplacedSessionContext` (types.ts:442-452) adds message
+    // injection to the command context. The callback's ctx gets it; a plain
+    // command ctx keeps the upstream `ExtensionCommandContext` shape. The host
+    // fn queues the message through the same action queue every other
+    // `pi.send*` call uses (the session host applies it on its next drain).
+    ctx.sendMessage = async (message, options) => {
+      __pir_host.sendMessageJson(JSON.stringify({ message: message ?? null, options: options ?? null }));
+    };
+    ctx.sendUserMessage = async (content, options) => {
+      __pir_host.sendUserMessageJson(JSON.stringify({ content: content ?? null, options: options ?? null }));
+    };
+    await fn(ctx);
+  });
+
+// Upstream `newSession({setup})` (extensions/types.ts:436-440 →
+// agent-session-runtime.ts:273-279): the callback receives the REPLACEMENT
+// session's manager (`this.session.sessionManager`), not a ctx. The host runs
+// it before the `withSession` callback and refreshes the context afterwards.
+globalThis.__pir_callSessionSetup = async (tokenJson) =>
+  runSessionCallbackToken(tokenJson, "setup", async (fn) => {
+    const ctx = makeCtx(hostContext());
+    await fn(ctx.sessionManager);
+  });
 
 // ---------------------------------------------------------------------------
 // Shortcut dispatch (last registration wins). The TUI host enumerates the

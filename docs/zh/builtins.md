@@ -6,8 +6,10 @@ pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每�
 
 | 内置能力 | Feature | 注册内容 |
 |---|---|---|
-| `subagent` | `subagent` | `subagent` 工具、foreman/plan 模式 |
-| `mode` | `subagent` | `/mode`、分道选择 |
+| `subagent` | `subagent` | `subagent` 工具 |
+| `mode` | `mode` | `/mode`、`/approvals`、分道选择、模式面板 —— 模式**宿主** |
+| `foreman` | `foreman` | `foreman` 模式定义、`/foreman`、`ctrl+shift+m` |
+| `plan` | `plan` | `plan` 模式定义、`submit_plan`、`/plan`、`ctrl+shift+n` |
 | `mcp` | `mcp` | MCP 客户端与 `mcp` 工具 |
 | `codemode` | `extensions` | `codemode` 沙箱工具 |
 | `context-mode` | `context-mode` | 十二个 `ctx_*` 工具、两个钩子 |
@@ -16,6 +18,14 @@ pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每�
 | `todo` | `todo` | `todo` 工具、`/todos`、dock 组件 |
 | `memory` | `memory` | `memory` 工具、`/memory`、自动回忆 |
 | `phone` | `phone` | 手机中继客户端 |
+
+模式家族故意是三个内置能力。`mode` 持有唯一的那份状态 —— 当前模式、审批队列、
+journal、执行契约、`mode`/`mode_phase` 状态栏单元格、band 与面板；`foreman` 与
+`plan` 则是普通插件，各自贡献一条*模式定义*：label、只读工具白名单、prompt 段、
+初始 phase。引擎代码不提这两个 label，所以第三方原生插件用
+`ctx.register_mode(…)` 就能定义自己的模式，并通过 `/mode <label>` 进入。
+`mode` feature 会拉起两个插件；禁用 `plan` 后 `/mode plan` 报未知模式而
+`/mode foreman` 照常工作，反之亦然。
 
 启用/禁用：`--only-builtin`（不加载 JS 扩展）、`--no-extensions`（JS 与内置都不
 加载），或设置 `disabledBuiltinExtensions: ["todo", …]`。默认构建全部启用；裁剪
@@ -105,8 +115,30 @@ payload 里的 anchor-bleed 文本。无法修复的调用保留原始错误。�
 
 - **`subagent`** — `subagent` 工具，用于单个/链式/并行子会话；foreman 与 plan
   模式的委派接缝。见 [`foreman.md`](foreman.md)。
-- **`mode`** — `/mode normal|plan|foreman|auto` 与首次提示分道。见
-  [`foreman.md`](foreman.md)。
+
+  交互式 TUI 中，子代理**默认在后台运行**：调用立刻返回占位结果，真实结果在
+  该运行收尾后以 follow-up 消息到达，父回合因此不会被卡住。需要同回合拿到结论
+  时显式传 `"background": false`。无法 detach 的宿主（print、借用 hook 的宿主）
+  自动回退为前台执行，而不是报错。`ctrl+shift+s` 把 transcript 切到某个运行的
+  完整对话；`ctrl+o` 在主 transcript 里展开该运行的正文。
+
+  两个代理还有自己的消息通道：父侧的 `send_to_agent` 可以给运行中的子代理下
+  指令，子代理的 `send_to_parent` 可以在运行中回报。两者都排队到**接收方自己的
+  session** 上——`steer` 在它下一次模型请求前送达，`followUp` 在它本会停下时
+  送达——所以消息是真正的输入，不是工具侧的假回显。每次往返都记录在该运行的
+  看板上，并在子代理视图里渲染成协调线程。若某个 agent 用 `tools:` 收窄了工具
+  集，需要自己列出 `send_to_parent`：allowlist 是硬性能力闸门，不会被隐式放宽。
+- **`mode`** — 模式*宿主*：`/mode <label>|normal|auto`、`/approvals`、首次
+  提示分道、`MODE:`/`PHASE:` 状态栏单元格、活动带与面板。它自身不定义任何模式。
+  活动带读作 `Foreman · delegating · …`（模式此刻在做什么），不是页脚
+  `MODE:`/`PHASE:` 单元格的复制。见 [`foreman.md`](foreman.md)。
+- **`foreman`** — 作为插件的路由模式：一条带委派契约的 `ModeDefinition`、
+  `/foreman` 路由设置、`ctrl+shift+m` 打开面板。见 [`foreman.md`](foreman.md)。
+- **`plan`** — 作为插件的调查模式：只读 `ModeDefinition`、`submit_plan` 出口
+  工具、`/plan status|panel|clear`、`ctrl+shift+n` 打开面板，以及
+  `<session>.plan.json` 计划存档。这个原生模式**取代第三方 `pi-plan` 包**：
+  不识别 `pi-plan` 的 `[DONE:n]` 标记，计划步骤就是侧车里的 `tasks`。见
+  [`foreman.md`](foreman.md#plan-of-record)。
 - **`mcp`** — MCP 服务客户端与工具暴露。见 [`mcp.md`](mcp.md)。
 - **`codemode`** — 沙箱 QuickJS 脚本，唯一桥是
   `await executeTool(name, params)`。默认在 worker 进程运行

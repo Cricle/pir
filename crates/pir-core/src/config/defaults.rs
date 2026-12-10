@@ -59,7 +59,6 @@ pub mod settings_defaults {
     pub const RETRY_MAX_AGENT_DELAY_MS: u64 = crate::ai::util::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
     pub const RETRY_PROVIDER_MAX_RETRY_DELAY_MS: u64 = 60_000;
     pub const HIDE_THINKING_BLOCK: bool = false;
-    pub const SHOW_CACHE_MISS_NOTICES: bool = false;
     pub const COLLAPSE_CHANGELOG: bool = false;
     pub const ENABLE_INSTALL_TELEMETRY: bool = true;
     pub const ENABLE_ANALYTICS: bool = false;

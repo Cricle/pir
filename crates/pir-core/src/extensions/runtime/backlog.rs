@@ -118,13 +118,9 @@ impl<T: Send + 'static> EventBacklog<T> {
                 })
             }
         };
-        // Single sender: a zero capacity can only mean the bounded queue is
-        // full (the worker holds no sender), so the item is dropped without
-        // building it.
-        if sender.capacity() == 0 {
-            worker.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
+        // `try_send` is the single authority on capacity: the previous
+        // `capacity() == 0` pre-check could observe a full queue a concurrent
+        // receive had just made room in, and drop an item that would have fit.
         let item = make();
         match sender.try_send(item) {
             Ok(()) => {
@@ -133,7 +129,7 @@ impl<T: Send + 'static> EventBacklog<T> {
             }
             Err(_) => {
                 // Full or closed (the worker never closes it while the sender
-                // lives; a full queue can still race the capacity read).
+                // lives).
                 worker.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }

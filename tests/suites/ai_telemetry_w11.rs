@@ -771,6 +771,11 @@ async fn setup_failure_still_opens_the_request_span_and_sets_error_status() {
 // Propagation
 // ---------------------------------------------------------------------------
 
+/// The outbound half is gated by the `otel` cargo feature, which is off by
+/// default: without it `inject_trace_headers` returns before injection, so a
+/// request carries no `traceparent`. The default-off counterpart below pins
+/// that, so both halves are covered in every build.
+#[cfg(feature = "otel")]
 #[tokio::test]
 async fn provider_headers_carry_traceparent_and_tracestate() {
     let (_recorder, telemetry) = test_telemetry();
@@ -845,6 +850,7 @@ async fn provider_headers_carry_traceparent_and_tracestate() {
     assert_eq!(traceparent.len(), 55, "00-<32>-<16>-<2>");
 }
 
+#[cfg(feature = "otel")]
 #[tokio::test]
 async fn trace_headers_extract_round_trips_through_the_registry_path() {
     // `ProviderRegistry::stream` (the auth path) injects exactly like the
@@ -988,15 +994,66 @@ async fn noop_path_records_nothing_and_adds_no_headers() {
         recorder.span("pi.ai.request").is_some(),
         "an enabled request is recorded by the same recorder"
     );
+    // With `otel` off the control request still allocates nothing for
+    // propagation, so there is no header map to inspect; with it on the same
+    // request carries `traceparent`.
     let control = control_headers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .pop()
-        .flatten()
-        .expect("the control request carries headers");
+        .flatten();
+    if cfg!(feature = "otel") {
+        let control = control.expect("the control request carries headers");
+        assert!(
+            control.contains_key("traceparent"),
+            "the control request carries the propagation header"
+        );
+    } else {
+        assert!(
+            control.is_none_or(|headers| !headers.contains_key("traceparent")),
+            "`otel` is off: no propagation header is ever written"
+        );
+    }
+}
+
+/// The `otel` feature is off by default, so the propagation seam must be a
+/// no-op even for a valid, sampled context. This is the regression test for
+/// "default build sends nothing".
+#[cfg(not(feature = "otel"))]
+#[tokio::test]
+async fn otel_off_sends_no_traceparent_even_with_a_valid_context() {
+    let (_recorder, telemetry) = test_telemetry();
+    let parent = telemetry.start_span_named("agent.turn");
+    let (provider, headers) = ScriptedProvider::new(scripted_events());
+    registry(provider)
+        .stream_unchecked(
+            model(),
+            context(),
+            StreamOptions {
+                telemetry: Some(parent),
+                ..StreamOptions::default()
+            },
+        )
+        .drain_and_result()
+        .await
+        .expect("stream terminates");
+
+    // The span is still recorded — telemetry is compiled in; only the
+    // outbound propagation is gated.
     assert!(
-        control.contains_key("traceparent"),
-        "the control request carries the propagation header"
+        _recorder.span("pi.ai.request").is_some(),
+        "the request span is recorded even with `otel` off"
+    );
+    let sent = headers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .flatten();
+    assert!(
+        sent.as_ref().is_none_or(|headers| {
+            !headers.contains_key("traceparent") && !headers.contains_key("tracestate")
+        }),
+        "`otel` off must not inject W3C headers: {sent:?}"
     );
 }
 

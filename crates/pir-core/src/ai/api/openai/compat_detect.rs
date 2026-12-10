@@ -63,8 +63,11 @@ pub fn detect_compat(model: &Model) -> OpenAiCompat {
         || is_zai;
 
     let is_grok = provider == "xai" || base_url.contains("api.x.ai");
-    let is_openrouter_developer_role_model =
-        is_openrouter && (model.id.starts_with("anthropic/") || model.id.starts_with("openai/"));
+    // The `developer` role is OpenAI's. Other hosts' chat templates often
+    // reject it (upstream #10741), and every host accepts `system`, so only
+    // OpenAI's own API gets `developer` by default. Upstream v1.8
+    // `detectCompat`: `provider === "openai" || baseUrl.includes("api.openai.com")`.
+    let is_openai = provider == "openai" || base_url.contains("api.openai.com");
     let cache_control_format = if provider == "openrouter" && model.id.starts_with("anthropic/") {
         Some(CacheControlFormat::Anthropic)
     } else {
@@ -73,9 +76,7 @@ pub fn detect_compat(model: &Model) -> OpenAiCompat {
 
     OpenAiCompat {
         supports_store: Some(!is_non_standard),
-        supports_developer_role: Some(
-            is_openrouter_developer_role_model || (!is_non_standard && !is_openrouter),
-        ),
+        supports_developer_role: Some(is_openai),
         supports_reasoning_effort: !is_grok
             && !is_zai
             && !is_moonshot

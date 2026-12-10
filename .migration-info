@@ -1,10 +1,10 @@
 repo=https://github.com/earendil-works/pi
-commit=3daa20280f6a7c7cbe0935680c9a38fdc3863005
-date=2026-10-13
+commit=867444aa64f64a5dd69efe74a620530fa5fd37ea
+date=2026-12-03
 target_repo=pir
 migration_status=in_progress
-pending_drift=v1.5.2 (b4afdddf44e, 2026-11-10): 641 commits / 3,116 files since 38ff99177; 130 non-merge commits touch ported src (12 Landed / 22 Partial / 54 Open / 40 N/A / 2 Unverified); per-commit audit in docs/upstream-drift-status.md#2026-11-15-v152-sync-audit; older record: 184 commits / 597 files / +44,149 -13,594 (3daa20280..38ff99177, 2026-10-24)
+pending_drift=v1.8.0 (867444aa64f6, 2026-12-03): breaking + user-visible items ported with regression tests (MCP stateless `protocol` policy, `notices.*`, `blockedKind`, per-response `after_provider_response`, `fullOutputError`, `auth login --api-key/--no-browser`, Windows Git Bash `env` transport, session-dir semantics + `usesDefaultSessionDir()`, `pi.appendUsage()`, GPT-6.2 catalog defaults, queued-image normalization at delivery, `system` instruction-role default, retry-taxonomy + overflow-pattern refresh). Partial: OpenRouter `openrouter-images` entries are absent because the catalog does not retain models.dev `endpoints`. Recorded only: v1.8.0..origin/main (1,019 non-merge commits). Deferred by decision (P1): OSC 7577 session-resume command, upstream install-telemetry removal, `pi-image`/`pi-decision` API family and Radius dynamic decision/image catalogs. Per-commit audit (162 port-surface commits, zero unclassified) in docs/upstream-drift-status-v1.8.md.
 
 # Version map: upstream pi -> pir. pir has its own semver.
-upstream_pi_version=1.4.0
+upstream_pi_version=1.8.0
 pir_version=0.3.4

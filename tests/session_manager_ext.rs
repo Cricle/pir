@@ -157,6 +157,10 @@ fn tool_result_message(call_id: &str, tool_name: &str, timestamp: u64) -> ToolRe
 /// A branched fixture session: m1(user) ← m2(assistant) on the trunk and
 /// m3(assistant) on a branch from m1; the leaf is m3.
 fn branched_fixture(dir: &Path, file_name: &str) -> (PathBuf, String, String, String) {
+    // `dir` holds both the temp project cwd and the fixture file, so it is NOT
+    // the cwd's default session directory: passing it as the store keeps the
+    // fixture's sessions in `dir` itself (v1.8.0 `open()` otherwise selects
+    // the cwd's default directory).
     let mut session = SessionManager::create(dir.to_str().expect("utf8 temp dir"), dir)
         .expect("fixture session create");
     let m1 = session
@@ -308,12 +312,17 @@ async fn session_manager_host_backed_surface() {
     assert_eq!(v["hasConversation"], true, "{v}");
     assert_eq!(v["isPersisted"], true, "{v}");
     assert_eq!(v["cwd"], "string", "{v}");
+    // v1.8.0: `open()` stores into the session's OWN cwd default directory,
+    // not the opened file's parent. The fixture's cwd is the temp project
+    // directory, so its default store is what the host must report.
+    let expected =
+        pir::session_manager::default_session_dir_path(dir.path().to_str().expect("utf8"));
     // Path equality, not string equality: the host reports its own separator
     // spelling (`C:\...` on Windows) while the probe was seeded with `/`.
     assert_eq!(
         Path::new(v["sessionDir"].as_str().expect("sessionDir string")),
-        dir.path(),
-        "sessionDir must be the requested directory: {v}"
+        expected.as_path(),
+        "sessionDir must be the cwd's default directory: {v}"
     );
     assert_eq!(v["headerType"], "session", "{v}");
     assert_eq!(v["entryCountMethod"], 3, "{v}");
@@ -2311,4 +2320,139 @@ fn windows_session_cwd_filters_fold_case_and_default_dir_needs_no_filter() {
         &default_session_dir_path(&real_text),
         &lower
     ));
+}
+
+// ---------------------------------------------------------------------------
+// v1.8.0 session-dir semantics (`9063e9d1f`)
+// ---------------------------------------------------------------------------
+
+/// `open()` stores into the HEADER CWD's default directory, not the opened
+/// file's parent. A hand-moved/imported transcript therefore never redirects
+/// the next branch/fork write into an arbitrary directory.
+#[test]
+fn open_uses_the_header_cwd_default_dir_not_the_file_parent() {
+    let root = TempDir::new("open-dir");
+    let project = root.path().join("project");
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&elsewhere).expect("elsewhere dir");
+    let project_text = project.to_string_lossy().into_owned();
+
+    // A session created in its own project directory, then moved OUT of it.
+    let mut created = SessionManager::create(
+        &project_text,
+        pir::session_manager::default_session_dir_path(&project_text),
+    )
+    .expect("create session");
+    created
+        .append_message(user_message("hello"))
+        .expect("append");
+    let original = created.session_file().expect("path").to_path_buf();
+    drop(created);
+    let moved = elsewhere.join("imported.jsonl");
+    std::fs::copy(&original, &moved).expect("move file");
+
+    let reopened = SessionManager::open(&moved).expect("open moved session");
+    assert_eq!(
+        reopened.session_dir(),
+        pir::session_manager::default_session_dir_path(&project_text).as_path(),
+        "the storage dir must follow the header cwd, not the file's parent"
+    );
+    assert!(
+        reopened.uses_default_session_dir(),
+        "the header cwd's own default dir is default storage"
+    );
+    assert_eq!(reopened.get_custom_session_dir(), None);
+}
+
+/// A custom directory is classified as custom, and an explicit request for the
+/// cwd's own default is classified as DEFAULT storage (the upstream
+/// `pathsEqual(customSessionDir, defaultSessionDir)` guard).
+#[test]
+fn a_custom_session_dir_is_reported_and_the_default_counts_as_default() {
+    let root = TempDir::new("custom-dir");
+    let project = root.path().join("project");
+    let custom = root.path().join("custom-store");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+
+    let manager = SessionManager::create(&project_text, &custom).expect("create custom");
+    assert!(!manager.uses_default_session_dir());
+    assert_eq!(
+        manager
+            .get_custom_session_dir()
+            .map(|dir| dir.to_path_buf()),
+        Some(custom.clone()),
+        "a non-default dir is reported verbatim as the custom dir"
+    );
+
+    // Asking for the cwd's default explicitly is still default storage.
+    let default_dir = pir::session_manager::default_session_dir_path(&project_text);
+    let manager = SessionManager::create(&project_text, &default_dir).expect("create default");
+    assert!(manager.uses_default_session_dir());
+    assert_eq!(manager.get_custom_session_dir(), None);
+}
+
+/// Creating a manager must not create its directory: v1.8.0 moves the mkdir to
+/// the first session file write, so a manager that never persists leaves no
+/// trace.
+#[test]
+fn the_session_directory_is_created_lazily_at_the_first_write() {
+    let root = TempDir::new("lazy-dir");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+    let store = root.path().join("never-written");
+
+    let manager = SessionManager::create(&project_text, &store).expect("create manager");
+    assert!(
+        !store.exists(),
+        "constructing a manager must not materialize the directory"
+    );
+    drop(manager);
+
+    let mut manager = SessionManager::create(&project_text, &store).expect("create manager");
+    manager
+        .append_message(user_message("hello"))
+        .expect("append");
+    assert!(
+        store.exists(),
+        "the first append materializes the directory and the file"
+    );
+}
+
+#[test]
+fn the_js_snapshot_reports_the_custom_and_default_session_dir_policy() {
+    let root = TempDir::new("js-dir");
+    let project = root.path().join("project");
+    let custom = root.path().join("custom-store");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let project_text = project.to_string_lossy().into_owned();
+
+    let custom_manager = SessionManager::create(&project_text, &custom).expect("create custom");
+    let snapshot: Value = serde_json::from_str(
+        &pir::agent_session::ext_session_ops::session_snapshot_json_text_for_tests(&custom_manager),
+    )
+    .expect("snapshot json");
+    assert_eq!(
+        snapshot["usesDefaultSessionDir"],
+        Value::Bool(false),
+        "a custom store must report the custom policy"
+    );
+    assert_eq!(
+        snapshot["customSessionDir"].as_str().map(str::to_owned),
+        Some(custom.to_string_lossy().into_owned())
+    );
+
+    let default_dir = pir::session_manager::default_session_dir_path(&project_text);
+    let default_manager =
+        SessionManager::create(&project_text, &default_dir).expect("create default");
+    let snapshot: Value = serde_json::from_str(
+        &pir::agent_session::ext_session_ops::session_snapshot_json_text_for_tests(
+            &default_manager,
+        ),
+    )
+    .expect("snapshot json");
+    assert_eq!(snapshot["usesDefaultSessionDir"], Value::Bool(true));
+    assert_eq!(snapshot["customSessionDir"], Value::Null);
 }

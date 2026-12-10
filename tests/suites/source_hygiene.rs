@@ -373,8 +373,11 @@ const EXPECT_SITE_ALLOWLIST: [(&str, u32); 24] = [
     // 8545 -> 8538 by the header content-revision cache (same site), then
     // 8538 -> 8642 by the `#[doc(hidden)] blocked_status()` accessor plus the
     // docs on `custom_overlay_blocked`/`autocomplete_popup_frame` that replaced
-    // the inline test modules (same site, same invariant).
-    ("crates/pir-tui/src/terminal.rs", 8642),
+    // the inline test modules, then 8642 -> 8640 by the duplicate-prompt-echo
+    // diagnosis edits above it in `submit_prompt`/`user_message_already_rendered`,
+    // then 8640 -> 8658 by the submit-echo registry's docs at that seam (same
+    // site, same invariant).
+    ("crates/pir-tui/src/terminal.rs", 8658),
     // `guard.sender.is_none()` returns above, so the `as_ref()` in the same
     // locked scope is `Some`: the sender is read and used under one sink lock
     // with no intervening mutation. (This site surfaced when the file's

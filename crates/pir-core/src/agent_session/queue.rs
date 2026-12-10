@@ -1,5 +1,197 @@
 use super::*;
 
+/// Replace one queued message's images with model-normalized ones and append
+/// the processing hints to its text (upstream `_normalizeQueuedMessageImages`,
+/// `agent-session.ts:2481-2494`): a queued steer/follow-up is normalized at
+/// DELIVERY, not at enqueue time, so it gets the same resize the idle prompt
+/// path applies with the MODEL CURRENT AT DELIVERY (`#11738`).
+///
+/// Only a user-shaped message whose first block is text is touched; anything
+/// else (custom projections, image-first content) is left verbatim, exactly
+/// like upstream's early returns. `auto_resize` false keeps the images
+/// untouched (upstream passes `autoResizeImages: settings`).
+#[cfg(feature = "image-resize")]
+fn normalize_queued_images(
+    prompt: crate::agent::agent_loop::PromptMessage,
+    auto_resize: bool,
+    limits: Option<(u32, u32, usize, u8)>,
+) -> crate::agent::agent_loop::PromptMessage {
+    use crate::ai::types::{ContentBlock, ImageContent, TextContent, UserMessage};
+
+    if !auto_resize {
+        return prompt;
+    }
+    let (message, wire, persist) = (prompt.message, prompt.wire, prompt.persist);
+    let crate::ai::types::Message::User(UserMessage { content, .. }) = &message else {
+        return crate::agent::agent_loop::PromptMessage {
+            message,
+            wire,
+            persist,
+        };
+    };
+    let Some((ContentBlock::Text(first), rest)) = content.split_first() else {
+        return crate::agent::agent_loop::PromptMessage {
+            message,
+            wire,
+            persist,
+        };
+    };
+    if !rest
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image(_)))
+    {
+        return crate::agent::agent_loop::PromptMessage {
+            message,
+            wire,
+            persist,
+        };
+    }
+    let (max_width, max_height, max_bytes, jpeg_quality) = limits.unwrap_or_else(|| {
+        crate::coding_agent::tools::image::image_resize_limits_for_model(
+            Option::<&crate::ai::types::Model>::None,
+        )
+    });
+    let mut normalized = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    for block in rest {
+        match block {
+            ContentBlock::Image(image) => {
+                let Ok(bytes) =
+                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &image.data)
+                else {
+                    // Undecodable payloads keep the upstream failure text.
+                    hints.push(
+                        crate::coding_agent::tools::image::ProcessImageError::Convert
+                            .message()
+                            .to_string(),
+                    );
+                    continue;
+                };
+                match crate::coding_agent::tools::image::process_image(
+                    &bytes,
+                    &image.mime_type,
+                    max_width,
+                    max_height,
+                    max_bytes,
+                    jpeg_quality,
+                ) {
+                    Ok(processed) => {
+                        normalized.push(ContentBlock::Image(ImageContent {
+                            data: processed.data_base64,
+                            mime_type: processed.mime_type,
+                        }));
+                        hints.extend(processed.hints);
+                    }
+                    Err(error) => hints.push(error.message().to_string()),
+                }
+            }
+            block => normalized.push(block.clone()),
+        }
+    }
+    let text = if hints.is_empty() {
+        first.text.clone()
+    } else {
+        format!("{}\n\n{}", first.text, hints.join("\n"))
+    };
+    let mut content = vec![ContentBlock::Text(TextContent {
+        text,
+        text_signature: first.text_signature.clone(),
+    })];
+    content.extend(normalized);
+    crate::agent::agent_loop::PromptMessage {
+        message: crate::ai::types::Message::User(UserMessage {
+            content,
+            ..match message {
+                crate::ai::types::Message::User(user) => user,
+                _ => unreachable!("filtered above"),
+            }
+        }),
+        wire,
+        persist,
+    }
+}
+
+/// Feature-off twin: image tools are not compiled in, so a queued message
+/// travels verbatim (there is no resize path to apply).
+#[cfg(not(feature = "image-resize"))]
+fn normalize_queued_images(
+    prompt: crate::agent::agent_loop::PromptMessage,
+    _auto_resize: bool,
+    _limits: Option<(u32, u32, usize, u8)>,
+) -> crate::agent::agent_loop::PromptMessage {
+    prompt
+}
+
+/// The resize limits of `model` for queued-image normalization (upstream
+/// `_limitsModel()?.inputLimits?.images?.resize`), or `None` when the resize
+/// half is not compiled in.
+fn queued_image_limits(model: &crate::ai::types::Model) -> Option<(u32, u32, usize, u8)> {
+    #[cfg(feature = "image-resize")]
+    {
+        Some(crate::coding_agent::tools::image::image_resize_limits_for_model(Some(model)))
+    }
+    #[cfg(not(feature = "image-resize"))]
+    {
+        let _ = model;
+        None
+    }
+}
+
+/// The delivery-time image normalization inputs a queue drain carries
+/// (upstream `_normalizeQueuedMessageImages` reads the settings and the model
+/// limits at delivery time): `auto_resize` is the live settings value, the
+/// model handle is sampled per drain so a mid-run `/model` switch applies.
+/// Cheap to clone (one bool + one Arc handle), so both drain closures hold it.
+#[derive(Clone)]
+pub struct QueuedImageDelivery {
+    auto_resize: bool,
+    model: Arc<RwLock<crate::ai::types::Model>>,
+}
+
+impl QueuedImageDelivery {
+    pub(super) fn new(auto_resize: bool, model: Arc<RwLock<crate::ai::types::Model>>) -> Self {
+        Self { auto_resize, model }
+    }
+
+    /// Normalize the images of every freshly drained queued message (upstream
+    /// `_normalizeQueuedMessageImages` at the `message_start` of a user
+    /// message from either queue).
+    fn normalize(
+        &self,
+        delivered: Vec<crate::agent::agent_loop::PromptMessage>,
+    ) -> Vec<crate::agent::agent_loop::PromptMessage> {
+        if !self.auto_resize {
+            return delivered;
+        }
+        // The model at DELIVERY time, so a `/model` switch during the run is
+        // honored (upstream `_limitsModel()`).
+        let model = self
+            .model
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let limits = queued_image_limits(&model);
+        delivered
+            .into_iter()
+            .map(|prompt| normalize_queued_images(prompt, true, limits))
+            .collect()
+    }
+
+    /// Test seam: run the delivery normalization on `prompt` as one drain
+    /// would, without a live inbox (the queue drain itself is covered by the
+    /// session-level tests; this pins the `autoResize` gate and the hint
+    /// append in isolation).
+    #[doc(hidden)]
+    #[cfg(feature = "image-resize")]
+    pub fn normalize_for_tests(
+        auto_resize: bool,
+        limits: Option<(u32, u32, usize, u8)>,
+        prompt: crate::agent::agent_loop::PromptMessage,
+    ) -> crate::agent::agent_loop::PromptMessage {
+        normalize_queued_images(prompt, auto_resize, limits)
+    }
+}
+
 impl AgentSession {
     // ------------------------------------------------------------------
     // Queue modes (upstream steeringMode / followUpMode)
@@ -105,6 +297,7 @@ pub(super) fn steering_fn(
     mode: Arc<RwLock<SteeringMode>>,
     mirror: Arc<Mutex<QueueMirror>>,
     events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    image_delivery: QueuedImageDelivery,
 ) -> FollowUpFn {
     Box::new(move || {
         let inbox = inbox.clone();
@@ -112,6 +305,7 @@ pub(super) fn steering_fn(
         let mode = Arc::clone(&mode);
         let mirror = Arc::clone(&mirror);
         let events = Arc::clone(&events);
+        let image_delivery = image_delivery.clone();
         Box::pin(async move {
             let mode = match *mode
                 .read()
@@ -121,6 +315,7 @@ pub(super) fn steering_fn(
                 SteeringMode::OneAtATime => QueueMode::OneAtATime,
             };
             let delivered = inbox.drain(mode).await;
+            let delivered = image_delivery.normalize(delivered);
             account_delivered(&pending, delivered.len());
             if delivered.is_empty() {
                 // No change, no event (upstream _emitQueueUpdate fires on
@@ -160,6 +355,7 @@ pub(super) fn follow_up_fn(
     mode: Arc<RwLock<FollowUpMode>>,
     mirror: Arc<Mutex<QueueMirror>>,
     events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    image_delivery: QueuedImageDelivery,
 ) -> FollowUpFn {
     Box::new(move || {
         let inbox = inbox.clone();
@@ -167,6 +363,7 @@ pub(super) fn follow_up_fn(
         let mode = Arc::clone(&mode);
         let mirror = Arc::clone(&mirror);
         let events = Arc::clone(&events);
+        let image_delivery = image_delivery.clone();
         Box::pin(async move {
             let mode = match *mode
                 .read()
@@ -176,6 +373,7 @@ pub(super) fn follow_up_fn(
                 FollowUpMode::OneAtATime => QueueMode::OneAtATime,
             };
             let delivered = inbox.drain(mode).await;
+            let delivered = image_delivery.normalize(delivered);
             account_delivered(&pending, delivered.len());
             if delivered.is_empty() {
                 // No change, no event (upstream _emitQueueUpdate fires on

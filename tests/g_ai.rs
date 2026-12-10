@@ -65,6 +65,8 @@ mod ai_transport_idle;
 mod ai_types;
 #[path = "suites/ai_util.rs"]
 mod ai_util;
+#[path = "suites/anthropic_strict_tools.rs"]
+mod anthropic_strict_tools;
 #[path = "suites/auth_cli.rs"]
 mod auth_cli;
 #[path = "suites/auth_oauth.rs"]

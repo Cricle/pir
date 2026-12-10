@@ -272,6 +272,10 @@ impl Config {
             // `ToolSchedulerConfig`; wiring it to a settings key would invent a
             // setting upstream does not have.
             call_timeout: None,
+            // The session builder flips this for an interactive host (the
+            // TUI), the only caller with a view to switch to while a subagent
+            // runs. See `ToolSchedulerConfig::subagent_background_default`.
+            subagent_background_default: false,
         }
     }
 }

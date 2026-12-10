@@ -212,7 +212,9 @@ no-op. The `pir grep|sed` native fallback is the one deliberate silent swap.
 | `context-mode` | `ctx_*` Code Mode + FTS5/BM25 (implies `extensions`) |
 | `mcp` / `mcp-sd` | MCP client + builtin / `pir mcp-sd` stdio server |
 | `server` / `client` | in-tree server / remote client |
-| `subagent` | native `subagent` builtin + `/subagents` overlay; `mode` is its alias and adds `/mode`, approvals, worktrees, detached foreman |
+| `subagent` | native `subagent` builtin + `/subagents` overlay |
+| `mode` | the mode host (`/mode`, `/approvals`, lane sizing, band/panel); implies `foreman` + `plan` |
+| `foreman`, `plan` | the two builtin mode plugins; each registers a `ModeDefinition` (see `plugins/mode_registry.rs`) |
 | `todo`, `memory`, `tool-search`, `tool-repair`, `phone` | the matching builtin |
 | `jobs` | `pir jobs` + detached supervisor; implied by `cli` |
 | `checkpoint-cli` | the `pir checkpoint` argv surface; implied by `cli` |

@@ -286,6 +286,13 @@ fn tool_results(context: &Context) -> Vec<ToolResultMessage> {
         .collect()
 }
 
+/// A real 1x1 PNG. Steering fixtures must carry a decodable image: a queued
+/// image is normalized at delivery (upstream `_normalizeQueuedMessageImages`),
+/// which drops an undecodable payload and leaves only the "omitted" hint — the
+/// image-survives-steering assertions need one the normalizer keeps.
+const PNG_1X1_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4//8/AAX+Av4zEpUUAAAAAElFTkSuQmCC";
+
 fn user_message_with_image(text_value: &str, data: &str) -> Message {
     Message::User(UserMessage {
         role: UserRole::User,
@@ -689,7 +696,7 @@ async fn image_steering_reaches_the_request_and_storage() {
     )));
 
     assert_eq!(
-        agent.steer_message(user_message_with_image("see this", "aW1n")),
+        agent.steer_message(user_message_with_image("see this", PNG_1X1_BASE64)),
         Disposition::Handled,
         "an idle queue accepts the message immediately"
     );
@@ -760,7 +767,7 @@ async fn custom_steering_uses_the_message_lifecycle_and_persists_a_custom_entry(
         custom_type: "note".to_owned(),
         content: json!([
             { "type": "text", "text": "custom steer" },
-            { "type": "image", "data": "aW1n", "mimeType": "image/png" }
+            { "type": "image", "data": PNG_1X1_BASE64, "mimeType": "image/png" }
         ]),
         display: true,
         details: Some(json!({ "k": 1 })),

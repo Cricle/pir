@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::approvals::{now_ms, ApprovalKind, ApprovalRecord, ApprovalState};
 use super::settings::ModeSettings;
-use super::{Mode, Phase};
+use super::{ModeId, Phase};
 
 const JOURNAL_SUFFIX: &str = ".foreman.jsonl";
 const JOURNAL_VERSION: u8 = 1;
@@ -89,12 +89,20 @@ pub struct ExecutionContract {
     /// gate fail closed rather than accept unknown history.
     #[serde(default)]
     pub evidence_baseline: Option<Vec<u64>>,
+    /// The plan's check-list, carried so the executing turn can see which steps
+    /// are still open instead of re-deriving them from prose.
+    ///
+    /// `#[serde(default)]` keeps every journal written before this field
+    /// replayable: an old contract simply has no steps, which is exactly how
+    /// the pre-task engine behaved.
+    #[serde(default)]
+    pub tasks: Vec<crate::plan_file::PlanTask>,
 }
 
 /// Replayed foreman state.
 #[derive(Debug, Clone)]
 pub struct JournalState {
-    pub mode: Mode,
+    pub mode: ModeId,
     pub phase: Phase,
     pub generation: u32,
     /// Latest worker (non-reviewer) subagent call id, for failure detection.
@@ -128,7 +136,7 @@ pub struct JournalState {
 impl Default for JournalState {
     fn default() -> Self {
         Self {
-            mode: Mode::Normal,
+            mode: ModeId::normal(),
             phase: Phase::Idle,
             generation: 0,
             last_worker_call: None,
@@ -169,7 +177,7 @@ impl JournalState {
                 allow_next_worker_ids,
                 submitted_plan,
             } => {
-                self.mode = Mode::from_label(&mode).unwrap_or(Mode::Normal);
+                self.mode = ModeId::from_label(&mode);
                 self.phase = Phase::from_label(&phase).unwrap_or(Phase::Idle);
                 self.generation = generation;
                 self.last_worker_call = last_worker_call;
@@ -194,7 +202,7 @@ impl JournalState {
                 self.submitted_plan = submitted_plan;
             }
             JournalEvent::Mode { mode, settings } => {
-                self.mode = Mode::from_label(&mode).unwrap_or(Mode::Normal);
+                self.mode = ModeId::from_label(&mode);
                 self.settings = settings;
             }
             JournalEvent::Delegation { call, agents, .. } => {
@@ -255,6 +263,7 @@ impl JournalState {
                 kind,
                 plan,
                 verification,
+                tasks,
                 created_at_ms,
             } => {
                 let Some(state) = ApprovalState::parse(&state) else {
@@ -278,6 +287,7 @@ impl JournalState {
                         record.verification = verification;
                         record.kind = kind;
                         record.summary = summary;
+                        record.tasks = tasks;
                     }
                 } else if state == ApprovalState::Requested {
                     self.approvals.push(ApprovalRecord {
@@ -289,6 +299,7 @@ impl JournalState {
                         plan,
                         verification,
                         kind,
+                        tasks,
                     });
                 }
                 // An approved plan becomes the active execution contract. The
@@ -309,6 +320,10 @@ impl JournalState {
                             // decision restores it. Without one the gate fails
                             // closed (never guesses a boundary).
                             evidence_baseline: None,
+                            // The approval event carries the plan text but not
+                            // the step list; the sidecar and the snapshot that
+                            // follows a live decision carry it.
+                            tasks: Vec::new(),
                         });
                         self.verification_passed_id = None;
                         self.verified_call = None;
@@ -467,6 +482,10 @@ pub enum JournalEvent {
         plan: Option<String>,
         #[serde(default)]
         verification: Option<Verification>,
+        /// The submitted plan's check-list. Replays as empty for records
+        /// written before plans carried one.
+        #[serde(default)]
+        tasks: Vec<crate::plan_file::PlanTask>,
         /// Original request time. Replaying an old journal must not reset the
         /// 24h expiry to `now`; a genuine re-submission writes a fresh value.
         #[serde(default)]
@@ -823,7 +842,7 @@ pub fn decide_approval_for_session(
             .iter()
             .any(|record| record.kind == ApprovalKind::Plan);
     if plan_approved {
-        state.mode = Mode::Normal;
+        state.mode = ModeId::normal();
         state.phase = Phase::Idle;
         state.submitted_plan = None;
         // Carry the approved plan into an execution contract instead of
@@ -837,6 +856,10 @@ pub fn decide_approval_for_session(
                 verification: record.verification.clone(),
                 approval_id: Some(record.id.clone()),
                 evidence_baseline: session_shell_call_hashes(session_path),
+                // A detached decision has only the approval record. The step
+                // list lives in the plan sidecar, which the resuming process
+                // reads separately.
+                tasks: Vec::new(),
             });
             state.verification_passed_id = None;
             state.verified_call = None;
@@ -848,7 +871,7 @@ pub fn decide_approval_for_session(
         journal
             .append(
                 JournalEvent::Mode {
-                    mode: Mode::Normal.label().to_owned(),
+                    mode: ModeId::normal().label().to_owned(),
                     settings: state.settings,
                 },
                 true,
@@ -866,6 +889,7 @@ pub fn decide_approval_for_session(
                     kind: record.kind,
                     plan: record.plan.clone(),
                     verification: record.verification.clone(),
+                    tasks: record.tasks.clone(),
                     created_at_ms: record.created_at_ms,
                 },
                 true,

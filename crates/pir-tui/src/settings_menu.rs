@@ -381,14 +381,6 @@ pub fn settings_items(
                 markdown.mermaid,
             ),
         ),
-        // upstream "cache-miss-notices"
-        bool_item(
-            "cache-miss-notices",
-            "Cache miss notices",
-            "Show transcript notices for cache costs and provider recovery diagnostics",
-            settings.show_cache_miss_notices,
-            true,
-        ),
         // upstream "collapse-changelog"
         bool_item(
             "collapse-changelog",
@@ -495,6 +487,17 @@ pub fn settings_items(
             id: "warnings",
             label: "Warnings".to_string(),
             description: "Enable or disable individual warnings".to_string(),
+            values: vec!["configure".to_string()],
+            current: 0,
+            payloads: vec![JsonValue::Null],
+            submenu: true,
+        },
+        // upstream "notices" submenu (v1.6.1): one toggle per transcript
+        // notice class, replacing the old flat `showCacheMissNotices` row.
+        SettingsItem {
+            id: "notices",
+            label: "Notices".to_string(),
+            description: "Notices about cache misses, cache warming, compaction costs and dropped reasoning".to_string(),
             values: vec!["configure".to_string()],
             current: 0,
             payloads: vec![JsonValue::Null],
@@ -798,6 +801,41 @@ fn warning_items(warnings: &pir_core::config::settings::WarningSettings) -> Vec<
     )]
 }
 
+/// The transcript notice submenu rows (upstream `NOTICE_TOGGLES`,
+/// settings-selector.ts:160-181, v1.6.1).
+fn notice_items(notices: &pir_core::config::settings::NoticeSettings) -> Vec<SettingsItem> {
+    vec![
+        bool_item(
+            "notice-cache-misses",
+            "Cache misses",
+            "Show a notice when a response re-bills a significant part of the prompt cache",
+            notices.cache_misses,
+            false,
+        ),
+        bool_item(
+            "notice-cache-warming",
+            "Cache warming",
+            "Show the cost of cache warming requests",
+            notices.cache_warming_notices,
+            false,
+        ),
+        bool_item(
+            "notice-compaction-costs",
+            "Compaction costs",
+            "Show the cost of compactions and branch summaries",
+            notices.compaction_costs,
+            false,
+        ),
+        bool_item(
+            "notice-reasoning-drops",
+            "Reasoning drops",
+            "Show a notice when a provider drops reasoning items from a request",
+            notices.reasoning_drops,
+            false,
+        ),
+    ]
+}
+
 /// Menu keys, decoupled from crossterm for direct tests (the TUI maps real
 /// key events in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -848,6 +886,9 @@ pub struct SettingsMenu {
 enum SubmenuKind {
     /// The warning toggles (upstream `WarningSettingsSubmenu`).
     Warnings,
+    /// The transcript notice toggles (upstream `NoticeSettingsSubmenu`,
+    /// v1.6.1).
+    Notices,
     /// The single-theme list + the automatic-mode entry (upstream
     /// `ThemeSubmenu.showSingleMenu`).
     Theme,
@@ -877,6 +918,8 @@ struct MenuState {
     submenu: Option<Submenu>,
     /// The prebuilt warnings rows (submenu payload).
     warnings_rows: Vec<SettingsItem>,
+    /// The prebuilt notice rows (submenu payload).
+    notices_rows: Vec<SettingsItem>,
     /// The settings snapshot inputs submenu builders need.
     context: SettingsMenuContext,
     /// The raw `theme` settings value (`light/dark` pair or a single name).
@@ -982,6 +1025,7 @@ impl SettingsMenu {
             show_advanced: false,
             submenu: None,
             warnings_rows: warning_items(&warnings),
+            notices_rows: notice_items(&settings.notices.clone().unwrap_or_default()),
             context,
             theme_setting: settings.theme.clone(),
             model_thinking_levels: std::collections::BTreeMap::new(),
@@ -1196,8 +1240,10 @@ impl SettingsMenu {
                 }
                 if let Some(submenu) = state.submenu.take() {
                     // Keep the toggled warning values for the next open.
-                    if submenu.kind == SubmenuKind::Warnings {
-                        state.warnings_rows = submenu.rows;
+                    match submenu.kind {
+                        SubmenuKind::Warnings => state.warnings_rows = submenu.rows,
+                        SubmenuKind::Notices => state.notices_rows = submenu.rows,
+                        _ => {}
                     }
                     return MenuOutcome::None;
                 }
@@ -1234,6 +1280,7 @@ impl SettingsMenu {
                 Self::cycle(state, 1)
             }
             Some(SubmenuKind::Warnings) => Self::cycle(state, 1),
+            Some(SubmenuKind::Notices) => Self::cycle(state, 1),
             Some(SubmenuKind::Theme) => {
                 if id == "theme-automatic-mode" {
                     state.submenu = Some(state.theme_automatic_submenu());
@@ -1370,6 +1417,11 @@ impl MenuState {
             "warnings" => Some(Submenu {
                 kind: SubmenuKind::Warnings,
                 rows: self.warnings_rows.clone(),
+                selected: 0,
+            }),
+            "notices" => Some(Submenu {
+                kind: SubmenuKind::Notices,
+                rows: self.notices_rows.clone(),
                 selected: 0,
             }),
             // Upstream `ThemeSubmenu`'s constructor opens the AUTOMATIC step
@@ -1729,7 +1781,10 @@ pub fn settings_path_for(id: &str) -> Option<(&'static str, Option<&'static str>
         "cache-warming-mode" => ("cacheWarming", None),
         "hide-thinking" => ("hideThinkingBlock", None),
         "mermaid-rendering" => ("markdown", Some("mermaid")),
-        "cache-miss-notices" => ("showCacheMissNotices", None),
+        "notice-cache-misses" => ("notices", Some("cacheMisses")),
+        "notice-cache-warming" => ("notices", Some("cacheWarming")),
+        "notice-compaction-costs" => ("notices", Some("compactionCosts")),
+        "notice-reasoning-drops" => ("notices", Some("reasoningDrops")),
         "collapse-changelog" => ("collapseChangelog", None),
         "quiet-startup" => ("quietStartup", None),
         "install-telemetry" => ("enableInstallTelemetry", None),

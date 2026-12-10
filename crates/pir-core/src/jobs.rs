@@ -410,7 +410,13 @@ impl JobStore {
     /// Start a detached job. Returns after the supervisor process was
     /// successfully spawned; status transitions are written by it.
     pub fn spawn(&self, spec: &JobSpec) -> Result<JobMeta, String> {
-        if spec.command.trim().is_empty() {
+        // A shell on the `env` transport carries its command in
+        // `PI_BASH_COMMAND` (see `ShellCommandTransport::Env`), so an empty
+        // `command` is valid there as long as the spec hands it over in `env`.
+        let command_in_env = spec.env.iter().any(|(key, value)| {
+            key == crate::coding_agent::tools::PI_BASH_COMMAND && !value.trim().is_empty()
+        });
+        if spec.command.trim().is_empty() && !command_in_env {
             return Err("job command must not be empty".to_owned());
         }
         self.spawn_inner(spec)

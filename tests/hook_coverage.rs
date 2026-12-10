@@ -67,15 +67,14 @@ use pir::session_manager::SessionManager;
 // ---------------------------------------------------------------------------
 
 fn hooks_doc() -> String {
-    // `hooks.md` moved under `docs/archive/superseded/` when the handbook was
-    // restructured (docs/archive/README.md points readers at extensions.md),
-    // but the hook/event coverage matrix still lives there and remains the
-    // artifact `crates/pir-core/src/plugins/coverage.rs` is checked against.
-    // Read it where it is; moving it again means updating this one path.
+    // `hooks.md` is the live handbook page: it carries the machine-checked
+    // event matrix that `crates/pir-core/src/plugins/coverage.rs` is compared
+    // against, so it lives next to the other handbook pages. The archived path
+    // stays as a fallback for checkouts that predate the move.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
-        root.join("docs/archive/superseded/hooks.md"),
         root.join("docs/hooks.md"),
+        root.join("docs/archive/superseded/hooks.md"),
     ];
     let path = candidates
         .iter()

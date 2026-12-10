@@ -7,8 +7,10 @@ changing prompts or settings.
 
 | Builtin | Feature | Registers |
 |---|---|---|
-| `subagent` | `subagent` | the `subagent` tool, foreman/plan modes |
-| `mode` | `subagent` | `/mode`, lane selection |
+| `subagent` | `subagent` | the `subagent` tool |
+| `mode` | `mode` | `/mode`, `/approvals`, lane selection, the mode panel — the mode **host** |
+| `foreman` | `foreman` | the `foreman` mode definition, `/foreman`, `ctrl+shift+m` |
+| `plan` | `plan` | the `plan` mode definition, `submit_plan`, `/plan`, `ctrl+shift+n` |
 | `mcp` | `mcp` | MCP clients and the `mcp` tool |
 | `codemode` | `extensions` | the `codemode` sandbox tool |
 | `context-mode` | `context-mode` | twelve `ctx_*` tools, two hooks |
@@ -17,6 +19,16 @@ changing prompts or settings.
 | `todo` | `todo` | `todo` tool, `/todos`, dock widget |
 | `memory` | `memory` | `memory` tool, `/memory`, auto-recall |
 | `phone` | `phone` | phone relay client |
+
+The mode family is three builtins on purpose. `mode` owns the singular state —
+the active mode, the approval queue, the journal, the execution contract, the
+`mode`/`mode_phase` status cells, the band and the panel — and `foreman` and
+`plan` are ordinary plugins that each contribute a *mode definition*: a label, a
+read-only allowlist, a prompt section, an initial phase. No engine code names
+either label, so a third-party native plugin registers its own mode with
+`ctx.register_mode(…)` and reaches it through `/mode <label>`. The `mode`
+feature pulls in both plugins; disabling `plan` leaves `/mode plan` reporting an
+unknown mode while `/mode foreman` keeps working, and vice versa.
 
 Enable/disable with `--only-builtin` (load no JS extensions), `--no-extensions`
 (load no JS extensions or builtins), or the settings key
@@ -125,8 +137,39 @@ repair). Config: `<agent-dir>/extensions/pi-tool-repair.json`.
 - **`subagent`** — the `subagent` tool for single/chain/parallel child sessions.
   It is the delegation seam foreman and plan mode use. See
   [`foreman.md`](foreman.md).
-- **`mode`** — `/mode normal|plan|foreman|auto` and first-prompt lane sizing.
-  See [`foreman.md`](foreman.md).
+
+  A child runs in the background by default in the interactive TUI: the call
+  answers with a placeholder and the real result arrives as a follow-up message
+  once the run settles, so the parent's turn keeps moving. Pass
+  `"background": false` when the same turn needs the child's conclusion. A host
+  that cannot detach (print, a borrowed-hook host) runs the child in the
+  foreground instead of failing. `ctrl+shift+s` switches the transcript to one
+  run's full conversation; `ctrl+o` expands a run's body in the parent
+  transcript.
+
+  The two agents also have a message channel of their own: `send_to_agent`
+  (parent) steers a running child, and the child's `send_to_parent` reports
+  back mid-run. Both queue on the receiver's OWN session — `steer` lands before
+  its next model request, `followUp` once it would otherwise stop — so a
+  message is real input, not a tool-side echo. Each exchange is recorded on the
+  run board and rendered as a coordination thread in the subagent view. An
+  agent whose `tools:` frontmatter narrows the set must list `send_to_parent`
+  itself: the allowlist is the hard capability gate and is never widened
+  implicitly.
+- **`mode`** — the mode *host*: `/mode <label>|normal|auto`, `/approvals`,
+  first-prompt lane sizing, the `MODE:`/`PHASE:` status cells, the activity band
+  and the panel. It defines no mode of its own. The band reads
+  `Foreman · delegating · …` (what the mode is doing now), not a second copy of
+  the footer's `MODE:`/`PHASE:` cells. See [`foreman.md`](foreman.md).
+- **`foreman`** — the router mode as a plugin: a `ModeDefinition` with the
+  delegation contract, `/foreman` for its routing settings, `ctrl+shift+m` for
+  the panel. See [`foreman.md`](foreman.md).
+- **`plan`** — the investigation mode as a plugin: a read-only `ModeDefinition`,
+  the `submit_plan` exit tool, `/plan status|panel|clear`, `ctrl+shift+n` for
+  the panel, and the `<session>.plan.json` plan of record. This native mode
+  **replaces the third-party `pi-plan` package**: `pi-plan`'s `[DONE:n]`
+  markers are not understood — a plan's steps are `tasks` in the sidecar. See
+  [`foreman.md`](foreman.md#plan-of-record).
 - **`mcp`** — MCP server clients and tool exposure. See [`mcp.md`](mcp.md).
 - **`codemode`** — a sandboxed QuickJS script whose only bridge is
   `await executeTool(name, params)`. It runs in a worker process by default

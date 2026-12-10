@@ -9,6 +9,11 @@ NAME = "s58_foreman_v2"
 OFFLINE = False
 TIMEOUT = 240
 MOCK_SCRIPT = [
+    # Parent turns carry no `route`; the two child conversations (`worker`,
+    # `reviewer`) keep their own cursors. Without the split, the retried
+    # worker's child turn consumes the foreman's next step, the foreman never
+    # emits the reviewer call, and the gate settles UNVERIFIED.
+    #
     # 1. First worker delegation is blocked by the approval gate.
     {"tool_call": {"name": "subagent",
                    "arguments": {"agent": "worker",
@@ -20,15 +25,17 @@ MOCK_SCRIPT = [
                    "arguments": {"agent": "worker",
                                  "task": "write the approval worker proof"}}},
     # 4-5. Worker child (normal mode): write the proof, then finish.
-    {"tool_call": {"name": "bash",
+    {"route": "worker",
+     "tool_call": {"name": "bash",
                    "arguments": {"command": "printf APPROVAL_OK > approval.txt"}}},
-    {"text": "worker done", "chunks": 10, "chunk_delay_ms": 100},
+    {"route": "worker", "text": "worker done", "chunks": 10, "chunk_delay_ms": 100},
     # 6. The foreman calls the real reviewer.
     {"tool_call": {"name": "subagent",
                    "arguments": {"agent": "reviewer",
                                  "task": "verify approval.txt contains APPROVAL_OK and reply PASS or FAIL"}}},
     # 7. Reviewer child.
-    {"text": "PASS\nEvidence: approval.txt contains APPROVAL_OK.", "chunks": 30,
+    {"route": "reviewer",
+     "text": "PASS\nEvidence: approval.txt contains APPROVAL_OK.", "chunks": 30,
      "chunk_delay_ms": 100},
     # 8. Foreman final answer.
     {"text": "review PASS: approval flow complete: APPROVAL_OK verified", "chunks": 10,
@@ -64,7 +71,15 @@ OPS = [
 CHECKS = [
     ("screen_contains", "s58_pending", "FOREMAN APPROVAL"),
     ("screen_contains", "s58_pending", "Run /approvals"),
-    ("screen_contains", "s58_pending", "pending"),
+    # The band names the action, not the count: the number lives in the
+    # footer's `APPROVALS:` cell, one row below.
+    ("screen_contains", "s58_pending", "Foreman · planning · /approvals"),
+    ("screen_contains", "s58_pending", "APPROVALS: 1"),
+    # Non-default settings are the only ones the band spends columns on.
+    ("screen_contains", "s58_pending", "approvals=manual"),
+    ("screen_contains", "s58_pending", "ctrl+shift+m"),
+    # The old static badge row is gone: one number, one row.
+    ("screen_not_contains", "s58_pending", "FOREMAN APPROVALS:"),
     ("screen_contains", "s58_approval_dialog", "Foreman approvals"),
     ("screen_contains", "s58_approved", "APPROVAL APPROVED"),
     ("screen_not_contains", "s58_approved", "FOREMAN APPROVALS"),

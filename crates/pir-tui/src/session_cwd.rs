@@ -30,12 +30,17 @@ use pir_core::session_manager::{
 /// `showExtensionConfirm("Session cwd not found", …)`).
 pub const MISSING_CWD_TITLE: &str = "Session cwd not found";
 
-/// The two decisions offered by the prompt, in upstream order
-/// (`main.ts:promptForMissingSessionCwd` options).
+/// The decisions offered by the prompt, in upstream order
+/// (`session-cwd.ts:48-56` `getMissingSessionCwdOptions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingCwdChoice {
-    /// Continue in the current working directory (`cwdOverride`).
+    /// Continue in the current working directory (`cwdOverride`), asking again
+    /// the next time this session is resumed.
     Continue,
+    /// Copy the session into a NEW session in the current cwd, keeping the
+    /// original file untouched (upstream `"fork"`: new session id, original
+    /// kept, and the next resume no longer prompts).
+    Fork,
     /// Abort the resume without touching the session file.
     Cancel,
 }
@@ -77,12 +82,16 @@ pub fn format_missing_session_cwd_prompt(issue: &MissingSessionCwd, fallback_cwd
     )
 }
 
-/// The prompt shown for `issue`: the upstream title and continue/cancel rows.
+/// The prompt shown for `issue`: the upstream title and
+/// continue/fork/cancel rows.
 pub fn missing_cwd_prompt(issue: &MissingSessionCwd, fallback_cwd: &str) -> MissingCwdPrompt {
     MissingCwdPrompt {
         title: MISSING_CWD_TITLE.to_string(),
         message: format_missing_session_cwd_prompt(issue, fallback_cwd),
-        options: vec!["Continue", "Cancel"],
+        // The upstream labels are dynamic (`Continue in {cwd} (asks again next
+        // time)`, `Fork into {cwd} (new session ID, original kept)`); pir
+        // renders the short labels, which is what its own prompt width fits.
+        options: vec!["Continue", "Fork", "Cancel"],
     }
 }
 
@@ -99,10 +108,10 @@ pub fn missing_cwd_prompt_step(
     match code {
         KeyCode::Up => MissingCwdPromptStep::Move(selected.saturating_sub(1)),
         KeyCode::Down => MissingCwdPromptStep::Move((selected + 1).min(last)),
-        KeyCode::Enter => MissingCwdPromptStep::Choose(if selected == 0 {
-            MissingCwdChoice::Continue
-        } else {
-            MissingCwdChoice::Cancel
+        KeyCode::Enter => MissingCwdPromptStep::Choose(match selected {
+            0 => MissingCwdChoice::Continue,
+            1 => MissingCwdChoice::Fork,
+            _ => MissingCwdChoice::Cancel,
         }),
         KeyCode::Esc => MissingCwdPromptStep::Choose(MissingCwdChoice::Cancel),
         KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -112,12 +121,62 @@ pub fn missing_cwd_prompt_step(
     }
 }
 
+/// What a decision asks the caller to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingCwdResolution {
+    /// Reopen/adopt the SAME file with `cwd` as the manager cwd
+    /// (upstream `cwdOverride`; the stored header is untouched).
+    ContinueIn { cwd: String },
+    /// Fork the file into a NEW session under `cwd`, keeping the original
+    /// (upstream `SessionManager.forkFrom(source, cwd, customSessionDir)`).
+    ForkInto { cwd: String },
+    /// Abort the resume/import without touching the session file.
+    Cancel,
+}
+
+/// The resolution for a decision.
+pub fn missing_cwd_resolution(
+    choice: MissingCwdChoice,
+    fallback_cwd: &str,
+) -> MissingCwdResolution {
+    match choice {
+        MissingCwdChoice::Continue => MissingCwdResolution::ContinueIn {
+            cwd: fallback_cwd.to_string(),
+        },
+        MissingCwdChoice::Fork => MissingCwdResolution::ForkInto {
+            cwd: fallback_cwd.to_string(),
+        },
+        MissingCwdChoice::Cancel => MissingCwdResolution::Cancel,
+    }
+}
+
 /// The cwd override for a decision (`None` = abort the resume).
 pub fn missing_cwd_override(choice: MissingCwdChoice, fallback_cwd: &str) -> Option<String> {
-    match choice {
-        MissingCwdChoice::Continue => Some(fallback_cwd.to_string()),
-        MissingCwdChoice::Cancel => None,
+    match missing_cwd_resolution(choice, fallback_cwd) {
+        MissingCwdResolution::ContinueIn { cwd } => Some(cwd),
+        MissingCwdResolution::ForkInto { .. } | MissingCwdResolution::Cancel => None,
     }
+}
+
+/// Fork `path` into a new session under `fallback_cwd` (upstream
+/// `switchToForkedSession` → `SessionManager.forkFrom`): new id, the current
+/// cwd stored in the header, `parentSession` pointing at the source, and the
+/// full non-header history copied verbatim. The source file is never written.
+///
+/// `session_dir` is the caller's configured session directory, or the default
+/// of `fallback_cwd` when it does not name one (upstream passes
+/// `getCustomSessionDir()`, which is `undefined` for a default store).
+pub fn fork_missing_session_into(
+    path: &Path,
+    fallback_cwd: &str,
+    session_dir: Option<&Path>,
+) -> pir_core::Result<SessionManager> {
+    let resolved_cwd = pir_core::session_manager::resolve_path_str(fallback_cwd);
+    let dir = match session_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => pir_core::session_manager::default_session_dir_path(&resolved_cwd),
+    };
+    SessionManager::fork_from_source(path, &resolved_cwd, &dir, None)
 }
 
 /// Detect a stored session cwd that no longer exists without parsing the whole

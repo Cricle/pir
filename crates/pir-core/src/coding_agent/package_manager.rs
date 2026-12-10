@@ -1986,7 +1986,68 @@ fn install(
     }
     persist_packages(settings, scope, packages)?;
     println!("Installed {}", redact_url_credentials(source));
+    warm_installed_source(source, local, agent_dir, cwd);
     Ok(())
+}
+
+/// Compile a freshly installed package's extension graph to QuickJS bytecode.
+///
+/// Install is the one moment the package's entry points are known and the
+/// cost belongs to the install, not to the next session: without this the
+/// first `pir` start pays SWC + engine compile for every module, and only the
+/// second start reads bytecode. The pass never executes plugin code
+/// (`Module::declare` compiles only) and never fails an install — its own
+/// budget and `PIR_EXT_WARM=0` are documented in
+/// [`crate::extensions::warm`].
+#[cfg(feature = "extensions")]
+fn warm_installed_source(source: &str, local: bool, agent_dir: &Path, cwd: &Path) {
+    let Some(package_root) = installed_package_root_of(source, local, agent_dir, cwd) else {
+        return;
+    };
+    let resources = collect_package_resources(&package_root);
+    if resources.extensions.is_empty() {
+        return;
+    }
+    if let Some(line) = crate::extensions::warm::warm_and_report(&resources.extensions) {
+        println!("{line}");
+    }
+}
+
+/// No-op without the `extensions` feature: there is no bytecode cache to feed.
+#[cfg(not(feature = "extensions"))]
+fn warm_installed_source(_source: &str, _local: bool, _agent_dir: &Path, _cwd: &Path) {}
+
+/// The installed package root for a just-installed source.
+///
+/// Mirrors the install targets above rather than going through
+/// `installed_path_of`'s settings probe: the package was installed by this
+/// command at a path derived from `source` alone, so the legacy-global fallback
+/// and the settings re-read are not part of this answer.
+#[cfg(feature = "extensions")]
+fn installed_package_root_of(
+    source: &str,
+    local: bool,
+    agent_dir: &Path,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    let base = scope_base_dir(local, agent_dir, cwd);
+    match parse_source(source) {
+        ParsedSource::Npm(npm) => {
+            if !npm_install_name_is_safe(&npm.name) {
+                return None;
+            }
+            Some(base.join("npm").join("node_modules").join(&npm.name))
+        }
+        ParsedSource::Git { host, path, .. } => Some(base.join("git").join(host).join(path)),
+        ParsedSource::Local { path } => {
+            let from_base = local_path_from_base(&path, &base);
+            if from_base.exists() {
+                return Some(from_base);
+            }
+            Some(resolve_cli_local_path(&path, cwd))
+        }
+    }
+    .filter(|path| path.is_dir())
 }
 
 fn remove(
@@ -2066,13 +2127,13 @@ fn update(
             self_update_unavailable(force)
         }
         UpdateTarget::Extensions => {
-            update_all_sources(settings, agent_dir, cwd)?;
-            println!("Updated packages");
+            let updated = update_all_sources(settings, agent_dir, cwd)?;
+            print_update_summary(&updated, None);
             Ok(())
         }
         UpdateTarget::All => {
-            update_all_sources(settings, agent_dir, cwd)?;
-            println!("Updated packages");
+            let updated = update_all_sources(settings, agent_dir, cwd)?;
+            print_update_summary(&updated, None);
             // Upstream updates the pi package itself after the extensions;
             // the Rust binary has no self-update path, so this remains a real
             // failure instead of a silent success.
@@ -2090,10 +2151,18 @@ fn update(
                     no_matching_package_message(source, &entries)
                 ));
             }
+            let mut updated: Vec<UpdatedPackage> = Vec::new();
             for (configured, local) in matched {
-                update_configured_source(settings, &configured, local, agent_dir, cwd)?;
+                if let Some(package) =
+                    update_configured_source(settings, &configured, local, agent_dir, cwd)?
+                {
+                    updated.push(package);
+                }
             }
-            println!("Updated {}", redact_url_credentials(source));
+            // Upstream `update(source)` reports the SAME summary as the
+            // bare/--extensions run, qualified by the source
+            // ("<source> is already up to date" / "Updated N packages").
+            print_update_summary(&updated, Some(source));
             Ok(())
         }
     }
@@ -2121,7 +2190,8 @@ fn update_all_sources(
     settings: &SettingsManager,
     agent_dir: &Path,
     cwd: &Path,
-) -> crate::Result<()> {
+) -> crate::Result<Vec<UpdatedPackage>> {
+    let mut updated = Vec::new();
     for (local, scope) in [
         (false, SettingsScope::Global),
         (true, SettingsScope::Project),
@@ -2131,10 +2201,87 @@ fn update_all_sources(
             if entry_source.is_empty() {
                 continue;
             }
-            update_configured_source(settings, &entry_source, local, agent_dir, cwd)?;
+            if let Some(package) =
+                update_configured_source(settings, &entry_source, local, agent_dir, cwd)?
+            {
+                updated.push(package);
+            }
         }
     }
-    Ok(())
+    Ok(updated)
+}
+
+/// One package an update run actually moved (upstream `UpdatedPackage`: the
+/// `updatedPackages` list the CLI summarises, package-manager-cli.ts:1148-1168).
+impl UpdatedPackage {
+    /// `#[doc(hidden)] pub`: a fixture constructor for
+    /// `tests/suites/cli_package_install.rs` (the repo keeps tests out of
+    /// `src/`), so the summary formatter is asserted without a registry.
+    #[doc(hidden)]
+    pub fn for_tests(message: &str) -> Self {
+        let message = message.to_owned();
+        let source = message
+            .split_once(" @")
+            .or_else(|| message.split_once(" ->"))
+            .map(|(head, _)| head.to_owned())
+            .unwrap_or_else(|| message.clone());
+        Self {
+            source: redact_url_credentials(&source),
+            message: redact_url_credentials(&message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedPackage {
+    /// The configured source, credentials redacted for display.
+    source: String,
+    /// The message line: `"<source> already up to date"` is NOT collected —
+    /// only real moves are (upstream pushes only changed entries).
+    message: String,
+}
+
+/// Report an update run exactly as upstream `package-manager-cli.ts:1148-1168`
+/// does: offline says so, a run that changed nothing but warned says so, a run
+/// that checked and found nothing new says "already up to date", and a run
+/// that changed something lists every change. Claiming "up to date" before the
+/// check even ran (the old generic `Updated packages` line) read as success
+/// when nothing had been verified.
+///
+/// `#[doc(hidden)] pub`: the four states are asserted directly by
+/// `tests/suites/package_manager_units.rs` (the repo keeps tests out of `src/`).
+#[doc(hidden)]
+pub fn print_update_summary(updated: &[UpdatedPackage], source: Option<&str>) {
+    for line in update_summary_lines(updated, source) {
+        println!("{line}");
+    }
+}
+
+/// [`print_update_summary`]'s lines, without the printing: the pure shape the
+/// test asserts.
+#[doc(hidden)]
+pub fn update_summary_lines(updated: &[UpdatedPackage], source: Option<&str>) -> Vec<String> {
+    let qualifier = source.map(redact_url_credentials);
+    if crate::config::env::is_offline() {
+        return vec!["Skipped package updates (offline mode)".to_owned()];
+    }
+    if updated.is_empty() {
+        return vec![match qualifier {
+            Some(source) => format!("{source} is already up to date"),
+            None => "Packages are already up to date".to_owned(),
+        }];
+    }
+    let count = updated.len();
+    let mut lines = vec![format!(
+        "Updated {count} package{}:",
+        if count == 1 { "" } else { "s" }
+    )];
+    lines.extend(
+        updated
+            .iter()
+            .map(|package| format!("  {}", package.message)),
+    );
+    lines
 }
 
 /// The configured entries whose source identity matches `source`, in both
@@ -2174,9 +2321,9 @@ fn update_configured_source(
     local: bool,
     agent_dir: &Path,
     cwd: &Path,
-) -> crate::Result<()> {
+) -> crate::Result<Option<UpdatedPackage>> {
     if crate::config::env::is_offline() {
-        return Ok(());
+        return Ok(None);
     }
     // One package at a time across processes; `update_all_sources` loops over
     // several entries and each acquires the scope lock for its own refresh.
@@ -2187,11 +2334,11 @@ fn update_configured_source(
             ensure_safe_npm_name(&npm.name)?;
             // Pinned npm versions are fixed (upstream package-manager.ts:1132-1137).
             if npm.pinned {
-                return Ok(());
+                return Ok(None);
             }
             let check = should_update_npm(&npm, local, settings, agent_dir, cwd);
             if !check.should_update {
-                return Ok(());
+                return Ok(None);
             }
             // `updateNpmBatch`: `<name>@latest` for unpinned unversioned
             // sources, the configured spec otherwise.
@@ -2222,7 +2369,17 @@ fn update_configured_source(
                     );
                 }
             }
-            Ok(())
+            warm_installed_source(entry_source, local, agent_dir, cwd);
+            let display = redact_url_credentials(entry_source);
+            let message = match (&check.installed_version, &check.target_version) {
+                (Some(from), Some(to)) => format!("{display} {from} -> {to}"),
+                (None, Some(to)) => format!("{display} -> {to}"),
+                _ => display.clone(),
+            };
+            Ok(Some(UpdatedPackage {
+                source: display,
+                message,
+            }))
         }
         ParsedSource::Git {
             host,
@@ -2236,11 +2393,25 @@ fn update_configured_source(
             let install_root = git_install_root(local, agent_dir, cwd);
             let checkout = scoped_git_target(&install_root, &host, &path)?;
             ensure_git_ignore(&install_root)?;
-            git_checkout(&url, &checkout, git_ref.as_deref(), settings, false)
+            // Upstream records `from`/`to` HEADs and only counts a git entry as
+            // updated when they differ (package-manager.ts:1178-1196), so a
+            // re-pull that changed nothing never claims an update.
+            let from = git_head(&checkout);
+            git_checkout(&url, &checkout, git_ref.as_deref(), settings, false)?;
+            warm_installed_source(entry_source, local, agent_dir, cwd);
+            let to = git_head(&checkout);
+            let display = redact_url_credentials(entry_source);
+            match (from, to) {
+                (Some(from), Some(to)) if from != to => Ok(Some(UpdatedPackage {
+                    source: display.clone(),
+                    message: format!("{display} {from} -> {to}"),
+                })),
+                _ => Ok(None),
+            }
         }
         // Local-path sources are not update candidates (upstream
         // `updateConfiguredSources` collects npm and git entries only).
-        ParsedSource::Local { .. } => Ok(()),
+        ParsedSource::Local { .. } => Ok(None),
     }
 }
 
@@ -2446,6 +2617,28 @@ where
 /// package-manager.ts:1900-1944); an existing checkout is re-synced and
 /// missing dependencies are repaired. A failed fresh install removes the
 /// partial clone (upstream's catch block).
+/// The checkout's current HEAD commit (`git rev-parse HEAD`), or `None` for a
+/// missing checkout / unreadable repository (upstream `getGitHead`,
+/// package-manager.ts:1179-1190). Used to report an update only when the HEAD
+/// actually moved.
+fn git_head(checkout: &Path) -> Option<String> {
+    if !checkout.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8(output.stdout).ok()?;
+    let head = head.trim();
+    (!head.is_empty()).then(|| head.to_owned())
+}
+
 fn git_checkout(
     url: &str,
     target: &Path,

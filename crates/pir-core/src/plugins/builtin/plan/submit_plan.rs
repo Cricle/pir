@@ -54,13 +54,30 @@ impl AgentTool for SubmitPlanTool {
                                   verbatim and succeed before the plan counts as done. Free-form \
                                   prose is not accepted because it cannot be verified."
                 },
-                "questions": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional open questions that block a correct plan."
+                "tasks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "description": "REQUIRED ordered checklist of the work, so later turns and a \
+                                  resumed session do not lose it. Each subject is one \
+                                  deliverable-sized step; the order is the execution order.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "subject": {
+                        "type": "string",
+                        "description": "One imperative step, short enough to read as a checklist row."
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": ["pending", "done"],
+                        "description": "Optional; omit for pending."
+                      }
+                    },
+                    "required": ["subject"]
+                  }
                 }
             },
-            "required": ["plan", "verification"]
+            "required": ["plan", "verification", "tasks"]
         }))
     }
 

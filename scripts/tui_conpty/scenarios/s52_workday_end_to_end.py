@@ -91,11 +91,14 @@ MOCK_SCRIPT = [
     {"tool_call": {"name": "subagent", "arguments": {
         "agent": "helper",
         "task": "Create a file subagent_note.txt in the current directory containing the single line: helper was here"}}},
-    # child request: bash write
-    {"tool_call": {"name": "bash", "arguments": {
+    # child request: bash write. The `route` keeps the child's turns off the
+    # parent's cursor, so the parent's next turn cannot be answered with the
+    # child's closing text.
+    {"route": "helper",
+     "tool_call": {"name": "bash", "arguments": {
         "command": "printf 'helper was here\\n' > subagent_note.txt"}}},
     # child final
-    {"text": "SUBAGENT-CHILD-DONE: wrote subagent_note.txt"},
+    {"route": "helper", "text": "SUBAGENT-CHILD-DONE: wrote subagent_note.txt"},
     # parent final after subagent result
     {"text": "SUBAGENT-OK: helper created subagent_note.txt."},
     # --continue leg: answer the resume question
@@ -107,6 +110,13 @@ ENV = {
     "HOME": "{agent_dir}/.home",
     "USERPROFILE": "{agent_dir}/.home",
 }
+
+# `memory` is not default-on (0d49b0d shrunk the default loadout to
+# subagent/mode/todo). Naming it here is the documented way in: a builtin that
+# is off is loaded by `-e builtin:<name>`. Without this the model's `memory`
+# call comes back `Tool memory not found` and the scenario's own "MEMORY-OK"
+# line still passes — the failure was silent for two rounds.
+ARGS = ["-e", "builtin:memory"]
 
 OPS = [
     ("wait_quiet", 5.0),
@@ -170,8 +180,11 @@ CHECKS = [
     ("screen_contains", "s52_fix", "OK"),
     ("screen_contains", "s52_fix", "1/2 completed"),
     ("screen_contains", "s52_fix", "FIXED-OK"),
-    # memory persisted (tool result ok)
+    # memory persisted (tool result ok). The first check is what catches the
+    # builtin being off: the model's own "MEMORY-OK" text is a claim, the
+    # `"ok": true` is the tool's answer.
     ("screen_contains", "s52_memory", '"ok": true'),
+    ("screen_not_contains", "s52_memory", "Tool memory not found"),
     ("screen_contains", "s52_memory", "MEMORY-OK"),
     # subagent panel + /tree overlay
     ("screen_contains", "s52_tree", "subagent helper —"),

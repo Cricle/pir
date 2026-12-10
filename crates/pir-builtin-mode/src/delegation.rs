@@ -11,11 +11,30 @@ use serde_json::Value;
 
 use crate::approvals::ApprovalRecord;
 use crate::journal::Verification;
-use crate::mode::Mode;
 use crate::settings::{ApprovalMode, ModeSettings, RouterMode};
 
-/// Direct tools a foreman/plan session may call. Everything else is blocked.
-pub const MODE_ALLOWED_TOOLS: &[&str] = &[
+/// The read-only router's direct tools. Everything else is blocked.
+///
+/// `submit_plan` is deliberately absent: a foreman session does not produce a
+/// plan, it delegates the work. The plan tool belongs to the `plan` mode's own
+/// definition, which is why there is no longer a per-mode special case in
+/// [`tool_visible_in_definition`] — the allowlist says it.
+pub const FOREMAN_ALLOWED_TOOLS: &[&str] = &[
+    "subagent",
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "tool_search",
+    "todo",
+    "bg_status",
+    "bg_abort",
+];
+
+/// The investigation mode's direct tools: foreman's set plus the plan-submission
+/// tool. Mutating tools stay blocked; the approved plan carries the work into
+/// normal mode.
+pub const PLAN_ALLOWED_TOOLS: &[&str] = &[
     "submit_plan",
     "subagent",
     "read",
@@ -41,7 +60,7 @@ pub const PLAN_CHILD_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
 /// `grep` has no way to ask for it. It costs a few hundred bytes of schema,
 /// which is cheap next to that failure mode.
 ///
-/// Foreman keeps its own set ([`MODE_ALLOWED_TOOLS`]); this is the `normal`
+/// Foreman keeps its own set ([`FOREMAN_ALLOWED_TOOLS`]); this is the `normal`
 /// side of the lane table, so it must not contain `subagent`.
 pub const SMALL_LANE_TOOLS: &[&str] = &["read", "bash", "edit", "write", "tool_search"];
 
@@ -64,9 +83,9 @@ pub const MEDIUM_LANE_TOOLS: &[&str] = &[
 ];
 
 /// The declared tool set for a lane. `None` means "keep whatever the host
-/// would declare" — foreman restricts itself through
-/// [`MODE_ALLOWED_TOOLS`], and a second list here would be a second source of
-/// truth for the same restriction.
+/// would declare" — a restricting mode names its own set in its
+/// [`ModeDefinition`](crate::delegation::FOREMAN_ALLOWED_TOOLS) allowlist, and a
+/// second list here would be a second source of truth for the same restriction.
 pub fn lane_tool_set(size: crate::size::TaskSize) -> Option<&'static [&'static str]> {
     match size {
         crate::size::TaskSize::Small => Some(SMALL_LANE_TOOLS),
@@ -341,48 +360,46 @@ pub fn force_reviewer_subagent_tools(input: &mut Value) {
     }
 }
 
-/// Whether a tool is exposed to the model in `mode`.
+/// Whether a tool is exposed to the model given a mode's definition.
 ///
-/// `submit_plan` is only visible in plan mode; the rest of
-/// [`MODE_ALLOWED_TOOLS`] are allowed in foreman and plan. Normal sessions
-/// gate nothing except the plan-exit tool.
+/// With modes defined by plugins there is no enum to match: the two inputs are
+/// exactly what a `ModeDefinition` contributes — whether the mode restricts
+/// direct tools at all, and, when it does, the allowlist. `submit_plan` needs
+/// no special case: it is in [`PLAN_ALLOWED_TOOLS`] and not in
+/// [`FOREMAN_ALLOWED_TOOLS`], so visibility follows from the list.
 ///
 /// ```
-/// use pir_builtin_mode::{tool_visible_in_mode, Mode};
+/// use pir_builtin_mode::{
+///     tool_visible_in_definition, FOREMAN_ALLOWED_TOOLS, PLAN_ALLOWED_TOOLS,
+/// };
 ///
 /// // Foreman is read-only: `edit` disappears, `read` and `subagent` stay.
-/// assert!(!tool_visible_in_mode(Mode::Foreman, "edit"));
-/// assert!(tool_visible_in_mode(Mode::Foreman, "read"));
-/// // `submit_plan` exists only in plan mode.
-/// assert!(tool_visible_in_mode(Mode::Plan, "submit_plan"));
-/// assert!(!tool_visible_in_mode(Mode::Foreman, "submit_plan"));
+/// assert!(!tool_visible_in_definition(true, FOREMAN_ALLOWED_TOOLS, "edit"));
+/// assert!(tool_visible_in_definition(true, FOREMAN_ALLOWED_TOOLS, "read"));
+/// // `submit_plan` is visible only where the definition allows it.
+/// assert!(tool_visible_in_definition(true, PLAN_ALLOWED_TOOLS, "submit_plan"));
+/// assert!(!tool_visible_in_definition(true, FOREMAN_ALLOWED_TOOLS, "submit_plan"));
+/// // A non-restricting definition hides nothing.
+/// assert!(tool_visible_in_definition(false, &[], "edit"));
 /// ```
-pub fn tool_visible_in_mode(mode: Mode, tool: &str) -> bool {
-    match mode {
-        Mode::Normal => tool != SUBMIT_PLAN_TOOL,
-        Mode::Foreman => MODE_ALLOWED_TOOLS.contains(&tool) && tool != SUBMIT_PLAN_TOOL,
-        Mode::Plan => MODE_ALLOWED_TOOLS.contains(&tool),
-    }
+pub fn tool_visible_in_definition(read_only: bool, allowed: &[&str], tool: &str) -> bool {
+    !read_only || allowed.contains(&tool)
 }
 
-/// Whether a direct tool call is permitted in `mode` (the execution fence).
+/// Whether a direct tool call is permitted by a mode definition (the execution
+/// fence).
 ///
-/// Enforcement mirrors visibility: a call the model cannot see is also
-/// refused if it is issued anyway.
+/// Enforcement mirrors visibility: a call the model cannot see is also refused
+/// if it is issued anyway.
 ///
 /// ```
-/// use pir_builtin_mode::{tool_allowed_in_mode, Mode};
+/// use pir_builtin_mode::{tool_allowed_in_definition, FOREMAN_ALLOWED_TOOLS};
 ///
-/// assert!(tool_allowed_in_mode(Mode::Normal, "edit"));
-/// assert!(!tool_allowed_in_mode(Mode::Foreman, "edit"));
+/// assert!(tool_allowed_in_definition(false, &[], "edit"));
+/// assert!(!tool_allowed_in_definition(true, FOREMAN_ALLOWED_TOOLS, "edit"));
 /// ```
-pub fn tool_allowed_in_mode(mode: Mode, tool: &str) -> bool {
-    match mode {
-        Mode::Normal => true,
-        Mode::Foreman | Mode::Plan => {
-            MODE_ALLOWED_TOOLS.contains(&tool) && (tool != SUBMIT_PLAN_TOOL || mode == Mode::Plan)
-        }
-    }
+pub fn tool_allowed_in_definition(read_only: bool, allowed: &[&str], tool: &str) -> bool {
+    tool_visible_in_definition(read_only, allowed, tool)
 }
 
 /// Human label for an approval record's kind.

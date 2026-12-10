@@ -209,7 +209,9 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `context-mode` | `ctx_*` Code Mode + FTS5/BM25（隐含 `extensions`） |
 | `mcp` / `mcp-sd` | MCP 客户端 + 内置能力 / `pir mcp-sd` stdio 服务 |
 | `server` / `client` | 内置服务端 / 远程客户端 |
-| `subagent` | 原生 `subagent` 内置能力 + `/subagents` 覆盖层；`mode` 是它的别名，增加 `/mode`、审批、worktree、脱离式 foreman |
+| `subagent` | 原生 `subagent` 内置能力 + `/subagents` 覆盖层 |
+| `mode` | 模式宿主（`/mode`、`/approvals`、分道、band/panel）；隐含 `foreman` + `plan` |
+| `foreman`、`plan` | 两个内置模式插件；各自注册一条 `ModeDefinition`（见 `plugins/mode_registry.rs`） |
 | `todo`、`memory`、`tool-search`、`tool-repair`、`phone` | 对应内置能力 |
 | `jobs` | `pir jobs` + 脱离式 supervisor；由 `cli` 隐含 |
 | `checkpoint-cli` | `pir checkpoint` argv 表面；由 `cli` 隐含 |

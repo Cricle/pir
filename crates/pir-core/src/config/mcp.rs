@@ -19,6 +19,32 @@ pub enum McpExposure {
     Hidden,
 }
 
+/// MCP protocol revision selection for a server (upstream v1.8.0
+/// `McpProtocolMode`, `mcp.json`'s `protocol`).
+///
+/// `Auto` (the default) runs the normal `initialize` handshake and falls back
+/// to the stateless `2026-07-28` revision only for a server that rejects it.
+/// `Stateless` forces `2026-07-28` for servers that speak both, which is what
+/// upstream restarts a stdio server with after a rejected `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum McpProtocolMode {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "2026-07-28")]
+    Stateless,
+}
+
+impl McpProtocolMode {
+    /// The wire spelling, for `mcp.schema.json` parity and logs.
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stateless => "2026-07-28",
+        }
+    }
+}
+
 /// Fields shared by every server config (upstream `McpServerConfigBase`).
 ///
 /// Unknown keys at the server level are rejected by [`McpServerConfig`]'s
@@ -46,6 +72,11 @@ pub struct McpServerConfigBase {
     /// Per-request timeout in seconds. Default: 60.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// MCP protocol revision to use (v1.8.0 `McpProtocolMode`). `None` is the
+    /// `auto` default: `initialize` first, the stateless `2026-07-28`
+    /// revision only for a server that rejects it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocolMode>,
 }
 
 /// OAuth client settings for servers without dynamic client registration
@@ -154,6 +185,7 @@ const KNOWN_SERVER_KEYS: &[&str] = &[
     "toolExposure",
     "enabled",
     "timeout",
+    "protocol",
     "type",
     "command",
     "args",
@@ -174,6 +206,22 @@ impl<'de> Deserialize<'de> for McpServerConfig {
                     return Err(serde::de::Error::custom(format!(
                         "unknown field `{key}`, expected one of {}",
                         KNOWN_SERVER_KEYS.join(", ")
+                    )));
+                }
+            }
+            // `protocol` is validated here for the same reason as the keys
+            // above: serde's enum error reads "unknown variant `2026-13-01`,
+            // expected `auto` or `2026-07-28`", which never says which field
+            // was wrong. Upstream types the value as a union, so an invalid
+            // spelling is a config error rather than a silent fallback.
+            if let Some(protocol) = value.get("protocol") {
+                let named = protocol
+                    .as_str()
+                    .is_some_and(|name| matches!(name, "auto" | "2026-07-28"));
+                if !named {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid `protocol`: expected \"auto\" or \"2026-07-28\", got {}",
+                        serde_json::to_string(protocol).unwrap_or_default()
                     )));
                 }
             }

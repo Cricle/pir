@@ -1358,6 +1358,8 @@ fn builtin_paths_partition_filter_and_order() {
             PathBuf::from("defaults"),
             PathBuf::from("builtin:subagent"),
             PathBuf::from("builtin:mode"),
+            PathBuf::from("builtin:foreman"),
+            PathBuf::from("builtin:plan"),
             PathBuf::from("builtin:todo"),
         ]
     );

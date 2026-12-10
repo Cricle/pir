@@ -256,6 +256,19 @@ pub(super) fn run_actor(
                             }
                         }
                     }
+                    Command::CallSessionSetup { token, reply } => {
+                        let runtime = current_runtime(&runtime);
+                        match runtime {
+                            Some(runtime) => {
+                                let result = runtime.call_session_setup(token).await;
+                                let _ = reply.send(result.map_err(|error| error.to_string()));
+                            }
+                            None => {
+                                let _ =
+                                    reply.send(Err("extension runtime is reloading".to_owned()));
+                            }
+                        }
+                    }
                     Command::CallBashOperations {
                         token,
                         request,

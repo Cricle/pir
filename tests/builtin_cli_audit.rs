@@ -101,10 +101,16 @@ fn default_plan_is_todo_subagent_and_mode_only() {
     // entry naming one of its tools.
     assert_eq!(
         plugins,
-        vec!["builtin:subagent", "builtin:mode", "builtin:todo"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
+        vec![
+            "builtin:subagent",
+            "builtin:mode",
+            "builtin:foreman",
+            "builtin:plan",
+            "builtin:todo"
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>()
     );
     for tool in ["subagent", "submit_plan", "todo"] {
         assert!(tools.iter().any(|t| t == tool), "missing {tool}: {tools:?}");

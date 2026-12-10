@@ -34,7 +34,8 @@ handbook deliberately leaves out.
 | [models.md](superseded/models.md), [custom-provider.md](superseded/custom-provider.md) | [providers.md](../providers.md) |
 | [performance-profiles.md](superseded/performance-profiles.md) | [settings.md](../settings.md#performance-profiles) |
 | [keybindings.md](superseded/keybindings.md), [themes.md](superseded/themes.md) | [tui.md](../tui.md) |
-| [hooks.md](superseded/hooks.md), [codemode.md](superseded/codemode.md) | [extensions.md](../extensions.md) |
+| [codemode.md](superseded/codemode.md) | [extensions.md](../extensions.md) |
+| hooks.md | moved back to the handbook: [hooks.md](../hooks.md) (machine-checked by `tests/hook_coverage.rs`) |
 | [extensions-internals.md](superseded/extensions-internals.md) | [extensions.md](../extensions.md) (internals) |
 | [skills.md](superseded/skills.md), [prompt-templates.md](superseded/prompt-templates.md), [packages.md](superseded/packages.md) | [customization.md](../customization.md) |
 | [todo-builtin.md](superseded/todo-builtin.md), [memory-builtin.md](superseded/memory-builtin.md), [context-mode-builtin.md](superseded/context-mode-builtin.md), [tool-search-builtin.md](superseded/tool-search-builtin.md), [tool-repair-builtin.md](superseded/tool-repair-builtin.md) | [builtins.md](../builtins.md) |

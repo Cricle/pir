@@ -62,6 +62,10 @@ pub enum TuiAction {
     /// `app.message.copy`; pir has no editor selection, so the
     /// prefer-selection half does not apply).
     CopyMessage,
+    /// Ctrl+Shift+S: cycle the transcript area between the main agent and the
+    /// known subagent runs (see [`AgentView`](super::app::AgentView)). A pir
+    /// action with no upstream id: upstream has no subagent view switch.
+    AgentViewCycle,
 }
 
 impl TuiAction {
@@ -86,6 +90,7 @@ impl TuiAction {
             TuiAction::Paste => "paste",
             TuiAction::FollowUp => "followUp",
             TuiAction::CopyMessage => "messageCopy",
+            TuiAction::AgentViewCycle => "agentViewCycle",
         }
     }
 
@@ -110,6 +115,7 @@ impl TuiAction {
             TuiAction::Paste,
             TuiAction::FollowUp,
             TuiAction::CopyMessage,
+            TuiAction::AgentViewCycle,
         ]
     }
 
@@ -157,6 +163,9 @@ impl TuiAction {
             TuiAction::FollowUp if windows => vec!["ctrl+q"],
             TuiAction::FollowUp => vec!["alt+enter"],
             TuiAction::CopyMessage => vec!["ctrl+x"],
+            // No upstream id; `ctrl+shift+a` (subagent run list) and
+            // `ctrl+shift+t` (todo dock) are taken, `ctrl+t` is thinking.
+            TuiAction::AgentViewCycle => vec!["ctrl+shift+s"],
         };
         combos.into_iter().filter_map(parse_key).collect()
     }

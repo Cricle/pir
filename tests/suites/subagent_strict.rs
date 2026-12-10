@@ -317,6 +317,7 @@ fn env_with_updates(
     on_update: Option<pir::agent::tool_execution::ToolUpdateFn>,
 ) -> Arc<ToolSessionEnv> {
     Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,

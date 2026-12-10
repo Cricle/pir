@@ -87,7 +87,7 @@ fn measured_result(full: &str) -> ToolResult {
     // The run's capture evicted a prefix into a spill file, so the footer
     // advertises one; the exact path is irrelevant to the size shape.
     let full_path = Some("/tmp/pir-shell-32364-0-abc".to_owned());
-    let rendered = format_shell_output(&truncation, full_path.as_deref(), "(no output)");
+    let rendered = format_shell_output(&truncation, full_path.as_deref(), None, "(no output)");
     let mut details = serde_json::Map::new();
     details.insert("truncation".to_owned(), truncation.to_details_json());
     if let Some(path) = &full_path {
@@ -597,7 +597,7 @@ fn details_truncation_keeps_the_tail_for_offline_readers() {
     assert_eq!(details["truncatedBy"], "bytes");
     // The same tail, footer excluded: the message text is the details copy
     // plus `\n\n[Showing lines …]`.
-    let rendered = format_shell_output(&truncation, Some("/tmp/spill"), "(no output)");
+    let rendered = format_shell_output(&truncation, Some("/tmp/spill"), None, "(no output)");
     let footer_at = rendered.find("\n\n[").expect("footer");
     assert_eq!(
         &rendered[..footer_at],

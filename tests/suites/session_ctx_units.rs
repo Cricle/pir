@@ -230,6 +230,7 @@ fn projection_text_matches_the_value_form_byte_for_byte() {
                 cancelled: false,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
                 timestamp: 0,
                 exclude_from_context: None,
             }),

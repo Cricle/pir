@@ -165,6 +165,7 @@ fn print_host_never_claims_other_hosts_actions() {
         print_origin.clone(),
         SessionCommandAction::NewSession {
             parent_session: None,
+            setup: None,
             with_session: None,
         },
     );

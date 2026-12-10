@@ -105,6 +105,7 @@ fn env_with(background: Option<Arc<dyn BackgroundControl>>) -> Arc<ToolSessionEn
         live_tools: None,
         active_override: None,
         background,
+        session: None,
     })
 }
 

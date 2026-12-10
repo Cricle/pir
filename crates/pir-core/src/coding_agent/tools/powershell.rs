@@ -32,7 +32,7 @@ use super::bash::{
     apply_session_env, apply_tree_kill_spawn_attributes, drive_shell_to_exit,
     finalize_shell_result_with_limits, resolve_command_timeout, run_with_operations,
     shell_output_schema, spawn_pipe_reader, validate_timeout_secs, BashRun, ShellCapture,
-    TreeKillGuard,
+    ShellDisplayLimits, ShellTimeoutReport, TreeKillGuard,
 };
 
 /// Upstream `POWERSHELL_ARGS` (utils/shell.ts:122): the fixed argument block
@@ -382,10 +382,15 @@ impl AgentTool for PowerShellTool {
                 exit.exit_code(),
                 exit.aborted,
                 exit.timed_out,
-                timeout_secs,
-                timeout_from_setting,
-                DEFAULT_MAX_LINES,
-                DEFAULT_MAX_BYTES,
+                ShellTimeoutReport {
+                    shell_exit: exit.timeout_shell_exit(),
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                },
+                ShellDisplayLimits {
+                    max_lines: DEFAULT_MAX_LINES,
+                    max_bytes: DEFAULT_MAX_BYTES,
+                },
             )
         })
     }
