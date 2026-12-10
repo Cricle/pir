@@ -134,3 +134,119 @@ fn a_capped_history_keeps_the_pending_record_visible() {
 
     std::fs::remove_dir_all(session.parent().expect("parent")).ok();
 }
+
+#[test]
+fn a_cli_deny_revokes_only_the_id_it_names() {
+    // The live plugin's `decide_approval` removes and re-inserts the decided
+    // record's id alone, and its comment says other ids already approved stay
+    // valid. The CLI path cleared the whole allowance, so denying one stale
+    // request un-approved an unrelated worker and re-queued it at the run's
+    // next tool call.
+    let session = temp_session("deny-one");
+    let mut journal = ForemanJournal::open(&session).expect("open");
+    // A snapshot establishes the starting state: w-a approved with its
+    // allowance, w-b still pending. A snapshot is the shape the live plugin
+    // writes, and it is the only event that carries `allow_next_worker_ids`.
+    append(
+        &mut journal,
+        vec![JournalEvent::Snapshot {
+            mode: "foreman".to_owned(),
+            phase: "delegating".to_owned(),
+            generation: 1,
+            last_worker_call: None,
+            reviewer: None,
+            nudges: 0,
+            review_passed_generation: None,
+            active_contract: None,
+            verification_passed_id: None,
+            verified_call: None,
+            settings: Default::default(),
+            approvals: vec![
+                decided_record("w-a", ApprovalState::Approved),
+                pending_record("w-b"),
+            ],
+            allow_next_worker: true,
+            allow_next_worker_id: Some("w-a".to_owned()),
+            allow_next_worker_ids: vec!["w-a".to_owned()],
+            submitted_plan: None,
+        }],
+    );
+
+    let decided =
+        pir_builtin_mode::decide_approval_for_session(&session, Some("w-b"), false).expect("deny");
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0].id, "w-b");
+
+    let after = read_state(&session).expect("replay");
+    assert!(
+        after.allow_next_worker_ids.iter().any(|id| id == "w-a"),
+        "denying w-b must not revoke w-a's allowance: {:?}",
+        after.allow_next_worker_ids
+    );
+
+    std::fs::remove_dir_all(session.parent().expect("parent")).ok();
+}
+
+#[test]
+fn a_cli_deny_all_still_clears_the_decided_workers_allowances() {
+    // The other direction: a deny-all must revoke the allowance of every
+    // worker it decided, or a refused worker would still be admitted once.
+    let session = temp_session("deny-all");
+    let mut journal = ForemanJournal::open(&session).expect("open");
+    append(
+        &mut journal,
+        vec![JournalEvent::Snapshot {
+            mode: "foreman".to_owned(),
+            phase: "delegating".to_owned(),
+            generation: 2,
+            last_worker_call: None,
+            reviewer: None,
+            nudges: 0,
+            review_passed_generation: None,
+            active_contract: None,
+            verification_passed_id: None,
+            verified_call: None,
+            settings: Default::default(),
+            approvals: vec![
+                decided_record("w-a", ApprovalState::Approved),
+                decided_record("w-b", ApprovalState::Approved),
+            ],
+            allow_next_worker: true,
+            allow_next_worker_id: Some("w-b".to_owned()),
+            allow_next_worker_ids: vec!["w-a".to_owned(), "w-b".to_owned()],
+            submitted_plan: None,
+        }],
+    );
+
+    // Neither record is pending, so a deny-all has nothing to decide; the test
+    // is about the allowance, so make both pending in the same state first.
+    let mut state = read_state(&session).expect("replay");
+    for record in &mut state.approvals {
+        record.state = ApprovalState::Requested;
+    }
+    journal.write_snapshot(&state, true).expect("snapshot");
+
+    pir_builtin_mode::decide_approval_for_session(&session, None, false).expect("deny all");
+    let after = read_state(&session).expect("replay");
+    assert!(
+        after.allow_next_worker_ids.is_empty(),
+        "deny-all must revoke every decided worker: {:?}",
+        after.allow_next_worker_ids
+    );
+
+    std::fs::remove_dir_all(session.parent().expect("parent")).ok();
+}
+
+fn pending_record(id: &str) -> pir_builtin_mode::ApprovalRecord {
+    pir_builtin_mode::ApprovalRecord::requested(
+        id.to_owned(),
+        format!("call-{id}"),
+        format!("summary {id}"),
+    )
+}
+
+fn decided_record(id: &str, state: ApprovalState) -> pir_builtin_mode::ApprovalRecord {
+    let mut record = pending_record(id);
+    record.state = state;
+    record
+}

@@ -36,9 +36,9 @@ surface of its own instead of three abbreviations on the shared status line:
   `MODE:`/`PHASE:` — those are the footer cells, one row below — and it names
   `/approvals` rather than a count, because `APPROVALS:` in the footer already
   carries the number. A setting appears only when it is not the default
-  (`worktree`, `router=process`, `approvals=manual`), so a default session's row
+  (`worktree=on`, `router=process`, `approvals=manual`), so a default session's row
   is just the mode, its activity and the key. It is built in priority order, so
-  a narrow terminal drops the details before the mode. A normal session grows no
+  a narrow terminal drops the details before the mode and the key. A normal session grows no
   row.
 - **The panel.** `ctrl+shift+m` (or `/foreman panel`) opens the full-screen
   view, ordered by what a user opens it for: a `Now:` sentence with the lane,

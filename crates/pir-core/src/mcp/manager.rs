@@ -2268,8 +2268,27 @@ impl ServerConnection {
         self.set_state(ConnectionState::Connecting);
         self.log
             .write_event(&entry.name, &format!("connecting ({})", source_of(&entry)));
-        let mut last_error = McpError::ConnectionClosed;
-        for (attempt, delay) in std::iter::once(0u64).chain(retries).enumerate() {
+        // The loop only exits through `break error`, so the failure it reports
+        // is always the one that ended the last attempt — no sentinel state is
+        // needed and nothing below has to re-establish "there was a failure".
+        // The stateless restart cannot ride on `continue`ing a retry
+        // iterator: a stdio server has no retries, so the iterator was spent
+        // and the loop ran once, logged the retry, then fell through to
+        // `Failed`. The restart is its own slot — reachable only from the
+        // rejection arm, never from an ordinary transient failure.
+        let mut restart_slot_available = restart_protocol.is_some();
+        let mut attempt_index = 0usize;
+        let error: McpError = loop {
+            // Attempt N sleeps for `retries[N-1]`, exactly as
+            // `once(0).chain(retries).enumerate()` did: the first attempt has no
+            // delay, then one per entry.
+            let delay = attempt_index
+                .checked_sub(1)
+                .and_then(|index| retries.get(index))
+                .copied()
+                .unwrap_or(0);
+            let attempt = attempt_index;
+            attempt_index += 1;
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
@@ -2316,8 +2335,7 @@ impl ServerConnection {
                     return Ok(client);
                 }
                 Err(error) => {
-                    last_error = error;
-                    let transient = match &last_error {
+                    let transient = match &error {
                         McpError::Http { status, .. } => http::is_transient_status(*status),
                         McpError::ConnectionClosed => true,
                         // Only reset-class transport failures are transient;
@@ -2333,13 +2351,14 @@ impl ServerConnection {
                         // restart with that revision before the failure is
                         // final (upstream's `restart` arm, runtime.ts:372-380).
                         let stateless_rejection = matches!(
-                            (&entry.config, &last_error),
+                            (&entry.config, &error),
                             (McpServerConfig::Stdio(_), McpError::Server { code, .. })
                                 if STATELESS_ERROR_CODES.contains(code)
                         );
-                        if stateless_rejection && !restarted {
+                        if stateless_rejection && !restarted && restart_slot_available {
                             if let Some(protocol) = restart_protocol {
                                 restarted = true;
+                                restart_slot_available = false;
                                 override_protocol = Some(protocol);
                                 self.log.write_event(
                                     &entry.name,
@@ -2348,11 +2367,23 @@ impl ServerConnection {
                                 continue;
                             }
                         }
-                        break;
+                        break error;
+                    }
+                    // A transient failure keeps the retry ladder going while attempts
+                    // remain: `retries.len() + 1` total, the first with no
+                    // delay. The stateless slot is not a retry — it belongs to
+                    // the rejection arm above, which still holds it.
+                    if attempt_index > retries.len() {
+                        break error;
+                    }
+                    // A stdio server has no retries, so a transient failure is
+                    // final for it even while its restart slot is unspent.
+                    if matches!(entry.config, McpServerConfig::Stdio(_)) {
+                        break error;
                     }
                 }
             }
-        }
+        };
         // An OAuth or `auth: { provider }` server that rejected the (possibly
         // absent) bearer token needs a sign-in; the connection reports it as
         // such instead of the raw 401 (upstream `connectFailed` ->
@@ -2360,7 +2391,7 @@ impl ServerConnection {
         // off the config: `/mcp` for OAuth, `/login <provider>` for a
         // provider token (runtime.ts:77-80).
         if crate::mcp::oauth::has_sign_in_remedy(&entry.config)
-            && crate::mcp::oauth::is_authorization_required(&last_error)
+            && crate::mcp::oauth::is_authorization_required(&error)
         {
             let sign_in =
                 crate::mcp::oauth::sign_in_required_message_for(&entry.config, &entry.name);
@@ -2388,20 +2419,18 @@ impl ServerConnection {
             // stderr; upstream `connectFailed` appends the tail (bounded by
             // `STDERR_TAIL_CHARS`).
             Some(stderr) => format!(
-                "MCP server \"{}\" failed to connect: {last_error}\n{}",
+                "MCP server \"{}\" failed to connect: {}\n{}",
                 entry.name,
+                error,
                 stderr_tail_chars(&stderr, STDERR_TAIL_CHARS)
             ),
-            None => format!(
-                "MCP server \"{}\" failed to connect: {last_error}",
-                entry.name
-            ),
+            None => format!("MCP server \"{}\" failed to connect: {}", entry.name, error),
         };
         self.set_state(ConnectionState::Failed {
             error: message.clone(),
         });
         self.log.write_event(&entry.name, &message);
-        Err(last_error)
+        Err(error)
     }
 
     /// The current client, if one is connected (never connects; the

@@ -29,9 +29,9 @@ Foreman 是一套不同的运行制度——worktree 隔离、reviewer 闸门、
   `Agents · 2 running · ctrl+shift+a`）：模式名、它此刻在做什么、以及此刻真正
   要紧的细节。它刻意不重复 `MODE:`/`PHASE:`——那两个在下一行的页脚单元格里
   ——并且写 `/approvals` 而不是计数，因为页脚的 `APPROVALS:` 已经带了数字。
-  设置项只在非默认时出现（`worktree`、`router=process`、`approvals=manual`），
+  设置项只在非默认时出现（`worktree=on`、`router=process`、`approvals=manual`），
   所以默认会话这一行只有模式、活动与快捷键。按优先级构建，窄终端先丢细节，
-  不会丢模式本身。normal 会话不增加任何行。
+  但模式与快捷键最后才丢。normal 会话不增加任何行。
 - **面板**。`ctrl+shift+m`（或 `/foreman panel`）打开整屏视图，按「用户为什么
   打开它」排序：先是 `Now:` 一句话加上 lane、worker 代数与 checks；然后是模式
   保留的 `Plan`；然后是审批队列（每条待决审批的 id 与摘要）；`Settings` 放在

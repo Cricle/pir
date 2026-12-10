@@ -5434,9 +5434,9 @@ pub fn subagent_result_body(
                     // (a background run's transcript lives in the full-screen
                     // view); the hint is what tells the user where it went.
                     if pending {
-                        "(running · ctrl+shift+s 查看子代理对话)"
+                        "(running · ctrl+shift+s shows the subagent conversation)"
                     } else {
-                        "(ctrl+shift+s 查看子代理对话)"
+                        "(ctrl+shift+s shows the subagent conversation)"
                     }
                 } else if pending {
                     "(running...)"

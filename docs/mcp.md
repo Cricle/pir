@@ -27,9 +27,11 @@ project's `mcp.json` stays inactive under `--only-builtin` too.
 Each server entry may pin `protocol` (upstream v1.8.0 `McpProtocolMode`):
 
 - `"auto"` (default, and the behaviour when the key is absent) — speaks the usual `initialize` handshake, and
-  falls back to the stateless `2026-07-28` revision only for a server that **rejects** `initialize` (a rejection,
-  not a timeout: a server that ignores `initialize` keeps the handshake revision). A stdio server that exits after
-  rejecting is started once more with `2026-07-28`, since rmcp servers of that revision do exit.
+  falls back to the stateless `2026-07-28` revision only for a server that **rejects** `initialize` with a
+  JSON-RPC error (the three stateless codes `-32020`/`-32021`/`-32022` are the ones that mean "use the stateless
+  revision"; any other correlated rejection takes the same path). A rejection, not a timeout: a server that
+  ignores `initialize` keeps the handshake revision, and a second rejection ends the attempt. A stdio server
+  that exits after rejecting is started once more with `2026-07-28`, since rmcp servers of that revision do exit.
 - `"2026-07-28"` — speaks only the stateless revision: every request carries the protocol version and client
   info/capabilities in `_meta`, with no `initialize` and no session. Use it for a server that has no handshake.
 

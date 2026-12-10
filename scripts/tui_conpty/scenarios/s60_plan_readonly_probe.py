@@ -39,10 +39,13 @@ OPS = [
 CHECKS = [
     ("screen_contains", "s60_result", "MODE: PLAN"),
     # The band names the mode, its activity and the plan panel's chord; it does
-    # not repeat the footer's `MODE:`/`PHASE:` cells.
+    # not repeat the footer's `MODE:`/`PHASE:` cells. The footer joins its
+    # statuses with spaces ("MODE: PLAN PHASE: PLANNING"), while the band uses
+    # " · ", so a `·`-joined pair is what must be absent — pinning the literal
+    # "MODE: PLAN · PHASE:" would pass no matter what the band says.
     ("screen_contains", "s60_result", "Plan · planning"),
     ("screen_contains", "s60_result", "ctrl+shift+n"),
-    ("screen_not_contains", "s60_result", "MODE: PLAN · PHASE:"),
+    ("screen_not_regex", "s60_result", r"MODE:\s*[A-Z]+ *·"),
     ("restore_markers",),
 ]
 
@@ -108,9 +111,9 @@ def VERIFY(scen_dir):
                             fenced_call = (message.get("toolName"), text)
 
     # The fence is about what the child may *not* have. Plan mode narrows a child's
-    # tool set further than `read`/`grep`/`ls` (the scout here advertises only
-    # `read`), so the assertion is the absence of every mutating tool rather
-    # than equality with a fixed read-only list.
+    # tool set further than the normal scout set (`read`, `grep`, `find`, `ls` —
+    # delegation.rs's read-only list), so the assertion is the absence of every
+    # mutating tool rather than equality with a fixed read-only list.
     mutating = {"bash", "edit", "write", "codemode", "ctx_execute", "memory",
                 "task", "mcp"}
     leaked = sorted(set(child_tools or ()) & mutating)

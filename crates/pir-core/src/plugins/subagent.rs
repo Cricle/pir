@@ -638,16 +638,24 @@ impl SubagentTool {
 }
 
 /// Render the tool description against the resolved user-agent directory.
+///
+/// The description deliberately does **not** promise a default: whether a call
+/// detaches is a host property (the interactive TUI sets
+/// `subagent_background_default`; `pir print` and the SDK host leave it off),
+/// so a sentence saying "runs in the background by default" was false on the
+/// hosts that run it in the foreground. Naming the argument and what each
+/// spelling does is true everywhere.
 fn subagent_description(user_agents_dir: &std::path::Path) -> String {
     format!(
         "Delegate tasks to specialized subagents with isolated context. Modes: single (agent + task), \
          parallel (tasks array), chain (sequential with {{previous}} placeholder). Default agent scope \
          is \"user\" (from {}); when no user/project agents are configured, the built-in agents \
          scout, planner, reviewer and worker are available and inherit the parent's model. To enable \
-         project-local agents in .pi/agents, set agentScope: \"both\" (or \"project\"). Runs in the \
-         background by default: returns a placeholder immediately and the result arrives as a \
-         follow-up message when the subagent finishes. Pass \"background\": false to wait for the \
-         result in the same turn.",
+         project-local agents in .pi/agents, set agentScope: \"both\" (or \"project\"). With \
+         \"background\": true the call returns a placeholder immediately and the result arrives as a \
+         follow-up message when the subagent finishes; with \"background\": false it waits and returns \
+         the result in the same turn. The interactive TUI defaults to the background form; hosts that \
+         cannot detach run the call in the foreground rather than failing it.",
         user_agents_dir.display()
     )
 }

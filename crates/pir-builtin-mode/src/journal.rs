@@ -836,15 +836,24 @@ pub fn decide_approval_for_session(
         Vec::new()
     };
     if !approved || !approved_worker_ids.is_empty() {
-        // A deny clears ALL outstanding allowances (a stale approval must not
-        // survive a later deny), matching the live plugin's decide_approval.
-        if !approved {
-            state.allow_next_worker_ids.clear();
-        } else {
+        // A decision is the latest authority for the ids it names, and only
+        // those: the live plugin's `decide_approval` removes and re-inserts the
+        // decided record's id alone, and its comment says other ids already
+        // approved stay valid. A `clear()` here revoked an unrelated worker's
+        // allowance, which re-queued it at the next tool call and blocked the
+        // run.
+        let decided_worker_ids: Vec<String> = decided
+            .iter()
+            .filter(|record| record.kind == ApprovalKind::Worker)
+            .map(|record| record.id.clone())
+            .collect();
+        for id in &decided_worker_ids {
+            state
+                .allow_next_worker_ids
+                .retain(|existing| existing != id);
+        }
+        if approved {
             for id in &approved_worker_ids {
-                state
-                    .allow_next_worker_ids
-                    .retain(|existing| existing != id);
                 state.allow_next_worker_ids.push(id.clone());
             }
         }
@@ -864,8 +873,14 @@ pub fn decide_approval_for_session(
         state.submitted_plan = None;
         // Carry the approved plan into an execution contract instead of
         // dropping it: the resumed Normal run must keep the acceptance criteria.
+        // The NEWEST decided plan wins. An approve-all can decide a superseded
+        // request alongside the current one, and the live path applies them in
+        // order with `set_active_contract` overwriting each time — so the
+        // detached path must agree, or the resumed run would execute the plan
+        // the user replaced.
         if let Some(record) = decided
             .iter()
+            .rev()
             .find(|record| record.kind == ApprovalKind::Plan && record.plan.is_some())
         {
             state.active_contract = record.plan.as_ref().map(|plan| ExecutionContract {
@@ -884,17 +899,12 @@ pub fn decide_approval_for_session(
     }
     let mut journal = ForemanJournal::open(session_path)
         .map_err(|error| format!("cannot open foreman journal: {error}"))?;
-    if plan_approved {
-        journal
-            .append(
-                JournalEvent::Mode {
-                    mode: ModeId::normal().label().to_owned(),
-                    settings: state.settings,
-                },
-                true,
-            )
-            .map_err(|error| format!("cannot append plan mode switch: {error}"))?;
-    }
+    // Decisions first, the mode switch last. A plan approval switches the
+    // session to `normal`, and writing that switch before the decision meant a
+    // failed approval append left a durable `normal` with the plan still
+    // `Requested` — the next replay saw a normal session with no contract and
+    // no decidable request. With the order reversed, a failure leaves the mode
+    // where it was and the user can simply retry.
     for record in &decided {
         journal
             .append(
@@ -912,6 +922,17 @@ pub fn decide_approval_for_session(
                 true,
             )
             .map_err(|error| format!("cannot append approval decision: {error}"))?;
+    }
+    if plan_approved {
+        journal
+            .append(
+                JournalEvent::Mode {
+                    mode: ModeId::normal().label().to_owned(),
+                    settings: state.settings,
+                },
+                true,
+            )
+            .map_err(|error| format!("cannot append plan mode switch: {error}"))?;
     }
     journal
         .write_snapshot(&state, true)

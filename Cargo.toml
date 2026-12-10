@@ -391,8 +391,11 @@ grep-find = ["pir-core/grep-find"]
 extensions = ["pir-core/extensions", "pir-tui?/extensions", "dep:rquickjs"]
 # Tiered JIT for the JS extension runtime. Forwards to the engine, which
 # attaches the Cranelift backend to the extension runtime it already builds.
-# Deliberately *not* in `default`, so debug/test builds keep the interpreter's
-# fast compile loop; the release CI lane below turns it on per target.
+# Deliberately *not* in `default`, and no shipped lane enables it: the backend
+# is a measured win on pure-arithmetic loops and a loss on the call-dense shape
+# extension modules actually have, so the release build stays on the
+# interpreter baseline. Even a `js-jit` build attaches nothing until
+# `PIR_EXT_JIT=1` selects a policy at run time.
 js-jit = ["pir-core/js-jit", "extensions"]
 brush = ["pir-core/brush"]
 context-mode = ["pir-core/context-mode"]
@@ -864,8 +867,8 @@ debug-assertions = false
 #    4-attempt backoff budget re-running a Cranelift pass that unwinds the same
 #    way every time. Graceful rejections keep their backoff.
 #  * `quickjs-jit-runtime/src/lib.rs`: under `BaselineOnly` (the policy this
-#    repository selects) a function with no loop and no call was compiled by
-#    Tier 1 and then paid the generic call bridge on every entry — measured
+#    repository selects) a function with no calls, or with no loop, was compiled
+#    by Tier 1 and then paid the generic call bridge on every entry — measured
 #    0.15x for a captured arrow and 0.66x for a wrapper. Upstream gates those
 #    only inside the Tier 2 scan, which `BaselineOnly` never runs. They are now
 #    refused before the queue and stay on the interpreter, which is what they

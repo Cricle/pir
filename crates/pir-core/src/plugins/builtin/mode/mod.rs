@@ -754,12 +754,20 @@ impl ModeState {
         // `file.approval` is the decision id written at submission, so it
         // cannot say whether anyone decided. The live queue can: a plan-kind
         // record still pending is the only "awaiting" there is.
-        let awaiting = self
-            .approvals
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|record| record.kind == ApprovalKind::Plan && record.is_pending());
+        // Only *this* plan's record matters. A superseded submission leaves its
+        // own `Requested` record in the queue (a revision produces a new id), and
+        // testing "any plan record is pending" made an approved plan read as
+        // `awaiting approval` for as long as the stale request lived — up to the
+        // 24 h expiry.
+        let awaiting = file.approval.as_deref().is_some_and(|id| {
+            self.approvals
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|record| {
+                    record.kind == ApprovalKind::Plan && record.id == id && record.is_pending()
+                })
+        });
         // The sidecar keeps the submission-time id, so the *decision* has to
         // come from the journal: a deny clears the in-memory submission and
         // never rewrites the file, and reading "id present, nothing queued" as
@@ -1983,8 +1991,20 @@ impl ModeState {
         *self
             .allow_next_worker_ids
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            state.allow_next_worker_ids.iter().cloned().collect();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = {
+            let mut ids: std::collections::HashSet<String> =
+                state.allow_next_worker_ids.iter().cloned().collect();
+            // The pre-ids wire shape carries one boolean allowance and no id.
+            // Dropping it on restore re-queued a worker the user had already
+            // admitted once, blocking the run on a decision already made. The
+            // id such a boolean stood for is the one the journal last named.
+            if ids.is_empty() && state.allow_next_worker {
+                if let Some(id) = state.allow_next_worker_id.clone() {
+                    ids.insert(id);
+                }
+            }
+            ids
+        };
         *self
             .submitted_plan
             .write()
@@ -2469,6 +2489,20 @@ impl ModeState {
                     self.set_phase_silent(Phase::Idle);
                 }
             }
+        }
+        // A journal restored a mode by name, and the name may belong to a
+        // plugin this build does not have (a resumed session whose extension
+        // was unloaded, or a `plan`-only build reading a `foreman` journal).
+        // `refresh_mode_definitions` above checked only what was in memory
+        // *before* the replay, so the restored label has to be validated here
+        // too — otherwise the session is "in" a mode with no definition, which
+        // leaves every tool allowed and no gate installed.
+        let restored = self.mode();
+        if !restored.is_normal() && self.definition(restored.label()).is_none() {
+            self.set_mode_silent(ModeId::normal());
+            self.reset_gate();
+            self.set_phase_silent(Phase::Idle);
+            self.clear_approvals();
         }
         if !self.mode().is_normal() || self.active_contract().is_some() {
             self.open_journal(context);
@@ -4276,7 +4310,7 @@ fn worker_failed(payload: &Value, call_id: &str) -> bool {
     let Some(result) = subagent_result(payload, call_id) else {
         return false;
     };
-    if result.entry.get("isError").and_then(Value::as_bool) == Some(true) {
+    if result.is_error {
         return true;
     }
     if result
@@ -4370,7 +4404,12 @@ fn subagent_result<'a>(payload: &'a Value, call_id: &str) -> Option<SubagentResu
             .iter()
             .find_map(|pointer| entry.pointer(pointer).and_then(Value::as_array));
             let found = SubagentResult {
-                entry,
+                is_error: entry
+                    .get("isError")
+                    .or_else(|| entry.pointer("/sourceEntry/message/isError"))
+                    .or_else(|| entry.pointer("/sourceEntry/isError"))
+                    .and_then(Value::as_bool)
+                    == Some(true),
                 results: found_results.map(Vec::as_slice),
                 // The notice's own `status: "ok"|"error"` is the background
                 // worker's only failure flag (its synchronous shell was built
@@ -4405,8 +4444,14 @@ fn subagent_result<'a>(payload: &'a Value, call_id: &str) -> Option<SubagentResu
 
 /// A `subagent` result normalized across its two payload shapes.
 struct SubagentResult<'a> {
-    /// The transcript entry itself, for `isError`.
-    entry: &'a Value,
+    /// The entry's `isError`, read from whichever depth this shape puts it at.
+    ///
+    /// A projected `contextEntries` element wraps a message as
+    /// `{sourceEntry, messages}`, so the flag lives at
+    /// `/sourceEntry/message/isError`; only the `llmMessages` projection keeps
+    /// it at the top. Reading just the wrapper silently missed every entry
+    /// from the authoritative shape.
+    is_error: bool,
     /// The per-agent results, when the entry carries any.
     results: Option<&'a [Value]>,
     /// The background notice's `details.status` (`ok` / `error`), the only
@@ -4458,7 +4503,14 @@ fn reviewer_passed(payload: &Value, call_id: &str) -> bool {
     let Some(result) = subagent_result(payload, call_id) else {
         return false;
     };
-    if result.entry.get("isError").and_then(Value::as_bool) == Some(true) {
+    // A reviewer cannot certify a run from an errored call. The synchronous
+    // shell is always `ok`, so this is the background notice's `status` in
+    // practice; `is_error` covers the foreground shape and the message wrapper.
+    if result.is_error
+        || result
+            .status
+            .is_some_and(|status| !status.eq_ignore_ascii_case("ok"))
+    {
         return false;
     }
     let text = match result.results {
@@ -4571,20 +4623,34 @@ fn verdict_is_pass(text: &str) -> bool {
 /// word while `FAIL`, `NOT PASS`, `PASS criteria not met` and `verdict FAIL`
 /// stay recognizable — the shapes this check exists for.
 fn has_reversal_word(first_line: &str) -> bool {
-    let mut words = first_line
+    let words: Vec<&str> = first_line
         .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|word| !word.is_empty())
-        .peekable();
-    while let Some(word) = words.next() {
+        .collect();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
         if word == "FAIL" || word == "VERDICT" {
             return true;
         }
-        if word == "NOT" && words.peek() == Some(&"PASS") {
+        if word == "NOT" && words.get(index + 1) == Some(&"PASS") {
             return true;
         }
-        if word == "PASS" && words.peek() == Some(&"CRITERIA") {
-            return true;
+        // `PASS criteria not met` is the reversal; `PASS criteria met` (or
+        // `PASS: criteria satisfied`) is an ordinary pass whose evidence
+        // sentence happens to start with `criteria`. The marker needs its
+        // negation to mean anything.
+        if word == "PASS" && words.get(index + 1) == Some(&"CRITERIA") {
+            let rest = &words[index + 2..];
+            if rest
+                .iter()
+                .take(3)
+                .any(|word| *word == "NOT" || *word == "UNMET" || *word == "FAILED")
+            {
+                return true;
+            }
         }
+        index += 1;
     }
     // `PASS?` and `PASS!` are doubts, not verdicts: punctuation survives the
     // split, so look at the raw line for them.

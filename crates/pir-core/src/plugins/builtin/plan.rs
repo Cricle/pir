@@ -383,11 +383,15 @@ fn plan_state(
     let Some(session_path) = session_path else {
         return (false, None);
     };
-    let awaiting = pir_builtin_mode::read_state(session_path).is_some_and(|state| {
-        state
-            .approvals
-            .iter()
-            .any(|record| record.kind == ApprovalKind::Plan && record.is_pending())
+    // Only this plan's record: a superseded submission keeps its own
+    // `Requested` record, and "any plan record is pending" made an approved
+    // plan read as awaiting for as long as the stale request lived.
+    let awaiting = approval.is_some_and(|id| {
+        pir_builtin_mode::read_state(session_path).is_some_and(|state| {
+            state.approvals.iter().any(|record| {
+                record.kind == ApprovalKind::Plan && record.id == id && record.is_pending()
+            })
+        })
     });
     let decision = approval
         .and_then(|id| crate::plugins::builtin::mode::plan_decision(session_path, id))

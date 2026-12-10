@@ -111,7 +111,8 @@ abbreviations on the generic status line. It now has a dedicated surface.
   rejected plan was reported as `approval <id>`, indistinguishable from an
   approved one. Both surfaces now read the verdict from the journal and say
   `approved <id>` / `denied <id>`, or `not decided (<id>)` when the journal has
-  no record, through one shared phrase helper the band uses too.
+  no record. The panel and `/plan status` share one phrase helper; the band
+  prints `awaiting approval` for the same pending record it already names.
 - `fix(mode)`: the plan band suppressed `/approvals` whenever any plan record
   was queued, so with a plan *and* a worker waiting the row named only the plan
   decision and hid the worker's. It suppresses only when every queued decision
@@ -188,8 +189,9 @@ plugin can define.
   and a resume keeps it. A plan from before `tasks` existed still loads.
 - `feat(tui)`: plan mode has its own full-screen panel on `ctrl+shift+n`
   (`/plan panel`), reading the sidecar every frame, and the band gains
-  `plan=1/2 verification=2 approval=plan-3` segments. `/plan status` and
-  `/plan clear` manage it without a UI.
+  `1/2 steps`, `awaiting approval` and `1 check (plan)` segments — a plan's
+  acceptance commands are its checks, so they are one segment, not two counts
+  of the same thing. `/plan status` and `/plan clear` manage it without a UI.
 - `feat`: `foreman` and `plan` are their own cargo features (`mode` implies
   both). Loading only one leaves the other's label reporting an unknown mode,
   and a host without `builtin:plan` has no `submit_plan` tool at all.

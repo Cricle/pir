@@ -94,7 +94,10 @@ CHECKS = [
     ("screen_contains", "s57_foreman_on", "Foreman mode enabled"),
     ("screen_contains", "s57_blocked", "Foreman mode: direct tool"),
     ("screen_contains", "s57_blocked", "Delegate this work"),
-    ("screen_contains", "s57_gate", "WORKER_OK"),
+    # The grep RESULT shape, not the pattern: the call row itself renders
+    # `grep /WORKER_OK/ in worker.txt`, so a bare "WORKER_OK" check passes
+    # without the worker ever having written the file.
+    ("screen_regex", "s57_gate", r"worker\.txt:\d+: WORKER_OK"),
     ("screen_contains", "s57_gate", "FOREMAN GATE"),
     ("screen_contains", "s57_reviewer", "review PASS"),
     ("screen_contains", "s57_reviewer", "PHASE: VERIFIED"),

@@ -4934,3 +4934,96 @@ fn the_foreman_panel_asks_the_host_to_repaint() {
     let component = panel_component(panel_snapshot(), Arc::new(|_| {}));
     assert!(component.live_refresh());
 }
+
+#[test]
+fn a_pass_whose_evidence_starts_with_criteria_is_a_pass() {
+    // `PASS criteria met` was a reversal because the marker list contained
+    // `CRITERIA`; the marker only means anything when the criteria are *not*
+    // met. Both of these are ordinary passes.
+    for verdict in [
+        "PASS criteria met, all tests green",
+        "PASS: criteria satisfied",
+        "PASS: all criteria met; no failures found.",
+    ] {
+        let payload = gate_payload(vec![background_result("call-9", verdict)]);
+        assert!(
+            reviewer_passed_for_tests(&payload, "call-9"),
+            "`{verdict}` must be a pass"
+        );
+    }
+    // The reversal it was written for still fails.
+    for verdict in [
+        "PASS criteria not met",
+        "PASS: criteria unmet; the smoke command exited 3",
+        "PASS criteria failed",
+    ] {
+        let payload = gate_payload(vec![background_result("call-9", verdict)]);
+        assert!(
+            !reviewer_passed_for_tests(&payload, "call-9"),
+            "`{verdict}` must not be a pass"
+        );
+    }
+}
+
+#[test]
+fn an_errored_background_notice_cannot_certify_a_reviewer_pass() {
+    // The synchronous shell is always `ok`; the notice's `status` is the flag
+    // that carries a background failure. `reviewer_passed` never read it, so a
+    // run whose reviewer leg completed but whose notice says `error` was
+    // certified as verified.
+    let mut notice = background_result("call-9", "PASS: everything checks out");
+    notice["details"]["status"] = json!("error");
+    let payload = gate_payload(vec![notice]);
+    assert!(
+        !reviewer_passed_for_tests(&payload, "call-9"),
+        "an errored notice is not a pass"
+    );
+
+    // Same notice with `status: "ok"` still passes, so the fix is not blanket.
+    let mut notice = background_result("call-9", "PASS: everything checks out");
+    notice["details"]["status"] = json!("ok");
+    let payload = gate_payload(vec![notice]);
+    assert!(reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_message_wrapped_errored_entry_is_a_failure_for_both_gates() {
+    // The authoritative `contextEntries` shape nests the message, so
+    // `isError` lives at `sourceEntry.message.isError`. Reading only the
+    // wrapper made the check dead there — for the worker gate and the reviewer
+    // gate alike.
+    let payload = json!({"context": {
+        "llmMessages": [],
+        "contextEntries": [{
+            "sourceEntry": {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-9",
+                    "toolName": "subagent",
+                    "content": [{"type": "text", "text": "PASS\nEvidence: ok"}],
+                    "isError": true,
+                    "details": {
+                        "mode": "single",
+                        "results": [{
+                            "agent": "reviewer",
+                            "exitCode": 0,
+                            "messages": [
+                                {"role": "assistant", "content": [{"type": "text", "text": "PASS\nEvidence: ok"}]}
+                            ]
+                        }]
+                    }
+                }
+            },
+            "messages": [],
+        }],
+    }});
+    assert!(
+        !reviewer_passed_for_tests(&payload, "call-9"),
+        "an errored entry must not certify"
+    );
+    assert!(
+        worker_failed_for_tests(&payload, "call-9"),
+        "an errored entry must count as a failed worker"
+    );
+}

@@ -598,7 +598,8 @@ pub fn panel_lines(snapshot: &ForemanSnapshot, width: usize) -> Vec<String> {
             ));
         }
         lines.push(clip(
-            "  Decide with /approvals (TUI) or `pir foreman approve <id>`.",
+            "  Decide with /approvals. A detached `pir foreman approve <id>` writes the \
+             decision for the run it resumes; this session sees it on resume.",
             width,
         ));
     }
