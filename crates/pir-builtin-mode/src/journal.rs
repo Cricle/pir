@@ -357,8 +357,25 @@ impl JournalState {
                     }
                 }
                 if self.approvals.len() > MAX_APPROVAL_HISTORY {
-                    let excess = self.approvals.len() - MAX_APPROVAL_HISTORY;
-                    self.approvals.drain(0..excess);
+                    // Evict the least useful record first: a decided worker
+                    // record, then any worker record, then the oldest of the
+                    // rest. Plan records — the only thing `plan_decision`
+                    // answers from — are evicted last.
+                    while self.approvals.len() > MAX_APPROVAL_HISTORY {
+                        let victim = self
+                            .approvals
+                            .iter()
+                            .position(|record| {
+                                record.kind == ApprovalKind::Worker && !record.is_pending()
+                            })
+                            .or_else(|| {
+                                self.approvals
+                                    .iter()
+                                    .position(|record| record.kind == ApprovalKind::Worker)
+                            })
+                            .unwrap_or(0);
+                        self.approvals.remove(victim);
+                    }
                 }
             }
             JournalEvent::AllowanceConsumed { id } => {
