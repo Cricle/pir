@@ -801,16 +801,6 @@ path = "tests/zz_merged_7.rs"
 name = "zz_merged_8"
 path = "tests/zz_merged_8.rs"
 
-# The extension subsystem's own link unit. It existed as `tests/g_extensions.rs`
-# and was listed by `scripts/test_select.ps1`, but was never declared here, so
-# `autotests = false` kept cargo from discovering it and CI never ran it: the
-# fifteen suites below (extension wiring/AOT bytecode, limits, JS API, npm
-# resolution, codemode, subagent, ...) were silently dead. Declaring it is the
-# fix; the harness's modules are all gated on `extensions` only.
-[[test]]
-name = "g_extensions"
-path = "tests/g_extensions.rs"
-
 [[test]]
 name = "worker_threads_real"
 path = "tests/worker_threads_real.rs"

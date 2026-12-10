@@ -17,7 +17,9 @@ Build the probe with:
     cargo build -p pir-builtin-mode --example plan_probe
 
 then run `python -I scripts/plan_live_check.py <path-to-plan_probe>` from the
-repo root.
+repo root. The probe path defaults to `target/debug/examples/plan_probe`, so a
+build that used another target directory (`--target-dir target-alt`, the
+Windows-GNU setup) has to pass the path explicitly.
 """
 
 import json
