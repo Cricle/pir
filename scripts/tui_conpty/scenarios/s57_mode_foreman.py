@@ -41,7 +41,17 @@ MOCK_SCRIPT = [
     {"route": "worker", "text": "worker done", "chunks": 20, "chunk_delay_ms": 100},
     # 5-6. The foreman greps the proof (read-only tools stay available; a
     # collapsed `read` hides its body, while grep renders the matching line).
-    {"tool_call": {"name": "grep",
+    #
+    # The hold is load-bearing here: `subagent` returns a placeholder
+    # immediately (the TUI defaults it to the background form), so without it
+    # the parent's grep races the child's `bash` write and reads a path that
+    # does not exist yet — the screen then carries `Path not found`, and a
+    # check for the bare string `WORKER_OK` would still pass on the call row
+    # alone. The child finishes in ~1.3s, so a 2s hold lands the grep after
+    # the write but before the `s57_gate` snapshot (a longer hold pushes the
+    # whole result row past that snapshot and out of the transcript window).
+    {"hold_ms": 2000,
+     "tool_call": {"name": "grep",
                    "arguments": {"pattern": "WORKER_OK", "path": "worker.txt"}}},
     # 7. The foreman tries to finish without a reviewer: the settle gate must
     #    inject FOREMAN GATE and continue the run.
@@ -112,3 +122,29 @@ CHECKS = [
     ("screen_not_contains", "s57_plan_normal", "PHASE:"),
     ("restore_markers",),
 ]
+
+import os as _os
+
+
+def _long(path):
+    absolute = _os.path.abspath(path)
+    if _os.name != "nt" or absolute.startswith("\\\\"):
+        return path
+    return "\\\\?\\" + absolute
+
+
+def VERIFY(scen_dir):
+    """Prove the worker's write happened, independently of the screen.
+
+    The screen asserts the grep *result* row; this asserts the file the grep
+    read. Both matter because the two failure modes are different: a missing
+    result row can mean the worker never wrote (a delegation bug) or that the
+    parent raced the child (a timing bug), and only the disk tells them apart.
+    """
+    proof = _os.path.join(scen_dir, "agent", "worker.txt")
+    try:
+        with open(_long(proof), "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.read()
+    except OSError as exc:
+        return {"worker_proof": (False, f"worker.txt unreadable: {exc}")}
+    return {"worker_proof": ("WORKER_OK" in content, f"worker.txt={content!r}")}
