@@ -896,6 +896,42 @@ pub fn session_system_prompt_from_inputs_with_overrides_with_rules(
     )
 }
 
+/// The STRUCTURED section set the SESSION hosts record on the leading system
+/// message (upstream `buildSystemPromptSections`, system-prompt.ts:128-193).
+///
+/// The session's live prompt text renders from the same [`PromptSources`] (and
+/// the same CLI overrides), so the recorded sections replay to exactly that
+/// text: upstream keeps `content: ""` plus the sections on the leading system
+/// message, and `getSystemMessageText` joins them. Rendering both from ONE
+/// input set here is what keeps a replay of the transcript and
+/// `Context::system_prompt` from drifting.
+#[allow(clippy::too_many_arguments)]
+pub fn session_system_prompt_sections(
+    cwd: &Path,
+    tools: &[ToolInfo],
+    hidden_tools: &[String],
+    inputs: &PromptContextInputs,
+    package_dir: Option<&Path>,
+    preamble_override: Option<&str>,
+    append: &[String],
+    self_check: bool,
+) -> crate::system_prompt::SystemPromptSections {
+    crate::system_prompt::build_system_prompt_sections_with_rules(
+        &crate::system_prompt::SystemPromptInput {
+            preamble_override: preamble_override.map(str::to_owned),
+            append: append.to_vec(),
+            tools,
+            hidden_tools,
+            project_files: &inputs.files,
+            skills: &inputs.skills,
+            cwd,
+            package_dir,
+            custom_sections: mcp_custom_sections(inputs.mcp_servers.as_deref()),
+        },
+        crate::system_prompt::PromptRuleOptions { self_check },
+    )
+}
+
 /// The explicit core of the prompt builders: everything (the disable flag, the
 /// agent dir, the package dir, the skill list) is a parameter — no ambient
 /// read, so a hermetic caller controls the whole input.

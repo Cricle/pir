@@ -89,6 +89,12 @@ impl SystemPromptSections {
             .map(|(_, content)| content.as_str())
     }
 
+    /// Drop a section by identity (upstream `delete sections[name]` on a
+    /// `null` patch value).
+    pub fn remove(&mut self, section: &SystemPromptSection) {
+        self.entries.retain(|(name, _)| name != section);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&SystemPromptSection, &str)> {
         self.entries
             .iter()
@@ -739,4 +745,42 @@ pub fn diff_sections(
         }
     }
     changes
+}
+
+/// Replay a transcript's `sections` patches into the section set the model
+/// currently holds (upstream `getCurrentSystemMessage(messages).sections`:
+/// later messages patch by name, a `None` value removes).
+///
+/// `patches` is one message's section map, `None` standing for the upstream
+/// JSON `null`. Values are keyed by tag (upstream's section names), so a
+/// custom section round-trips too.
+pub fn replay_sections_patch(
+    sections: &mut SystemPromptSections,
+    patch: &std::collections::BTreeMap<String, Option<String>>,
+) {
+    for (name, value) in patch {
+        let section = section_from_tag(name);
+        match value {
+            None => sections.remove(&section),
+            Some(text) => {
+                sections.insert(section, text.clone());
+            }
+        }
+    }
+}
+
+/// The section identity behind a transcript tag (the inverse of
+/// [`SystemPromptSection::tag`]; an unknown tag is a `Custom` section).
+fn section_from_tag(tag: &str) -> SystemPromptSection {
+    match tag {
+        "preamble" => SystemPromptSection::Preamble,
+        "tools" => SystemPromptSection::Tools,
+        "rules" => SystemPromptSection::Rules,
+        "docs" => SystemPromptSection::Docs,
+        "addendum" => SystemPromptSection::Addendum,
+        "project_context" => SystemPromptSection::ProjectContext,
+        "skills" => SystemPromptSection::Skills,
+        "cwd" => SystemPromptSection::Cwd,
+        other => SystemPromptSection::Custom(other.to_owned()),
+    }
 }

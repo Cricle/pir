@@ -244,6 +244,14 @@ pub fn trim_ephemeral_history(
         .position(|message| matches!(message, Message::User(_)))
     {
         keep_from += user_offset;
+        // Keep the leading system declaration that governs this turn's
+        // request: the retained window must still declare the prompt/tool
+        // state (upstream's in-memory manager projects the declaration ahead
+        // of every retained user turn). Walk back over the contiguous system
+        // messages directly before the window start.
+        while keep_from > 0 && matches!(messages[keep_from - 1], Message::System(_)) {
+            keep_from -= 1;
+        }
     }
     if keep_from > 0 {
         let dropped = keep_from;
@@ -808,6 +816,44 @@ struct PreambleAppend {
     wire: JsonValue,
 }
 
+/// The three payload parts of a run's leading system declaration (upstream
+/// `_prepareRun`'s `SystemMessage`: `content: ""` plus whichever of these are
+/// present).
+struct InitialSystemDeclaration {
+    /// The section patch the transcript does not carry yet (`None` when every
+    /// rendered section is already replayed).
+    sections: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// Tool definitions this request adds (new or redefined).
+    tools_added: Option<Vec<crate::ai::types::Tool>>,
+    /// Declared tools that stop being available.
+    tools_removed: Option<Vec<crate::ai::types::ToolReference>>,
+}
+
+/// [`InitialSystemDeclaration::sections`]'s plain map from a section diff.
+fn section_patch_map(
+    changes: &crate::system_prompt::SectionChanges,
+) -> std::collections::BTreeMap<String, Option<String>> {
+    let mut patch = std::collections::BTreeMap::new();
+    for (section, text) in &changes.changed {
+        patch.insert(section.tag(), Some(text.clone()));
+    }
+    for section in &changes.removed {
+        patch.insert(section.tag(), None);
+    }
+    patch
+}
+
+/// Whether two tool definitions declare the same interface to the model
+/// (upstream `declarationsEqual`, transcript.ts:140-142): name, description,
+/// parameters and the constrained-sampling hint. A redefinition must be
+/// re-sent, so every field participates.
+fn declarations_equal(left: &crate::ai::types::Tool, right: &crate::ai::types::Tool) -> bool {
+    left.name == right.name
+        && left.description == right.description
+        && left.parameters == right.parameters
+        && left.constrained_sampling == right.constrained_sampling
+}
+
 impl AgentSession {
     // ------------------------------------------------------------------
     // Prompt
@@ -1191,6 +1237,142 @@ impl AgentSession {
     /// session; the append helper checks it under the storage lock and the
     /// run is failed before its first provider request (continuing would have
     /// to send a request whose starting message will never be persisted).
+    ///
+    /// The leading system declaration of a run (upstream `_prepareRun`:
+    /// `_preparePromptAndToolLoadout(...)` → `messages.unshift(updateMessage)`,
+    /// agent-session.ts:2036-2083).
+    ///
+    /// The message is `content: ""` plus the `sections` PATCH the transcript
+    /// does not carry yet: the desired set is the live prompt's rendered
+    /// sections and the previous set is the transcript's replayed patches, so
+    /// the FIRST prompt of a session declares the whole prompt and a later one
+    /// declares only what changed — exactly upstream's
+    /// `diffSystemPromptSections(getCurrentSystemMessage(messages)?.sections,
+    /// buildSystemPromptSections(options))`.
+    ///
+    /// The tool fields are left to the loop's `declareToolChanges`, which
+    /// MERGES its delta into this pending message (upstream
+    /// `withToolChanges`); a host that pre-filled them would double the
+    /// record. `None` when the prompt has no structured sections (an opaque
+    /// host-supplied prompt) — upstream's `_preparePromptAndToolLoadout`
+    /// returns `undefined` there as well.
+    ///
+    /// Persistence: a stored transcript gets the row appended HERE, before the
+    /// starting user message, so the file opens `system → user` (upstream
+    /// `_prepareRun` unshifts the message into the prompts, and
+    /// `_handleAgentEvent` persists it at its `message_end` — i.e. before the
+    /// user message the same run appended). The returned entry is
+    /// ANNOUNCE-ONLY: the loop emits the lifecycle pair but must not append or
+    /// persist a second copy. A store-less session keeps an in-memory twin in
+    /// `LoopResult::preamble` (no row), so the loop appends and the caller
+    /// extends its in-memory transcript.
+    ///
+    /// The row append runs on the blocking pool: this is an async function
+    /// because the storage lock is an async mutex, and the append itself is a
+    /// synchronous write (see `SessionManager::append_message_off_thread`).
+    async fn prepare_initial_system_declaration(
+        &self,
+        transcript: &[Message],
+        definitions: &[crate::ai::types::Tool],
+    ) -> Option<agent_loop::PreambleMessage> {
+        let facts = self
+            .initial_system_declaration_facts(transcript, definitions)
+            .ok()
+            .flatten()?;
+        let timestamp = crate::ai::util::now_ms();
+        let message = Message::System(crate::ai::types::UserMessage {
+            role: crate::ai::types::UserRole::System,
+            content: Vec::new(),
+            tools_added: facts.tools_added,
+            tools_removed: facts.tools_removed,
+            sections: facts.sections,
+            timestamp,
+        });
+        // The loop appends and persists it BEFORE the starting user message, so
+        // the transcript's row order is `system → user`. The caller attaches
+        // `preamble_persist_fn` (the preamble sink does NOT claim a produced-
+        // message ledger ordinal: the declaration is a starting message, not
+        // one the post-run batch re-appends).
+        Some(agent_loop::PreambleMessage {
+            message,
+            wire: None,
+            append: true,
+            persist: None,
+        })
+    }
+
+    /// The leading system declaration's three payload parts, or `None` when
+    /// the transcript already carries everything the run would declare.
+    fn initial_system_declaration_facts(
+        &self,
+        transcript: &[Message],
+        definitions: &[crate::ai::types::Tool],
+    ) -> crate::Result<Option<InitialSystemDeclaration>> {
+        let Some(sections) = self.prompt_sections_snapshot() else {
+            return Ok(None);
+        };
+        let mut previous = crate::system_prompt::SystemPromptSections::default();
+        for message in transcript {
+            let Message::System(system) = message else {
+                continue;
+            };
+            if let Some(patch) = &system.sections {
+                crate::system_prompt::replay_sections_patch(&mut previous, patch);
+            }
+        }
+        let changes = crate::system_prompt::diff_sections(&previous, &sections);
+        let patch = section_patch_map(&changes);
+        // Tool delta: the request's executable declarations vs the names the
+        // transcript already declares (upstream `getToolStateChanges`). A
+        // redefinition counts as a removal + addition (a changed schema must
+        // be re-sent), which `declarations_equal` encodes.
+        let tools = definitions;
+        let mut recorded: Vec<crate::ai::types::Tool> = Vec::new();
+        for message in transcript {
+            let Message::System(system) = message else {
+                continue;
+            };
+            for reference in system.tools_removed.iter().flatten() {
+                recorded.retain(|tool| tool.name != reference.name);
+            }
+            for tool in system.tools_added.iter().flatten() {
+                match recorded
+                    .iter_mut()
+                    .find(|existing| existing.name == tool.name)
+                {
+                    Some(existing) => *existing = tool.clone(),
+                    None => recorded.push(tool.clone()),
+                }
+            }
+        }
+        let mut tools_added: Vec<crate::ai::types::Tool> = Vec::new();
+        let mut tools_removed: Vec<crate::ai::types::ToolReference> = Vec::new();
+        for tool in tools {
+            match recorded.iter().find(|existing| existing.name == tool.name) {
+                None => tools_added.push(tool.clone()),
+                Some(existing) if !declarations_equal(existing, tool) => {
+                    tools_added.push(tool.clone())
+                }
+                Some(_) => {}
+            }
+        }
+        for tool in &recorded {
+            if !tools.iter().any(|current| current.name == tool.name) {
+                tools_removed.push(crate::ai::types::ToolReference {
+                    name: tool.name.clone(),
+                });
+            }
+        }
+        if patch.is_empty() && tools_added.is_empty() && tools_removed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InitialSystemDeclaration {
+            sections: (!patch.is_empty()).then_some(patch),
+            tools_added: (!tools_added.is_empty()).then_some(tools_added),
+            tools_removed: (!tools_removed.is_empty()).then_some(tools_removed),
+        }))
+    }
+
     fn preamble_persist_fn(
         &self,
         append: PreambleAppend,
@@ -2096,6 +2278,42 @@ impl AgentSession {
             // contents, so this is only the naming.
             let tools = Arc::clone(&loadout.registry);
             let current_model = self.current_model();
+
+            // The leading system declaration (upstream `_prepareRun`:
+            // `_preparePromptAndToolLoadout(result.systemPromptOptions)` then
+            // `messages.unshift(updateMessage)` — agent-session.ts:2036-2083).
+            // It is built from the SAME sections the live prompt renders
+            // (`prompt_sections_snapshot`) and the SAME definitions this
+            // iteration requests (`loadout.definitions`), diffed against what
+            // the transcript already replays — upstream's
+            // `diffSystemPromptSections` + `getToolStateChanges`.
+            //
+            // Order: the loop's `runAgentLoop` announces
+            // `initialMessages = declareToolChanges(context, prompts)` BEFORE
+            // the prompts (agent-loop.ts:119-131, :342-372). Handing the
+            // declaration to the loop as the FIRST preamble entry reproduces
+            // that; the loop's own per-request `declareToolChanges` then finds
+            // the transcript already declares this set and stays silent.
+            if let Some(mut declaration) = self
+                .prepare_initial_system_declaration(&messages, &loadout.definitions)
+                .await
+            {
+                // The preamble sink (not the produced-message sink): a
+                // starting message must not claim a ledger ordinal, or the
+                // post-run batch would mistake the ordinal that follows for
+                // already-persisted and skip the run's aborted terminal
+                // (`rpc_new_session_mid_stream_aborts_and_preserves_the_outgoing_turn`).
+                declaration.persist = self.preamble_persist_fn(
+                    PreambleAppend {
+                        custom: None,
+                        wire: serde_json::to_value(&declaration.message)
+                            .unwrap_or(serde_json::Value::Null),
+                    },
+                    Arc::clone(&preamble_failure),
+                    persist_ledger.run_session_id(),
+                );
+                preamble.insert(0, declaration);
+            }
 
             // Session environment for tools that spawn their own agent runs (the
             // `subagent` builtin): the dispatch defaults (model/thinking) mirror

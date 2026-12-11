@@ -610,6 +610,16 @@ impl AgentSession {
             // model got no tool list or rules at all. The cache is installed
             // unconditionally so later active-set changes keep the prompt in
             // sync (`sync_context_prompt`).
+            let sections = crate::coding_agent::context::session_system_prompt_sections(
+                &cwd,
+                &prompt_tools,
+                &hidden_tools,
+                &inputs,
+                package_dir.as_deref(),
+                preamble_override.as_deref(),
+                &append_sections,
+                performance.profile() != PerformanceProfile::Efficient,
+            );
             prompt_context = Some(PromptContextCache {
                 inputs,
                 active,
@@ -617,6 +627,7 @@ impl AgentSession {
                 append: None,
                 preamble_override,
                 append_sections,
+                sections,
             });
             Some(prompt)
         });
@@ -1060,7 +1071,18 @@ impl AgentSession {
         };
         let rebuilt = with_prompt_addendum(rebuilt, cache.append.as_deref());
         cache.active = active;
+        cache.sections = crate::coding_agent::context::session_system_prompt_sections(
+            &self.cwd,
+            &prompt_tools,
+            &hidden_tools,
+            &cache.inputs,
+            self.package_dir.as_deref(),
+            cache.preamble_override.as_deref(),
+            &cache.append_sections,
+            self_check,
+        );
         cache.hidden = hidden_tools.into_iter().collect();
+        with_sections_addendum(&mut cache.sections, cache.append.as_deref());
         drop(prompt_context);
         *self
             .system_prompt
@@ -1098,6 +1120,7 @@ impl AgentSession {
             Some(existing) => format!("{existing}\n\n{appendix}"),
             None => appendix.clone(),
         });
+        with_sections_addendum(&mut cache.sections, cache.append.as_deref());
         drop(prompt_context);
         let mut prompt = self
             .system_prompt
@@ -1152,7 +1175,19 @@ impl AgentSession {
             );
         let rebuilt = with_prompt_addendum(rebuilt, cache.append.as_deref());
         cache.active = active;
+        let self_check = self.performance.profile() != PerformanceProfile::Efficient;
+        cache.sections = crate::coding_agent::context::session_system_prompt_sections(
+            &self.cwd,
+            &prompt_tools,
+            &hidden_tools,
+            &cache.inputs,
+            self.package_dir.as_deref(),
+            cache.preamble_override.as_deref(),
+            &cache.append_sections,
+            self_check,
+        );
         cache.hidden = hidden_tools.into_iter().collect();
+        with_sections_addendum(&mut cache.sections, cache.append.as_deref());
         drop(prompt_context);
         *self
             .system_prompt
@@ -1250,6 +1285,17 @@ impl AgentSession {
         let rebuilt = with_prompt_addendum(rebuilt, cache.append.as_deref());
         cache.active = active.to_vec();
         cache.hidden = hidden.clone();
+        cache.sections = crate::coding_agent::context::session_system_prompt_sections(
+            &self.cwd,
+            &prompt_tools,
+            &hidden_names,
+            &cache.inputs,
+            self.package_dir.as_deref(),
+            cache.preamble_override.as_deref(),
+            &cache.append_sections,
+            self_check,
+        );
+        with_sections_addendum(&mut cache.sections, cache.append.as_deref());
         *self
             .system_prompt
             .write()
@@ -1797,6 +1843,13 @@ pub(super) struct PromptContextCache {
     /// `--append-system-prompt` entries, rendered as the `addendum` section by
     /// the prompt builder on every rebuild.
     append_sections: Vec<String>,
+    /// The STRUCTURED sections the last render produced (upstream
+    /// `buildSystemPromptSections`), recorded so the prompt path can put the
+    /// initial system declaration on the leading transcript message the way
+    /// `_prepareRun` does (`messages.unshift(systemMessage)`): `content: ""`
+    /// plus this section map, diffed against the transcript's replayed
+    /// sections on later runs.
+    pub(super) sections: crate::system_prompt::SystemPromptSections,
 }
 
 /// Append the caller-supplied addendum to a rendered derived prompt, separated
@@ -1807,6 +1860,30 @@ fn with_prompt_addendum(prompt: String, append: Option<&str>) -> String {
         Some(text) if !text.is_empty() => format!("{prompt}\n\n{text}"),
         _ => prompt,
     }
+}
+
+/// The section-set twin of [`with_prompt_addendum`]: the trailing SDK addendum
+/// sits AFTER the rendered tags, so the recorded sections must carry it too or
+/// a replay of the declaration would lose that text. Upstream renders
+/// `appendSystemPrompt` as the tagged `addendum` section; pir's SDK-only
+/// addendum is appended verbatim, so this keeps the recorded `addendum`
+/// section equal to the trailing text (the section replay joins sections with
+/// a blank line, which is where the text lives in the prompt).
+fn with_sections_addendum(
+    sections: &mut crate::system_prompt::SystemPromptSections,
+    append: Option<&str>,
+) {
+    let Some(text) = append.filter(|text| !text.is_empty()) else {
+        return;
+    };
+    let combined = match sections.get(crate::system_prompt::SystemPromptSection::Addendum) {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n\n{text}"),
+        _ => text.to_owned(),
+    };
+    sections.insert(
+        crate::system_prompt::SystemPromptSection::Addendum,
+        combined,
+    );
 }
 
 /// The SYSTEM messages of the live projection, in projection order — the only

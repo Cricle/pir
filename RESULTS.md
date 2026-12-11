@@ -556,6 +556,21 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `--no-session` 更是完全没有内存声明。修复后两边序列一致。回归：
   `print_tool_update_json::json_mode_announces_the_system_declaration_before_the_user_message`
   （回退即 FAIL，恢复即 PASS）。
+- **RPC/AgentSession 的系统声明（PIR-BIN-114，已修）**：把同一段 mock 对话
+  （一次 `bash echo`）用 `pir rpc` 与上游 `pi --mode rpc` 对齐（注意上游 rpc
+  没有 hello/create，prompt 用 `message` 字段）：pir 的 `message_start`
+  role 序列是 `user → system → assistant → toolResult → assistant`，会话文件
+  同样是 `user → system`，而且那条 system 行没有 `sections`。这是 print 那半
+  边（PIR-BIN-113）的 AgentSession 版本，但持久化顺序也错了。修复后两边都是
+  `system → user → assistant → toolResult → assistant`，两份会话文件都是
+  `system → user → …`，system 行带 `sections`
+  （`cwd/preamble/rules/tools`）。回归：
+  `tests/suites/rpc.rs::rpc_message_start_announces_the_system_declaration_first`
+  （回退 prompt_loop 的插入即 FAIL 为 `["user","system"]`，恢复即 PASS）。
+  `zz_merged_4 g_cli_server::rpc*` 42/42、`zz_merged_7
+  (print_mode|agent_session)` 177/177、`zz_merged_8` 1668/1668。
+  副产物：无会话历史裁剪（`trim_ephemeral_history`）现在会保留紧邻窗口的
+  system 声明，否则 `--no-session` 的第二轮会重发整份声明。
 
 ## 本轮已核实为“记录不改”的项
 
