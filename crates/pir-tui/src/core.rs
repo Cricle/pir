@@ -4295,6 +4295,16 @@ impl TuiCore {
     /// later write of the incremental diff by one row (PIR-TUI-036). Such
     /// rows lose only their trailing PADDING (never content), which keeps
     /// them inside the terminal's width.
+    ///
+    /// The guard measures a row at most twice, and an ASCII row only once.
+    /// Both models count an ASCII code point as one cell (tab three), and
+    /// [`ansi::terminal_safe_width`] first strips escapes with a superset of
+    /// what [`ansi::visible_width`] skips, so on ASCII input
+    /// `safe <= visible`. The branch above already returned when
+    /// `visible > width`, hence an ASCII row that got here cannot have
+    /// `safe > width`: the padding trim below could never fire for it. It is
+    /// skipped outright — the dominant transcript row shape is styled ASCII,
+    /// which used to pay a full `strip_ansi` + rescan per row per frame.
     fn clamp_row_width(line: &mut String, width: usize) -> bool {
         if width == 0 {
             let changed = !line.is_empty();
@@ -4310,6 +4320,9 @@ impl TuiCore {
         if ansi::visible_width(line.as_str()) > width {
             *line = ansi::truncate_to_width(line, width, "");
             return true;
+        }
+        if line.is_ascii() {
+            return false;
         }
         let safe = ansi::terminal_safe_width(line.as_str());
         if safe > width {
