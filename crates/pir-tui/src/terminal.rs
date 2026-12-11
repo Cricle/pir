@@ -10377,6 +10377,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     let _terminal_restore = TerminalRestoreGuard::new();
     mark_tui_thread_owns_terminal();
     install_panic_hook();
+    // E7: a SIGTERM/SIGHUP/SIGINT used to kill the process with raw mode and
+    // the alternate screen still active (only panics were covered). The
+    // handlers latch the signal; the loop below exits through the normal
+    // teardown and the process then exits with the conventional 128+N code.
+    clear_termination_signal();
+    install_termination_signal_handlers();
 
     // Async session runs on a dedicated current-thread runtime thread; the
     // UI loop stays synchronous on the main thread. The event queue is
@@ -12783,7 +12789,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             // A deferred raw-input hook decision is polled on the loop tick,
             // not the worker channel: the active cadence picks the answer up
             // within a frame while rendering continues.
-            || deferred_terminal_input.is_some();
+            || deferred_terminal_input.is_some()
+            // A live external overlay (subagent counters, todo/plan panels)
+            // moves without a key or host event. It must keep the active
+            // cadence: without this the open panel repainted only on the 1 s
+            // idle tick.
+            || external_overlay_live(&app);
         let gate_remaining = input_gate
             .pending_deadline()
             .map(|deadline| deadline.saturating_duration_since(now));
@@ -14012,6 +14023,13 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         if app.shutdown_requested && !worker.is_streaming() {
             break;
         }
+        // A termination signal (SIGTERM/SIGHUP/SIGINT) ends the loop through
+        // the same teardown as a quit: restoring the terminal here is what
+        // makes `kill` leave a usable shell behind. Checked once per tick; the
+        // handler only stores the number.
+        if termination_requested() {
+            break;
+        }
     }
 
     // The session stretch (first frame → quit) is not a startup phase: reset
@@ -14037,6 +14055,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     worker.wait_done(std::time::Duration::from_secs(3).saturating_sub(shutdown_started.elapsed()));
     timings.time("tui.workerShutdown");
     timings.print_to_stderr_titled("Startup Timings: tui");
+    // E7: a termination signal exits with 128+signal AFTER the normal
+    // teardown ran, so the terminal is restored and the worker is joined
+    // before the process reports the kill. A clean quit stays code 0.
+    if let Some(code) = termination_exit_code() {
+        std::process::exit(code);
+    }
     Ok(())
 }
 
@@ -18810,6 +18834,39 @@ fn pump_factory_render_scheduler(app: &App) {
     collect_factory_widget_requests(app);
     collect_factory_bar_requests(app);
     dispatch_render_jobs(app);
+}
+
+/// Whether the visible external overlay asks for the active frame cadence
+/// (`live_refresh`): a panel whose counters/elapsed clock move without a key
+/// or host event, like `/subagents`, the todo dock or the plan/foreman panel.
+///
+/// Split from [`refresh_external_overlay`] and called by the loop's
+/// `work_in_flight`, so a live panel keeps the 16 ms poll while it is open
+/// instead of falling back to the 1 s idle tick. Hidden overlays do not count:
+/// they paint nothing.
+fn external_overlay_live(app: &App) -> bool {
+    let (hidden, live) = {
+        let slot = app
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(overlay) = slot.external.visible().cloned() else {
+            return false;
+        };
+        let live = overlay
+            .component()
+            .is_some_and(|component| component.live_refresh());
+        (overlay.is_hidden(), live)
+    };
+    external_overlay_counts_as_work(hidden, live)
+}
+
+/// Whether a visible external overlay should hold the active poll cadence.
+/// A hidden overlay paints nothing; only a `live_refresh` component needs
+/// frames without input. Pure so the loop's decision is testable without a
+/// terminal-bound `App`.
+pub fn external_overlay_counts_as_work(hidden: bool, live: bool) -> bool {
+    !hidden && live
 }
 
 /// Per-tick refresh of the visible external overlay's cached frame. Returns
@@ -23895,6 +23952,93 @@ pub fn write_transcript_dump(out: &mut dyn Write, lines: &[String]) -> std::io::
     }
     buffer.push_str("\r\n");
     out.write_all(buffer.as_bytes())
+}
+
+/// Pending termination signal raised while the TUI owns the terminal.
+///
+/// A `kill`/`SIGHUP` used to leave raw mode and the alternate screen behind:
+/// only the panic hook restored the surface, and a signal is not a panic. The
+/// handler stores the signal number here (async-signal-safe: one atomic
+/// store) and the event loop exits through its NORMAL teardown — restoring the
+/// terminal, disarming the guard and joining the worker — instead of running
+/// cleanup from inside the handler.
+#[cfg(unix)]
+static TERMINATION_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The signal number a handler recorded, or `0` when none arrived.
+#[cfg(unix)]
+fn termination_signal() -> i32 {
+    TERMINATION_SIGNAL.load(Ordering::SeqCst)
+}
+
+/// Reset the latch. Called when the TUI takes the surface, so a signal that
+/// arrived while a previous mode ran cannot end this one.
+#[cfg(unix)]
+fn clear_termination_signal() {
+    TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
+}
+
+#[cfg(not(unix))]
+fn clear_termination_signal() {}
+
+/// Install SIGTERM/SIGHUP/SIGINT handlers that record the signal and return
+/// control to the event loop.
+///
+/// A no-op on a non-Unix host: Windows delivers no POSIX signals, and the
+/// console-close/ctrl-break path lives in the print host's handler.
+#[cfg(unix)]
+fn install_termination_signal_handlers() {
+    extern "C" fn record(signal: libc::c_int) {
+        // Async-signal-safe by construction: a relaxed atomic store.
+        TERMINATION_SIGNAL.store(i32::from(signal as i16), Ordering::SeqCst);
+    }
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: `sigaction` with a handler that only stores into a static
+        // atomic. `sa_sigaction` is not set (`SA_SIGINFO` off), the mask is
+        // empty, and flags stay 0 — a plain handler with no alternate stack.
+        #[expect(
+            unsafe_code,
+            reason = "sigaction installs the async-signal-safe termination latch"
+        )]
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = record as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn install_termination_signal_handlers() {}
+
+/// Whether the loop must exit because a termination signal arrived.
+fn termination_requested() -> bool {
+    #[cfg(unix)]
+    {
+        termination_signal() != 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The exit code a termination signal maps to (128 + signal), or `None`.
+///
+/// Matches the print host's convention (SIGTERM→143, SIGHUP→129, SIGINT→130);
+/// applied only when the normal TUI teardown finished.
+pub fn termination_exit_code() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let signal = termination_signal();
+        (signal != 0).then_some(128 + signal)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Restore terminal state after a panic unwind too. `DisableMouseCapture`

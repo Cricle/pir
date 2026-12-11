@@ -596,6 +596,38 @@ pub fn widget_lines_for_tests(store: &Arc<TodoStore>, collapsed: bool) -> Vec<St
 // Interactive `/todos` overlay
 // ---------------------------------------------------------------------------
 
+/// Change-detection fingerprint of a session's todo state: the task list
+/// (ids, statuses, subjects, owners, metadata) plus the next id.
+///
+/// Used only to decide whether the OPEN overlay must repaint; never persisted
+/// and never compared across processes, so `DefaultHasher`'s unspecified
+/// stability is fine. Two equal states always hash equal within one process.
+fn todo_state_fingerprint(state: &TodoState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.next_id.hash(&mut hasher);
+    state.tasks.len().hash(&mut hasher);
+    for task in &state.tasks {
+        task.id.hash(&mut hasher);
+        task.subject.hash(&mut hasher);
+        task.status.as_str().hash(&mut hasher);
+        task.description.hash(&mut hasher);
+        task.active_form.hash(&mut hasher);
+        task.blocked_by.hash(&mut hasher);
+        task.owner.hash(&mut hasher);
+        if let Some(metadata) = &task.metadata {
+            // A JsonMap ordering is not part of the value; hash sorted pairs.
+            let mut pairs: Vec<(&String, &serde_json::Value)> = metadata.iter().collect();
+            pairs.sort_by_key(|(key, _)| key.as_str());
+            for (key, value) in pairs {
+                key.hash(&mut hasher);
+                value.to_string().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
 /// Arrow keys move the selection; `space` advances the status machine, `d`
 /// tombstones the selected task, `enter` expands its details.
 struct TodoOverlayFactory {
@@ -610,6 +642,7 @@ impl OverlayComponentFactory for TodoOverlayFactory {
             repaint: Arc::clone(&self.repaint),
             selected: AtomicU64::new(0),
             expanded: AtomicBool::new(false),
+            last_fingerprint: std::sync::Mutex::new(None),
             done,
         }))
     }
@@ -621,6 +654,12 @@ struct TodoOverlay {
     /// Selected task id (`0` = first visible task).
     selected: AtomicU64,
     expanded: AtomicBool,
+    /// State fingerprint at the last frame. A background change (a tool call
+    /// or a transcript replay from the model's side) must repaint the open
+    /// overlay; without a `live_refresh` the TUI only redraws it on a
+    /// keypress, so the list showed a stale snapshot until the user pressed a
+    /// key.
+    last_fingerprint: std::sync::Mutex<Option<u64>>,
     done: OverlayDone,
 }
 
@@ -748,6 +787,7 @@ pub fn todo_overlay_component_for_tests(
         repaint: Arc::new(|| {}),
         selected: AtomicU64::new(0),
         expanded: AtomicBool::new(false),
+        last_fingerprint: std::sync::Mutex::new(None),
         done,
     })
 }
@@ -756,6 +796,13 @@ impl OverlayComponent for TodoOverlay {
     fn render(&self, context: &FactoryRenderContext<'_>) -> Vec<String> {
         let width = context.width.max(24);
         let (_, state, _) = self.selected_state();
+        // Pin the state this frame painted: `live_refresh` compares against
+        // it to decide whether a background mutation needs a redraw.
+        *self
+            .last_fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(todo_state_fingerprint(&state));
         let tasks = visible_tasks(&state);
         let header = format_todos_command(&state)
             .and_then(|text| text.lines().next().map(str::to_owned))
@@ -852,6 +899,27 @@ impl OverlayComponent for TodoOverlay {
             "d" | "D" => self.delete_selected(),
             "\u{1b}" | "q" | "Q" => self.close(),
             _ => {}
+        }
+    }
+
+    /// A model-side or background mutation (a `todo` tool call from the
+    /// running agent, a transcript replay) must repaint the open overlay: it
+    /// is a live list, not a static snapshot. Compared by state fingerprint,
+    /// so an idle tick costs one `TodoState` clone and a hash, never a
+    /// redraw.
+    fn live_refresh(&self) -> bool {
+        let session = self.store.active_session();
+        let fingerprint = todo_state_fingerprint(&self.store.state(&session));
+        let mut last = self
+            .last_fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *last {
+            Some(pinned) if pinned == fingerprint => false,
+            _ => {
+                *last = Some(fingerprint);
+                true
+            }
         }
     }
 }
@@ -1148,8 +1216,19 @@ impl AgentPlugin for TodoPlugin {
     /// Bind the UI service and install the overlay factory. The context is
     /// rebound after every `/reload`/session replacement, so the latest
     /// service wins.
+    ///
+    /// `has_ui` is also derived here, not only from the JS runtime's config:
+    /// a native-only session (no extension runtime, e.g. `pir --tools` with
+    /// plugins but no JS) has a UI service but `on_runtime_attached` never
+    /// sees a `has_ui` handle, so the dock stayed frozen at its first frame
+    /// after every task mutation.
     fn on_context(&self, ctx: &PluginContext) {
-        self.ui.bind(ctx.ui_arc());
+        let service = ctx.ui_arc();
+        self.has_ui.store(
+            self.has_ui.load(Ordering::Relaxed) || service.is_some(),
+            Ordering::Relaxed,
+        );
+        self.ui.bind(service);
         self.ui.repaint(&self.store);
     }
 

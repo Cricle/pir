@@ -2304,3 +2304,68 @@ fn todo_overlay_clips_cjk_rows_by_display_width() {
         "a clipped CJK row must end with an ellipsis, not a hard cut: {lines:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// E9 — native-only dock refresh + live overlay repaint
+// ---------------------------------------------------------------------------
+
+/// A minimal UI service: the todo builtin only needs `has_ui` to be true and
+/// a `set_widget` sink it can ignore.
+struct NullUi;
+
+impl pir::plugins::services::UiService for NullUi {}
+
+/// E9a: a host with a UI service but NO JS runtime must still report
+/// `has_ui`. `on_context` now derives the flag from the bound service; it
+/// used to be set only by `on_runtime_attached`, so a native-only session
+/// kept the dock frozen at its first frame after every task mutation.
+#[test]
+fn todo_reports_ui_from_the_bound_service_without_a_js_runtime() {
+    use pir::plugins::services::PluginServices;
+
+    let plugin = plugin();
+    assert!(!plugin.has_ui(), "no context bound yet");
+
+    let host = host_with(Arc::clone(&plugin));
+    let copy = Arc::clone(&plugin);
+    let services = PluginServices::new().with_ui(Arc::new(NullUi)).build();
+    host.bind_context(services);
+    assert!(
+        copy.has_ui(),
+        "a bound UI service means the dock can paint, JS runtime or not"
+    );
+}
+
+/// E9b: the open overlay is a LIVE list. A mutation from the running agent
+/// (the `todo` tool path, which never touches the overlay component) must
+/// make `live_refresh` say "repaint me"; an unchanged state must not.
+#[test]
+fn open_todo_overlay_repaints_when_the_state_changes_behind_it() {
+    let store = overlay_store();
+    let overlay = todo_overlay_component_for_tests(Arc::clone(&store), Arc::new(|_| {}));
+    let _ = overlay.render(&overlay_context());
+    assert!(
+        !overlay.live_refresh(),
+        "an idle frame must not ask for a redraw"
+    );
+
+    // The model completes the first task through the store (the tool path).
+    let mut state = store.state("s");
+    apply_mutation(
+        &mut state,
+        TaskAction::Update,
+        &TodoParams {
+            id: Some(1),
+            status: Some(TaskStatus::Completed),
+            ..TodoParams::default()
+        },
+    );
+    store.replace_state("s", state);
+    assert!(
+        overlay.live_refresh(),
+        "a state change behind the open overlay must repaint it"
+    );
+    // `live_refresh` pins the new state, so the next tick is idle again
+    // (the TUI asks on every tick; a permanent true would defeat its cache).
+    assert!(!overlay.live_refresh());
+}
