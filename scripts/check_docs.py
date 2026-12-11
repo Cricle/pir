@@ -319,6 +319,32 @@ def check_site_fallback() -> None:
         )
 
 
+# The current handbook is rendered by the site server and served to visitors, so
+# a page may not carry the machine a run happened on. The frames quoted in
+# `field-verification.md` are copied out of a real terminal, and that terminal's
+# provenance row holds an absolute path — including the session directory, whose
+# name encodes the checkout path (`--C--wp-empt…`). One reached publication.
+#
+# `docs/archive/` is deliberately exempt: it is historical material, declares
+# itself "not checked for accuracy" in the index, and legitimately quotes paths
+# as examples — a case-sensitivity entry reads `` `c:\proj` vs `C:\Proj` ``, and
+# an RPC sample carries `"/Users/me/work"`. Making the gate fire on those would
+# force edits to recorded history to satisfy a lint.
+PRIVATE_PATH_MARKERS = ("C:\\", "\\\\?\\", "AppData")
+
+
+def check_private_paths() -> None:
+    for lang_root in (DOCS, DOCS / "zh"):
+        for page in sorted(lang_root.glob("*.md")):
+            text = read(page)
+            hits = [marker for marker in PRIVATE_PATH_MARKERS if marker in text]
+            if hits:
+                findings.append(
+                    f"{page.relative_to(ROOT)} publishes machine-local paths "
+                    f"({', '.join(hits)}); replace them with a placeholder"
+                )
+
+
 def main() -> int:
     check_links()
     check_settings()
@@ -329,6 +355,7 @@ def main() -> int:
     check_anchors()
     check_zh_parity()
     check_site_fallback()
+    check_private_paths()
     if findings:
         for finding in findings:
             print(f"FAIL {finding}")

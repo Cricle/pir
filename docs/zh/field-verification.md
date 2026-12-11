@@ -123,7 +123,7 @@ plan 在等审批时的模式 band 与 plan 面板：
 ```text
 Plan · planning · 0/2 steps · awaiting approval · 1 check (plan) · ctrl+shift+n
 Plan · 0/2 steps · awaiting approval
-  file: C:\…\agent\sessions\--C--wp-empt…
+  file: <agent dir>/sessions/…
   ○ 1. create r13_combo.txt
   ○ 2. verify r13_combo.txt exists
 Acceptance commands:
