@@ -1,0 +1,20 @@
+{
+  "providers": {
+    "tinygate": {
+      "name": "tinygate (env-templated)",
+      "baseUrl": "http://api.tinygate.top/v1",
+      "api": "openai-responses",
+      "apiKey": "${ZCODE_LLM_KEY}",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "deepseek-v4.1-flash",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 400000,
+          "maxTokens": 32768
+        }
+      ]
+    }
+  }
+}
