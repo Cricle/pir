@@ -382,8 +382,12 @@ approval_id 授权面、审批消费持久化等门禁修复）。
     `s60` 共 **13/13 PASS**（含 `/subagents`、todo/plan overlay、会话切换、
     resume）。E7 的 Unix 信号路径只有 Unix 编译 + 单测覆盖，本机没有
     Linux TUI 实跑环境。
-  - 修复面：AI 线协议 7 项、工具/任务 5 项、耐久性 2 项、性能 3 项、
-    UI 正确性 9 项（含 4 项 UI 回归 + 2 项“核实不改”）。
+  - 修复面（按实际落代码的条目计）：AI 线协议 6 项（A3 核实为上游
+    `#partial()` 语义、不改；A7 的 `session_start` 补丁另计）、工具/任务
+    5 项、耐久性 2 项（C1/C2；C3 核实为 warn 已可见）、性能 3 项（D1/D3/
+    D7；D2 因与 PIR-BIN-056 语义冲突不做）、UI 正确性 7 项（E1/E2/E3/E4/
+    E5/E7/E8/E9 里 E5+E9 同 commit；E6/E10 核实不改）。
+    “已核实为记录不改”的完整清单见上一节。
 - 新 TUI 面：
   - `/subagents` 或 `ctrl+shift+a`：列出 live/recent subagent runs，
     ↑/↓ 选择、enter 展开任务/模型/usage/输出、`x` 中止选中 run、esc 关闭。
