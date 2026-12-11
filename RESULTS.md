@@ -475,7 +475,9 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   终端宽度）——未变则只 poll 不重绘。空闲态从“每秒 ~12ms 工作 + 10 次全屏
   clear”变成零工作。注意首版校验和只混入 name 长度，会把等长改名（
   “named”→“zzed!”）当成无变化吞掉，已改为哈希字节并由
-  `paint_key_tracks_the_list_itself` 锁定。
+  `paint_key_tracks_the_list_itself` 锁定。这与上游一致：`session-selector.ts`
+  的 `requestRender` 只在状态变更处显式调用，上游本来就没有定时重绘循环；
+  年龄列（分钟/小时/天分档）因此不会在静止画面上推进，按键或状态到期即刷新。
 
 ## 本轮已核实为“记录不改”的项
 
