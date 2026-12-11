@@ -3724,11 +3724,25 @@ impl SessionManager {
                 .append_file
                 .as_mut()
                 .is_some_and(|file| file.set_len(previous_len).is_ok());
-            if !truncated {
-                let _ = std::fs::OpenOptions::new()
+            let truncated = truncated
+                || std::fs::OpenOptions::new()
                     .write(true)
                     .open(&path)
-                    .and_then(|file| file.set_len(previous_len));
+                    .and_then(|file| file.set_len(previous_len))
+                    .is_ok();
+            if !truncated {
+                // Both rollback paths lost: a partial line may remain and the
+                // next append would glue a fresh line onto it. The cached
+                // handle is dropped below, and the reopen path repairs a
+                // missing trailing newline, so the next append is safe — but
+                // the operator must hear about it (never silent corruption).
+                tracing::warn!(
+                    path = %path.display(),
+                    previous_len,
+                    %error,
+                    "session append failed and the rollback could not truncate the partial line; \
+                     the next append will repair the file"
+                );
             }
             // Drop the cached handle in every case: a failed `write_all` may
             // have advanced its cursor past the truncation (Windows writes at

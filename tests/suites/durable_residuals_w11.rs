@@ -1506,3 +1506,49 @@ async fn session_close_writes_stopped_tasks_back_pending() {
     );
     reopened.close().await.expect("close reopened");
 }
+
+/// A read-only reopen must not truncate a torn tail: the ids scan is a pure
+/// read, and a writer in another process may have written a line whose
+/// newline has not landed yet. The reader already ignores a newline-less
+/// tail, so the truncation was pure side effect — and it could cut bytes the
+/// writer was about to terminate.
+#[tokio::test]
+async fn reopening_storage_does_not_truncate_a_torn_ids_tail() {
+    use pir::durable::types::Storage as _;
+
+    let dir = TempDir::new("ids-read-only");
+    {
+        let storage = pir::durable::storage::jsonl::JsonlStorage::open(dir.path())
+            .await
+            .expect("open jsonl storage");
+        // Seeds a complete ids line (the minted conversation id).
+        storage.mint_id().await.expect("mint id");
+    }
+    let ids_path = dir.path().join("ids.jsonl");
+    // A complete line plus a newline-less fragment (a writer caught mid-line).
+    let mut bytes = std::fs::read(&ids_path).expect("read ids journal");
+    assert!(!bytes.is_empty(), "the first open minted an id");
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(b"99");
+    std::fs::write(&ids_path, &bytes).expect("write torn ids journal");
+    let torn_len = std::fs::metadata(&ids_path).expect("stat").len();
+
+    // Reopen scans the journal: same bytes on disk afterwards.
+    let storage = pir::durable::storage::jsonl::JsonlStorage::open(dir.path())
+        .await
+        .expect("reopen jsonl storage");
+    let after = std::fs::metadata(&ids_path)
+        .expect("stat after reopen")
+        .len();
+    assert_eq!(
+        after, torn_len,
+        "a read-only reopen must not rewrite the ids journal"
+    );
+
+    // The torn fragment still seeded nothing (it is not a complete line), so
+    // the next minted id stays above every COMPLETE line.
+    let next = storage.mint_id().await.expect("mint id");
+    assert_ne!(next, 99, "a torn line never seeds the watermark");
+}

@@ -316,8 +316,18 @@ struct LogLineReader {
 }
 
 impl LogLineReader {
-    async fn open(path: &Path, name: &str) -> Result<Self, StorageError> {
-        truncate_torn_tail(path, name).await?;
+    /// Open the log for a read.
+    ///
+    /// `repair_tail` truncates a torn trailing line before reading. Pass
+    /// `false` for a READ-ONLY scan: truncating is a write, and a reader that
+    /// mutates the file can cut bytes a concurrent writer has already written
+    /// but not yet newline-terminated, and makes a pure ids scan an
+    /// unexpected write. [`Self::next_line`] already ignores a newline-less
+    /// tail, so a read-only open returns the same lines either way.
+    async fn open(path: &Path, name: &str, repair_tail: bool) -> Result<Self, StorageError> {
+        if repair_tail {
+            truncate_torn_tail(path, name).await?;
+        }
         let reader = match tokio::fs::File::open(path).await {
             Ok(file) => Some(BufReader::new(file)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -542,7 +552,7 @@ impl JsonlStorage {
         // The newest sidecar record a live task may need. Older live-task
         // records are superseded snapshots that compaction is free to drop.
         let mut latest_task_markers: HashMap<TaskId, (Seq, i64)> = HashMap::new();
-        let mut main_lines = LogLineReader::open(&self.main_path, MAIN_FILE).await?;
+        let mut main_lines = LogLineReader::open(&self.main_path, MAIN_FILE, true).await?;
         while let Some(line) = main_lines.next_line().await? {
             let source = LineDescription {
                 file: MAIN_FILE,
@@ -637,7 +647,10 @@ impl JsonlStorage {
         let mut record_by_key: HashMap<String, Arc<SidecarRecord>> = HashMap::new();
         for file in &names {
             let path = self.directory.join(file);
-            let mut lines = LogLineReader::open(&path, file).await?;
+            // Read-only replay: a torn tail in a sidecar is ignored by the reader,
+            // so the scan must not truncate a file another process may be
+            // appending to.
+            let mut lines = LogLineReader::open(&path, file, false).await?;
             let mut records = Vec::new();
             let mut previous: Option<(Seq, i64)> = None;
             while let Some(line) = lines.next_line().await? {
@@ -730,7 +743,7 @@ impl JsonlStorage {
         // into the `StorageWrite`; sidecar records likewise leave their `Arc`
         // by value. Nothing on this path deep-clones a record.
         let mut confirmed: HashSet<String> = HashSet::new();
-        let mut main_lines = LogLineReader::open(&self.main_path, MAIN_FILE).await?;
+        let mut main_lines = LogLineReader::open(&self.main_path, MAIN_FILE, true).await?;
         while let Some(line) = main_lines.next_line().await? {
             let source = LineDescription {
                 file: MAIN_FILE,
@@ -1007,13 +1020,11 @@ impl JsonlStorage {
         }
         reclaim_recovered_sidecars(&self.directory, self.fsync, &reclamations).await;
 
-        // Minted IDs are not part of any commit record; the journal restores
-        // the watermark so a reopen never hands the same ID out twice. A torn
-        // trailing line is dropped by the reader (the caller never observed
-        // that ID, so skipping it is safe); an unparseable complete line is
-        // ignored for the same reason — the journal is advisory.
+        // Read-only: the ids journal is advisory, and truncating it here would
+        // be a write during a scan the caller expects to be pure (the reader
+        // already ignores a newline-less tail).
         let mut highest_minted = 0i64;
-        let mut ids = LogLineReader::open(&self.directory.join(IDS_FILE), IDS_FILE).await?;
+        let mut ids = LogLineReader::open(&self.directory.join(IDS_FILE), IDS_FILE, false).await?;
         while let Some(line) = ids.next_line().await? {
             if let Ok(id) = line.text.trim().parse::<i64>() {
                 highest_minted = highest_minted.max(id);
