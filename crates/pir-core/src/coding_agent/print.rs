@@ -906,6 +906,10 @@ pub async fn transform_print_input(
 #[derive(Debug, Default)]
 pub struct PrintBeforeAgentStartOutcome {
     pub system_prompt: Option<String>,
+    /// The structured sections behind [`Self::system_prompt`] when a handler
+    /// mutated `systemPromptOptions` (PIR-BIN-119). The host records these as
+    /// the run's system declaration, so a resume replays what the model saw.
+    pub system_prompt_sections: Option<crate::system_prompt::SystemPromptSections>,
     pub injected_messages: Vec<String>,
 }
 
@@ -967,6 +971,7 @@ pub async fn dispatch_print_before_agent_start_with_rules(
     .await;
     PrintBeforeAgentStartOutcome {
         system_prompt: outcome.system_prompt,
+        system_prompt_sections: outcome.system_prompt_sections,
         injected_messages: outcome.injected_messages,
     }
 }
@@ -5018,6 +5023,7 @@ pub async fn run_print_with_environment(
             // are user messages appended after the starting prompt, the print
             // projection of AgentSession's steering enqueue.
             let mut handler_prompt: Option<String> = None;
+            let mut handler_sections: Option<crate::system_prompt::SystemPromptSections> = None;
             if let Some(host) = plugins.as_deref() {
                 let before = dispatch_print_before_agent_start_with_rules(
                     Some(host),
@@ -5029,6 +5035,7 @@ pub async fn run_print_with_environment(
                 )
                 .await;
                 handler_prompt = before.system_prompt;
+                handler_sections = before.system_prompt_sections;
                 for text in before.injected_messages {
                     before_agent_injected.push(Message::User(UserMessage {
                         role: UserRole::User,
@@ -5056,7 +5063,14 @@ pub async fn run_print_with_environment(
                 .unwrap_or_default();
             let rebuilt_prompt =
                 prompt_cache.sync(&registry, &active, current.as_deref(), &plugin_hidden);
-            let prompt_sections = prompt_cache.sections().cloned().unwrap_or_default();
+            // PIR-BIN-119: a handler that mutated `systemPromptOptions` produced
+            // its own structured sections; record THOSE as the run's
+            // declaration. Only a run whose prompt is still the cache's render
+            // uses the cache's sections.
+            let prompt_sections = match &handler_sections {
+                Some(sections) => sections.clone(),
+                None => prompt_cache.sections().cloned().unwrap_or_default(),
+            };
             (
                 print_request_definitions(
                     &registry,

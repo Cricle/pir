@@ -5539,3 +5539,113 @@ fn before_agent_start_section_mutation_keeps_the_lane_surface() {
         "the handler's `memory_brief` section must reach the prompt: {prompt}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-119: a handler that mutates `systemPromptOptions` must have its
+// RENDERED sections recorded as the run's system declaration — otherwise a
+// resume replays the pre-dispatch snapshot and silently drops the handler's
+// section (a `memory_brief`, in the default `memory` builtin's shape).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn before_agent_start_section_mutation_is_recorded_in_the_declaration() {
+    let (port, _captured) = spawn_capturing_mock();
+    let temp = TempDir::new("lane-options-sections");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections = {
+      ...(event.systemPromptOptions.sections || {}),
+      memory_brief: "BRIEF-MARKER",
+    };
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--session-id",
+            "sections-declaration",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The `message_start(system)` frame carries the run's declared sections.
+    let mut frame_sections: Option<serde_json::Value> = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if event["type"] == "message_start" && event["message"]["role"] == "system" {
+            frame_sections = Some(event["message"]["sections"].clone());
+            break;
+        }
+    }
+    let frame_sections = frame_sections.expect("the run announces its system declaration");
+    assert!(
+        frame_sections
+            .get("memory_brief")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("BRIEF-MARKER")),
+        "the announced declaration must record the handler's section: {frame_sections}"
+    );
+
+    // The persisted row replays the same shape.
+    let sessions = temp.0.join("agent").join("sessions");
+    let mut persisted: Option<serde_json::Value> = None;
+    let mut stack = vec![sessions];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                let content = std::fs::read_to_string(&path).expect("read session");
+                for line in content.lines() {
+                    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    if entry["type"] == "message" && entry["message"]["role"] == "system" {
+                        persisted = Some(entry["message"]["sections"].clone());
+                    }
+                }
+            }
+        }
+    }
+    let persisted = persisted.expect("the run persists its system declaration");
+    assert!(
+        persisted
+            .get("memory_brief")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("BRIEF-MARKER")),
+        "the persisted declaration must record the handler's section: {persisted}"
+    );
+}

@@ -64,6 +64,14 @@ pub struct BeforeAgentStartDispatch<'a> {
 pub struct BeforeAgentStartOutcome {
     /// A handler-replaced or options-rendered system prompt for this run.
     pub system_prompt: Option<String>,
+    /// The structured sections behind [`Self::system_prompt`] when the prompt
+    /// came from a handler-mutated `systemPromptOptions` (PIR-BIN-119). The
+    /// host records THIS shape as the run's system declaration so a later
+    /// resume replays what the model actually saw, not the pre-dispatch
+    /// snapshot. `None` when no handler changed the options (the host keeps
+    /// its own cached sections) or when a handler returned opaque forced text
+    /// (upstream records no sections for a forced prompt).
+    pub system_prompt_sections: Option<crate::system_prompt::SystemPromptSections>,
     /// Custom messages handlers injected ahead of the turn. The caller
     /// delivers them through its own queue/preamble (AgentSession enqueues
     /// steering; print appends them to the starting context).
@@ -133,6 +141,7 @@ pub async fn dispatch_before_agent_start_with_rules(
         .get("systemPrompt")
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
+    let mut system_prompt_sections: Option<crate::system_prompt::SystemPromptSections> = None;
     // The mutable options object is shared across handlers and rides the
     // payload home (in-place edits and full replacements alike). When it
     // changed, this run renders its prompt from the final object with the
@@ -170,9 +179,16 @@ pub async fn dispatch_before_agent_start_with_rules(
                     JsonValue::Array(hidden.into_iter().map(JsonValue::String).collect()),
                 );
             }
-            let rendered =
-                SystemPromptOptions::from_json(&options).render_with_rules(package_dir, self_check);
-            system_prompt = Some(rendered);
+            let parsed = SystemPromptOptions::from_json(&options);
+            // PIR-BIN-119: record the sections this render produces, so the
+            // host's system declaration stores the prompt the model actually
+            // sees (a `memory_brief` section added by a handler included),
+            // not the pre-dispatch cache snapshot. A forced prompt is opaque
+            // and records no sections, like upstream `buildSystemPromptState`.
+            if parsed.forced_prompt().is_none() {
+                system_prompt_sections = Some(parsed.sections_with_rules(package_dir, self_check));
+            }
+            system_prompt = Some(parsed.render_with_rules(package_dir, self_check));
         }
     }
     // Handlers may inject custom messages ahead of the turn. Upstream
@@ -193,6 +209,7 @@ pub async fn dispatch_before_agent_start_with_rules(
     }
     BeforeAgentStartOutcome {
         system_prompt,
+        system_prompt_sections,
         injected_messages,
     }
 }
@@ -1312,9 +1329,10 @@ impl AgentSession {
         &self,
         transcript: &[Message],
         definitions: &[crate::ai::types::Tool],
+        rendered_sections: Option<&crate::system_prompt::SystemPromptSections>,
     ) -> Option<agent_loop::PreambleMessage> {
         let facts = self
-            .initial_system_declaration_facts(transcript, definitions)
+            .initial_system_declaration_facts(transcript, definitions, rendered_sections)
             .ok()
             .flatten()?;
         let timestamp = crate::ai::util::now_ms();
@@ -1345,8 +1363,13 @@ impl AgentSession {
         &self,
         transcript: &[Message],
         definitions: &[crate::ai::types::Tool],
+        rendered_sections: Option<&crate::system_prompt::SystemPromptSections>,
     ) -> crate::Result<Option<InitialSystemDeclaration>> {
-        let Some(sections) = self.prompt_sections_snapshot() else {
+        let sections = match rendered_sections {
+            Some(sections) => Some(sections.clone()),
+            None => self.prompt_sections_snapshot(),
+        };
+        let Some(sections) = sections else {
             return Ok(None);
         };
         let mut previous = crate::system_prompt::SystemPromptSections::default();
@@ -1955,6 +1978,13 @@ impl AgentSession {
         // run carries `prompt`/`images`, a custom run carries the starting
         // `message` and no `prompt`.
         let mut run_system_prompt = self.system_prompt_snapshot();
+        // PIR-BIN-119: when a handler mutated `systemPromptOptions`, the
+        // dispatch rendered the prompt and returns its structured sections;
+        // the run's declaration records THOSE, so the transcript replays what
+        // the model saw (a `memory_brief` section included) rather than the
+        // pre-dispatch cache snapshot.
+        let mut run_system_prompt_sections: Option<crate::system_prompt::SystemPromptSections> =
+            None;
         // A `before_agent_start` handler may replace the prompt for this run;
         // that decision is fixed, so the per-iteration refresh below must not
         // overwrite it (D6).
@@ -2008,6 +2038,7 @@ impl AgentSession {
                         != crate::config::settings::PerformanceProfile::Efficient,
                 )
                 .await;
+                run_system_prompt_sections = before.system_prompt_sections;
                 if let Some(prompt) = before.system_prompt {
                     run_system_prompt = Some(prompt);
                     run_system_prompt_overridden = true;
@@ -2333,7 +2364,11 @@ impl AgentSession {
             // that; the loop's own per-request `declareToolChanges` then finds
             // the transcript already declares this set and stays silent.
             if let Some(mut declaration) = self
-                .prepare_initial_system_declaration(&messages, &loadout.definitions)
+                .prepare_initial_system_declaration(
+                    &messages,
+                    &loadout.definitions,
+                    run_system_prompt_sections.as_ref(),
+                )
                 .await
             {
                 // The preamble sink (not the produced-message sink): a
