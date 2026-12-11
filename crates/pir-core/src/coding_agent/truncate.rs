@@ -90,6 +90,11 @@ pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
     }
 }
 
+/// Whitespace-only line (upstream `isBlankLine`: `line.trim().length === 0`).
+fn is_blank_line(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
 /// Keep the LAST max_lines lines within max_bytes (shell output: errors and
 /// final results live at the end). May return a partial first retained line
 /// when that line alone exceeds the byte limit.
@@ -126,16 +131,24 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
         let line_bytes = line.len() + if kept.is_empty() { 0 } else { 1 };
         if used + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            if kept.is_empty() {
-                // Edge case: keep the end of the oversized line — the longest
-                // char-boundary suffix within `take` bytes (upstream
-                // `truncateStringToBytesFromEnd`; empty when the trailing
-                // character alone exceeds `take`).
-                let take = max_bytes.saturating_sub(used);
+            // Edge case (upstream truncate.ts:201-218): the line does not fit,
+            // but when only BLANK lines were retained after it, dropping it
+            // would leave the output as nothing but whitespace. Keep the end
+            // of the oversized line instead. `remaining` accounts for the
+            // newline this line would add when something precedes it.
+            let remaining = max_bytes.saturating_sub(used + if kept.is_empty() { 0 } else { 1 });
+            if kept.is_empty()
+                || (!is_blank_line(line)
+                    && kept.iter().all(|kept| is_blank_line(kept))
+                    && remaining > 0)
+            {
+                // Longest char-boundary suffix within `remaining` bytes
+                // (upstream `truncateStringToBytesFromEnd`; empty when the
+                // trailing character alone exceeds it).
                 let start = line
                     .char_indices()
                     .map(|(i, _)| i)
-                    .find(|i| line.len() - *i <= take)
+                    .find(|i| line.len() - *i <= remaining)
                     .unwrap_or(line.len());
                 kept.push(&line[start..]);
                 last_line_partial = true;

@@ -99,18 +99,16 @@ fn find_sync(request: FindRequest<'_>) -> Result<(Vec<(PathBuf, bool)>, bool), S
     // fd's glob matching, via the ignore crate's gitignore-glob overrides
     // (maintained inside ripgrep's workspace): a pattern without a separator
     // matches the file name at any depth; a pattern WITH a separator is
-    // matched against the full path with an implicit `**/` prefix, so
-    // `src/**/*.spec.ts` also matches `nested/src/**/*.spec.ts` (upstream
-    // find.ts:204-213).
-    let effective_pattern =
-        if pattern.contains('/') && !pattern.starts_with('/') && !pattern.starts_with("**/") {
-            format!("**/{pattern}")
-        } else {
-            pattern.to_owned()
-        };
+    // matched against the path relative to the search root, so `src/*.ts`
+    // finds `src/a.ts` but not `pkg/src/b.ts` — the same anchoring grep's
+    // glob uses (upstream find.ts:204-218: a relative path pattern is
+    // anchored at the search path; `**/src/*.ts` is how a caller opts into
+    // any depth). Adding an implicit `**/` here matched everywhere, which is
+    // the opposite of upstream.
+    let effective_pattern = pattern;
     let mut overrides = ignore::overrides::OverrideBuilder::new(root);
     overrides
-        .add(&effective_pattern)
+        .add(effective_pattern)
         .map_err(|error| format!("Invalid glob: {error}"))?;
     let overrides = overrides
         .build()
@@ -366,6 +364,16 @@ impl AgentTool for FindTool {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // Upstream normalization (find.ts:208-213): on Windows a native
+        // pattern like `src\**\*.ts` uses `\` as a separator and is rewritten
+        // to `/`; a leading `./` is dropped because fd's relative paths never
+        // carry one, so `./src/*.ts` would otherwise match nothing.
+        let pattern = if cfg!(windows) {
+            pattern.replace('\\', "/")
+        } else {
+            pattern
+        };
+        let pattern = pattern.trim_start_matches("./").to_string();
         let path = args
             .get("path")
             .and_then(|v| v.as_str())

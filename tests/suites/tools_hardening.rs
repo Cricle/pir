@@ -654,6 +654,72 @@ async fn find_uses_fd_and_reports_relative_paths() {
     tokio::fs::remove_dir_all(&root).await.expect("remove root");
 }
 
+/// A relative path pattern is anchored at the search path (upstream
+/// find.ts:214-218): `src/*.rs` finds `src/a.rs` but not `pkg/src/b.rs`.
+/// An implicit `**/` prefix used to match every depth, which upstream does
+/// not do; `**/src/*.rs` is the explicit opt-in.
+#[tokio::test]
+async fn find_anchors_relative_path_patterns_at_the_search_path() {
+    let root = temp_workspace();
+    tokio::fs::create_dir_all(root.join("src"))
+        .await
+        .expect("create src");
+    tokio::fs::create_dir_all(root.join("pkg").join("src"))
+        .await
+        .expect("create nested src");
+    tokio::fs::write(root.join("src").join("a.rs"), "x")
+        .await
+        .expect("write fixture");
+    tokio::fs::write(root.join("pkg").join("src").join("b.rs"), "x")
+        .await
+        .expect("write fixture");
+    let context = ToolContext::new(&root);
+    let mut registry = ToolRegistry::new();
+    register_core_tools(&mut registry);
+
+    let (result, is_error) = run_tool_checked(
+        &registry,
+        "find",
+        serde_json::json!({"pattern": "src/*.rs", "path": "."}),
+        &context,
+    )
+    .await;
+    assert!(!is_error, "unexpected error: {result}");
+    assert!(result.contains("src/a.rs"), "root match present: {result}");
+    assert!(
+        !result.contains("pkg/src/b.rs"),
+        "a relative pattern must not match a nested copy: {result}"
+    );
+
+    // The explicit any-depth form still matches both.
+    let (result, is_error) = run_tool_checked(
+        &registry,
+        "find",
+        serde_json::json!({"pattern": "**/src/*.rs", "path": "."}),
+        &context,
+    )
+    .await;
+    assert!(!is_error, "unexpected error: {result}");
+    assert!(result.contains("src/a.rs"), "root match present: {result}");
+    assert!(
+        result.contains("pkg/src/b.rs"),
+        "`**/` opts into any depth: {result}"
+    );
+
+    // A leading `./` is dropped before matching (upstream find.ts:208-213).
+    let (result, is_error) = run_tool_checked(
+        &registry,
+        "find",
+        serde_json::json!({"pattern": "./src/*.rs", "path": "."}),
+        &context,
+    )
+    .await;
+    assert!(!is_error, "unexpected error: {result}");
+    assert!(result.contains("src/a.rs"), "`./` is dropped: {result}");
+
+    tokio::fs::remove_dir_all(&root).await.expect("remove root");
+}
+
 #[tokio::test]
 async fn ls_sorts_case_insensitive_and_suffixes_directories() {
     let root = temp_workspace();

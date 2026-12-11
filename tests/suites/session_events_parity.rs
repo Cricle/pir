@@ -1721,6 +1721,52 @@ async fn bash_execution_update_streams_chunks_with_the_command_id() {
     assert!(joined.contains("SECOND"), "joined deltas: {joined}");
 }
 
+/// Byte-at-a-time UTF-8 output must decode gap-free: reads land on arbitrary
+/// boundaries, and decoding each read independently used to turn a split
+/// character into U+FFFD on both sides. The euro sign's 3-byte form is 2
+/// mod 4 aligned inside the run, so an 8 KiB read boundary splits it.
+#[tokio::test]
+async fn bash_execution_update_joins_multibyte_characters_split_across_reads() {
+    let temp = TempDir::new("bash-utf8-split");
+    let registry = fake_registry(Arc::new(|_index, _context| {
+        assistant(vec![text("ok")], StopReason::Stop)
+    }));
+    let session = SessionManager::create(".", &temp.0).expect("create session");
+    let agent = AgentSession::new(agent_session_builder(
+        registry,
+        Some(session),
+        None,
+        Some(temp.0.clone()),
+    ));
+    let log: SessionEventLog = Arc::new(Mutex::new(Vec::new()));
+    agent.on_session_event(session_event_logger(Arc::clone(&log)));
+
+    // 4097 euro signs = 12291 bytes; the first read (8192 bytes) ends two
+    // bytes into a 3-byte character.
+    let result = agent
+        .execute_bash_with_id("printf '€%.0s' $(seq 1 4097)", false, None, None)
+        .await;
+    assert!(!result.cancelled);
+    assert!(
+        !result.output.contains('\u{FFFD}'),
+        "multibyte output must not be corrupted: {} replacement chars",
+        result.output.chars().filter(|ch| *ch == '\u{FFFD}').count()
+    );
+    assert_eq!(result.output.trim_end_matches('\n').chars().count(), 4097);
+
+    let log = log.lock().unwrap();
+    let mut joined = String::new();
+    for (kind, json) in log.iter() {
+        if kind == "bash_execution_update" {
+            joined.push_str(json["delta"].as_str().unwrap_or_default());
+        }
+    }
+    assert!(
+        !joined.contains('\u{FFFD}'),
+        "streamed deltas must not contain replacement chars"
+    );
+}
+
 #[tokio::test]
 async fn bash_execution_update_without_id_omits_the_field() {
     let temp = TempDir::new("bash-stream-no-id");

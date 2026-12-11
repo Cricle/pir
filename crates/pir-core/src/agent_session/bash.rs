@@ -682,6 +682,14 @@ pub(crate) async fn run_shell_command(
         let mut stderr = child.stderr.take();
         let mut stdout_buf = [0u8; 8192];
         let mut stderr_buf = [0u8; 8192];
+        // Incremental UTF-8 decoders: an 8 KiB read can split a multibyte
+        // character, and decoding each read independently would turn both
+        // halves into U+FFFD (upstream streams through a `TextDecoder`, which
+        // holds the incomplete sequence until the next chunk). The `last`
+        // flush below emits any holdback; `StreamDecoder` drops a leading BOM
+        // exactly like `TextDecoder`.
+        let mut stdout_decoder = crate::env_daemon::decode::StreamDecoder::new();
+        let mut stderr_decoder = crate::env_daemon::decode::StreamDecoder::new();
         let mut stdout_done = false;
         let mut stderr_done = stderr.is_none();
         let mut cancelled = false;
@@ -701,25 +709,47 @@ pub(crate) async fn run_shell_command(
             tokio::select! {
                 read = read_into(&mut stdout, &mut stdout_buf), if !stdout_done => {
                     match read {
-                        Ok(0) | Err(_) => stdout_done = true,
-                        Ok(count) => {
-                            let chunk = String::from_utf8_lossy(&stdout_buf[..count]);
-                            if let Some(on_chunk) = on_chunk {
-                                on_chunk(&chunk);
+                        Ok(0) | Err(_) => {
+                            stdout_done = true;
+                            let tail = stdout_decoder.decode(&[], true);
+                            if !tail.is_empty() {
+                                if let Some(on_chunk) = on_chunk {
+                                    on_chunk(&tail);
+                                }
+                                capture.append(tail.as_bytes());
                             }
-                            capture.append(chunk.as_bytes());
+                        }
+                        Ok(count) => {
+                            let chunk = stdout_decoder.decode(&stdout_buf[..count], false);
+                            if !chunk.is_empty() {
+                                if let Some(on_chunk) = on_chunk {
+                                    on_chunk(&chunk);
+                                }
+                                capture.append(chunk.as_bytes());
+                            }
                         }
                     }
                 }
                 read = read_into_optional(stderr.as_mut(), &mut stderr_buf), if !stderr_done => {
                     match read {
-                        Ok(0) | Err(_) => stderr_done = true,
-                        Ok(count) => {
-                            let chunk = String::from_utf8_lossy(&stderr_buf[..count]);
-                            if let Some(on_chunk) = on_chunk {
-                                on_chunk(&chunk);
+                        Ok(0) | Err(_) => {
+                            stderr_done = true;
+                            let tail = stderr_decoder.decode(&[], true);
+                            if !tail.is_empty() {
+                                if let Some(on_chunk) = on_chunk {
+                                    on_chunk(&tail);
+                                }
+                                capture.append(tail.as_bytes());
                             }
-                            capture.append(chunk.as_bytes());
+                        }
+                        Ok(count) => {
+                            let chunk = stderr_decoder.decode(&stderr_buf[..count], false);
+                            if !chunk.is_empty() {
+                                if let Some(on_chunk) = on_chunk {
+                                    on_chunk(&chunk);
+                                }
+                                capture.append(chunk.as_bytes());
+                            }
                         }
                     }
                 }

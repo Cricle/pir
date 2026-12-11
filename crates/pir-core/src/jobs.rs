@@ -623,13 +623,16 @@ impl JobStore {
 
     /// Wait for a terminal state, polling the persisted record.
     pub fn wait(&self, id: &str, timeout: Duration) -> Option<JobMeta> {
-        let deadline = std::time::Instant::now() + timeout;
+        // A caller-supplied timeout can exceed `Instant`'s range (`pir jobs
+        // wait --timeout u64::MAX`), and `Instant + Duration` panics on
+        // overflow. No deadline means "wait as long as the job runs".
+        let deadline = std::time::Instant::now().checked_add(timeout);
         loop {
             let meta = self.status(id)?;
             if meta.status.is_terminal() {
                 return Some(meta);
             }
-            if std::time::Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return Some(meta);
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -896,7 +899,8 @@ fn validate_recorded_pid(pid: Option<u32>, role: &str) -> Result<(), String> {
 
 #[cfg(unix)]
 fn wait_for_processes_exit(meta: &JobMeta, descendants: &[u32], timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
+    // No deadline on an overflowing timeout: wait until the processes exit.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     loop {
         let alive = recorded_process_is_alive(meta.supervisor_pid, meta.supervisor_start_token)
             || recorded_process_is_alive(meta.pid, meta.child_start_token)
@@ -904,7 +908,7 @@ fn wait_for_processes_exit(meta: &JobMeta, descendants: &[u32], timeout: Duratio
         if !alive {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1151,15 +1155,41 @@ fn job_processes_gone(meta: &JobMeta) -> bool {
 
 #[cfg(windows)]
 fn wait_for_job_processes_exit(meta: &JobMeta, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
+    // No deadline on an overflowing timeout: wait until the processes exit.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     loop {
         if job_processes_gone(meta) {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Persist a job record and report a failure on stderr.
+///
+/// The supervisor's own state transitions used to discard the result
+/// (`let _ = write_meta(..)`): a failed write left `meta.json` at an old
+/// status while `pir jobs status` kept reporting it, so a script could see a
+/// running job forever. The child's exit code must not be masked by a
+/// bookkeeping failure, hence the return value is discarded here but the
+/// failure is never silent.
+///
+/// Only the `__jobs-supervise` entry path (the `pir` binary) calls this; the
+/// library build keeps it for that caller, which links against this crate.
+#[allow(dead_code)]
+fn report_meta_write(dir: &Path, meta: &JobMeta) -> bool {
+    match write_meta(dir, meta) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "__jobs-supervise: cannot persist job meta in {}: {error}",
+                dir.display()
+            );
+            false
+        }
     }
 }
 
@@ -1351,7 +1381,7 @@ pub fn run_supervisor(args: &[String]) -> i32 {
     meta.supervisor_pid = Some(supervisor_pid);
     meta.supervisor_start_token = process_start_token(supervisor_pid);
     meta.started_at_ms = Some(now_ms());
-    let _ = write_meta(&dir, &meta);
+    report_meta_write(&dir, &meta);
 
     let log_path = dir.join("output.log");
     let log = match std::fs::OpenOptions::new()
@@ -1390,7 +1420,7 @@ pub fn run_supervisor(args: &[String]) -> i32 {
     };
     meta.pid = Some(child.id());
     meta.child_start_token = process_start_token(child.id());
-    let _ = write_meta(&dir, &meta);
+    report_meta_write(&dir, &meta);
 
     let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
@@ -1423,7 +1453,13 @@ pub fn run_supervisor(args: &[String]) -> i32 {
             meta.error = Some(format!("wait failed: {error}"));
         }
     }
-    let _ = write_meta(&dir, &meta);
+    // The terminal record is the one write a reader truly depends on: without
+    // it `pir jobs status` reports Running forever. Retry once before giving
+    // up on a transient sharing violation, and report the failure when both
+    // attempts lose.
+    if !report_meta_write(&dir, &meta) {
+        report_meta_write(&dir, &meta);
+    }
     0
 }
 
@@ -1431,7 +1467,9 @@ fn finish_spawn_error(dir: &Path, meta: &mut JobMeta, error: String) -> i32 {
     meta.status = JobStatus::Failed;
     meta.error = Some(error);
     meta.ended_at_ms = Some(now_ms());
-    let _ = write_meta(dir, meta);
+    if !report_meta_write(dir, meta) {
+        report_meta_write(dir, meta);
+    }
     1
 }
 

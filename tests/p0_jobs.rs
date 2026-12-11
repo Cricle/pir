@@ -1122,3 +1122,26 @@ fn cli_wait_exits_nonzero_when_the_deadline_expires_on_a_running_job() {
     let _ = store.kill(&meta.id);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A caller-supplied timeout beyond `Instant`'s range must not panic.
+/// `pir jobs wait --timeout u64::MAX` (a bare `u64` CLI argument) used to
+/// overflow `Instant::now() + timeout`; the wait now treats an unrepresentable
+/// deadline as "no deadline" and only a terminal record ends it.
+#[test]
+fn wait_tolerates_an_unrepresentable_timeout() {
+    let root = temp_root("wait-overflow");
+    let store = job_store(&root);
+    let meta = store
+        .spawn(&shell_spec("echo overflow-probe"))
+        .expect("spawn job");
+
+    // The extreme value the CLI can pass straight through.
+    let done = store
+        .wait(&meta.id, Duration::from_secs(u64::MAX))
+        .expect("wait must not panic on an overflowing deadline");
+    assert!(
+        done.status.is_terminal(),
+        "the command finishes long before any deadline: {:?}",
+        done.status
+    );
+}
