@@ -741,50 +741,16 @@ fn format_tokens(tokens: u64) -> String {
 }
 
 fn clip(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let mut clipped: String = text.chars().take(width.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
+    // Display width, not char count: a CJK agent/task label is twice as wide
+    // as it is long, and the char-count clip overflowed the overlay row into
+    // the frame's hard width cut.
+    pir_builtin_mode::panel::clip(text, width)
 }
 
 fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let mut current = String::new();
-        for word in raw.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.chars().count() + 1 + word.chars().count() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current);
-                current = word.to_owned();
-            }
-            if lines.len() >= max_lines {
-                break;
-            }
-        }
-        if !current.is_empty() && lines.len() < max_lines {
-            lines.push(current);
-        }
-        if lines.len() >= max_lines {
-            break;
-        }
-    }
-    if lines.len() == max_lines && text.chars().count() > width * max_lines {
-        if let Some(last) = lines.last_mut() {
-            *last = clip(last, width.saturating_sub(1));
-            last.push('…');
-        }
-    }
-    lines
+    // Display-width wrap with hard-splitting of over-wide tokens (CJK task
+    // text has no spaces); the row cap appends `…` when it truncates.
+    pir_builtin_mode::panel::wrap_display(text, width, max_lines)
 }
 
 struct SubagentWidget {

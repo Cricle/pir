@@ -3538,3 +3538,35 @@ fn subagent_overlay_abort_clamps_beyond_the_end() {
     );
     assert!(!first.signal.is_aborted(), "#1 stays retired");
 }
+
+/// E3 — the subagent overlay measures rows in display columns. A CJK agent
+/// label/task wrapped by char count overflowed the pane and was hard-cut by
+/// the frame; rows must now fit the width and clipped rows end with `…`.
+#[test]
+fn subagent_overlay_clips_cjk_rows_by_display_width() {
+    use pir::tui::ansi::visible_width;
+
+    let activity = Arc::new(SubagentActivity::new());
+    activity.begin(
+        "审查者",
+        "检查打印模式的会话恢复边界并报告所有发现的问题点".repeat(3),
+        "single",
+        None,
+    );
+    let overlay = overlay_component_for_tests(activity, Arc::new(|_| {}));
+    let context = FactoryRenderContext {
+        width: 36,
+        theme: None,
+        footer_data: None,
+        request_render: None,
+    };
+    overlay.handle_input("\r");
+    let lines = overlay.render(&context);
+    for line in &lines {
+        assert!(
+            visible_width(line) <= 36,
+            "a row overflows the pane: width {} in {line:?}",
+            visible_width(line)
+        );
+    }
+}

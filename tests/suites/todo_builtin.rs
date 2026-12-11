@@ -2253,3 +2253,54 @@ fn todo_overlay_stale_selection_never_deletes_the_first_task() {
         .iter()
         .any(|task| task.subject == "one" && task.status == TaskStatus::Deleted));
 }
+
+/// E3 — the overlay must measure rows in DISPLAY columns, not char count.
+///
+/// A CJK subject is two columns per char: the old char-count clip produced
+/// lines up to twice the pane width, which the frame then hard-cut (content
+/// lost, no ellipsis). Every rendered row now fits the width budget and a
+/// clipped row ends with `…`.
+#[test]
+fn todo_overlay_clips_cjk_rows_by_display_width() {
+    use pir::tui::ansi::visible_width;
+
+    let store = Arc::new(TodoStore::new());
+    store.set_active_session("s");
+    let mut state = TodoState::empty();
+    apply_mutation(
+        &mut state,
+        TaskAction::Create,
+        &TodoParams {
+            subject: Some("修复打印模式的会话恢复边界".repeat(4)),
+            description: Some("详细说明".repeat(20)),
+            ..TodoParams::default()
+        },
+    );
+    store.replace_state("s", state);
+
+    let overlay = todo_overlay_component_for_tests(store, Arc::new(|_| {}));
+    let context = FactoryRenderContext {
+        width: 40,
+        theme: None,
+        footer_data: None,
+        request_render: None,
+    };
+    // Expand so the description wraps too (the `wrap_line` path).
+    overlay.handle_input("\r");
+    let lines = overlay.render(&context);
+    let mut saw_ellipsis = false;
+    for line in &lines {
+        assert!(
+            visible_width(line) <= 40,
+            "a row overflows the pane: width {} in {line:?}",
+            visible_width(line)
+        );
+        if line.contains('…') {
+            saw_ellipsis = true;
+        }
+    }
+    assert!(
+        saw_ellipsis,
+        "a clipped CJK row must end with an ellipsis, not a hard cut: {lines:?}"
+    );
+}

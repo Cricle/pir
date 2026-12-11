@@ -725,44 +725,16 @@ fn todo_glyph(status: TaskStatus) -> &'static str {
 }
 
 fn clip_line(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let mut clipped: String = text.chars().take(width.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
+    // Display width, not char count: a CJK/emoji task is twice as wide as it
+    // is long, and the char-count clip let the overlay row overflow into
+    // `clamp_row_width`'s hard cut (content lost, ellipsis unpaid).
+    pir_builtin_mode::panel::clip(text, width)
 }
 
 fn wrap_line(text: &str, width: usize, max_lines: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let mut current = String::new();
-        for word in raw.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.chars().count() + 1 + word.chars().count() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current);
-                current = word.to_owned();
-            }
-            if lines.len() >= max_lines {
-                break;
-            }
-        }
-        if !current.is_empty() && lines.len() < max_lines {
-            lines.push(current);
-        }
-        if lines.len() >= max_lines {
-            break;
-        }
-    }
-    lines
+    // Display-width wrap with hard-splitting of over-wide tokens: CJK text
+    // has no spaces, so a single "word" routinely exceeds the pane.
+    pir_builtin_mode::panel::wrap_display(text, width, max_lines)
 }
 
 /// Test seam: build the interactive list without a UI service.

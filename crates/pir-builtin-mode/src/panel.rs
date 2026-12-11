@@ -245,6 +245,100 @@ impl ForemanSnapshot {
     }
 }
 
+/// Display width of a string in terminal columns (CJK/emoji are two).
+///
+/// The wrapping counterpart of [`clip`]: a word budget in `chars().count()`
+/// packed two columns per CJK char and overflowed the pane. Callers that only
+/// measure (word wrap) use this instead of re-deriving the rule.
+pub fn clip_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Word-wrap `text` to `width` display columns, at most `max_lines` rows.
+///
+/// Two rules the char-count wrappers got wrong:
+/// - a word is measured in display columns, not chars (a CJK word is twice as
+///   wide as it is long);
+/// - a single word wider than the pane is hard-split at `width` columns
+///   instead of being emitted whole. CJK text has no spaces, so a long
+///   "word" is the normal case there, and emitting it whole overflowed the
+///   pane into the frame's width cut (content dropped, no ellipsis).
+///
+/// A block that hits the line cap with text left over clips its last row and
+/// appends `…`, so a truncated block says so.
+pub fn wrap_display(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let width = width.max(8);
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    'outer: for raw in text.lines() {
+        for word in raw.split_whitespace() {
+            let mut rest = word;
+            while !rest.is_empty() {
+                let (piece, tail) = if clip_width(rest) <= width {
+                    (rest, "")
+                } else {
+                    split_at_width(rest, width)
+                };
+                let piece_width = clip_width(piece);
+                if !current.is_empty() && used + 1 + piece_width > width {
+                    if lines.len() >= max_lines {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    lines.push(std::mem::take(&mut current));
+                    used = 0;
+                }
+                if current.is_empty() {
+                    current.push_str(piece);
+                    used = piece_width;
+                } else {
+                    current.push(' ');
+                    current.push_str(piece);
+                    used += 1 + piece_width;
+                }
+                rest = tail;
+            }
+        }
+        // A source newline ends the row, as in the previous char-count wrap.
+        if !current.is_empty() {
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+    }
+    if !current.is_empty() {
+        truncated = true;
+    }
+    if truncated && lines.len() >= max_lines {
+        if let Some(last) = lines.last_mut() {
+            *last = clip(last, width.saturating_sub(1));
+            last.push('…');
+        }
+    }
+    lines
+}
+
+/// Split `text` at the largest prefix whose display width is `<= width`.
+fn split_at_width(text: &str, width: usize) -> (&str, &str) {
+    let mut used = 0usize;
+    for (index, ch) in text.char_indices() {
+        let step = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if used + step > width {
+            return (&text[..index], &text[index..]);
+        }
+        used += step;
+    }
+    (text, "")
+}
+
 /// Clip a line to `width` display columns, appending `…` when it was cut.
 ///
 /// Counts characters rather than bytes so a CJK task summary is not cut in the
