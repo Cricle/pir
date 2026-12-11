@@ -430,12 +430,15 @@ async fn typed_event_stream_order() {
         labels,
         vec![
             // Upstream run order: `agent_start` (not projected), then the
-            // first `turn_start`, then the starting user message's transcript
-            // pair (initial `message_*` events), then the assistant stream
-            // lifecycle, its terminal `message_done`, the low-level
-            // `agent_end`, and the session's terminal `agent_settled` (H6 SDK
-            // projection).
+            // first `turn_start`, then the run's initial messages' transcript
+            // pairs — the leading system declaration first, then the starting
+            // user message (upstream `initialMessages = declareToolChanges
+            // (context, prompts)`) — then the assistant stream lifecycle, its
+            // terminal `message_done`, the low-level `agent_end`, and the
+            // session's terminal `agent_settled` (H6 SDK projection).
             "turn_start",
+            "transcript_message_start",
+            "transcript_message_end",
             "transcript_message_start",
             "transcript_message_end",
             "message_start",

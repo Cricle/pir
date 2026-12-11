@@ -1669,13 +1669,13 @@ async fn sdk_event_payloads_carry_args_result_and_outcome() {
     assert_eq!(outcome.message_text().as_deref(), Some("done"));
     assert_eq!(outcome.tool_result_texts(), vec!["hi".to_owned()]);
 
-    // Upstream `agent_end.messages`: the run's own transcript slice in append
-    // order. `message` alone is the terminal assistant message, so without
-    // this field the intermediate tool-calling assistant message would be
-    // unreachable from the outcome. The builder declares one tool (a
-    // `declareToolChanges` system message precedes the assistant messages), so
-    // the slice is [system declaration, assistant(toolCall), toolResult,
-    // assistant(final)].
+    // Upstream `agent_end.messages`: the run's PRODUCED transcript slice in
+    // append order. `message` alone is the terminal assistant message, so
+    // without this field the intermediate tool-calling assistant message
+    // would be unreachable from the outcome. pir keeps this list
+    // produced-only (the starting system declaration and the user prompt are
+    // the `SdkEvent::AgentEnd.messages` payload's job, PIR-BIN-047), so the
+    // slice is [assistant(toolCall), toolResult, assistant(final)].
     let roles: Vec<&'static str> = outcome
         .messages
         .iter()
@@ -1683,19 +1683,19 @@ async fn sdk_event_payloads_carry_args_result_and_outcome() {
         .collect();
     assert_eq!(
         roles,
-        vec!["system", "assistant", "toolResult", "assistant"],
+        vec!["assistant", "toolResult", "assistant"],
         "unexpected outcome message slice: {:?}",
         outcome.messages
     );
-    let Message::Assistant(first) = &outcome.messages[1] else {
-        panic!("second outcome message must be the tool-calling assistant message");
+    let Message::Assistant(first) = &outcome.messages[0] else {
+        panic!("first outcome message must be the tool-calling assistant message");
     };
     assert!(matches!(
         first.content.first(),
         Some(ContentBlock::ToolCall(call))
             if call.id == "call-1" && call.name == "echo"
     ));
-    let Message::Assistant(last) = &outcome.messages[3] else {
+    let Message::Assistant(last) = &outcome.messages[2] else {
         panic!("last outcome message must be the terminal assistant message");
     };
     assert_eq!(

@@ -1059,8 +1059,14 @@ async fn prompt_records_the_live_thinking_level_on_the_current_branch() {
         recorded_index + 1,
         "the live level is recorded BEFORE the prompt's user message"
     );
+    // The prompt's own rows follow: the leading system declaration (upstream
+    // `_prepareRun` unshifts it ahead of the prompts), then the user message.
     assert!(matches!(
         entries.get(live_change_index + 1),
+        Some(FileEntry::Message(MessageEntry { message, .. })) if message.role() == "system"
+    ));
+    assert!(matches!(
+        entries.get(live_change_index + 2),
         Some(FileEntry::Message(MessageEntry { message, .. })) if message.role() == "user"
     ));
 
