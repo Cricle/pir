@@ -5064,3 +5064,112 @@ fn print_json_stream_carries_session_start_entry_appends() {
         "the session_start appendEntry frame must reach stdout: {stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-115: a resumed print run announces its system declaration BEFORE
+// the user message and records changed sections (`--append-system-prompt`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn print_resume_announces_the_system_declaration_first() {
+    let port = spawn_closed_pipe_mock();
+    let temp = TempDir::new("resume-declaration-order");
+    write_closed_pipe_agent(&temp, port);
+    let sid = "5b7c9e11-2d34-4c56-8f90-abcdef012345";
+
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "print",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--session-id",
+            sid,
+        ];
+        args.extend_from_slice(extra);
+        args.push("hello");
+        run_print_subcommand(&temp, &args)
+    };
+    let first = run(&[]);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = run(&["--append-system-prompt", "EXTRA RULE"]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // Per-run `message_start` roles: the declaration precedes the prompt.
+    let roles = |output: &std::process::Output| -> Vec<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .filter(|event| event["type"] == "message_start")
+            .filter_map(|event| event["message"]["role"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        roles(&second),
+        vec!["system", "user", "assistant"],
+        "run 2 must announce the declaration before the prompt: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+
+    // The resumed row carries the addendum patch, and the file order is
+    // system → user → assistant → system → user → assistant.
+    let sessions = temp.0.join("agent").join("sessions");
+    let mut path = None;
+    let mut stack = vec![sessions];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|ext| ext == "jsonl") {
+                path = Some(p);
+            }
+        }
+    }
+    let path = path.expect("session file");
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .expect("read session")
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let messages: Vec<(String, serde_json::Value)> = rows
+        .iter()
+        .filter(|row| row["type"] == "message")
+        .map(|row| {
+            let message = &row["message"];
+            (
+                message["role"].as_str().unwrap_or_default().to_owned(),
+                message["sections"].clone(),
+            )
+        })
+        .collect();
+    let roles: Vec<&str> = messages.iter().map(|(role, _)| role.as_str()).collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "system", "user", "assistant"],
+        "the second run's declaration must be appended before its user message: {rows:?}"
+    );
+    let addendum = &messages[3].1;
+    assert!(
+        addendum["addendum"]
+            .as_str()
+            .is_some_and(|text| text.contains("EXTRA RULE")),
+        "the resumed declaration records the append-system-prompt patch: {rows:?}"
+    );
+}

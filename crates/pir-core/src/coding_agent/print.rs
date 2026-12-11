@@ -2226,50 +2226,160 @@ pub fn restore_recorded_active_tools(
     }
 }
 
-/// Seed a NEW transcript with pi's initial system declaration row.
+/// Build the run's leading system declaration row for `print`.
 ///
-/// Upstream stores the initial system message when the transcript does not
-/// start with one (`agent.ts:86`) and merges the tool declaration into it
-/// (`declareToolChanges`), so a pi session opens
-/// `model_change → thinking_level_change → system(content, sections,
-/// toolsAdded) → user …`. Print carries the prompt outside the transcript
-/// (`Context::system_prompt`) and the loop's own declaration is emitted at
-/// the first request — AFTER the host already appended the starting user
-/// message. Appending this row first reproduces pi's order, and recording
-/// the declared tool set makes the loop's `declareToolChanges` a no-op for
-/// the run, so no duplicate declaration row is written.
+/// Upstream's `_prepareRun` returns `[updateMessage, ...prompts]` when
+/// `_preparePromptAndToolLoadout` diffs a section patch against the
+/// transcript's replayed sections (`agent-session.ts:1858-1870, 2036-2083`),
+/// and `runAgentLoop` keeps that message ahead of the prompts. Print carries
+/// the prompt outside the transcript (`Context::system_prompt`) and drives the
+/// loop directly, so the host appends this row itself before the starting user
+/// message:
 ///
-/// Returns `None` (nothing appended) when the manager already records a
-/// system message, when it is paged (a paged session always has history), or
-/// when there is neither a tool loadout nor a prompt to declare. On success
-/// the appended entry's id and its in-memory twin are returned: the host
-/// emits the entry's `entry_appended` frame and announces it through the
-/// message lifecycle (the loop's own `declareToolChanges` is a no-op once the
-/// row exists, so this keeps the frames upstream emits for its initial system
-/// message).
+/// - a NEW transcript gets the full render (`sections` + `toolsAdded`), the
+///   `model_change → thinking_level_change → system → user …` open;
+/// - a RESUMED transcript gets only the diff against its replayed sections
+///   (a `--append-system-prompt`/`--system-prompt`/MCP change included) and
+///   the tool delta against its recorded declarations, exactly like the
+///   AgentSession path (PIR-BIN-114);
+/// - recording the run's tool set makes the loop's `declareToolChanges` a
+///   no-op for the run, so no second declaration row appears after the user
+///   message.
+///
+/// Returns `None` when nothing changed (and for a paged session, whose skipped
+/// prefix is never re-parsed here). On success the appended entry's id and its
+/// in-memory twin are returned: the host emits the entry's `entry_appended`
+/// frame and announces it through the message lifecycle.
 pub fn print_append_initial_system_declaration(
     session: &mut crate::session_manager::SessionManager,
     tools: &[crate::ai::types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
 ) -> crate::Result<Option<(String, crate::ai::types::Message)>> {
-    if session.is_paged() || session.has_system_message() {
+    if session.is_paged() {
         return Ok(None);
     }
-    let Some((tools_added, sections_json)) = print_system_declaration_parts(tools, sections) else {
+    let (tools_added, sections_json) = print_system_declaration_delta(session, tools, sections);
+    if tools_added.is_none() && sections_json.is_none() {
         return Ok(None);
-    };
+    }
+    let tools_removed = print_system_declaration_removed_tools(session, tools);
     let timestamp = crate::ai::util::now_ms();
     let entry_id = session.append_system_declaration(
         "",
         sections_json.clone(),
         tools_added.clone(),
-        None,
+        tools_removed.clone(),
         timestamp,
     )?;
     Ok(Some((
         entry_id,
-        print_system_declaration_message(tools_added.as_ref(), sections_json.as_ref(), timestamp),
+        print_system_declaration_message(
+            tools_added.as_ref(),
+            tools_removed.as_ref(),
+            sections_json.as_ref(),
+            timestamp,
+        ),
     )))
+}
+
+/// The section patch this run adds on top of the transcript's replayed
+/// sections (`None` when every rendered section is already there) plus the
+/// tool definitions the transcript does not declare yet. Mirrors
+/// `AgentSession::initial_system_declaration_facts` (PIR-BIN-114) for the
+/// print host; the first run sees the whole render because the transcript
+/// replays to an empty section set.
+fn print_system_declaration_delta(
+    session: &crate::session_manager::SessionManager,
+    tools: &[crate::ai::types::Tool],
+    sections: &crate::system_prompt::SystemPromptSections,
+) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    let mut previous = crate::system_prompt::SystemPromptSections::default();
+    let mut recorded: Vec<crate::ai::types::Tool> = Vec::new();
+    for message in session.build_session_messages() {
+        let crate::ai::types::Message::System(system) = message else {
+            continue;
+        };
+        if let Some(patch) = &system.sections {
+            crate::system_prompt::replay_sections_patch(&mut previous, patch);
+        }
+        for reference in system.tools_removed.iter().flatten() {
+            recorded.retain(|tool| tool.name != reference.name);
+        }
+        for tool in system.tools_added.iter().flatten() {
+            match recorded
+                .iter_mut()
+                .find(|existing| existing.name == tool.name)
+            {
+                Some(existing) => *existing = tool.clone(),
+                None => recorded.push(tool.clone()),
+            }
+        }
+    }
+    let changes = crate::system_prompt::diff_sections(&previous, sections);
+    let mut patch = std::collections::BTreeMap::new();
+    for (section, text) in &changes.changed {
+        patch.insert(section.tag(), Some(text.clone()));
+    }
+    for section in &changes.removed {
+        patch.insert(section.tag(), None);
+    }
+    let sections_json = (!patch.is_empty()).then(|| {
+        serde_json::Value::Object(
+            patch
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name,
+                        value.map_or(serde_json::Value::Null, serde_json::Value::String),
+                    )
+                })
+                .collect(),
+        )
+    });
+    let tools_added: Vec<crate::ai::types::Tool> = tools
+        .iter()
+        .filter(
+            |tool| match recorded.iter().find(|existing| existing.name == tool.name) {
+                None => true,
+                Some(existing) => {
+                    existing.description != tool.description
+                        || existing.parameters != tool.parameters
+                        || existing.constrained_sampling != tool.constrained_sampling
+                }
+            },
+        )
+        .cloned()
+        .collect();
+    let tools_json =
+        (!tools_added.is_empty()).then(|| serde_json::to_value(&tools_added).unwrap_or_default());
+    (tools_json, sections_json)
+}
+
+/// Declared tools that leave the request on this run (`toolsRemoved`).
+fn print_system_declaration_removed_tools(
+    session: &crate::session_manager::SessionManager,
+    tools: &[crate::ai::types::Tool],
+) -> Option<serde_json::Value> {
+    let mut recorded: Vec<String> = Vec::new();
+    for message in session.build_session_messages() {
+        let crate::ai::types::Message::System(system) = message else {
+            continue;
+        };
+        for reference in system.tools_removed.iter().flatten() {
+            recorded.retain(|name| name != &reference.name);
+        }
+        for tool in system.tools_added.iter().flatten() {
+            if !recorded.iter().any(|name| name == &tool.name) {
+                recorded.push(tool.name.clone());
+            }
+        }
+    }
+    let removed: Vec<crate::ai::types::ToolReference> = recorded
+        .into_iter()
+        .filter(|name| !tools.iter().any(|tool| &tool.name == name))
+        .map(|name| crate::ai::types::ToolReference { name })
+        .collect();
+    (!removed.is_empty()).then(|| serde_json::to_value(&removed).unwrap_or_default())
 }
 
 /// The leading system declaration's serialized halves (`toolsAdded`,
@@ -2293,6 +2403,7 @@ fn print_system_declaration_parts(
 /// `message_start`/`message_end` pair.
 fn print_system_declaration_message(
     tools_added: Option<&serde_json::Value>,
+    tools_removed: Option<&serde_json::Value>,
     sections_json: Option<&serde_json::Value>,
     timestamp: u64,
 ) -> crate::ai::types::Message {
@@ -2313,7 +2424,7 @@ fn print_system_declaration_message(
             },
         )],
         tools_added: tools_added.and_then(|value| serde_json::from_value(value.clone()).ok()),
-        tools_removed: None,
+        tools_removed: tools_removed.and_then(|value| serde_json::from_value(value.clone()).ok()),
         sections: sections_map,
         timestamp,
     })
@@ -2332,6 +2443,7 @@ pub fn print_initial_system_declaration(
     let (tools_added, sections_json) = print_system_declaration_parts(tools, sections)?;
     Some(print_system_declaration_message(
         tools_added.as_ref(),
+        None,
         sections_json.as_ref(),
         crate::ai::util::now_ms(),
     ))
