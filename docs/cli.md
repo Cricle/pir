@@ -47,8 +47,10 @@ one that merely finished without proving the work, so a failure is never
 reported as `3`. When a run exits `3` the answer on stdout is the model's claim,
 not a verified result — hence the one-line stderr notice naming what failed.
 
-`--mode json` keeps its own convention: exit `0`, with abort and error frames
-in-band on the event stream.
+`--mode json` reports the same codes: the failure/verification verdict is the
+process status, while the event stream keeps its in-band abort and error frames
+(and the final `agent_end.terminal` answer) for consumers that read the stream
+instead of the status.
 
 ## Interactive
 

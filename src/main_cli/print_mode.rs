@@ -145,7 +145,15 @@ pub(super) async fn run_print_mode(request: PrintModeRequest<'_>) -> Result<()> 
     // foreman reviewer gate — it refuses that lane — so the floor is the only
     // gate `unverified` can come from.) The message names what failed so the
     // result is actionable rather than a bare code.
-    if outcome.unverified && !json_output {
+    //
+    // This applies in BOTH output modes (PIR-BIN-121): `docs/cli.md` documents
+    // exit `3` as the contract for `pir print --check` with no mode qualifier,
+    // and `--mode json` already reports a terminal error as exit 1 — a
+    // settled-but-unverified run is the same class of "the exit status must
+    // not claim success". The answer stays on stdout either way (in json mode
+    // it is the `agent_end.terminal` frame), so the verdict does not depend on
+    // the exit code alone.
+    if outcome.unverified {
         eprintln!(
             "pir: run finished UNVERIFIED — the declared --check was never satisfied. The output \
              above is the model's claim, not a verified result."

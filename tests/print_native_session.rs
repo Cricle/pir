@@ -448,3 +448,104 @@ fn print_continue_replays_todos_into_the_plugin_host() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PIR-BIN-121: the exit-3 contract is documented for `pir print --check`
+/// with no output-mode qualifier, and `--mode json` already reports a terminal
+/// error as exit 1. An UNVERIFIED run must report the same nonzero verdict in
+/// json mode instead of claiming success; the answer stays in-band
+/// (`agent_end.terminal`).
+#[test]
+fn print_json_reports_an_unverified_check_as_exit_3() {
+    let (port, _bodies) =
+        spawn_scripted_mock(vec![Step::Text("I have fixed the duration parser. Done.")]);
+    let dir = temp_dir("unverified-json");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--mode",
+            "json",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "an unverified json run must exit 3, not success: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("UNVERIFIED"),
+        "the failure must name the gate: {stderr}"
+    );
+    // The answer is still delivered in-band: the stream ends with the run's
+    // terminal assistant message, so a consumer can read the claim.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let has_terminal = stdout.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .is_some_and(|value| {
+                value["type"] == "agent_end"
+                    && value["terminal"]["content"]
+                        .as_array()
+                        .is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block["type"] == "text"
+                                    && block["text"].as_str().is_some_and(|text| {
+                                        text.contains("I have fixed the duration parser")
+                                    })
+                            })
+                        })
+            })
+    });
+    assert!(
+        has_terminal,
+        "json run must keep its terminal answer: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A verified json run keeps exit 0: the 3 mapping must be scoped to the
+/// unverified verdict, not to json mode in general.
+#[test]
+fn print_json_verified_check_still_exits_0() {
+    // The mock runs the declared command verbatim, producing a successful
+    // tool result after the last mutation.
+    let (port, _bodies) = spawn_scripted_mock(vec![
+        Step::Tool("bash", r#"{"command": "true"}"#),
+        Step::Text("done"),
+    ]);
+    let dir = temp_dir("verified-json");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--mode",
+            "json",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a verified json run must exit 0: stderr={stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
