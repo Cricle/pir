@@ -314,8 +314,106 @@ fn tool_update_frames(stdout: &str) -> Vec<Value> {
 /// inside `partialResult`, where upstream carries only the tool's raw result.
 #[test]
 fn json_mode_emits_one_tool_execution_update_per_snapshot() {
+    let stdout = run_json_case("json-once");
+
+    let frames = tool_update_frames(&stdout);
+    assert!(
+        !frames.is_empty(),
+        "the run must stream at least one tool_execution_update frame: {stdout}"
+    );
+    // The identity of a snapshot is (call id, partial CONTENT): the frame's
+    // routing stamps are copied onto `partialResult` by the buggy channel, so
+    // whole-object equality would miss the duplicate that differs only in
+    // those stamps. The content is what the tool actually streamed.
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for frame in &frames {
+        let call_id = frame
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let content = frame
+            .get("partialResult")
+            .and_then(|partial| partial.get("content"))
+            .cloned()
+            .unwrap_or(Value::Null)
+            .to_string();
+        let identity = (call_id, content);
+        assert!(
+            !seen.contains(&identity),
+            "the same tool update was streamed twice: {identity:?}\nall frames: {frames:#?}"
+        );
+        seen.push(identity);
+    }
+    // Upstream `partialResult` is the tool's raw snapshot: the scheduler's
+    // routing stamps (`toolCallId`/`toolName`/`args`) live on the frame, not
+    // inside the result.
+    for frame in &frames {
+        let partial = frame
+            .get("partialResult")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for stamp in ["toolCallId", "toolName", "args"] {
+            assert!(
+                !partial.contains_key(stamp),
+                "partialResult must not carry the scheduler stamp `{stamp}`: {frame}"
+            );
+        }
+    }
+}
+
+/// `--mode json` announces the leading system declaration BEFORE the starting
+/// user message, mirroring upstream `runAgentLoop`'s `initialMessages =
+/// declareToolChanges(...)` (the declaration is inserted ahead of the prompts
+/// and announced in that order). The print host used to push the declaration
+/// after the starting message, so the stream said `message_start(user)` then
+/// `message_start(system)` while the persisted transcript already said
+/// `system → user` — a JSON/SDK consumer replaying the stream would open the
+/// conversation with a user turn that had no prompt section attached.
+#[test]
+fn json_mode_announces_the_system_declaration_before_the_user_message() {
+    let stdout = run_json_case("json-order");
+    let roles: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if !line.starts_with('{') {
+                return None;
+            }
+            let frame: Value = serde_json::from_str(line).ok()?;
+            (frame.get("type").and_then(Value::as_str) == Some("message_start")).then(|| {
+                frame
+                    .get("message")
+                    .and_then(|message| message.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+        })
+        .collect();
+    let system = roles
+        .iter()
+        .position(|role| role == "system")
+        .unwrap_or_else(|| {
+            panic!("the stream must announce the system declaration: {roles:?}");
+        });
+    let user = roles
+        .iter()
+        .position(|role| role == "user")
+        .unwrap_or_else(|| panic!("the stream must announce the starting user message: {roles:?}"));
+    assert!(
+        system < user,
+        "the system declaration must be announced before the user message \
+         (upstream `declareToolChanges` ordering): {roles:?}"
+    );
+}
+
+/// Run one `pir print --mode json` against the loopback mock (one `bash`
+/// call, then a text reply) and return its stdout.
+fn run_json_case(label: &str) -> String {
     let provider = MockProvider::start();
-    let root = TempDir::new("json-once");
+    let root = TempDir::new(label);
     let agent = root.path().join("agent");
     let work = root.path().join("work");
     std::fs::create_dir_all(&agent).expect("create agent dir");
@@ -406,50 +504,5 @@ fn json_mode_emits_one_tool_execution_update_per_snapshot() {
         stdout,
         stderr
     );
-
-    let frames = tool_update_frames(&stdout);
-    assert!(
-        !frames.is_empty(),
-        "the run must stream at least one tool_execution_update frame: {stdout}"
-    );
-    // The identity of a snapshot is (call id, partial CONTENT): the frame's
-    // routing stamps are copied onto `partialResult` by the buggy channel, so
-    // whole-object equality would miss the duplicate that differs only in
-    // those stamps. The content is what the tool actually streamed.
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for frame in &frames {
-        let call_id = frame
-            .get("toolCallId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let content = frame
-            .get("partialResult")
-            .and_then(|partial| partial.get("content"))
-            .cloned()
-            .unwrap_or(Value::Null)
-            .to_string();
-        let identity = (call_id, content);
-        assert!(
-            !seen.contains(&identity),
-            "the same tool update was streamed twice: {identity:?}\nall frames: {frames:#?}"
-        );
-        seen.push(identity);
-    }
-    // Upstream `partialResult` is the tool's raw snapshot: the scheduler's
-    // routing stamps (`toolCallId`/`toolName`/`args`) live on the frame, not
-    // inside the result.
-    for frame in &frames {
-        let partial = frame
-            .get("partialResult")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for stamp in ["toolCallId", "toolName", "args"] {
-            assert!(
-                !partial.contains_key(stamp),
-                "partialResult must not carry the scheduler stamp `{stamp}`: {frame}"
-            );
-        }
-    }
+    stdout
 }

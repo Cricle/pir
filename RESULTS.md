@@ -548,6 +548,14 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `print_tool_update_json::json_mode_emits_one_tool_execution_update_per_snapshot`
   （回退修复即 FAIL，恢复即 PASS）；`zz_merged_4` 4/4、`zz_merged_7`
   `print_mode` 73/73。
+- **`--mode json` 的系统声明顺序（PIR-BIN-113，已修）**：同一轮 A/B 还把
+  `message_start` 的 role 序列逐帧对齐：上游是
+  `system → user → assistant → toolResult → assistant`，pir 是
+  `user → system → …`。持久化会话文件本来已是 `system → user`（PIR-BIN-035
+  的文件半边），只有 stdout 事件流的 preamble 把声明排到了 user 之后；
+  `--no-session` 更是完全没有内存声明。修复后两边序列一致。回归：
+  `print_tool_update_json::json_mode_announces_the_system_declaration_before_the_user_message`
+  （回退即 FAIL，恢复即 PASS）。
 
 ## 本轮已核实为“记录不改”的项
 

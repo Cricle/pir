@@ -2255,14 +2255,9 @@ pub fn print_append_initial_system_declaration(
     if session.is_paged() || session.has_system_message() {
         return Ok(None);
     }
-    let tools_added = (!tools.is_empty()).then(|| {
-        serde_json::to_value(tools).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
-    });
-    let sections_json =
-        (!sections.is_empty()).then(|| crate::system_prompt::sections_to_json(sections));
-    if tools_added.is_none() && sections_json.is_none() {
+    let Some((tools_added, sections_json)) = print_system_declaration_parts(tools, sections) else {
         return Ok(None);
-    }
+    };
     let timestamp = crate::ai::util::now_ms();
     let entry_id = session.append_system_declaration(
         "",
@@ -2271,10 +2266,37 @@ pub fn print_append_initial_system_declaration(
         None,
         timestamp,
     )?;
-    // The in-memory twin of the stored row: exactly what the projection
-    // rebuilds (`StoredSystemMessage::to_message`), so equal to the context
-    // entry a handler's `message_end` replacement would rewrite.
-    let sections_map = sections_json.as_ref().and_then(|value| {
+    Ok(Some((
+        entry_id,
+        print_system_declaration_message(tools_added.as_ref(), sections_json.as_ref(), timestamp),
+    )))
+}
+
+/// The leading system declaration's serialized halves (`toolsAdded`,
+/// `sections`), or `None` when there is nothing to declare. Shared by the
+/// stored-row appender and the store-less (in-memory) declaration below.
+fn print_system_declaration_parts(
+    tools: &[crate::ai::types::Tool],
+    sections: &crate::system_prompt::SystemPromptSections,
+) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+    let tools_added = (!tools.is_empty()).then(|| {
+        serde_json::to_value(tools).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+    });
+    let sections_json =
+        (!sections.is_empty()).then(|| crate::system_prompt::sections_to_json(sections));
+    (tools_added.is_some() || sections_json.is_some()).then_some((tools_added, sections_json))
+}
+
+/// In-memory twin of the initial system declaration (`createInitialSystemMessage`
+/// merged with `declareToolChanges`): exactly what the stored row projects to,
+/// and what a store-less print run (`--no-session`) announces as its leading
+/// `message_start`/`message_end` pair.
+fn print_system_declaration_message(
+    tools_added: Option<&serde_json::Value>,
+    sections_json: Option<&serde_json::Value>,
+    timestamp: u64,
+) -> crate::ai::types::Message {
+    let sections_map = sections_json.and_then(|value| {
         value.as_object().map(|object| {
             object
                 .iter()
@@ -2282,24 +2304,37 @@ pub fn print_append_initial_system_declaration(
                 .collect()
         })
     });
-    Ok(Some((
-        entry_id,
-        crate::ai::types::Message::System(crate::ai::types::UserMessage {
-            role: crate::ai::types::UserRole::System,
-            content: vec![crate::ai::types::ContentBlock::Text(
-                crate::ai::types::TextContent {
-                    text: String::new(),
-                    text_signature: None,
-                },
-            )],
-            tools_added: tools_added
-                .as_ref()
-                .and_then(|value| serde_json::from_value(value.clone()).ok()),
-            tools_removed: None,
-            sections: sections_map,
-            timestamp,
-        }),
-    )))
+    crate::ai::types::Message::System(crate::ai::types::UserMessage {
+        role: crate::ai::types::UserRole::System,
+        content: vec![crate::ai::types::ContentBlock::Text(
+            crate::ai::types::TextContent {
+                text: String::new(),
+                text_signature: None,
+            },
+        )],
+        tools_added: tools_added.and_then(|value| serde_json::from_value(value.clone()).ok()),
+        tools_removed: None,
+        sections: sections_map,
+        timestamp,
+    })
+}
+
+/// The initial system declaration for a host with NO session storage:
+/// upstream `_prepareRun` builds the leading system message as part of the
+/// prompt itself (`_preparePromptAndToolLoadout` → `messages.unshift`), not as
+/// a storage side effect, so `--no-session` still announces it before the
+/// starting user message. `None` when there is neither a tool loadout nor a
+/// prompt section to declare.
+pub fn print_initial_system_declaration(
+    tools: &[crate::ai::types::Tool],
+    sections: &crate::system_prompt::SystemPromptSections,
+) -> Option<crate::ai::types::Message> {
+    let (tools_added, sections_json) = print_system_declaration_parts(tools, sections)?;
+    Some(print_system_declaration_message(
+        tools_added.as_ref(),
+        sections_json.as_ref(),
+        crate::ai::util::now_ms(),
+    ))
 }
 
 /// Re-derive the declared provider definitions for an active set captured
@@ -4821,9 +4856,12 @@ pub async fn run_print_with_environment(
         // block below): its entry id and in-memory twin, used to emit the
         // `entry_appended` frame and announce it through the run's preamble
         // so the declaration keeps its upstream `message_start`/`message_end`
-        // pair, in the pre-existing position (after the starting/injected
-        // messages).
+        // pair, ahead of the starting/injected messages.
         let mut initial_declaration: Option<(String, crate::ai::types::Message)> = None;
+        // `--no-session`: there is no storage row, so the leading system
+        // declaration is announced from memory instead (upstream builds it as
+        // part of the prompt, independent of persistence).
+        let session_is_absent = session.lock().await.as_ref().is_none();
         let projected: Option<ProjectionSnapshot> = {
             let mut guard = session.lock().await;
             match guard.as_mut() {
@@ -5218,6 +5256,13 @@ pub async fn run_print_with_environment(
         // Esc/ctrl+c path, instead of exiting with the child still running.
         run_active.store(true, Ordering::SeqCst);
         background.begin_run();
+        // `--no-session`: there is no storage row, so the leading system
+        // declaration is announced from memory instead (upstream builds it as
+        // part of the prompt, independent of persistence). Built before
+        // `prompt_tools` moves into the run context below.
+        let memory_declaration = session_is_absent
+            .then(|| print_initial_system_declaration(&prompt_tools, &prompt_sections))
+            .flatten();
         let mut run_context = Context {
             system_prompt: Some(run_system_prompt),
             messages,
@@ -5228,7 +5273,39 @@ pub async fn run_print_with_environment(
         // message (already in `messages`/storage) plus every injected message.
         // Only the FIRST settle iteration announces them; later iterations
         // rebuild from the session projection, which already contains them.
-        let mut run_preamble: Vec<PreambleMessage> = vec![starting_preamble];
+        //
+        // The initial system declaration comes FIRST. Upstream `runAgentLoop`
+        // builds `initialMessages = declareToolChanges(...)`, which inserts the
+        // tool-declaration system message BEFORE the prompts
+        // (agent-loop.ts:119-122, :342-372), and announces `initialMessages`
+        // in that order. Emitting it after the starting user message (the old
+        // ordering) put `message_start(user)` ahead of `message_start(system)`
+        // in `--mode json` and in every extension's event stream, while the
+        // persisted transcript already had `system → user` (PIR-BIN-035's file
+        // half).
+        //
+        // Two sources: a persisted transcript got its row written by
+        // `print_append_initial_system_declaration` (announce-only here — no
+        // second row), and a store-less run (`--no-session`) has no row, so
+        // its preamble carries the in-memory declaration as `append: true`
+        // (upstream builds that message as part of the prompt itself).
+        let mut run_preamble: Vec<PreambleMessage> = Vec::new();
+        if let Some((_, declaration)) = initial_declaration.take() {
+            run_preamble.push(PreambleMessage {
+                message: declaration,
+                wire: None,
+                append: false,
+                persist: None,
+            });
+        } else if let Some(declaration) = memory_declaration {
+            run_preamble.push(PreambleMessage {
+                message: declaration,
+                wire: None,
+                append: true,
+                persist: None,
+            });
+        }
+        run_preamble.push(starting_preamble);
         run_preamble.extend(
             prompt_startup_messages
                 .into_iter()
@@ -5249,20 +5326,6 @@ pub async fn run_print_with_environment(
                     persist: None,
                 }),
         );
-        // The host-appended initial system declaration is announce-only (its
-        // row is already persisted, in pi's position): the loop drives its
-        // `message_start`/`message_end` pair at the same point the loop's own
-        // `declareToolChanges` declaration used to be emitted, so the
-        // extension/host event stream keeps the declaration frame without a
-        // second row.
-        if let Some((_, declaration)) = initial_declaration.take() {
-            run_preamble.push(PreambleMessage {
-                message: declaration,
-                wire: None,
-                append: false,
-                persist: None,
-            });
-        }
         // The settle loop: an `agent_before_settle` continuation re-runs the
         // loop over the freshly projected session context (upstream runner
         // boundary semantics), capped at AgentSession's 8 iterations
