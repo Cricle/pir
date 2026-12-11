@@ -2258,11 +2258,15 @@ pub fn print_append_initial_system_declaration(
     if session.is_paged() {
         return Ok(None);
     }
-    let (tools_added, sections_json) = print_system_declaration_delta(session, tools, sections);
-    if tools_added.is_none() && sections_json.is_none() {
+    let transcript = session.build_session_messages();
+    let DeclarationParts {
+        tools_added,
+        tools_removed,
+        sections: sections_json,
+    } = print_system_declaration_delta(&transcript, tools, sections);
+    if tools_added.is_none() && tools_removed.is_none() && sections_json.is_none() {
         return Ok(None);
     }
-    let tools_removed = print_system_declaration_removed_tools(session, tools);
     let timestamp = crate::ai::util::now_ms();
     let entry_id = session.append_system_declaration(
         "",
@@ -2282,20 +2286,30 @@ pub fn print_append_initial_system_declaration(
     )))
 }
 
+/// The three declaration halves for one print run.
+struct DeclarationParts {
+    tools_added: Option<serde_json::Value>,
+    tools_removed: Option<serde_json::Value>,
+    sections: Option<serde_json::Value>,
+}
+
 /// The section patch this run adds on top of the transcript's replayed
-/// sections (`None` when every rendered section is already there) plus the
-/// tool definitions the transcript does not declare yet. Mirrors
-/// `AgentSession::initial_system_declaration_facts` (PIR-BIN-114) for the
-/// print host; the first run sees the whole render because the transcript
-/// replays to an empty section set.
+/// sections, plus the tool delta against the transcript's recorded
+/// declarations. Mirrors `AgentSession::initial_system_declaration_facts`
+/// (PIR-BIN-114) for the print host; the first run sees the whole render
+/// because the transcript replays to an empty section set.
+///
+/// One transcript pass (`build_session_messages`) produces all three parts:
+/// the branch is already materialized for the request itself, and a second
+/// full build here doubled that cost on every prompt.
 fn print_system_declaration_delta(
-    session: &crate::session_manager::SessionManager,
+    transcript: &[crate::ai::types::Message],
     tools: &[crate::ai::types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
-) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+) -> DeclarationParts {
     let mut previous = crate::system_prompt::SystemPromptSections::default();
     let mut recorded: Vec<crate::ai::types::Tool> = Vec::new();
-    for message in session.build_session_messages() {
+    for message in transcript {
         let crate::ai::types::Message::System(system) = message else {
             continue;
         };
@@ -2352,49 +2366,18 @@ fn print_system_declaration_delta(
         .collect();
     let tools_json =
         (!tools_added.is_empty()).then(|| serde_json::to_value(&tools_added).unwrap_or_default());
-    (tools_json, sections_json)
-}
-
-/// Declared tools that leave the request on this run (`toolsRemoved`).
-fn print_system_declaration_removed_tools(
-    session: &crate::session_manager::SessionManager,
-    tools: &[crate::ai::types::Tool],
-) -> Option<serde_json::Value> {
-    let mut recorded: Vec<String> = Vec::new();
-    for message in session.build_session_messages() {
-        let crate::ai::types::Message::System(system) = message else {
-            continue;
-        };
-        for reference in system.tools_removed.iter().flatten() {
-            recorded.retain(|name| name != &reference.name);
-        }
-        for tool in system.tools_added.iter().flatten() {
-            if !recorded.iter().any(|name| name == &tool.name) {
-                recorded.push(tool.name.clone());
-            }
-        }
-    }
     let removed: Vec<crate::ai::types::ToolReference> = recorded
         .into_iter()
-        .filter(|name| !tools.iter().any(|tool| &tool.name == name))
-        .map(|name| crate::ai::types::ToolReference { name })
+        .filter(|tool| !tools.iter().any(|current| current.name == tool.name))
+        .map(|tool| crate::ai::types::ToolReference { name: tool.name })
         .collect();
-    (!removed.is_empty()).then(|| serde_json::to_value(&removed).unwrap_or_default())
-}
-
-/// The leading system declaration's serialized halves (`toolsAdded`,
-/// `sections`), or `None` when there is nothing to declare. Shared by the
-/// stored-row appender and the store-less (in-memory) declaration below.
-fn print_system_declaration_parts(
-    tools: &[crate::ai::types::Tool],
-    sections: &crate::system_prompt::SystemPromptSections,
-) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
-    let tools_added = (!tools.is_empty()).then(|| {
-        serde_json::to_value(tools).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
-    });
-    let sections_json =
-        (!sections.is_empty()).then(|| crate::system_prompt::sections_to_json(sections));
-    (tools_added.is_some() || sections_json.is_some()).then_some((tools_added, sections_json))
+    let removed_json =
+        (!removed.is_empty()).then(|| serde_json::to_value(&removed).unwrap_or_default());
+    DeclarationParts {
+        tools_added: tools_json,
+        tools_removed: removed_json,
+        sections: sections_json,
+    }
 }
 
 /// In-memory twin of the initial system declaration (`createInitialSystemMessage`
@@ -2434,16 +2417,26 @@ fn print_system_declaration_message(
 /// upstream `_prepareRun` builds the leading system message as part of the
 /// prompt itself (`_preparePromptAndToolLoadout` → `messages.unshift`), not as
 /// a storage side effect, so `--no-session` still announces it before the
-/// starting user message. `None` when there is neither a tool loadout nor a
-/// prompt section to declare.
+/// starting user message. The diff is taken against the invocation's
+/// in-memory transcript, so only the first positional prompt emits the full
+/// declaration; a later prompt emits nothing (or the `tool_search` delta the
+/// loop records itself). `None` when nothing changed.
 pub fn print_initial_system_declaration(
+    transcript: &[crate::ai::types::Message],
     tools: &[crate::ai::types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
 ) -> Option<crate::ai::types::Message> {
-    let (tools_added, sections_json) = print_system_declaration_parts(tools, sections)?;
+    let DeclarationParts {
+        tools_added,
+        tools_removed,
+        sections: sections_json,
+    } = print_system_declaration_delta(transcript, tools, sections);
+    if tools_added.is_none() && tools_removed.is_none() && sections_json.is_none() {
+        return None;
+    }
     Some(print_system_declaration_message(
         tools_added.as_ref(),
-        None,
+        tools_removed.as_ref(),
         sections_json.as_ref(),
         crate::ai::util::now_ms(),
     ))
@@ -4727,6 +4720,12 @@ pub async fn run_print_with_environment(
         }
     });
 
+    // `--no-session` has no `SessionManager` to rebuild the transcript from,
+    // so the host keeps the invocation's in-memory conversation here: each
+    // positional prompt continues the previous one, exactly like upstream's
+    // in-memory manager (`runPrintMode` loops `session.prompt()` on ONE
+    // session). PIR-BIN-116.
+    let mut ephemeral_history: Vec<crate::ai::types::Message> = Vec::new();
     let mut final_text = String::new();
     // Text-mode exit code (upstream print-mode.ts:118-166 reads the LAST
     // assistant message of the session after every prompt ran): a final
@@ -5093,7 +5092,12 @@ pub async fn run_print_with_environment(
                 None => None,
             }
         };
-        if messages.is_empty() && streamed_prompt_source.is_none() {
+        if session_is_absent {
+            // PIR-BIN-116: continue the in-memory conversation instead of
+            // sending this prompt alone (`--no-session` has no projection).
+            ephemeral_history.push(user.clone());
+            messages = ephemeral_history.clone();
+        } else if messages.is_empty() && streamed_prompt_source.is_none() {
             messages.push(user);
         }
 
@@ -5373,7 +5377,13 @@ pub async fn run_print_with_environment(
         // part of the prompt, independent of persistence). Built before
         // `prompt_tools` moves into the run context below.
         let memory_declaration = session_is_absent
-            .then(|| print_initial_system_declaration(&prompt_tools, &prompt_sections))
+            .then(|| {
+                print_initial_system_declaration(
+                    &ephemeral_history,
+                    &prompt_tools,
+                    &prompt_sections,
+                )
+            })
             .flatten();
         let mut run_context = Context {
             system_prompt: Some(run_system_prompt),
@@ -5648,6 +5658,11 @@ pub async fn run_print_with_environment(
             }
             break result;
         };
+        if session_is_absent {
+            // The run's final context is the in-memory transcript: the
+            // starting/injected messages plus everything the loop produced.
+            ephemeral_history = result.context.messages.clone();
+        }
         // The run settled (the aborted tool call has already killed its process
         // tree and persisted its result). Release the signal handler's grace.
         run_active.store(false, Ordering::SeqCst);

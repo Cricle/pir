@@ -5173,3 +5173,61 @@ fn print_resume_announces_the_system_declaration_first() {
         "the resumed declaration records the append-system-prompt patch: {rows:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-116: `--no-session` keeps the in-memory conversation across the
+// positional prompts (upstream's in-memory SessionManager).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_session_multi_prompt_keeps_the_conversation() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("no-session-multi");
+    write_closed_pipe_agent(&temp, port);
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "--mode",
+            "json",
+            "--no-session",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "first",
+            "second",
+            "third",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 3, "one request per positional prompt");
+    let role_lists: Vec<Vec<String>> = bodies
+        .iter()
+        .map(|raw| {
+            let body: serde_json::Value =
+                serde_json::from_slice(raw).expect("request body is JSON");
+            body["messages"]
+                .as_array()
+                .expect("messages array")
+                .iter()
+                .map(|message| message["role"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        role_lists,
+        vec![
+            vec!["system", "user"],
+            vec!["system", "user", "assistant", "user"],
+            vec!["system", "user", "assistant", "user", "assistant", "user"],
+        ],
+        "each positional prompt must continue the in-memory transcript"
+    );
+}
