@@ -496,6 +496,22 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   的 `requestRender` 只在状态变更处显式调用，上游本来就没有定时重绘循环；
   年龄列（分钟/小时/天分档）因此不会在静止画面上推进，按键或状态到期即刷新。
 
+## 第二轮真实执行找 bug（2026-12-11，hermetic mock LLM + 请求日志）
+
+- **print 提示词集合（PIR-BIN-111，已修 `91deac3`）**：三处同一接缝的偏差，
+  靠 mock 的请求计数而不是读代码发现。修改前逐条实测（每次调用请求数）：
+  `pir print ""` 发 1 次空 user turn（上游 `if (initialMessage)` 应 0 次）；
+  `pir "" "say hi"` 发 0 次、只打印 "no prompt given"（上游后续 positional
+  仍要跑，应 1 次）；`PIR_RESUME_ON_ERROR=1 pir --resume` 发 0 次而
+  `pir print --resume` 在同一棵树上发 1 次。修改后：1→0、0→1、0→1，
+  未开开关的 `--resume` 仍是 0 次 + 诊断 + exit 0（上游语义）。
+  夹具用本地计数沙箱（`CountingSandbox`），四个新测试锁住请求数。
+- **76 场景 ConPTY 全量**：59 PASS / 3 FAIL / 14 SKIP（wall 1588s，
+  `out/20261211-225408`）。3 个 FAIL（s05_compact_small / s37 /
+  s55_activity_overlays）全部是 `single_quit_suffices`，单独重跑
+  **3/3 PASS**（`out/20261211-232152`），判定为全量并发下的退出时延竞争，
+  不是缺陷；14 个 SKIP 是 `needs real provider` 与 `clipboard unavailable`。
+
 ## 本轮已核实为“记录不改”的项
 
 - **`ctrl+shift+<字母>` 快捷键（E6）**：pir 有意不启用 Kitty keyboard
