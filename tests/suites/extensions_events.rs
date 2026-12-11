@@ -600,8 +600,10 @@ async fn loop_events_reach_extensions() {
     assert_eq!(turns, json!(2), "two model turns");
     let roles = probe(&runtime, "globalThis.__message_roles ?? []").await;
     let roles = roles.as_array().expect("roles");
-    // user (session seam) + assistant message_end + toolResult message_end.
-    assert_eq!(roles[0], json!("user"));
+    // First the run's system declaration (upstream `declareToolChanges`),
+    // then the session's starting user message, assistant and toolResult.
+    assert_eq!(roles[0], json!("system"));
+    assert_eq!(roles[1], json!("user"));
     assert!(roles.iter().any(|role| role == "assistant"));
     assert!(roles.iter().any(|role| role == "toolResult"));
     let settled = probe(&runtime, "globalThis.__settled ?? false").await;

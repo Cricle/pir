@@ -858,7 +858,7 @@ async fn sdk_projects_toolcall_stream_frames_in_order_and_arguments() {
     assert_eq!(outcome.tool_result_texts(), vec!["2 words".to_owned()]);
 
     // Both public payloads stay live on this path: the per-run `AgentEnd`
-    // event carries upstream's `newMessages` (the leading tool declaration,
+    // event carries upstream's `newMessages` (the leading system declaration,
     // the starting prompt, then produced messages; PIR-BIN-047), while the
     // terminal outcome keeps pir's produced-only contract.
     let agent_end_messages = events
@@ -870,8 +870,8 @@ async fn sdk_projects_toolcall_stream_frames_in_order_and_arguments() {
         .expect("prompt_stream_with_outcome still carries agent_end");
     assert_eq!(
         agent_end_messages.len(),
-        outcome.messages.len() + 1,
-        "agent_end adds the starting prompt to the produced list: {agent_end_messages:?}"
+        outcome.messages.len() + 2,
+        "agent_end adds the system declaration and the starting prompt: {agent_end_messages:?}"
     );
     assert!(
         matches!(agent_end_messages.first(), Some(Message::System(_))),
@@ -882,13 +882,9 @@ async fn sdk_projects_toolcall_stream_frames_in_order_and_arguments() {
         "the starting prompt follows the declaration"
     );
     assert_eq!(
-        &agent_end_messages[0], &outcome.messages[0],
-        "the outcome starts with the same tool declaration"
-    );
-    assert_eq!(
         &agent_end_messages[2..],
-        &outcome.messages[1..],
-        "agent_end.messages after the starting prompt equals the produced tail"
+        &outcome.messages[..],
+        "agent_end.messages after the initial messages equals the produced tail"
     );
 }
 
