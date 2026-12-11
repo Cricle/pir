@@ -530,6 +530,7 @@ async fn print_applies_actionable_notifications() {
         &session,
         PrintNotificationPhase::RunStart,
         None,
+        None,
     )
     .await;
     assert!(

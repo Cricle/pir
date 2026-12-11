@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::reasoning::{append_openai_reasoning_detail, is_openai_reasoning_detail};
+use super::reasoning::{append_openai_reasoning_detail, parse_openai_reasoning_detail};
 use crate::ai::api::partial_mirror::{apply_json_changes, JsonChange, StreamingJsonMirror};
 use crate::ai::api::tool_args::FinalToolArguments;
 use crate::ai::error::{AiError, AiResult};
@@ -408,15 +408,15 @@ impl OpenAiSseParser {
         // text/summary deltas are merged into logical entries, while
         // encrypted entries remain opaque and discrete.
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-            for detail in details {
-                if !is_openai_reasoning_detail(detail) {
+            for raw_detail in details {
+                let Some(detail) = parse_openai_reasoning_detail(raw_detail) else {
                     continue;
-                }
+                };
                 // Upstream `ensureThinkingBlock("")` for reasoning_details.
                 self.ensure_thinking_start("", out);
                 append_openai_reasoning_detail(
                     self.streamed_reasoning_details.get_or_insert_with(Vec::new),
-                    detail,
+                    &detail,
                 );
             }
         }

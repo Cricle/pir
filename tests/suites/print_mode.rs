@@ -5002,3 +5002,65 @@ fn should_replay_background_guards() {
         pir::agent_session::AGENT_BEFORE_SETTLE_CONTINUATION_CAP + 1
     ));
 }
+
+/// An entry an extension appends from its `session_start` handler must reach
+/// `--mode json` — upstream subscribes the print sink BEFORE
+/// `bindExtensions` for exactly this reason (`print-mode.ts:82-85`). The
+/// print host built its sink after the `session_start` dispatch, so those
+/// frames were silently dropped.
+#[test]
+fn print_json_stream_carries_session_start_entry_appends() {
+    let (port, _captured) = spawn_capturing_mock();
+    let temp = TempDir::new("json-session-start-entry");
+    write_closed_pipe_agent(&temp, port);
+    // The extension persists an entry from its session_start handler, before
+    // the first prompt exists.
+    let ext = temp.0.join("append-on-start.ts");
+    std::fs::write(
+        &ext,
+        r#"export default function (pi) {
+	pi.on("session_start", () => {
+		pi.appendEntry("startup-marker", { at: "start" });
+	});
+}
+"#,
+    )
+    .expect("write extension");
+    let ext_arg = ext.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hello mock",
+            // A real session: `pi.appendEntry` needs a persisted transcript
+            // (print's drain reports "the session is not persisted" and drops
+            // it under `--no-session` by design).
+            "--mode",
+            "json",
+            "-e",
+            ext_arg.as_str(),
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let appended: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter(|event| event["type"] == "entry_appended")
+        .collect();
+    assert!(
+        appended
+            .iter()
+            .any(|event| event["entry"]["customType"] == serde_json::json!("startup-marker")),
+        "the session_start appendEntry frame must reach stdout: {stdout}"
+    );
+}

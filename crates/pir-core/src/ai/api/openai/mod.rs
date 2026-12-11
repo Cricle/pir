@@ -34,7 +34,8 @@ use reasoning::apply_assistant_reasoning;
 pub use reasoning::{
     append_openai_reasoning_detail, apply_reasoning_effort, apply_thinking_budget,
     clamp_thinking_budget_to_answer_room, is_openai_reasoning_detail,
-    parse_openai_reasoning_details, resolve_sampling_params, MIN_ANSWER_TOKENS,
+    parse_openai_reasoning_detail, parse_openai_reasoning_details, resolve_sampling_params,
+    MIN_ANSWER_TOKENS,
 };
 // The thinking-budget and cache-retention resolvers are shared with other
 // adapters (bedrock, the Responses codec), so they live in the core

@@ -275,12 +275,7 @@ pub fn is_openai_reasoning_detail(detail: &Value) -> bool {
     let Some(detail_type) = obj.get("type").and_then(Value::as_str) else {
         return false;
     };
-    let common_ok = matches!(
-        obj.get("id"),
-        None | Some(Value::Null) | Some(Value::String(_))
-    ) && matches!(obj.get("format"), None | Some(Value::String(_)))
-        && matches!(obj.get("index"), None | Some(Value::Number(_)));
-    if !common_ok {
+    if !has_valid_common_reasoning_detail_fields(obj) {
         return false;
     }
     match detail_type {
@@ -297,15 +292,66 @@ pub fn is_openai_reasoning_detail(detail: &Value) -> bool {
     }
 }
 
+/// Parse one streamed `choice.delta.reasoning_details` entry (upstream
+/// `parseOpenAIReasoningDetail`): a valid entry passes through unchanged, and
+/// a signature-only `reasoning.text` delta (no `text`, non-empty `signature`)
+/// is normalized to `text: ""` so the signature is retained instead of
+/// dropped. Anything else is ignored.
+pub fn parse_openai_reasoning_detail(detail: &Value) -> Option<Value> {
+    if is_openai_reasoning_detail(detail) {
+        return Some(detail.clone());
+    }
+    let obj = detail.as_object()?;
+    if !has_valid_common_reasoning_detail_fields(obj) {
+        return None;
+    }
+    if obj.get("type").and_then(Value::as_str) != Some("reasoning.text") {
+        return None;
+    }
+    if !matches!(obj.get("text"), None | Some(Value::Null)) {
+        return None;
+    }
+    let signature = obj.get("signature").and_then(Value::as_str)?;
+    if signature.is_empty() {
+        return None;
+    }
+    let mut normalized = obj.clone();
+    normalized.insert("text".into(), json!(""));
+    Some(Value::Object(normalized))
+}
+
+/// The common-field check shared by `is_openai_reasoning_detail` and the
+/// signature-only normalization (upstream `hasValidCommonReasoningDetailFields`).
+fn has_valid_common_reasoning_detail_fields(obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        obj.get("id"),
+        None | Some(Value::Null) | Some(Value::String(_))
+    ) && matches!(obj.get("format"), None | Some(Value::String(_)))
+        && matches!(obj.get("index"), None | Some(Value::Number(_)))
+}
+
 /// Merge one validated detail into the streamed list (upstream
 /// `appendOpenAIReasoningDetail`): consecutive same-type text/summary deltas
-/// concatenate, missing `id`/`format`/`index` are backfilled from the earlier
-/// entry, everything else is pushed as a discrete entry.
+/// with the same `index` concatenate, missing `id`/`format`/`index` are
+/// backfilled from the earlier entry, everything else is pushed as a discrete
+/// entry.
 pub fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
     let detail_type = detail.get("type").and_then(Value::as_str);
     if let Some(last) = details.last_mut() {
         let last_type = last.get("type").and_then(Value::as_str);
-        if detail_type == Some("reasoning.text") && last_type == Some("reasoning.text") {
+        // Entries with distinct `index` values are separate reasoning parts;
+        // merging them would glue two independent segments together
+        // (upstream `sameIndex` guard).
+        let same_index = match (detail.get("index"), last.get("index")) {
+            (Some(Value::Number(detail_index)), Some(Value::Number(last_index))) => {
+                detail_index == last_index
+            }
+            _ => true,
+        };
+        if same_index
+            && detail_type == Some("reasoning.text")
+            && last_type == Some("reasoning.text")
+        {
             concat_string_field(last, "text", detail, "text");
             // `signature ||=`: fill only when the earlier entry has none.
             let last_signature_empty =
@@ -320,7 +366,10 @@ pub fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) 
             fill_missing_common_reasoning_detail_fields(last, detail);
             return;
         }
-        if detail_type == Some("reasoning.summary") && last_type == Some("reasoning.summary") {
+        if same_index
+            && detail_type == Some("reasoning.summary")
+            && last_type == Some("reasoning.summary")
+        {
             concat_string_field(last, "summary", detail, "summary");
             fill_missing_common_reasoning_detail_fields(last, detail);
             return;

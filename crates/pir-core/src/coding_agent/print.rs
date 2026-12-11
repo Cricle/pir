@@ -1109,6 +1109,7 @@ pub async fn drain_print_extension_notifications(
     session: &SharedSession,
     phase: PrintNotificationPhase,
     run_signal: Option<&crate::ai::types::AbortSignal>,
+    session_events: Option<&PrintSessionEventSink>,
 ) -> Vec<Message> {
     let Some(plugins) = plugins else {
         if let Some(runtime) = runtime {
@@ -1175,11 +1176,18 @@ pub async fn drain_print_extension_notifications(
                 let data = payload.get("data").cloned().filter(|data| !data.is_null());
                 let mut guard = session.lock().await;
                 match guard.as_mut() {
-                    Some(manager) => {
-                        if let Err(error) = manager.append_custom_entry(custom_type, data) {
-                            crate::ext_diag!("[ext] failed to append custom entry: {error}");
+                    Some(manager) => match manager.append_custom_entry(custom_type, data) {
+                        Ok(entry_id) => {
+                            // Upstream `ctx.appendEntry` emits `entry_appended`
+                            // for the stored entry (agent-session.ts:3625-3633);
+                            // an append from a `session_start` handler must
+                            // reach the JSON sink like any other.
+                            emit_print_entry_appended(session_events, manager.entry(&entry_id));
                         }
-                    }
+                        Err(error) => {
+                            crate::ext_diag!("[ext] failed to append custom entry: {error}")
+                        }
+                    },
                     None => {
                         crate::ext_diag!("[ext] appendEntry ignored: the session is not persisted")
                     }
@@ -1208,9 +1216,15 @@ pub async fn drain_print_extension_notifications(
                 let mut guard = session.lock().await;
                 match guard.as_mut() {
                     Some(manager) => {
-                        if let Err(error) = manager.append_usage(kind, provider, model, usage, note)
-                        {
-                            crate::ext_diag!("[ext] failed to append usage entry: {error}");
+                        match manager.append_usage(kind, provider, model, usage, note) {
+                            Ok(entry_id) => {
+                                // Upstream `pi.appendUsage` emits
+                                // `entry_appended` for the stored usage entry.
+                                emit_print_entry_appended(session_events, manager.entry(&entry_id));
+                            }
+                            Err(error) => {
+                                crate::ext_diag!("[ext] failed to append usage entry: {error}")
+                            }
                         }
                     }
                     None => {
@@ -1270,6 +1284,25 @@ pub async fn drain_print_extension_notifications(
         }
     }
     injected
+}
+
+/// One `entry_appended` frame for a drain-persisted entry (upstream
+/// `ctx.appendEntry`/`pi.appendUsage` emit it for the stored entry,
+/// `agent-session.ts:3625-3638`).
+///
+/// Shared by the actionable drain when it persists an entry outside the
+/// per-message sink, so a `session_start` handler's `pi.appendEntry` reaches
+/// `--mode json` exactly like an entry appended during a run.
+fn emit_print_entry_appended(
+    session_events: Option<&PrintSessionEventSink>,
+    entry: Option<&crate::session_manager::FileEntry>,
+) {
+    let (Some(sink), Some(entry)) = (session_events, entry) else {
+        return;
+    };
+    sink(&SessionEvent::EntryAppended {
+        entry: serde_json::to_value(entry).unwrap_or(JsonValue::Null),
+    });
 }
 
 /// Dispatch the `resources_discover` event for the print host: the shared
@@ -3766,6 +3799,19 @@ pub async fn run_print_with_environment(
     // dispatched once, at its list position). It sources the MCP reach wait
     // hook below and owns the builtin plugin lifecycle for the run.
     let plugins = print_plugin_host(extensions.as_ref());
+    // The session-event sinks exist before `session_start`: an extension that
+    // appends an entry from its handler must produce the same `entry_appended`
+    // frame as one appended later. Upstream `print-mode.ts:82-85` subscribes
+    // before `bindExtensions` for exactly this reason; constructing the sink
+    // after the dispatch below (as print did) dropped those frames from
+    // `--mode json`.
+    let print_session_events = print_session_event_sink(options.mode, plugins.as_ref());
+    // The JSON stdout writer alone, without the plugin bridge: the settle
+    // frame below must reach stdout but NOT the plugin faces a second time
+    // (`dispatch_print_agent_settled` is print's direct settle dispatch; the
+    // bridge forwards `agent_settled` too when it is handed the event, which
+    // would run an extension's handler twice per run).
+    let print_json_events = (options.mode == OutputMode::Json).then(json_session_event_sink);
     // Bind the durable session identity before `session_start`: native
     // builtins (the `mode` plugin) persist sidecars next to the session file
     // and read the path through `ctx.session()`. Without this bind a headless
@@ -3827,6 +3873,7 @@ pub async fn run_print_with_environment(
             &session,
             PrintNotificationPhase::RunStart,
             startup_abort.as_ref(),
+            print_session_events.as_ref(),
         )
         .await;
         // `input` runs per positional prompt inside the prompt loop (every
@@ -4329,13 +4376,9 @@ pub async fn run_print_with_environment(
     // The print host's out-of-loop session-event channel: JSON mode writes
     // the stdout frames, and a plugin host receives the same events through an
     // ordered bridge (text mode with no plugin host stays silent).
-    let print_session_events = print_session_event_sink(options.mode, plugins.as_ref());
-    // The JSON stdout writer alone, without the plugin bridge: the settle
-    // frame below must reach stdout but NOT the plugin faces a second time
-    // (`dispatch_print_agent_settled` is print's direct settle dispatch; the
-    // bridge forwards `agent_settled` too when it is handed the event, which
-    // would run an extension's handler twice per run).
-    let print_json_events = (options.mode == OutputMode::Json).then(json_session_event_sink);
+    //
+    // `print_session_events`/`print_json_events` are built next to the plugin
+    // host above (before `session_start`); nothing to redo here.
 
     // Per-request transport hooks shared by EVERY provider request this host
     // sends (loop stream, event stream, compaction/navigate summaries) —
@@ -5125,6 +5168,7 @@ pub async fn run_print_with_environment(
                     &session,
                     PrintNotificationPhase::RunStart,
                     Some(&prompt_abort),
+                    print_session_events.as_ref(),
                 )
                 .await,
             );
@@ -5455,6 +5499,7 @@ pub async fn run_print_with_environment(
                 &session,
                 PrintNotificationPhase::Settled,
                 Some(&prompt_abort),
+                print_session_events.as_ref(),
             )
             .await;
         }

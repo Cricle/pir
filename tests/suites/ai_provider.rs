@@ -91,8 +91,8 @@ fn reasoning_effort_maps_through_thinking_level_map() {
 use pir::ai::api::openai::{
     append_openai_reasoning_detail, apply_thinking_budget, build_openai_body,
     clamp_thinking_budget_to_answer_room, convert_messages, default_thinking_budget, detect_compat,
-    is_openai_reasoning_detail, openai_request_headers, parse_openai_reasoning_details,
-    parse_openai_sse,
+    is_openai_reasoning_detail, openai_request_headers, parse_openai_reasoning_detail,
+    parse_openai_reasoning_details, parse_openai_sse,
 };
 use pir::ai::types::{
     AssistantMessage, CacheRetention, ContentBlock, Context, Message, ProviderHeaders, StopReason,
@@ -306,6 +306,100 @@ fn reasoning_detail_validation_matches_upstream() {
     assert!(parse_openai_reasoning_details(Some("{\"type\":\"reasoning.text\"}")).is_none());
     assert!(parse_openai_reasoning_details(Some("not json")).is_none());
     assert!(parse_openai_reasoning_details(None).is_none());
+}
+
+/// Signature-only `reasoning.text` deltas (upstream
+/// `parseOpenAIReasoningDetail`: `{...detail, text: ""}`) must be kept so the
+/// thinking signature survives; a payload without any text and a signature is
+/// the shape OpenRouter streams at block end.
+#[test]
+fn reasoning_detail_accepts_a_signature_only_text_delta() {
+    let signature_only = serde_json::json!({
+        "type": "reasoning.text", "signature": "sig-1", "id": "rs_1", "index": 0
+    });
+    assert!(
+        !is_openai_reasoning_detail(&signature_only),
+        "the strict validator still requires text"
+    );
+    let parsed = parse_openai_reasoning_detail(&signature_only).expect("normalized");
+    assert_eq!(parsed["text"], serde_json::json!(""));
+    assert_eq!(parsed["signature"], serde_json::json!("sig-1"));
+
+    // No signature, empty signature, or a non-text type: ignored.
+    assert!(parse_openai_reasoning_detail(&serde_json::json!({
+        "type": "reasoning.text", "text": null
+    }))
+    .is_none());
+    assert!(parse_openai_reasoning_detail(&serde_json::json!({
+        "type": "reasoning.text", "signature": ""
+    }))
+    .is_none());
+    // Malformed common fields still reject the entry.
+    assert!(parse_openai_reasoning_detail(&serde_json::json!({
+        "type": "reasoning.text", "signature": "s", "index": "zero"
+    }))
+    .is_none());
+}
+
+/// A streamed signature-only delta reaches the finalized thinking signature.
+#[test]
+fn streaming_signature_only_reasoning_detail_keeps_the_signature() {
+    let model = reasoning_model();
+    let body = format!(
+        "{}{}{}{}",
+        sse_chunk(serde_json::json!({
+            "reasoning_details": [
+                { "type": "reasoning.text", "index": 0, "text": "thought" }
+            ]
+        })),
+        sse_chunk(serde_json::json!({
+            "reasoning_details": [
+                { "type": "reasoning.text", "index": 0, "signature": "sig-final" }
+            ]
+        })),
+        sse_chunk(serde_json::json!({ "content": "answer" })),
+        sse_chunk_with_finish(serde_json::json!({}), serde_json::json!("stop")),
+    );
+    let events = parse_openai_sse(body.as_bytes(), &model).unwrap();
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done event");
+    let thinking = done
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Thinking(t) => Some(t),
+            _ => None,
+        })
+        .expect("thinking block");
+    let details: Vec<serde_json::Value> =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature")).unwrap();
+    assert_eq!(details.len(), 1, "one merged entry: {details:?}");
+    assert_eq!(details[0]["text"], "thought");
+    assert_eq!(details[0]["signature"], "sig-final");
+}
+
+/// Distinct `index` values are distinct reasoning parts (upstream `sameIndex`
+/// guard): same-type deltas must not merge across indices.
+#[test]
+fn reasoning_detail_merge_respects_the_index_guard() {
+    let mut details: Vec<serde_json::Value> = Vec::new();
+    for detail in [
+        serde_json::json!({ "type": "reasoning.text", "index": 0, "text": "a" }),
+        serde_json::json!({ "type": "reasoning.text", "index": 1, "text": "b" }),
+        serde_json::json!({ "type": "reasoning.text", "index": 1, "text": "c" }),
+        // Missing index never blocks a merge.
+        serde_json::json!({ "type": "reasoning.text", "text": "d" }),
+    ] {
+        append_openai_reasoning_detail(&mut details, &detail);
+    }
+    assert_eq!(details.len(), 2, "indices split the parts: {details:?}");
+    assert_eq!(details[0]["text"], "a");
+    assert_eq!(details[1]["text"], "bcd");
 }
 
 fn assistant_with_thinking(thinking: &str, signature: Option<&str>) -> Message {

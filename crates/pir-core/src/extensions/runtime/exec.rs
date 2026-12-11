@@ -460,11 +460,13 @@ fn exec_blocking(
     }
     let stdout = capture_text(&stdout_capture, truncated);
     let stderr = capture_text(&stderr_capture, truncated);
-    // `code ?? 0` for an exited child (signal death reports 0, upstream
-    // `exec.ts:137`) and `1` for the error path (upstream catch,
-    // `exec.ts:139-144`). A truncated result must never read as success.
+    // `code ?? (signalCode ? 128 + signal : 1)` (upstream `exec.ts:151-158`):
+    // a signal-killed child has no exit code, and the shell convention must
+    // keep it from reading as success. `1` covers the error path (upstream
+    // catch) and a child that reported neither. A truncated result must never
+    // read as success.
     let code = match status {
-        Some(status) => status.code().unwrap_or(0),
+        Some(status) => signal_aware_exit_code(&status),
         None => 1,
     };
     let code = if truncated && code == 0 { 1 } else { code };
@@ -475,6 +477,23 @@ fn exec_blocking(
         killed,
         truncated,
     }
+}
+
+/// Exit code of a finished child, mapping a signal death to the shell
+/// convention (upstream `exec.ts:151-158`):
+/// `code ?? (signalCode ? 128 + signal : 1)`.
+fn signal_aware_exit_code(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
 }
 
 /// Send the graceful termination signal first (upstream `killProcess`'s

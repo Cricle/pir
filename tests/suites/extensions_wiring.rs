@@ -1514,3 +1514,57 @@ mod shim_deflate {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// (exec) a signal-killed pi.exec child is not a success
+// ---------------------------------------------------------------------------
+
+/// `pi.exec` reports the shell convention for a signal death
+/// (`code ?? (signalCode ? 128 + signal : 1)`, upstream exec.ts:151-158).
+/// The port reported `code: 0` for such a child, so an extension that gates
+/// on `code === 0` silently accepted a terminated command.
+#[tokio::test(flavor = "current_thread")]
+async fn pi_exec_reports_the_signal_exit_code() {
+    if !cfg!(unix) {
+        // Windows has no graceful signal: the same code path is exercised by
+        // the plain-exit case below, and the 128+sig convention is POSIX-only
+        // (upstream `os.constants.signals`).
+        return;
+    }
+    let temp = TempDir::new("exec-signal");
+    let runtime = load_runtime(
+        &temp,
+        r#"
+export default function (pi) {
+	pi.on("before_provider_request", (event) => ({ json: eval(event.code) }));
+}
+"#,
+    )
+    .await;
+
+    // `kill -TERM $$` makes the shell die by SIGTERM (signal 15 => 143).
+    let probe = probe_handle(
+        &runtime,
+        r#"(async () => {
+	const result = await pi.exec("bash", ["-c", "kill -TERM $$"]);
+	return JSON.stringify({ code: result.code, killed: result.killed });
+})()"#,
+    )
+    .await;
+    assert_eq!(
+        probe["code"],
+        serde_json::json!(143),
+        "a SIGTERM child reports 128+15, not success: {probe}"
+    );
+
+    // A normal exit keeps its own code.
+    let probe = probe_handle(
+        &runtime,
+        r#"(async () => {
+	const result = await pi.exec("bash", ["-c", "exit 7"]);
+	return JSON.stringify({ code: result.code });
+})()"#,
+    )
+    .await;
+    assert_eq!(probe["code"], serde_json::json!(7));
+}

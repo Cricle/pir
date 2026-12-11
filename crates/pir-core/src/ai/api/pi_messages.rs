@@ -307,6 +307,29 @@ fn terminal_reason(reason: &str) -> StopReason {
     }
 }
 
+/// Whether a parsed wire event carries a `type` this client models. A missing
+/// or unknown `type` is growth on the gateway side, not a malformed frame, so
+/// [`PiMessagesParser::handle_block`] skips it instead of failing the stream.
+fn is_known_pi_messages_event(raw: &Value) -> bool {
+    matches!(
+        raw.get("type").and_then(Value::as_str),
+        Some(
+            "start"
+                | "text_start"
+                | "text_delta"
+                | "text_end"
+                | "thinking_start"
+                | "thinking_delta"
+                | "thinking_end"
+                | "toolcall_start"
+                | "toolcall_delta"
+                | "toolcall_end"
+                | "done"
+                | "error"
+        )
+    )
+}
+
 /// The incremental tool-call argument parser reuses the shared
 /// partial-JSON handler (same reuse as mistral.rs's argument deltas).
 fn parse_tool_arguments(partial: &str) -> BTreeMap<String, Value> {
@@ -793,6 +816,14 @@ impl PiMessagesParser {
             .map_err(|error| AiError::NonRetryable(format!("pi-messages: bad event: {error}")))?;
         if let Some(hook) = &self.raw_event_hook {
             hook(&raw);
+        }
+        // Unknown event types are additive protocol growth, not corruption:
+        // the upstream converter spreads an unrecognized event through as an
+        // `AssistantMessageEvent` and only `done`/`error` end the stream
+        // (pi-messages.ts:196-330). A hard error here would break every client
+        // the moment the gateway adds an event kind.
+        if !is_known_pi_messages_event(&raw) {
+            return Ok(());
         }
         let event: PiMessagesEvent = serde_json::from_value(raw)
             .map_err(|error| AiError::NonRetryable(format!("pi-messages: bad event: {error}")))?;

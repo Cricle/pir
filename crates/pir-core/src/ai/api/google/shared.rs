@@ -370,7 +370,10 @@ pub fn retain_thought_signature(existing: Option<&str>, incoming: Option<&str>) 
     }
 }
 
-/// Thought signatures must be base64 for Google APIs (TYPE_BYTES).
+/// Thought signatures must be base64 for Google APIs (TYPE_BYTES). The proto3
+/// JSON mapping accepts both standard and URL-safe base64, and some
+/// Gemini-compatible hosts return URL-safe signatures (upstream
+/// `base64SignaturePattern`: `/^[A-Za-z0-9+/_-]+={0,2}$/`).
 fn is_valid_thought_signature(signature: &str) -> bool {
     if signature.is_empty() || !signature.len().is_multiple_of(4) {
         return false;
@@ -380,8 +383,9 @@ fn is_valid_thought_signature(signature: &str) -> bool {
     if padding > 2 || body.is_empty() {
         return false;
     }
-    body.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+    body.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'-' || byte == b'_'
+    })
 }
 
 /// Only keep signatures from the same provider/model and with valid base64
