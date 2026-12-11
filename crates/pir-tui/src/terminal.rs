@@ -3348,6 +3348,31 @@ impl App {
             self.request_ui_refresh();
             return;
         };
+        let messages_len = row
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        let chat_len = row
+            .get("chat")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        // A live run streams new messages; unchanged counts with the same
+        // focused run mean this frame has nothing new to show (a re-render
+        // would rebuild the whole arm for identical bytes). Check the counts
+        // BEFORE cloning: the focused transcript can be thousands of JSON
+        // values, and this runs on every tick of the live overlay.
+        let unchanged = {
+            let view = self
+                .agent_view_subagent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            view.run == Some(id)
+                && view.message_count == messages_len
+                && view.chat_count == chat_len
+        };
+        if unchanged {
+            return;
+        }
         let messages = row
             .get("messages")
             .and_then(serde_json::Value::as_array)
@@ -3358,21 +3383,6 @@ impl App {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // A live run streams new messages; unchanged counts with the same
-        // focused run mean this frame has nothing new to show (a re-render
-        // would rebuild the whole arm for identical bytes).
-        let unchanged = {
-            let view = self
-                .agent_view_subagent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            view.run == Some(id)
-                && view.message_count == messages.len()
-                && view.chat_count == chat.len()
-        };
-        if unchanged {
-            return;
-        }
         let parsed: Vec<pir_core::ai::types::Message> = messages
             .iter()
             .filter_map(|message| serde_json::from_value(message.clone()).ok())

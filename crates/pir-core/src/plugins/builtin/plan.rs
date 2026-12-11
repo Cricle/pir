@@ -441,20 +441,100 @@ impl OverlayComponentFactory for PlanPanelFactory {
             session_path: self.session_path.clone(),
             done,
             closed: AtomicBool::new(false),
+            cache: std::sync::Mutex::new(None),
+            reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }))
     }
 }
 
+/// Test seam: build the panel over explicit paths without a plugin context.
+/// The returned handle carries the rebuild counter so a test can prove a
+/// second render of unchanged files is a cache hit (no parse) while touching
+/// either file forces exactly one rebuild.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PlanPanelTestHandle {
+    pub component: Arc<dyn OverlayComponent>,
+    /// Full parse+render count; incremented only on a cache miss.
+    pub reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Test seam: the panel over explicit paths, plus its rebuild counter.
+#[doc(hidden)]
+pub fn plan_panel_for_tests(
+    plan_path: std::path::PathBuf,
+    session_path: Option<Arc<std::path::Path>>,
+) -> PlanPanelTestHandle {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let component: Arc<dyn OverlayComponent> = Arc::new(PlanPanel {
+        path: Arc::new(plan_path),
+        session_path,
+        done: Arc::new(|_| {}),
+        closed: AtomicBool::new(false),
+        cache: std::sync::Mutex::new(None),
+        reads: Arc::clone(&reads),
+    });
+    PlanPanelTestHandle { component, reads }
+}
+
+/// Test seam: the `(plan, journal)` fingerprint the frame cache keys on.
+#[doc(hidden)]
+pub fn plan_panel_fingerprint_for_tests(
+    plan_path: &std::path::Path,
+    session_path: Option<&std::path::Path>,
+) -> PlanPanelFingerprint {
+    plan_panel_fingerprint(plan_path, session_path)
+}
+
+/// One file's `(modified, len)` as the fingerprint records it.
+#[doc(hidden)]
+pub type PlanFileStamp = (std::time::SystemTime, u64);
+
 /// The full-screen plan panel.
 ///
-/// Reads the sidecar on every frame: the plan changes while the panel is open
-/// (a submission, a decision), and a cached frame would show a plan the
-/// session has already left behind.
+/// Reads the sidecar (and the journal behind `plan_state`) only when their
+/// `(mtime, len)` fingerprint moved: the panel asks for a new frame ~4 times a
+/// second while a plan submission/decision is at most a few milliseconds of
+/// work, and the previous per-frame read re-parsed both JSON files for every
+/// tick (`live_refresh` below).
 struct PlanPanel {
     path: Arc<std::path::PathBuf>,
     session_path: Option<Arc<std::path::Path>>,
     done: OverlayDone,
     closed: AtomicBool,
+    /// Fingerprint of `(sidecar, journal)` at the last read and the rendered
+    /// rows for it. The rendered rows are width-dependent, so the width is
+    /// part of the cache key.
+    cache: std::sync::Mutex<Option<(PlanPanelFingerprint, usize, Vec<String>)>>,
+    /// Cache-miss counter (the test seam above; free in production).
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// `(modified, len)` of the sidecar and journal: any write moves at least one
+/// of the two, and a filesystem that reports neither change returns the cached
+/// rows — the plan did not change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlanPanelFingerprint {
+    pub plan: Option<PlanFileStamp>,
+    pub journal: Option<PlanFileStamp>,
+}
+
+fn plan_panel_fingerprint(
+    plan_path: &std::path::Path,
+    session_path: Option<&std::path::Path>,
+) -> PlanPanelFingerprint {
+    let stat = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())))
+    };
+    PlanPanelFingerprint {
+        plan: stat(plan_path),
+        journal: session_path
+            .map(pir_builtin_mode::journal_path)
+            .as_deref()
+            .and_then(stat),
+    }
 }
 
 impl PlanPanel {
@@ -466,6 +546,32 @@ impl PlanPanel {
     }
 
     fn rows(&self, width: usize) -> Vec<String> {
+        let fingerprint =
+            plan_panel_fingerprint(&self.path, self.session_path.as_deref().map(AsRef::as_ref));
+        if let Some((cached, cached_width, lines)) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            if *cached == fingerprint && *cached_width == width {
+                return lines.clone();
+            }
+        }
+        let lines = self.build_rows(width);
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((fingerprint, width, lines.clone()));
+        lines
+    }
+
+    /// One full parse + render: the sidecar JSON and the journal replay behind
+    /// `plan_state`, both only when [`Self::rows`]'s fingerprint moved.
+    fn build_rows(&self, width: usize) -> Vec<String> {
         let plan = pir_builtin_mode::PlanFile::read(&self.path).ok().flatten();
         let Some(plan) = plan else {
             return vec![

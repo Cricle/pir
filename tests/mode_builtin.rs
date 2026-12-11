@@ -5027,3 +5027,118 @@ fn a_message_wrapped_errored_entry_is_a_failure_for_both_gates() {
         "an errored entry must count as a failed worker"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Plan panel frame cache (D7): a live_refresh panel re-read the sidecar and
+// replayed the journal on every tick (~4/s). The panel now keys on the
+// `(mtime, len)` of both files: unchanged files reuse the row strings, any
+// touch rebuilds exactly once.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plan_panel_reuses_rows_until_the_sidecar_or_journal_moves() {
+    use pir::plugins::builtin::plan::{plan_panel_fingerprint_for_tests, plan_panel_for_tests};
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-plan-panel-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let session_path = dir.join("session.jsonl");
+    std::fs::write(&session_path, b"").expect("session file");
+    let plan_path = dir.join("session.plan.json");
+
+    let session_arc: Arc<std::path::Path> = Arc::from(session_path.clone().into_boxed_path());
+    let handle = plan_panel_for_tests(plan_path.clone(), Some(session_arc));
+    let render = |width: usize| {
+        handle.component.render(&FactoryRenderContext {
+            width,
+            theme: None,
+            footer_data: None,
+            request_render: None,
+        })
+    };
+
+    // First frame with no sidecar: the "no plan submitted" rows, one read.
+    let empty = render(100);
+    assert!(
+        empty.join("\n").contains("no plan submitted yet"),
+        "{empty:?}"
+    );
+    assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Same files, same width: a pure cache hit.
+    let again = render(100);
+    assert_eq!(again, empty);
+    assert_eq!(
+        handle.reads.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "an unchanged fingerprint must not re-parse the sidecar/journal"
+    );
+
+    // A width change is a different render: rebuild.
+    let narrower = render(40);
+    assert_eq!(
+        handle.reads.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "rows are width-dependent, so the width is part of the key"
+    );
+    assert_ne!(narrower, empty, "a narrow render clips the rows");
+
+    // Writing the sidecar invalidates the cache: exactly one rebuild.
+    std::fs::write(
+        &plan_path,
+        serde_json::json!({
+            "version": 1,
+            "plan": "ship it",
+            "verification": ["cargo test"],
+            "tasks": [
+                {"id": 1, "subject": "do the thing", "status": "pending"},
+                {"id": 2, "subject": "check it", "status": "done"},
+            ],
+            "revised_at_ms": 1_700_000_000_000_u64,
+            "approval": null,
+        })
+        .to_string(),
+    )
+    .expect("write sidecar");
+    let with_plan = render(100);
+    let joined = with_plan.join("\n");
+    assert!(joined.contains("1/2 steps"), "{joined}");
+    assert!(joined.contains("do the thing"), "{joined}");
+    assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    let fingerprint = plan_panel_fingerprint_for_tests(&plan_path, Some(session_path.as_path()));
+    assert!(
+        fingerprint.plan.is_some(),
+        "the sidecar fingerprint is now present"
+    );
+    assert!(
+        fingerprint.journal.is_none(),
+        "no journal yet: its fingerprint stays absent (the panel treats missing as unchanged)"
+    );
+
+    // Touching the journal (a decision written by another process) also
+    // invalidates, even when the sidecar itself did not change.
+    let mut journal_path = session_path.as_os_str().to_owned();
+    journal_path.push(".foreman.jsonl");
+    std::fs::write(
+        std::path::PathBuf::from(journal_path),
+        b"{\"v\":1,\"event\":{\"type\":\"plan_requested\",\"id\":\"abc\"}}\n",
+    )
+    .expect("write journal");
+    assert!(
+        plan_panel_fingerprint_for_tests(&plan_path, Some(session_path.as_path()))
+            .journal
+            .is_some(),
+        "writing the journal gives it a fingerprint"
+    );
+    let _ = render(100);
+    assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
