@@ -400,19 +400,23 @@ fn find_page_start(bytes: &[u8], max_bytes: usize, max_entries: usize) -> usize 
     let max_entries = max_entries.max(1);
     // A trailing line without its newline terminator still counts as a line.
     let mut lines = usize::from(len > 0 && bytes[len - 1] != b'\n');
-    for index in (0..len).rev() {
-        if bytes[index] != b'\n' {
-            continue;
-        }
+    // Jump newline-to-newline instead of stepping byte by byte: a capped tail
+    // is mostly payload (a 512 KiB page over 1 KB lines is half a million
+    // skipped bytes), and `memrchr` keeps the reverse scan in the vectorized
+    // memchr path. Semantics are unchanged: only `\n` bytes bound the walk,
+    // and every returned offset is a line start.
+    let mut index = len;
+    while let Some(found) = memchr::memrchr(b'\n', &bytes[..index]) {
         // This newline terminates the line before it; the window starts after
         // it. `lines` counts the lines already covered to the right.
         if lines >= max_entries {
-            return index + 1;
+            return found + 1;
         }
         lines += 1;
-        if len - index >= max_bytes {
-            return index + 1;
+        if len - found >= max_bytes {
+            return found + 1;
         }
+        index = found;
     }
     0
 }
