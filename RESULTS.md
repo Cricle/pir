@@ -366,6 +366,24 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   doctests **33 passed / 7 ignored**；fmt/clippy 干净（CI `b480b5f`）。
 - 本轮 TUI 改动（`/subagents`、`/todos` overlay、原生通知、background
   完成提示）已在本地通过 fmt、clippy 和定向 nextest；提交后跑 CI。
+- 本轮 bug 审计（9 commits，`fix/print-check-floor-and-quality-harness`）：
+  - 全量 nextest 共 7136 项，跑了两遍：
+    - 第一遍 **7134 passed / 1 failed / 1 timed out**。唯一 FAIL 是
+      `unsafe_gate`：E7 给 `pir-tui/src/terminal.rs` 增加了第二个 unsafe
+      块（SIGTSTP raise 之外再加 `sigaction` 终止闩锁），allowlist 上限需要
+      随 reviewed 边界同步到 2；
+    - 在 allowlist 中把该文件上限改为 2（并写清 SAFETY 边界）后第二遍
+      **7135 passed / 1 timed out**。
+    - 两次 TIMEOUT 分别落在不同的真实计时用例上（`zz_merged_8`
+      tool_exposure、`zz_merged_1` sdk_extended 的 520 轮 session），单独用
+      nextest 重跑均通过（0.2s / 29.3s），属于高并发下的资源争用，不是代码
+      回归。fmt 与 `cargo clippy --lib --tests -- -D warnings` 全绿。
+  - ConPTY 真机：`s01–s06`、`s10`、`s14`、`s35`、`s55`、`s56`、`s59`、
+    `s60` 共 **13/13 PASS**（含 `/subagents`、todo/plan overlay、会话切换、
+    resume）。E7 的 Unix 信号路径只有 Unix 编译 + 单测覆盖，本机没有
+    Linux TUI 实跑环境。
+  - 修复面：AI 线协议 7 项、工具/任务 5 项、耐久性 2 项、性能 3 项、
+    UI 正确性 9 项（含 4 项 UI 回归 + 2 项“核实不改”）。
 - 新 TUI 面：
   - `/subagents` 或 `ctrl+shift+a`：列出 live/recent subagent runs，
     ↑/↓ 选择、enter 展开任务/模型/usage/输出、`x` 中止选中 run、esc 关闭。
