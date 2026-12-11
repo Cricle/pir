@@ -69,10 +69,18 @@ and, for protocol shapes, `schemas/`.
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude pir-native-shell --all-targets --all-features --locked -- -D warnings
 cargo test -p pir-sdk --test zz_merged_1        # ... through zz_merged_8
+cargo test --workspace --exclude pir-native-shell --doc --locked
 python -I scripts/check_docs.py
 python -I scripts/check_pwa.py
 python -I scripts/check_site.py
 ```
+
+Every line above is a step CI actually runs. The list is not a summary — it is
+the same work, and leaving a line out means CI finds the defect instead of you.
+The doctest line is the one that bit: a doc comment whose ```` ```text ```` block
+had ```` ```json ```` on the next line closed the outer fence, so rustdoc
+compiled the surrounding prose as Rust and the step failed on a file nobody had
+touched. Fence an example that itself contains fences with four backticks.
 
 `check_pwa.py` and `check_site.py` exist because two surfaces have no build step
 in CI: the phone PWA is plain ES modules with no bundler, and the site
