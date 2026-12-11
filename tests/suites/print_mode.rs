@@ -3255,7 +3255,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
             mcp_servers: Some(mcp.to_owned()),
         },
     );
-    let prompt = cache.sync(&registry, &[], None);
+    let prompt = cache.sync(&registry, &[], None, &[]);
     assert!(
         prompt.contains("<mcp_servers>") && prompt.contains("</mcp_servers>"),
         "the print prompt carries the section: {prompt}"
@@ -3274,7 +3274,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
     // Steady state, unchanged section: byte-identical bytes.
     assert_eq!(
         prompt,
-        cache.sync(&registry, &[], None),
+        cache.sync(&registry, &[], None, &[]),
         "an unchanged MCP section reuses the cached prompt"
     );
 
@@ -3285,7 +3285,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
          - mcp__slow (deferred): connected · 1 tool"
             .to_owned(),
     ));
-    let refreshed = cache.sync(&registry, &[], None);
+    let refreshed = cache.sync(&registry, &[], None, &[]);
     assert!(
         refreshed.contains("- mcp__slow (deferred): connected · 1 tool"),
         "the refreshed state lands on the next prompt: {refreshed}"
@@ -3297,7 +3297,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
 
     // Clearing it removes the section and restores the MCP-less bytes.
     cache.set_mcp_servers(None);
-    let without = cache.sync(&registry, &[], None);
+    let without = cache.sync(&registry, &[], None, &[]);
     assert!(!without.contains("mcp_servers"), "{without}");
     let mut plain = pir::coding_agent::print::PrintPromptCache::new(
         None,
@@ -3309,7 +3309,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
     );
     assert_eq!(
         without,
-        plain.sync(&registry, &[], None),
+        plain.sync(&registry, &[], None, &[]),
         "an MCP-less print prompt is byte-identical to the pre-section build"
     );
 }
@@ -5229,5 +5229,209 @@ fn no_session_multi_prompt_keeps_the_conversation() {
             vec!["system", "user", "assistant", "user", "assistant", "user"],
         ],
         "each positional prompt must continue the in-memory transcript"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-117: the first print request honours the lane's declaration
+// narrowing chosen in `before_agent_start` — a fresh print run must declare
+// the same small-lane surface RPC and a resumed print declare, not the full
+// pre-lane default loadout.
+// ---------------------------------------------------------------------------
+
+/// First provider request's declared tool names, sorted.
+fn request_tool_names(raw: &[u8]) -> Vec<String> {
+    let body: serde_json::Value = serde_json::from_slice(raw).expect("request body is JSON");
+    let mut names: Vec<String> = body
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `<tools>` bullet names in a request's leading system message, sorted.
+fn request_prompt_tool_names(raw: &[u8]) -> Vec<String> {
+    let body: serde_json::Value = serde_json::from_slice(raw).expect("request body is JSON");
+    let system = body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|message| message["role"].as_str() == Some("system"))
+        .expect("the request carries a system message");
+    let text = system["content"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            system["content"].as_array().map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+        })
+        .unwrap_or_default();
+    let Some(start) = text.find("<tools>") else {
+        return Vec::new();
+    };
+    let Some(end) = text[start..].find("</tools>") else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = text[start..start + end]
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter_map(|line| line.split(':').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `toolsAdded` names of the first persisted system row, sorted.
+fn persisted_declaration_names(temp: &TempDir) -> Vec<String> {
+    let sessions = temp.0.join("agent").join("sessions");
+    let mut file = None;
+    if let Ok(entries) = std::fs::read_dir(&sessions) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(nested) = std::fs::read_dir(&path) {
+                    for nested_entry in nested.flatten() {
+                        let candidate = nested_entry.path();
+                        if candidate.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                            file = Some(candidate);
+                        }
+                    }
+                }
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                file = Some(path);
+            }
+        }
+    }
+    let file = file.expect("the print run persists a session file");
+    let content = std::fs::read_to_string(&file).expect("read session file");
+    for line in content.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let message = &entry["message"];
+        if entry["type"] == "message" && message["role"] == "system" {
+            let mut names: Vec<String> = message["toolsAdded"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names.dedup();
+            return names;
+        }
+    }
+    Vec::new()
+}
+
+#[test]
+fn first_print_request_honours_the_lane_declaration() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("lane-declaration");
+    write_closed_pipe_agent(&temp, port);
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    let wire = request_tool_names(&bodies[0]);
+    let prompt_tools = request_prompt_tool_names(&bodies[0]);
+
+    // The small lane declares `read/bash/edit/write` (plus `tool_search` when
+    // registered) — never the inspection trio, background controls, todo or
+    // subagent. Before PIR-BIN-117 this first request carried all twelve of
+    // the pre-lane default loadout.
+    for absent in [
+        "find",
+        "grep",
+        "ls",
+        "bg_abort",
+        "bg_status",
+        "todo",
+        "subagent",
+    ] {
+        assert!(
+            !wire.iter().any(|name| name == absent),
+            "the small lane must not declare `{absent}`: {wire:?}"
+        );
+        assert!(
+            !prompt_tools.iter().any(|name| name == absent),
+            "the prompt's <tools> must not list `{absent}`: {prompt_tools:?}"
+        );
+    }
+    for expected in ["read", "bash", "edit", "write"] {
+        assert!(
+            wire.iter().any(|name| name == expected),
+            "the lane declares `{expected}`: {wire:?}"
+        );
+        assert!(
+            prompt_tools.iter().any(|name| name == expected),
+            "the prompt's <tools> lists `{expected}`: {prompt_tools:?}"
+        );
+    }
+    // The prompt and the wire describe ONE surface (PIR-BIN-117's second
+    // half): the prompt's bullet list is exactly the wire minus the tools
+    // that carry no snippet (the small lane's `send_to_agent`, which the wire
+    // declares but the prompt never lists).
+    let wire_without_snippetless: Vec<String> = wire
+        .iter()
+        .filter(|name| name.as_str() != "send_to_agent")
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompt_tools, wire_without_snippetless,
+        "the prompt's <tools> and the request's tools array must agree"
+    );
+
+    // The declaration persisted into the transcript records the SAME narrowed
+    // set, so a later resume replays the lane surface.
+    assert_eq!(
+        persisted_declaration_names(&temp),
+        wire,
+        "the persisted `toolsAdded` row must record the lane's declaration"
     );
 }

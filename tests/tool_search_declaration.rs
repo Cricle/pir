@@ -1201,12 +1201,17 @@ async fn run_print_prompt(
         &fixture.first_build,
         &fixture.active,
         declared_now.as_deref(),
+        &[],
     );
     // The system prompt follows the same cell (D6): the first prompt while the
     // declared set is unchanged, a re-render from the cached discovery inputs
     // once `tool_search` has loaded a match.
-    let system_prompt =
-        prompt_cache.sync(&fixture.registry, &fixture.active, declared_now.as_deref());
+    let system_prompt = prompt_cache.sync(
+        &fixture.registry,
+        &fixture.active,
+        declared_now.as_deref(),
+        &[],
+    );
     let result = pir::agent::agent_loop::run_with_options(
         deps,
         Context {
@@ -1420,6 +1425,7 @@ fn print_declarations_are_the_first_build_until_a_search_writes_the_cell() {
         &fixture.first_build,
         &fixture.active,
         Some(&fixture.active),
+        &[],
     );
     assert_eq!(
         names(&unchanged),
@@ -1435,6 +1441,7 @@ fn print_declarations_are_the_first_build_until_a_search_writes_the_cell() {
         &fixture.first_build,
         &fixture.active,
         Some(&loaded),
+        &[],
     );
     let rebuilt = names(&rebuilt);
     for expected in ["tool_search", "core_helper", "deferred_widget"] {
@@ -1465,7 +1472,7 @@ fn print_prompt_follows_the_declared_set_after_a_load() {
     let fixture = print_fixture("print-prompt-rebuild");
     let mut cache = print_prompt_cache(&fixture);
 
-    let first = cache.sync(&fixture.registry, &fixture.active, None);
+    let first = cache.sync(&fixture.registry, &fixture.active, None, &[]);
     let first_tools = tools_section(&first);
     assert!(first_tools.contains("tool_search"), "{first_tools}");
     assert!(first_tools.contains("core_helper"), "{first_tools}");
@@ -1479,7 +1486,7 @@ fn print_prompt_follows_the_declared_set_after_a_load() {
     // The cell after a successful search: the selection plus the match.
     let mut loaded = fixture.active.clone();
     loaded.push("deferred_widget".to_owned());
-    let rebuilt = cache.sync(&fixture.registry, &fixture.active, Some(&loaded));
+    let rebuilt = cache.sync(&fixture.registry, &fixture.active, Some(&loaded), &[]);
     let rebuilt_tools = tools_section(&rebuilt);
     for expected in ["tool_search", "core_helper", "deferred_widget"] {
         assert!(
@@ -1496,7 +1503,7 @@ fn print_prompt_follows_the_declared_set_after_a_load() {
     // byte-identically.
     assert_eq!(
         rebuilt,
-        cache.sync(&fixture.registry, &fixture.active, Some(&loaded))
+        cache.sync(&fixture.registry, &fixture.active, Some(&loaded), &[])
     );
 
     // The cache key is the DECLARED surface: an active-set entry the registry
@@ -1505,14 +1512,19 @@ fn print_prompt_follows_the_declared_set_after_a_load() {
     ghost.push("ghost_tool".to_owned());
     assert_eq!(
         rebuilt,
-        cache.sync(&fixture.registry, &fixture.active, Some(&ghost))
+        cache.sync(&fixture.registry, &fixture.active, Some(&ghost), &[])
     );
 
     // A cell that reverts to the seed re-renders the first prompt's bytes
     // (the discovery inputs are fixed and the render is deterministic).
     assert_eq!(
         first,
-        cache.sync(&fixture.registry, &fixture.active, Some(&fixture.active))
+        cache.sync(
+            &fixture.registry,
+            &fixture.active,
+            Some(&fixture.active),
+            &[]
+        )
     );
 }
 
@@ -1524,7 +1536,7 @@ fn print_prompt_follows_the_declared_set_after_a_load() {
 fn print_first_prompt_keeps_the_pre_cache_build_bytes() {
     let fixture = print_fixture("print-prompt-first-bytes");
     let mut cache = print_prompt_cache(&fixture);
-    let rendered = cache.sync(&fixture.registry, &fixture.active, None);
+    let rendered = cache.sync(&fixture.registry, &fixture.active, None, &[]);
 
     // The build `run_print` performed before the cache existed: `prompt_tools`
     // from the ACTIVE names and `hidden_tools` from `PrintToolLoadout::hidden`.

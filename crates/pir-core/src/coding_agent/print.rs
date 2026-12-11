@@ -2457,12 +2457,21 @@ pub fn print_initial_system_declaration(
 pub fn print_active_definitions(
     registry: &ToolRegistry,
     active: &[String],
+    plugin_hidden: &[String],
 ) -> Vec<crate::ai::types::Tool> {
     // `declared_tools` returns the tools in `active` order, so the request
     // array here follows the same order the prompt's `<tools>` section does
     // (PIR-BIN-064; see `PrintToolLoadout::definitions`).
     let declared = crate::agent::tool_execution::declared_tools(registry, active);
-    let (descriptions, hidden_declarations) = loadout_hook_changes(registry, active);
+    let (descriptions, mut hidden_declarations) = loadout_hook_changes(registry, active);
+    // A stateful plugin's declaration filter (`mode`'s lane/mode narrowing)
+    // composes with the per-tool `prepareLoadout` hides exactly like the
+    // session host's `build_tool_loadout`: the tool stays active and callable,
+    // only its declaration leaves the request. This set is resolved per
+    // prompt because the `mode` builtin chooses the task lane in
+    // `before_agent_start`, AFTER the invocation-level loadout was frozen
+    // (PIR-BIN-117).
+    hidden_declarations.extend(plugin_hidden.iter().cloned());
     crate::agent::tool_execution::declared_tool_definitions(
         &declared,
         &descriptions,
@@ -2611,11 +2620,21 @@ pub fn print_request_definitions(
     first_build: &[crate::ai::types::Tool],
     active: &[String],
     cell: Option<&[String]>,
+    plugin_hidden: &[String],
 ) -> Vec<crate::ai::types::Tool> {
-    match cell {
-        Some(names) if names != active => print_active_definitions(registry, names),
+    let mut definitions = match cell {
+        Some(names) if names != active => print_active_definitions(registry, names, plugin_hidden),
         _ => first_build.to_vec(),
+    };
+    // A stateful plugin's declaration filter resolved AFTER this invocation's
+    // loadout was frozen (the `mode` builtin chooses the task lane in
+    // `before_agent_start`, PIR-BIN-117): drop those names from the wire while
+    // leaving the tools active and callable, exactly like a session's
+    // per-iteration `build_tool_loadout` does.
+    if !plugin_hidden.is_empty() {
+        definitions.retain(|tool| !plugin_hidden.iter().any(|name| name == &tool.name));
     }
+    definitions
 }
 
 /// Run the Rust `prepareLoadout` fan-out for `active` (upstream
@@ -2659,7 +2678,11 @@ fn loadout_hook_changes(
 /// (already-active tools whose declarations requests omit). This is the same
 /// pair `print_tool_loadout` builds, so a rebuild renders the same surface a
 /// loadout resolved that way would have declared up front.
-fn print_prompt_state(registry: &ToolRegistry, active: &[String]) -> (Vec<String>, Vec<String>) {
+fn print_prompt_state(
+    registry: &ToolRegistry,
+    active: &[String],
+    plugin_hidden: &[String],
+) -> (Vec<String>, Vec<String>) {
     let declared: Vec<String> = crate::agent::tool_execution::declared_tools(registry, active)
         .iter()
         .map(|tool| tool.name().to_owned())
@@ -2678,6 +2701,16 @@ fn print_prompt_state(registry: &ToolRegistry, active: &[String]) -> (Vec<String
         .cloned()
         .collect();
     hidden.extend(not_already_hidden);
+    // Plugin-level declaration filters resolved for THIS prompt (the `mode`
+    // builtin's lane/mode narrowing, PIR-BIN-117). They join the prompt's
+    // `hiddenTools` input so the `<tools>`/`<rules>` sections describe exactly
+    // what the request declares, exactly like a session's
+    // `build_tool_loadout` → `sync_context_prompt` pair.
+    for name in plugin_hidden {
+        if !hidden.iter().any(|existing| existing == name) {
+            hidden.push(name.clone());
+        }
+    }
     (declared, hidden)
 }
 
@@ -2691,6 +2724,11 @@ struct PrintedPrompt {
     /// The prompt's `hiddenTools` input: every registered name the declared
     /// set leaves out, plus the `prepareLoadout` hidden declarations.
     hidden: Vec<String>,
+    /// The plugin-level declaration filter the render applied (`mode`'s
+    /// lane/mode narrowing, resolved per prompt by the caller). Part of the
+    /// cache key because the same active set under a different lane renders
+    /// different `<tools>`/`<rules>` sections.
+    plugin_hidden: Vec<String>,
     /// The `mcp_servers` section the prompt was rendered with (`None` = no
     /// such section). Re-read per prompt; a change re-renders.
     mcp_servers: Option<String>,
@@ -2837,6 +2875,7 @@ impl PrintPromptCache {
         registry: &ToolRegistry,
         active: &[String],
         cell: Option<&[String]>,
+        plugin_hidden: &[String],
     ) -> JsonValue {
         use crate::extensions::system_prompt_options::{
             ContextFileOption, SkillOption, SystemPromptOptions,
@@ -2846,7 +2885,7 @@ impl PrintPromptCache {
             Some(names) if names != active => names,
             _ => active,
         };
-        let (_, hidden) = print_prompt_state(registry, effective);
+        let (_, hidden) = print_prompt_state(registry, effective, plugin_hidden);
         let mut tool_snippets = std::collections::BTreeMap::new();
         let mut tool_guidelines = std::collections::BTreeMap::new();
         for tool in registry.iter() {
@@ -2911,26 +2950,31 @@ impl PrintPromptCache {
         registry: &ToolRegistry,
         active: &[String],
         cell: Option<&[String]>,
+        plugin_hidden: &[String],
     ) -> String {
         let effective: &[String] = match cell {
             Some(names) if names != active => names,
             _ => active,
         };
         if let Some(rendered) = &self.rendered {
-            if rendered.active == effective && rendered.mcp_servers == self.mcp_servers {
+            if rendered.active == effective
+                && rendered.plugin_hidden == plugin_hidden
+                && rendered.mcp_servers == self.mcp_servers
+            {
                 // Steady state: the registry and the hooks are fixed for the
-                // invocation, so the same active set and the same MCP section
-                // cannot render differently.
+                // invocation, so the same active set, plugin declaration filter
+                // and MCP section cannot render differently.
                 return rendered.prompt.clone();
             }
         }
-        let (declared, hidden) = print_prompt_state(registry, effective);
+        let (declared, hidden) = print_prompt_state(registry, effective, plugin_hidden);
         // The cache key is the DECLARED surface (declared names + hidden
         // declarations): an active-set change that only adds a name the
         // registry does not declare leaves the prompt identical, so reuse it.
         if self.rendered.as_ref().is_some_and(|rendered| {
             rendered.declared == declared
                 && rendered.hidden == hidden
+                && rendered.plugin_hidden == plugin_hidden
                 && rendered.mcp_servers == self.mcp_servers
         }) {
             if let Some(rendered) = self.rendered.as_mut() {
@@ -2966,6 +3010,7 @@ impl PrintPromptCache {
             active: effective.to_vec(),
             declared,
             hidden,
+            plugin_hidden: plugin_hidden.to_vec(),
             mcp_servers: self.mcp_servers.clone(),
             prompt: prompt.clone(),
             sections,
@@ -4411,7 +4456,7 @@ pub async fn run_print_with_environment(
         performance.profile() != crate::config::settings::PerformanceProfile::Efficient,
     );
     let prompt_build_started = crate::config::timings::start_phase();
-    prompt_cache.sync(&registry, &active, None);
+    prompt_cache.sync(&registry, &active, None, &[]);
     crate::config::timings::log_phase_once_opt(
         "prompt.system_prompt_build",
         "prompt.system_prompt_build",
@@ -4922,11 +4967,16 @@ pub async fn run_print_with_environment(
         // fixed). [`PrintPromptCache::sync`] reuses the first prompt
         // byte-identically while the declared set is unchanged.
         //
-        // Resolved HERE (before the session lock below) so the run's own
-        // loadout and its structured sections are available to the initial
-        // system declaration the host appends before the user message
-        // ([`print_append_initial_system_declaration`]).
-        let (prompt_tools, mut run_system_prompt, prompt_options, prompt_sections) = {
+        // `before_agent_start` runs HERE, before the declaration and the
+        // session lock: the `mode` builtin chooses the task lane in that
+        // dispatch, and the lane narrows the DECLARED surface. Resolving the
+        // prompt/definitions first froze the full pre-lane set into the first
+        // request of every fresh print run (PIR-BIN-117). The dispatch payload
+        // carries the pre-dispatch prompt/options, exactly like upstream's
+        // `_prepareRun` handing `_baseSystemPromptOptions` to the handlers;
+        // the request is re-derived from the post-dispatch plugin filter.
+        let mut before_agent_injected: Vec<Message> = Vec::new();
+        let (prompt_tools, run_system_prompt, run_plugin_hidden, prompt_sections) = {
             let current = resolved_active
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4938,28 +4988,85 @@ pub async fn run_print_with_environment(
             prompt_cache.set_mcp_servers(crate::coding_agent::context::mcp_servers_prompt_section(
                 plugins.as_deref(),
             ));
-            let run_system_prompt = prompt_cache.sync(&registry, &active, current.as_deref());
+            // The plugin-level declaration filter (`mode`'s lane/mode
+            // narrowing), pre-dispatch: it seeds the handler payload only.
+            let plugin_hidden = plugins
+                .as_deref()
+                .map(crate::plugins::PluginHost::hidden_tool_declarations)
+                .unwrap_or_default();
+            let run_system_prompt =
+                prompt_cache.sync(&registry, &active, current.as_deref(), &plugin_hidden);
+            let prompt_options = if extensions
+                .as_ref()
+                .is_some_and(|extensions| extensions.has_js_runtime())
+                || plugins
+                    .as_ref()
+                    .is_some_and(|plugins| plugins.has_handlers("before_agent_start"))
+            {
+                prompt_cache.system_prompt_options(
+                    &registry,
+                    &active,
+                    current.as_deref(),
+                    &plugin_hidden,
+                )
+            } else {
+                JsonValue::Null
+            };
+            // `before_agent_start` (per prompt, after `input`): handlers may
+            // replace the system prompt, mutate the structured options, or
+            // inject custom messages ahead of the turn. The injected messages
+            // are user messages appended after the starting prompt, the print
+            // projection of AgentSession's steering enqueue.
+            let mut handler_prompt: Option<String> = None;
+            if let Some(host) = plugins.as_deref() {
+                let before = dispatch_print_before_agent_start_with_rules(
+                    Some(host),
+                    &prompt,
+                    &input_images,
+                    run_system_prompt.clone(),
+                    prompt_options.clone(),
+                    performance.profile() != crate::config::settings::PerformanceProfile::Efficient,
+                )
+                .await;
+                handler_prompt = before.system_prompt;
+                for text in before.injected_messages {
+                    before_agent_injected.push(Message::User(UserMessage {
+                        role: UserRole::User,
+                        content: vec![ContentBlock::Text(TextContent {
+                            text,
+                            text_signature: None,
+                        })],
+                        tools_added: None,
+                        tools_removed: None,
+                        sections: None,
+                        timestamp: crate::ai::util::now_ms(),
+                    }));
+                }
+            }
+            // The lane is chosen now: re-resolve the plugin declaration filter
+            // and re-derive the prompt (and its structured sections) from it.
+            // A handler-returned replacement prompt still wins as the run's
+            // prompt TEXT, but the recorded sections follow the post-dispatch
+            // tool surface, exactly like upstream's
+            // `_preparePromptAndToolLoadout` rebuilding `hiddenTools` before
+            // diffing the sections.
+            let plugin_hidden = plugins
+                .as_deref()
+                .map(crate::plugins::PluginHost::hidden_tool_declarations)
+                .unwrap_or_default();
+            let rebuilt_prompt =
+                prompt_cache.sync(&registry, &active, current.as_deref(), &plugin_hidden);
             let prompt_sections = prompt_cache.sections().cloned().unwrap_or_default();
             (
-                print_request_definitions(&registry, &tools, &active, current.as_deref()),
-                run_system_prompt,
-                // `systemPromptOptions` is only readable by a JS runtime
-                // (`ctx.getSystemPromptOptions()`) or a `before_agent_start`
-                // handler (the event payload), exactly like AgentSession's
-                // snapshot gate. Building it unconditionally walked the
-                // registry and copied context files/skills for every prompt of
-                // an extension-free run.
-                if extensions
-                    .as_ref()
-                    .is_some_and(|extensions| extensions.has_js_runtime())
-                    || plugins
-                        .as_ref()
-                        .is_some_and(|plugins| plugins.has_handlers("before_agent_start"))
-                {
-                    prompt_cache.system_prompt_options(&registry, &active, current.as_deref())
-                } else {
-                    JsonValue::Null
-                },
+                print_request_definitions(
+                    &registry,
+                    &tools,
+                    &active,
+                    current.as_deref(),
+                    &plugin_hidden,
+                ),
+                handler_prompt.unwrap_or(rebuilt_prompt),
+                plugin_hidden,
                 prompt_sections,
             )
         };
@@ -4989,13 +5096,18 @@ pub async fn run_print_with_environment(
                                 .read()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .clone();
-                            let widening_prompt =
-                                prompt_cache.sync(&registry, &active, current.as_deref());
+                            let widening_prompt = prompt_cache.sync(
+                                &registry,
+                                &active,
+                                current.as_deref(),
+                                &run_plugin_hidden,
+                            );
                             let widening_tools = print_request_definitions(
                                 &registry,
                                 &tools,
                                 &active,
                                 current.as_deref(),
+                                &run_plugin_hidden,
                             );
                             compaction::paged_requires_widening(
                                 session,
@@ -5277,48 +5389,15 @@ pub async fn run_print_with_environment(
         }
 
         // This prompt's request declarations AND system prompt were resolved
-        // above, before the session lock (see the comment there).
-        // `before_agent_start` (per prompt, after `input`): handlers may
-        // replace the system prompt, mutate the structured options, or inject
-        // custom messages ahead of the turn. The injected messages are user
-        // messages appended after the starting prompt, the print projection
-        // of AgentSession's steering enqueue. They travel through
-        // `LoopOptions::preamble` (`append: true`) so the loop drives their
-        // full `message_start`/`message_end` lifecycle, applies a handler
-        // replacement, and persists the FINAL message — the same contract the
-        // AgentSession steering queue provides.
-        let mut before_agent_injected: Vec<Message> = Vec::new();
-        if let Some(host) = plugins.as_deref() {
-            let before = dispatch_print_before_agent_start_with_rules(
-                Some(host),
-                &prompt,
-                &input_images,
-                run_system_prompt.clone(),
-                prompt_options,
-                performance.profile() != crate::config::settings::PerformanceProfile::Efficient,
-            )
-            .await;
-            if let Some(prompt) = before.system_prompt {
-                run_system_prompt = prompt;
-            }
-            for text in before.injected_messages {
-                before_agent_injected.push(Message::User(UserMessage {
-                    role: UserRole::User,
-                    content: vec![ContentBlock::Text(TextContent {
-                        text,
-                        text_signature: None,
-                    })],
-                    tools_added: None,
-                    tools_removed: None,
-                    sections: None,
-                    timestamp: crate::ai::util::now_ms(),
-                }));
-            }
-            // Actionable side effects queued by the handler (`pi.sendMessage`
-            // steers into this run; appendEntry/setSessionName persist). This
-            // is the print analogue of AgentSession's drain while the run is
-            // starting (it counts as busy, so sendMessage joins the first
-            // request instead of starting a second run).
+        // above, including its `before_agent_start` dispatch (which the `mode`
+        // builtin uses to choose the task lane, PIR-BIN-117). Only the
+        // notification drain remains here: actionable side effects queued by
+        // those handlers (`pi.sendMessage` steers into this run;
+        // appendEntry/setSessionName persist). This is the print analogue of
+        // AgentSession's drain while the run is starting (it counts as busy, so
+        // sendMessage joins the first request instead of starting a second
+        // run). The injected handler messages were collected by the dispatch.
+        if plugins.is_some() {
             before_agent_injected.extend(
                 drain_print_extension_notifications(
                     plugins.as_ref(),

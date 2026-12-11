@@ -277,7 +277,16 @@ fn print_default_wire_surface_is_the_small_default_plan() {
     let (port, bodies) = spawn_mock();
     let dir = std::env::temp_dir().join(format!("pir-zz-builtin-a-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    write_agent(&dir, port, "{}");
+    // `builtin:mode` is off: its first-prompt lane sizing narrows the
+    // DECLARED surface (`foreman.md` "What a lane declares"), and this test
+    // pins the WIDE default plan the selection itself resolves. The lane's
+    // narrowing has its own end-to-end regression
+    // (`print_mode::first_print_request_honours_the_lane_declaration`).
+    write_agent(
+        &dir,
+        port,
+        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
+    );
     let tools = wire_tools(&dir, &bodies, &[]);
     // The core four plus the default-on builtins' tools.
     for expected in ["read", "bash", "edit", "write", "todo", "subagent"] {
@@ -303,7 +312,11 @@ fn print_tools_flag_activates_codemode_and_tool_search() {
     let (port, bodies) = spawn_mock();
     let dir = std::env::temp_dir().join(format!("pir-zz-builtin-b-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    write_agent(&dir, port, "{}");
+    write_agent(
+        &dir,
+        port,
+        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
+    );
     let tools = wire_tools(&dir, &bodies, &["--tools", "codemode,tool_search"]);
     for expected in ["codemode", "tool_search"] {
         assert!(
@@ -396,7 +409,11 @@ fn print_no_tools_flags_keep_extension_tool_semantics() {
     let (port, bodies) = spawn_mock();
     let dir = std::env::temp_dir().join(format!("pir-zz-builtin-f-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    write_agent(&dir, port, "{}");
+    write_agent(
+        &dir,
+        port,
+        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
+    );
     let tools = wire_tools(&dir, &bodies, &["--no-builtin-tools"]);
     assert!(
         tools.iter().any(|t| t == "todo"),
