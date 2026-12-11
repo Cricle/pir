@@ -535,6 +535,10 @@ approval_id 授权面、审批消费持久化等门禁修复）。
 - **TUI turn 延迟（`probe_turn_latency.py --mode mock`）**：首字节 0.127 s、
   ready 3.797 s、工具行 0.101 s、工具结果/终稿 0.177 s，进程 CPU 0.17 s、
   RSS 73→85 MB。
+- **全量测试收口（2026-12-12）**：`cargo nextest run --workspace
+  --no-fail-fast` **8438/8438 PASS，0 failed，56 skipped**（114.8 s）。上一轮
+  唯一失败项是 `ac3a7a4` 留下的过期 durable 测试（读侧不再截断 torn
+  tail），已由 `d4bb214` 按新契约重写并单独验证 `pir-durable` 811/811。
 
 ## 本轮已核实为“记录不改”的项
 
@@ -565,6 +569,13 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   列表整段重建（20k 条 `CachedSearchRow` move）；匹配扫描另 0.45ms。这已
   落在 60Hz 帧预算内，且只在“搜索打开 + 每帧带区滑动”的窄窗口出现；继续
   优化需要把 rows 也做成双缓冲/游标视图，改动面远大于收益，记不改。
+- **“运行结束后残留 `⠹ Working` 状态行”（2026-12-12，模拟复核后排除）**：
+  原始 ConPTY 字节流里确实能在 `TASK-DONE` 之后搜到 `── ⠧ Working ──`
+  片段，但那是**已被后续全屏重绘覆盖的中间帧**：把同一份字节流喂给 pyte
+  （120×40）后，x1/x2/x3 三张快照与最终日志的屏幕上都没有任何 `Working`
+  行，只剩 `say hi` / `TASK-DONE` / 空编辑器。/quit 后编辑器里出现
+  `say hi` 是 ↑ 历史回填（预期行为）。结论：不是缺陷；以后判断“屏幕上
+  有没有”必须以 pyte 渲染为准，不能 grep 原始 ANSI 字节流。
 
 ## 复现
 
