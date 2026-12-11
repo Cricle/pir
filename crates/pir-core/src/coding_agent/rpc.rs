@@ -432,6 +432,14 @@ async fn drain_extension_ui_notifications(session: &AgentSession, out: &Out) -> 
 enum OutWire {
     Value(Value),
     Text(String),
+    /// A sequencing marker, never written: the writer task answers it with
+    /// `done` once every line queued before it has been written. Session
+    /// events reach the writer through `line_tx` and a forwarder thread, so
+    /// "the session is idle" and "its `agent_settled` is on the wire" are
+    /// different moments; `abort` waits out the second one by queueing this
+    /// marker on the SAME bridge the event travels (posting it to the writer
+    /// directly races the forwarder, which still holds the line).
+    Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Handle to the stdout writer. All protocol lines are serialized through one
@@ -680,6 +688,14 @@ where
             // writer would have produced from the `Value`.
             let text = match wire {
                 OutWire::Text(text) => text,
+                // A barrier writes nothing; it only reports that every line
+                // queued ahead of it has already been written. This arm is a
+                // `continue` rather than a value so the marker never reaches
+                // the client as a line.
+                OutWire::Barrier(done) => {
+                    let _ = done.send(());
+                    continue;
+                }
                 OutWire::Value(value) => {
                     let value = IterativeValue(Some(value));
                     let Some(payload) = value.0.as_ref() else {
@@ -854,6 +870,39 @@ impl RpcServerState {
         }
     }
 
+    /// Wait until every session event queued so far has reached stdout.
+    ///
+    /// `agent_settled` travels `subscriber → line_tx → forwarder → out.tx`,
+    /// so a barrier written to `out.tx` can be answered while the forwarder
+    /// still holds the settled line behind it — which is how the abort
+    /// response used to overtake its own `agent_settled` under load. Queueing
+    /// the barrier on `line_tx` instead puts it behind every session event
+    /// already emitted, and the forwarder's FIFO order carries that
+    /// sequencing into the writer.
+    ///
+    /// `line_tx` is a blocking std channel: sending from a worker would park
+    /// it when the client stalls, so the send goes to the blocking pool.
+    async fn flush_session_events(&self) {
+        let Some(line_tx) = self
+            .session_event_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            // No attached session (or teardown already dropped the bridge):
+            // there are no session events to order against.
+            return;
+        };
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let queued = tokio::task::spawn_blocking(move || {
+            let _ = line_tx.send(OutWire::Barrier(done));
+        })
+        .await;
+        if queued.is_ok() {
+            let _ = wait.await;
+        }
+    }
+
     /// Drop the attached session's event-forwarder sender, closing its line
     /// channel (see the field docs).
     fn clear_session_event_sender(&self) {
@@ -957,17 +1006,19 @@ impl RpcServerState {
             "steer" => self.handle_steer(&value),
             "follow_up" => self.handle_follow_up(&value),
             // Upstream `abort` answers with bare success (no data payload) AND
-            // only once the session is idle (docs/rpc-commands.md "### abort":
-            // "Abort the current operation and wait for the session to become
-            // idle before responding"; `agent-session.ts:2498-2508` awaits
-            // `waitForIdle()`). The response is the barrier the contract
-            // promises, so a client that reacts to it may prompt again
-            // immediately: without the wait the run is still claimed for the
-            // ~14-230 ms settle window, where a plain prompt is rejected with
-            // "Agent is already processing" (PIR-BIN-073) and an accepted
-            // `steer`/`followUp` is parked in the inbox until the NEXT prompt
-            // and then inserted AFTER that prompt's message (out of order, and
-            // never delivered if no later prompt starts a run).
+            // only once the session is idle (upstream rpc-mode.ts:2498-2508
+            // awaits `waitForIdle()`: "Abort the current operation and wait
+            // for the session to become idle before responding"). The response
+            // is the barrier the contract promises, so a client that reacts to
+            // it may prompt again immediately: without the wait the run is
+            // still claimed for the ~14-230 ms settle window, where a plain
+            // prompt is rejected with "Agent is already processing"
+            // (PIR-BIN-073) and an accepted `steer`/`followUp` is parked in
+            // the inbox until the NEXT prompt and then inserted AFTER that
+            // prompt's message (out of order, and never delivered if no later
+            // prompt starts a run). `docs/remote.md` states the user-facing
+            // half: `abort` cancels the run on the same command surface the
+            // TUI and server transports share.
             //
             // `AgentSession::abort` itself stays synchronous: the TUI's Esc
             // path (`crates/pir-tui/src/terminal.rs` `WorkerCommand::Abort`) and the
@@ -978,6 +1029,14 @@ impl RpcServerState {
                 let session = self.attached()?;
                 session.abort();
                 session.wait_until_idle().await;
+                // Being idle is not the same as having published it: the run
+                // releases its claim when it settles, and the `agent_settled`
+                // announcing that settlement leaves the session's subscriber
+                // synchronously but reaches stdout through the forwarder
+                // thread. A response queued on `out.tx` therefore overtakes
+                // it; the barrier goes on the SAME bridge instead, so it only
+                // answers once the settled line has been written.
+                self.flush_session_events().await;
                 Ok(None)
             }
             // Legacy kebab-case alias: bare success, no state snapshot.

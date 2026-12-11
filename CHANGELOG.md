@@ -588,6 +588,18 @@ removed from `full`.
 
 ### Correctness and cross-platform
 
+- `fix(rpc)`: the `abort` response could overtake the abort's own
+  `agent_settled` under load, so a client that reacted to the response and
+  prompted again was rejected with "Agent is already processing"
+  (`PIR-BIN-073`). The response waited for the session to become idle, but
+  idle and published are two different moments: the settled line travels
+  `session subscriber → line_tx → forwarder thread → stdout writer`, and the
+  barrier was posted straight to the writer — ahead of a line the forwarder
+  still held. It now goes on the same bridge the event does, so the
+  forwarder's FIFO order carries the sequencing into the writer. The
+  failed-run path also emits `agent_settled` before releasing the run claim
+  instead of after, closing the window where `wait_until_idle()` could return
+  with the settlement not yet queued.
 - `fix(node)`: the Windows `err.errno` table carried seven wrong libuv
   constants (`ENOTEMPTY` was `-4060`, which is `ENOBUFS`; `ELOOP` was `-4054`,
   which is `ENOSYS`). It is now verbatim from `uv/errno.h`, and the private

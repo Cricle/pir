@@ -1101,6 +1101,15 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_aborted();
+        // Publish the failed run's settlement BEFORE the claim releases. An
+        // observer that waits for idle (the RPC `abort` barrier) is otherwise
+        // free to answer while this event has not even been queued, and on
+        // the aborted path that is the ordering the response must not
+        // violate. The comment below explains why the event is needed at all;
+        // only its position relative to `drop(guard)` moved.
+        if result.is_err() {
+            self.emit_session_event(SessionEvent::AgentSettled { aborted });
+        }
         drop(guard);
         if let Err(error) = &result {
             // Surface the run failure so hosts (and extensions) learn the run
@@ -1116,8 +1125,8 @@ impl AgentSession {
             // pi-pretty waiting for a settle that never arrives.
             // Session-level event: unlike the plugin dispatch below, this
             // reaches `AgentSession::on_session_event` subscribers
-            // unconditionally.
-            self.emit_session_event(SessionEvent::AgentSettled { aborted });
+            // unconditionally. It was already emitted above, before the claim
+            // released.
             if let Some(plugins) = &self.plugins {
                 emit_plugin_event(
                     plugins,
