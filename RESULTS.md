@@ -366,7 +366,7 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   doctests **33 passed / 7 ignored**；fmt/clippy 干净（CI `b480b5f`）。
 - 本轮 TUI 改动（`/subagents`、`/todos` overlay、原生通知、background
   完成提示）已在本地通过 fmt、clippy 和定向 nextest；提交后跑 CI。
-- 本轮 bug 审计（9 commits，`fix/print-check-floor-and-quality-harness`）：
+- 本轮 bug 审计（12 commits，`fix/print-check-floor-and-quality-harness`）：
   - 全量 nextest 共 7136 项，跑了两遍：
     - 第一遍 **7134 passed / 1 failed / 1 timed out**。唯一 FAIL 是
       `unsafe_gate`：E7 给 `pir-tui/src/terminal.rs` 增加了第二个 unsafe
@@ -378,10 +378,27 @@ approval_id 授权面、审批消费持久化等门禁修复）。
       tool_exposure、`zz_merged_1` sdk_extended 的 520 轮 session），单独用
       nextest 重跑均通过（0.2s / 29.3s），属于高并发下的资源争用，不是代码
       回归。fmt 与 `cargo clippy --lib --tests -- -D warnings` 全绿。
-  - ConPTY 真机：`s01–s06`、`s10`、`s14`、`s35`、`s55`、`s56`、`s59`、
-    `s60` 共 **13/13 PASS**（含 `/subagents`、todo/plan overlay、会话切换、
-    resume）。E7 的 Unix 信号路径只有 Unix 编译 + 单测覆盖，本机没有
-    Linux TUI 实跑环境。
+  - D5/D6/D8 落地后的全量 nextest（本轮新增 6 个测试，共 **7142 项**）：
+    **7137 passed / 3 failed / 2 timed out / 48 skipped**（另有 4 leaky，
+    nextest 的泄漏检测不计失败）。5 个问题逐一在空闲机器上单独重跑：
+    - `sdk_extended::live_session_tail_keeps_resident_window_bounded…`
+      （TIMEOUT 120s）单独 **PASS 75.7s**；
+    - `sdk_extended::transcript_of_resumed_large_paged_session…`
+      （TIMEOUT 120s）单独 **PASS 115.9s**——两者都贴着 120s 上限，
+      并发下必然超时；
+    - `mcp_integration::default_max_total_timeout…` 单独 **PASS 3.4s**
+      （全量时 11.8s）；
+    - `shell_command_timeout::a_shell_that_exited_before_a_chatty…`
+      单独 **PASS 2.8s**（全量时 6.3s）；
+    - `http_shims::server_streams_chunked_request_body_to_handler`
+      单独 PASS。
+    全部为 CPU/IO 争用导致的计时失败，无代码回归（机器空闲时 CPU 0%、
+    无编译进程）。
+  - ConPTY 真机（D5/D6/D8 落地后的二进制，mtime 21:59:42）：`s01–s06`、
+    `s10`、`s14`、`s35`、`s55`、`s56`、`s59`、`s60` 共 **13/13 PASS**
+    （289.6s；含 `/subagents`、todo/plan overlay、会话切换、resume picker
+    ——后者正是 D8 的重绘门控路径）。E7 的 Unix 信号路径只有 Unix 编译 +
+    单测覆盖，本机没有 Linux TUI 实跑环境。
   - 修复面（按实际落代码的条目计）：AI 线协议 6 项（A3 核实为上游
     `#partial()` 语义、不改；A7 的 `session_start` 补丁另计）、工具/任务
     5 项、耐久性 2 项（C1/C2；C3 核实为 warn 已可见）、性能 6 项（D1/D3/
