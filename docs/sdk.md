@@ -712,11 +712,11 @@ Recommended combinations:
 | Full CLI-equivalent surface | `full` (an embed rarely needs it) |
 
 There is no standalone `sqlite` feature (the node:sqlite/better-sqlite3 host shims ride `extensions`). `tui`,
-`env`, `server`, `cli`, and `mcp-sd` are host features an embed does not need; [`docs/FEATURES.md`](architecture.md#features)
-has the full matrix, the gating map and the measured per-feature optionality/minimality matrix (§4.1).
+`env`, `server`, `cli`, and `mcp-sd` are host features an embed does not need; [`docs/architecture.md#features`](architecture.md#features)
+has the full feature matrix and the gating map.
 
 Per-feature measured cost — release binary delta, packages added by `cargo tree`, and first-prompt / 100-round
-heap and WorkingSet — is tabulated in [`docs/FEATURES.md`](architecture.md#features) §4.1. Its measurement vehicle is an
+heap and WorkingSet — is tabulated in [`docs/archive/superseded/FEATURES.md`](archive/superseded/FEATURES.md) §4.1. Its measurement vehicle is an
 external consumer crate kept as local evaluation evidence at
 `.play/lanes/lane-sdk-dev/apps/quickstart-copy/` (gitignored working material, not part of the shipped
 package; not linked because `.play/` is absent from a fresh clone).
@@ -742,7 +742,7 @@ startup cost, and the loop is provider-I/O-bound. Numbers include the consumer's
 recorded measurement (the packaging round's `logs/lane-sdk-package/REPORT.md` is no longer in the tree); the
 surviving external-consumer pins are PIR-SDK-029 and
 `.play/evidence/lane-sdk-dev/round27-debug-budget/REPORT.md` (release quickstart 35,094,016 B; support-bot
-45,366,784 B). **Not comparable with [`FEATURES.md`](architecture.md#features) §4.1**: that matrix reports a GNU
+45,366,784 B). **Not comparable with [`FEATURES.md`](archive/superseded/FEATURES.md) §4.1**: that matrix reports a GNU
 consumer binary with fat tables (sdk-only ≈ 38 MB), while this table is Windows x64, fat LTO, one CGU,
 symbols stripped — same features, different artifact. Copy-paste profile:
 
@@ -765,15 +765,20 @@ in the table above; the tier-to-tier deltas are what the script is for.
 
 | Artifact | Features | Bytes | MiB | Deps |
 |---|---|---:|---:|---:|
-| `pir-minimal` | (none) | 18,651,648 | 17.79 | 147 |
-| `quickstart` | `sdk` | 19,526,656 | 18.62 | 147 |
-| `quickstart` | `sdk,session,skills` | 20,368,896 | 19.43 | 148 |
-| `quickstart` | `sdk,session,skills,provider-openai` | 21,976,576 | 20.96 | 158 |
-| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,641,536 | 23.50 | 161 |
+| `pir-minimal` | (none) | 18,625,536 | 17.76 | 149 |
+| `quickstart` | `sdk` | 19,949,568 | 19.03 | 149 |
+| `quickstart` | `sdk,session,skills` | 20,559,360 | 19.61 | 150 |
+| `quickstart` | `sdk,session,skills,provider-openai` | 22,369,792 | 21.33 | 160 |
+| `quickstart` | `sdk,session,skills,provider-openai,tools` | 24,688,128 | 23.54 | 163 |
 | `pir` (full CLI + TUI + extensions + all builtins) | `default` | 97,080,320 | 92.58 | 436 |
 
-The step from `pir-minimal` to `sdk` is now almost entirely the embedded
-provider catalog (`catalog`: 44 JSON resources, 852 KB of `include_str!`
+Measured 2026-12-10; the `pir` row is the earlier `default`-feature
+measurement, not re-run in that pass. `Deps` is the distinct normal-dependency
+package count (`cargo tree -e normal`), not the linked-code size, so a row can
+carry a package and strip all of its code.
+
+The step from `pir-minimal` to `sdk` is 1.26 MiB, most of it the embedded
+provider catalog (`catalog`: 43 JSON resources, 859 KB of `include_str!`
 behind `CATALOG_FILES`). `sdk` implies it because the facade resolves models
 from the builtin catalog before layering `models.json`. An embed that builds
 its own `Model` in code and never calls the builtin registry — what
@@ -803,7 +808,7 @@ tree. `session,skills` is the tail-page reader (`memmap2`) plus discovery;
 `provider-openai` adds the Responses/Codex/`pi-messages` adapters (10 packages);
 `tools` is the seven core tools. `extensions` is the large step and is
 deliberately absent from this ladder: no embed should pull it without choosing
-to (its cost is recorded per-feature in [`FEATURES.md`](architecture.md#features) §4.1, a GNU
+to (its cost is recorded per-feature in [`FEATURES.md`](archive/superseded/FEATURES.md) §4.1, a GNU
 consumer measurement — another artifact, so the two are not directly
 comparable).
 

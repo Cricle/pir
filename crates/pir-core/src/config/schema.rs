@@ -767,10 +767,11 @@ pub fn settings_schema() -> Value {
     );
     properties.insert(
         "showCacheMissNotices".into(),
-        bool_prop_with_default(
-            "Show cache cost and provider recovery notices.",
-            crate::config::defaults::settings_defaults::SHOW_CACHE_MISS_NOTICES,
-        ),
+        json!({
+            "type": "boolean",
+            "description": "Legacy setting migrated to notices.",
+            "deprecated": true,
+        }),
     );
     properties.insert(
         "externalEditor".into(),
@@ -1106,6 +1107,35 @@ pub fn settings_schema() -> Value {
                 "anthropicExtraUsage": {
                     "type": "boolean",
                     "default": true,
+                },
+            },
+            "additionalProperties": false,
+        }),
+    );
+    properties.insert(
+        "notices".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "cacheMisses": {
+                    "type": "boolean",
+                    "description": "Show a notice when a response re-bills a significant part of the prompt cache.",
+                    "default": false,
+                },
+                "cacheWarming": {
+                    "type": "boolean",
+                    "description": "Show the cost of cache warming requests.",
+                    "default": false,
+                },
+                "compactionCosts": {
+                    "type": "boolean",
+                    "description": "Show the cost of compactions and branch summaries.",
+                    "default": false,
+                },
+                "reasoningDrops": {
+                    "type": "boolean",
+                    "description": "Show a notice when a provider drops reasoning items from a request.",
+                    "default": false,
                 },
             },
             "additionalProperties": false,
@@ -2050,6 +2080,190 @@ pub fn render_config_schemas() -> Vec<(&'static str, Value)> {
         ("schemas/models.schema.json", models_schema()),
         ("schemas/settings.schema.json", settings_schema()),
         ("schemas/keybindings.schema.json", keybindings_schema()),
+        ("schemas/mcp.schema.json", mcp_schema()),
         ("schemas/theme.schema.json", theme_schema()),
     ]
+}
+
+/// The `mcp.json` schema (upstream v1.8.0 `mcp.schema.json`): server entries by
+/// name, each either a stdio program or a streamable-HTTP endpoint.
+///
+/// `protocol` is the v1.8.0 addition: `auto` keeps the `initialize` handshake
+/// and only falls back to the stateless `2026-07-28` revision for a server that
+/// rejects it; `2026-07-28` forces that revision for servers that speak both.
+pub fn mcp_schema() -> Value {
+    let protocol_property = json!({
+        "anyOf": [
+            {
+                "const": "auto",
+                "description": "initialize, and the stateless revision only for servers that reject it (default).",
+            },
+            {
+                "const": "2026-07-28",
+                "description": "Only the stateless revision, also for servers that speak both.",
+            },
+        ],
+        "description": "MCP protocol revision to use.",
+        "default": "auto",
+    });
+    let exposure = json!({
+        "anyOf": [
+            {
+                "const": "codemode",
+                "description": "Callable from codemode scripts, but not declared to the model (default).",
+            },
+            {
+                "const": "deferred",
+                "description": "Not declared to the model until tool_search loads it; then called directly.",
+            },
+            {
+                "const": "direct",
+                "description": "Declared to the model like a built-in tool.",
+            },
+            {
+                "const": "hidden",
+                "description": "Registered but unreachable.",
+            },
+            {
+                "const": "codemode-deferred",
+                "deprecated": true,
+                "description": "Alias for \"codemode\".",
+            },
+        ],
+    });
+    let tool_exposure = json!({
+        "type": "object",
+        "additionalProperties": exposure.clone(),
+        "description": "Exposure of single tools, overriding `exposure`.",
+    });
+    let description = json!({
+        "type": "string",
+        "description": "What the server offers, in a sentence.",
+    });
+    let enabled = json!({
+        "type": "boolean",
+        "description": "Set to false to keep the entry without connecting.",
+        "default": true,
+    });
+    let timeout = json!({
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "description": "Per-request timeout in seconds. Progress notifications from the server reset it.",
+        "default": 60,
+    });
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": schema_id("mcp"),
+        "$comment": "This file is generated from TypeScript source. Do not edit it manually; run npm run generate:schemas.",
+        "type": "object",
+        "properties": {
+            "$schema": { "type": "string" },
+            "mcpServers": {
+                "type": "object",
+                "patternProperties": {
+                    "^[A-Za-z0-9_-]+$": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": { "const": "stdio" },
+                                    "command": {
+                                        "type": "string",
+                                        "description": "One executable, not a shell command string; its arguments go in args. A leading ~/ names the home directory.",
+                                    },
+                                    "args": {
+                                        "type": "array",
+                                        "items": { "type": "string" },
+                                        "description": "Arguments passed to command.",
+                                    },
+                                    "env": {
+                                        "type": "object",
+                                        "additionalProperties": { "type": "string" },
+                                        "description": "Added to the server's environment.",
+                                    },
+                                    "cwd": {
+                                        "type": "string",
+                                        "description": "Relative paths resolve against the session working directory.",
+                                    },
+                                    "description": description,
+                                    "enabled": enabled,
+                                    "timeout": timeout,
+                                    "protocol": protocol_property,
+                                    "exposure": exposure.clone(),
+                                    "toolExposure": tool_exposure.clone(),
+                                },
+                                "required": ["command"],
+                                "additionalProperties": false,
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {
+                                        "anyOf": [
+                                            { "const": "http" },
+                                            { "const": "streamable-http" },
+                                        ],
+                                    },
+                                    "url": {
+                                        "type": "string",
+                                        "pattern": "^https?://\\S",
+                                        "description": "Streamable HTTP endpoint. The legacy SSE transport is not supported.",
+                                    },
+                                    "headers": {
+                                        "type": "object",
+                                        "additionalProperties": { "type": "string" },
+                                        "description": "Sent with every request.",
+                                    },
+                                    "oauth": { "type": "object" },
+                                    "auth": {
+                                        "type": "object",
+                                        "properties": {
+                                            "provider": {
+                                                "type": "string",
+                                                "minLength": 1,
+                                                "description": "A provider name, as used with /login.",
+                                            },
+                                        },
+                                        "required": ["provider"],
+                                        "additionalProperties": false,
+                                    },
+                                    "description": description,
+                                    "enabled": enabled,
+                                    "timeout": timeout,
+                                    "protocol": protocol_property,
+                                    "exposure": exposure.clone(),
+                                    "toolExposure": tool_exposure.clone(),
+                                },
+                                "required": ["url"],
+                                "additionalProperties": false,
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "enabled": {
+                                        "type": "boolean",
+                                        "description": "Overrides the user-level server's enabled state.",
+                                    },
+                                    "exposure": exposure.clone(),
+                                    "toolExposure": tool_exposure.clone(),
+                                },
+                                "additionalProperties": false,
+                                "description": "A project entry without command, url, or type: overrides only enabled, exposure, and toolExposure of the user-level server with the same name.",
+                            },
+                        ],
+                    },
+                },
+                "additionalProperties": false,
+                "description": "Servers by name. Names may contain only letters, digits, _, and -.",
+            },
+            "autoEnableCodemode": {
+                "type": "boolean",
+                "default": true,
+                "description": "Activate the codemode tool when a server with codemode exposure connects. A project value overrides the user-level one.",
+            },
+        },
+        "additionalProperties": false,
+        "title": "Pi MCP Servers",
+        "description": "MCP server configuration for the pi coding agent (mcp.json).",
+    })
 }

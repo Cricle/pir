@@ -8,7 +8,7 @@
 3. local project — the same file with `-l`/`--local` writes
 
 The authoritative shape is [`schemas/settings.schema.json`](../schemas/settings.schema.json)
-(67 top-level keys besides `$schema`, validated with `deny_unknown_fields` where
+(68 top-level keys besides `$schema`, validated with `deny_unknown_fields` where
 noted). This page groups them by purpose; the schema's `description` fields
 carry the exact semantics. Unknown keys are preserved, not rejected, except
 inside MCP server config.
@@ -23,7 +23,14 @@ inside MCP server config.
 | `modelThinkingLevels` | Per-model thinking-level overrides |
 | `thinkingBudgets` | Token budgets per thinking level |
 | `hideThinkingBlock` | Collapse reasoning in the transcript |
-| `showCacheMissNotices` | Surface cache-miss notices |
+| `notices.cacheMisses` | Notice when a response re-bills a significant part of the prompt cache |
+| `notices.cacheWarming` | Show the cost of cache warming requests |
+| `notices.compactionCosts` | Show the cost of compactions and branch summaries |
+| `notices.reasoningDrops` | Notice when a provider drops reasoning items from a request |
+
+`showCacheMissNotices` is the pre-v1.6.1 spelling: on every load it fans out to
+all four `notices.*` flags (keys already set in `notices` win) and is then
+deleted. The four flags all default to `false`.
 
 ## Tools
 

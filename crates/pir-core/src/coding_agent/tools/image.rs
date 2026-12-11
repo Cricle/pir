@@ -19,7 +19,7 @@
 //   print keeps its (`tui`-backed) attachment path without `image-tools`.
 //   `tui` alone does not compile these helpers: the TUI's own `image` crate
 //   use (preview/settings) lives in `src/tui`, and read attachment is strictly
-//   the `image-tools` feature (docs/FEATURES.md §5).
+//   the `image-tools` feature (docs/architecture.md#features).
 #[cfg(feature = "image-resize")]
 use base64::Engine as _;
 

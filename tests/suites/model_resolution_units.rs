@@ -200,8 +200,8 @@ fn glob_matches_patterns() {
 }
 
 #[test]
-fn default_model_map_matches_upstream_v152() {
-    // model-resolver.ts:20-59 at v1.5.2. Every id
+fn default_model_map_matches_upstream_v180() {
+    // model-resolver.ts:18-62 at v1.8.0. Every id
     // also exists in the bundled catalog (`catalog_includes_default_models`
     // below), so the fallback path can actually select it.
     use pir::ai::providers::resolution::default_model_per_provider;
@@ -210,8 +210,12 @@ fn default_model_map_matches_upstream_v152() {
     let expected = [
         ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
         ("anthropic", "claude-opus-5-5"),
-        ("openai", "gpt-6.1-sol"),
-        ("azure", "gpt-6.1-sol"),
+        ("openai", "gpt-6.2-sol"),
+        ("azure", "gpt-6.2-sol"),
+        ("openai-codex", "gpt-6.2-sol"),
+        // v1.8.0 deliberately keeps Copilot on 6.1 Sol (upstream
+        // model-resolver.ts:31); do not "fix" this into 6.2.
+        ("github-copilot", "gpt-6.1-sol"),
         ("google", "gemini-4-argon"),
         ("google-vertex", "gemini-4-argon"),
         ("openrouter", "moonshotai/kimi-k2.7-code"),

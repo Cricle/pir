@@ -863,6 +863,44 @@ fn d2_litellm_pre_call_context_window_error_is_overflow() {
     assert!(is_context_overflow(&message, Some(262_144)));
 }
 
+/// v1.8.0 overflow additions: OpenCode Go's byte-limit wording, and the
+/// `request_too_large` identifier boundary (#11057).
+#[test]
+fn v18_opencode_go_body_limit_and_request_too_large_boundary() {
+    // OpenCode Go sends a request byte-size limit as HTTP 400.
+    for text in [
+        r#"400: {"message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes"}"#,
+        "decoded body exceeds 50331648 bytes",
+        "decoded body exceeds 1048576 bytes",
+    ] {
+        assert!(
+            is_context_overflow(&error_message("opencode-go", text), Some(1_000_000)),
+            "expected overflow: {text}"
+        );
+    }
+
+    // The bare `request_too_large` code still classifies...
+    assert!(is_context_overflow(
+        &error_message("anthropic", "request_too_large"),
+        Some(1_000_000)
+    ));
+    assert!(is_context_overflow(
+        &error_message("anthropic", "API error: request_too_large"),
+        Some(1_000_000)
+    ));
+    // ...but not when embedded in a longer identifier (#11057).
+    for text in [
+        "my_request_too_large_handler failed",
+        "request_too_large_v2",
+        "xrequest_too_largey",
+    ] {
+        assert!(
+            !is_context_overflow(&error_message("anthropic", text), Some(1_000_000)),
+            "expected NOT overflow: {text}"
+        );
+    }
+}
+
 #[test]
 fn d2_zhipu_1308_usage_limit_fails_fast() {
     use pir::ai::util::is_retryable_assistant_error;
@@ -911,4 +949,172 @@ fn d2_mid_reply_stream_cut_short_is_retryable() {
         "anthropic",
         "the request was cut short",
     )));
+}
+
+// ---------------------------------------------------------------------------
+// v1.6.1 `after_provider_response` per-response semantics (upstream
+// `8a57d42a5`; `provider-retry.ts:126-133`): the observer fires once for every
+// HTTP response that carries a status — a retryable 4xx/5xx, the final 2xx,
+// and each retried attempt — and never for a pre-body network failure.
+// ---------------------------------------------------------------------------
+
+/// Observer that pushes every observed status into a shared vec.
+fn recording_hook(
+    observed: &Arc<std::sync::Mutex<Vec<u16>>>,
+) -> Arc<dyn Fn(u16, BTreeMap<String, String>) -> BoxFuture<'static, ()> + Send + Sync> {
+    let observed = Arc::clone(observed);
+    Arc::new(move |status, _headers| {
+        let observed = Arc::clone(&observed);
+        Box::pin(async move {
+            observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(status);
+        })
+    })
+}
+
+fn taken(observed: &Arc<std::sync::Mutex<Vec<u16>>>) -> Vec<u16> {
+    observed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Answers each attempt with the next scripted status, then 200.
+struct SequencedTransport {
+    statuses: std::sync::Mutex<Vec<u16>>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl HttpTransport for SequencedTransport {
+    fn execute(&self, _request: HttpRequest) -> BoxFuture<'_, AiResult<HttpResponse>> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let status = {
+            let mut statuses = self
+                .statuses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if statuses.is_empty() {
+                200
+            } else {
+                statuses.remove(0)
+            }
+        };
+        Box::pin(async move {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                "retry-after-ms",
+                reqwest::header::HeaderValue::from_static("1"),
+            );
+            let body: Vec<u8> = if status == 200 {
+                b"data: {\"ok\":true}
+
+"
+                .to_vec()
+            } else {
+                b"server error".to_vec()
+            };
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(HttpBodyChunk::new(
+                    body,
+                ))])),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn d2_after_provider_response_observes_every_attempt_not_just_the_final_2xx() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+    let client = ProviderRequestClient::with_transport(
+        ProviderRequestConfig {
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 1024 * 1024,
+            max_retries: 3,
+            max_retry_delay: Duration::from_secs(1),
+            proxy_url: None,
+            http_idle_timeout: None,
+        },
+        Arc::new(SequencedTransport {
+            statuses: std::sync::Mutex::new(vec![429, 429]),
+            requests: Arc::clone(&requests),
+        }),
+    );
+    let mut hooks = ProviderStreamHooks::default();
+    hooks.after_provider_response = Some(recording_hook(&observed));
+
+    let mut chunks = Vec::new();
+    client
+        .post_json_streaming_with_no_retry_statuses(
+            pir::ai::transport::StreamingRequest::new(
+                reqwest::Method::POST,
+                "https://example.invalid/v1/messages",
+                &BTreeMap::new(),
+                None,
+                &hooks,
+            ),
+            &serde_json::json!({"input": "hello"}),
+            &[],
+            &mut |chunk: &[u8]| {
+                chunks.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await
+        .expect("the third attempt is a 200");
+
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        taken(&observed),
+        vec![429, 429, 200],
+        "one observation per response: each retried attempt and the success"
+    );
+}
+
+#[tokio::test]
+async fn d2_after_provider_response_fires_once_for_a_non_retryable_error_status() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+    let client = ProviderRequestClient::with_transport(
+        ProviderRequestConfig {
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 1024 * 1024,
+            max_retries: 0,
+            max_retry_delay: Duration::from_secs(1),
+            proxy_url: None,
+            http_idle_timeout: None,
+        },
+        Arc::new(StatusOnlyTransport {
+            status: 400,
+            requests: Arc::clone(&requests),
+        }),
+    );
+    let mut hooks = ProviderStreamHooks::default();
+    hooks.after_provider_response = Some(recording_hook(&observed));
+
+    let error = client
+        .post_json_streaming_with_no_retry_statuses(
+            pir::ai::transport::StreamingRequest::new(
+                reqwest::Method::POST,
+                "https://example.invalid/v1/messages",
+                &BTreeMap::new(),
+                None,
+                &hooks,
+            ),
+            &serde_json::json!({"input": "hello"}),
+            &[],
+            &mut |_chunk: &[u8]| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, AiError::NonRetryable(_)), "{error:?}");
+    assert_eq!(
+        taken(&observed),
+        vec![400],
+        "an error response is observed even though the call fails"
+    );
 }

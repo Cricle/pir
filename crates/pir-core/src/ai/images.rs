@@ -51,8 +51,11 @@ pub async fn generate_images_with(
 ) -> AssistantImages {
     let signal = options.signal.as_ref();
     match model.api {
-        ImageApi::OpenRouterImages => {
+        ImageApi::OpenRouterChatImages => {
             generate_openrouter_images(model, context, options, signal).await
+        }
+        ImageApi::OpenRouterImages => {
+            generate_openrouter_images_endpoint(model, context, options, signal).await
         }
     }
 }
@@ -162,12 +165,13 @@ pub fn resolve_classifier_api_key_with_env(
 }
 
 // ---------------------------------------------------------------------------
-// OpenRouter images (upstream `api/openrouter-images.ts`)
+// OpenRouter chat-completions images (upstream `api/openrouter-chat-images.ts`,
+// renamed from `openrouter-images` in v1.8.0)
 // ---------------------------------------------------------------------------
 
 /// Build the OpenRouter chat-completions request for one image generation
-/// (upstream `buildParams`). Pure: URL + headers + body, so tests assert the
-/// wire shape without a network. Public for tests/.
+/// (upstream `buildChatParams`). Pure: URL + headers + body, so tests assert
+/// the wire shape without a network. Public for tests/.
 pub fn build_openrouter_images_request(
     model: &ImageModel,
     context: &ImagesContext,
@@ -332,6 +336,163 @@ fn is_media_type(meta: &str) -> bool {
             })
     };
     is_token(top) && is_token(sub)
+}
+
+// OpenRouter `POST /images` (upstream `api/openrouter-images.ts`, v1.8.0)
+// ---------------------------------------------------------------------------
+
+/// Build the OpenRouter `POST <baseUrl>/images` request for one image
+/// generation (upstream `buildParams` in `api/openrouter-images.ts`). Pure:
+/// URL + headers + body, so tests assert the wire shape without a network.
+///
+/// The body is NOT the chat shape: the prompt is a single string, the input
+/// images ride `input_references`, the response format is requested as
+/// `b64_json`, and the size knobs are top-level `aspect_ratio` / `resolution`
+/// (upstream sends `image_config.{aspect_ratio,image_size}` on the chat path
+/// instead). Public for tests/.
+pub fn build_openrouter_images_endpoint_request(
+    model: &ImageModel,
+    context: &ImagesContext,
+    api_key: &str,
+) -> AiResult<(String, BTreeMap<String, String>, JsonValue)> {
+    if model.base_url.is_empty() {
+        return Err(AiError::UnknownProvider(format!(
+            "image model {}/{model_id} has no base URL",
+            model.provider,
+            model_id = model.id
+        )));
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".to_owned(), format!("Bearer {api_key}"));
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    for (name, value) in &model.headers.clone().unwrap_or_default() {
+        headers.insert(name.clone(), value.clone());
+    }
+    let url = format!("{}/images", model.base_url.trim_end_matches('/'));
+    // Upstream joins the text parts with a blank line and trims; a prompt with
+    // no text at all is a request error (not a body the provider could read).
+    let prompt = context
+        .input
+        .iter()
+        .filter_map(|block| match block {
+            ImagesContent::Text { text } => Some(sanitize_surrogates(text)),
+            ImagesContent::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err(AiError::NonRetryable(
+            "Image generation request requires a text prompt".to_owned(),
+        ));
+    }
+    let input_references: Vec<JsonValue> = context
+        .input
+        .iter()
+        .filter_map(|block| match block {
+            ImagesContent::Text { .. } => None,
+            ImagesContent::Image { data, mime_type } => Some(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{mime_type};base64,{data}") },
+            })),
+        })
+        .collect();
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_owned(), JsonValue::String(model.id.clone()));
+    body.insert("prompt".to_owned(), JsonValue::String(prompt.to_owned()));
+    body.insert(
+        "response_format".to_owned(),
+        JsonValue::String("b64_json".to_owned()),
+    );
+    if !input_references.is_empty() {
+        body.insert(
+            "input_references".to_owned(),
+            JsonValue::Array(input_references),
+        );
+    }
+    Ok((url, headers, JsonValue::Object(body)))
+}
+
+/// Parse the OpenRouter `POST /images` response (upstream `parseResponse` in
+/// `api/openrouter-images.ts`). Public for tests/.
+pub fn parse_openrouter_images_endpoint_response(
+    body: &JsonValue,
+) -> AiResult<(Vec<ImagesContent>, Option<String>, Option<Usage>)> {
+    if !body.is_object() {
+        return Err(AiError::NonRetryable(
+            "Provider returned an unexpected response".to_owned(),
+        ));
+    }
+    let usage = body.get("usage").and_then(parse_openrouter_usage);
+    if let Some(error) = parse_openrouter_error(body.get("error")) {
+        return Err(AiError::NonRetryable(error));
+    }
+    let response_id = body
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    // Every usable image lives in `data[i].b64_json`. An entry without one is
+    // skipped (upstream `continue`), and a response that yields nothing is an
+    // error rather than silently empty output.
+    let mut output = Vec::new();
+    if let Some(items) = body.get("data").and_then(JsonValue::as_array) {
+        for item in items {
+            let Some(raw) = item.get("b64_json").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            // A `data:` URL carries its own type; otherwise the entry's
+            // `media_type` is authoritative and must be present — guessing one
+            // would mislabel the image (upstream's explicit guard).
+            if let Some((mime_type, data)) = parse_data_url(raw) {
+                output.push(ImagesContent::Image { data, mime_type });
+                continue;
+            }
+            let mime_type = item
+                .get("media_type")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if mime_type.is_empty() {
+                return Err(AiError::NonRetryable(
+                    "Provider returned an image without a media type".to_owned(),
+                ));
+            }
+            output.push(ImagesContent::Image {
+                data: raw.to_owned(),
+                mime_type: mime_type.to_owned(),
+            });
+        }
+    }
+    if output.is_empty() {
+        return Err(AiError::NonRetryable(
+            "Provider returned no inline image data".to_owned(),
+        ));
+    }
+    Ok((output, response_id, usage))
+}
+
+/// Upstream `parseOpenRouterError`: a provider-supplied error object becomes
+/// the failure message (`message`, else `Provider error (<code>)`).
+fn parse_openrouter_error(raw: Option<&JsonValue>) -> Option<String> {
+    let raw = raw?;
+    if !raw.is_object() {
+        return None;
+    }
+    if let Some(message) = raw.get("message").and_then(JsonValue::as_str) {
+        let message = message.trim();
+        if !message.is_empty() {
+            return Some(message.to_owned());
+        }
+    }
+    let code = match raw.get("code")? {
+        JsonValue::String(code) => code.trim().to_owned(),
+        JsonValue::Number(code) => code.to_string(),
+        _ => return None,
+    };
+    (!code.is_empty()).then(|| format!("Provider error ({code})"))
 }
 
 /// Usage from OpenRouter's chat-completions shape (upstream `parseUsage`).
@@ -521,4 +682,118 @@ pub fn unix_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// One OpenRouter image generation over the `POST <baseUrl>/images` endpoint
+/// (upstream `generateImages` in `api/openrouter-images.ts`, v1.8.0). Shares
+/// the chat adapter's auth/transport/error handling; only the URL, the body
+/// shape and the response parser differ.
+async fn generate_openrouter_images_endpoint(
+    model: &ImageModel,
+    context: &ImagesContext,
+    options: &ImagesRequestOptions,
+    signal: Option<&crate::ai::types::AbortSignal>,
+) -> AssistantImages {
+    let mut result = AssistantImages {
+        api: model.api,
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        output: Vec::new(),
+        response_id: None,
+        usage: None,
+        stop_reason: ImagesStopReason::Stop,
+        error_message: None,
+        timestamp: unix_millis(),
+    };
+    let Some(api_key) = resolve_api_key_with_env(
+        &model.provider,
+        options.api_key.as_deref(),
+        options.env.as_ref(),
+    )
+    .filter(|key| !key.is_empty()) else {
+        return error_result(
+            &mut result,
+            options_aborted(signal),
+            format!("No API key for provider: {}", model.provider),
+        );
+    };
+    let (url, mut headers, body) =
+        match build_openrouter_images_endpoint_request(model, context, &api_key) {
+            Ok(request) => request,
+            Err(error) => {
+                return error_result(&mut result, options_aborted(signal), error.user_message());
+            }
+        };
+    for (name, value) in &options.headers {
+        headers.insert(name.clone(), value.clone());
+    }
+    // Image generation is billed per completed image, so the upstream adapter
+    // defaults to no automatic retries; the caller may still override.
+    let client = match request_client(
+        options.timeout_ms,
+        options.max_retries,
+        options.max_retry_delay_ms,
+    ) {
+        Ok(client) => client,
+        Err(error) => {
+            return error_result(&mut result, options_aborted(signal), error.user_message());
+        }
+    };
+    let mut received = Vec::new();
+    let mut on_chunk = |chunk: &[u8]| {
+        received.extend_from_slice(chunk);
+        Ok(())
+    };
+    let no_hooks = crate::ai::types::ProviderStreamHooks::default();
+    let send = client.post_json_streaming(&url, &headers, &body, signal, &no_hooks, &mut on_chunk);
+    match send.await {
+        Ok((status, _headers)) => {
+            if !(200..300).contains(&status) {
+                return error_result(
+                    &mut result,
+                    options_aborted(signal),
+                    format!("OpenRouter images returned HTTP {status}"),
+                );
+            }
+        }
+        Err(error) => {
+            let aborted = matches!(error, AiError::Aborted);
+            return error_result(
+                &mut result,
+                aborted || options_aborted(signal),
+                error.user_message(),
+            );
+        }
+    }
+    let parsed: JsonValue = match serde_json::from_slice(&received) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return error_result(
+                &mut result,
+                options_aborted(signal),
+                format!("OpenRouter images returned an unreadable response: {error}"),
+            );
+        }
+    };
+    match parse_openrouter_images_endpoint_response(&parsed) {
+        Ok((output, response_id, mut usage)) => {
+            result.output = output;
+            result.response_id = response_id;
+            if let Some(usage) = usage.as_mut() {
+                price_usage(usage, model.cost.rates.input, model.cost.rates.output);
+                // `POST /api/v1/images` may report `usage.cost` directly
+                // without `is_byok` (upstream `allowDirectCostWithoutByok`):
+                // that provider-billed total wins over the catalog estimate.
+                if let Some(cost) = parsed.get("usage").and_then(|usage| usage.get("cost")) {
+                    if let Some(cost) = cost.as_f64().filter(|cost| *cost >= 0.0) {
+                        usage.cost.total = cost;
+                        usage.cost.total_from_provider = Some(true);
+                    }
+                }
+            }
+            result.usage = usage;
+            result
+        }
+        Err(error) => error_result(&mut result, options_aborted(signal), error.user_message()),
+    }
 }

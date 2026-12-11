@@ -116,6 +116,22 @@ pub struct SessionTab {
     pub draft: String,
 }
 
+/// Which agent's conversation the transcript area shows.
+///
+/// The main agent and every subagent run are separate conversations: the main
+/// transcript stays the main agent's, and `ctrl+shift+s` switches the whole
+/// transcript area to one subagent's conversation and back. A subagent's
+/// conversation is ephemeral (the child session has no session file), so the
+/// view is addressed by the activity board's run id, not by a path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentView {
+    /// The main agent's transcript.
+    #[default]
+    Main,
+    /// One subagent run's conversation, by activity-board run id.
+    Subagent(u64),
+}
+
 /// Longest first-user-message preview kept by [`session_tab_title`].
 const SESSION_TAB_TITLE_CHARS: usize = 60;
 
@@ -171,6 +187,25 @@ fn session_tab_preview(text: &str) -> Option<String> {
 pub fn active_tab_index(tabs: &[SessionTab], active_path: Option<&str>) -> Option<usize> {
     let active = active_path?;
     tabs.iter().position(|tab| tab.path == active)
+}
+
+/// The next [`AgentView`] in the `ctrl+shift+s` cycle.
+///
+/// Order: the main agent first, then every known subagent run in board order
+/// (oldest first, so a `ctrl+shift+s` right after launching lands on the run
+/// the user just started), then back to the main agent. A run that vanished
+/// from the board while it was focused falls back to the main agent.
+pub fn next_agent_view(current: AgentView, run_ids: &[u64]) -> AgentView {
+    if run_ids.is_empty() {
+        return AgentView::Main;
+    }
+    match current {
+        AgentView::Main => AgentView::Subagent(run_ids[0]),
+        AgentView::Subagent(id) => match run_ids.iter().position(|candidate| *candidate == id) {
+            Some(index) if index + 1 < run_ids.len() => AgentView::Subagent(run_ids[index + 1]),
+            _ => AgentView::Main,
+        },
+    }
 }
 
 /// Add `path` as a tab (deduplicating by path) and activate it. An existing

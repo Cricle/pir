@@ -35,6 +35,7 @@
 | 变量 | 含义 |
 |---|---|
 | `PIR_TOOL_EXECUTION` / `PIR_MAX_PARALLEL_TOOLS` / `PIR_FAIL_FAST` | 工具执行模式覆盖 / 并行工具批次上限 / 工具批次快速失败 |
+| `PI_BASH_COMMAND` | 由 pir 设置，不作为用户配置读取。Windows 的 Git Bash 下解析出的 `ShellConfig` 用 `env` 命令传输：长命令追加到 argv 会撑爆 Win32 命令行，所以 shell 以 `-c` runner 启动，先 eval 这个变量再 unset，子进程因此永不继承该命令。其他 shell 直接把命令作为末尾的 `-c` 参数。该传输上的排队 job spec 不带 `command`，命令文本改由这个变量交接（见 [sessions-and-jobs.md](sessions-and-jobs.md)） |
 | `PIR_MAX_TURNS` | print/RPC/server 的每 prompt 轮次上限（默认 1000；一个轮次 = 一次模型请求，而非一次 tool call）。只接受正整数；`0`/无效值保持默认。SDK 的 `AgentBuilder` 有自己的固定 1000 默认值，原生 `CreateAgentSessionOptions` 默认为 100；两者都不读此变量。TUI 忽略它，保持其 100 轮上限 |
 | `PIR_CODEMODE_WORKER=0` | 禁用 codemode worker 进程（改用线程回退） |
 | `PI_CODEMODE_MAX_WORKERS` | 整个进程中所有 session 同时存活的最大 codemode worker 进程数（默认 `2`）。正整数覆盖；`0`、负数或无效值保持默认。每次准入时都会读取，因此宿主可在运行时提高。后续脚本会等待空闲 worker；当一个进程运行多个 session（例如进程内 subagent）时应提高该值 |
@@ -47,9 +48,11 @@
 | `PIR_CONTEXT_MODE_ROUTING` / `PIR_CONTEXT_MODE_INDEX_RESULTS` | `context-mode` 的 `tool_call` 路由 / `tool_result` 自动索引。两者默认开启；由 `0`、`false`、`off` 或 `no` 禁用（未设置或任何其他值保持开启） |
 | `PI_EXT_MEMORY_MB` / `PI_EXT_STACK_MB` / `PI_EXT_GC_THRESHOLD_MB` / `PI_EXT_CALL_TIMEOUT_MS` / `PI_EXT_HOOK_TIMEOUT_MS` / `PI_EXT_BEFORE_AGENT_START_TIMEOUT_MS` | Extension 运行时 QuickJS 限制与生命周期预算（覆盖 `extensionLimits`；见 [extensions.md](extensions.md)） |
 | `PIR_GC_PROFILE` | Extension 运行时的具名 GC 节奏 profile：`low` / `balanced`（4 MiB GC 阈值）/ `throughput`（16 MiB）。只设置基础默认值——settings 文件和 `PI_EXT_GC_THRESHOLD_MB` 会覆盖它。空值或未知值会被忽略并给出诊断，保持内置默认 |
+| `PIR_EXT_JIT` | `1`/`on`/`true` 给 extension 运行时挂上分级 JIT 后端。只在 `js-jit` 构建里生效（发布的二进制不是这种构建）。默认关闭：一个真实插件（`pi-tool-repair`）在后端下运行略慢、体积多约 5 MB，而纯算术循环能到 1.2–2.4 倍。见 [extensions.md](extensions.md#jit-现状) |
 | `PIR_EXT_BYTECODE` | `0`/`false`/`off` 强制每个 JS shim 走源代码路径，而不用预编译的 QuickJS bytecode blob。开发辅助：blob 的 guard 头部记录的是 payload 而非源码，因此编辑 shim 的 `.js.txt` 而不重新生成，否则会加载旧代码 |
-| `PIR_EXT_BYTECODE_CACHE` | `0`/`false`/`off` 禁用磁盘 + 内存的 transpiled-module 缓存。默认开启：模块以 schema hash 为键，内存中上限 512 条 / 32 MiB，磁盘上 1024 个文件 / 64 MiB（淘汰至 768 条 / 48 MiB） |
-| `PIR_EXT_SHIM_SRC` | 非空（且不为 `0`/`false`/`off`）时，从 checkout 的 `src/extensions/api/js/*.js.txt` 读取每个 JS shim，而不用内嵌 blob。仅在编译时 checkout 路径仍存在时生效，因此安装后或移动过的二进制会静默继续使用 blob |
+| `PIR_EXT_BYTECODE_CACHE` | `0`/`false`/`off` 禁用磁盘 + 内存的 transpiled-module 缓存。默认开启：模块以 schema hash 为键，内存中上限 512 条 / 32 MiB，磁盘上 1024 个文件 / 64 MiB（淘汰至 768 条 / 48 MiB）。小于 1 KiB 的源码不进缓存：blob 约为源码 2 倍大，微模块重新编译比读回更便宜 |
+| `PIR_EXT_WARM` | `0`/`false`/`off` 关闭安装期预热。默认开启：`pir install`/`pir update` 会把包内扩展模块及其相对导入预编译进字节码缓存，因此安装后的第一次会话不再付转译/编译成本（输出 `Warmed N extension module(s)`）。只编译不执行（`Module::declare` 不会运行插件代码），且永不让安装失败 |
+| `PIR_EXT_SHIM_SRC` | 非空（且不为 `0`/`false`/`off`）时，从 checkout 的 `crates/pir-core/src/extensions/api/js/*.js.txt` 读取每个 JS shim，而不用内嵌 blob。仅在编译时 checkout 路径仍存在时生效，因此安装后或移动过的二进制会静默继续使用 blob |
 | `PIR_QJS_ALLOC` / `PIR_QJS_ALLOC_STATS` | `PIR_QJS_ALLOC=pool`（不区分大小写）让 extension 运行时选用 pool 分配器；包括未设置在内的其他所有值保持默认分配器。`PIR_QJS_ALLOC_STATS=1`（精确值）收集 pool 分配器统计；未选择 pool 时忽略 |
 | `PIR_PACKAGE_COMMAND_TIMEOUT_MS` | 单个 package manager / git 子进程的截止时间（默认 300000 = 5 分钟）。正整数可覆盖，以便慢速网络也能完成；`0`/格式错误保持默认。注册表查询或克隆卡住时，绝不能永远阻塞启动或交互式的 `pir install` |
 | `PIR_JS_MEMORY_MB` | `pir js` 运行的堆上限（MiB）。`0`/未设置 = 不设上限。格式错误的值（包括负数）会报告到 stderr 并被忽略。`pir js` 既不读 `PI_EXT_MEMORY_MB` 也不读 `extensionLimits` |
@@ -184,6 +187,7 @@
 | `PIR_ALLOW_SHARED_PROCESS_HOME=1` | 对固定 `HOME` 的测试同上 |
 | `PIR_ALLOW_SHARED_PROCESS_TEMP=1` | 对固定 `TMP`/`TEMP`/`TMPDIR` 的测试同上 |
 | `PIR_ALLOW_SHARED_PROCESS_PACKAGE_DIR=1` | 对固定 `PI_PACKAGE_DIR` 的测试同上 |
+| `PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS` | provider 流式 SSE 事件流的单流超时预算。knowledge/emulator 测试会设一个很短的预算（`150`），让卡住的流快速失败而不是耗尽生产预算；不设置则保持生产值 |
 
 在同一进程运行其他套件时设置其中任何一个，都会重新引入
 `.audit/review-2026-11-23/findings.jsonl` 中记录为 TEST-2 的竞态。

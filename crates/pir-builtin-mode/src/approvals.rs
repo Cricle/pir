@@ -99,6 +99,10 @@ pub struct ApprovalRecord {
     /// Whether this gates a worker delegation or a plan.
     #[serde(default)]
     pub kind: ApprovalKind,
+    /// The plan's check-list, when `kind == Plan`. Replays as empty for
+    /// records written before plans carried one.
+    #[serde(default)]
+    pub tasks: Vec<crate::plan_file::PlanTask>,
 }
 
 impl ApprovalRecord {
@@ -113,6 +117,7 @@ impl ApprovalRecord {
             plan: None,
             verification: None,
             kind: ApprovalKind::Worker,
+            tasks: Vec::new(),
         }
     }
 
@@ -127,6 +132,7 @@ impl ApprovalRecord {
             plan: Some(plan),
             verification: None,
             kind: ApprovalKind::Plan,
+            tasks: Vec::new(),
         }
     }
 
@@ -142,6 +148,12 @@ impl ApprovalRecord {
         let mut record = Self::plan(id, call, summary, plan);
         record.verification = verification;
         record
+    }
+
+    /// Attach the plan's check-list.
+    pub fn with_tasks(mut self, tasks: Vec<crate::plan_file::PlanTask>) -> Self {
+        self.tasks = tasks;
+        self
     }
 
     /// Whether the record is still awaiting a decision.

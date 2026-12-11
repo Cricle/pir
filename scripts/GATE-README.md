@@ -43,7 +43,7 @@ tens of minutes and prove nothing while an earlier one is red.
 | 5 | targeted suites | `powershell -NoProfile -File scripts/test_select.ps1` | the suites mapped to the changed files, plus the `pir`+`cli` smoke pair | ~1–2 min for a small subset (*lane-reported; not re-measured here*) |
 | 6 | full suite | `powershell -NoProfile -File scripts/test_fast.ps1` | **every** test binary, run concurrently, with load-flaky suites separated from real failures | 621–706 s = build 303–333 s + parallel 283–298 s across 253 suites at run time (`logs/test_fast3.log`, `logs/test_fast2.log`); the current tree has **16 test targets** for `pir-sdk` (8 merged `zz_merged_*` harnesses + 8 standalone targets; `cargo metadata --no-deps`) plus the per-crate suites the crate-test step runs |
 | 7 | doctests | `cargo test --doc` | the doc examples in `src/**` still compile and run | 16.3 s, 27 passed / 6 ignored (`logs/doctests2.log`) |
-| 8 | feature matrix | `bash scripts/feature_matrix.sh` | 72 documented configurations (51 lib + 11 bin + 2 SDK consumer + 8 smoke) each compile; the script's asserted header is the source of truth (see §2) | *unmeasured end-to-end*; individual rows from the lane sweep below |
+| 8 | feature matrix | `bash scripts/feature_matrix.sh` | 131 documented configurations (66 lib + 19 bin + 2 SDK consumer + 8 smoke, plus 36 support-crate rows) each compile; the script's asserted header is the source of truth (see §2) | *unmeasured end-to-end*; individual rows from the lane sweep below |
 | 9 | ConPTY battery | `python scripts/tui_conpty/run_battery.py` | the TUI works on a real pseudo-console: rendering, quit/restore, clipboard, streaming | 31 scenarios ≈ 543 s (`scripts/tui_conpty/out/sdk-battery-rerun/report.md`); 6 scenarios ≈ 105 s (`out/recon_before_subset/report.md`) |
 | 10 | memory + soak | see `scripts/soak/GATE-RUNBOOK.md` | the 20 MB/100 MB-session budget and long-run stability | per runbook |
 | 11 | release | `cargo build --release` | the shipped artifact builds (thin LTO, `codegen-units=4`) | 8 m 51 s was the fat-LTO figure (`logs/perf/20261016-firstbyte/release_build.log`); thin is markedly faster |
@@ -136,31 +136,40 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev_cycle.ps1
 bash scripts/feature_matrix.sh
 ```
 
-- **72 rows** — `scripts/feature_matrix.sh` is the source of truth (its header
-  comment and the asserted `EXPECTED_*` counts define the matrix): **51 library
-  rows** (`minimal`, `minimal+cli`, one row per non-provider feature —
-  including `session`, `skills`, `sdk`, `client`, `env-daemon`, `print`, `rpc`,
-  `export-html`, `tools`, the seven `tool-*` leaves, `grep-find` — the
-  documented `no-js` and `tui-slim` slim profiles, one row per `provider-*`
-  family, the high-risk pairs/triples, `all-features`, and `full`), **11 binary
-  rows** (`cli`, `cli,tool-read`, `cli,tools`, `cli,env-daemon`, `cli,client`,
-  `cli,mcp`, `cli,mcp-sd`, `cli,brush`, `cli,provider-openai`,
-  `cli,tui,provider-openai`, `full`), **2 `tests/sdk_consumer_*.rs` pins**
-  checked against the bare crate plus `sdk` (`--no-default-features --features
-  sdk`), and **8 smoke rows** (`cli`, `cli,tool-read`, `cli,tools`, `cli,mcp`,
-  `cli,provider-openai`, `cli,tui,provider-openai`, `full`, plus the
-  `rpc`-without-`export-html` off-arm).
+- **131 rows** — `scripts/feature_matrix.sh` is the source of truth: its header
+  comment names every row, and the asserted `EXPECTED_*` counts define the
+  matrix. Today: **66 library rows** (bare `minimal`, `minimal+cli`, one row
+  per selectable feature — the header names the documented exceptions — the
+  documented slim profiles, the high-risk pairs, `all-features`, `full`),
+  **19 binary rows**, **2 `tests/sdk_consumer_*.rs`
+  pins** checked against the bare crate plus `sdk`, **8 runtime-smoke rows**
+  (six bin profiles, `full`, and the `rpc`-without-`export-html` off-arm), plus
+  **36 support-crate rows** (`pir-*` × no-default / all-features).
 - The lib/bin/smoke row counts are asserted in the script
-  (`EXPECTED_LIB_ROWS=51`, `EXPECTED_BIN_ROWS=11`, `EXPECTED_SMOKE_ROWS=8`):
+  (`EXPECTED_LIB_ROWS=66`, `EXPECTED_BIN_ROWS=19`, `EXPECTED_SMOKE_ROWS=8`):
   adding a row without updating the header exits **2** before compiling
   anything. A missing `tests/sdk_consumer_*.rs` is a failed row, not a silent
   skip.
 - **All rows run even after a failure** (the point of a matrix is the complete
   list of broken configurations). **Exit 1** if any row fails, naming every
-  failed row; **exit 0** only when all 72 compile. **Exit 2** = wrong cwd,
+  failed row; **exit 0** only when all 131 compile. **Exit 2** = wrong cwd,
   row-count mismatch, or target dir could not be created.
-- Row output goes to `$CARGO_TARGET_DIR/feature-matrix.log` (last row only);
-  each failed row prints its own tail.
+- Row output: each shard writes `<label>.log` / `<label>.status` /
+  `<label>.tail` inside its own target dir, and the parent replays every row in
+  plan order once the shards finish — a four-way parallel run still prints one
+  deterministic transcript, with each failed row's tail under its `FAIL` line.
+- **Rows run in parallel by default.** `MATRIX_JOBS` (default **4**) splits the
+  queue round-robin across that many shards, each with its own
+  `$CARGO_TARGET_DIR/matrix-shard-<n>`; cargo locks a target dir per
+  invocation, so a shared dir would serialize the shards regardless. The rows,
+  flags, `--locked` and the OK/FAIL transcript are the same as a serial run —
+  only the scheduling changes. `MATRIX_JOBS=1` reproduces the old
+  strictly-serial behaviour; `MATRIX_KEEP_SHARDS=1` keeps the shard target
+  dirs (deleted afterwards by default).
+  Why it matters: a single row costs 22–26 s even with a warm target dir,
+  because a different feature set rebuilds `pir-core` and its dependents;
+  `CARGO_INCREMENTAL=1` does not rescue that across feature sets (measured), so
+  overlapping four rows is the only real lever.
 
 ### `scripts/gate_run_bins.ps1` / `gate_run_serial.ps1` / `gate_extract_failures.ps1`
 

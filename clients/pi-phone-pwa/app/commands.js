@@ -1,8 +1,7 @@
 import { buildPromptPayload, clearAttachments, syncAttachmentsWithPrompt } from "./attachments.js";
-import { insertCdCommand, replacePromptRange } from "./autocomplete.js";
+import { replacePromptRange } from "./autocomplete.js";
 import { renderCommandSuggestions } from "./autocomplete-controller.js";
 import { LOCAL_COMMAND_NAMES, THINKING_LEVELS } from "./constants.js";
-import { findLocalCommandDefinition } from "./command-catalog.js";
 import { el, state } from "./state.js";
 import { openSheet } from "./sheet-navigation.js";
 import { refreshAll, requestReload, sendLocalCommand, sendRpc } from "./transport.js";
@@ -179,9 +178,6 @@ export function tryHandleLocalCommand(text, { hasAttachments = false } = {}) {
     openSheet("tree");
     return "handled";
   }
-  if (name === "cd") {
-    return sendLocalCommand({ type: "cd", args }) ? "handled" : "blocked";
-  }
   if (name === "thinking") {
     if (args && THINKING_LEVELS.includes(args)) {
       sendRpc({ type: "set_thinking_level", level: args });
@@ -315,20 +311,6 @@ export async function submitPrompt({ steer = false } = {}) {
   autoResizeTextarea();
   renderCommandSuggestions();
   clearAttachments();
-}
-
-export function handleInsertOnlyLocalCommand(commandName) {
-  const definition = findLocalCommandDefinition(commandName);
-  if (!definition?.insertOnly) return false;
-
-  if (commandName === "cd") {
-    insertCdCommand();
-    renderCommandSuggestions();
-  } else {
-    insertSlashCommand(commandName);
-  }
-
-  return true;
 }
 
 export function prepareSessionSelection(sessionId) {

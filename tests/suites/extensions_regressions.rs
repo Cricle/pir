@@ -771,8 +771,7 @@ async fn a_detached_descendant_does_not_withhold_the_child_exit_event() {
     let handle = ExtensionHandle::start(handle_config(&dir, false)).expect("runtime start");
     seed_and_load(&handle, &dir, "detached.ts", DETACHED_EXIT_TS).await;
     // Generous: the pre-fix shape resolved only when the grandchild exited
-    // (12 s later); this bound still makes the regression observable while
-    // leaving room for process-spawn contention when the whole suite runs.
+    // (12 s later); this bound still makes the regression observable.
     handle.set_call_timeout(Duration::from_secs(25));
 
     let started = std::time::Instant::now();
@@ -785,8 +784,17 @@ async fn a_detached_descendant_does_not_withhold_the_child_exit_event() {
     .expect("detached_exit tool");
     let elapsed = started.elapsed();
     assert_eq!(result.content[0].text, "exit:0");
+    // The regression this pins is "the tool waited for the 12 s grandchild"
+    // vs "it returned once the direct child exited". Sizing the bound at 5 s
+    // made the *suite* observable too: run in parallel with the other 223
+    // tests, spawning `cmd` + powershell takes 8-10 s on a loaded host and the
+    // assertion fired on contention, not on the regression (reproduced on the
+    // unmodified engine). The signal is the gap between a ~10 s wait and the
+    // sub-second direct-child exit, so the bound sits between them: generous
+    // enough that process-spawn contention cannot trip it, still far below the
+    // pre-fix 12 s wait.
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(11),
         "the exit event must not wait for the detached pipe holder, took {elapsed:?}"
     );
 

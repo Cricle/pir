@@ -2904,7 +2904,10 @@ pub fn render_diff_text(diff_text: &str) -> String {
 /// details prove the footer is duplicated (upstream bash.ts:52-60): a
 /// truncated result whose text ends with `]` and whose last `\n\n[` block
 /// carries the full output path drops that block — the warning line below
-/// renders it instead. `#[doc(hidden)] pub` for
+/// renders it instead. When the file could not be written the footer carries
+/// the failure reason instead, and the same rule applies (upstream
+/// `renderers/bash.ts:44-50` uses `footerMarker = fullOutputPath ?? `
+/// `fullOutputError`). `#[doc(hidden)] pub` for
 /// `tests/suites/tui_messages_units.rs`.
 #[doc(hidden)]
 pub fn strip_shell_footer<'a>(output: &'a str, details: Option<&serde_json::Value>) -> &'a str {
@@ -2916,10 +2919,15 @@ pub fn strip_shell_footer<'a>(output: &'a str, details: Option<&serde_json::Valu
         .and_then(|truncation| truncation.get("truncated"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let Some(full_path) = details
+    let footer_marker = details
         .get("fullOutputPath")
         .and_then(serde_json::Value::as_str)
-    else {
+        .or_else(|| {
+            details
+                .get("fullOutputError")
+                .and_then(serde_json::Value::as_str)
+        });
+    let Some(footer_marker) = footer_marker else {
         return output;
     };
     if !truncated || !output.ends_with(']') {
@@ -2928,7 +2936,7 @@ pub fn strip_shell_footer<'a>(output: &'a str, details: Option<&serde_json::Valu
     let Some(footer_start) = output.rfind("\n\n[") else {
         return output;
     };
-    if output[footer_start..].contains(full_path) {
+    if output[footer_start..].contains(footer_marker) {
         output[..footer_start].trim_end()
     } else {
         output
@@ -2949,12 +2957,20 @@ pub fn shell_truncation_warning(details: Option<&serde_json::Value>) -> Option<S
     let full_path = details
         .get("fullOutputPath")
         .and_then(serde_json::Value::as_str);
-    if !truncated && full_path.is_none() {
+    let full_error = details
+        .get("fullOutputError")
+        .and_then(serde_json::Value::as_str);
+    if !truncated && full_path.is_none() && full_error.is_none() {
         return None;
     }
     let mut warnings: Vec<String> = Vec::new();
+    // Upstream `renderers/bash.ts:73-79`: the path wins; only when the file
+    // could not be written does the warning say why instead
+    // (`BashToolDetails.fullOutputError`).
     if let Some(path) = full_path {
         warnings.push(format!("Full output: {path}"));
+    } else if let Some(error) = full_error {
+        warnings.push(format!("Could not save the full output: {error}"));
     }
     if truncated {
         let truncation = truncation?;
@@ -5295,6 +5311,12 @@ pub fn subagent_result_body(
         result.get("pending").and_then(serde_json::Value::as_bool) == Some(true)
             || result.get("exitCode").and_then(serde_json::Value::as_i64) == Some(-1)
     });
+    // The collapsed row (`ctrl+o` off) is the transcript's default posture and
+    // must stay one line per run: a subagent now runs in the background by
+    // default, so its child conversation belongs in the full-screen view
+    // (`ctrl+shift+s`), not inline in the parent transcript. Expansion keeps
+    // the previous body verbatim, which is also the view an existing test
+    // asserts.
     let mut lines = Vec::new();
     for (index, result) in results.iter().enumerate() {
         let agent = result
@@ -5369,35 +5391,37 @@ pub fn subagent_result_body(
             lines.push(format!("  error: {error}"));
         }
         let mut rendered_messages = 0usize;
-        if let Some(messages) = result.get("messages").and_then(serde_json::Value::as_array) {
-            for message in messages {
-                let role = message
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("message");
-                // Upstream `getDisplayItems` (examples/extensions/subagent/
-                // index.ts:204-215) only shows assistant text/toolCall; a
-                // child toolResult (which may be a 50 KB spilled body) and
-                // system prompts are never rendered in the panel.
-                if matches!(role, "toolResult" | "system") {
-                    continue;
-                }
-                let text = subagent_content_text(
-                    message.get("content").unwrap_or(&serde_json::Value::Null),
-                );
-                if text.trim().is_empty() {
-                    continue;
-                }
-                rendered_messages += 1;
-                // Split embedded newlines into separate display lines so the
-                // visual-row cap below cannot be bypassed by one JSON string
-                // containing thousands of lines.
-                for (index, part) in text.split('\n').enumerate() {
-                    let part = part.trim_end_matches('\r');
-                    if index == 0 {
-                        lines.push(format!("  {role}: {part}"));
-                    } else {
-                        lines.push(format!("  {part}"));
+        if expanded {
+            if let Some(messages) = result.get("messages").and_then(serde_json::Value::as_array) {
+                for message in messages {
+                    let role = message
+                        .get("role")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("message");
+                    // Upstream `getDisplayItems` (examples/extensions/subagent/
+                    // index.ts:204-215) only shows assistant text/toolCall; a
+                    // child toolResult (which may be a 50 KB spilled body) and
+                    // system prompts are never rendered in the panel.
+                    if matches!(role, "toolResult" | "system") {
+                        continue;
+                    }
+                    let text = subagent_content_text(
+                        message.get("content").unwrap_or(&serde_json::Value::Null),
+                    );
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    rendered_messages += 1;
+                    // Split embedded newlines into separate display lines so
+                    // the visual-row cap below cannot be bypassed by one JSON
+                    // string containing thousands of lines.
+                    for (index, part) in text.split('\n').enumerate() {
+                        let part = part.trim_end_matches('\r');
+                        if index == 0 {
+                            lines.push(format!("  {role}: {part}"));
+                        } else {
+                            lines.push(format!("  {part}"));
+                        }
                     }
                 }
             }
@@ -5405,7 +5429,16 @@ pub fn subagent_result_body(
         if rendered_messages == 0 {
             lines.push(format!(
                 "  {}",
-                if pending {
+                if !expanded {
+                    // The collapsed row does not carry the child conversation
+                    // (a background run's transcript lives in the full-screen
+                    // view); the hint is what tells the user where it went.
+                    if pending {
+                        "(running · ctrl+shift+s shows the subagent conversation)"
+                    } else {
+                        "(ctrl+shift+s shows the subagent conversation)"
+                    }
+                } else if pending {
                     "(running...)"
                 } else {
                     "(no output)"

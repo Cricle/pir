@@ -809,6 +809,14 @@ pub enum Notification {
     AppendEntry {
         payload: JsonValue,
     },
+    /// `pi.appendUsage(record)` (upstream `ExtensionAPI.appendUsage`,
+    /// extensions/types.ts:1807-1811): record model usage that the session's
+    /// own messages do not carry. The payload is the serialized
+    /// [`UsageRecord`](crate::session_manager::UsageEntry) fields; the host
+    /// appends a `usage` session entry and emits `entry_appended`.
+    AppendUsage {
+        payload: JsonValue,
+    },
     Abort,
     SetSessionName(Option<String>),
     SetLabel {

@@ -92,6 +92,7 @@ fn tool_context(cwd: &Path, ledger: Arc<ReadLedger>) -> ToolContext {
         signal: None,
         nested: None,
         session_env: Some(Arc::new(ToolSessionEnv {
+            session: None,
             performance: pir::config::settings::PerformanceSettings::default(),
             live_model: None,
             live_thinking: None,

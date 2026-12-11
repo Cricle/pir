@@ -25,6 +25,15 @@
 //!   revisions cannot grow without bound.
 //! - `PIR_EXT_BYTECODE_CACHE=0` (also `false`/`off`) disables reads and
 //!   writes; deleting the directory is always safe.
+//! - Sources below [`MIN_CACHE_SOURCE_BYTES`] are not cached. A blob carries
+//!   the module record plus its debug table and is ~2x the source, so for a
+//!   tiny module the extra file read costs more than recompiling it. Measured
+//!   with the read included on both sides, 40 modules per size: a 0 KiB module
+//!   (11350 B of blobs) is 6.10 ms warm vs 3.18 ms cold, while a 1 KiB module
+//!   (82910 B of blobs) is already 1.34 ms warm vs 4.10 ms cold, and the gap
+//!   widens with size (128 KiB: 13.5 vs 134 ms). One kilobyte of source
+//!   (~44 KB of blobs for 40 modules) is therefore the cutoff below which the
+//!   cache is a net loss.
 //!
 //! Bump [`CACHE_SCHEMA`] whenever the transpiler's output for unchanged input
 //! changes (SWC upgrade, transpile options). QuickJS bytecode additionally
@@ -47,6 +56,11 @@ use sha2::{Digest, Sha256};
 /// dynamic `import()` from a cached module with "no function filename for
 /// import()". Changing the schema changes every key, so poisoned v1 entries are
 /// never read again.
+///
+/// Deliberately *not* bumped for the `quickjs-jit` migration: regenerating the
+/// AOT shim blobs with the JIT-ABI build produced byte-identical output for all
+/// 89 working-tree assets, so the bytecode serialization is unchanged and a v3
+/// entry remains a valid v3 payload.
 const CACHE_SCHEMA: &str = "pir-ext-bytecode-3";
 
 /// Environment switch: `0`, `false` or `off` disables the cache.
@@ -65,6 +79,14 @@ const MAX_DISK_FILES: usize = 1024;
 const MAX_DISK_BYTES: u64 = 64 * 1024 * 1024;
 const TARGET_DISK_FILES: usize = 768;
 const TARGET_DISK_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Smallest source worth a blob (see the module docs for the measurement).
+///
+/// Below this the extra read of a ~2x-larger blob costs more than the compile
+/// it replaces. The loader still *reads* the source at this size (it has to,
+/// to hash it), so skipping the write is free — and skipping the read is the
+/// win, because a cache miss returns before any blob file exists.
+pub const MIN_CACHE_SOURCE_BYTES: usize = 1024;
 
 fn disabled() -> bool {
     matches!(
@@ -155,6 +177,15 @@ pub fn key(name: &str, source: &[u8]) -> String {
     hasher.update([0]);
     hasher.update(source);
     format!("{:x}", hasher.finalize())
+}
+
+/// Whether a source of `len` bytes is large enough for the cache to pay for
+/// itself (see [`MIN_CACHE_SOURCE_BYTES`]).
+///
+/// Callers use this before hashing or consulting the cache, so a tiny module
+/// takes the plain compile path with no blob read or write at all.
+pub fn worth_caching(len: usize) -> bool {
+    len >= MIN_CACHE_SOURCE_BYTES
 }
 
 /// Path for `key`, or `None` when it is not a plain 64-char hex digest (the

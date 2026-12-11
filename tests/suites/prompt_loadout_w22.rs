@@ -246,7 +246,7 @@ fn modifier_and_exclude_selections_keep_the_active_set_order() {
 const PIR_ONLY_RULES: [&str; 3] = [
     "Pass literal filesystem paths to read/edit/write; never use shell substitutions such as $(pwd) or backticks in path arguments",
     "Run shell commands from the current working directory; never scan /, /tmp, the home directory, or an entire drive to find project files, and do not run recursive searches outside the project",
-    "Before finishing, re-read the task specification and verify the edge cases it names (empty input, trailing newlines, ranges, and error exits); run the relevant tests, not only the visible ones",
+    "Before finishing, re-read the task specification and verify it against the acceptance criteria the task itself states: the commands it names, the tests it references, and the edge cases its specification lists. Run those tests, not only the visible ones, and stop once they pass instead of expanding verification past what the task asks for",
 ];
 
 fn rules_of(tools: &[ToolInfo]) -> Vec<String> {

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::approvals::{now_ms, ApprovalKind, ApprovalRecord, ApprovalState};
 use super::settings::ModeSettings;
-use super::{Mode, Phase};
+use super::{ModeId, Phase};
 
 const JOURNAL_SUFFIX: &str = ".foreman.jsonl";
 const JOURNAL_VERSION: u8 = 1;
@@ -89,12 +89,20 @@ pub struct ExecutionContract {
     /// gate fail closed rather than accept unknown history.
     #[serde(default)]
     pub evidence_baseline: Option<Vec<u64>>,
+    /// The plan's check-list, carried so the executing turn can see which steps
+    /// are still open instead of re-deriving them from prose.
+    ///
+    /// `#[serde(default)]` keeps every journal written before this field
+    /// replayable: an old contract simply has no steps, which is exactly how
+    /// the pre-task engine behaved.
+    #[serde(default)]
+    pub tasks: Vec<crate::plan_file::PlanTask>,
 }
 
 /// Replayed foreman state.
 #[derive(Debug, Clone)]
 pub struct JournalState {
-    pub mode: Mode,
+    pub mode: ModeId,
     pub phase: Phase,
     pub generation: u32,
     /// Latest worker (non-reviewer) subagent call id, for failure detection.
@@ -128,7 +136,7 @@ pub struct JournalState {
 impl Default for JournalState {
     fn default() -> Self {
         Self {
-            mode: Mode::Normal,
+            mode: ModeId::normal(),
             phase: Phase::Idle,
             generation: 0,
             last_worker_call: None,
@@ -169,7 +177,7 @@ impl JournalState {
                 allow_next_worker_ids,
                 submitted_plan,
             } => {
-                self.mode = Mode::from_label(&mode).unwrap_or(Mode::Normal);
+                self.mode = ModeId::from_label(&mode);
                 self.phase = Phase::from_label(&phase).unwrap_or(Phase::Idle);
                 self.generation = generation;
                 self.last_worker_call = last_worker_call;
@@ -194,7 +202,7 @@ impl JournalState {
                 self.submitted_plan = submitted_plan;
             }
             JournalEvent::Mode { mode, settings } => {
-                self.mode = Mode::from_label(&mode).unwrap_or(Mode::Normal);
+                self.mode = ModeId::from_label(&mode);
                 self.settings = settings;
             }
             JournalEvent::Delegation { call, agents, .. } => {
@@ -255,6 +263,7 @@ impl JournalState {
                 kind,
                 plan,
                 verification,
+                tasks,
                 created_at_ms,
             } => {
                 let Some(state) = ApprovalState::parse(&state) else {
@@ -278,6 +287,7 @@ impl JournalState {
                         record.verification = verification;
                         record.kind = kind;
                         record.summary = summary;
+                        record.tasks = tasks;
                     }
                 } else if state == ApprovalState::Requested {
                     self.approvals.push(ApprovalRecord {
@@ -289,6 +299,7 @@ impl JournalState {
                         plan,
                         verification,
                         kind,
+                        tasks,
                     });
                 }
                 // An approved plan becomes the active execution contract. The
@@ -309,6 +320,10 @@ impl JournalState {
                             // decision restores it. Without one the gate fails
                             // closed (never guesses a boundary).
                             evidence_baseline: None,
+                            // The approval event carries the plan text but not
+                            // the step list; the sidecar and the snapshot that
+                            // follows a live decision carry it.
+                            tasks: Vec::new(),
                         });
                         self.verification_passed_id = None;
                         self.verified_call = None;
@@ -342,8 +357,25 @@ impl JournalState {
                     }
                 }
                 if self.approvals.len() > MAX_APPROVAL_HISTORY {
-                    let excess = self.approvals.len() - MAX_APPROVAL_HISTORY;
-                    self.approvals.drain(0..excess);
+                    // Evict the least useful record first: a decided worker
+                    // record, then any worker record, then the oldest of the
+                    // rest. Plan records — the only thing `plan_decision`
+                    // answers from — are evicted last.
+                    while self.approvals.len() > MAX_APPROVAL_HISTORY {
+                        let victim = self
+                            .approvals
+                            .iter()
+                            .position(|record| {
+                                record.kind == ApprovalKind::Worker && !record.is_pending()
+                            })
+                            .or_else(|| {
+                                self.approvals
+                                    .iter()
+                                    .position(|record| record.kind == ApprovalKind::Worker)
+                            })
+                            .unwrap_or(0);
+                        self.approvals.remove(victim);
+                    }
                 }
             }
             JournalEvent::AllowanceConsumed { id } => {
@@ -467,6 +499,10 @@ pub enum JournalEvent {
         plan: Option<String>,
         #[serde(default)]
         verification: Option<Verification>,
+        /// The submitted plan's check-list. Replays as empty for records
+        /// written before plans carried one.
+        #[serde(default)]
+        tasks: Vec<crate::plan_file::PlanTask>,
         /// Original request time. Replaying an old journal must not reset the
         /// 24h expiry to `now`; a genuine re-submission writes a fresh value.
         #[serde(default)]
@@ -800,15 +836,24 @@ pub fn decide_approval_for_session(
         Vec::new()
     };
     if !approved || !approved_worker_ids.is_empty() {
-        // A deny clears ALL outstanding allowances (a stale approval must not
-        // survive a later deny), matching the live plugin's decide_approval.
-        if !approved {
-            state.allow_next_worker_ids.clear();
-        } else {
+        // A decision is the latest authority for the ids it names, and only
+        // those: the live plugin's `decide_approval` removes and re-inserts the
+        // decided record's id alone, and its comment says other ids already
+        // approved stay valid. A `clear()` here revoked an unrelated worker's
+        // allowance, which re-queued it at the next tool call and blocked the
+        // run.
+        let decided_worker_ids: Vec<String> = decided
+            .iter()
+            .filter(|record| record.kind == ApprovalKind::Worker)
+            .map(|record| record.id.clone())
+            .collect();
+        for id in &decided_worker_ids {
+            state
+                .allow_next_worker_ids
+                .retain(|existing| existing != id);
+        }
+        if approved {
             for id in &approved_worker_ids {
-                state
-                    .allow_next_worker_ids
-                    .retain(|existing| existing != id);
                 state.allow_next_worker_ids.push(id.clone());
             }
         }
@@ -823,13 +868,19 @@ pub fn decide_approval_for_session(
             .iter()
             .any(|record| record.kind == ApprovalKind::Plan);
     if plan_approved {
-        state.mode = Mode::Normal;
+        state.mode = ModeId::normal();
         state.phase = Phase::Idle;
         state.submitted_plan = None;
         // Carry the approved plan into an execution contract instead of
         // dropping it: the resumed Normal run must keep the acceptance criteria.
+        // The NEWEST decided plan wins. An approve-all can decide a superseded
+        // request alongside the current one, and the live path applies them in
+        // order with `set_active_contract` overwriting each time — so the
+        // detached path must agree, or the resumed run would execute the plan
+        // the user replaced.
         if let Some(record) = decided
             .iter()
+            .rev()
             .find(|record| record.kind == ApprovalKind::Plan && record.plan.is_some())
         {
             state.active_contract = record.plan.as_ref().map(|plan| ExecutionContract {
@@ -837,6 +888,10 @@ pub fn decide_approval_for_session(
                 verification: record.verification.clone(),
                 approval_id: Some(record.id.clone()),
                 evidence_baseline: session_shell_call_hashes(session_path),
+                // A detached decision has only the approval record. The step
+                // list lives in the plan sidecar, which the resuming process
+                // reads separately.
+                tasks: Vec::new(),
             });
             state.verification_passed_id = None;
             state.verified_call = None;
@@ -844,17 +899,12 @@ pub fn decide_approval_for_session(
     }
     let mut journal = ForemanJournal::open(session_path)
         .map_err(|error| format!("cannot open foreman journal: {error}"))?;
-    if plan_approved {
-        journal
-            .append(
-                JournalEvent::Mode {
-                    mode: Mode::Normal.label().to_owned(),
-                    settings: state.settings,
-                },
-                true,
-            )
-            .map_err(|error| format!("cannot append plan mode switch: {error}"))?;
-    }
+    // Decisions first, the mode switch last. A plan approval switches the
+    // session to `normal`, and writing that switch before the decision meant a
+    // failed approval append left a durable `normal` with the plan still
+    // `Requested` — the next replay saw a normal session with no contract and
+    // no decidable request. With the order reversed, a failure leaves the mode
+    // where it was and the user can simply retry.
     for record in &decided {
         journal
             .append(
@@ -866,11 +916,23 @@ pub fn decide_approval_for_session(
                     kind: record.kind,
                     plan: record.plan.clone(),
                     verification: record.verification.clone(),
+                    tasks: record.tasks.clone(),
                     created_at_ms: record.created_at_ms,
                 },
                 true,
             )
             .map_err(|error| format!("cannot append approval decision: {error}"))?;
+    }
+    if plan_approved {
+        journal
+            .append(
+                JournalEvent::Mode {
+                    mode: ModeId::normal().label().to_owned(),
+                    settings: state.settings,
+                },
+                true,
+            )
+            .map_err(|error| format!("cannot append plan mode switch: {error}"))?;
     }
     journal
         .write_snapshot(&state, true)

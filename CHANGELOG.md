@@ -1,6 +1,543 @@
 # Changelog
 
-## 0.3.4 (unreleased)
+## 0.3.5 (2026-12-11)
+
+Modes became plugins, a subagent call stopped blocking the parent's turn,
+and foreman/plan grew a surface that says what the mode is doing. Packaging
+gained a single version anchor: every intra-workspace edge now inherits
+`[workspace.dependencies]`, so a release bump is one edit. The handbook was
+re-layered by reader task, the site's numbers became generated from the run
+that produced them, and the finish-line prompt rule stopped naming edge cases
+no task states.
+
+### Packaging
+
+- **One version anchor.** Every intra-workspace dependency was declaring
+  `path = "…", version = "0.3.4"` in twenty manifests. They now inherit
+  `[workspace.dependencies]`, so a release bump is `[workspace.package]
+  version` plus that one block — `scripts/bump_version.py 0.3.5` does the
+  whole edit, `--check` verifies it. The release workflow still cross-checks
+  the tag against the manifest and `.migration-info`.
+- **`default-features = false` now actually applies.** On an inherited
+  dependency, a member's `default-features = false` override is silently
+  ignored ("requires Rust 1.99+ and the 2024 edition"), which would have
+  turned every slim profile into a `full` one the moment the edges were
+  unified. The flag is declared on the `pir-core`/`pir-builtins` aliases
+  themselves, which is the shape cargo honours.
+- `pir-ai-types` is off the `reqwest` graph. The crate is pure value types
+  plus the transport *seam*, and it named `reqwest::Method`,
+  `reqwest::header::HeaderMap` and `reqwest::Url` only for those types.
+  `http` and `url` are the crates `reqwest` re-exports them from, so naming
+  them directly drops hyper, the TLS stack and tokio-net from every embedder
+  of the value types: the crate's normal-dependency closure goes 94 → 65
+  packages. The concrete client stays in `pir-core`'s `ai::transport`.
+- **Build break, fixed**: `pir-builtin-mode` is a non-optional `pir-core`
+  dependency. `plugins::mode_registry` re-exports its
+  `ModeDefinition`/`Settings`/`Phase` types unconditionally and the registry
+  is always part of `PluginHost`, so the optional declaration was wrong the
+  moment plugin-defined modes landed: `--features sdk` and even
+  `--no-default-features` (the `pir-minimal` binary) did not compile at all —
+  `unresolved import pir_builtin_mode`, six errors.
+- `fix(build)`: the `image` module and its `ImageResizeLimitsSource` impl are
+  gated `print | tool-read | image-resize`. `image-resize` alone normalizes
+  queued images and needs both, but neither was compiled for it, so the
+  `image-tools`/`image-resize` matrix rows failed with eleven errors.
+- `fix(build)`: the `capabilities` plugin surface needed the `subagent` gate
+  its only registrar requires; `bin(cli,subagent)` did not compile without it.
+- Dropped a dead `strum` dependency from `pir-core` (no `strum::` reference
+  in its sources; the derive is still used by `pir-ai-types`' `image` types).
+- **19 dead dev-dependencies removed from the root package.** `pir-sdk`'s test
+  build re-declared crates the engine already exports through `pir::…` (the
+  whole `swc_*` family, `brush-core`/`brush-builtins`, `similar`, `ciborium`,
+  `encoding_rs`, `grep-searcher`/`grep-regex`, `arboard`, `mermaid-text`,
+  `cm-memory`, `getrandom`, `md-5`, `strum`). None had a single reference in
+  `src/`, `tests/`, `benches/` or `examples/`, and `--all-targets` compiles
+  without them; re-declaring them only made `pir-core`'s optional features look
+  mandatory to the test build. The table's header now states the rule (tests
+  reach those crates through `pir::`, not their own dev-dependency).
+- `fix(ci)`: the Windows test job is eight parallel matrix shards instead of
+  eight sequential groups on one runner. The partition is unchanged — group
+  `N` owns the same `i % 8 == N-1` slice of the enumerated integration targets
+  and group 1 still carries `--lib --bins` — so each shard runs exactly the
+  tests its sequential slot used to, and the wall time is the slowest shard
+  instead of the sum of eight. The nineteen workspace crates are partitioned by
+  the same rule: previously **every** shard would have run all nineteen, so the
+  slowest crate would have set each shard's wall time and parallelising only
+  the integration step would have bought almost nothing. The crate list is
+  load-balanced rather than alphabetical — index `i % 8` decides the group — so
+  the cheap leaf crates share group 1 with its extra `rpc_export_off` run while
+  `pir-core`, `pir-tui`, `pir-builtins` and `pir-phone-server` each head a group.
+  `CI_FULL_SERIAL=1` collapses the matrix to one job that loops the same group
+  list, so the fallback is the same code path instead of a second job that can
+  drift. That is a matrix expression, not a job-level `if:`: the earlier draft
+  gated the job off entirely and would have run no tests at all in serial mode.
+  The variable is `TEST_GROUPS`, not `GROUPS`, because bash overwrites an
+  inherited `GROUPS` with its own process-group ids, which silently turned the
+  loop into a no-op (`GROUPS="1 2 3"` reads back as a single numeric id).
+- `fix(matrix)`: `scripts/feature_matrix.sh` runs its 131 rows across
+  `MATRIX_JOBS` (default 4) parallel shards, each with its own target dir so
+  cargo's per-dir lock does not serialize them. Rows, flags, assertions and the
+  final OK/FAIL transcript are unchanged; only the scheduling is. Measured:
+  a row costs 22-26 s even warm (it rebuilds `pir-core` because the feature set
+  changed, and `CARGO_INCREMENTAL=1` does not help across feature sets), so
+  overlapping four rows is the only lever. `MATRIX_JOBS=1` restores the old
+  strictly serial behaviour.
+
+### Dead weight
+
+- **Two orphaned files removed from `pir-tui`.** `src/terminal/run.rs` (4,073
+  lines) and `src/terminal/overlay.rs` (1,892 lines) were a half-finished split
+  of `terminal.rs`: they carry their own `TuiRunOptions`/`run`/`ExternalOverlay`/
+  `Overlay`/`ScopedModelsSelector`, but no `mod` declaration ever named them, so
+  nothing compiled them, and `terminal.rs` still held the originals the crate
+  actually uses. Both were added by the same commit that landed the plugin-mode
+  work and never touched again; removing them changed no compile unit.
+- `pir-tui` declared `similar`, but only `pir-core` uses it (`tool-edit` /
+  `ui-support`); the member-level declaration was dead and is gone.
+- `pir-tui`'s `search_trace::Scope` was entirely unreferenced — `Timer`
+  replaced it, and a `#[allow(dead_code)]` on `Scope::finish` was keeping a
+  whole struct alive on paper. Removed, along with the stale attribute.
+- Four `#[allow(dead_code)]` attributes whose stated reason had become false
+  are gone, because the code is live: `JitStatus` (constructed and matched),
+  `osc11::take_pending_stdin_bytes` (called by `terminal.rs`'s input gate;
+  both the function and its `theme` re-export carried "no in-crate consumer
+  yet"), and `BackgroundDelivery::with_plugins` (the comment claimed the call
+  site "had not landed", but `agent_session/build.rs` had been chaining it).
+- `run_mode.rs`'s shadowed `println!` lost its zero-argument arm: all 44 call
+  sites pass format arguments, so the arm was unreachable (the compiler said
+  so under `-W unused`).
+- `ChildRuntime::session_id` was written and never read (the id that matters is
+  the one copied into the child's config); `QuotaQuery::force` was parsed off
+  the query string and silently discarded, and no layer below reads it either,
+  so a client passing `?force=true` was being ignored — both removed rather
+  than left as documentation of a feature that does not exist.
+- `pi-phone-server` lost `protocol::HelloOk` (a serializable shape nothing
+  serialized), `Store::count_users`/`count_devices`/`count_sessions` (no
+  callers, no tests), and the `ReadableTableMetadata` import the last of those
+  was the only user of.
+- **The phone PWA's `/cd` path was dead end to end**, so it is gone. The
+  autocomplete, the path-suggestion request, the `local-command` sender and a
+  response handler were all present, but no host ever implemented the command:
+  `phone_raw_command` has no `"cd"` arm, so the only reachable outcome was
+  `Command \`cd\` is not supported by the live native session host`. The
+  **Change directory** button could only fail. Its `PROTOCOL.md` rows and the
+  `detectCdAutocompleteContext`/`insertCdCommand` helpers went with it.
+- `handlers.js` waited for a `new_parent_session` response that nothing emits:
+  `session-parent-new` is fire-and-forget (`expects_response()` is false, the
+  host returns an empty reply), and `grep new_parent_session` over the Rust tree
+  finds no producer. Removed, and `PROTOCOL.md` now says how the result actually
+  arrives (the next snapshot) instead of documenting a frame that never comes.
+
+### Phone
+
+- **The PWA can rename a session.** `set_session_name` was implemented in the
+  plugin — variant, wire name, parser, dispatch and handler all present — but
+  the PWA never sent it, and the session name was display-only in the top bar,
+  the details list and the session rows. The only way to rename a session was
+  from the machine running it. The name row is now editable inline (Enter
+  saves, Escape cancels), and the draft survives a snapshot landing mid-edit.
+
+### Docs
+
+- `check_docs.py` gained the checks that would have caught the drift this
+  release fixed: dead `page.md#anchor` fragments (a renamed heading silently
+  turned every cross-reference into a jump to the top), zh/en nav-row parity
+  (a `../page.md` row is a working link the site sidebar cannot list), zh/en
+  section-count parity (a whole section can go untranslated), coverage of
+  every `PI_*`/`PIR_*` row in the zh env page, and the site's offline
+  fallback (`SITE_INFO_FALLBACK`) quoting the workspace version and the pinned
+  catalog count. Each was verified to fire by mutating the tree and watching it
+  fail.
+- Fixed what those checks found: the zh handbook had no `hooks`/`UPDATING.md`/
+  v1.8-audit nav rows, was missing three environment variables (`PI_BASH_COMMAND`,
+  `PIR_EXT_JIT`, `PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS`), and dropped the
+  whole image-generation API section from `providers.md`. `docs/zh/README.md`
+  claimed the two trees were one-to-one, which was not true.
+- Removed `docs/zh/archive/superseded/hooks.md`: a stale Chinese copy that still
+  described `pi.on` as **fail-closed** while the live page says **fail-open**.
+  The English side has no such archived copy (the page was promoted out of the
+  archive), so the Chinese one was the only place the wrong semantics survived.
+- Stale pointers repaired: `docs/durable-spec.md` pointed at the v1.5.2 drift
+  audit as if it were current (v1.8 supersedes it); `MAPPING.md`, `RESULTS.md`,
+  the PWA `PROTOCOL.md` and `scripts/catalog-README.md` referenced archived
+  paths, a `.audit` `.md` that only exists as `.log`, and a `1.3.0` catalog
+  provenance while the tree is on 1.8.0. Two `#verification-floor-check`
+  anchors resolved to nothing after the heading gained its `` (`--check`) ``
+  suffix.
+- Counts that had drifted: the root README and the site fallback said 1,767
+  models (pinned test and `providers.md` say 1,775), the docs indexes said 67
+  settings keys (the schema has 68 besides `$schema`), and the
+  `terminal.rs` line count in `architecture.md` was 32.7k against 33.4k.
+- **The handbook is now layered by reader task.** Both indexes group pages into
+  six layers — get it running, sessions and long work, configure, extend, embed,
+  phone — and each layer assumes only the ones above it, so a reader can stop as
+  soon as their task is covered. The grouping is not cosmetic: the site
+  navigation is *parsed* from these index files, so the markdown is the
+  information architecture. `scripts/check_site.py` replays that parser to
+  print what the sidebar will show.
+- **`docs/phone.md` added** (and its `docs/zh/phone.md` twin): relay deployment,
+  device pairing, the four `/phone-*` commands, the PWA's feature and command
+  matrix, the session pool, configuration, and the security model. The phone
+  material was previously only in `remote.md` and the superseded
+  `archive/superseded/phone-server.md`; the operational half now lives in one
+  place there, and `remote.md` keeps the wire protocol, so the two cannot
+  disagree about what a flag defaults to.
+- `check_pwa.py` is new. The PWA has no bundler and there is no node on the
+  build hosts, so an import of a symbol a module does not export was a
+  `SyntaxError` only a browser would find. It resolves every relative import
+  against the exporting module and checks bracket balance with a tokenizer that
+  understands regex literals and `${...}` template expressions. Both checks were
+  proven to fire by mutating the tree.
+- The site landing page's evidence block stopped quoting a planning document.
+  It now shows four values that `scripts/perf/site_facts.py` prints from any
+  checkout — binary size, cold-start median, and two dependency-closure counts —
+  next to the command that produces them and the date they were measured. The
+  numbers it replaced had drifted to claiming 93 MB for a 77.5 MiB binary and
+  152 ms for a 10.6 ms start, and could not be reproduced because the upstream
+  npm tree is not vendored here.
+- **`docs/field-verification.md` added** (and its zh twin): the record of the
+  ConPTY campaign against a real gateway — sixteen scenarios, the artefact each
+  one was gated on, the token and cache totals, the per-turn cache curve, and the
+  actual screen frames from the plan → approve → verify composition. Every figure
+  comes from a session JSONL or a file on disk; the page also records the one
+  probe where the *model* declined to use a tool, so the report does not read as
+  an unqualified pass.
+- **The handbook gained a seventh layer, "See the evidence".** It sits after the
+  six task layers and holds that page, so a reader who wants proof before
+  choosing a tool does not have to know which of the six layers to search.
+- **The landing page has a new `FieldEvidence` block**, between the measured
+  numbers and the verification mechanism. It draws three things instead of
+  describing them: a wave-by-wave scoreboard, an SVG cache curve that draws
+  itself once on entry (per-turn hit rate against the cumulative line — the shape
+  the average hides), and three real terminal frames from one session. Motion is
+  one-way and opt-out: `data-motion="off"` renders the final state with no
+  transition, the same rule every other animated section already follows.
+- **None of that section's figures are typed into the site.** `scripts/perf/
+  field_facts.py` reads the campaign's own artefacts — `report.json` for the
+  per-scenario checks, `verify:` outcomes and pass/fail, `qa-report.json` for
+  tokens and cache totals, and the session JSONL for the per-turn cache curve —
+  and writes `site/web/src/data/field-facts.json`, which `data/field.ts` renders.
+  `check_site.py` re-runs the generator in `--check` mode, so a re-run campaign
+  whose JSON was not regenerated fails the gate instead of leaving the page
+  quoting a previous run. Re-running a campaign is now the whole update
+  procedure for the evidence page. The curve keeps its first four turns when it
+  downsamples, because an evenly spaced stride drops turn 2 — the one point the
+  chart exists to show.
+- **The Features page gained the hidden-test quality table.** The existing A/B
+  matrix answers what the same work *cost*; this one answers whether it *passed*,
+  scored by eight hidden suites the agent cannot walk to. Both tables stay on the
+  page because they measure different things, and the quality half is generated
+  from the harness's `summary.json` rather than typed either.
+- `scripts/check_pwa.py`-style guard for the new site section: `FieldEvidence.vue`
+  and the two new data modules were added to `check_site.py`'s balance list, so a
+  truncated edit to the SVG path arithmetic is caught without node.
+
+### Measurement
+
+- **A second A/B harness landed: `scripts/perf/harder_tasks_campaign.mjs`.** It
+  runs eight tasks against both CLIs with a hidden verdict neither arm can see,
+  gives each leg an isolated agent dir and a work dir outside the repository,
+  refuses to score a run that never reached the model, and — with
+  `--verify-fixtures` — proves the instrument first (reference 100%, fixture
+  below 100% on all eight). This is a quality signal; the existing matrix is a
+  cost signal, and the two disagree on direction, which is why they are reported
+  separately.
+- **A reusable real-TUI campaign runner landed: `scripts/tui_conpty/run_qa_campaign.py`**
+  plus `models-template.real.json` and scenarios `r10`, `r11`, `r13`, `r14`. The
+  template carries only a `${ZCODE_LLM_KEY}` placeholder, so a campaign can be
+  re-run from the repository without a key ever being written next to the run:
+  the summariser splits billable from hermetic runs and reports main-session and
+  subagent usage separately.
+- **The finish-line verification rule now names the task's own acceptance
+  criteria.** It previously listed four edge cases of its own choosing ("empty
+  input, trailing newlines, ranges, and error exits"), and no benchmark task
+  stated them: the model built differential harnesses to satisfy the list,
+  spending 66% of `textstats-split`'s tokens on 10 post-edit verification turns
+  for a task whose criteria are line counts and export names. The rule now says
+  to verify against the commands, tests and edge cases the task states, and to
+  stop once those pass. A controlled comparison (previous wording rebuilt as a
+  binary, both arms back to back on one model) moved the post-edit tail from 35
+  turns to 22 and the per-task `pir`/`pi` token ratio from 1.63× to 1.38× across
+  seven tasks, with hidden checks 80/82 → 82/82 — one task, `textstats-split`,
+  got 27% more expensive, which is recorded rather than dropped.
+  `PromptRuleOptions::self_check` still omits the rule on `efficient`.
+- **The campaign harness has a sharp edge worth knowing**: `--pir` is resolved
+  by each leg's process, whose cwd is the temporary work directory, so a
+  relative path starts a binary that exits immediately and the leg scores near
+  zero with `turns: 0, tokens: 0` — without an error. `RESULTS.md` now says to
+  pass an absolute path.
+- **Cross-run variance is larger than the arms' separation on some tasks.** The
+  same pi binary scored 10/22 on `argparse-spec` in one run and 22/22 in another
+  on the same day, and its `txn-store` total moved 3.13M → 0.45M tokens with no
+  code change. `RESULTS.md` now carries that caveat on the table rather than
+  leaving a reader to assume the `pir`/`pi` gaps are stable; quality comparisons
+  are normalised per task against the same run's `pi` arm.
+
+### Tools and builtins
+
+- `fix(tools)`: `--tools memory` silently dropped the tool. `builtin:memory`
+  owns the only `memory` tool in any shipped build and is not default-on, but
+  the name was missing from both the tool→feature and tool→builtin maps, so
+  the selection resolved to nothing and no plugin registered it. Added to
+  both, with a regression test in `builtin_catalog_agreement`.
+- `docs(builtins)`: the builtin table gained a **Default** column. "The
+  default build enables all of them" was wrong: the default plan is
+  `subagent`, `mode`, `foreman`, `plan`, `todo`; `mcp` joins on its own once
+  `mcp.json` defines a server, and the rest join only when named.
+- `docs(tool-search)`: `tool_search` is never default-active — it is loaded
+  by `--tools`/`defaultTools` or by the MCP `deferred` reach layer. The page
+  said "enabled by default".
+
+### Foreman and modes
+
+- `fix(cli)`: `pir foreman` is gated on the `foreman` builtin, not on the
+  `subagent` tool it delegates through, so a build without `subagent` no
+  longer exposes a subcommand group it cannot serve.
+- `fix(tui)`: the mode band reserves its key hint in every width measurement
+  (a wide mode setting could clip away the key), speaks one checks vocabulary
+  across band and panel, and a decided plan record survives a capped approval
+  history.
+
+### Verification
+
+- The feature matrix is 131 rows: 95 root-package rows (66 library, 19
+  binary, 2 SDK-consumer, 8 runtime-smoke) and 36 support-crate rows. The
+  library/binary counts are new rows for `catalog`, `durable`, `otel` and
+  `bin(cli,mimalloc-alloc)` — every selectable root feature now has a row
+  apart from `js-jit` (covered by `all-features`), the test-only
+  `telemetry-testing`, and the inert `minimal` marker.
+- `fix(test)`: the six `(cli,…)` smoke rows were failing because their
+  compiled-out-tool diagnostics ran under print, and those profiles do not
+  build the provider catalog, so the run died at model resolution before the
+  loadout. They now run under `pir rpc`, which resolves the selection and
+  exits cleanly on closed stdin.
+- `fix(test)`: the `s57` foreman proof read the call row, not the result, so
+  a still-running background subagent looked like success. It now holds the
+  grep response and asserts the on-disk `worker.txt`.
+
+### Subagents run in the background, and both agents can talk
+
+A subagent call no longer blocks the parent's turn, and the two agents have a
+channel of their own.
+
+- **Behaviour change**: `subagent` defaults to `background: true` in the
+  interactive TUI host — the call returns a placeholder immediately and the
+  real result arrives as a follow-up message when the run settles. A host that
+  cannot detach (print, a borrowed-hook host) still runs the child in the
+  foreground rather than failing; an explicit `"background": false` keeps the
+  in-turn wait anywhere.
+- `feat(tui)`: the parent transcript shows a subagent run as a summary row
+  (agent · state · elapsed · turns) plus a pointer, instead of inlining the
+  child transcript; `ctrl+o` still expands the full body.
+- `feat(tui)`: `ctrl+shift+s` switches the transcript area to one subagent's
+  full conversation and cycles `main → run 1 → run 2 → main`; `Esc` returns to
+  the main agent without aborting the run.
+- `feat(subagent)`: `send_to_agent` lets the parent steer a running child, and
+  the child's `send_to_parent` reports back mid-run. Both queue on the
+  receiver's own session (`steer` lands before its next model request,
+  `followUp` once it would otherwise stop); the exchange is recorded on the run
+  board and rendered as its own thread in the subagent view, so a coordination
+  message is visibly not a model turn.
+- `feat(tui)`: `/subagents` and `ctrl+shift+a` stay the run list and now point
+  at the full view instead of repeating an 8 KB output preview.
+
+### Foreman has a surface of its own
+
+Foreman is a different regime — worktree isolation, a reviewer gate, an
+approval queue that can block a run — and the TUI showed it only as three
+abbreviations on the generic status line. It now has a dedicated surface.
+
+- `feat(tui)`: while foreman or plan mode is active, a band under the editor
+  speaks the dock's language: `Foreman · delegating · review pending ·
+  /approvals · ctrl+shift+m`. It names what the mode is *doing* rather than
+  repeating the footer's `MODE:`/`PHASE:` cells, and it names `/approvals`
+  rather than a count because the footer's `APPROVALS:` cell already carries
+  the number. A setting appears only when it is non-default, so a default
+  session's row is just the mode, its activity and the key. Built in priority
+  order, so a narrow terminal drops the details before the mode. Normal
+  sessions grow no row. In plan mode the row adds `1/2 steps`, and
+  `awaiting approval` only while a decision is still queued; it points at
+  `ctrl+shift+n`, the plan panel.
+- `feat(tui)`: `ctrl+shift+m` (or `/foreman panel`) opens a full-screen panel
+  ordered by what a user opens it for — `Now:` with the lane, worker round and
+  checks, then the plan, then the approval queue, and `Settings:` last.
+  `Esc` closes it; a UI-less host is pointed at `/foreman status`.
+- `fix(tui)`: the pending-approval count had three homes (a static badge row,
+  the footer cell, and the band's `N pending`). The badge is gone and the band
+  names the action instead; one number, one row.
+- `fix(mode)`: the band advertised `ctrl+shift+m` in plan mode, which opens the
+  foreman panel — the wrong surface. The hint now follows the active mode.
+- `fix(mode)`: a plan's acceptance commands and the declared checks were
+  counted twice (`verification=1` beside `checks=1`). They are one segment,
+  because a plan's commands *are* the checks.
+- `fix(mode)`: the plan panel and `/plan status` claimed `awaiting approval`
+  whenever the sidecar had no approval id, and claimed `approval <id>` whenever
+  it had one. Neither is a decision: the id is written at *submission*, before
+  anyone decides, and a **denial** only clears the in-memory submission — so a
+  rejected plan was reported as `approval <id>`, indistinguishable from an
+  approved one. Both surfaces now read the verdict from the journal and say
+  `approved <id>` / `denied <id>`, or `not decided (<id>)` when the journal has
+  no record. The panel and `/plan status` share one phrase helper; the band
+  prints `awaiting approval` for the same pending record it already names.
+- `fix(mode)`: the plan band suppressed `/approvals` whenever any plan record
+  was queued, so with a plan *and* a worker waiting the row named only the plan
+  decision and hid the worker's. It suppresses only when every queued decision
+  is the one `awaiting approval` already named.
+- `fix(mode)`: a finished foreman turn drops the phase to `idle`, and the panel
+  gated its lane/worker/checks rows on the phase sentence, so it hid
+  configuration the band still printed — and left two consecutive blank rows
+  when there was no plan. Those rows describe the mode's setup, not the phase,
+  so they always render now.
+- `fix(mode)`: the reviewer gate's text fallback read a first line starting
+  with `PASS` as a pass, then rejected it if the line contained `FAIL` anywhere
+  — so `PASS: all criteria met; no failures found` was a *reversal* (the `FAIL`
+  inside `failures`). The reversal markers are matched as words now; `PASS
+  criteria not met` and a same-line `verdict FAIL` are still failures.
+- `fix(mode)`: the band said the verdict twice once the gate passed (`Foreman ·
+  verified · review passed`); the activity segment already *is* the verdict, so
+  the separate `review passed` only appears while the phase says something
+  else.
+- `fix(mode)`: a foreman↔plan switch keeps the same initial `PLANNING` phase,
+  so the phase-change check alone left the old mode label on screen; the mode
+  change now repaints too. A journal restore publishes once at the end instead
+  of rendering the band from half-restored state.
+- `fix(mode)`: the reviewer gate could not see a verdict once `subagent`
+  started running in the background, so a run whose reviewer passed still
+  settled `UNVERIFIED`. The gate looked for the call's `toolCallId` in
+  `llmMessages`, where only the synchronous "running in the background" shell
+  lives; the real result arrives as a `backgroundToolResult` custom message,
+  whose agent results sit one `details` level deeper still
+  (`details.details.results`). The projection also renders a `custom_message`
+  as plain user text, dropping `details`, so the structured form is only
+  reachable through `contextEntries[].sourceEntry`. Both places are searched
+  now, and the same fix restores the worker-failure check, which had silently
+  gone quiet for the same reason.
+- `fix(mode)`: the reviewer gate's structured-verdict parser scanned the whole
+  message for `{…}`, so a reviewer whose first line said `FAIL` and whose later
+  prose quoted the format example (`{"verdict":"PASS",…}`) — or an embedded CI
+  result keyed `result`/`status` — was read as a pass. Only the first verdict
+  line is parsed now, and only its `verdict` key.
+- `fix(mode)`: a background worker's failure was invisible. The synchronous
+  shell is always a successful result, so the entry-level `isError` check never
+  fired; the notice's own `details.status` is the flag that carries it.
+  Separately, `subagent`'s parameter and trust refusals answer `ok` with an
+  **empty** child list, which read as a worker that ran fine — a later reviewer
+  PASS then certified work nobody did. A present-but-empty result counts as
+  failed now, and it is kept distinct from a missing one.
+- `fix(mode)`: a projected `contextEntries` element wraps its entry as
+  `{sourceEntry, messages}`, with the tool name and call id one level deeper at
+  `sourceEntry.message.*`; the gate only read the `details` shapes, so such an
+  entry never matched.
+
+### Modes are plugins now: `foreman` and `plan` split apart
+
+`plan` and `foreman` used to be two branches of one builtin whose mode set was
+a closed engine enum. They are three builtins now, and a mode is something a
+plugin can define.
+
+- `feat(plugins)`: `builtin:mode` is the mode **host** — the active mode, the
+  approval queue, the journal, the execution contract, the `MODE:`/`PHASE:`
+  status cells, the band and the panel. It defines no mode itself.
+- `feat(plugins)`: `builtin:foreman` and `builtin:plan` are ordinary plugins
+  that each register a `ModeDefinition` (`plugins/mode_registry.rs`: label,
+  read-only allowlist, prompt section, initial phase, subagent policy). Any
+  native plugin can do the same with `ctx.register_mode(…)`, and `/mode <label>`
+  enters it — `tests/mode_registry.rs` drives a plugin-defined `audit` mode to
+  prove the engine names no mode.
+- `feat(plan)`: the native plan mode **replaces the third-party `pi-plan`**
+  package and is preferred over it (`NATIVE_PRECEDENCE`), so the two `/plan`
+  commands no longer coexist. `pi-plan`'s `[DONE:n]` markers are not
+  understood.
+- `feat(plan)`: a submitted plan is written next to the transcript as
+  `<session>.plan.json` (plan text, acceptance commands, an ordered `tasks`
+  checklist, the approval id). `submit_plan` now requires `tasks` (its dead
+  `questions` field is gone), the checklist rides into the execution contract,
+  and a resume keeps it. A plan from before `tasks` existed still loads.
+- `feat(tui)`: plan mode has its own full-screen panel on `ctrl+shift+n`
+  (`/plan panel`), reading the sidecar every frame, and the band gains
+  `1/2 steps`, `awaiting approval` and `1 check (plan)` segments — a plan's
+  acceptance commands are its checks, so they are one segment, not two counts
+  of the same thing. `/plan status` and `/plan clear` manage it without a UI.
+- `feat`: `foreman` and `plan` are their own cargo features (`mode` implies
+  both). Loading only one leaves the other's label reporting an unknown mode,
+  and a host without `builtin:plan` has no `submit_plan` tool at all.
+- `feat(otel)`: `otel` is a cargo feature and **off by default**. Without it no
+  W3C `traceparent` is injected on outbound requests; inbound parsing, spans and
+  metrics stay compiled. Enable with `--features otel`.
+
+### Upstream sync (pi v1.8.0)
+
+The port's upstream baseline moved from v1.5.2 to v1.8.0. The audit is
+[`docs/archive/upstream-drift-status-v1.8.md`](docs/archive/upstream-drift-status-v1.8.md);
+this list is the behavior a user can observe:
+
+- `feat(mcp)`: `mcp.json` gained `protocol` (`auto` | `2026-07-28`). `auto`
+  runs the `initialize` handshake first and retries with `server/discover`
+  only when the server *answers* with a stateless rejection
+  (`-32020`/`-32021`/`-32022`); a stdio child is restarted once on that
+  rejection, never after a timeout. Regression suite: `mcp_integration`,
+  `mcp_strict`. `schemas/mcp.schema.json` is generated and committed.
+
+- `feat(auth)`: `pir auth login <provider>` accepts `--api-key` (store a key
+  instead of a browser sign-in) and `--no-browser` (skip the browser method;
+  the remaining methods are offered, or chosen when only one is left). The
+  combination is refused, and a successful sign-in refreshes that provider's
+  catalog and, for Radius, upserts its MCP server.
+
+- `fix(shell)`: Git Bash on Windows uses the `env` command transport
+  (`PI_BASH_COMMAND`): a long command no longer overflows the Win32 command
+  line. `pir jobs start` carries the command in that variable instead of argv
+  on the same transport.
+
+- `fix(shell)`: a timed-out shell that had already exited now reports
+  `The shell exited with code N after S seconds, but background processes it
+  started kept writing output until the timeout.` — and a timeout that killed
+  a still-running shell reports only `Command timed out after N seconds`.
+
+- `fix(queue)`: a queued steer/follow-up image is normalized at *delivery*
+  with the model current at that moment (a mid-run `/model` switch applies),
+  honoring `images.autoResize`; resize hints — or the conversion failure — are
+  appended to the first text block, and an undecodable payload is dropped with
+  that hint, as upstream does.
+
+- `fix(plugin)`: the `provider_stream_event` dispatch budget is read per call
+  instead of cached once per process, so a budget override applies to every
+  stream rather than whichever one resolved it first.
+
+- `feat(catalog)`: the built-in catalog gained `gpt-6.2-astra`/`gpt-6.2-sol`
+  for openai, openai-codex, azure and github-copilot (43 providers,
+  1,775 entries), and OpenRouter's image models are labeled
+  `openrouter-chat-images` (the v1.8.0 rename); `POST /images`
+  (`openrouter-images`) is implemented for servers that reject the chat
+  surface.
+
+- `fix(runtime)`: a `pir js` script host evaluates the host prelude again.
+  Skipping it saved ~1 ms but removed the Node-compat timers
+  (`setTimeout`/`setInterval`/`setImmediate`) and `console` that a plain
+  script needs; extensions still never see a `pi` object because none is
+  loaded, not because the prelude is skipped.
+
+- `fix(test)`: the shim-manifest literals (`structureHash`, per-file hashes,
+  version) and the deflate/AOT blobs are regenerated after the catalog and
+  prelude changes, so the pins match the sources again.
+
+- `fix(ai)`: the retry classifier gained the provider-failure wording added
+  between v1.5.2 and v1.8.0: throttling prefixes, queue `admission ceiling`s,
+  Anthropic `api_error` events without a status, gateway `temporarily
+  unavailable`/partial-response text, Mistral and Gemini `finish_reason`
+  failures, empty/partial OpenRouter responses, `Connection closed.`, bare
+  Node socket codes (`ECONNRESET`, `EPIPE`, …) behind an identifier boundary,
+  and Cloudflare 525. These previously ended the turn with no retry.
+
+- `fix(ai)`: `request_too_large` only matches as a standalone code (not inside
+  a longer identifier), and OpenCode Go's `decoded body exceeds N bytes` now
+  classifies as request-size overflow.
+
+- `fix(ai)`: an OpenAI-compatible host is sent the `system` role by default;
+  only OpenAI's own API gets `developer`. Other hosts' chat templates (Groq's
+  Qwen, among others) reject `developer` with a 400.
+
+## 0.3.4 (2026-12-04)
 
 The release that gives a task a shape: `pir task` runs ordered phases with a
 declared budget, sessions pick a lane by task size, and a run that claims
@@ -51,6 +588,18 @@ removed from `full`.
 
 ### Correctness and cross-platform
 
+- `fix(rpc)`: the `abort` response could overtake the abort's own
+  `agent_settled` under load, so a client that reacted to the response and
+  prompted again was rejected with "Agent is already processing"
+  (`PIR-BIN-073`). The response waited for the session to become idle, but
+  idle and published are two different moments: the settled line travels
+  `session subscriber → line_tx → forwarder thread → stdout writer`, and the
+  barrier was posted straight to the writer — ahead of a line the forwarder
+  still held. It now goes on the same bridge the event does, so the
+  forwarder's FIFO order carries the sequencing into the writer. The
+  failed-run path also emits `agent_settled` before releasing the run claim
+  instead of after, closing the window where `wait_until_idle()` could return
+  with the settlement not yet queued.
 - `fix(node)`: the Windows `err.errno` table carried seven wrong libuv
   constants (`ENOTEMPTY` was `-4060`, which is `ENOBUFS`; `ELOOP` was `-4054`,
   which is `ENOSYS`). It is now verbatim from `uv/errno.h`, and the private
@@ -60,6 +609,14 @@ removed from `full`.
   inline `#[test]` modules left `src/`.
 - `fix(retention)`: a symlink is no longer counted as a session file.
 - `fix(cli)`: `preprocess_args` builds without the `cli` feature.
+- `fix(shell)`: a truncated result whose full-output file could not be written
+  now says why. `BashResult.fullOutputError` (upstream v1.6.1) rides the
+  result's `structuredContent.full_output_error`, the plain `details`
+  `fullOutputError`, the persisted `bashExecution` entry, the model-facing
+  footer (`[Output truncated. Could not save the full output: <reason>]`, else
+  the bare `[Output truncated]`), and the TUI warning line. The failure reason
+  is the real OS error, so an unwritable temp directory is diagnosable instead
+  of a silent loss.
 
 ### Refactors (no behaviour change unless stated)
 
@@ -94,7 +651,6 @@ is now in `docs/sdk.md`:
 | `pir-minimal` (zero features) | 18.62 MiB | 17.79 MiB |
 | slim TUI without `image-protocol` | 43.22 MiB | 42.12 MiB |
 | `pir` (`full`) | 92.58 MiB | 92.58 MiB |
-
 ## 0.3.3 (2026-11-27)
 
 
@@ -636,7 +1192,8 @@ the serialized wire shape is unchanged).
   tools in a full build (9 core + 13 default-active builtins), with the
   `efficient` profile / `--tools read,bash,edit,write` parity levers and
   `--no-extensions` spelled out (PIR-BIN-062/063 closed as documented
-  deviations; `docs/FEATURES.md` §3.1, `docs/performance-profiles.md`,
+  deviations; `docs/archive/superseded/FEATURES.md` §3.1,
+  `docs/archive/superseded/performance-profiles.md`,
   `docs/system-prompt-audit.md` §4.1).
 
 ### tests and infrastructure
@@ -653,7 +1210,8 @@ the serialized wire shape is unchanged).
 
 A/B parity pass against upstream `pi` 1.4.0 (TUI, CLI, sessions, providers,
 streaming, SDK) plus a Windows portability pass. No breaking changes;
-`docs/FEATURES.md` §5b records the resource bounds this release makes visible.
+`docs/archive/superseded/FEATURES.md` §5b records the resource bounds this release
+makes visible.
 
 ### performance
 

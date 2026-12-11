@@ -3,9 +3,11 @@
 
 use pir_builtins::*;
 
-const EXPECTED_ORDER: [&str; 10] = [
+const EXPECTED_ORDER: [&str; 12] = [
     "subagent",
     "mode",
+    "foreman",
+    "plan",
     "mcp",
     "codemode",
     "context-mode",
@@ -44,9 +46,12 @@ fn descriptors_are_a_projection_of_the_known_table() {
 }
 
 #[test]
-fn only_todo_subagent_and_mode_are_default_on() {
+fn only_the_mode_plugins_and_todo_are_default_on() {
     let defaults = default_names();
-    assert_eq!(defaults, vec!["subagent", "mode", "todo"]);
+    assert_eq!(
+        defaults,
+        vec!["subagent", "mode", "foreman", "plan", "todo"]
+    );
     let off: Vec<&str> = KNOWN_BUILTINS
         .iter()
         .filter(|row| !row.default_enabled)

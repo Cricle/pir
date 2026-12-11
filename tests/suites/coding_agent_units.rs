@@ -147,6 +147,76 @@ fn windows_path_entries_become_msys_drive_paths() {
 }
 
 // ---------------------------------------------------------------------------
+// src/coding_agent/tools/bash.rs — transport_tests (upstream `getBashShellConfig`)
+// ---------------------------------------------------------------------------
+
+/// Upstream `getBashShellConfig` (`utils/shell.ts:41-47`): only a Windows
+/// `bash.exe`/`bash` outside `WindowsApps` switches to the env transport; the
+/// legacy WSL launcher keeps stdin and every other shell keeps argv.
+#[test]
+fn git_bash_on_windows_selects_the_env_transport() {
+    use pir::coding_agent::tools::{bash_shell_config, ShellCommandTransport, PI_BASH_COMMAND};
+
+    if !cfg!(windows) {
+        // `isWindowsBashPath` is only consulted on win32.
+        return;
+    }
+    let config = bash_shell_config(r"C:\Program Files\Git\bin\bash.exe");
+    assert_eq!(config.command_transport(), ShellCommandTransport::Env);
+    assert_eq!(config.args()[0], "-c");
+    // The runner reads the command from the env var, fails loudly when it is
+    // absent, unsets it and evals the payload (upstream
+    // `WINDOWS_ENV_COMMAND_RUNNER`, utils/shell.ts:39).
+    let runner = config.args()[1];
+    assert!(runner.starts_with(": \"${PI_BASH_COMMAND?"));
+    assert!(runner.contains(&format!("unset {PI_BASH_COMMAND}")));
+    assert_eq!(PI_BASH_COMMAND, "PI_BASH_COMMAND");
+    assert!(!config.stdin_transport());
+    assert!(config.env_transport());
+}
+
+#[test]
+fn the_legacy_wsl_launcher_keeps_the_stdin_transport() {
+    use pir::coding_agent::tools::{bash_shell_config, ShellCommandTransport};
+
+    let config = bash_shell_config(r"C:\Windows\System32\bash.exe");
+    assert_eq!(config.command_transport(), ShellCommandTransport::Stdin);
+    assert_eq!(config.args(), &["-s"]);
+    assert!(config.stdin_transport());
+}
+
+#[test]
+fn other_shells_append_the_command_to_argv() {
+    use pir::coding_agent::tools::{bash_shell_config, ShellCommandTransport};
+
+    // `sh` is not a bash path on any platform, so it keeps `-c <command>`.
+    let config = bash_shell_config("/usr/bin/sh");
+    assert_eq!(config.command_transport(), ShellCommandTransport::Argv);
+    assert_eq!(config.args(), &["-c"]);
+    assert!(!config.stdin_transport());
+    assert!(!config.env_transport());
+}
+
+/// Upstream `isWindowsBashPath` (`utils/shell.ts:51-55`): the name must be
+/// `bash.exe`/`bash`, and a `WindowsApps` segment disqualifies it.
+#[test]
+fn windows_bash_path_matching_mirrors_upstream() {
+    use pir::coding_agent::tools::is_windows_bash_path;
+
+    assert!(is_windows_bash_path(r"C:\Program Files\Git\bin\bash.exe"));
+    assert!(is_windows_bash_path("C:/Program Files/Git/usr/bin/bash"));
+    assert!(is_windows_bash_path(r"\?\C:\msys64\usr\bin\bash.exe"));
+    assert!(!is_windows_bash_path(
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe"
+    ));
+    assert!(!is_windows_bash_path(r"C:\msys64\usr\bin\sh.exe"));
+    // Upstream splits on the separator and checks only the basename, so a
+    // bare `bash` (or a POSIX-looking `/bin/bash`) also matches on win32.
+    assert!(is_windows_bash_path("bash"));
+    assert!(is_windows_bash_path("/bin/bash"));
+}
+
+// ---------------------------------------------------------------------------
 // src/coding_agent/tools/util.rs — path_substitution_tests
 // ---------------------------------------------------------------------------
 

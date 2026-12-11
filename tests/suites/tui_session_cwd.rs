@@ -16,8 +16,9 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use pir::ai::types::{ContentBlock, Message, TextContent, UserMessage, UserRole};
 use pir::session_manager::{MissingSessionCwd, SessionManager};
 use pir::tui::session_cwd::{
-    detect_missing_session_cwd, missing_cwd_override, missing_cwd_prompt, missing_cwd_prompt_step,
-    open_session_in_current_cwd, MissingCwdChoice, MissingCwdPromptStep,
+    detect_missing_session_cwd, fork_missing_session_into, missing_cwd_override,
+    missing_cwd_prompt, missing_cwd_prompt_step, missing_cwd_resolution,
+    open_session_in_current_cwd, MissingCwdChoice, MissingCwdPromptStep, MissingCwdResolution,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -61,14 +62,18 @@ fn create_session(cwd: &Path, session_dir: &Path) -> (PathBuf, Vec<u8>) {
 }
 
 #[test]
-fn missing_cwd_prompt_matches_the_upstream_continue_cancel_choice() {
+fn missing_cwd_prompt_matches_the_upstream_continue_fork_cancel_choice() {
     let issue = MissingSessionCwd {
         session_file: PathBuf::from("/sessions/x.jsonl"),
         session_cwd: "/project/gone".to_string(),
     };
     let prompt = missing_cwd_prompt(&issue, "/current");
     assert_eq!(prompt.title, "Session cwd not found");
-    assert_eq!(prompt.options, vec!["Continue", "Cancel"]);
+    assert_eq!(
+        prompt.options,
+        vec!["Continue", "Fork", "Cancel"],
+        "upstream getMissingSessionCwdOptions offers continue / fork / cancel"
+    );
     assert_eq!(prompt.default_selection(), 0);
     // Upstream `formatMissingSessionCwdPrompt` wording.
     assert!(prompt
@@ -80,7 +85,7 @@ fn missing_cwd_prompt_matches_the_upstream_continue_cancel_choice() {
 
     // Enter on the preselected row continues in the current cwd.
     assert_eq!(
-        missing_cwd_prompt_step(KeyCode::Enter, KeyModifiers::NONE, 0, 2),
+        missing_cwd_prompt_step(KeyCode::Enter, KeyModifiers::NONE, 0, 3),
         MissingCwdPromptStep::Choose(MissingCwdChoice::Continue)
     );
     assert_eq!(
@@ -88,13 +93,35 @@ fn missing_cwd_prompt_matches_the_upstream_continue_cancel_choice() {
         Some("/current".to_string())
     );
 
-    // Down highlights Cancel; Enter cancels.
+    // Down highlights Fork; Enter forks into the current cwd.
     assert_eq!(
-        missing_cwd_prompt_step(KeyCode::Down, KeyModifiers::NONE, 0, 2),
+        missing_cwd_prompt_step(KeyCode::Down, KeyModifiers::NONE, 0, 3),
         MissingCwdPromptStep::Move(1)
     );
     assert_eq!(
-        missing_cwd_prompt_step(KeyCode::Enter, KeyModifiers::NONE, 1, 2),
+        missing_cwd_prompt_step(KeyCode::Enter, KeyModifiers::NONE, 1, 3),
+        MissingCwdPromptStep::Choose(MissingCwdChoice::Fork)
+    );
+    assert_eq!(
+        missing_cwd_resolution(MissingCwdChoice::Fork, "/current"),
+        MissingCwdResolution::ForkInto {
+            cwd: "/current".to_string()
+        },
+        "fork asks the caller for a new session, not a cwd override"
+    );
+    assert_eq!(
+        missing_cwd_override(MissingCwdChoice::Fork, "/current"),
+        None,
+        "a fork is not a continue"
+    );
+
+    // A second Down highlights Cancel; Enter cancels.
+    assert_eq!(
+        missing_cwd_prompt_step(KeyCode::Down, KeyModifiers::NONE, 1, 3),
+        MissingCwdPromptStep::Move(2)
+    );
+    assert_eq!(
+        missing_cwd_prompt_step(KeyCode::Enter, KeyModifiers::NONE, 2, 3),
         MissingCwdPromptStep::Choose(MissingCwdChoice::Cancel)
     );
     assert_eq!(
@@ -104,15 +131,15 @@ fn missing_cwd_prompt_matches_the_upstream_continue_cancel_choice() {
 
     // Esc and Ctrl+C cancel from any highlighted row.
     assert_eq!(
-        missing_cwd_prompt_step(KeyCode::Esc, KeyModifiers::NONE, 0, 2),
+        missing_cwd_prompt_step(KeyCode::Esc, KeyModifiers::NONE, 0, 3),
         MissingCwdPromptStep::Choose(MissingCwdChoice::Cancel)
     );
     assert_eq!(
-        missing_cwd_prompt_step(KeyCode::Char('c'), KeyModifiers::CONTROL, 0, 2),
+        missing_cwd_prompt_step(KeyCode::Char('c'), KeyModifiers::CONTROL, 0, 3),
         MissingCwdPromptStep::Choose(MissingCwdChoice::Cancel)
     );
     assert_eq!(
-        missing_cwd_prompt_step(KeyCode::Char('x'), KeyModifiers::NONE, 0, 2),
+        missing_cwd_prompt_step(KeyCode::Char('x'), KeyModifiers::NONE, 0, 3),
         MissingCwdPromptStep::Ignore
     );
 }
@@ -148,7 +175,7 @@ fn vanished_session_cwd_is_detected_and_cancel_keeps_the_file_untouched() {
     assert_eq!(Path::new(&issue.session_cwd), gone.as_path());
 
     // Cancel: no cwd override, and the picker never opens/writes the file.
-    let step = missing_cwd_prompt_step(KeyCode::Esc, KeyModifiers::NONE, 0, 2);
+    let step = missing_cwd_prompt_step(KeyCode::Esc, KeyModifiers::NONE, 0, 3);
     let MissingCwdPromptStep::Choose(choice) = step else {
         panic!("Esc must cancel the missing-cwd prompt: {step:?}");
     };
@@ -196,6 +223,107 @@ fn continue_reopens_in_current_cwd_without_rewriting_the_session() {
     assert!(
         after.starts_with(&before),
         "the recovery must append, never rewrite the stored header"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `fork` copies the session into a NEW file under the current cwd: new id,
+/// `parentSession` pointing at the original path, the full history copied
+/// verbatim, and the ORIGINAL byte-for-byte untouched (upstream
+/// `switchToForkedSession` → `SessionManager.forkFrom`, #11060).
+#[test]
+fn fork_creates_a_new_session_in_the_current_cwd_and_keeps_the_original() {
+    let root = temp_root("fork");
+    let gone = root.join("gone");
+    let current = root.join("current");
+    let fork_dir = current.join("sessions");
+    let source_dir = root.join("source-sessions");
+    std::fs::create_dir_all(&current).expect("create current cwd");
+    let (source_path, source_before) = create_session(&gone, &source_dir);
+
+    let fork = fork_missing_session_into(&source_path, &current.to_string_lossy(), Some(&fork_dir))
+        .expect("fork the session into the current cwd");
+    let fork_path = fork
+        .session_file()
+        .expect("a fork is persisted")
+        .to_path_buf();
+
+    assert_ne!(fork_path, source_path, "a fork is a new file");
+    assert_ne!(
+        fork.id(),
+        SessionManager::open(&source_path)
+            .expect("open source")
+            .id(),
+        "a fork gets a new session id"
+    );
+    assert_eq!(
+        Path::new(fork.cwd()),
+        current.as_path(),
+        "the fork's cwd is the CURRENT directory, not the vanished one"
+    );
+    assert!(
+        fork.missing_session_cwd().is_none(),
+        "the fork resumes without prompting again"
+    );
+    assert!(
+        fork_path.starts_with(&fork_dir),
+        "an explicit session dir receives the fork: {}",
+        fork_path.display()
+    );
+
+    // The fork points at the original and carries the history.
+    let fork_header = fork.header().expect("fork header");
+    let parent = fork_header
+        .parent_session
+        .as_ref()
+        .expect("fork header names the source as parentSession");
+    assert_eq!(
+        Path::new(parent),
+        Path::new(&pir::session_manager::resolve_path_str(
+            &source_path.to_string_lossy()
+        )),
+        "parentSession is the RESOLVED source path (upstream stores resolvePath)"
+    );
+    let source_entries = SessionManager::open(&source_path)
+        .expect("source")
+        .entries();
+    let fork_entries = fork.entries();
+    assert_eq!(
+        fork_entries.len(),
+        source_entries.len(),
+        "every non-header entry is copied"
+    );
+
+    // The original file is untouched (byte-for-byte).
+    assert_eq!(
+        std::fs::read(&source_path).expect("read source"),
+        source_before,
+        "forking must never write the source session"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// With no session dir configured the fork lands in the CURRENT cwd's default
+/// layout — upstream passes `getCustomSessionDir()`, which is `undefined` for
+/// a default store, so `forkFrom` derives `getDefaultSessionDir(targetCwd)`.
+#[test]
+fn fork_without_a_custom_dir_uses_the_current_cwds_default_layout() {
+    let root = temp_root("fork-default");
+    let gone = root.join("gone");
+    let current = root.join("current");
+    std::fs::create_dir_all(&current).expect("create current cwd");
+    let (source_path, _) = create_session(&gone, &root.join("source"));
+
+    let fork = fork_missing_session_into(&source_path, &current.to_string_lossy(), None)
+        .expect("fork with the default layout");
+    let fork_path = fork.session_file().expect("persisted").to_path_buf();
+    let expected_dir = pir::session_manager::default_session_dir_path(&current.to_string_lossy());
+    assert_eq!(
+        fork_path.parent(),
+        Some(expected_dir.as_path()),
+        "the default layout follows the fork's cwd"
     );
 
     let _ = std::fs::remove_dir_all(&root);

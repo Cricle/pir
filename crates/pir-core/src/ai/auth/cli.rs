@@ -14,6 +14,7 @@ use super::storage::{FileAuthStorage, StoredCredential};
 use super::{resolve_stored_auth, stored_status, StoredAuthStatus};
 use crate::ai::auth::{env_api_keys, ApiKeyAuth, EnvAuthContext};
 use crate::ai::error::{AiError, AiResult};
+use crate::ai::provider::{ModelsRefreshOptions, ProviderRegistry};
 use crate::plugins::services::{native_provider_auth_hooks, ProviderAuthError};
 
 /// Interactive stdin/stderr login interaction (upstream's interactive-mode
@@ -218,9 +219,284 @@ pub fn status() -> AiResult<()> {
     Ok(())
 }
 
-/// `pir auth login <provider>`: run the provider's OAuth flow and persist the
-/// credential to `~/.pi/agent/auth.json`.
-pub async fn login(provider: &str, agent_name: Option<String>) -> AiResult<()> {
+/// One `pir auth login` request (upstream `LoginRequest`,
+/// `cli/auth-login.ts:26-35`).
+#[derive(Debug, Clone, Default)]
+pub struct LoginRequest<'a> {
+    pub provider: &'a str,
+    /// Agent name used in the login flow (upstream `LoginOptions.agentName`).
+    pub agent_name: Option<String>,
+    /// `--api-key`: save an API key instead of signing in with an account.
+    pub api_key: bool,
+    /// `--no-browser`: do not open a browser; use another sign-in method,
+    /// e.g. device code.
+    pub no_browser: bool,
+}
+
+impl<'a> LoginRequest<'a> {
+    /// Validate the flag combination (upstream `parseLoginRequest`,
+    /// `cli/auth-login.ts:102-120`).
+    pub fn validate(&self) -> AiResult<()> {
+        if self.api_key && self.no_browser {
+            return Err(AiError::Authentication(
+                "--no-browser only applies to account sign-in; omit it with --api-key.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The sign-in method policy a login runs under (upstream
+/// `createLoginInteraction` → `methodChoice`, `cli/auth-login.ts:133-139`):
+/// an account sign-in opens the browser sign-in and takes the first method;
+/// with `--no-browser` it takes the next method instead; an API-key sign-in
+/// asks every selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethodChoice {
+    /// `--api-key`: ask for every selection.
+    Ask,
+    /// Account sign-in: take the first (browser) method, and open the URL.
+    Browser,
+    /// `--no-browser`: never open a browser, skip the first method when there
+    /// is another one.
+    Other,
+}
+
+/// The interaction a login runs with: provider prompts and display events,
+/// narrowed by the sign-in method policy (upstream `createLoginInteraction`).
+struct LoginInteraction {
+    provider: String,
+    choice: LoginMethodChoice,
+    /// The methods the policy skipped, which the auth-URL hint names
+    /// (upstream `skippedMethods`).
+    skipped_methods: std::sync::Mutex<Vec<String>>,
+}
+
+impl LoginInteraction {
+    fn new(provider: &str, choice: LoginMethodChoice) -> Self {
+        Self {
+            provider: provider.to_string(),
+            choice,
+            skipped_methods: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn skipped_methods(&self) -> Vec<String> {
+        self.skipped_methods
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl AuthInteraction for LoginInteraction {
+    fn prompt<'a>(
+        &'a self,
+        prompt: AuthPrompt,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AiResult<String>> + Send + 'a>> {
+        // Upstream `selectMethod`: the browser sign-in is listed first, so
+        // `Browser` takes it and records the others as skipped; `Other`
+        // records the first as skipped and — with exactly one method left —
+        // takes it without asking. A provider whose only method is the
+        // browser sign-in still gets it (the URL just is not opened), and
+        // two or more methods left are asked from the narrowed list.
+        let AuthPrompt::Select { message, options } = prompt else {
+            return Box::pin(async move { CliInteraction::prompt_now(prompt).await });
+        };
+        let step = login_select_step(self.choice, &message, &options);
+        {
+            let mut skipped = self
+                .skipped_methods
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let LoginSelectStep::Take {
+                skipped: labels, ..
+            } = &step
+            {
+                *skipped = labels.clone();
+            }
+        }
+        match step {
+            LoginSelectStep::Take { id, .. } => Box::pin(async move { Ok(id) }),
+            LoginSelectStep::Ask { message, options } => {
+                let narrowed = AuthPrompt::Select { message, options };
+                Box::pin(async move { CliInteraction::prompt_now(narrowed).await })
+            }
+            LoginSelectStep::Empty => Box::pin(async {
+                Err(AiError::Authentication(
+                    "the sign-in flow offered no methods".to_string(),
+                ))
+            }),
+        }
+    }
+
+    fn notify(&self, event: AuthEvent) {
+        match event {
+            // The browser sign-in URL: printed always, opened only when the
+            // policy allows it (upstream `notify` → `request.browser`).
+            AuthEvent::AuthUrl { url, instructions } => {
+                let shown = crate::ai::auth::oauth::display_url_or_text(&url);
+                eprintln!("{shown}");
+                if let Some(instructions) = instructions {
+                    eprintln!("{}", crate::text::replace_control_characters(&instructions));
+                }
+                if self.choice == LoginMethodChoice::Browser {
+                    if let Some(target) = crate::ai::auth::oauth::web_url(&url) {
+                        crate::ai::auth::oauth::open_browser(&target);
+                    }
+                }
+                // Providers without a method choice have nothing else to
+                // offer, so they get no hint (upstream `skippedMethods`).
+                if let Some(hint) = skipped_methods_hint(&self.skipped_methods(), &self.provider) {
+                    eprintln!("{hint}");
+                }
+            }
+            // The device-code URL opens only when the policy allows a
+            // browser (upstream `notify` → `request.browser`).
+            AuthEvent::DeviceCode {
+                user_code,
+                verification_uri,
+                open_browser_on_confirm,
+                ..
+            } => {
+                eprintln!(
+                    "Open {} and enter code: {}",
+                    crate::ai::auth::oauth::display_url_or_text(&verification_uri),
+                    crate::text::replace_control_characters(&user_code)
+                );
+                if self.choice == LoginMethodChoice::Browser
+                    && open_browser_on_confirm != Some(false)
+                {
+                    if let Some(target) = crate::ai::auth::oauth::web_url(&verification_uri) {
+                        crate::ai::auth::oauth::open_browser(&target);
+                    }
+                }
+            }
+            other => CliInteraction::new().notify(other),
+        }
+    }
+}
+
+/// One account sign-in's answer to a method-select prompt (upstream
+/// `selectMethod`, `cli/auth-login.ts:150-176`), pure so the policy is
+/// testable without a terminal.
+#[derive(Debug, Clone)]
+pub enum LoginSelectStep {
+    /// Take this option id without asking; `skipped` names the methods the
+    /// policy passed over (the auth-URL hint).
+    Take { id: String, skipped: Vec<String> },
+    /// Ask from this narrowed list.
+    Ask {
+        message: String,
+        options: Vec<super::interaction::SelectOption>,
+    },
+    /// A select prompt with no options: nothing to choose from.
+    Empty,
+}
+
+/// The `selectMethod` policy for one method-select prompt.
+pub fn login_select_step(
+    choice: LoginMethodChoice,
+    message: &str,
+    options: &[super::interaction::SelectOption],
+) -> LoginSelectStep {
+    // `--api-key` asks every selection (upstream `methodChoice === "ask"`).
+    if choice == LoginMethodChoice::Ask {
+        return LoginSelectStep::Ask {
+            message: message.to_string(),
+            options: options.to_vec(),
+        };
+    }
+    let Some((first, rest)) = options.split_first() else {
+        return LoginSelectStep::Empty;
+    };
+    if choice == LoginMethodChoice::Browser {
+        return LoginSelectStep::Take {
+            id: first.id.clone(),
+            skipped: rest.iter().map(|option| option.label.clone()).collect(),
+        };
+    }
+    // `--no-browser`: skip the browser method. A provider whose only method
+    // is the browser sign-in still gets it (the URL just is not opened); with
+    // exactly one other method, take it without asking; with more, ask from
+    // the non-browser list.
+    match rest {
+        [] => LoginSelectStep::Take {
+            id: first.id.clone(),
+            skipped: Vec::new(),
+        },
+        [only_other] => LoginSelectStep::Take {
+            id: only_other.id.clone(),
+            skipped: vec![first.label.clone()],
+        },
+        _ => LoginSelectStep::Ask {
+            message: message.to_string(),
+            options: rest.to_vec(),
+        },
+    }
+}
+
+/// The auth-URL hint naming the methods an account sign-in skipped (upstream
+/// `notify` → `skippedMethods`, `cli/auth-login.ts:175-182`).
+pub fn skipped_methods_hint(skipped: &[String], provider: &str) -> Option<String> {
+    let rerun = format!("\"pir auth login {provider} --no-browser\"");
+    match skipped {
+        [] => None,
+        [only] => Some(format!("To use \"{only}\" instead, run {rerun}")),
+        labels => Some(format!(
+            "Other sign-in methods: {}. Run {rerun} to choose one.",
+            labels
+                .iter()
+                .map(|label| format!("\"{label}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+impl CliInteraction {
+    /// The prompt body without the method narrowing.
+    async fn prompt_now(prompt: AuthPrompt) -> AiResult<String> {
+        match prompt {
+            AuthPrompt::Text { message, .. }
+            | AuthPrompt::Secret { message, .. }
+            | AuthPrompt::ManualCode { message, .. } => {
+                eprintln!("{message}");
+                Self::read_line()
+            }
+            AuthPrompt::Select { message, options } => {
+                eprintln!("{message}");
+                for (index, option) in options.iter().enumerate() {
+                    eprintln!("  {}. {}", index + 1, option.label);
+                }
+                let input = Self::read_line()?;
+                let index: usize = input
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|one_based| one_based.checked_sub(1))
+                    .ok_or_else(|| {
+                        AiError::Authentication(format!("invalid selection: {input}"))
+                    })?;
+                options
+                    .get(index)
+                    .map(|option| option.id.clone())
+                    .ok_or_else(|| {
+                        AiError::Authentication(format!("selection out of range: {input}"))
+                    })
+            }
+        }
+    }
+}
+
+/// `pir auth login <provider>` (upstream `runAuthLogin`, `cli/auth-login.ts`):
+/// sign in with an account, or with `--api-key` save an API key instead, then
+/// persist the credential to `~/.pi/agent/auth.json`.
+pub async fn login(request: LoginRequest<'_>) -> AiResult<()> {
+    request.validate()?;
+    let provider = request.provider;
+    if request.api_key {
+        return login_with_api_key(provider).await;
+    }
     let Some(flow) = oauth_flow_for(provider, None) else {
         return Err(AiError::Authentication(format!(
             "unknown OAuth provider \"{provider}\"; known: {}",
@@ -244,9 +520,16 @@ pub async fn login(provider: &str, agent_name: Option<String>) -> AiResult<()> {
             let _ = std::fs::write(&path, &id);
             id
         })),
-        agent_name,
+        agent_name: request.agent_name,
     };
-    let interaction = CliInteraction::new();
+    let interaction = LoginInteraction::new(
+        provider,
+        if request.no_browser {
+            LoginMethodChoice::Other
+        } else {
+            LoginMethodChoice::Browser
+        },
+    );
     let credential =
         login_and_store(&storage, provider, flow.as_ref(), &interaction, &options).await?;
     println!("Signed in to {} ({}).", flow.name(), provider);
@@ -255,7 +538,220 @@ pub async fn login(provider: &str, agent_name: Option<String>) -> AiResult<()> {
         storage.path().display(),
         credential.expires
     );
+    finish_login(provider, &storage).await;
     Ok(())
+}
+
+/// The `--api-key` login (upstream `selectAuthType` → `"api_key"`): prompt
+/// the provider's api-key login for the secret and store it. Providers that
+/// expose no api-key login refuse, naming the account sign-in as the way in.
+async fn login_with_api_key(provider: &str) -> AiResult<()> {
+    let flow = oauth_flow_for(provider, None);
+    let Some(api_key_auth) = api_key_auth_for(provider) else {
+        let name = provider_display_name(provider);
+        return Err(AiError::Authentication(match flow {
+            Some(_) => format!("{name} has no API key login. Omit --api-key to sign in."),
+            None => format!("{name} is configured outside pir (ambient credentials)."),
+        }));
+    };
+    let interaction = LoginInteraction::new(provider, LoginMethodChoice::Ask);
+    let key = interaction
+        .prompt(AuthPrompt::Secret {
+            message: format!("Enter {}", api_key_auth.name),
+            placeholder: None,
+        })
+        .await?
+        .trim()
+        .to_string();
+    if key.is_empty() {
+        return Err(AiError::Authentication(
+            "no API key was entered".to_string(),
+        ));
+    }
+    let storage = storage();
+    storage.store(
+        provider,
+        StoredCredential::ApiKey(crate::ai::types::ApiKeyCredential::new(Some(key))),
+    )?;
+    println!(
+        "Saved API key for {} ({}). Credentials saved to {}",
+        provider_display_name(provider),
+        provider,
+        storage.path().display()
+    );
+    finish_login(provider, &storage).await;
+    Ok(())
+}
+
+/// After a successful login: refresh the provider's model catalog (upstream
+/// `refreshProviderCatalog`, `cli/auth-login.ts:224-262`) and, for Radius,
+/// point the global `mcp.json` at the login (upstream
+/// `configureRadiusMcpServer`).
+fn finish_login<'a>(
+    provider: &'a str,
+    storage: &'a FileAuthStorage,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        refresh_catalog_after_login(provider, storage).await;
+        if provider == RADIUS_PROVIDER_ID {
+            configure_radius_mcp_server();
+        }
+    })
+}
+
+/// Fetch the provider's model catalog now, since a dynamic catalog stays
+/// empty until the first authenticated refresh (upstream
+/// `refreshProviderCatalog`). Every failure is a note, never a login failure.
+async fn refresh_catalog_after_login(provider: &str, storage: &FileAuthStorage) {
+    let agent_dir = storage
+        .path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(crate::ai::providers::agent_dir);
+    let mut registry = ProviderRegistry::default()
+        .with_auth_storage(Arc::new(FileAuthStorage::in_agent_dir(&agent_dir)))
+        .with_models_store(Arc::new(
+            crate::ai::providers::models_store::FileModelsStore::new(&agent_dir),
+        ));
+    if let Err(error) = crate::ai::providers::register_builtin_catalog(&mut registry) {
+        println!(
+            "The {provider} model catalog could not be prepared: {error}. pir retries on next start."
+        );
+        return;
+    }
+    let result = registry
+        .refresh(ModelsRefreshOptions {
+            allow_network: true,
+            providers: Some(vec![provider.to_string()]),
+            force: false,
+            signal: None,
+        })
+        .await;
+    if result.aborted {
+        println!("Skipped the {provider} model catalog refresh; pir refreshes it on next start.");
+    } else if let Some(error) = result.errors.get(provider) {
+        println!("The {provider} model catalog could not be refreshed: {error}; pir retries on next start.");
+    }
+}
+
+/// `RADIUS_PROVIDER_ID` (upstream `core/radius.ts`).
+const RADIUS_PROVIDER_ID: &str = "radius";
+
+/// Point the global `mcp.json`'s Radius server at the Radius login without
+/// asking, since the login is what the server needs (upstream
+/// `configureRadiusMcpServer` → `planRadiusMcpServer` +
+/// `addMcpServerConfig`). Nothing changes when a global server already uses
+/// this login.
+fn configure_radius_mcp_server() {
+    let agent_dir = crate::ai::providers::agent_dir();
+    let plan = match plan_radius_mcp_server(&agent_dir) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!(
+                "Could not update {}: {error}",
+                crate::config::mcp::global_mcp_path(&agent_dir).display()
+            );
+            return;
+        }
+    };
+    let path = crate::config::mcp::global_mcp_path(&agent_dir);
+    match crate::coding_agent::cli::mcp_config_upsert(
+        &path,
+        &plan.name,
+        &serde_json::json!({ "url": crate::ai::auth::oauth::radius::RADIUS_MCP_URL, "auth": { "provider": RADIUS_PROVIDER_ID } }),
+    ) {
+        Ok(replaced) => println!(
+            "{} MCP server \"{}\" in {} to use the Radius login.",
+            if replaced { "Updated" } else { "Added" },
+            plan.name,
+            path.display()
+        ),
+        Err(error) => eprintln!("Could not update {}: {error}", path.display()),
+    }
+}
+
+/// The change to the global `mcp.json` that the Radius login needs, or `None`
+/// when a server already uses it (upstream `planRadiusMcpServer`,
+/// `core/radius-mcp.ts:18-45`). Public for tests/.
+struct RadiusMcpPlan {
+    name: String,
+}
+
+/// [`plan_radius_mcp_server`] is public for tests/ through this seam.
+#[doc(hidden)]
+pub fn plan_radius_mcp_server_for_tests(agent_dir: &std::path::Path) -> AiResult<Option<String>> {
+    Ok(plan_radius_mcp_server(agent_dir)?.map(|plan| plan.name))
+}
+
+fn plan_radius_mcp_server(agent_dir: &std::path::Path) -> AiResult<Option<RadiusMcpPlan>> {
+    let global = crate::config::mcp::global_mcp_path(agent_dir);
+    let servers = if global.exists() {
+        let contents = std::fs::read_to_string(&global).map_err(AiError::Io)?;
+        crate::config::mcp::parse_mcp_config(&contents).0
+    } else {
+        crate::config::mcp::McpServersConfig::new()
+    };
+    let normalize = |url: &str| url.trim_end_matches('/').to_string();
+    let existing = servers.iter().find(|(_, config)| match config {
+        crate::config::mcp::McpServerConfig::Http(http) => {
+            normalize(&http.url) == normalize(crate::ai::auth::oauth::radius::RADIUS_MCP_URL)
+        }
+        crate::config::mcp::McpServerConfig::Stdio(_) => false,
+    });
+    if let Some((_, crate::config::mcp::McpServerConfig::Http(http))) = existing {
+        if http
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.provider == RADIUS_PROVIDER_ID)
+        {
+            return Ok(None);
+        }
+    }
+    let name = match existing {
+        Some((name, _)) => name.clone(),
+        None => {
+            // Upstream `mcpNamespace` collision rule: `radius`, then
+            // `radius-mcp`, then `radius-mcp-2`…
+            let namespaces: std::collections::BTreeSet<String> = servers
+                .keys()
+                .map(|name| format!("mcp__{}", name.replace('-', "_")))
+                .collect();
+            let mut name = "radius".to_string();
+            let mut suffix = 1usize;
+            while namespaces.contains(&format!("mcp__{}", name.replace('-', "_"))) {
+                name = if suffix == 1 {
+                    "radius-mcp".to_string()
+                } else {
+                    format!("radius-mcp-{suffix}")
+                };
+                suffix += 1;
+            }
+            name
+        }
+    };
+    Ok(Some(RadiusMcpPlan { name }))
+}
+
+/// The provider's display name, for login messages (catalog name, else the
+/// id).
+fn provider_display_name(provider: &str) -> String {
+    crate::ai::providers::catalog::load_provider(provider)
+        .ok()
+        .flatten()
+        .map(|entry| entry.display_name)
+        .unwrap_or_else(|| provider.to_string())
+}
+
+/// The provider's api-key login (`Provider::api_key_auth` on the registry
+/// entry the built-in catalog constructs), else `None`.
+fn api_key_auth_for(provider: &str) -> Option<super::ApiKeyAuth> {
+    let mut registry = ProviderRegistry::default();
+    if crate::ai::providers::register_builtin_catalog(&mut registry).is_err() {
+        return None;
+    }
+    let entry = registry.provider_box_for_test(provider)?;
+    entry.api_key_auth().into_iter().next()
 }
 
 /// Core logout: run the provider's native logout hook (when registered), then

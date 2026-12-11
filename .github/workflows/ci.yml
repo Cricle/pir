@@ -4,8 +4,11 @@ name: CI
 # - lint (Linux): fmt, clippy --all-targets --all-features, SDK no-default
 #   feature matrix, doctests, and the offline SDK examples. One runner, one
 #   target dir: the example builds reuse the lint compile artifacts.
-# - test (Windows): the full nextest suite, eight sequential groups. This
-#   primary platform runs the complete suite after one bounded prebuild.
+# - test (Windows): the full nextest suite, partitioned into eight shards that
+#   run as parallel matrix jobs (one runner each). This primary platform still
+#   runs the complete suite — same partition, same targets per shard — but the
+#   wall time is the slowest shard instead of the sum of eight. `CI_FULL_SERIAL=1`
+#   collapses it back to a single job for bisecting a sequence-only failure.
 # - test-linux-subset (Linux): lib + bins only (plus a type-check of all
 #   tests). Catches Linux-only runtime regressions without paying for the
 #   full integration suite twice.
@@ -126,9 +129,26 @@ jobs:
         run: bash scripts/run_examples.sh
 
   test:
-    name: Tests (full suite)
+    # The suite is eight independent shards, one runner each. This job used to
+    # run the same eight groups in sequence on one runner, which cost the full
+    # link of every test binary once per group (~10 GiB each) and left seven
+    # cores idle while one group executed. The partition is unchanged — group N
+    # still owns the same `i % 8 == N-1` slice of the enumerated targets and of
+    # the crate list, group 1 still carries `--lib --bins` — so a target or a
+    # package cannot move between groups without this code changing.
+    #
+    # `CI_FULL_SERIAL=1` (a repository variable) collapses the matrix to a single
+    # job that runs groups 1..8 in sequence, for bisecting a failure that only
+    # reproduces under one sequential run. The steps take a *list* of groups and
+    # loop over it, so serial mode is the same code path with a wider list, not a
+    # second copy of the job that can drift out of sync.
+    name: Tests (${{ vars.CI_FULL_SERIAL == '1' && 'full serial' || format('shard {0}/8', matrix.shard) }})
     runs-on: windows-latest
-    timeout-minutes: 360
+    timeout-minutes: ${{ vars.CI_FULL_SERIAL == '1' && 360 || 240 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(vars.CI_FULL_SERIAL == '1' && '[1]' || '[1,2,3,4,5,6,7,8]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Use a short temp directory (Windows)
@@ -140,12 +160,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-test
+          # One cache per shard. The eight runners build the same dependency
+          # graph; a shared key would let concurrent savers race on the upload
+          # and each restored cache would still be cold for the rest, so the key
+          # carries the shard number.
+          shared-key: windows-test-shard-${{ matrix.shard }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install nextest
         uses: taiki-e/install-action@cargo-nextest
-      # The eight-group step below enumerates `pir-sdk`'s integration targets,
+      # `TEST_GROUPS` is the list of group numbers THIS runner owns, and both test
+      # steps below loop over it. Parallel mode is one group per runner; serial
+      # mode (`CI_FULL_SERIAL=1`) is the same runner owning all eight, so the
+      # partition, the crate assignment and the failure annotations all come
+      # from one definition instead of a second copy of the job.
+      - name: Select this job's groups
+        shell: bash
+        run: |
+          if [ "${{ vars.CI_FULL_SERIAL }}" = "1" ]; then
+            echo "TEST_GROUPS=1 2 3 4 5 6 7 8" >> "$GITHUB_ENV"
+          else
+            echo "TEST_GROUPS=${{ matrix.shard }}" >> "$GITHUB_ENV"
+          fi
+      # The step below enumerates `pir-sdk`'s integration targets,
       # so it never runs another workspace crate's own tests. The builtin
       # implementation crates and the plugin protocol carry the pure-logic
       # suites (tokenization/BM25, the repair pipeline, the todo domain, the
@@ -208,41 +245,74 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo nextest run --locked --profile ci \
-            -p pir-plugin-api \
-            -p pir-telemetry \
-            -p pir-ai-types \
-            -p pir-durable \
-            -p pir-protocol \
-            -p pir-builtins \
-            -p pir-builtin-subagent \
-            -p pir-builtin-mode \
-            -p pir-builtin-mcp \
-            -p pir-builtin-codemode \
-            -p pir-builtin-context-mode \
-            -p pir-builtin-tool-search \
-            -p pir-builtin-tool-repair \
-            -p pir-builtin-todo \
-            -p pir-builtin-memory \
-            -p pir-builtin-phone \
-            -p pir-tui \
-            -p pir-core \
-            -p pir-phone-server 2>&1 | tee /tmp/nextest-crates.log
-          status=${PIPESTATUS[0]}
-          echo "::notice title=Workspace crate tests::exit=${status}"
-          if [ "$status" -ne 0 ]; then
-            {
-              echo '### Workspace crate tests failed'
-              echo '```'
-              tail -120 /tmp/nextest-crates.log
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            sed -r 's/\x1b\[[0-9;]*[mK]//g' /tmp/nextest-crates.log | grep -E -A6 '^\s*(FAIL|error(\[|:))' | head -80 | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error title=Workspace crate test::$line"
+          # The packages are partitioned across the same eight groups as the
+          # integration targets. Without this every shard ran all nineteen and
+          # the slowest crate set the shard's wall time, so parallelising the
+          # integration step alone would have bought almost nothing. Group N
+          # picks index `i % 8 == N-1`, the same rule as the target partition;
+          # serial mode loops the same list over all eight groups, which is one
+          # `set -p` invocation per group but exactly the same 19 packages once.
+          #
+          # The order is load-balanced on purpose, not alphabetical: index
+          # `i % 8` decides the group, so a package at index k lands beside the
+          # ones at k+8 and k+16. The cheap leaf crates (`pir-ai-types`,
+          # `pir-protocol`, `pir-telemetry`) sit at 0/8/16 and therefore share
+          # group 1 with its extra `--lib --bins` and `rpc_export_off` work,
+          # while each of `pir-core`, `pir-tui`, `pir-phone-server` and
+          # `pir-builtins` heads a group of its own.
+          packages=(
+            pir-ai-types
+            pir-tui
+            pir-core
+            pir-phone-server
+            pir-builtins
+            pir-builtin-subagent
+            pir-builtin-mode
+            pir-builtin-context-mode
+            pir-protocol
+            pir-builtin-todo
+            pir-builtin-phone
+            pir-builtin-codemode
+            pir-builtin-tool-search
+            pir-builtin-mcp
+            pir-plugin-api
+            pir-durable
+            pir-telemetry
+            pir-builtin-memory
+            pir-builtin-tool-repair
+          )
+          status=0
+          for group in $TEST_GROUPS; do
+            args=()
+            i=0
+            for name in "${packages[@]}"; do
+              if [ $((i % 8)) -eq $((group - 1)) ]; then args+=("-p" "$name"); fi
+              i=$((i + 1))
             done
-          fi
+            if [ "${#args[@]}" -eq 0 ]; then
+              echo "::notice title=Workspace crate tests group ${group}::no packages"
+              continue
+            fi
+            echo "crate group ${group}/8: ${#args[@]} packages over ${#packages[@]}"
+            crate_log="/tmp/nextest-crates-${group}.log"
+            cargo nextest run --locked --profile ci "${args[@]}" 2>&1 | tee "$crate_log"
+            group_exit=${PIPESTATUS[0]}
+            echo "::notice title=Workspace crate tests group ${group}::exit=${group_exit}"
+            if [ "$group_exit" -ne 0 ]; then
+              status=1
+              {
+                echo "### Workspace crate tests group ${group}/8 failed"
+                echo '```'
+                tail -120 "$crate_log"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              sed -r 's/\x1b\[[0-9;]*[mK]//g' "$crate_log" | grep -E -A6 '^\s*(FAIL|error(\[|:))' | head -80 | while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error title=Workspace crate tests group ${group}::$line"
+              done
+            fi
+          done
           exit "$status"
-      - name: Tests (eight sequential groups; per-group binary cleanup)
+      - name: Tests (this shard's slice of the integration suite)
         shell: bash
         run: |
           # GitHub's `shell: bash` runs with `-e`; disable errexit or the first
@@ -296,85 +366,84 @@ jobs:
             exit 1
           fi
           echo "integration test targets: ${targets[*]}"
-          echo "prebuilding all test targets once for parallel linking"
-          CARGO_INCREMENTAL=0 cargo test --no-run --tests --locked
-          prebuild_status=$?
-          if [ "$prebuild_status" -ne 0 ]; then
-            echo "test target prebuild failed: $prebuild_status"
-            exit "$prebuild_status"
-          fi
-          for shard in 1 2 3 4 5 6 7 8; do
-            args=()
-            if [ "$shard" -eq 1 ]; then args+=("--lib" "--bins"); fi
-            i=0
-            for name in "${targets[@]}"; do
-              if [ $((i % 8)) -eq $((shard - 1)) ]; then
-                args+=("--test" "$name")
-              fi
-              i=$((i + 1))
-            done
-            echo "test group ${shard}/8: ${#args[@]} selectors over ${#targets[@]} targets"
-            # Record a failure but keep going: stopping at the first red group
-            # hides every later group's result, turning one flake into a
-            # misleading "suite never ran" red build. The group log is kept
-            # for the failure annotations below (the job log needs a token to
-            # read; annotations do not).
-            group_log="/tmp/nextest-group-${shard}.log"
-            cargo nextest run --locked --profile ci "${args[@]}" 2>&1 | tee "$group_log"
-            group_exit=${PIPESTATUS[0]}
-            echo "::notice title=Nextest group ${shard}::exit=${group_exit}"
-            if [ "$group_exit" -ne 0 ]; then
-              status=1
-              # Strip ANSI so the annotation greps also match colored nextest
-              # output, and so the check-run text is readable.
-              sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' "$group_log" > "$group_log.clean" || cp "$group_log" "$group_log.clean"
-              {
-                echo "### Test group ${shard}/8 failed (exit ${group_exit})"
-                echo '```'
-                grep -E "^\s*(FAIL|TIMEOUT)|^ *Summary|^error" "$group_log.clean" | head -60
-                tail -30 "$group_log.clean"
-                echo '```'
-              } >> "$GITHUB_STEP_SUMMARY"
-              grep -E "^\s*(FAIL|TIMEOUT)" "$group_log.clean" | head -20 | while IFS= read -r line; do
-                [ -n "$line" ] && echo "::error title=Nextest group ${shard}::$line"
-              done
-              tail -c 4000 "$group_log.clean" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
-                | awk '{printf "%s%%0A", $0}' | cut -c1-40000 > /tmp/nextest-group-tail.txt
-              echo "::error title=Nextest group ${shard} log tail::$(cat /tmp/nextest-group-tail.txt)"
+          # Every target is linked once, here, by the group's own nextest run.
+          # The old `cargo test --no-run --tests` prebuild is gone: it linked all
+          # thirteen binaries and then each sequential group relinked its own,
+          # so the prebuild bought nothing on this runner.
+          #
+          # `TEST_GROUPS` is this runner's group list (one group in parallel mode, all
+          # eight in serial mode). Group 1 additionally carries the lib/bin unit
+          # tests, exactly as the serial loop did.
+          for SHARD in $TEST_GROUPS; do
+          args=()
+          if [ "$SHARD" -eq 1 ]; then args+=("--lib" "--bins"); fi
+          i=0
+          for name in "${targets[@]}"; do
+            if [ $((i % 8)) -eq $((SHARD - 1)) ]; then
+              args+=("--test" "$name")
             fi
-            # Each group links ~10 GiB of test binaries. Drop only THIS group's
-            # linked executables; keep the pir-sdk rlib and shared dependency
-            # artifacts, which are identical for every group.
-            i=0
-            for name in "${targets[@]}"; do
-              if [ $((i % 8)) -eq $((shard - 1)) ]; then
-                rm -f "target/debug/deps/${name}-"* "target/debug/deps/${name}.d"
-              fi
-              i=$((i + 1))
-            done
+            i=$((i + 1))
           done
-          # The out-of-default target, run with the feature set it requires.
+          echo "test shard ${SHARD}/8: ${#args[@]} selectors over ${#targets[@]} targets"
+          if [ "${#args[@]}" -eq 0 ]; then
+            # A shard whose slice is empty runs nothing: that is the partition's
+            # shape, not a failure (the serial loop printed an OK line here).
+            echo "::notice title=Nextest shard ${SHARD}::no targets"
+            continue
+          fi
+          group_log="/tmp/nextest-group-${SHARD}.log"
+          cargo nextest run --locked --profile ci "${args[@]}" 2>&1 | tee "$group_log"
+          group_exit=${PIPESTATUS[0]}
+          echo "::notice title=Nextest shard ${SHARD}::exit=${group_exit}"
+          if [ "$group_exit" -ne 0 ]; then
+            status=1
+            # Strip ANSI so the annotation greps also match colored nextest
+            # output, and so the check-run text is readable.
+            sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' "$group_log" > "$group_log.clean" || cp "$group_log" "$group_log.clean"
+            {
+              echo "### Test shard ${SHARD}/8 failed (exit ${group_exit})"
+              echo '```'
+              grep -E "^\s*(FAIL|TIMEOUT)|^ *Summary|^error" "$group_log.clean" | head -60
+              tail -30 "$group_log.clean"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E "^\s*(FAIL|TIMEOUT)" "$group_log.clean" | head -20 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error title=Nextest shard ${SHARD}::$line"
+            done
+            tail -c 4000 "$group_log.clean" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
+              | awk '{printf "%s%%0A", $0}' | cut -c1-40000 > /tmp/nextest-group-tail.txt
+            echo "::error title=Nextest shard ${SHARD} log tail::$(cat /tmp/nextest-group-tail.txt)"
+          fi
+          # Each shard links ~10 GiB of test binaries and is then torn down with
+          # the runner; the explicit per-group cleanup the serial loop needed is
+          # therefore unnecessary here.
+          #
+          # The out-of-default target runs on shard 1 only, so the suite is still
+          # covered exactly once across the eight runners.
           # `--no-default-features` is load-bearing, not tidiness: `default =
           # ["full"]`, and `full` includes `tui`, which pulls `export-html`.
           # The suite is `#![cfg(all(feature = "rpc", not(feature =
           # "export-html")))]`, so enabling defaults would compile it down to
           # zero tests and silently pass. Same invocation as the
           # `off(rpc,export-html)` row in scripts/feature_matrix.sh.
-          rpc_log=/tmp/nextest-rpc-export-off.log
-          cargo nextest run --locked --profile ci --no-default-features \
-            --features rpc --test rpc_export_off 2>&1 | tee "$rpc_log"
-          rpc_exit=${PIPESTATUS[0]}
-          echo "::notice title=Nextest rpc_export_off::exit=${rpc_exit}"
-          if [ "$rpc_exit" -ne 0 ]; then
-            status=1
-            sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' "$rpc_log" > "$rpc_log.clean" || cp "$rpc_log" "$rpc_log.clean"
-            grep -E "^\s*(FAIL|TIMEOUT)" "$rpc_log.clean" | head -20 | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error title=rpc_export_off::$line"
-            done
-            tail -c 4000 "$rpc_log.clean" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
-              | awk '{printf "%s%%0A", $0}' | cut -c1-40000 > /tmp/nextest-rpc-tail.txt
-            echo "::error title=rpc_export_off log tail::$(cat /tmp/nextest-rpc-tail.txt)"
+          if [ "$SHARD" -eq 1 ]; then
+            rpc_log=/tmp/nextest-rpc-export-off.log
+            cargo nextest run --locked --profile ci --no-default-features \
+              --features rpc --test rpc_export_off 2>&1 | tee "$rpc_log"
+            rpc_exit=${PIPESTATUS[0]}
+            echo "::notice title=Nextest rpc_export_off::exit=${rpc_exit}"
+            if [ "$rpc_exit" -ne 0 ]; then
+              status=1
+              sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' "$rpc_log" > "$rpc_log.clean" || cp "$rpc_log" "$rpc_log.clean"
+              grep -E "^\s*(FAIL|TIMEOUT)" "$rpc_log.clean" | head -20 | while IFS= read -r line; do
+                [ -n "$line" ] && echo "::error title=rpc_export_off::$line"
+              done
+              tail -c 4000 "$rpc_log.clean" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
+                | awk '{printf "%s%%0A", $0}' | cut -c1-40000 > /tmp/nextest-rpc-tail.txt
+              echo "::error title=rpc_export_off log tail::$(cat /tmp/nextest-rpc-tail.txt)"
+            fi
           fi
+          done
           exit "$status"
 
   test-linux-subset:

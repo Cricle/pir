@@ -2,7 +2,7 @@
 
 pir 内置一份冻结的 provider 目录，并按四层顺序解析每次请求：CLI 参数、设置、
 `models.json`、内置目录。本文覆盖模型解析、自定义网关、凭据与 Claude Code
-环境。43 个 provider / 1,767 个模型条目由
+环境。43 个 provider / 1,775 个模型条目由
 `tests/suites/ai_catalog_full_w10.rs` 逐条锁定。
 
 ## 解析顺序
@@ -33,10 +33,20 @@ pir 内置一份冻结的 provider 目录，并按四层顺序解析每次请求
 pir auth                   # 未配置时引导，否则显示状态
 pir auth status            # 逐 provider 的 OAuth + API key 状态
 pir auth login <provider>  # 运行 OAuth 流程
+pir auth login <provider> --api-key     # 改为保存 API key
+pir auth login <provider> --no-browser  # 不打开浏览器（设备码方式）
 pir auth logout <provider> # 清除存储凭据
 pir auth check             # 只解析凭据，不发送请求
 pir auth print-api-key     # 打印当前模型的解析结果
 ```
+
+`--api-key` 通过 provider 的 API key 登录保存密钥，而不是账号登录；没有该登录
+方式的 provider 会报错并指出应改用账号登录。`--no-browser` 不打开浏览器：跳过
+首项（浏览器）登录方式、改用下一项（如设备码）；只有浏览器一种方式的流程照常
+运行，只是不打开 URL；跳过的方式会以“To use … instead, run …”提示给出。两个
+标志不能同时使用（`--no-browser only applies to account sign-in; omit it with
+--api-key.`）。登录成功后 pir 会刷新该 provider 的模型目录，Radius 登录还会把
+全局 `mcp.json` 中指向 Radius MCP 的服务器改为使用这次登录。
 
 ### OAuth provider
 
@@ -266,6 +276,20 @@ id 只在目录或 `models.json` 尚未定义时加入；`ANTHROPIC_MODEL` 只�
 - `cost` — 每 Mtok 费率，用于 `/session` 花费与用量计费。
 - `--list-models [search]` 列出解析后的注册表并支持模糊过滤；`pir models`
   打印当前配置模型；`pir models list` 列出全部。
+
+### 图片生成 API
+
+图片模型的 `api` 字段决定由哪个 provider 接口来生成：
+
+| `api` | 端点 | 请求体 |
+|---|---|---|
+| `openrouter-chat-images` | `POST {baseUrl}/chat/completions` | chat completions；图片随 assistant 消息返回 |
+| `openrouter-images` | `POST {baseUrl}/images` | OpenRouter 的图片端点：`model`、`prompt`（文本部分用空行连接）、`response_format: b64_json`，图片输入走 `input_references` |
+
+内置的 OpenRouter 图片条目全部是 `openrouter-chat-images`：catalog 不保留
+models.dev 的 `endpoints` 元数据，所以上游据此推导的按模型 `/api/v1/images`
+选择无法离线复现。对于声明了 `openrouter-images` 的条目（`models.json` 覆盖可以
+做到），该接口是完整实现的，两条路径都有单元测试覆盖。
 
 ## 另见
 

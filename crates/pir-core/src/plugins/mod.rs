@@ -36,8 +36,15 @@ pub mod builtin;
 pub mod builtin_bridge;
 // The capability traits are tiny and hold no state; each is gated on the
 // feature that can implement it, so the module itself is compiled whenever any
-// of them is (and it costs nothing when none is).
-#[cfg(any(feature = "mcp", feature = "phone", feature = "tool-repair"))]
+// of them is (and it costs nothing when none is). `subagent` is one of those
+// hosts: `SubagentCapability` lives here and the subagent plugin implements it,
+// so a `subagent`-only build needs this module too.
+#[cfg(any(
+    feature = "mcp",
+    feature = "phone",
+    feature = "tool-repair",
+    feature = "subagent"
+))]
 pub mod capabilities;
 #[cfg(feature = "extensions")]
 pub mod codemode;
@@ -50,6 +57,7 @@ pub mod coverage;
 pub mod host;
 pub mod loader;
 pub mod merge;
+pub mod mode_registry;
 pub mod plugin;
 pub mod registry;
 pub mod services;

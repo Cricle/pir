@@ -375,6 +375,70 @@ async fn a_chatty_inherited_descendant_cannot_extend_the_drain() {
     );
 }
 
+/// A shell that exits before the deadline while a background process it
+/// started keeps writing is still a TIMEOUT, and the status line carries both
+/// facts (upstream `ShellTimeoutError.shellExit`, bash.ts:424-429): the shell's
+/// own exit code and how long it ran. Reporting the shell's `0` as a plain
+/// success would let a runaway descendant read as a completed command.
+///
+/// The descendant must WRITE, not merely sleep: a quiet inherited handle is
+/// released by the post-exit grace window and the call ends normally (upstream
+/// `waitForChildProcess` does the same); only output re-arms that window past
+/// the deadline.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout() {
+    if resolve_shell_config(None).is_err() {
+        return; // no shell on this host
+    }
+    let pid_dir = TempDir::new("late-writer-pid");
+    let pid_file = pid_dir.0.join("writer.pid");
+    let (is_error, content, elapsed) = run_bash_timed(
+        r#"{ "shellPool": false }"#,
+        "late-writer",
+        serde_json::json!({
+            "command": format!(
+                "(echo $$ > '{}'; for i in $(seq 1 400); do echo tick; sleep 0.05; done) & exit 0",
+                pid_file.to_string_lossy().replace('\\', "/")
+            ),
+            "timeout": 1
+        }),
+        false,
+    )
+    .await;
+    if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+        if let Ok(shell) = resolve_shell_config(None) {
+            let _ = std::process::Command::new(shell.program())
+                .args(shell.args())
+                .arg(format!("kill -9 {} 2>/dev/null", pid.trim()))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    assert!(
+        is_error,
+        "the descendant holding the pipe past the deadline is a timeout, not a success: {content}"
+    );
+    assert!(
+        content.contains("Command timed out after 1 seconds")
+            || content.contains("Command timed out after 1 second"),
+        "the timeout is reported plainly: {content}"
+    );
+    assert!(
+        content.contains("The shell exited with code 0"),
+        "the shell's own exit code is reported alongside it: {content}"
+    );
+    assert!(
+        content.contains("kept writing output until the timeout"),
+        "the reported reason is the surviving descendant, not the shell: {content}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the deadline bounds the call (elapsed {elapsed:?})"
+    );
+}
+
 /// An abort that fires while a call waits for its pooled member must not start
 /// the command afterwards: the post-acquire gate returns the abort result
 /// without writing the script (previously the command was written, started,

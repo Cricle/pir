@@ -66,6 +66,24 @@ pub trait ToolRepairCapability: Send + Sync {
     fn tool_repair_config(&self) -> &crate::plugins::tool_repair::config::ToolRepairConfig;
 }
 
+/// The `subagent` builtin's live run board.
+///
+/// The TUI's full-view switch (`ctrl+shift+s`) and its compact status widget
+/// need the per-run snapshot (agent, task, state, bounded transcript) without
+/// reaching the concrete `SubagentPlugin`. A host that never opens a view can
+/// ignore this capability entirely.
+///
+/// The rows are JSON rather than [`super::subagent::RunSnapshot`] because the
+/// consuming front end compiles without this feature (`pir-tui` depends on
+/// `pir-core` with a bare feature set): an unconditionally-named trait can only
+/// carry types that exist in every feature shape.
+#[cfg(feature = "subagent")]
+pub trait SubagentCapability: Send + Sync {
+    /// Snapshot of every run the activity board currently holds, one JSON row
+    /// per run (see [`super::subagent::RunSnapshot::to_row`]).
+    fn subagent_run_rows(&self) -> Vec<serde_json::Value>;
+}
+
 /// The `mcp` builtin's manager handoff.
 ///
 /// The host's request-auth layer and the MCP tool path need the session's

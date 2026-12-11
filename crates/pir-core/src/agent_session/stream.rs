@@ -577,17 +577,18 @@ const PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT: std::time::Duration =
 /// dropped", not the 30 s figure itself; the timeout-path tests would otherwise
 /// each burn the full production budget. `PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS`
 /// exists only so those tests can prove the same contract in milliseconds.
-/// Unset (every production run) it is the constant above, read once.
+///
+/// Read per call rather than once: the integration tests run in one process
+/// under cargo's thread pool, so a test that sets the override after another
+/// test already resolved the budget must still observe its own value. An
+/// unset variable (every production run) costs one environment lookup and
+/// yields the constant above.
 fn provider_stream_event_dispatch_timeout() -> std::time::Duration {
-    static OVERRIDE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
-    OVERRIDE
-        .get_or_init(|| {
-            std::env::var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS")
-                .ok()
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .filter(|value| *value > 0)
-                .map(std::time::Duration::from_millis)
-        })
+    std::env::var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(std::time::Duration::from_millis)
         .unwrap_or(PROVIDER_STREAM_EVENT_DISPATCH_TIMEOUT)
 }
 

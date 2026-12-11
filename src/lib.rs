@@ -18,8 +18,7 @@
 //! re-exported from the engine, with the terminal-only upstream parity
 //! helpers added when `tui` is on.
 //!
-//! Design and acceptance criteria: `docs/architecture.md` and
-//! `docs/FEATURES.md`.
+//! Design and acceptance criteria: `docs/architecture.md`.
 
 #![deny(unsafe_code)]
 

@@ -1,0 +1,120 @@
+[package]
+name = "quickjs-jit-runtime"
+version = "0.14.2"
+authors = ["Mees Delzenne <mees.delzenne@gmail.com>", "K. <kayo@illumium.org>"]
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "Tiered JIT runtime for the quickjs-jit distribution (pir fork: terminal blacklisting for compiler panics, leaf gating for BaselineOnly)"
+repository = "https://github.com/longbridge/rquickjs.git"
+build = "build.rs"
+
+# Own workspace root so this fork is never folded into the parent workspace.
+# Consumed through `[patch.crates-io]`, so the version must stay `=0.14.2`.
+[workspace]
+
+[lib]
+name = "rquickjs_jit"
+path = "src/lib.rs"
+
+# The upstream crate ships three analysis binaries (`jit-test262`,
+# `jit-quickjs-suite`, `jit-coverage-report`) and their fixture corpora
+# (`tests/fixtures/*.json`, ~1.5 MB). This fork carries only the library, so the
+# binaries are not declared: they need fixtures that are not vendored and have
+# nothing to do with the fixes here. `src/bin/` is left on disk, unreferenced.
+autobins = false
+
+[features]
+default = []
+bindgen = ["rquickjs-core/bindgen"]
+compiler = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-object",
+    "dep:cranelift-native",
+    "dep:gimli",
+    "dep:postcard",
+    "dep:target-lexicon",
+]
+parallel = ["rquickjs-core/parallel", "rquickjs-core/futures"]
+test-support = ["rquickjs-core/jit-test-support"]
+
+# Path, not registry: this fork needs the core fork's `AsyncRuntime::attach_jit_backend`
+# and `jit_runtime_id`, which do not exist upstream. `[patch.crates-io]` in the
+# parent only rewrites the parent's own graph, so the two vendored crates point
+# at each other here.
+[dependencies.rquickjs-core]
+version = "=0.14.2"
+features = ["jit-abi", "loader", "futures"]
+package = "quickjs-jit-core"
+path = "../quickjs-jit-core"
+
+[dependencies.rustc-hash]
+version = "2.1"
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.serde_json]
+version = "1"
+
+[dependencies.serde_yaml]
+version = "0.9"
+
+[build-dependencies.rquickjs-sys]
+version = "=0.14.2"
+features = ["jit-abi"]
+package = "quickjs-jit-sys"
+
+[target.'cfg(all(target_endian = "little", any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.libc]
+version = "0.2"
+
+[target.'cfg(all(target_endian = "little", target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.cranelift-codegen]
+version = "0.116"
+features = ["x86", "arm64", "enable-serde"]
+optional = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.cranelift-frontend]
+version = "0.116"
+optional = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.cranelift-module]
+version = "0.116"
+optional = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.cranelift-native]
+version = "0.116"
+optional = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.cranelift-object]
+version = "0.116"
+optional = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.gimli]
+version = "0.31"
+features = ["write", "std"]
+optional = true
+default-features = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.postcard]
+version = "1"
+features = ["alloc"]
+optional = true
+default-features = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.target-lexicon]
+version = "0.13"
+optional = true

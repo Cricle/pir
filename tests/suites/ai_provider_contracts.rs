@@ -1758,7 +1758,12 @@ fn image_contract_model(base_url: &str) -> ImageModel {
     ImageModel {
         id: "openrouter/image-gen".into(),
         name: "Image Gen".into(),
-        api: ImageApi::OpenRouterImages,
+        // These contract tests drive the chat-completions image surface
+        // (mock bodies are `choices` envelopes and the request path is
+        // `/chat/completions`). v1.8.0 split openrouter's image APIs, so the
+        // dedicated `POST /images` shape is covered separately in
+        // `image_classifier_models`.
+        api: ImageApi::OpenRouterChatImages,
         provider: "openrouter".into(),
         base_url: base_url.into(),
         input: vec![InputModality::Text],

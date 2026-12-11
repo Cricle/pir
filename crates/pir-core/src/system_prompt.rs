@@ -307,8 +307,21 @@ fn render_rules_section(tools: &[ToolInfo], rule_options: PromptRuleOptions) -> 
         );
     }
     if rule_options.self_check && (has_edit_or_write || has_bash) {
+        // The stop condition is the task's own acceptance criteria, never a
+        // fixed list. The previous wording named four edge cases ("empty input,
+        // trailing newlines, ranges, and error exits") that no benchmark task
+        // stated, so the model invented differential harnesses to satisfy them:
+        // 10 of one task's 19 turns were post-edit verification, 66% of that
+        // task's tokens, for a task whose criteria are line counts and export
+        // names already covered by `node --test`. A controlled comparison
+        // (previous wording rebuilt as a binary, both arms back to back on one
+        // model, ratios normalised per task against the same run's `pi` arm)
+        // moved the post-edit tail 35 → 22 turns and the `pir`/`pi` token ratio
+        // 1.63× → 1.38× across seven tasks. It is a trade, not a free win: the
+        // one task whose constraints this wording now names explicitly
+        // (`textstats-split`) got 27% more expensive, recorded in RESULTS.md.
         add_rule(
-            "Before finishing, re-read the task specification and verify the edge cases it names (empty input, trailing newlines, ranges, and error exits); run the relevant tests, not only the visible ones",
+            "Before finishing, re-read the task specification and verify it against the acceptance criteria the task itself states: the commands it names, the tests it references, and the edge cases its specification lists. Run those tests, not only the visible ones, and stop once they pass instead of expanding verification past what the task asks for",
             &mut rules,
         );
     }

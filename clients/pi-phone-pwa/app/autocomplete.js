@@ -73,27 +73,6 @@ export function detectMentionAutocompleteContext(text, cursor) {
   };
 }
 
-export function detectCdAutocompleteContext(text, cursor) {
-  const leadingWhitespace = text.match(/^\s*/)?.[0] || "";
-  const trimmed = text.slice(leadingWhitespace.length);
-  if (!trimmed.startsWith("/cd")) return null;
-
-  const afterCommand = trimmed.slice(3);
-  if (afterCommand && !/^\s/.test(afterCommand)) return null;
-
-  const commandStart = leadingWhitespace.length;
-  const argsStart = commandStart + 3 + (afterCommand.match(/^\s*/) || [""])[0].length;
-  if (cursor < argsStart) return null;
-
-  return {
-    type: "path",
-    mode: "cd",
-    query: text.slice(argsStart, cursor),
-    replaceStart: argsStart,
-    replaceEnd: text.length,
-  };
-}
-
 export function detectSlashCommandAutocompleteContext(text, cursor) {
   const leadingWhitespace = text.match(/^\s*/)?.[0] || "";
   const trimmedBeforeCursor = text.slice(leadingWhitespace.length, cursor);
@@ -119,17 +98,4 @@ export function insertTextAtCursor(text) {
   const start = el.promptInput.selectionStart ?? el.promptInput.value.length;
   const end = el.promptInput.selectionEnd ?? start;
   replacePromptRange(start, end, text);
-}
-
-export function insertCdCommand() {
-  const value = el.promptInput.value;
-  if (!value.trim()) {
-    el.promptInput.value = "/cd ";
-    el.promptInput.focus();
-    el.promptInput.setSelectionRange(4, 4);
-    autoResizeTextarea();
-    return;
-  }
-
-  insertTextAtCursor("/cd ");
 }

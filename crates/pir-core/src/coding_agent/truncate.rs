@@ -166,10 +166,12 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
 }
 
 /// Bash result assembly, mirroring upstream `formatOutput`: the tail view plus
-/// a footer pointing at the full-output temp file.
+/// a footer pointing at the full-output temp file — or, when that file could
+/// not be written, saying why (`BashResult.fullOutputError`).
 pub fn format_shell_output(
     truncation: &TruncationResult,
     full_output_path: Option<&str>,
+    full_output_error: Option<&str>,
     empty_text: &str,
 ) -> String {
     let mut text = if truncation.content.is_empty() {
@@ -183,12 +185,16 @@ pub fn format_shell_output(
     let start_line = truncation.total_lines - truncation.output_lines + 1;
     let end_line = truncation.total_lines;
     // Upstream `formatOutput` renders `[Showing lines a-b of N. Full output:
-    // <path>]` — exactly ONE space after the sentence period. `full` keeps its
-    // own leading space so the `None` case (a degraded capture with no spill
-    // file) still ends at `.` with no stray space.
-    let full = full_output_path
-        .map(|path| format!(" Full output: {path}"))
-        .unwrap_or_default();
+    // <path>]` — exactly ONE space after the sentence period — and swaps the
+    // whole clause for `Could not save the full output: <error>` when the file
+    // was truncated but could not be written (`core/tools/bash.ts:377-392`).
+    // `full` keeps its own leading space so the no-file case (a degraded
+    // capture that recorded neither) still ends at `.` with no stray space.
+    let full = match (full_output_path, full_output_error) {
+        (Some(path), _) => format!(" Full output: {path}"),
+        (None, Some(error)) => format!(" Could not save the full output: {error}"),
+        (None, None) => String::new(),
+    };
     if truncation.last_line_partial {
         text.push_str(&format!(
             "\n\n[Showing last {} of line {end_line} (line is {}).{full}]",

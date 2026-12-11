@@ -166,7 +166,14 @@ impl AgentSession {
         inline_plugins: Vec<Arc<dyn crate::plugins::AgentPlugin>>,
         agent_dir: Option<PathBuf>,
     ) -> (Self, Option<plugin_services::LiveSessionServices>) {
-        Self::build_with_live_services_and_host(config, inline_plugins, None, agent_dir, true)
+        Self::build_with_live_services_and_host(
+            config,
+            inline_plugins,
+            None,
+            agent_dir,
+            true,
+            false,
+        )
     }
 
     /// Build the unified plugin host for a session configuration: enabled Rust
@@ -307,6 +314,7 @@ impl AgentSession {
         prepared_host: Option<Arc<PluginHost>>,
         agent_dir: Option<PathBuf>,
         discover_prompt_skills: bool,
+        subagent_background_default: bool,
     ) -> (Self, Option<plugin_services::LiveSessionServices>) {
         let has_inline_plugins = !inline_plugins.is_empty();
         // D1: the session's agent-directory identity is resolved EXACTLY ONCE,
@@ -356,6 +364,7 @@ impl AgentSession {
             agent_dir,
             settings,
             discover_prompt_skills,
+            subagent_background_default,
         );
         if perf_trace {
             eprintln!("[perf]   session-build {:?}", perf_t0.elapsed());
@@ -377,6 +386,7 @@ impl AgentSession {
         agent_dir: PathBuf,
         settings: Option<SettingsManager>,
         discover_prompt_skills: bool,
+        subagent_background_default: bool,
     ) -> Self {
         let perf_trace = std::env::var_os("PIR_PERF_TRACE").is_some();
         let perf_t0 = std::time::Instant::now();
@@ -657,6 +667,9 @@ impl AgentSession {
         let follow_up_inbox_handle = Inbox::new();
         let background_follow_up_inbox_handle = Inbox::new();
         let session_state_handle = Arc::new(AtomicU8::new(SESSION_IDLE));
+        // See `AgentSession::prompt_preflight_count`: prompt admission adds one
+        // and the run's claim (or the admission drop) takes it back.
+        let prompt_preflight_handle = Arc::new(AtomicUsize::new(0));
         // The owning run's settling flag, shared with the background delivery
         // (a completion landing after the loop's terminal result is persisted
         // but NOT queued: no poll is left, and queueing would deliver the same
@@ -692,8 +705,9 @@ impl AgentSession {
                 persist
             });
         let js_event_dispatch = Arc::new(AtomicBool::new(true));
-        let scheduler = ToolScheduler::new(ToolSchedulerConfig::default()).with_detach(
-            background::background_sink(
+        let scheduler = ToolScheduler::new(ToolSchedulerConfig::default())
+            .with_subagent_background_default(subagent_background_default)
+            .with_detach(background::background_sink(
                 Arc::clone(&background),
                 background::BackgroundDelivery::new(
                     background_persist,
@@ -705,8 +719,7 @@ impl AgentSession {
                 )
                 .with_plugins(plugins.clone())
                 .with_run_settling(Arc::clone(&run_settling_handle)),
-            ),
-        );
+            ));
         // The captured key belongs to the model the session is built with (a
         // models.json `apiKey` resolved for its provider, an SDK/CLI inline
         // key for the selected model): scoping it here is what keeps a later
@@ -804,6 +817,7 @@ impl AgentSession {
             turns: AtomicUsize::new(0),
             tokens: AtomicU64::new(0),
             session_state: session_state_handle,
+            prompt_preflight_count: prompt_preflight_handle,
             run_abort_requested: Arc::new(AtomicBool::new(false)),
             run_settling: run_settling_handle,
             run_end_seen: Arc::new(AtomicBool::new(false)),
@@ -1582,6 +1596,36 @@ impl AgentSession {
         self.session_state() == SESSION_RUNNING
     }
 
+    /// Whether a prompt is between its admission and its run claim (upstream
+    /// `_promptPreflightCount > 0`, agent-session.ts:2226-2238).
+    ///
+    /// The prompt's `input` hook and auth/model validation await in that
+    /// window, so the session looks idle while a run is about to start.
+    pub fn is_prompt_preflight(&self) -> bool {
+        self.prompt_preflight_count.load(Ordering::SeqCst) > 0
+    }
+
+    /// `#[doc(hidden)] pub`: `tests/p2_inbox_toctou.rs` needs the compaction
+    /// flag set without running a real summarizer (the repo keeps tests out of
+    /// `src/`), to assert `navigate_tree`'s compaction refusal.
+    #[doc(hidden)]
+    pub fn set_compacting_for_tests(&self, compacting: bool) {
+        self.compacting.store(compacting, Ordering::SeqCst);
+    }
+
+    /// Count a prompt from the moment it is admitted until its run is claimed
+    /// (or it is abandoned). See [`AgentSession::prompt_preflight_count`].
+    ///
+    /// `#[doc(hidden)] pub`: the counter's lifecycle is asserted directly by
+    /// `tests/p2_inbox_toctou.rs` (the repo keeps tests out of `src/`).
+    #[doc(hidden)]
+    pub fn enter_prompt_preflight(&self) -> PromptPreflight {
+        self.prompt_preflight_count.fetch_add(1, Ordering::SeqCst);
+        PromptPreflight {
+            count: Arc::clone(&self.prompt_preflight_count),
+        }
+    }
+
     /// Whether the in-flight run has already produced its terminal agent-loop
     /// result and is only finishing post-run settlement work.
     ///
@@ -1942,12 +1986,36 @@ impl AgentSession {
         agent_dir: Option<PathBuf>,
         discover_prompt_skills: bool,
     ) -> Arc<Self> {
+        Self::new_arc_with_plugins_and_host_in_and_prompt_discovery_and_subagent_background(
+            config,
+            inline_plugins,
+            host,
+            agent_dir,
+            discover_prompt_skills,
+            false,
+        )
+    }
+
+    /// [`Self::new_arc_with_plugins_and_host_in_and_prompt_discovery`] with an
+    /// explicit `subagent_background_default` for the scheduler.
+    ///
+    /// Only the TUI session builder passes `true`: it is the one host with a
+    /// view to switch to while `subagent` runs.
+    pub fn new_arc_with_plugins_and_host_in_and_prompt_discovery_and_subagent_background(
+        config: AgentSessionConfig,
+        inline_plugins: Vec<Arc<dyn crate::plugins::AgentPlugin>>,
+        host: Option<Arc<PluginHost>>,
+        agent_dir: Option<PathBuf>,
+        discover_prompt_skills: bool,
+        subagent_background_default: bool,
+    ) -> Arc<Self> {
         let (session, services) = Self::build_with_live_services_and_host(
             config,
             inline_plugins,
             host,
             agent_dir,
             discover_prompt_skills,
+            subagent_background_default,
         );
         let session = Arc::new(session);
         // A `&self` operation must be able to reach the `Arc` to re-key the
@@ -2112,8 +2180,12 @@ impl AgentSession {
     pub async fn publish_phone_status(&self) {
         #[cfg(feature = "phone")]
         {
-            let status = self.phone_status_json().await;
+            // The status JSON carries a session-name lookup, two async
+            // message-queue peeks and a multi-field `serde_json` assembly. A
+            // host without a phone bridge has nobody to publish it to, so
+            // check the capability first and skip the build entirely.
             if let Some(phone) = self.phone_plugin() {
+                let status = self.phone_status_json().await;
                 phone.publish_status(status);
             }
         }

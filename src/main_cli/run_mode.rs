@@ -6,11 +6,6 @@ use super::*;
 // conventional `| head` behavior); stderr diagnostics are dropped when their
 // stream is gone.
 macro_rules! println {
-    () => {{
-        if let Err(error) = pir::coding_agent::output::write_stdout_line("") {
-            pir::coding_agent::output::exit_stdout_error(error);
-        }
-    }};
     ($($arg:tt)*) => {{
         if let Err(error) = pir::coding_agent::output::write_stdout_line(&format!($($arg)*)) {
             pir::coding_agent::output::exit_stdout_error(error);
@@ -1348,7 +1343,17 @@ pub(super) async fn run() -> Result<()> {
                 AuthCommand::Login {
                     provider,
                     agent_name,
-                } => pir::ai::auth::cli::login(&provider, agent_name).await?,
+                    api_key,
+                    no_browser,
+                } => {
+                    pir::ai::auth::cli::login(pir::ai::auth::cli::LoginRequest {
+                        provider: &provider,
+                        agent_name,
+                        api_key,
+                        no_browser,
+                    })
+                    .await?
+                }
                 AuthCommand::Logout { provider } => pir::ai::auth::cli::logout(&provider)?,
                 AuthCommand::Check {
                     provider,
@@ -1440,7 +1445,7 @@ pub(super) async fn run() -> Result<()> {
         }
         #[cfg(feature = "jobs")]
         Some(Command::Jobs { command }) => run_jobs_command(command),
-        #[cfg(feature = "subagent")]
+        #[cfg(feature = "foreman")]
         Some(Command::Foreman { command }) => foreman_mode::run(command, &config).await,
         #[cfg(all(feature = "durable", feature = "session"))]
         Some(Command::Task {
@@ -1906,12 +1911,29 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                     "the selected shell uses stdin transport; `pir jobs start` requires a `-c` shell"
                 ));
             }
+            // Git Bash on Windows carries the command in `PI_BASH_COMMAND`
+            // (`commandTransport == "env"`): a long command appended to argv
+            // overflows the Win32 command line, so the `-c` runner evals the
+            // variable instead. Every other shell takes the trailing `-c`
+            // argument.
+            let command = pir::jobs::shell_command_from_argv(&command);
+            let (command, env) = if config.env_transport() {
+                (
+                    String::new(),
+                    vec![(
+                        pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+                        command,
+                    )],
+                )
+            } else {
+                (command, Vec::new())
+            };
             let spec = JobSpec {
-                command: pir::jobs::shell_command_from_argv(&command),
+                command,
                 cwd,
                 program: config.program().to_owned(),
                 args: config.args().iter().map(|arg| (*arg).to_owned()).collect(),
-                env: Vec::new(),
+                env,
             };
             let meta = store.spawn(&spec).map_err(|error| anyhow::anyhow!(error))?;
             println!("{}", meta.id);

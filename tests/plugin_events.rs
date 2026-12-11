@@ -1840,6 +1840,99 @@ export default (pi: any) => {
 };
 "#;
 
+/// A hostile plugin that replaces the whole event payload with a scalar used
+/// to panic the merge step (`serde_json`'s `IndexMut` panics on a non-object)
+/// and, with it, the agent loop. The host must skip the merge instead.
+#[tokio::test]
+async fn native_handler_replacing_the_payload_with_a_scalar_does_not_panic() {
+    struct ScalarReplacer {
+        info: PluginInfo,
+    }
+
+    impl AgentPlugin for ScalarReplacer {
+        fn info(&self) -> &PluginInfo {
+            &self.info
+        }
+
+        fn events(&self) -> EventInterest {
+            EventInterest::List(vec!["message_end".to_owned()])
+        }
+
+        fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
+            Box::pin(async move {
+                // A native handler owns `&mut JsonValue` and can do this.
+                *event.payload = json!("not-an-object");
+                PluginEventOutcome::Generic(json!({ "message": { "role": "assistant" } }))
+            })
+        }
+    }
+
+    let host = PluginHost::build(
+        None,
+        vec![Arc::new(ScalarReplacer {
+            info: PluginInfo::inline("scalar-replacer"),
+        }) as Arc<dyn AgentPlugin>],
+    );
+    let mut event = json!({
+        "type": "message_end",
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] },
+    });
+    // Must return, not unwind.
+    let outcome = host
+        .emit("message_end", &mut event)
+        .await
+        .expect("emit completes");
+    // The handler's typed result is still reported to the caller; only the
+    // in-place merge was skipped because the payload is no longer an object.
+    assert_eq!(outcome.result["message"]["role"], json!("assistant"));
+}
+
+/// A mutation-only native handler that runs FIRST must not turn "no opinion"
+/// into "handled": the merged result stays null, so a host that reads
+/// `outcome.result` does not substitute an empty request body.
+#[tokio::test]
+async fn first_mutation_only_handler_leaves_the_result_null() {
+    struct MutationOnly {
+        info: PluginInfo,
+    }
+
+    impl AgentPlugin for MutationOnly {
+        fn info(&self) -> &PluginInfo {
+            &self.info
+        }
+
+        fn events(&self) -> EventInterest {
+            EventInterest::List(vec!["before_provider_request".to_owned()])
+        }
+
+        fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
+            Box::pin(async move {
+                if let Some(map) = event.payload.as_object_mut() {
+                    map.insert("touched".to_owned(), json!(true));
+                }
+                PluginEventOutcome::None
+            })
+        }
+    }
+
+    let host = PluginHost::build(
+        None,
+        vec![Arc::new(MutationOnly {
+            info: PluginInfo::inline("mutation-only"),
+        }) as Arc<dyn AgentPlugin>],
+    );
+    let mut event = json!({ "type": "before_provider_request", "payload": { "model": "m" } });
+    let outcome = host
+        .emit("before_provider_request", &mut event)
+        .await
+        .expect("emit completes");
+    assert!(
+        outcome.result.is_null(),
+        "a mutation-only first handler must not produce a replacement body: {outcome:?}"
+    );
+    assert_eq!(event["touched"], json!(true), "the in-place edit is kept");
+}
+
 async fn run_events_parity_fixture(name: &str) -> (TempDir, ExtensionRuntime, Value) {
     let temp = TempDir::new(name);
     let rt = ExtensionRuntime::new(extension_config(&temp.0))

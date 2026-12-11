@@ -188,6 +188,7 @@ fn write_compacted_fixture() -> (std::path::PathBuf, String) {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
             exclude_from_context: true,
             timestamp: 0,
         })
@@ -200,6 +201,7 @@ fn write_compacted_fixture() -> (std::path::PathBuf, String) {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
             exclude_from_context: false,
             timestamp: 0,
         })

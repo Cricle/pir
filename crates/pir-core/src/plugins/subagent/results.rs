@@ -108,6 +108,22 @@ impl SingleResult {
         self.to_json_with(&self.messages)
     }
 
+    /// The bounded transcript [`Self::to_json`] embeds in
+    /// `details.results[].messages`.
+    ///
+    /// The activity board and the full-view switch (`ctrl+shift+s`) read the
+    /// child conversation from here instead of re-serializing the raw
+    /// `Vec<Message>`: the same 50 KB / per-result budget applies, so a task
+    /// that wrote megabytes through a tool call cannot pin all of it in the
+    /// TUI.
+    pub fn bounded_messages(&self) -> Vec<JsonValue> {
+        let (messages, _) = bounded_messages_json(&self.messages);
+        match messages {
+            JsonValue::Array(entries) => entries,
+            _ => Vec::new(),
+        }
+    }
+
     /// Live-update shape: the final (settled) result keeps the bounded full
     /// transcript via [`Self::to_json`]; a per-turn partial only needs the
     /// latest assistant message for the panel preview. Serializing the whole

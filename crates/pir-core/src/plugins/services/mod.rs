@@ -459,11 +459,23 @@ impl From<String> for SelectOption {
     }
 }
 
+/// What a dialog reports as blocked program status (upstream
+/// `ExtensionUIDialogOptions.blockedKind`, types.ts:119-128 mirrored by
+/// `ProgramStatus["kind"]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
 /// Options shared by every dialog.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DialogOptions {
     /// Optional deadline; the TUI applies its own default when `None`.
     pub timeout: Option<Duration>,
+    /// Which blocked kind the open dialog reports as OSC 7501 program status.
+    pub blocked_kind: Option<DialogBlockedKind>,
 }
 
 impl DialogOptions {
@@ -471,7 +483,14 @@ impl DialogOptions {
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
             timeout: Some(timeout),
+            blocked_kind: None,
         }
+    }
+
+    /// [`Self::with_timeout`] plus the blocked program-status kind.
+    pub fn with_blocked_kind(mut self, kind: DialogBlockedKind) -> Self {
+        self.blocked_kind = Some(kind);
+        self
     }
 }
 
@@ -2170,6 +2189,44 @@ pub trait FlagService: Send + Sync {
     }
 }
 
+/// Read-only view of the modes the loaded plugins defined.
+///
+/// The registry itself is owned by the host (it is merged from every plugin's
+/// registrations); this trait is the seam a plugin reads it through. It is
+/// deliberately read-only: a mode's *identity* is fixed at registration, so
+/// there is nothing for a consumer to mutate, and making it mutable would let
+/// one plugin redefine another's mode mid-session.
+pub trait ModeService: Send + Sync {
+    /// Every defined label, in registration order.
+    fn labels(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether `label` is defined (the baseline `normal` always is).
+    fn contains(&self, _label: &str) -> bool {
+        false
+    }
+
+    /// One definition as JSON (`label`, `readOnly`, `allowedTools`, …).
+    fn definition(&self, _label: &str) -> Option<JsonValue> {
+        None
+    }
+
+    /// Every definition as a JSON array, for the JS face.
+    fn all(&self) -> JsonValue {
+        JsonValue::Array(Vec::new())
+    }
+
+    /// Downcast seam.
+    ///
+    /// JSON is the cross-language view; a native consumer that needs the typed
+    /// definition (the prompt builder is a function pointer, and an allowlist
+    /// is a `&'static [&'static str]`) asks the concrete implementation
+    /// directly. Kept on the trait so the `mode` builtin never has to know the
+    /// concrete registry type.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 // ---------------------------------------------------------------------------
 // Builder
 // ---------------------------------------------------------------------------
@@ -2197,6 +2254,7 @@ pub struct PluginServices {
     pub events: Option<Arc<dyn EventService>>,
     pub status: Option<Arc<dyn StatusService>>,
     pub flags: Option<Arc<dyn FlagService>>,
+    pub modes: Option<Arc<dyn ModeService>>,
     pub identity: PluginIdentity,
     pub epoch_cell: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -2215,9 +2273,16 @@ impl PluginServices {
             events: None,
             status: None,
             flags: None,
+            modes: None,
             identity: PluginIdentity::host(),
             epoch_cell: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Bind a mode service.
+    pub fn with_modes(mut self, service: Arc<dyn ModeService>) -> Self {
+        self.modes = Some(service);
+        self
     }
 
     /// Bind a session service.
@@ -2314,6 +2379,7 @@ impl std::fmt::Debug for PluginServices {
             .field("events", &self.events.is_some())
             .field("status", &self.status.is_some())
             .field("flags", &self.flags.is_some())
+            .field("modes", &self.modes.is_some())
             .field("identity", &self.identity)
             .finish()
     }

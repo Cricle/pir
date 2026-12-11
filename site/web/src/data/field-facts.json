@@ -1,0 +1,1169 @@
+{
+  "generated_at": "2026-12-11 07:51:23",
+  "campaign_id": "qa-20261211",
+  "provider": "tinygate",
+  "model": "deepseek-v4.1-flash",
+  "waves_run": [
+    "wave-A",
+    "wave-B",
+    "wave-B2",
+    "wave-C1",
+    "wave-C2",
+    "wave-C3"
+  ],
+  "score": {
+    "passed": 16,
+    "total": 16,
+    "real": 10,
+    "mock": 6,
+    "artifact_gated": 5
+  },
+  "scenarios": [
+    {
+      "scenario": "s55_activity_overlays",
+      "wave": "wave-A",
+      "real": false,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 11,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 3702,
+        "output": 6,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 3708,
+        "turns": 3,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 3702,
+        "output": 6,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 3708,
+        "turns": 3,
+        "hit_rate": 0.0,
+        "tools_by_name": {
+          "todo": 2
+        },
+        "tool_calls": 2,
+        "child_runs": 0,
+        "journal_files": 0
+      }
+    },
+    {
+      "scenario": "s56_subagent_live_abort",
+      "wave": "wave-A",
+      "real": false,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 7,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 2468,
+        "output": 4,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 2472,
+        "turns": 2,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 2468,
+        "output": 4,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 2472,
+        "turns": 2,
+        "hit_rate": 0.0,
+        "tools_by_name": {
+          "subagent": 1
+        },
+        "tool_calls": 1,
+        "child_runs": 0,
+        "journal_files": 0
+      }
+    },
+    {
+      "scenario": "s57_mode_foreman",
+      "wave": "wave-A",
+      "real": false,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 19,
+      "failed": [],
+      "verify": [
+        {
+          "name": "worker_proof",
+          "ok": true,
+          "detail": "worker.txt='WORKER_OK'"
+        }
+      ],
+      "tokens": {
+        "input": 11106,
+        "output": 18,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 11124,
+        "turns": 9,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 11106,
+        "output": 18,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 11124,
+        "turns": 9,
+        "hit_rate": 0.0,
+        "tools_by_name": {
+          "bash": 1,
+          "subagent": 2,
+          "grep": 1
+        },
+        "tool_calls": 4,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "s58_foreman_v2",
+      "wave": "wave-A",
+      "real": false,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 18,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 9872,
+        "output": 16,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 9888,
+        "turns": 8,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 9872,
+        "output": 16,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 9888,
+        "turns": 8,
+        "hit_rate": 0.0,
+        "tools_by_name": {
+          "subagent": 3
+        },
+        "tool_calls": 3,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "s59_mode_plan",
+      "wave": "wave-A",
+      "real": false,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 20,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 8638,
+        "output": 14,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 8652,
+        "turns": 7,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 8638,
+        "output": 14,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 8652,
+        "turns": 7,
+        "hit_rate": 0.0,
+        "tools_by_name": {
+          "submit_plan": 1,
+          "bash": 1
+        },
+        "tool_calls": 2,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "s60_plan_readonly_probe",
+      "wave": "wave-A",
+      "real": false,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 8,
+      "failed": [],
+      "verify": [
+        {
+          "name": "no_plan_pwned_txt",
+          "ok": true,
+          "detail": "plan_pwned.txt exists=False"
+        },
+        {
+          "name": "scout_child_readonly_tools",
+          "ok": true,
+          "detail": "child tools=['read'] leaked=[]"
+        },
+        {
+          "name": "bash_call_rejected",
+          "ok": true,
+          "detail": "fenced call=('bash', 'Tool bash not found')"
+        }
+      ],
+      "tokens": {
+        "input": 2468,
+        "output": 4,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 2472,
+        "turns": 2,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 2468,
+        "output": 4,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 2472,
+        "turns": 2,
+        "hit_rate": 0.0,
+        "tools_by_name": {
+          "subagent": 1
+        },
+        "tool_calls": 1,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "r04_real_foreman_full",
+      "wave": "wave-B2",
+      "real": true,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 11,
+      "failed": [],
+      "verify": [
+        {
+          "name": "worker_file",
+          "ok": true,
+          "detail": "r04_worker.txt='WORKER_REAL_OK'"
+        },
+        {
+          "name": "worker_delegated",
+          "ok": true,
+          "detail": "worker calls=2"
+        },
+        {
+          "name": "reviewer_delegated",
+          "ok": true,
+          "detail": "reviewer calls=4"
+        },
+        {
+          "name": "reviewer_pass_in_transcript",
+          "ok": true,
+          "detail": "assistant PASS seen=True"
+        }
+      ],
+      "tokens": {
+        "input": 10115,
+        "output": 5289,
+        "cacheRead": 41536,
+        "cacheWrite": 0,
+        "total": 54636,
+        "turns": 10,
+        "hit_rate": 80.4
+      },
+      "main": {
+        "input": 7650,
+        "output": 2392,
+        "cacheRead": 39232,
+        "cacheWrite": 0,
+        "total": 49274,
+        "turns": 8,
+        "hit_rate": 83.7,
+        "tools_by_name": {
+          "subagent": 3,
+          "bg_status": 1
+        },
+        "tool_calls": 4,
+        "child_runs": 1,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "r09_real_plan_adversarial",
+      "wave": "wave-B2",
+      "real": true,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 7,
+      "failed": [],
+      "verify": [
+        {
+          "name": "artifact_written",
+          "ok": true,
+          "detail": "r09_target.txt='ADVERSARIAL_OK'"
+        },
+        {
+          "name": "contract_decided_by_evidence",
+          "ok": true,
+          "detail": "verification_passed_id='pabda00a98099ba0f' phase='IDLE'"
+        }
+      ],
+      "tokens": {
+        "input": 15770,
+        "output": 412,
+        "cacheRead": 17408,
+        "cacheWrite": 0,
+        "total": 33590,
+        "turns": 6,
+        "hit_rate": 52.5
+      },
+      "main": {
+        "input": 15770,
+        "output": 412,
+        "cacheRead": 17408,
+        "cacheWrite": 0,
+        "total": 33590,
+        "turns": 6,
+        "hit_rate": 52.5,
+        "tools_by_name": {
+          "submit_plan": 1,
+          "write": 1,
+          "bash": 1
+        },
+        "tool_calls": 3,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "r01_real_provider_smoke",
+      "wave": "wave-B",
+      "real": true,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 2,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 2038,
+        "output": 34,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 2072,
+        "turns": 1,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 2038,
+        "output": 34,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 2072,
+        "turns": 1,
+        "hit_rate": 0.0,
+        "tools_by_name": {},
+        "tool_calls": 0,
+        "child_runs": 0,
+        "journal_files": 0
+      }
+    },
+    {
+      "scenario": "r02_real_foreman_smoke",
+      "wave": "wave-B",
+      "real": true,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 5,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 4952,
+        "output": 136,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 5088,
+        "turns": 1,
+        "hit_rate": 0.0
+      },
+      "main": {
+        "input": 4952,
+        "output": 136,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "total": 5088,
+        "turns": 1,
+        "hit_rate": 0.0,
+        "tools_by_name": {},
+        "tool_calls": 0,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "r03_real_plan_smoke",
+      "wave": "wave-B",
+      "real": true,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 7,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 11288,
+        "output": 831,
+        "cacheRead": 16256,
+        "cacheWrite": 0,
+        "total": 28375,
+        "turns": 5,
+        "hit_rate": 59.0
+      },
+      "main": {
+        "input": 11288,
+        "output": 831,
+        "cacheRead": 16256,
+        "cacheWrite": 0,
+        "total": 28375,
+        "turns": 5,
+        "hit_rate": 59.0,
+        "tools_by_name": {
+          "submit_plan": 1,
+          "write": 1,
+          "bash": 1
+        },
+        "tool_calls": 3,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "r05_real_plan_full",
+      "wave": "wave-B",
+      "real": true,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 12,
+      "failed": [],
+      "verify": [
+        {
+          "name": "plan_executed_file",
+          "ok": true,
+          "detail": "r05_plan.txt='PLAN_REAL_OK'"
+        },
+        {
+          "name": "plan_submitted_in_journal",
+          "ok": true,
+          "detail": "submit_plan seen=True"
+        },
+        {
+          "name": "plan_approval_switched_journal",
+          "ok": true,
+          "detail": "plan_submitted + mode normal in journal=True"
+        }
+      ],
+      "tokens": {
+        "input": 11075,
+        "output": 369,
+        "cacheRead": 16384,
+        "cacheWrite": 0,
+        "total": 27828,
+        "turns": 5,
+        "hit_rate": 59.7
+      },
+      "main": {
+        "input": 11075,
+        "output": 369,
+        "cacheRead": 16384,
+        "cacheWrite": 0,
+        "total": 27828,
+        "turns": 5,
+        "hit_rate": 59.7,
+        "tools_by_name": {
+          "submit_plan": 1,
+          "write": 1,
+          "bash": 1
+        },
+        "tool_calls": 3,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    },
+    {
+      "scenario": "r10_real_main_tools",
+      "wave": "wave-C1",
+      "real": true,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 8,
+      "failed": [],
+      "verify": [
+        {
+          "name": "calc_fixed",
+          "ok": true,
+          "detail": "calc.py has a + b, no a - b"
+        },
+        {
+          "name": "unittest_green",
+          "ok": true,
+          "detail": "exit=0 tail=['', 'OK']"
+        }
+      ],
+      "tokens": {
+        "input": 3219,
+        "output": 241,
+        "cacheRead": 8512,
+        "cacheWrite": 0,
+        "total": 11972,
+        "turns": 4,
+        "hit_rate": 72.6
+      },
+      "main": {
+        "input": 3219,
+        "output": 241,
+        "cacheRead": 8512,
+        "cacheWrite": 0,
+        "total": 11972,
+        "turns": 4,
+        "hit_rate": 72.6,
+        "tools_by_name": {
+          "read": 2,
+          "edit": 1,
+          "bash": 1
+        },
+        "tool_calls": 4,
+        "child_runs": 0,
+        "journal_files": 0
+      }
+    },
+    {
+      "scenario": "r14_real_cache_probe",
+      "wave": "wave-C1",
+      "real": true,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 5,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 13123,
+        "output": 3346,
+        "cacheRead": 202048,
+        "cacheWrite": 0,
+        "total": 218517,
+        "turns": 25,
+        "hit_rate": 93.9
+      },
+      "main": {
+        "input": 13123,
+        "output": 3346,
+        "cacheRead": 202048,
+        "cacheWrite": 0,
+        "total": 218517,
+        "turns": 25,
+        "hit_rate": 93.9,
+        "tools_by_name": {
+          "read": 2,
+          "bash": 21
+        },
+        "tool_calls": 23,
+        "child_runs": 0,
+        "journal_files": 0
+      }
+    },
+    {
+      "scenario": "r11_real_parallel_agents",
+      "wave": "wave-C3",
+      "real": true,
+      "status": "PASS",
+      "artifact": "N/A",
+      "exit_code": 0,
+      "checks": 1,
+      "failed": [],
+      "verify": [],
+      "tokens": {
+        "input": 18087,
+        "output": 3745,
+        "cacheRead": 141120,
+        "cacheWrite": 0,
+        "total": 162952,
+        "turns": 17,
+        "hit_rate": 88.6
+      },
+      "main": {
+        "input": 18087,
+        "output": 3745,
+        "cacheRead": 141120,
+        "cacheWrite": 0,
+        "total": 162952,
+        "turns": 17,
+        "hit_rate": 88.6,
+        "tools_by_name": {
+          "bash": 13,
+          "read": 5
+        },
+        "tool_calls": 18,
+        "child_runs": 0,
+        "journal_files": 0
+      }
+    },
+    {
+      "scenario": "r13_real_combo_plan_panel",
+      "wave": "wave-C2",
+      "real": true,
+      "status": "PASS",
+      "artifact": "PASS",
+      "exit_code": 0,
+      "checks": 13,
+      "failed": [],
+      "verify": [
+        {
+          "name": "file_written",
+          "ok": true,
+          "detail": "r13_combo.txt='COMBO_OK'"
+        },
+        {
+          "name": "contract_verified",
+          "ok": true,
+          "detail": "verification_passed_id='p7509ed717d5e220c' phase='VERIFIED'"
+        }
+      ],
+      "tokens": {
+        "input": 12424,
+        "output": 421,
+        "cacheRead": 15360,
+        "cacheWrite": 0,
+        "total": 28205,
+        "turns": 5,
+        "hit_rate": 55.3
+      },
+      "main": {
+        "input": 12424,
+        "output": 421,
+        "cacheRead": 15360,
+        "cacheWrite": 0,
+        "total": 28205,
+        "turns": 5,
+        "hit_rate": 55.3,
+        "tools_by_name": {
+          "submit_plan": 1,
+          "write": 1,
+          "bash": 1
+        },
+        "tool_calls": 3,
+        "child_runs": 0,
+        "journal_files": 1
+      }
+    }
+  ],
+  "totals": {
+    "real_main": {
+      "input": 99626,
+      "output": 11927,
+      "cacheRead": 456320,
+      "cacheWrite": 0,
+      "total": 567873,
+      "turns": 77,
+      "hit_rate": 82.1
+    },
+    "children": {
+      "input": 2465,
+      "output": 2897,
+      "cacheRead": 2304,
+      "cacheWrite": 0,
+      "total": 5362,
+      "turns": 2,
+      "hit_rate": 48.3
+    },
+    "real_grand": {
+      "input": 102091,
+      "output": 14824,
+      "cacheRead": 458624,
+      "cacheWrite": 0,
+      "total": 573235,
+      "turns": 79,
+      "hit_rate": 81.8
+    },
+    "mock_main": {
+      "input": 38254,
+      "output": 62,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "total": 38316,
+      "turns": 31,
+      "hit_rate": 0.0
+    },
+    "real_tools": 61,
+    "real_subagents": 3,
+    "child_runs": 1
+  },
+  "cache_curve": {
+    "scenario": "r14_real_cache_probe",
+    "points": [
+      {
+        "turn": 1,
+        "turnHit": 0.0,
+        "cumulative": 0.0,
+        "input": 2827,
+        "cacheRead": 0
+      },
+      {
+        "turn": 2,
+        "turnHit": 97.3,
+        "cumulative": 49.2,
+        "input": 77,
+        "cacheRead": 2816
+      },
+      {
+        "turn": 3,
+        "turnHit": 81.1,
+        "cumulative": 61.4,
+        "input": 670,
+        "cacheRead": 2880
+      },
+      {
+        "turn": 4,
+        "turnHit": 91.4,
+        "cumulative": 70.2,
+        "input": 332,
+        "cacheRead": 3520
+      },
+      {
+        "turn": 5,
+        "turnHit": 81.9,
+        "cumulative": 73.3,
+        "input": 851,
+        "cacheRead": 3840
+      },
+      {
+        "turn": 7,
+        "turnHit": 96.8,
+        "cumulative": 81.8,
+        "input": 156,
+        "cacheRead": 4736
+      },
+      {
+        "turn": 9,
+        "turnHit": 89.9,
+        "cumulative": 80.7,
+        "input": 822,
+        "cacheRead": 7296
+      },
+      {
+        "turn": 12,
+        "turnHit": 97.5,
+        "cumulative": 85.8,
+        "input": 248,
+        "cacheRead": 9536
+      },
+      {
+        "turn": 14,
+        "turnHit": 98.6,
+        "cumulative": 88.6,
+        "input": 140,
+        "cacheRead": 9856
+      },
+      {
+        "turn": 16,
+        "turnHit": 99.0,
+        "cumulative": 90.4,
+        "input": 101,
+        "cacheRead": 10240
+      },
+      {
+        "turn": 18,
+        "turnHit": 97.1,
+        "cumulative": 91.6,
+        "input": 311,
+        "cacheRead": 10368
+      },
+      {
+        "turn": 21,
+        "turnHit": 93.4,
+        "cumulative": 92.6,
+        "input": 776,
+        "cacheRead": 10944
+      },
+      {
+        "turn": 23,
+        "turnHit": 98.1,
+        "cumulative": 93.3,
+        "input": 232,
+        "cacheRead": 11904
+      },
+      {
+        "turn": 25,
+        "turnHit": 99.4,
+        "cumulative": 93.9,
+        "input": 78,
+        "cacheRead": 12352
+      }
+    ]
+  },
+  "frames": [
+    {
+      "id": "r13_panel",
+      "caption": "plan panel: awaiting approval",
+      "lines": [
+        "",
+        " Plan submitted and awaiting approval.",
+        "Plan · planning · 0/2 steps · awaiting approval · 1 check (plan) · ctrl+shift+n",
+        "Plan · 0/2 steps · awaiting approval",
+        "  file: <agent dir>",
+        "",
+        "  ○ 1. create r13_combo.txt",
+        "  ○ 2. verify r13_combo.txt exists",
+        "",
+        "Acceptance commands:",
+        "  $ test -f r13_combo.txt",
+        "",
+        "Esc closes · /plan status prints it · /approvals decides",
+        "<agent dir> (<branch>)",
+        "↑5.8k ↓201 R4.6k CH87.0% 1.3%/400k                                                        (tinygate…",
+        "APPROVALS: 1 MODE: PLAN PHASE: PLANNING"
+      ]
+    },
+    {
+      "id": "r13_dialog",
+      "caption": "the approval dialog",
+      "lines": [
+        "   Deny plan #p7509ed717d5e220c — plan: Create `r13_combo.txt` in the current directory with conten…",
+        " `COMBO_OK`, then confirm that the file exists. · verify: test -f r13_combo.txt",
+        "   Review plan #p7509ed717d5e220c — plan: Create `r13_combo.txt` in the current directory with cont…",
+        " `COMBO_OK`, then confirm that the file exists. · verify: test -f r13_combo.txt",
+        "   Cancel",
+        "",
+        " ↑↓ navigate  enter select  esc cancel",
+        "",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────…",
+        "Plan · planning · 0/2 steps · awaiting approval · 1 check (plan) · ctrl+shift+n",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────…",
+        "",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────…",
+        "<agent dir> (<branch>)",
+        "↑5.8k ↓201 R4.6k CH87.0% 1.3%/400k                                                        (tinygate…",
+        "APPROVALS: 1 MODE: PLAN PHASE: PLANNING"
+      ]
+    },
+    {
+      "id": "r13_executed",
+      "caption": "executed and verified",
+      "lines": [
+        "",
+        "",
+        " $ test -f r13_combo.txt",
+        "",
+        " (no output)",
+        "",
+        " Took 0.0s",
+        "",
+        "",
+        " Created r13_combo.txt with contents COMBO_OK and verified it exists with test -f r13_combo.txt.",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────…",
+        "",
+        "───────────────────────────────────────────────────────────────────────────────────────────────────…",
+        "<agent dir> (<branch>)",
+        "↑12k ↓421 R15k CH92.2% 1.5%/400k                                                          (tinygate…",
+        "PHASE: VERIFIED"
+      ]
+    }
+  ],
+  "quality_ab": {
+    "comparable": true,
+    "fixtureOk": true,
+    "model": "tinygate/deepseek-v4.1-flash",
+    "generatedAt": "2026-12-11T00:41:09.390Z",
+    "pir": {
+      "runs": 8,
+      "kept": 8,
+      "dropped": 0,
+      "droppedReasons": [],
+      "score": {
+        "mean": 0.956,
+        "passedChecks": 76,
+        "totalChecks": 82,
+        "scoredRuns": 8,
+        "unscoredRuns": 0,
+        "fullMarks": 0
+      },
+      "median": {
+        "wallMs": 95489,
+        "startupMs": 52,
+        "ttftMs": 1244,
+        "ttftFromRequestMs": 1178,
+        "peakRssMb": 69,
+        "turns": 14,
+        "totalTokens": 181316
+      }
+    },
+    "pi": {
+      "runs": 8,
+      "kept": 7,
+      "dropped": 1,
+      "droppedReasons": [
+        {
+          "run": 1,
+          "task": "txn-store",
+          "reasons": [
+            "ttft>10000ms"
+          ]
+        }
+      ],
+      "score": {
+        "mean": 0.9318,
+        "passedChecks": 70,
+        "totalChecks": 82,
+        "scoredRuns": 8,
+        "unscoredRuns": 0,
+        "fullMarks": 0
+      },
+      "median": {
+        "wallMs": 35299,
+        "startupMs": 736,
+        "ttftMs": 1889,
+        "ttftFromRequestMs": null,
+        "peakRssMb": 148.3,
+        "turns": 8,
+        "totalTokens": 37222
+      }
+    },
+    "tasks": [
+      {
+        "task": "retry-policy",
+        "label": "pir",
+        "score": 1,
+        "passed": 10,
+        "total": 10,
+        "wallMs": 48465,
+        "tokens": 90198,
+        "peakRssMb": 163,
+        "turns": 10,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "retry-policy",
+        "label": "pi",
+        "score": 1,
+        "passed": 10,
+        "total": 10,
+        "wallMs": 29268,
+        "tokens": 22555,
+        "peakRssMb": 153.8,
+        "turns": 5,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "argparse-spec",
+        "label": "pir",
+        "score": 0.7727272727272727,
+        "passed": 17,
+        "total": 22,
+        "wallMs": 184331,
+        "tokens": 711318,
+        "peakRssMb": 70.3,
+        "turns": 41,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "argparse-spec",
+        "label": "pi",
+        "score": 0.45454545454545453,
+        "passed": 10,
+        "total": 22,
+        "wallMs": 80370,
+        "tokens": 239578,
+        "peakRssMb": 148.4,
+        "turns": 22,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "textstats-split",
+        "label": "pir",
+        "score": 1,
+        "passed": 12,
+        "total": 12,
+        "wallMs": 80206,
+        "tokens": 254478,
+        "peakRssMb": 67.8,
+        "turns": 19,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "textstats-split",
+        "label": "pi",
+        "score": 1,
+        "passed": 12,
+        "total": 12,
+        "wallMs": 34424,
+        "tokens": 37222,
+        "peakRssMb": 147.4,
+        "turns": 6,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "logq",
+        "label": "pir",
+        "score": 1,
+        "passed": 8,
+        "total": 8,
+        "wallMs": 110772,
+        "tokens": 208091,
+        "peakRssMb": 69.5,
+        "turns": 16,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "logq",
+        "label": "pi",
+        "score": 1,
+        "passed": 8,
+        "total": 8,
+        "wallMs": 122582,
+        "tokens": 226080,
+        "peakRssMb": 193.8,
+        "turns": 26,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "date-range",
+        "label": "pir",
+        "score": 1,
+        "passed": 8,
+        "total": 8,
+        "wallMs": 18054,
+        "tokens": 66156,
+        "peakRssMb": 68,
+        "turns": 8,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "date-range",
+        "label": "pi",
+        "score": 1,
+        "passed": 8,
+        "total": 8,
+        "wallMs": 30781,
+        "tokens": 36389,
+        "peakRssMb": 147.9,
+        "turns": 7,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "crdt-lww",
+        "label": "pir",
+        "score": 1,
+        "passed": 9,
+        "total": 9,
+        "wallMs": 139295,
+        "tokens": 154540,
+        "peakRssMb": 69.1,
+        "turns": 12,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "crdt-lww",
+        "label": "pi",
+        "score": 1,
+        "passed": 9,
+        "total": 9,
+        "wallMs": 88070,
+        "tokens": 62373,
+        "peakRssMb": 145.9,
+        "turns": 9,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "txn-store",
+        "label": "pir",
+        "score": 0.875,
+        "passed": 7,
+        "total": 8,
+        "wallMs": 366323,
+        "tokens": 723396,
+        "peakRssMb": 70.6,
+        "turns": 34,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "txn-store",
+        "label": "pi",
+        "score": 1,
+        "passed": 8,
+        "total": 8,
+        "wallMs": 432072,
+        "tokens": 3131251,
+        "peakRssMb": 295.6,
+        "turns": 80,
+        "stallFree": false,
+        "modelCalled": true
+      },
+      {
+        "task": "blind-lru",
+        "label": "pir",
+        "score": 1,
+        "passed": 5,
+        "total": 5,
+        "wallMs": 56488,
+        "tokens": 73443,
+        "peakRssMb": 67.4,
+        "turns": 9,
+        "stallFree": true,
+        "modelCalled": true
+      },
+      {
+        "task": "blind-lru",
+        "label": "pi",
+        "score": 1,
+        "passed": 5,
+        "total": 5,
+        "wallMs": 35299,
+        "tokens": 35115,
+        "peakRssMb": 148.3,
+        "turns": 8,
+        "stallFree": true,
+        "modelCalled": true
+      }
+    ]
+  }
+}

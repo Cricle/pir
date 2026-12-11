@@ -1185,6 +1185,39 @@ pub async fn drain_print_extension_notifications(
                     }
                 }
             }
+            crate::extensions::Notification::AppendUsage { payload } => {
+                // `pi.appendUsage`: the session totals/breakdown count the
+                // entry, LLM context never sees it. Print has no footer to
+                // refresh; the entry is persisted like any other.
+                let usage = payload
+                    .get("usage")
+                    .and_then(crate::agent::tool_execution::parse_usage_json);
+                let fields = (
+                    payload.get("kind").and_then(JsonValue::as_str),
+                    payload.get("provider").and_then(JsonValue::as_str),
+                    payload.get("model").and_then(JsonValue::as_str),
+                    usage,
+                );
+                let (Some(kind), Some(provider), Some(model), Some(usage)) = fields else {
+                    crate::ext_diag!(
+                        "[ext] appendUsage ignored: kind, provider, model and usage are required"
+                    );
+                    continue;
+                };
+                let note = payload.get("note").and_then(JsonValue::as_str);
+                let mut guard = session.lock().await;
+                match guard.as_mut() {
+                    Some(manager) => {
+                        if let Err(error) = manager.append_usage(kind, provider, model, usage, note)
+                        {
+                            crate::ext_diag!("[ext] failed to append usage entry: {error}");
+                        }
+                    }
+                    None => {
+                        crate::ext_diag!("[ext] appendUsage ignored: the session is not persisted")
+                    }
+                }
+            }
             crate::extensions::Notification::SetSessionName(name) => {
                 let mut guard = session.lock().await;
                 match guard.as_mut() {
@@ -2382,6 +2415,9 @@ pub fn print_tool_session_env_with_session(
             crate::agent::read_ledger::ReadLedger::from_env_with_profile(performance.profile()),
         ),
         performance,
+        // Print runs a bare prompt, not an AgentSession: there is no parent
+        // session for a child's `send_to_parent` to reach.
+        session: None,
     })
 }
 

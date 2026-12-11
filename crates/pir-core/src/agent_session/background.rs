@@ -712,9 +712,6 @@ impl BackgroundDelivery {
     /// which builds no unified host — keeps its existing construction shape;
     /// session construction chains this at the `BackgroundDelivery::new` call
     /// site in `agent_session/build.rs`.
-    // The session-construction call site lives out of this lane's file scope;
-    // the allow covers the window until that one-line chain lands.
-    #[allow(dead_code)]
     pub fn with_plugins(mut self, plugins: Option<Arc<PluginHost>>) -> Self {
         self.plugins = plugins;
         self

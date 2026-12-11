@@ -47,19 +47,44 @@ impl Drop for TempDir {
 /// `hasConfiguredAuth`, so a test that wants `setModel` to apply has to make
 /// the provider look configured. These two tests never did, and the change
 /// was dropped before their assertions ran.
-struct FakeKeyEnv(Option<std::ffi::OsString>);
+///
+/// The guard also serializes the tests that mutate the process-wide `FAKE`
+/// env. `std::env` is process state, and these two `pi.setModel` tests need
+/// `FAKE` set *while the extension runtime resolves the provider*. Run in
+/// parallel with the other ~220 tests in this harness, a sibling test that
+/// reads provider env — or another instance of these two — observes the value
+/// mid-swap and the model switch is refused, which surfaces as
+/// `select.id == Null`. That failure reproduced on the unmodified engine and
+/// vanished under `--test-threads=1`, so the flake is the missing exclusion,
+/// not the engine. The lock lives in `_lock`, held until `Drop` restores the
+/// env, so the next holder never sees this test's value.
+static FAKE_KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct FakeKeyEnv {
+    previous: Option<std::ffi::OsString>,
+    /// Released after `Drop` restores the env; held only for its side effect.
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
 
 impl FakeKeyEnv {
     fn set() -> Self {
+        // A poisoned lock only means a previous holder panicked mid-assert; its
+        // `Drop` still restored the env, so the lock is safe to keep using.
+        let guard = FAKE_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = std::env::var_os("FAKE");
         std::env::set_var("FAKE", "test-key");
-        Self(previous)
+        Self {
+            previous,
+            _lock: guard,
+        }
     }
 }
 
 impl Drop for FakeKeyEnv {
     fn drop(&mut self) {
-        match self.0.take() {
+        // Restore before releasing the lock, so the next holder never sees this
+        // test's value.
+        match self.previous.take() {
             Some(value) => std::env::set_var("FAKE", value),
             None => std::env::remove_var("FAKE"),
         }

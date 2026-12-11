@@ -40,6 +40,66 @@ const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-confi
 /// also mirrored on the Bedrock path).
 const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 
+/// Sessions whose strict tools Claude rejected for exceeding its limits
+/// (upstream `sessionsOverStrictToolLimits`, `api/strict-tool-limits.ts:25-50`).
+///
+/// Shared process-wide because the limits are the PROVIDER's, not one
+/// request's: the tool set rarely changes between turns, so re-sending strict
+/// would only repeat the rejection, and flipping back to strict later would
+/// rewrite every tool definition and miss the prompt cache. Shared by the
+/// Anthropic and Bedrock paths, which speak the same Claude limits.
+///
+/// The cap bounds memory for hosts that never end a session; an evicted
+/// session simply pays one more rejection. Upstream frees entries with
+/// `cleanupSessionResources`, which pir has no equivalent of yet.
+const MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS: usize = 10_000;
+static SESSIONS_OVER_STRICT_TOOL_LIMITS: std::sync::Mutex<
+    Option<std::collections::VecDeque<String>>,
+> = std::sync::Mutex::new(None);
+
+/// Record that `session_id`'s strict tools exceeded Claude's limits; a `None`
+/// session records nothing (upstream `markStrictToolLimitsExceeded`).
+///
+/// `#[doc(hidden)] pub`: the memory's record/read cycle is asserted directly by
+/// `tests/suites/anthropic_strict_tools.rs` (the repo keeps tests out of
+/// `src/`).
+#[doc(hidden)]
+pub fn mark_strict_tool_limits_exceeded(session_id: Option<&str>) {
+    let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let mut sessions = SESSIONS_OVER_STRICT_TOOL_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sessions = sessions.get_or_insert_with(std::collections::VecDeque::new);
+    if sessions.iter().any(|known| known == session_id) {
+        return;
+    }
+    if sessions.len() >= MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS {
+        sessions.pop_front();
+    }
+    sessions.push_back(session_id.to_owned());
+}
+
+/// Whether an earlier request of this session had its strict tools rejected
+/// (upstream `hasExceededStrictToolLimits`).
+///
+/// `#[doc(hidden)] pub`: the memory's lifecycle is asserted directly by
+/// `tests/suites/anthropic_strict_tools.rs` (the repo keeps tests out of
+/// `src/`).
+#[doc(hidden)]
+pub fn has_exceeded_strict_tool_limits(session_id: Option<&str>) -> bool {
+    let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let sessions = SESSIONS_OVER_STRICT_TOOL_LIMITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions
+        .as_ref()
+        .is_some_and(|sessions| sessions.iter().any(|known| known == session_id))
+}
+
 /// Claude Code 2.x tool names (canonical casing); OAuth requests map matching
 /// tool names to this casing on the wire and back on tool calls.
 const CLAUDE_CODE_TOOLS: [&str; 17] = [
@@ -442,7 +502,15 @@ async fn anthropic_stream(
     // `onPayload` and request construction run inside the loop, once per
     // attempt. The `Start` event keeps a pristine partial, so the retry
     // continues the same stream rather than restarting it.
-    let mut disable_preferred_strict_tools = false;
+    //
+    // Seeded from the SESSION MEMORY (upstream
+    // `hasExceededStrictToolLimits(options?.sessionId)`): once a session's
+    // strict tools were rejected, every later request of that session sends
+    // `prefer` schemas non-strict right away instead of paying the same
+    // rejection — and the tool definitions stay byte-identical across turns so
+    // the prompt cache still hits.
+    let session_id = options.session_id.as_deref();
+    let mut disable_preferred_strict_tools = has_exceeded_strict_tool_limits(session_id);
     let (status, response_headers) = loop {
         if options
             .signal
@@ -532,6 +600,7 @@ async fn anthropic_stream(
                     return Err(error);
                 }
                 disable_preferred_strict_tools = true;
+                mark_strict_tool_limits_exceeded(session_id);
                 Arc::make_mut(&mut parser.message)
                     .diagnostics
                     .push(strict_tools_fallback_diagnostic(&error));

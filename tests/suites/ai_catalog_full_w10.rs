@@ -24,7 +24,10 @@ use serde_json::Value;
 
 use pir::ai::providers::catalog::{self, CATALOG_FILES};
 
-const IMAGE_APIS: &[&str] = &["openrouter-images"];
+// v1.8.0 split OpenRouter's image API into the chat-completions adapter
+// (`openrouter-chat-images`) and the dedicated `POST /images` endpoint
+// (`openrouter-images`).
+const IMAGE_APIS: &[&str] = &["openrouter-chat-images", "openrouter-images"];
 const CLASSIFIER_APIS: &[&str] = &[
     "typesafe-system-one",
     "cloudflare-workers-ai-system-one",
@@ -211,7 +214,7 @@ fn representative_provider_counts_match_snapshot() {
         ("kimi-coding", 6, 6),
         ("meta", 7, 7),
         ("minimax", 4, 4),
-        ("openai", 45, 44),
+        ("openai", 47, 46),
         ("opencode", 86, 84),
         ("opencode-go", 31, 31),
         ("xai", 7, 7),
@@ -243,7 +246,7 @@ fn representative_provider_counts_match_snapshot() {
             models_of(&raw, provider_id).len()
         })
         .sum();
-    assert_eq!(total_models, 1767, "whole catalog model count");
+    assert_eq!(total_models, 1775, "whole catalog model count");
 }
 
 /// Upstream 1.4.0 removed `gpt-5.5` and `gpt-5.3-codex-spark` from
@@ -494,7 +497,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "azure.json",
-        "7b6d1414a46ed98b3d39586779e08466c83562f12e4b89df52db3f44b8a3a7cd",
+        "58ec31fa807f2f6555bbea8c4fbcfd5752fd8d66f56e0ddc77d3f8642ed466e2",
     ),
     (
         "baseten.json",
@@ -522,7 +525,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "github-copilot.json",
-        "3c79c9bdac53e16ea4ea4847d898f7fa4aad4f96c239bc608447ed43399058ca",
+        "a8db96fa9221c7179347dfacbc9e7091421be9e50400cb7b3d1b33bca86e7478",
     ),
     (
         "google-vertex.json",
@@ -574,11 +577,11 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "openai-codex.json",
-        "07845c5aa6ffab2703aafa3cb3e01b841aa02a80432e56bc04f520218acdd4b9",
+        "4c79729185739bc4b9688f589c8ee6035c56953af87c778891528d5564e80de5",
     ),
     (
         "openai.json",
-        "c31ab22b2509671d666124275b41ccf63c43eb6782527629e24ea171fd3a24d6",
+        "63fbf0e020e54ec0ef898f0e688ae1d765c337ec3ca2c7d27e0b8fdeaa1159c6",
     ),
     (
         "opencode-go.json",
@@ -590,7 +593,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "openrouter.json",
-        "e4ff445c114a936e8e8ffd7853f6adac097472d78a45ed1a79d3c2665ea68391",
+        "a65a9088989c60c436ac0ddb0a9641c58a0c06eff8647305f66d2e5b0d78b150",
     ),
     (
         "qwen-token-plan-cn.json",
@@ -750,5 +753,116 @@ fn catalog_metadata_moves_to_top_level_model_fields() {
     assert!(
         compat.input_limits.is_none() && compat.prompt_cache.is_none(),
         "the loader moves the metadata out of compat: {compat:?}"
+    );
+}
+
+/// v1.8.0 shipped `gpt-6.2-astra`/`gpt-6.2-sol` on the four first-party OpenAI
+/// providers. Astra is a new tier at 8/40/0.4/10 (long-context tier ×2/×1.5),
+/// Sol is 6.1 Sol's successor at the SAME price (2/10/0.1/2.5). The per-provider
+/// differences are upstream's, not ours: Codex maps `minimal` to `low`, Azure /
+/// Copilot carry the 1.05M context window, and Copilot keeps 6.1 Sol as its
+/// default (`model-resolver.ts:31`, asserted in `model_resolution_units`).
+#[test]
+fn gpt_6_2_astra_and_sol_match_upstream_v180() {
+    use pir::ai::providers::catalog;
+
+    for provider_id in ["openai", "azure", "openai-codex", "github-copilot"] {
+        let provider = catalog::load_provider(provider_id)
+            .unwrap_or_else(|error| panic!("{provider_id}: catalog: {error}"))
+            .unwrap_or_else(|| panic!("{provider_id}: embedded"));
+        for (id, cost) in [
+            ("gpt-6.2-astra", (8.0, 40.0, 0.4, 10.0)),
+            ("gpt-6.2-sol", (2.0, 10.0, 0.1, 2.5)),
+        ] {
+            let model = provider
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("{provider_id}: missing {id}"));
+            assert_eq!(
+                (
+                    model.cost.rates.input,
+                    model.cost.rates.output,
+                    model.cost.rates.cache_read,
+                    model.cost.rates.cache_write
+                ),
+                cost,
+                "{provider_id}/{id}: cost"
+            );
+            let tier = model
+                .cost
+                .tiers
+                .first()
+                .unwrap_or_else(|| panic!("{provider_id}/{id}: long-context tier"));
+            assert_eq!(tier.input_tokens_above, 272_000, "{provider_id}/{id}");
+            assert_eq!(
+                (
+                    tier.rates.input,
+                    tier.rates.output,
+                    tier.rates.cache_read,
+                    tier.rates.cache_write
+                ),
+                (cost.0 * 2.0, cost.1 * 1.5, cost.2 * 2.0, cost.3 * 2.0),
+                "{provider_id}/{id}: the long-context tier is x2 input/cache, x1.5 output"
+            );
+            assert!(model.reasoning, "{provider_id}/{id}: reasoning");
+            assert_eq!(model.max_tokens, 128_000, "{provider_id}/{id}");
+
+            // `off` is remapped to null (the model cannot disable thinking) and
+            // `minimal` is rejected by every GPT-6 model. Codex is the one
+            // provider whose `finalize` maps minimal onto `low`.
+            let map = model
+                .thinking_level_map
+                .as_ref()
+                .unwrap_or_else(|| panic!("{provider_id}/{id}: thinkingLevelMap"));
+            assert_eq!(
+                map.get("off").cloned().flatten(),
+                None,
+                "{provider_id}/{id}: off must be null"
+            );
+            let expected_minimal = if provider_id == "openai-codex" {
+                Some("low")
+            } else {
+                None
+            };
+            assert_eq!(
+                map.get("minimal").cloned().flatten().as_deref(),
+                expected_minimal,
+                "{provider_id}/{id}: minimal"
+            );
+            assert_eq!(
+                map.get("max").cloned().flatten().as_deref(),
+                Some("max"),
+                "{provider_id}/{id}: any GPT-6 id grants max"
+            );
+        }
+    }
+
+    // Context windows: openai 272k; azure/copilot the 1.05M override; codex the
+    // windows its `/codex/models` endpoint reports (Astra 272k, Sol 500k).
+    let windows = |provider_id: &str, id: &str| {
+        catalog::load_provider(provider_id)
+            .expect("catalog")
+            .expect("embedded")
+            .models
+            .into_iter()
+            .find(|model| model.id == id)
+            .expect("model")
+            .context_window
+    };
+    assert_eq!(windows("openai", "gpt-6.2-sol"), 272_000);
+    assert_eq!(windows("azure", "gpt-6.2-sol"), 1_050_000);
+    assert_eq!(windows("github-copilot", "gpt-6.2-astra"), 1_050_000);
+    assert_eq!(windows("openai-codex", "gpt-6.2-astra"), 272_000);
+    assert_eq!(windows("openai-codex", "gpt-6.2-sol"), 500_000);
+
+    // 6.1 Sol stays in the catalog: upstream ships no settings migration, so a
+    // saved old id must keep resolving.
+    let openai = catalog::load_provider("openai")
+        .expect("catalog")
+        .expect("embedded");
+    assert!(
+        openai.models.iter().any(|model| model.id == "gpt-6.1-sol"),
+        "no saved-id rewrite exists: gpt-6.1-sol must remain selectable"
     );
 }

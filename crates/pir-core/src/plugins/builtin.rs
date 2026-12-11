@@ -183,9 +183,10 @@ pub struct BuiltinExtensionDef {
     /// Optional extraction hook for session-specific paths and runtime attach.
     pub rewire: Option<BuiltinRewire>,
     /// Whether `default_builtin_paths` puts this builtin on the plan when no
-    /// explicit `builtin:<name>`/settings entry names it. Existing builtins are
-    /// on by default; `phone` is off (it binds a local port and holds a server
-    /// task until `phone-start`).
+    /// explicit `builtin:<name>`/settings entry names it. On: the mode family
+    /// and `todo`; off: the rest (`mcp` joins on its own once `mcp.json`
+    /// defines a server; `phone` binds a local port and holds a server task
+    /// until `phone-start`).
     pub default_enabled: bool,
 }
 
@@ -208,15 +209,37 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
         rewire: Some(rewire_subagent),
         default_enabled: true,
     },
-    // User-triggered session modes. `foreman` makes the main session a
-    // read-only router that delegates mutations through the existing
-    // `subagent` tool; `plan` is read-only investigation/planning; `normal`
-    // restores the baseline.
+    // The mode HOST: the active session mode, the approval queue, the foreman
+    // journal, the execution contract, the status cells and the mode panel.
+    // Every one of those must have exactly one owner, which is why the modes
+    // themselves are separate plugins and this one is not a mode.
     #[cfg(feature = "subagent")]
     BuiltinExtensionDef {
         name: "mode",
         replaceable: true,
         factory: new_mode_plugin,
+        rewire: None,
+        default_enabled: true,
+    },
+    // `foreman`: a plugin-defined mode. Read-only router; delegates every
+    // mutation through `subagent` and requires an independent reviewer PASS
+    // before the run may settle.
+    #[cfg(feature = "foreman")]
+    BuiltinExtensionDef {
+        name: "foreman",
+        replaceable: true,
+        factory: new_foreman_plugin,
+        rewire: None,
+        default_enabled: true,
+    },
+    // `plan`: a plugin-defined mode. Read-only investigation that exits through
+    // its own `submit_plan` tool; the plan of record is
+    // `<session>.plan.json`, with an ordered check-list.
+    #[cfg(feature = "plan")]
+    BuiltinExtensionDef {
+        name: "plan",
+        replaceable: true,
+        factory: new_plan_plugin,
         rewire: None,
         default_enabled: true,
     },
@@ -256,8 +279,9 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // batch (`ctx_batch`) and the 2,048-byte journal block (`ctx_resume`).
     // Execution reuses the embedded QuickJS runtime and its node compatibility
     // suite (the same engine `pir js` and JS extensions use); the index uses
-    // the bundled SQLite. Default-enabled but lazy: no runtime and no DB handle
-    // until the first execute/index call. Replaceable: a user extension
+    // the bundled SQLite. OFF by default (an opt-in builtin), but lazy once
+    // enabled: no runtime and no DB handle until the first execute/index call.
+    // Replaceable: a user extension
     // registering any of the same tool names omits it. Absent in a build without the
     // `context-mode` feature, so `builtin:context-mode` reports the
     // unknown-builtin error there.
@@ -495,6 +519,33 @@ pub mod mode;
 #[cfg(feature = "subagent")]
 fn new_mode_plugin() -> Arc<dyn AgentPlugin> {
     mode::new_mode_plugin()
+}
+
+/// `builtin:foreman` — the read-only router mode, defined by a plugin.
+///
+/// A sibling of `mode` rather than a branch inside it: the engine no longer
+/// knows a mode by name, so foreman and plan are ordinary plugins that
+/// contribute a `ModeDefinition`. `mode` keeps the singular state (the active
+/// mode, the approval queue, the journal, the execution contract).
+#[cfg(feature = "foreman")]
+pub mod foreman;
+
+#[cfg(feature = "foreman")]
+fn new_foreman_plugin() -> Arc<dyn AgentPlugin> {
+    Arc::new(foreman::ForemanPlugin::new())
+}
+
+/// `builtin:plan` — the read-only investigation mode plus `submit_plan`.
+///
+/// The other half of the split. It registers the plan tool itself, so a build
+/// without this plugin has no phantom `submit_plan` in its available set, and
+/// the plan of record lands in `<session>.plan.json`.
+#[cfg(feature = "plan")]
+pub mod plan;
+
+#[cfg(feature = "plan")]
+fn new_plan_plugin() -> Arc<dyn AgentPlugin> {
+    plan::PlanPlugin::new_shared()
 }
 
 #[cfg(feature = "mcp")]

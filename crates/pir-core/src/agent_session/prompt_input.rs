@@ -31,8 +31,10 @@ const DEFAULT_INPUT_SOURCE: &str = "interactive";
 /// The tiny model surface the shared `@file` resize-limit resolver reads
 /// (`Model.compat.inputLimits`, else `Model.inputLimits`). The impl lives here
 /// because `coding_agent::tools::image` must stay free of crate-internal paths
-/// (an integration test includes it verbatim).
-#[cfg(any(feature = "print", feature = "tool-read"))]
+/// (an integration test includes it verbatim). It follows the same three
+/// consumers as that module: `print`, `tool-read`, and the queue's
+/// `image-resize` normalization.
+#[cfg(any(feature = "print", feature = "tool-read", feature = "image-resize"))]
 impl crate::coding_agent::tools::image::ImageResizeLimitsSource for crate::ai::types::Model {
     fn image_resize_input_limits(&self) -> Option<&serde_json::Value> {
         self.compat
@@ -331,12 +333,19 @@ impl AgentSession {
         if !plugins.has_handlers("input") {
             return Some((text, images));
         }
+        // The `input` hook awaits, so a tree navigation issued meanwhile would
+        // move the leaf out from under the prompt that is about to start
+        // (upstream reserves this window with `_promptPreflightCount`).
+        let preflight = self.enter_prompt_preflight();
         // Mirror the pre-input part of `start_run`: the `ctx` facade carries
         // the live session/model snapshot and `session_start` fires before any
         // event handler sees this prompt.
         self.push_session_context(&self.current_model()).await;
         self.ensure_session_start().await;
-        match dispatch_prompt_input(plugins, &text, images, source, streaming_behavior).await {
+        let action =
+            dispatch_prompt_input(plugins, &text, images, source, streaming_behavior).await;
+        drop(preflight);
+        match action {
             PromptInputAction::Continue(transform) => Some((transform.text, transform.images)),
             PromptInputAction::Handled => None,
         }

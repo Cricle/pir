@@ -2543,6 +2543,7 @@ async fn record_bash_result_appends_context_and_excluded_records() {
         cancelled: false,
         truncated: false,
         full_output_path: None,
+        full_output_error: None,
     };
     agent.record_bash_result("ls", &result, false).await;
     let excluded = pir::agent_session::BashResult {
@@ -2551,6 +2552,7 @@ async fn record_bash_result_appends_context_and_excluded_records() {
         cancelled: false,
         truncated: false,
         full_output_path: None,
+        full_output_error: None,
     };
     agent
         .record_bash_result("secret-cmd", &excluded, true)
@@ -2638,6 +2640,7 @@ async fn bash_records_are_guarded_by_the_session_storage_generation() {
         cancelled: false,
         truncated: false,
         full_output_path: None,
+        full_output_error: None,
     };
     assert!(
         agent
@@ -9414,8 +9417,13 @@ async fn foreman_hides_mutating_tools_from_the_provider_request() {
     config.tools = tools;
     config.compaction = None;
     config.max_turns = 2;
+    // The mode host plus the plugin that DEFINES the mode under test:
+    // `builtin:mode` owns the state, `builtin:foreman` contributes the
+    // definition, so a fixture that drives `/mode foreman` loads both.
     let mode = instantiate_builtin("mode").expect("mode builtin");
-    let agent = AgentSession::new_with_plugins(config, vec![Arc::clone(&mode)]);
+    let foreman = instantiate_builtin("foreman").expect("foreman builtin");
+    let agent =
+        AgentSession::new_with_plugins(config, vec![Arc::clone(&mode), Arc::clone(&foreman)]);
 
     // The first prompt emits `session_start`, which intentionally resets the
     // mode; warm up before switching (the TUI's startup emission makes its
@@ -9490,8 +9498,13 @@ async fn reopened_arc_session_restores_the_persisted_mode() {
     config.tools = tools;
     config.compaction = None;
     config.max_turns = 2;
+    // The mode host plus the plugin that DEFINES the mode under test:
+    // `builtin:mode` owns the state, `builtin:foreman` contributes the
+    // definition, so a fixture that drives `/mode foreman` loads both.
     let mode = instantiate_builtin("mode").expect("mode builtin");
-    let agent = AgentSession::new_arc_with_plugins(config, vec![Arc::clone(&mode)]);
+    let foreman = instantiate_builtin("foreman").expect("foreman builtin");
+    let agent =
+        AgentSession::new_arc_with_plugins(config, vec![Arc::clone(&mode), Arc::clone(&foreman)]);
     agent
         .prompt("warm up", event_handler(EventLog::default()))
         .await
@@ -9523,8 +9536,13 @@ async fn reopened_arc_session_restores_the_persisted_mode() {
     config.tools = tools;
     config.compaction = None;
     config.max_turns = 2;
+    // The mode host plus the plugin that DEFINES the mode under test:
+    // `builtin:mode` owns the state, `builtin:foreman` contributes the
+    // definition, so a fixture that drives `/mode foreman` loads both.
     let mode = instantiate_builtin("mode").expect("mode builtin");
-    let resumed = AgentSession::new_arc_with_plugins(config, vec![Arc::clone(&mode)]);
+    let foreman = instantiate_builtin("foreman").expect("foreman builtin");
+    let resumed =
+        AgentSession::new_arc_with_plugins(config, vec![Arc::clone(&mode), Arc::clone(&foreman)]);
     assert!(
         resumed
             .plugin_statuses()
@@ -9541,5 +9559,132 @@ async fn reopened_arc_session_restores_the_persisted_mode() {
             .iter()
             .any(|name| name == "bash"),
         "the restored foreman surface must hide mutating tools"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `pi.appendUsage` aggregation (upstream v1.8.0 `ExtensionAPI.appendUsage`)
+// ---------------------------------------------------------------------------
+
+/// Appended usage flows into `session_stats()` with the CLI's own accounting:
+/// one pool, no `kind` filter, tokens re-summed from components.
+///
+/// Upstream re-sums `input + output + cacheRead + cacheWrite` and never reads
+/// `usage.totalTokens` (agent-session.ts:4400-4456, usage-totals.ts:22-28), so
+/// a bogus `totalTokens` must not move the aggregate.
+#[tokio::test]
+async fn appended_usage_sums_into_session_stats_like_the_runs_own_usage() {
+    let temp = TempDir::new("append-usage-stats");
+    let session = SessionManager::create(".", &temp.0).expect("create session");
+    let registry = fake_registry(Arc::new(|_index, _context| {
+        assistant(vec![text("Hello!")], StopReason::Stop)
+    }));
+    let agent = Arc::new(AgentSession::new(AgentSessionConfig {
+        performance: Default::default(),
+        provider_registry: registry,
+        model: fake_model(),
+        api_key: None,
+        thinking: ThinkingLevel::Off,
+        tools: tool_registry_with(None),
+        session: Some(session),
+        compaction: None,
+        max_turns: 4,
+        system_prompt: None,
+        cwd: Some(temp.0.clone()),
+        event_stream: None,
+        extensions: None,
+        tool_selection: None,
+        phone_child: None,
+    }));
+
+    agent
+        .prompt("hi", event_handler(EventLog::default()))
+        .await
+        .expect("prompt");
+    let before = agent.session_stats().await;
+
+    // Two records: one on the run's own provider/model, one on an unrelated
+    // pair with a `kind` the CLI never emits.
+    let manager = agent.session_manager().expect("session storage");
+    {
+        let mut manager = manager.lock().await;
+        manager
+            .append_usage(
+                "subagent",
+                "fake",
+                "fake-model",
+                Usage {
+                    input: 10,
+                    output: 4,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 14,
+                    cost: pir::ai::types::Cost {
+                        input: 0.01,
+                        output: 0.004,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                        total: 0.014,
+                        total_from_provider: None,
+                    },
+                    ..Usage::default()
+                },
+                Some("explorer"),
+            )
+            .expect("append subagent usage");
+        manager
+            .append_usage(
+                "never_emitted_kind",
+                "other-provider",
+                "other-model",
+                Usage {
+                    input: 3,
+                    output: 1,
+                    // A deliberately wrong total: the aggregate must re-sum.
+                    total_tokens: 5_000,
+                    cost: pir::ai::types::Cost {
+                        input: 0.003,
+                        output: 0.001,
+                        cache_read: 0.0,
+                        cache_write: 0.0,
+                        total: 0.004,
+                        total_from_provider: None,
+                    },
+                    ..Usage::default()
+                },
+                None,
+            )
+            .expect("append foreign-kind usage");
+    }
+
+    let after = agent.session_stats().await;
+    assert_eq!(
+        after.tokens.input,
+        before.tokens.input + 13,
+        "every appended record counts, no kind filter"
+    );
+    assert_eq!(after.tokens.output, before.tokens.output + 5);
+    assert_eq!(after.tokens.cache_read, before.tokens.cache_read);
+    assert_eq!(after.tokens.cache_write, before.tokens.cache_write);
+    assert_eq!(
+        after.tokens.total,
+        before.tokens.total + 18,
+        "tokens re-summed from components (totalTokens: 5000 ignored)"
+    );
+    assert!(
+        (after.cost - (before.cost + 0.018)).abs() < 1e-9,
+        "{}",
+        after.cost
+    );
+    assert_eq!(
+        after.total_messages, before.total_messages,
+        "usage entries are state, not messages"
+    );
+
+    // The entries never reach the model context.
+    assert_eq!(
+        agent.message_count().await,
+        before.total_messages,
+        "usage entries add no context messages"
     );
 }

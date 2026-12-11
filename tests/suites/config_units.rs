@@ -274,6 +274,65 @@ fn migrations_run_on_load() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// v1.6.1 `showCacheMissNotices` -> `notices.*` (upstream
+/// settings-manager.ts:412-424): a boolean legacy value fans out to all four
+/// keys, existing `notices.*` entries win per key, and the legacy key is
+/// always deleted.
+#[test]
+fn show_cache_miss_notices_migrates_into_notices() {
+    let dir = temp_dir("notices-migration");
+    write_file(
+        &dir.join("settings.json"),
+        r#"{ "showCacheMissNotices": true, "notices": { "cacheWarming": false } }"#,
+    );
+    let mut manager = SettingsManager::load(&dir, &dir.join(".pi"), &dir, true);
+    let raw = manager.raw.clone();
+    assert_eq!(
+        raw["notices"],
+        serde_json::json!({
+            "cacheMisses": true,
+            "cacheWarming": false,
+            "compactionCosts": true,
+            "reasoningDrops": true,
+        }),
+        "the legacy boolean fans out; the explicit notice wins"
+    );
+    assert!(
+        raw.get("showCacheMissNotices").is_none(),
+        "the legacy key is deleted unconditionally"
+    );
+    let notices = manager
+        .settings
+        .notices
+        .clone()
+        .expect("typed notices survive the load");
+    assert_eq!(notices.resolved(), [true, false, true, true]);
+    assert!(manager.drain_errors().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A non-boolean legacy value is NOT fanned out, but the key is still
+/// removed (upstream's `delete` sits outside the `typeof` guard).
+#[test]
+fn non_boolean_show_cache_miss_notices_is_dropped_without_fanning_out() {
+    let dir = temp_dir("notices-migration-non-bool");
+    write_file(
+        &dir.join("settings.json"),
+        r#"{ "showCacheMissNotices": "yes" }"#,
+    );
+    let manager = SettingsManager::load(&dir, &dir.join(".pi"), &dir, true);
+    let raw = manager.raw.clone();
+    assert!(
+        raw.get("showCacheMissNotices").is_none(),
+        "the legacy key never survives a load"
+    );
+    assert!(
+        raw.get("notices").is_none(),
+        "a non-boolean value does not fabricate a notices object: {raw}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unknown_settings_are_preserved_round_trip() {
     let dir = temp_dir("unknown-keys");

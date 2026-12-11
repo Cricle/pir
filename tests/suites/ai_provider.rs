@@ -1222,15 +1222,30 @@ fn detect_compat_table_cases() {
         assert_eq!(detected.supports_store, Some(false), "{provider}");
     }
 
-    // Plain OpenAI-compatible: openai format, store, developer role.
+    // Plain OpenAI-compatible: openai format and store. The `developer` role is
+    // OpenAI-only since v1.8 (`detectCompat`: provider == openai or
+    // api.openai.com); every other host defaults to `system`.
     let detected = detect_compat(&case("acme", "https://acme.example/v1", "m"));
     assert_eq!(detected.thinking_format, ThinkingFormat::Openai);
     assert_eq!(detected.supports_store, Some(true));
-    assert_eq!(detected.supports_developer_role, Some(true));
+    assert_eq!(detected.supports_developer_role, Some(false));
     assert_eq!(
         detected.max_tokens_field.as_deref(),
         Some("max_completion_tokens")
     );
+
+    // OpenAI's own API keeps the developer role.
+    let detected = detect_compat(&case("openai", "https://api.openai.com/v1", "m"));
+    assert_eq!(detected.supports_developer_role, Some(true));
+
+    // An OpenAI-compatible gateway on its own host gets `system`, even for an
+    // openai/* model id — the base URL, not the catalog id, decides.
+    let detected = detect_compat(&case(
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "openai/gpt",
+    ));
+    assert_eq!(detected.supports_developer_role, Some(false));
 
     // Explicit model.compat wins per field (xAI detected false, explicit true).
     let mut model = case("xai", "https://api.x.ai/v1", "grok");

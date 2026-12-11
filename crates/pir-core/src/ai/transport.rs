@@ -1520,6 +1520,16 @@ impl ProviderRequestClient {
                         .map(|value| (k.to_string(), value.to_string()))
                 })
                 .collect::<BTreeMap<_, _>>();
+            // `after_provider_response` hook: fire once for EVERY HTTP
+            // response received — 2xx, retryable 4xx/5xx, and a non-retryable
+            // error status alike — before the retry decision. Upstream
+            // `retryProviderRequest` calls `onErrorResponse` per failed attempt
+            // ahead of deciding to retry (provider-retry.ts:126-133, v1.6.1
+            // `8a57d42a5`), and its fetch adapters call `onResponse` before
+            // reading the error body (json-request.ts:76-77); a network error
+            // with no response never fires it, which is exactly the case this
+            // point is not reached for.
+            apply_after_provider_response(status, &headers_out, hooks).await;
             if !no_retry_statuses.contains(&status)
                 && is_retryable_response(status, &headers_out)
                 && attempt < max_retries
@@ -1606,14 +1616,10 @@ impl ProviderRequestClient {
                 // renders the upstream-facing 413 shape from the same values.
                 return Err(AiError::NonRetryable(format!("HTTP {status}: {message}")));
             }
-            // `after_provider_response` hook: the final (non-retried) 2xx
-            // response is known here — after the retry decision, before the
-            // body stream is consumed. Upstream only reaches its `onResponse`
-            // callback when the provider SDK returned the response
-            // successfully (a non-2xx throws inside the SDK), so the error
-            // status branch above never fires the event there either.
-            apply_after_provider_response(status, &headers_out, hooks).await;
-            // Success: stream the body through `on_chunk`. Nothing has been
+            // Success: the hook already fired above, before the retry
+            // decision, so a 2xx fires exactly once and an error status fires
+            // once per attempt. Stream the body through `on_chunk` next.
+            // Nothing has been
             // delivered yet at the start of the attempt, so a read failure
             // before the first chunk may still retry; after that it is fatal.
             // Each chunk read runs under the idle timeout (upstream undici

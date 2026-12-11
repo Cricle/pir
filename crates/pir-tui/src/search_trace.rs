@@ -46,33 +46,6 @@ pub fn log(event: &str, fields: &[(&str, u128)]) {
     let _ = file.write_all(line.as_bytes());
 }
 
-/// Scope timer: `Scope::new("render")` on entry, [`Scope::finish`] at the exit
-/// the caller wants measured. Logged in microseconds.
-pub struct Scope {
-    event: &'static str,
-    start: Instant,
-}
-
-impl Scope {
-    pub fn new(event: &'static str) -> Self {
-        Self {
-            event,
-            start: Instant::now(),
-        }
-    }
-
-    pub fn elapsed_us(&self) -> u128 {
-        self.start.elapsed().as_micros()
-    }
-
-    #[allow(dead_code)]
-    pub fn finish(self, fields: &[(&str, u128)]) {
-        let mut all = Vec::with_capacity(fields.len() + 1);
-        all.extend_from_slice(fields);
-        log(self.event, &all);
-    }
-}
-
 /// One-shot timer that logs when the measured block ends; call
 /// [`Timer::log`] explicitly (function-wide guards with early returns still
 /// work because logging is explicit, not `Drop`-based).

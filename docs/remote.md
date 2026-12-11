@@ -190,35 +190,10 @@ forwarded and then dropped; the server never persists session content.
 
 ### Quick start
 
-```bash
-pir-phone-server init --data-dir /var/lib/pir-phone
-pir-phone-server user create alice --data-dir /var/lib/pir-phone
-pir-phone-server token create --user alice --kind user --name phone \
-  --data-dir /var/lib/pir-phone
-pir-phone-server serve --data-dir /var/lib/pir-phone \
-  --listen 0.0.0.0:8787 --public-url https://phone.example.com
-```
-
-Open the server URL in a phone browser, enter the server URL and the user token,
-and connect. For a device, create a device token:
-
-```bash
-pir-phone-server token create --user alice --kind device --name MacBook \
-  --data-dir /var/lib/pir-phone
-```
-
-On the user's machine:
-
-```text
-/phone-start wss://phone.example.com <device-token> --device-name MacBook
-```
-
-The builtin also registers `/phone-stop`, `/phone-status`, and `/phone-token`;
-all four are native Rust commands, so they run in the TUI and print mode, not
-through the JS runtime. If the token is bound to a device created via the
-API/PWA, pass `--device-id <device-id>` as well. An unbound device token lets the
-agent register its own stable device id on first hello. The agent opens an
-outbound WebSocket to `/agent`; the server never dials the user's machine.
+Deployment, device pairing and the agent-side `phone-*` commands are the subject
+of [`phone.md`](phone.md) — they are a task, not a protocol, and keeping them in
+one place is what keeps them from drifting apart. What follows here is the wire
+surface: who may talk to the relay, and in what frames.
 
 ### Data model
 
@@ -240,7 +215,7 @@ children per device).
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/` `/assets/*` | none | PWA static files |
+| GET | `/`, `/index.html`, `/app/*`, `/styles.css`, `/shell.css`, `/app.js`, `/sw.js`, `/manifest.webmanifest`, `/icon.svg`, `/vendor/*` | none | PWA static files, embedded in the binary |
 | GET | `/api/health` | none | version/protocol liveness |
 | GET | `/api/metrics` | metrics token | process and relay counters; 404 unless configured |
 | GET | `/api/version` | none | protocol version |
@@ -264,9 +239,10 @@ Authenticated requests use `Authorization: Bearer <user-token>`.
 `Sec-WebSocket-Protocol: pi-phone.v1, bearer.<base64url(user-token)>`, or a
 one-use ticket from `POST /api/auth/ws-ticket` via `?ticket=...`. Boot frames
 are `server/status` and `sessions/catalog`; `snapshot` follows a
-`session-select` resync, not connect. Client messages include `sessions/list`,
-`session-select`, `refresh`, `load-earlier-messages`, `rpc`, `local-command`,
-`ping`. Multiple phones may subscribe to the same session.
+`session-select` resync, not connect. Client message kinds are `sessions/list`,
+`session-select`, `session-parent-new`, `session-spawn`, `refresh`,
+`load-earlier-messages`, `rpc`, `local-command`, `ping`. Multiple phones may
+subscribe to the same session.
 
 **Agent — `/agent`**: authenticate with `Authorization: Bearer
 <device-token>` and send a `hello` frame with `deviceId`, `deviceName`,
@@ -278,62 +254,34 @@ the response back.
 
 ### Configuration
 
-| Variable / flag | Default | Purpose |
-|---|---|---|
-| `--data-dir` | `./pir-phone-data` | database, secret, and sidecars |
-| `--listen` | `127.0.0.1:8787` | HTTP/WS bind address |
-| `--public-url` | none | canonical URL shown in the PWA/health |
-| `--allowed-origin` | same-origin | extra browser origins (repeatable) |
-| `PIR_PHONE_SERVER_PEPPER` | `<data-dir>/secret` | token-hash pepper (rotate by reissuing tokens) |
-| `PIR_PHONE_SERVER_METRICS_TOKEN` | none | bearer token for `/api/metrics` |
-| `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | `100000` | resident session runtimes; only offline, unsubscribed sessions are evicted |
-| `PIR_PHONE_SERVER_URL` | none | plugin default server URL |
-| `PIR_PHONE_DEVICE_TOKEN` / `PIR_PHONE_DEVICE_NAME` / `PIR_PHONE_DEVICE_ID` | none / hostname / generated | plugin defaults |
-| `PI_PHONE_CUSTOM_EVENTS` | none | comma-separated `phone.custom.*` events; max 64 KiB each |
+Both the server flags and the client-side `PI_PHONE_*` defaults are tabulated in
+[`phone.md`](phone.md#configuration). What matters to the protocol is only this:
+every session, device and agent route requires a user or device token; the PWA
+shell plus `/api/health` and `/api/version` are anonymous; and `/api/metrics` is
+disabled unless a separate `PIR_PHONE_SERVER_METRICS_TOKEN` is configured.
 
-Use TLS for any public deployment: put it behind Caddy/Nginx/Tailscale or
-terminate TLS in the process in a future revision. A Caddy reverse proxy is
-enough:
+The relay does not terminate TLS. A public deployment puts Caddy, Nginx or
+Tailscale in front of it, and that is also where a CSP belongs.
 
-```caddy
-phone.example.com {
-    reverse_proxy 127.0.0.1:8787
-}
-```
+### Operating notes
 
-The data directory contains `phone.redb` and `secret`. Keep the secret stable —
-changing it invalidates every issued token.
-
-### Limitations
-
-- The server stores no session content: only metadata plus the latest small
+- The relay stores no session content: only metadata plus the latest small
   status line. Reconnecting clients ask the agent for a fresh snapshot.
-- One node is targeted first; no cross-node routing is implemented.
-- Team sharing, billing, and a web admin console are out of scope; users/tokens
-  are managed with the CLI.
-- `/api/quota` proxies the local agent's `get_quota` RPC; it returns
-  `visible: false` when the agent is offline or the provider has no quota
-  surface.
+- One node is targeted first; the protocol reserves room for a `nodeId`/shared-bus
+  layer, but no cross-node routing is implemented.
 - A `pir` process registers its live parent session plus up to 16 session-pool
   children; arbitrary subagent processes are not catalog rows.
+- The data directory contains `phone.redb` and `secret`. Keep the secret stable —
+  changing it invalidates every issued token at once.
 
-### Development
-
-```bash
-bash scripts/phone_server_check.sh
-cargo run -p pir-phone-server --example mock_agent -- \
-  --server ws://127.0.0.1:8787 --token <device-token>
-cargo run --example phone_relay_demo --features phone
-```
-
-`phone_relay_demo` prints the server URL and a user token; open the URL, log in,
-and send a prompt through the PWA. Benchmarks:
-`scripts/phone_server_bench.sh` and `scripts/phone_server_load.sh`; methodology
-and reference numbers are in
-[`archive/phone-server-performance.md`](archive/phone-server-performance.md).
+Deployment steps, the systemd unit, the benchmark harnesses and the current
+limitations are all in [`phone.md`](phone.md); they are operations, and keeping
+one copy is what keeps the two pages from disagreeing.
 
 ## See also
 
+- [`phone.md`](phone.md) — deploying the relay, pairing a device, and driving a
+  session from the PWA.
 - [`cli.md`](cli.md) — `pir rpc`, `pir server`, `pir client`.
 - [`environment-variables.md`](environment-variables.md) — every `PIR_SERVER_*`
   and `PIR_PHONE_*` variable.

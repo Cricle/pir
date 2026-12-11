@@ -1,28 +1,34 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { perfCompare } from '@/data/compare'
 import { useLocalized } from '@/i18n/useLocalized'
 import { useReveal } from '@/composables/useReveal'
 import LocalLink from '@/components/ui/LocalLink.vue'
 
 /**
- * The one measured "faster" claim on the landing page.
+ * The landing page's evidence block: four numbers a reader can reproduce.
  *
- * It is scoped to process overhead — spawn, parse the session, build the first
- * request — because that is where the native runtime shows up consistently.
- * Task cost is a different measurement and does not favour pir overall, so the
- * scope note below the cards says so rather than letting the two blur.
+ * It used to be a bar chart of session-reopen milliseconds against upstream pi.
+ * That chart could not be re-run (the npm tree is not vendored here) and its
+ * values had drifted from the build, so it claimed 93 MB for a 77.5 MiB binary.
+ * A measurement nobody can check is a claim, not evidence — so the shape
+ * changed with the data: each card carries its own value, what it means, and
+ * the command that prints it, and the block ends with one copyable command.
  */
 const localize = useLocalized()
 const { revealed } = useReveal('perf-compare')
 
-const max = computed(() => Math.max(...perfCompare.rows.flatMap((row) => [row.pi, row.pir])))
-const ratio = (value: number) => Math.max(value / max.value, 0.012)
+async function copyCommand(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(perfCompare.reproduce.command)
+  } catch {
+    // Clipboard access can be denied; the command is selectable in the <code>.
+  }
+}
 </script>
 
 <template>
   <section id="performance" class="shell scroll-mt-24 py-12 sm:py-16">
-    <div class="grid gap-8 lg:grid-cols-[1fr_1.25fr] lg:items-start">
+    <div class="grid gap-8 lg:grid-cols-[1fr_1.4fr] lg:items-start">
       <header class="max-w-xl">
         <p class="eyebrow">{{ localize(perfCompare.eyebrow) }}</p>
         <h2
@@ -42,85 +48,53 @@ const ratio = (value: number) => Math.max(value / max.value, 0.012)
         </LocalLink>
       </header>
 
-      <figure
-        data-reveal="perf-compare"
-        class="card overflow-hidden rounded-2xl border border-[var(--line)] border-t-2 border-t-[var(--color-accent)]/50 bg-[var(--card)] p-4 reveal sm:p-5"
-        :class="{ 'is-in': revealed }"
-      >
-        <figcaption class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2">
-          <span class="font-mono text-[0.62rem] uppercase tracking-[0.08em] text-[var(--text-dim)]">
-            {{ localize(perfCompare.axis) }}
-          </span>
-          <span class="flex items-center gap-4 font-mono text-[0.62rem] text-[var(--text-dim)]">
-            <span class="flex items-center gap-1.5">
-              <span class="size-1.5 rounded-full bg-[var(--text-dim)]/50" aria-hidden="true"></span>
-              {{ localize(perfCompare.piLabel) }}
-            </span>
-            <span class="flex items-center gap-1.5 text-[var(--text-muted)]">
-              <span class="size-1.5 rounded-full bg-[var(--color-accent)]" aria-hidden="true"></span>
-              {{ localize(perfCompare.pirLabel) }}
-            </span>
-          </span>
-        </figcaption>
-
-        <div class="mt-5 space-y-3.5">
+      <div data-reveal="perf-compare" class="reveal" :class="{ 'is-in': revealed }">
+        <dl class="grid gap-3 sm:grid-cols-2">
           <div
-            v-for="row in perfCompare.rows"
-            :key="row.size.en"
-            class="grid grid-cols-[3.2rem_1fr] items-center gap-3"
+            v-for="(fact, index) in perfCompare.facts"
+            :key="fact.value"
+            class="card flex flex-col gap-2 border-l-2 border-l-[var(--color-accent)]/60 px-4 py-4"
+            :style="{ transitionDelay: `${index * 60}ms` }"
           >
-            <span class="font-mono text-[0.68rem] tabular-nums text-[var(--text-dim)]">
-              {{ localize(row.size) }}
-            </span>
-            <div class="space-y-1">
-              <div class="flex items-center gap-2">
-                <span class="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--card-hover)]">
-                  <span
-                    class="block h-full origin-left rounded-full bg-[var(--text-dim)]/45 transition-transform duration-700 ease-out"
-                    :style="{ transform: `scaleX(${revealed ? ratio(row.pi) : 0})` }"
-                  />
-                </span>
-                <span class="w-12 shrink-0 text-right font-mono text-[0.66rem] tabular-nums text-[var(--text-dim)]">
-                  {{ row.pi }} ms
-                </span>
-              </div>
-              <div class="flex items-center gap-2">
-                <span class="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--card-hover)]">
-                  <span
-                    class="block h-full origin-left rounded-full bg-[var(--color-accent)] transition-transform duration-700 ease-out"
-                    :style="{ transform: `scaleX(${revealed ? ratio(row.pir) : 0})` }"
-                  />
-                </span>
-                <span class="w-12 shrink-0 text-right font-mono text-[0.66rem] tabular-nums text-[var(--text)]">
-                  {{ row.pir }} ms
-                </span>
-              </div>
-            </div>
+            <dt
+              class="font-mono text-2xl font-semibold leading-none tabular-nums text-[var(--color-accent)] sm:text-3xl"
+            >
+              {{ fact.value }}
+            </dt>
+            <dd class="text-[0.8rem] leading-relaxed text-[var(--text-muted)]">
+              {{ localize(fact.label) }}
+            </dd>
+            <dd class="font-mono text-[0.62rem] uppercase tracking-[0.06em] text-[var(--text-dim)]">
+              {{ localize(fact.note) }}
+            </dd>
           </div>
+        </dl>
+
+        <div
+          class="mt-3 flex items-stretch overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--code-bg)]"
+        >
+          <code class="scroll-x flex-1 px-4 py-3 font-mono text-[0.74rem] text-[var(--text)]">
+            <span class="select-none text-[var(--text-dim)]">$ </span>{{ perfCompare.reproduce.command }}
+          </code>
+          <button
+            type="button"
+            class="flex w-11 shrink-0 items-center justify-center border-l border-[var(--line)] text-[0.7rem] text-[var(--text-muted)] transition-colors hover:bg-[var(--card-hover)] hover:text-[var(--text)]"
+            aria-label="Copy the reproduce command"
+            @click="copyCommand"
+          >
+            ⧉
+          </button>
         </div>
 
-        <p class="mt-4 border-t border-[var(--line)] pt-3 font-mono text-[0.62rem] leading-relaxed text-[var(--text-dim)]">
-          {{ perfCompare.source }}
+        <p class="mt-2.5 font-mono text-[0.62rem] leading-relaxed text-[var(--text-dim)]">
+          {{ localize(perfCompare.reproduce.note) }}
         </p>
-      </figure>
+      </div>
     </div>
 
-    <dl class="mt-4 grid gap-3 sm:grid-cols-3">
-      <div
-        v-for="stat in perfCompare.stats"
-        :key="stat.value"
-        class="card border-l-2 border-l-[var(--color-accent)]/60 px-4 py-3.5"
-      >
-        <dt class="text-3xl font-semibold leading-none tabular-nums text-[var(--color-accent)] sm:text-4xl">
-          {{ stat.value }}
-        </dt>
-        <dd class="mt-1.5 text-[0.72rem] leading-snug text-[var(--text-muted)]">
-          {{ localize(stat.label) }}
-        </dd>
-      </div>
-    </dl>
-
-    <p class="mt-3 max-w-3xl text-[0.72rem] leading-relaxed text-[var(--text-dim)]">
+    <p
+      class="mt-6 max-w-3xl border-t border-[var(--line)] pt-4 text-[0.72rem] leading-relaxed text-[var(--text-dim)]"
+    >
       {{ localize(perfCompare.scope) }}
     </p>
   </section>

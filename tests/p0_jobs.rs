@@ -29,12 +29,27 @@ fn job_store(root: &Path) -> JobStore {
 fn shell_spec(command: &str) -> JobSpec {
     let config = pir::coding_agent::tools::resolve_shell_config(None).expect("shell");
     assert!(!config.stdin_transport(), "test shell must support -c");
+    // Git Bash on Windows takes the command in `PI_BASH_COMMAND` rather than
+    // as a `-c` argument (`ShellConfig.commandTransport == "env"`): the
+    // supervisor appends `spec.command` only for the argv transport, so the
+    // variable has to ride the spec's environment here.
+    let (command, env) = if config.env_transport() {
+        (
+            String::new(),
+            vec![(
+                pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+                command.to_owned(),
+            )],
+        )
+    } else {
+        (command.to_owned(), Vec::new())
+    };
     JobSpec {
-        command: command.to_owned(),
+        command,
         cwd: std::env::current_dir().expect("cwd"),
         program: config.program().to_owned(),
         args: config.args().iter().map(|arg| (*arg).to_owned()).collect(),
-        env: Vec::new(),
+        env,
     }
 }
 
@@ -1020,10 +1035,21 @@ fn spawn_argv_runs_without_a_shell_command_string() {
     let store = job_store(&root);
     let config = pir::coding_agent::tools::resolve_shell_config(None).expect("shell");
     let mut args: Vec<String> = config.args().iter().map(|arg| (*arg).to_owned()).collect();
-    args.push("echo ARGV_OK".to_owned());
+    // On the `env` transport the command is NOT an argv entry: the `-c`
+    // runner evals `PI_BASH_COMMAND`, which therefore has to ride the child's
+    // environment instead of being appended here.
+    let env = if config.env_transport() {
+        vec![(
+            pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+            "echo ARGV_OK".to_owned(),
+        )]
+    } else {
+        args.push("echo ARGV_OK".to_owned());
+        Vec::new()
+    };
     let cwd = std::env::current_dir().expect("cwd");
     let meta = store
-        .spawn_argv(std::path::Path::new(config.program()), &args, &cwd, &[])
+        .spawn_argv(std::path::Path::new(config.program()), &args, &cwd, &env)
         .expect("spawn argv");
     let done = store.wait(&meta.id, Duration::from_secs(60)).expect("wait");
     assert_eq!(done.exit_code, Some(0), "{done:?}");

@@ -1,0 +1,697 @@
+//! The foreman panel's pure text shapes.
+//!
+//! The engine-side `mode` builtin owns the live state (mode, phase, pending
+//! approvals, lane, worktree/router settings, journal counters). This module
+//! turns that state into the lines a front end paints, with no engine types and
+//! no I/O: the band under the editor and the full-screen panel are two views of
+//! the same [`ForemanSnapshot`].
+//!
+//! Why the shapes live here rather than in the plugin: the TUI compiles with a
+//! feature set that excludes this builtin, exactly like the subagent run rows.
+//! Keeping the text pure means the plugin only has to hand over data, and a
+//! host without this builtin renders nothing instead of failing to build.
+
+use serde::{Deserialize, Serialize};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::approvals::{ApprovalKind, ApprovalRecord};
+use crate::mode::{ModeId, Phase};
+use crate::settings::{ApprovalMode, ModeSettings, RouterMode};
+
+/// Everything the panel shows, gathered once per repaint.
+///
+/// `PartialEq` exists for the band's registration dedupe: the plugin only
+/// pushes a new widget when the data actually changed, so a status refresh
+/// that recomputed the same row does not invalidate the host's cached one.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForemanSnapshot {
+    /// The active mode. `None` (or the `normal` label) means no mode surface is
+    /// shown at all.
+    #[serde(default)]
+    pub mode: Option<ModeId>,
+    /// The advisory phase rendered under the mode badge.
+    #[serde(default)]
+    pub phase: Option<Phase>,
+    /// The routing/lane settings in force.
+    pub settings: ModeSettings,
+    /// Approvals still awaiting a decision.
+    #[serde(default)]
+    pub pending: Vec<ApprovalRecord>,
+    /// The lane auto-selection chose, as `(size, reason)`, when one was chosen.
+    #[serde(default)]
+    pub lane: Option<LaneLine>,
+    /// Declared verification commands (`--check` or a planned task's checks).
+    #[serde(default)]
+    pub checks: Vec<String>,
+    /// Where those checks came from (`none` / `flag` / `plan`).
+    #[serde(default)]
+    pub check_source: Option<String>,
+    /// Workers started in this session's current generation.
+    #[serde(default)]
+    pub worker_generation: u32,
+    /// Reviewer verdicts that are stale because a newer worker started.
+    #[serde(default)]
+    pub review_passed: bool,
+    /// Whether the active mode accepts a plan of record.
+    ///
+    /// Distinct from `plan`, which is only `Some` once a sidecar exists: a
+    /// plan-mode session that has not submitted anything yet still accepts a
+    /// plan, and the band must point at the plan panel's chord (`ctrl+shift+n`)
+    /// rather than the foreman one. A foreman snapshot leaves both `false`/None
+    /// and renders the routing/approval view it always did.
+    #[serde(default)]
+    pub accepts_plans: bool,
+    /// The plan of record, when the active mode keeps one.
+    ///
+    /// Only the `plan` mode fills this in; a foreman snapshot leaves it `None`
+    /// and the panel renders exactly the routing/approval view it always did.
+    #[serde(default)]
+    pub plan: Option<PlanView>,
+}
+
+/// The plan of record as display data.
+///
+/// A separate shape (not the on-disk [`PlanFile`](crate::plan_file::PlanFile))
+/// because the panel must render a *summary* without dragging the whole prose
+/// body through a widget row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanView {
+    /// The sidecar the plan lives in, so the user knows where to look.
+    pub path: String,
+    /// Steps, in plan order.
+    #[serde(default)]
+    pub tasks: Vec<PlanTaskLine>,
+    /// Whether a plan has been submitted at all.
+    #[serde(default)]
+    pub submitted: bool,
+    /// The decision id written at submission time. Its presence does NOT mean
+    /// the decision was made; see [`PlanView::awaiting`].
+    #[serde(default)]
+    pub approval: Option<String>,
+    /// Whether a plan decision is still waiting for the user.
+    ///
+    /// Read from the journal's pending records by the host, because the
+    /// sidecar's `approval` id is written when the plan is submitted, before
+    /// anyone decides. Keeping it on the view means the band and the panel
+    /// share one answer instead of each guessing from the id.
+    #[serde(default)]
+    pub awaiting: bool,
+    /// The journal's decision for [`PlanView::approval`]: `"approved"`,
+    /// `"denied"`, or `None` when the journal holds no record of it (a legacy
+    /// sidecar, or a decision made in another process).
+    ///
+    /// Needed because a denied plan keeps its submission-time id: without this
+    /// the panel rendered `approval p1` for a plan the user rejected.
+    #[serde(default)]
+    pub decision: Option<String>,
+    /// Verbatim acceptance commands.
+    #[serde(default)]
+    pub verification: Vec<String>,
+}
+
+/// One plan step as a panel row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanTaskLine {
+    pub id: u64,
+    pub subject: String,
+    /// `pending` or `done`, as the panel prints it.
+    pub status: String,
+}
+
+/// One lane choice as display data.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneLine {
+    /// `small` / `medium` / `large`.
+    pub size: String,
+    /// Why that size was chosen.
+    pub reason: String,
+}
+
+impl ForemanSnapshot {
+    /// Whether this snapshot describes a session the panel should render for.
+    ///
+    /// Plan mode also gets the surface: its phase and its approval queue are
+    /// the same machinery, and a submitted plan is an approval like a worker.
+    pub fn is_active(&self) -> bool {
+        self.mode().is_some_and(|mode| !mode.is_normal())
+    }
+
+    /// The active mode, unless it is the baseline.
+    pub fn mode(&self) -> Option<&ModeId> {
+        self.mode.as_ref().filter(|mode| !mode.is_normal())
+    }
+
+    /// The mode badge text (`FOREMAN`, `PLAN`, or any plugin-defined label
+    /// upper-cased), or `None` when inactive.
+    ///
+    /// The footer status cell keeps this `KEY: VALUE` spelling; the band and
+    /// panel use [`Self::display_name`], because a dock row names the surface
+    /// (`Todos`, `Agents`) instead of shouting a key at the user.
+    pub fn mode_label(&self) -> Option<String> {
+        self.mode().map(|mode| mode.label().to_ascii_uppercase())
+    }
+
+    /// The mode as a dock row names it: `Foreman`, `Plan`, and any
+    /// plugin-defined label with its first character upper-cased.
+    ///
+    /// Only the first character moves so a label that is itself an acronym
+    /// (`ci`, `ai`) does not become `CI` by accident — that is the footer's
+    /// job, not the dock's.
+    pub fn display_name(&self) -> Option<String> {
+        self.mode().map(|mode| {
+            let mut chars = mode.label().chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect::<String>()
+            })
+        })
+    }
+
+    /// The phase label (`PLANNING`, `DELEGATING`, …), or `None` when idle.
+    pub fn phase_label(&self) -> Option<&'static str> {
+        match self.phase? {
+            Phase::Idle => None,
+            phase => Some(phase.label()),
+        }
+    }
+
+    /// The phase as a running activity: `planning`, `delegating`, `reviewing`.
+    ///
+    /// The band says what is happening *now*, so the phase reads as a verb in
+    /// the same lowercase voice as the rest of the dock (`2 running`,
+    /// `1 in progress`) rather than as an upper-cased state name. `Idle` has
+    /// no activity to report and is skipped.
+    pub fn activity(&self) -> Option<&'static str> {
+        match self.phase? {
+            Phase::Idle => None,
+            Phase::Planning => Some("planning"),
+            Phase::Delegating => Some("delegating"),
+            Phase::Review => Some("reviewing"),
+            Phase::Rework => Some("reworking"),
+            Phase::Verified => Some("verified"),
+            Phase::Unverified => Some("unverified"),
+        }
+    }
+
+    /// One sentence answering "what is the session doing right now".
+    ///
+    /// The panel's `Now:` row: the band has one line, the panel has room to say
+    /// it plainly. `None` when the phase is idle, because the settings rows
+    /// below already describe a mode that is armed but not yet acting.
+    pub fn activity_sentence(&self) -> Option<&'static str> {
+        match self.phase? {
+            Phase::Idle => None,
+            Phase::Planning => Some("planning the work"),
+            Phase::Delegating => Some("delegating to workers"),
+            Phase::Review => Some("reviewing the workers' output"),
+            Phase::Rework => Some("reworking after a failed review"),
+            Phase::Verified => Some("verified — the checks passed"),
+            Phase::Unverified => Some("unverified — the checks failed"),
+        }
+    }
+
+    /// The non-default settings, as band segments.
+    ///
+    /// A band that always recites `worktree=off router=inline approvals=auto`
+    /// spends its one row on the configuration a user already chose and never
+    /// says what is happening. Defaults stay silent, so the common session's
+    /// band is just the mode, its activity and the way in. The panel still
+    /// spells all three out, because that is where you go to check them.
+    fn non_default_settings(&self) -> Vec<String> {
+        let mut segments = Vec::new();
+        if self.settings.worktree {
+            // `worktree=on`, not a bare `worktree`: the other two settings
+            // print `key=value`, and a lone word read as a different kind of
+            // segment.
+            segments.push("worktree=on".to_owned());
+        }
+        if self.settings.router != RouterMode::Inline {
+            segments.push(format!("router={}", self.settings.router.label()));
+        }
+        if self.settings.approvals != ApprovalMode::Auto {
+            segments.push(format!("approvals={}", self.settings.approvals.label()));
+        }
+        segments
+    }
+
+    /// Pending approvals, split into the two kinds the panel lists separately.
+    pub fn pending_of(&self, kind: ApprovalKind) -> impl Iterator<Item = &ApprovalRecord> {
+        self.pending
+            .iter()
+            .filter(move |record| record.kind == kind)
+    }
+}
+
+/// Clip a line to `width` display columns, appending `…` when it was cut.
+///
+/// Counts characters rather than bytes so a CJK task summary is not cut in the
+/// middle of a code point; the panel is a status surface, not a transcript, so
+/// one `…` in place of the tail is the honest rendering.
+///
+/// A line that fits exactly is left alone. Reserving the ellipsis column
+/// unconditionally truncated `abcde` to `abcd…` at width 5, which cost a
+/// column from every full-width row for no reason.
+pub fn clip(line: &str, width: usize) -> String {
+    let width = width.max(4);
+    if UnicodeWidthStr::width(line) <= width {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(width);
+    let mut used = 0usize;
+    for ch in line.chars() {
+        let step = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if used + step > width - 1 {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        used += step;
+    }
+    out
+}
+
+/// The one-line band painted under the editor while a foreman/plan session is
+/// active.
+///
+/// `None` for an inactive snapshot: a normal session must not grow a foreman
+/// row, so the caller clears the widget rather than rendering an empty line.
+///
+/// The row speaks the dock's language, not the footer's: `Foreman · delegating
+/// · 3/7 steps · ctrl+shift+m` reads like `Todos · 1/2 completed · 1 pending ·
+/// ctrl+shift+t`, one surface naming its own activity. The `MODE:` and `PHASE:`
+/// cells stay in the footer, where they are the durable record; repeating them
+/// one row above is what made this look bolted on. The pending count lives in
+/// the footer's `APPROVALS:` cell too, so the band spends its row on the
+/// *action* (`/approvals`) instead.
+///
+/// Segments are added in priority order — mode, activity, then the best-effort
+/// detail — and a segment that does not fit is dropped instead of shrinking all
+/// of them. That keeps the two things a user must never lose: which mode they
+/// are in and how to open its panel. A mid-priority detail can fall off a
+/// narrow terminal; the alternative is a row that says `Foreman · dele…`.
+///
+/// Every fit check reserves the hint's own columns. Leaving it out made a row
+/// that "fitted" twelve columns too wide, and the final `clip` then cut the
+/// tail — the hint first, the activity at narrower widths — which is exactly
+/// the loss the order was supposed to prevent.
+pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
+    let mode = snapshot.display_name()?;
+    // The hint is reserved in every measurement, so appending it last can
+    // never overflow. If even `mode · hint` does not fit, the terminal is too
+    // narrow for a shortcut and the mode alone is what survives.
+    let key_hint = if snapshot.accepts_plans {
+        "ctrl+shift+n"
+    } else {
+        "ctrl+shift+m"
+    };
+    let fits_with_hint = |parts: &[String]| {
+        let mut candidate = parts.to_vec();
+        candidate.push(key_hint.to_owned());
+        UnicodeWidthStr::width(candidate.join(" · ").as_str()) <= width
+    };
+    // The core the band may never drop: the mode, and the activity when the
+    // row has room for both. The activity is the first thing to give up — it
+    // describes the mode, it does not get you into its panel.
+    let mut core: Vec<String> = vec![mode];
+    if let Some(activity) = snapshot.activity() {
+        let mut candidate = core.clone();
+        candidate.push(activity.to_owned());
+        if fits_with_hint(&candidate) {
+            core = candidate;
+        }
+    }
+    let mut optional: Vec<String> = Vec::new();
+    // The plan's own progress first: how far the checklist got is the whole
+    // point of plan mode, and a narrow terminal should drop review chatter
+    // before it drops that.
+    let mut plan_awaiting = false;
+    if let Some(plan) = &snapshot.plan {
+        if !plan.tasks.is_empty() {
+            let (done, total) = (
+                plan.tasks
+                    .iter()
+                    .filter(|task| task.status == "done")
+                    .count(),
+                plan.tasks.len(),
+            );
+            optional.push(format!("{done}/{total} steps"));
+        }
+        // `plan.approval` is the decision *id*, written at submission time —
+        // its presence does not mean the decision was made. The host reads
+        // whether a plan-kind record is still pending and reports it as
+        // `awaiting`, so this row never claims a decision that did not happen.
+        plan_awaiting = plan.submitted && plan.awaiting;
+        if plan_awaiting {
+            optional.push("awaiting approval".to_owned());
+        }
+    }
+    // Declared checks and the plan's acceptance commands are two sources of
+    // the same answer, so they share one segment instead of printing two
+    // counts. The plan wins when it has any: those commands were written for
+    // this task, and they are what the plan panel lists in full.
+    // The source tag is the same vocabulary the panel prints, so the two
+    // surfaces cannot call one set of checks by two names. `planned_task` is
+    // the wire value of a plan's own task checks; it reads `plan` here just as
+    // a plan's acceptance commands do.
+    let source = match snapshot.check_source.as_deref() {
+        Some("flag") => "flag",
+        Some("planned_task") | Some("plan") => "plan",
+        _ => "declared",
+    };
+    let checks = match &snapshot.plan {
+        Some(plan) if !plan.verification.is_empty() => Some((plan.verification.len(), "plan")),
+        _ if !snapshot.checks.is_empty() => Some((snapshot.checks.len(), source)),
+        _ => None,
+    };
+    if let Some((count, source)) = checks {
+        optional.push(format!(
+            "{count} check{} ({source})",
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+    // The reviewer gate is the mode's defining promise: say whether the last
+    // worker still needs a verdict. Nothing to say before the first worker, and
+    // nothing to add when the activity segment already *is* the verdict —
+    // `Foreman · verified · review passed` said it twice.
+    let activity_names_the_verdict =
+        matches!(snapshot.phase, Some(Phase::Verified | Phase::Unverified));
+    if snapshot.worker_generation > 0 && !activity_names_the_verdict {
+        optional.push(
+            if snapshot.review_passed {
+                "review passed"
+            } else {
+                "review pending"
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(lane) = &snapshot.lane {
+        optional.push(format!("lane {}", lane.size));
+    }
+    // Suppress `/approvals` only when the band's own `awaiting approval`
+    // already named *every* queued decision. With a plan and a worker both
+    // waiting, the plan record is the one `awaiting approval` describes, so
+    // the worker decision still needs the action segment; dropping it left the
+    // band silent about a second decision the user has to make.
+    let only_the_plan_is_queued = plan_awaiting
+        && snapshot
+            .pending
+            .iter()
+            .all(|record| record.kind == ApprovalKind::Plan);
+    if !snapshot.pending.is_empty() && !only_the_plan_is_queued {
+        optional.push("/approvals".to_owned());
+    }
+    optional.extend(snapshot.non_default_settings());
+
+    let mut parts = core.clone();
+    for segment in optional {
+        let mut candidate = parts.clone();
+        candidate.push(segment);
+        if fits_with_hint(&candidate) {
+            parts = candidate;
+        }
+    }
+    // The hint was reserved by every check above, so this can only overflow
+    // when even `mode · hint` is wider than the terminal; `clip` then shortens
+    // the row and the mode at the front survives the cut.
+    parts.push(key_hint.to_owned());
+    Some(clip(&parts.join(" · "), width))
+}
+
+/// Where a submitted plan stands, in one phrase, shared by the band, the mode
+/// panel and the plan plugin's panel and `status`.
+///
+/// The three outcomes have to be named separately, because the sidecar's
+/// `approval` field is only the decision *id* written at submission: it says
+/// nothing about whether anyone decided. Reading it as "approved whenever it
+/// exists and nothing is queued" reported a **denied** plan as `approval p1` —
+/// a denial just clears the in-memory submission and leaves the sidecar alone.
+/// So the caller passes the outcome it read from the journal, not a presence bit.
+pub enum PlanOutcome<'a> {
+    /// A decision is still queued.
+    Awaiting,
+    /// The user approved it.
+    Approved(&'a str),
+    /// The user denied it.
+    Denied(&'a str),
+    /// Submitted before this build recorded decisions, or no decision yet.
+    Undecided(&'a str),
+    /// The sidecar has no decision id at all.
+    NotSubmitted,
+}
+
+impl PlanOutcome<'_> {
+    /// The phrase a status surface prints.
+    pub fn phrase(&self) -> String {
+        match self {
+            Self::Awaiting => "awaiting approval".to_owned(),
+            Self::Approved(id) => format!("approved {id}"),
+            Self::Denied(id) => format!("denied {id}"),
+            Self::Undecided(id) => format!("not decided ({id})"),
+            Self::NotSubmitted => "not submitted for approval".to_owned(),
+        }
+    }
+}
+
+/// Build a [`PlanOutcome`] from the sidecar's id and the journal's decision.
+///
+/// `decision` is `None` when the journal has no record of this plan id (a
+/// legacy sidecar, or a decision made in another process that has not been
+/// re-read yet). That case says `not decided`, never `approved`.
+pub fn plan_outcome<'a>(
+    approval: Option<&'a str>,
+    awaiting: bool,
+    decision: Option<&'a str>,
+) -> PlanOutcome<'a> {
+    if awaiting {
+        return PlanOutcome::Awaiting;
+    }
+    let Some(id) = approval else {
+        return PlanOutcome::NotSubmitted;
+    };
+    match decision {
+        Some("approved") => PlanOutcome::Approved(id),
+        Some("denied") => PlanOutcome::Denied(id),
+        _ => PlanOutcome::Undecided(id),
+    }
+}
+
+/// The full-screen panel's lines.
+///
+/// Sections are separated by one blank line and every row is clipped to
+/// `width`. The approval queue is the only section whose length is unbounded;
+/// it sits last, so a caller with a height budget can keep the head (the fixed
+/// settings rows) and drop the queue's tail.
+pub fn panel_lines(snapshot: &ForemanSnapshot, width: usize) -> Vec<String> {
+    let Some(mode) = snapshot.display_name() else {
+        return vec![
+            clip("Mode panel · mode is normal", width),
+            String::new(),
+            // No labels here: the set of modes is whatever the loaded plugins
+            // define, so naming two of them would be wrong on a host that
+            // loaded one, or another plugin's. `/mode` alone lists them.
+            clip(
+                "Switch with /mode <label>; /mode normal returns. Esc closes.",
+                width,
+            ),
+        ];
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let activity = snapshot.activity().unwrap_or("idle");
+    lines.push(clip(&format!("Mode panel · {mode} · {activity}"), width));
+    lines.push(String::new());
+
+    // Now: what the mode is doing this second. This is the row the user opened
+    // the panel for; settings come last because they answer "how was this
+    // configured", not "what is happening".
+    //
+    // The lane, the worker round and the declared checks describe the *mode's
+    // setup*, not the phase, so they are not gated on the phase sentence: a
+    // foreman that finished a turn drops back to `Idle`, and hiding the
+    // configuration then made the panel disagree with the band, which still
+    // prints those segments.
+    if let Some(sentence) = snapshot.activity_sentence() {
+        lines.push(clip(&format!("Now: {sentence}"), width));
+    }
+    if let Some(lane) = &snapshot.lane {
+        lines.push(clip(
+            &format!("  lane: {} — {}", lane.size, lane.reason),
+            width,
+        ));
+    }
+    if snapshot.worker_generation > 0 {
+        lines.push(clip(
+            &format!(
+                // Same words the band uses (`review passed` / `review
+                // pending`): one state must not have two names across the two
+                // surfaces of the same mode.
+                "  workers: round {} · review {}",
+                snapshot.worker_generation,
+                if snapshot.review_passed {
+                    "passed"
+                } else {
+                    "pending"
+                },
+            ),
+            width,
+        ));
+    }
+    if !snapshot.checks.is_empty() {
+        lines.push(clip(
+            &format!(
+                "  checks: {} ({})",
+                snapshot.checks.len(),
+                // One tag vocabulary for both surfaces; see the band's map.
+                // `declared` is the fallback on both, so a sidecar whose
+                // `source` says something this build does not know still reads
+                // as "declared checks of unknown producer" instead of
+                // `1 declared (none)`, which contradicted itself.
+                match snapshot.check_source.as_deref() {
+                    Some("flag") => "flag",
+                    Some("planned_task") | Some("plan") => "plan",
+                    _ => "declared",
+                },
+            ),
+            width,
+        ));
+    }
+    if let Some(plan) = &snapshot.plan {
+        // A blank separator only when something came before the plan: with an
+        // idle phase and no lane/workers/checks the header is the last row,
+        // and a leading blank would push the plan one line further down for no
+        // reason.
+        if lines.last().is_some_and(|line| !line.is_empty()) {
+            lines.push(String::new());
+        }
+        lines.extend(plan_section(plan, width));
+    }
+    // One separator before the queue, and never two in a row: a section that
+    // was skipped above already left the blank that would double here (an idle
+    // foreman with no plan used to print two consecutive empty rows).
+    if lines.last().is_some_and(|line| !line.is_empty()) {
+        lines.push(String::new());
+    }
+
+    // Approval queue: the one section a user opens this panel to act on.
+    let workers: Vec<&ApprovalRecord> = snapshot.pending_of(ApprovalKind::Worker).collect();
+    let plans: Vec<&ApprovalRecord> = snapshot.pending_of(ApprovalKind::Plan).collect();
+    if workers.is_empty() && plans.is_empty() {
+        lines.push(clip("Approvals: none pending.", width));
+    } else {
+        lines.push(clip(
+            &format!(
+                "Approvals: {} pending ({} worker, {} plan)",
+                snapshot.pending.len(),
+                workers.len(),
+                plans.len()
+            ),
+            width,
+        ));
+        for record in workers.iter().chain(plans.iter()) {
+            let kind = record.kind.label();
+            lines.push(clip(
+                &format!("  ◆ {kind} {} · {}", record.id, record.summary),
+                width,
+            ));
+        }
+        lines.push(clip(
+            "  Decide with /approvals. A detached `pir foreman approve <id>` writes the \
+             decision for the run it resumes; this session sees it on resume.",
+            width,
+        ));
+    }
+    lines.push(String::new());
+    // Settings last: configuration is reference, not activity.
+    lines.push(clip(
+        &format!(
+            "Settings: worktree={} · router={} · approvals={}",
+            if snapshot.settings.worktree {
+                "on"
+            } else {
+                "off"
+            },
+            snapshot.settings.router.label(),
+            snapshot.settings.approvals.label(),
+        ),
+        width,
+    ));
+    lines.push(String::new());
+    lines.push(clip(
+        "Esc closes · /approvals decides · /mode picks the mode",
+        width,
+    ));
+    lines
+}
+
+/// The plan-of-record section: file, check-list, acceptance commands.
+///
+/// Rendered only when the snapshot carries a [`PlanView`]. The sidecar path is
+/// worth a row of its own — it is the one durable artefact the user can open
+/// outside the session, so the panel is where they learn its name.
+fn plan_section(plan: &PlanView, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !plan.submitted {
+        lines.push(clip("Plan · none submitted yet.", width));
+        lines.push(clip(
+            "  Submit one with the submit_plan tool; it lands next to the session.",
+            width,
+        ));
+        if !plan.path.is_empty() {
+            lines.push(clip(&format!("  file: {}", plan.path), width));
+        }
+        return lines;
+    }
+    let (done, total) = (
+        plan.tasks
+            .iter()
+            .filter(|task| task.status == "done")
+            .count(),
+        plan.tasks.len(),
+    );
+    // `awaiting` is the only thing that means "still waiting": the approval id
+    // is written at submission, before anyone decides. One phrase helper for
+    // this panel, the band and the plan plugin, so the three cannot disagree.
+    let status = plan_outcome(
+        plan.approval.as_deref(),
+        plan.awaiting,
+        plan.decision.as_deref(),
+    )
+    .phrase();
+    let header = format!("Plan · {done}/{total} steps · {status}");
+    lines.push(clip(&header, width));
+    // The sidecar gets its own row: a long path used to shove the status out
+    // of the header, and the path is the one durable artefact the user can
+    // open outside the session.
+    if !plan.path.is_empty() {
+        lines.push(clip(&format!("  file: {}", plan.path), width));
+    }
+    if plan.tasks.is_empty() {
+        lines.push(clip("  steps: none declared", width));
+    } else {
+        for task in &plan.tasks {
+            // `○` for pending, the same glyph the todo dock uses. A `·` here
+            // read as another segment separator once the header joined its
+            // fields with ` · `.
+            let mark = if task.status == "done" { "✓" } else { "○" };
+            lines.push(clip(
+                &format!("  {mark} {}. {}", task.id, task.subject),
+                width,
+            ));
+        }
+    }
+    if plan.verification.is_empty() {
+        lines.push(clip("  acceptance: none declared", width));
+    } else {
+        lines.push(clip(
+            &format!("  acceptance: {}", plan.verification.len()),
+            width,
+        ));
+        for command in &plan.verification {
+            lines.push(clip(&format!("    $ {command}"), width));
+        }
+    }
+    lines
+}

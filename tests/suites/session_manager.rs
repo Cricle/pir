@@ -2479,6 +2479,7 @@ fn bash_execution_entries_round_trip_as_upstream_role() {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
             exclude_from_context: false,
             timestamp: 1_700_000_000_000,
         })
@@ -2491,6 +2492,7 @@ fn bash_execution_entries_round_trip_as_upstream_role() {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
             exclude_from_context: true,
             timestamp: 1_700_000_000_001,
         })
@@ -2571,6 +2573,98 @@ fn bash_execution_entries_round_trip_as_upstream_role() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Upstream `bashTruncationNote` (core/messages.ts:103-108): a truncated
+/// `bashExecution` entry names the full-output file, or — when the spill
+/// failed — says why it could not be saved. The stored field is
+/// `fullOutputError` (`BashExecutionMessage`), set only when truncation
+/// happened and the file was unwritable.
+#[test]
+fn bash_execution_entry_renders_full_output_error_when_the_spill_failed() {
+    let dir = temp_dir("bash-execution-error");
+    let mut session = SessionManager::create("C:/repo", &dir).unwrap();
+    // The JSONL file is created lazily at the first CONVERSATION entry, so a
+    // leading user message makes the bashExecution row land on disk.
+    session.append_message(user_message("run it")).unwrap();
+    let id = session
+        .append_bash_execution(pir::session_manager::BashExecutionRecord {
+            command: "seq 1 100000",
+            output: "1
+2
+",
+            exit_code: Some(0),
+            cancelled: false,
+            truncated: true,
+            full_output_path: None,
+            full_output_error: Some("could not create the full-output file at /tmp/x"),
+            exclude_from_context: false,
+            timestamp: 1_700_000_000_002,
+        })
+        .unwrap();
+
+    let reopened = SessionManager::open(session.path()).unwrap();
+    let entries = reopened.entries();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id() == Some(id.as_str()))
+        .expect("entry");
+    let FileEntry::Message(message) = entry else {
+        panic!("expected a message entry");
+    };
+    let StoredMessage::BashExecution(bash) = &message.message else {
+        panic!("expected a stored bashExecution message");
+    };
+    assert_eq!(
+        bash.full_output_error.as_deref(),
+        Some("could not create the full-output file at /tmp/x"),
+        "the reason must survive the JSONL round trip"
+    );
+    assert!(bash.full_output_path.is_none());
+
+    let projected = pir::session_manager::projection::session_entry_to_context_messages(entry);
+    let Message::User(user) = &projected[0] else {
+        panic!("bashExecution projects as a user message");
+    };
+    let ContentBlock::Text(text) = &user.content[0] else {
+        panic!("text block");
+    };
+    assert!(
+        text.text.contains(
+            "[Output truncated. Could not save the full output: could not create the full-output file at /tmp/x]"
+        ),
+        "the model must learn why the full output is missing: {:?}",
+        text.text
+    );
+    assert!(
+        !text.text.contains("Full output: "),
+        "no path may be advertised when the file could not be written: {:?}",
+        text.text
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The bare `[Output truncated]` note: upstream falls through to it when the
+/// result was truncated but recorded neither a path nor a failure reason
+/// (the in-memory tail is an honest view of a stream with no spill).
+#[test]
+fn bash_execution_entry_renders_the_bare_truncation_note() {
+    let text = pir::session_manager::types::bash_execution_to_text(
+        "seq 1 10",
+        "1
+2
+",
+        Some(0),
+        false,
+        true,
+        None,
+        None,
+    );
+    assert!(
+        text.ends_with("[Output truncated]"),
+        "the fallback note must be the bare form: {text:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4550,4 +4644,169 @@ fn listing_and_continue_recent_order_by_in_file_activity() {
         a.id(),
         "-c must agree with activity order, not mtime"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `pi.appendUsage` accounting (upstream v1.8.0 `ExtensionAPI.appendUsage`)
+// ---------------------------------------------------------------------------
+
+/// Appended usage is a first-class session entry that the stats and the
+/// per-model breakdown count, but that never enters the model context.
+///
+/// Upstream contract (agent-session.ts:3632-3635, usage-totals.ts:66-102,
+/// session-manager.ts:439-466):
+/// * the record persists as a `type:"usage"` JSONL entry and survives reopen;
+/// * `getSessionStats` sums it into the SAME pools as the CLI's own messages —
+///   no `kind` filter anywhere, so a `kind` upstream does not now use still
+///   counts;
+/// * an appended record whose `provider`/`model` matches an assistant message
+///   lands in that SAME `provider/model` bucket (additive, not its own row),
+///   and a distinct pair gets its own row;
+/// * `Usage` totals are re-summed from input/output/cacheRead/cacheWrite —
+///   `totalTokens` is stored but never used by any total;
+/// * usage entries do not build context messages and do not increment
+///   `totalMessages`.
+#[test]
+fn appended_usage_counts_in_stats_and_the_per_model_breakdown() {
+    let dir = temp_dir("append-usage");
+    let mut session = SessionManager::create("C:/repo", &dir).unwrap();
+
+    session.append_message(user_message("hello")).unwrap();
+    let mut assistant = assistant_message("hi", StopReason::Stop);
+    if let Message::Assistant(inner) = &mut assistant {
+        inner.provider = "anthropic".to_owned();
+        inner.model = "claude-sonnet-4-5".to_owned();
+        inner.usage = Usage {
+            input: 100,
+            output: 20,
+            cache_read: 30,
+            cache_write: 10,
+            total_tokens: 160,
+            cost: pir::ai::types::Cost {
+                input: 0.1,
+                output: 0.2,
+                cache_read: 0.03,
+                cache_write: 0.01,
+                total: 0.34,
+                total_from_provider: None,
+            },
+            ..Usage::default()
+        };
+    }
+    session.append_message(assistant).unwrap();
+
+    // A subagent's own run in another session, on the SAME provider/model as
+    // the assistant message above: one shared bucket.
+    session
+        .append_usage(
+            "subagent",
+            "anthropic",
+            "claude-sonnet-4-5",
+            Usage {
+                input: 5,
+                output: 2,
+                cache_read: 0,
+                cache_write: 0,
+                // A deliberately WRONG totalTokens: totals re-sum components,
+                // so this value must not influence them.
+                total_tokens: 999,
+                cost: pir::ai::types::Cost {
+                    input: 0.05,
+                    output: 0.02,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                    total: 0.07,
+                    total_from_provider: None,
+                },
+                ..Usage::default()
+            },
+            Some("explorer"),
+        )
+        .unwrap();
+    // A kind the CLI does not itself use: still counted (no kind filter).
+    session
+        .append_usage(
+            "some_future_kind",
+            "openrouter",
+            "kimi-k2",
+            Usage {
+                input: 7,
+                output: 3,
+                cache_read: 1,
+                cache_write: 1,
+                total_tokens: 12,
+                cost: pir::ai::types::Cost {
+                    input: 0.007,
+                    output: 0.003,
+                    cache_read: 0.0001,
+                    cache_write: 0.0001,
+                    total: 0.0102,
+                    total_from_provider: None,
+                },
+                ..Usage::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Persisted and reloadable as `type:"usage"` lines.
+    let reopened = SessionManager::open(session.path()).unwrap();
+    let reopened_entries = reopened.entries();
+    let usage_entries: Vec<&UsageEntry> = reopened_entries
+        .iter()
+        .filter_map(|entry| match entry {
+            FileEntry::Usage(inner) => Some(inner),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage_entries.len(), 2, "both records persisted");
+    assert_eq!(usage_entries[0].kind, "subagent");
+    assert_eq!(usage_entries[0].note.as_deref(), Some("explorer"));
+    assert_eq!(usage_entries[1].kind, "some_future_kind");
+    assert_eq!(usage_entries[1].note, None, "an empty note is not stored");
+
+    // Usage entries never enter the model context.
+    let context = reopened.build_context_entries().unwrap();
+    let texts: Vec<String> = context.iter().map(text_of).collect();
+    assert_eq!(texts, vec!["hello", "hi"], "usage entries build no message");
+
+    let lines = lines_of(session.path());
+    let usage_line = lines
+        .iter()
+        .find(|line| line["type"] == "usage")
+        .expect("the entry is persisted under type:\"usage\"");
+    assert_eq!(usage_line["kind"], "subagent");
+    assert_eq!(usage_line["provider"], "anthropic");
+    assert_eq!(usage_line["model"], "claude-sonnet-4-5");
+    assert_eq!(usage_line["note"], "explorer");
+    assert_eq!(usage_line["usage"]["totalTokens"], 999);
+
+    // Per-model breakdown: the appended record joins the assistant bucket, the
+    // odd kind gets its own row, and the cost order is descending.
+    let breakdown = pir::agent_session::usage_cost_breakdown(&reopened.entries());
+    let keyed: Vec<(&str, f64, u64)> = breakdown
+        .iter()
+        .map(|entry| (entry.key.as_str(), entry.cost, entry.tokens))
+        .collect();
+    assert_eq!(keyed.len(), 2, "{keyed:?}");
+    assert_eq!(keyed[0].0, "anthropic/claude-sonnet-4-5");
+    assert_eq!(
+        keyed[0].2, 167,
+        "the CLI message (160) and the appended record (7) share one bucket"
+    );
+    assert!(
+        (keyed[0].1 - 0.41).abs() < 1e-9,
+        "costs add: {}",
+        keyed[0].1
+    );
+    assert_eq!(
+        keyed[1].0, "openrouter/kimi-k2",
+        "a distinct provider/model gets its own row, whatever its kind"
+    );
+    assert_eq!(keyed[1].2, 12);
+    assert!((keyed[1].1 - 0.0102).abs() < 1e-9, "{}", keyed[1].1);
+
+    // The same re-summed components are what `AgentSession::session_stats`
+    // folds (`usage-totals.ts:22-28` adds components, never `totalTokens`);
+    // that aggregate is asserted in `agent_session_accounting.rs`.
 }

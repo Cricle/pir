@@ -1843,10 +1843,10 @@ fn task_command(
 
 #[test]
 fn task_rejects_mode_only_tool_after_the_mode_builtin_is_stripped() {
-    // `submit_plan` is registered by `builtin:mode`. The task host strips that
-    // builtin from every phase session, so naming it must NOT resolve to a
-    // phantom selectable tool: the availability set describes the FINAL
-    // runtime, not the pre-strip plan.
+    // `submit_plan` is registered by `builtin:plan`. The task host strips the
+    // whole mode family (`mode`, `foreman`, `plan`) from every phase session,
+    // so naming it must NOT resolve to a phantom selectable tool: the
+    // availability set describes the FINAL runtime, not the pre-strip plan.
     let root = crate::common::unique_temp_path("task-cli-submit-plan");
     let store = root.join("durable");
     let mut command = task_command(&root, &[], &[]);
@@ -1870,7 +1870,7 @@ fn task_rejects_mode_only_tool_after_the_mode_builtin_is_stripped() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("no tools matched --tools submit_plan"),
-        "a mode-only tool must be rejected once the mode builtin is stripped: {stderr}"
+        "a mode-only tool must be rejected once the mode family is stripped: {stderr}"
     );
     assert!(
         !store.join("main.jsonl").exists(),

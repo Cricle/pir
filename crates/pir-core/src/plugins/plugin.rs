@@ -395,9 +395,17 @@ pub struct PluginRegistrations {
     /// `McpServerRegistry`).
     pub mcp_servers: Vec<JsonValue>,
     /// `pi.registerVirtualModel` definitions (upstream
-    /// `VirtualModelDefinition` wire JSON), applied by the session host to the
+    /// `VirtualModeDefinition` wire JSON), applied by the session host to the
     /// provider registry's virtual-model overlay.
     pub virtual_models: Vec<JsonValue>,
+    /// Mode definitions this plugin contributes.
+    ///
+    /// A mode is a *session behaviour* (prompt contract, tool allowlist,
+    /// initial phase), not a tool or a command, so it gets its own channel:
+    /// the host folds every plugin's definitions into one
+    /// [`ModeRegistry`](super::mode_registry::ModeRegistry) and the `mode`
+    /// builtin consults it instead of matching a closed enum.
+    pub modes: Vec<super::mode_registry::ModeDefinition>,
 }
 
 impl PluginRegistrations {
@@ -502,6 +510,15 @@ impl<'a> RegistrationContext<'a> {
 
     /// Register a JS-backed tool from its wire definition (the QuickJS
     /// adapter uses this).
+    /// Contribute one session mode.
+    ///
+    /// The host merges definitions from every loaded plugin; a duplicate label
+    /// is first-wins with a diagnostic, the same rule tools and commands
+    /// follow. See [`super::mode_registry`] for what a definition may express.
+    pub fn register_mode(&mut self, definition: super::mode_registry::ModeDefinition) {
+        self.registrations.modes.push(definition);
+    }
+
     pub fn register_tool_def(
         &mut self,
         def: ToolDef,
@@ -879,6 +896,13 @@ pub trait AgentPlugin: Send + Sync {
     /// concrete type (see [`super::capabilities::ToolRepairCapability`]).
     #[cfg(feature = "tool-repair")]
     fn tool_repair_capability(&self) -> Option<&dyn super::capabilities::ToolRepairCapability> {
+        None
+    }
+
+    /// The `subagent` builtin's live run board, as a capability rather than a
+    /// concrete type (see [`super::capabilities::SubagentCapability`]).
+    #[cfg(feature = "subagent")]
+    fn subagent_capability(&self) -> Option<&dyn super::capabilities::SubagentCapability> {
         None
     }
 }

@@ -133,11 +133,24 @@ async fn eviction_cut_lands_on_a_utf8_boundary() {
     );
     // The fallback IS truncated (the spill could not retain the prefix), and
     // it says so; only `full_output_path` is absent, because there is no
-    // stored copy to point at.
+    // stored copy to point at. The failure REASON rides in
+    // `full_output_error` (upstream `BashResult.fullOutputError`), so a model
+    // staring at a truncated result learns why the full copy is missing.
     assert_eq!(
         structured["truncated"],
         serde_json::json!(true),
         "the retained tail is an honest truncated view: {structured}"
+    );
+    let full_output_error = structured["full_output_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the spill failure reason must be reported: {structured}"));
+    assert!(
+        full_output_error.contains("could not create the full-output file"),
+        "the reason must name the failed creation: {full_output_error:?}"
+    );
+    assert!(
+        full_output_error.contains(&not_a_dir.display().to_string()),
+        "the reason must name the unwritable path: {full_output_error:?}"
     );
     let output = structured["output"].as_str().expect("output string");
 

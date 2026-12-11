@@ -26,6 +26,11 @@ pub enum SessionCommandAction {
     /// `finishSessionReplacement`).
     NewSession {
         parent_session: Option<String>,
+        /// The caller's `setup` callback token (upstream
+        /// `newSession({setup})`, extensions/types.ts:436-440): run with the
+        /// replacement session's manager BEFORE `with_session`
+        /// (agent-session-runtime.ts:273-279).
+        setup: Option<u64>,
         with_session: Option<u64>,
     },
     /// `ctx.fork(entryId?, {position?})`: branch the live storage at an
@@ -328,9 +333,10 @@ pub fn prepare_session_command_to_storage(
     match action {
         SessionCommandAction::NewSession {
             parent_session,
+            setup,
             with_session,
         } => {
-            if with_session.is_some() {
+            if with_session.is_some() || setup.is_some() {
                 return Err(with_session_needs_session_host("newSession"));
             }
             let cwd = storage
@@ -1345,6 +1351,7 @@ impl AgentSession {
         match action {
             SessionCommandAction::NewSession {
                 parent_session,
+                setup,
                 with_session,
             } => {
                 // The JS face has no caller cancellation token (upstream's
@@ -1353,6 +1360,13 @@ impl AgentSession {
                 self.native_new_session(parent_session.as_deref(), &AbortSignal::new())
                     .await
                     .map_err(|error| error.to_string())?;
+                // Upstream order (agent-session-runtime.ts:273-279): `setup`
+                // runs against the replacement manager, the context is
+                // refreshed, then `withSession` runs.
+                if let Some(setup) = *setup {
+                    self.run_session_manager_callback(setup, "newSession setup")
+                        .await?;
+                }
                 self.run_with_session_callback(*with_session, "newSession")
                     .await
             }
@@ -1470,6 +1484,34 @@ impl AgentSession {
             .call_session_callback(token)
             .await
             .map_err(|error| format!("{action} withSession callback failed: {error}"))
+    }
+
+    /// Upstream `newSession({setup})` (agent-session-runtime.ts:273-279): run
+    /// the caller's setup callback against the REPLACEMENT session's manager,
+    /// then refresh the context so the `withSession` ctx describes any change
+    /// the setup made. The replacement already happened, so a setup failure is
+    /// reported but never rolls it back (upstream throws after the switch too).
+    async fn run_session_manager_callback(&self, token: u64, action: &str) -> Result<(), String> {
+        let runtime = self
+            .plugins
+            .as_ref()
+            .and_then(|plugins| plugins.js_handle())
+            .or(self.extensions.as_ref());
+        let Some(runtime) = runtime else {
+            return Err(format!(
+                "{action}: no extension runtime is attached, so the setup callback cannot run"
+            ));
+        };
+        let model = self.current_model();
+        self.push_session_context(&model).await;
+        runtime
+            .call_session_setup(token)
+            .await
+            .map_err(|error| format!("{action} callback failed: {error}"))?;
+        // Upstream `this.session.refreshContext()` right after the setup
+        // callback (agent-session-runtime.ts:279).
+        self.push_session_context(&model).await;
+        Ok(())
     }
 }
 
@@ -1958,6 +2000,7 @@ impl AgentSession {
         phone_plugin_note_write(self);
         self.apply_session_command(&SessionCommandAction::NewSession {
             parent_session,
+            setup: None,
             with_session: None,
         })
         .await?;

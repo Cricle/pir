@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use rmcp::model::ProtocolVersion;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelledNotification, CancelledNotificationParam,
     ClientCapabilities, ClientConfig, ClientNotification, ClientRequest, ElicitRequestParams,
@@ -47,9 +48,10 @@ use rmcp::model::{
     ReadResourceRequestParams, RequestId, RootsCapabilities, ServerResult,
 };
 use rmcp::service::{
-    NotificationContext, RequestContext, RequestHandle, RoleClient, RunningService,
+    ClientLifecycleMode, ClientServiceExt, NotificationContext, RequestContext, RequestHandle,
+    RoleClient, RunningService,
 };
-use rmcp::{ClientHandler, Peer, ServiceError, ServiceExt};
+use rmcp::{ClientHandler, Peer, ServiceError};
 
 use serde_json::Value as JsonValue;
 
@@ -229,6 +231,11 @@ pub type RootsProvider = Arc<dyn Fn() -> BoxFuture<'static, Vec<McpRoot>> + Send
 #[derive(Clone, Default)]
 pub struct McpClientOptions {
     pub roots: Option<RootsProvider>,
+    /// MCP protocol revision policy (v1.8.0 `McpProtocolMode`, `mcp.json`'s
+    /// `protocol`). `Auto` runs the `initialize` handshake and falls back to
+    /// the stateless `2026-07-28` revision for a server that rejects it;
+    /// `Stateless` forces that revision for servers that speak both.
+    pub protocol: crate::config::mcp::McpProtocolMode,
     pub request_timeout: Option<Duration>,
     /// Hard total deadline for one request; progress resets only the idle
     /// deadline and never this ceiling. `None` defaults to four idle periods.
@@ -834,6 +841,47 @@ struct ConnectServiceOptions {
     frame_cap: Option<Arc<super::stdio::FrameCapState>>,
     stderr_tail: Option<Arc<Mutex<Vec<u8>>>>,
     client_options: McpClientOptions,
+    /// The handshake to run. `Auto` maps to `Initialize` here: upstream
+    /// `initializeOrDiscover` (`client.ts:367-390`) answers servers of every
+    /// earlier revision first and asks with `server/discover` only when that
+    /// is rejected.
+    lifecycle: ClientLifecycleMode,
+}
+
+/// How a failed `initialize` reads as a policy signal (upstream
+/// `initializeRejection`, `client.ts:245-254`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InitializeRejection {
+    /// The server answered with a code only the stateless revision uses.
+    Stateless,
+    /// Another JSON-RPC answer — still worth one `server/discover` probe.
+    Unknown,
+}
+
+/// The revision whose lifecycle lives in per-request `_meta` (upstream
+/// `STATELESS_PROTOCOL_VERSION`).
+pub(super) const STATELESS_REVISION: &str = "2026-07-28";
+
+/// Codes that only the stateless revision answers with (upstream
+/// `STATELESS_ERROR_CODES`, `protocol/stateless.ts:21`).
+pub(super) const STATELESS_ERROR_CODES: [i64; 3] = [-32020, -32021, -32022];
+
+/// Classify an `initialize` failure the way the lifecycle policy needs it:
+/// a correlated JSON-RPC answer is a rejection worth probing, a plain
+/// timeout/close/auth failure is not.
+pub(super) fn initialize_rejection(error: &McpError) -> Option<InitializeRejection> {
+    match error {
+        McpError::Server { code, .. } if STATELESS_ERROR_CODES.contains(code) => {
+            Some(InitializeRejection::Stateless)
+        }
+        McpError::Server { .. } => Some(InitializeRejection::Unknown),
+        // A server that answers `initialize` with the stateless revision has
+        // no handshake to reject — upstream `StatelessInitializeError`.
+        McpError::Protocol(text) if text.contains(STATELESS_REVISION) => {
+            Some(InitializeRejection::Stateless)
+        }
+        _ => None,
+    }
 }
 
 /// Everything a completed serve loop hands to client assembly.
@@ -954,6 +1002,12 @@ impl McpClient {
     }
 
     /// [`McpClient::connect_stdio_spawned`] with connection options.
+    ///
+    /// The transport here is one spawned child, so the stateless fallback
+    /// cannot retry in place: upstream restarts a stdio server once with that
+    /// revision instead (`runtime.ts:355-400`, never after a timeout). The
+    /// manager owns the spawn and performs that restart; this call runs the
+    /// handshake it is told to run.
     pub async fn connect_stdio_spawned_with_options(
         connection: stdio::StdioConnection,
         timeout: Duration,
@@ -966,6 +1020,12 @@ impl McpClient {
             stderr_tail,
             ..
         } = connection;
+        let lifecycle = match client_options.protocol {
+            crate::config::mcp::McpProtocolMode::Auto => ClientLifecycleMode::Initialize,
+            crate::config::mcp::McpProtocolMode::Stateless => ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        };
         Self::connect_service(
             transport,
             ConnectServiceOptions {
@@ -974,6 +1034,7 @@ impl McpClient {
                 frame_cap: Some(frame_cap),
                 stderr_tail: Some(stderr_tail),
                 client_options,
+                lifecycle,
             },
         )
         .await
@@ -1028,26 +1089,63 @@ impl McpClient {
         client_options: McpClientOptions,
     ) -> Result<Self, McpError> {
         let config = http::streamable_http_config_with_auth(url, headers, auth_token)?;
-        // The plain-JSON branch of rmcp's HTTP client buffers the whole body
-        // (`response.bytes()`); pir passes a client that enforces the same
-        // 1 MiB bound the stdio reader uses and records overflows in the
-        // shared cap state, so the request path reports `MessageTooLarge`
-        // instead of allocating an unbounded response.
-        let frame_cap =
-            super::stdio::FrameCapState::new(super::transport::DEFAULT_MAX_MESSAGE_BYTES);
-        let client = http::bounded_http_client(Arc::clone(&frame_cap))?;
-        let transport = rmcp::transport::StreamableHttpClientTransport::with_client(client, config);
-        Self::connect_service(
-            transport,
-            ConnectServiceOptions {
-                timeout,
-                child_pid: None,
-                frame_cap: Some(frame_cap),
-                stderr_tail: None,
-                client_options,
-            },
-        )
-        .await
+        // v1.8.0 protocol policy (upstream `initializeOrDiscover`,
+        // `client.ts:367-390`): `initialize` first for servers of every
+        // earlier revision; only a server that *answers* with a rejection is
+        // asked with `server/discover`, whose per-request `_meta` carries the
+        // version (the handshake a stateless server has). Over HTTP the
+        // request is self-contained, so the probe is a second attempt on a
+        // fresh transport; a plain timeout/close/auth failure is surfaced
+        // instead of probed.
+        let lifecycles: Vec<ClientLifecycleMode> = match client_options.protocol {
+            crate::config::mcp::McpProtocolMode::Auto => vec![
+                ClientLifecycleMode::Initialize,
+                ClientLifecycleMode::Discover {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                },
+            ],
+            crate::config::mcp::McpProtocolMode::Stateless => vec![ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            }],
+        };
+        let mut last_error = None;
+        for (index, lifecycle) in lifecycles.into_iter().enumerate() {
+            // The plain-JSON branch of rmcp's HTTP client buffers the whole
+            // body (`response.bytes()`); pir passes a client that enforces the
+            // same 1 MiB bound the stdio reader uses and records overflows in
+            // the shared cap state, so the request path reports
+            // `MessageTooLarge` instead of allocating an unbounded response.
+            let frame_cap =
+                super::stdio::FrameCapState::new(super::transport::DEFAULT_MAX_MESSAGE_BYTES);
+            let client = http::bounded_http_client(Arc::clone(&frame_cap))?;
+            let transport =
+                rmcp::transport::StreamableHttpClientTransport::with_client(client, config.clone());
+            match Self::connect_service(
+                transport,
+                ConnectServiceOptions {
+                    timeout,
+                    child_pid: None,
+                    frame_cap: Some(frame_cap),
+                    stderr_tail: None,
+                    client_options: client_options.clone(),
+                    lifecycle,
+                },
+            )
+            .await
+            {
+                Ok(client) => return Ok(client),
+                Err(error) => {
+                    // Only a JSON-RPC answer proves a stateless server; a
+                    // timeout or a closed connection is no answer at all.
+                    let probe = index == 0 && initialize_rejection(&error).is_some();
+                    last_error = Some(error);
+                    if !probe {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or(McpError::ConnectionClosed))
     }
 
     /// Serve the client over a ready transport, bounded by `timeout`.
@@ -1065,6 +1163,7 @@ impl McpClient {
             frame_cap,
             stderr_tail,
             client_options,
+            lifecycle,
         } = options;
         let handlers: RequestHandlers = Arc::new(RwLock::new(HashMap::new()));
         let handler = PirClientHandler::new(HandlerOptions {
@@ -1074,27 +1173,30 @@ impl McpClient {
         let notifications = Arc::clone(&handler.notifications);
         let invalidation = Arc::clone(&handler.invalidation);
         let progress_resets = Arc::clone(&handler.progress_resets);
-        let service = match tokio::time::timeout(timeout, handler.serve(transport)).await {
-            Ok(Ok(service)) => service,
-            Ok(Err(error)) => {
-                return Err(frame_cap_violation(&frame_cap)
-                    .unwrap_or_else(|| http::map_initialize_error(error)));
-            }
-            // Dropping the serve future drops the transport, which kills a
-            // stdio child (upstream client.ts closes the transport on every
-            // handshake failure path). The tree kill reaches children the
-            // child spawned (`.cmd`/`npx`/`uvx` shims).
-            Err(_) => {
-                if let Some(pid) = child_pid {
-                    stdio::terminate_process_tree(pid);
+        let service =
+            match tokio::time::timeout(timeout, handler.serve_with_lifecycle(transport, lifecycle))
+                .await
+            {
+                Ok(Ok(service)) => service,
+                Ok(Err(error)) => {
+                    return Err(frame_cap_violation(&frame_cap)
+                        .unwrap_or_else(|| http::map_initialize_error(error)));
                 }
-                return Err(
-                    frame_cap_violation(&frame_cap).unwrap_or(McpError::Timeout {
-                        timeout_ms: timeout.as_millis() as u64,
-                    }),
-                );
-            }
-        };
+                // Dropping the serve future drops the transport, which kills a
+                // stdio child (upstream client.ts closes the transport on every
+                // handshake failure path). The tree kill reaches children the
+                // child spawned (`.cmd`/`npx`/`uvx` shims).
+                Err(_) => {
+                    if let Some(pid) = child_pid {
+                        stdio::terminate_process_tree(pid);
+                    }
+                    return Err(
+                        frame_cap_violation(&frame_cap).unwrap_or(McpError::Timeout {
+                            timeout_ms: timeout.as_millis() as u64,
+                        }),
+                    );
+                }
+            };
         Self::finish_connect(
             service,
             ConnectedService {

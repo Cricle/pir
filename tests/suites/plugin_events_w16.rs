@@ -431,6 +431,13 @@ fn expected_builtin_events() -> Vec<(&'static str, EventInterest)> {
                 "agent_before_settle".to_owned(),
             ]),
         ),
+        // The two mode plugins are a definition plus their own tool/command
+        // registrations: they publish no events. Everything a mode does at
+        // event time belongs to the single state owner above.
+        #[cfg(feature = "foreman")]
+        ("foreman", EventInterest::None),
+        #[cfg(feature = "plan")]
+        ("plan", EventInterest::None),
         #[cfg(feature = "extensions")]
         ("codemode", EventInterest::None),
         #[cfg(feature = "tool-search")]

@@ -22,6 +22,12 @@ const NATIVE_EVENT_BACKLOG_BOUND: usize = 64;
 /// delays the session: the dispatch is abandoned and the event is dropped.
 const NATIVE_EVENT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Wall-clock cap on [`NativeEventBridge::flush`]'s wait for the backlog to
+/// drain. The barrier is awaited from the compaction dispatch, so a dead
+/// worker must not hang the session: the cap expires into a diagnostic and the
+/// dispatch proceeds.
+const SESSION_EVENT_FLUSH_BUDGET: Duration = Duration::from_secs(10);
+
 /// One queued native session-level event dispatch.
 enum NativeSessionEvent {
     /// A real event to fan out to the plugin faces.
@@ -150,6 +156,12 @@ impl NativeEventBridge {
     /// started — wait on the accepted/processed counters instead; both only
     /// count items accepted BEFORE the snapshot, so the barrier still covers
     /// exactly the backlog the caller needs drained.
+    ///
+    /// The fallback poll is bounded: a worker whose runtime shut down (or that
+    /// panicked) never advances `processed`, and an unbounded wait here would
+    /// hang the compaction that awaits the barrier. On expiry the dispatch
+    /// proceeds, the drop is logged, and the same time budget is used for the
+    /// counter wait.
     async fn flush(&self) {
         let accepted = self.backlog.accepted();
         let (done, wait) = tokio::sync::oneshot::channel();
@@ -157,10 +169,24 @@ impl NativeEventBridge {
             .backlog
             .push_with(|| NativeSessionEvent::Barrier { done })
         {
-            let _ = wait.await;
+            // The worker resolves the barrier after every earlier item; a dead
+            // worker only closes the channel (the sender lives in the queue
+            // item, so let the timeout own the bound).
+            let _ = tokio::time::timeout(SESSION_EVENT_FLUSH_BUDGET, wait).await;
             return;
         }
+        let deadline = tokio::time::Instant::now() + SESSION_EVENT_FLUSH_BUDGET;
         while self.backlog.processed() < accepted {
+            if tokio::time::Instant::now() >= deadline {
+                crate::ext_diag!(
+                    "[ext] session-event backlog did not drain within {} ms ({} of {} processed, {} dropped); proceeding",
+                    SESSION_EVENT_FLUSH_BUDGET.as_millis(),
+                    self.backlog.processed(),
+                    accepted,
+                    self.backlog.dropped()
+                );
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
@@ -257,15 +283,23 @@ fn native_event_bridge(
             return;
         };
         // Synchronous and non-blocking by contract; outside a tokio runtime
-        // the event is dropped (counted by the backlog), never a panic.
-        handler_bridge
+        // the event is dropped (counted by the backlog), never a panic. A drop
+        // is surfaced: losing a `compaction_start`/`auto_retry_*` silently was
+        // unobservable before.
+        if !handler_bridge
             .backlog
             .push_with(|| NativeSessionEvent::Dispatch {
                 plugins: Arc::clone(&handler_plugins),
                 event: name,
                 payload,
                 both_faces: true,
-            });
+            })
+        {
+            crate::ext_diag!(
+                "[ext] session event dropped: the ordered backlog is full or no worker runtime is live ({} dropped so far)",
+                handler_bridge.backlog.dropped()
+            );
+        }
     });
     // The host's direct compaction-hook emits drain this queue before they
     // dispatch, so `compaction_start` (queued) is observed by both faces
@@ -471,12 +505,17 @@ fn push_native_notification_event(
     let Some(bridge) = native_event_bridge(events, plugins) else {
         return;
     };
-    bridge.backlog.push_with(|| NativeSessionEvent::Dispatch {
+    if !bridge.backlog.push_with(|| NativeSessionEvent::Dispatch {
         plugins: Arc::clone(plugins),
         event: event.to_owned(),
         payload,
         both_faces: false,
-    });
+    }) {
+        crate::ext_diag!(
+            "[ext] notification event `{event}` dropped: the ordered backlog is full or no worker runtime is live ({} dropped so far)",
+            bridge.backlog.dropped()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,6 +1153,9 @@ impl AgentSession {
                 Notification::AppendEntry { payload } => {
                     self.consume_append_entry(&payload).await;
                 }
+                Notification::AppendUsage { payload } => {
+                    self.consume_append_usage(&payload).await;
+                }
                 Notification::SetLabel { entry_id, label } => {
                     if let Some(session) = &self.session {
                         if let Err(error) =
@@ -1601,6 +1643,58 @@ impl AgentSession {
             }
         } else {
             crate::ext_diag!("[ext] appendEntry ignored: the session is not persisted");
+        }
+    }
+
+    /// Consume `pi.appendUsage(record)` (upstream `ExtensionAPI.appendUsage`,
+    /// types.ts:1807-1811): append a `usage` session entry, then emit
+    /// `entry_appended` for it (upstream agent-session.ts:3632-3635). The
+    /// entry counts in the session totals, the footer cost and the per-model
+    /// breakdown but never enters LLM context.
+    pub(super) async fn consume_append_usage(&self, payload: &JsonValue) {
+        let Some(kind) = payload
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .filter(|kind| !kind.is_empty())
+        else {
+            crate::ext_diag!("[ext] appendUsage ignored: kind is required");
+            return;
+        };
+        let Some(provider) = payload.get("provider").and_then(JsonValue::as_str) else {
+            crate::ext_diag!("[ext] appendUsage ignored: provider is required");
+            return;
+        };
+        let Some(model) = payload.get("model").and_then(JsonValue::as_str) else {
+            crate::ext_diag!("[ext] appendUsage ignored: model is required");
+            return;
+        };
+        let Some(usage) = payload
+            .get("usage")
+            .and_then(crate::agent::tool_execution::parse_usage_json)
+        else {
+            crate::ext_diag!("[ext] appendUsage ignored: usage is required");
+            return;
+        };
+        let note = payload.get("note").and_then(JsonValue::as_str);
+        if let Some(session) = &self.session {
+            let appended = {
+                let mut session = session.lock().await;
+                match session.append_usage(kind, provider, model, usage, note) {
+                    Ok(entry_id) => session
+                        .entry(&entry_id)
+                        .and_then(|entry| serde_json::to_value(entry).ok()),
+                    Err(error) => {
+                        crate::ext_diag!("[ext] failed to append usage entry: {error}");
+                        None
+                    }
+                }
+            };
+            if let Some(entry) = appended {
+                emit_entry_appended_wire(self.plugins.as_deref(), &self.session_events, entry)
+                    .await;
+            }
+        } else {
+            crate::ext_diag!("[ext] appendUsage ignored: the session is not persisted");
         }
     }
 }

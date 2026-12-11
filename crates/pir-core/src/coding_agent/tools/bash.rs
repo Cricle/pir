@@ -76,10 +76,11 @@ pub struct SpillHandle {
 }
 
 impl SpillHandle {
-    /// Create a fresh restricted spill file (see `super::spill`).
-    fn create() -> Option<Self> {
-        let file = super::spill::create_spill_file()?;
-        Some(Self {
+    /// Create a fresh restricted spill file (see `super::spill`). The error
+    /// string is the reason a truncated result reports as `fullOutputError`.
+    fn create() -> Result<Self, String> {
+        let file = super::spill::try_create_spill_file()?;
+        Ok(Self {
             file,
             advertised: false,
         })
@@ -158,10 +159,14 @@ pub struct ShellCapture {
     /// be advertised as `fullOutputPath`/`full_output_path` (advertising a
     /// truncated file would point the model at silent output loss). Creation
     /// is never retried per chunk once this is set.
-    spill_failed: bool,
+    ///
+    /// The REASON is latched too: upstream reports it as
+    /// `fullOutputError`/`full_output_error` when the output was truncated and
+    /// the file could not be written (`core/bash-executor.ts:143-158`).
+    spill_failed: Option<String>,
     /// The retained `tail` was appended to the spill file, so the file now
     /// holds the complete stream: a later eviction must not re-write the
-    /// buffered head (`append` latches `spill_failed` instead).
+    /// buffered head (`append` latches a failure instead).
     tail_flushed: bool,
     /// Instant of the last appended chunk (re-arms the post-exit stdio
     /// quiet window, extensions/runtime/exec.rs `StreamCapture.last_data`).
@@ -178,7 +183,7 @@ impl ShellCapture {
             keep,
             spill: None,
             advertised_path: None,
-            spill_failed: false,
+            spill_failed: None,
             tail_flushed: false,
             last_data: std::time::Instant::now(),
         }
@@ -199,7 +204,7 @@ impl ShellCapture {
         // A latched spill failure means the file may be missing an evicted
         // prefix: the in-memory tail is then incomplete and must be reported
         // as truncated instead of advertising dropped bytes as the full output.
-        if self.spill_failed {
+        if self.spill_failed.is_some() {
             return (self.tail_string(), true);
         }
         // No spill file (and no failure) means nothing was ever evicted, so
@@ -286,6 +291,22 @@ impl ShellCapture {
         )
     }
 
+    /// Record the FIRST spill failure and its reason. The reason is what
+    /// upstream reports as `fullOutputError` when the output was truncated and
+    /// the file could not be written (`core/bash-executor.ts:143-158`); later
+    /// failures add nothing (the first one already explains the loss).
+    fn latch_spill_failure(&mut self, reason: String) {
+        if self.spill_failed.is_none() {
+            self.spill_failed = Some(reason);
+        }
+    }
+
+    /// The first spill failure that left the full-output file incomplete, if
+    /// any — `None` while the spill file (or the in-memory tail) is complete.
+    pub fn spill_failed_error(&self) -> Option<&str> {
+        self.spill_failed.as_deref()
+    }
+
     pub fn append(&mut self, chunk: &[u8]) {
         self.total = self.total.saturating_add(chunk.len());
         self.last_data = std::time::Instant::now();
@@ -327,21 +348,25 @@ impl ShellCapture {
                 // Defensive: the buffered head already went into the file
                 // with the tail flush, so writing it again would duplicate
                 // it. Real callers only finalize once the stream closed.
-                self.spill_failed = true;
+                self.latch_spill_failure(
+                    "the full-output file already holds the flushed tail".to_string(),
+                );
             } else {
                 // Latch spill failures: a failed creation is never retried per
                 // chunk, and a failed evicted-prefix write (disk full, the file
                 // vanishing) marks the spill file incomplete so the result
                 // builders stop advertising it as the full output.
-                if self.spill.is_none() && !self.spill_failed {
+                if self.spill.is_none() && self.spill_failed.is_none() {
                     match SpillHandle::create() {
-                        Some(spill) => self.spill = Some(spill),
-                        None => self.spill_failed = true,
+                        Ok(spill) => self.spill = Some(spill),
+                        Err(error) => self.latch_spill_failure(error),
                     }
                 }
                 if let Some(spill) = self.spill.as_mut() {
-                    if spill.file_mut().write_all(&self.tail[..excess]).is_err() {
-                        self.spill_failed = true;
+                    if let Err(error) = spill.file_mut().write_all(&self.tail[..excess]) {
+                        self.latch_spill_failure(format!(
+                            "could not append to the full-output file: {error}"
+                        ));
                     }
                 }
             }
@@ -357,27 +382,34 @@ impl ShellCapture {
     /// failure here) yields `None` — an incomplete file must not be
     /// advertised as the full output.
     pub fn spill_if_needed(&mut self, full_text: &str) -> Option<String> {
-        if self.spill_failed {
+        if self.spill_failed.is_some() {
             return None;
         }
         if let Some(path) = &self.advertised_path {
             return Some(path.clone());
         }
         if self.spill.is_none() {
-            let Some(mut spill) = SpillHandle::create() else {
-                self.spill_failed = true;
-                return None;
+            let mut spill = match SpillHandle::create() {
+                Ok(spill) => spill,
+                Err(error) => {
+                    self.latch_spill_failure(error);
+                    return None;
+                }
             };
-            if spill.file_mut().write_all(full_text.as_bytes()).is_err() {
-                self.spill_failed = true;
+            if let Err(error) = spill.file_mut().write_all(full_text.as_bytes()) {
+                self.latch_spill_failure(format!(
+                    "could not write the full output to the temp file: {error}"
+                ));
                 return None;
             }
             self.spill = Some(spill);
             self.tail_flushed = true;
         } else if !self.tail_flushed {
             if let Some(spill) = self.spill.as_mut() {
-                if spill.file_mut().write_all(&self.tail).is_err() {
-                    self.spill_failed = true;
+                if let Err(error) = spill.file_mut().write_all(&self.tail) {
+                    self.latch_spill_failure(format!(
+                        "could not write the full output to the temp file: {error}"
+                    ));
                     return None;
                 }
             }
@@ -407,7 +439,7 @@ impl ShellCapture {
     /// The spill file's path, once the rolling buffer evicted a prefix AND
     /// no spill failure was latched (a failed spill must not be advertised).
     pub fn spill_path(&self) -> Option<String> {
-        if self.spill_failed {
+        if self.spill_failed.is_some() {
             return None;
         }
         match (&self.spill, &self.advertised_path) {
@@ -464,6 +496,9 @@ impl ShellCapture {
             details.insert("truncation".to_owned(), view.to_details_json());
             if let Some(path) = self.spill_path() {
                 details.insert("fullOutputPath".to_owned(), serde_json::json!(path));
+            }
+            if let Some(error) = self.spill_failed_error() {
+                details.insert("fullOutputError".to_owned(), serde_json::json!(error));
             }
         }
         let details = if details.is_empty() {
@@ -628,14 +663,30 @@ pub fn resolve_command_timeout(
 /// setting that fired (and how to turn it off), so the error is honest about
 /// where the deadline came from; an explicit per-call `timeout` keeps
 /// upstream's exact wording.
-pub fn format_command_timed_out(timeout_secs: Option<f64>, timeout_from_setting: bool) -> String {
+///
+/// `shell_exit` is `Some((exit code, seconds))` for the case upstream reports
+/// on top of that line (bash.ts:424-429): the shell itself exited before the
+/// deadline, and only its background processes — which inherited the
+/// stdout/stderr write ends — kept the call alive until the timeout. Both
+/// facts matter, so neither is dropped (upstream `ShellTimeoutError.shellExit`).
+pub fn format_command_timed_out(
+    timeout_secs: Option<f64>,
+    timeout_from_setting: bool,
+    shell_exit: Option<(i64, f64)>,
+) -> String {
     let seconds = timeout_secs.unwrap_or(0.0);
-    if timeout_from_setting {
+    let status = if timeout_from_setting {
         format!(
             "Command timed out after {seconds} seconds (default command timeout from {COMMAND_TIMEOUT_SETTING}; pass a larger per-call `timeout`, raise that setting, or set it to 0 to disable the default)"
         )
     } else {
         format!("Command timed out after {seconds} seconds")
+    };
+    match shell_exit {
+        None => status,
+        Some((code, after)) => format!(
+            "{status}. The shell exited with code {code} after {after} seconds, but background processes it started kept writing output until the timeout."
+        ),
     }
 }
 
@@ -684,14 +735,39 @@ impl Default for BashTool {
     }
 }
 
+/// Environment variable carrying the command on the [`ShellCommandTransport::Env`]
+/// transport (upstream `SHELL_COMMAND_ENV_VAR`, `utils/shell.ts:13-14`).
+pub const PI_BASH_COMMAND: &str = "PI_BASH_COMMAND";
+
+/// The `-c` payload of a Windows Git Bash spawn: read the command from
+/// [`PI_BASH_COMMAND`], fail loudly when it is absent, drop it from the
+/// environment (children must not inherit it), then `eval` it
+/// (upstream `WINDOWS_ENV_COMMAND_RUNNER`, `utils/shell.ts:39`).
+const WINDOWS_ENV_COMMAND_RUNNER: &str =
+    ": \"${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}\"; \
+     eval -- \"unset PI_BASH_COMMAND; $PI_BASH_COMMAND\"";
+
+/// How the command reaches a shell (upstream `ShellConfig.commandTransport`,
+/// `utils/shell.ts:6-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellCommandTransport {
+    /// Appended as the next argument after `args` (`bash -c <command>`) — every
+    /// shell except the Windows ones below.
+    Argv,
+    /// Written to the child's stdin (`bash -s`) — the legacy WSL launcher.
+    Stdin,
+    /// Passed in [`PI_BASH_COMMAND`] with a `-c` runner that evals it. Used for
+    /// Git Bash on Windows, where a long command appended to argv can exceed
+    /// the Win32 command-line limit.
+    Env,
+}
+
 /// The effective shell configuration (upstream `ShellConfig`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellConfig {
     program: String,
     args: Vec<&'static str>,
-    /// Legacy WSL bash (`C:\Windows\...\bash.exe`) transports the command on
-    /// stdin instead of `-c` (upstream `getBashShellConfig`).
-    stdin_transport: bool,
+    command_transport: ShellCommandTransport,
 }
 
 impl ShellConfig {
@@ -703,7 +779,7 @@ impl ShellConfig {
         crate::shell_embed::embedded_shell_program().map(|program| Self {
             program,
             args: vec!["__brush", "-c"],
-            stdin_transport: false,
+            command_transport: ShellCommandTransport::Argv,
         })
     }
 
@@ -718,20 +794,35 @@ impl ShellConfig {
         &self.args
     }
 
+    /// How the command reaches the shell.
+    pub fn command_transport(&self) -> ShellCommandTransport {
+        self.command_transport
+    }
+
     /// Whether the command must be written to the child's stdin rather than
     /// appended to `args` (upstream `commandTransport === "stdin"`).
     pub fn stdin_transport(&self) -> bool {
-        self.stdin_transport
+        matches!(self.command_transport, ShellCommandTransport::Stdin)
+    }
+
+    /// Whether the command travels in [`PI_BASH_COMMAND`]
+    /// (upstream `commandTransport === "env"`).
+    pub fn env_transport(&self) -> bool {
+        matches!(self.command_transport, ShellCommandTransport::Env)
     }
 
     /// A shell config for a KNOWN program and fixed args (the `cmd /C` /
     /// `sh -c` fallback in [`crate::ai::providers::config_value`], which must
     /// mirror `execSync`'s default shell without re-running discovery).
-    pub fn explicit(program: &str, args: Vec<&'static str>, stdin_transport: bool) -> Self {
+    pub fn explicit(
+        program: &str,
+        args: Vec<&'static str>,
+        command_transport: ShellCommandTransport,
+    ) -> Self {
         Self {
             program: program.to_string(),
             args,
-            stdin_transport,
+            command_transport,
         }
     }
 
@@ -774,11 +865,18 @@ impl ShellConfig {
         if let Some(agent_dir) = agent_dir {
             spawn.env("PIR_AGENT_DIR", agent_dir);
         }
-        if self.stdin_transport {
-            spawn.stdin(std::process::Stdio::piped());
-        } else {
-            spawn.arg(command);
-            spawn.stdin(std::process::Stdio::null());
+        match self.command_transport {
+            ShellCommandTransport::Stdin => {
+                spawn.stdin(std::process::Stdio::piped());
+            }
+            ShellCommandTransport::Env => {
+                spawn.env(PI_BASH_COMMAND, command);
+                spawn.stdin(std::process::Stdio::null());
+            }
+            ShellCommandTransport::Argv => {
+                spawn.arg(command);
+                spawn.stdin(std::process::Stdio::null());
+            }
         }
         spawn.stdout(std::process::Stdio::piped());
         spawn.stderr(std::process::Stdio::null());
@@ -810,20 +908,54 @@ fn is_legacy_wsl_bash_path(path: &str) -> bool {
     rest == "system32\\bash.exe" || rest == "sysnative\\bash.exe"
 }
 
-/// Upstream `getBashShellConfig`: legacy WSL bash takes `-s` and the command
-/// on stdin; every other shell takes `-c` with the command appended.
-fn bash_shell_config(shell: &str) -> ShellConfig {
+/// Upstream `isWindowsBashPath` (`utils/shell.ts:51-55`): a Windows `bash.exe`
+/// / `bash` that is not the Microsoft Store `WindowsApps` alias.
+///
+/// The launcher is deliberately included: it forwards to the real MSYS bash,
+/// and [`shell_spawn_target`] re-points the spawn at that child anyway.
+///
+/// `#[doc(hidden)] pub`: asserted directly by
+/// `tests/suites/coding_agent_units.rs` (the repo keeps tests out of `src/`).
+#[doc(hidden)]
+pub fn is_windows_bash_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\").to_lowercase();
+    let normalized = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let mut segments: Vec<&str> = normalized.split('\\').collect();
+    let Some(name) = segments.pop() else {
+        return false;
+    };
+    if name != "bash.exe" && name != "bash" {
+        return false;
+    }
+    !segments.contains(&"windowsapps")
+}
+
+/// Upstream `getBashShellConfig` (`utils/shell.ts:41-47`): legacy WSL bash
+/// takes `-s` with the command on stdin; Git Bash on Windows takes a `-c`
+/// runner and the command in [`PI_BASH_COMMAND`]; every other shell takes `-c`
+/// with the command appended.
+///
+/// `#[doc(hidden)] pub`: asserted directly by
+/// `tests/suites/coding_agent_units.rs` (the repo keeps tests out of `src/`).
+#[doc(hidden)]
+pub fn bash_shell_config(shell: &str) -> ShellConfig {
     if is_legacy_wsl_bash_path(shell) {
         ShellConfig {
             program: shell.to_string(),
             args: vec!["-s"],
-            stdin_transport: true,
+            command_transport: ShellCommandTransport::Stdin,
+        }
+    } else if cfg!(windows) && is_windows_bash_path(shell) {
+        ShellConfig {
+            program: shell.to_string(),
+            args: vec!["-c", WINDOWS_ENV_COMMAND_RUNNER],
+            command_transport: ShellCommandTransport::Env,
         }
     } else {
         ShellConfig {
             program: shell.to_string(),
             args: vec!["-c"],
-            stdin_transport: false,
+            command_transport: ShellCommandTransport::Argv,
         }
     }
 }
@@ -964,7 +1096,7 @@ pub fn resolve_shell_config(shell_path: Option<&std::path::Path>) -> Result<Shel
     Ok(ShellConfig {
         program: "sh".to_string(),
         args: vec!["-c"],
-        stdin_transport: false,
+        command_transport: ShellCommandTransport::Argv,
     })
 }
 
@@ -1449,20 +1581,28 @@ kill -9 $pids 2>/dev/null || exit 5
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000);
-    if shell.stdin_transport() {
-        // Legacy WSL bash reads the script on stdin (`-s`).
-        use std::io::Write;
-        command.stdin(std::process::Stdio::piped());
-        let Ok(mut child) = command.spawn() else {
-            return;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(script.as_bytes());
+    match shell.command_transport() {
+        ShellCommandTransport::Stdin => {
+            // Legacy WSL bash reads the script on stdin (`-s`).
+            use std::io::Write;
+            command.stdin(std::process::Stdio::piped());
+            let Ok(mut child) = command.spawn() else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(script.as_bytes());
+            }
+            let _ = child.wait();
         }
-        let _ = child.wait();
-        return;
+        ShellCommandTransport::Env => {
+            // Windows Git Bash: the sweep script travels in the environment,
+            // like every other command on this transport.
+            let _ = command.env(PI_BASH_COMMAND, &script).status();
+        }
+        ShellCommandTransport::Argv => {
+            let _ = command.arg(&script).status();
+        }
     }
-    let _ = command.arg(&script).status();
 }
 
 /// The program a long-lived shell process must be spawned with, plus the
@@ -1660,6 +1800,16 @@ pub(super) struct ShellExit {
     pub(super) status: std::io::Result<std::process::ExitStatus>,
     pub(super) aborted: bool,
     pub(super) timed_out: bool,
+    /// Whether the shell's own `wait` resolved BEFORE the deadline fired.
+    /// Upstream captures the same fact as `shellExitedAfterMs` on the child's
+    /// `exit` event (bash.ts:152-155) and reports it only then: a timeout that
+    /// killed a still-running shell must not claim the shell exited early.
+    pub(super) exited_before_deadline: bool,
+    /// How long the shell itself ran, captured the moment its `wait` resolved.
+    /// Upstream records this on `exit` (`shellExitedAfterMs`), so a timeout
+    /// can report a shell that finished before the deadline whose background
+    /// processes kept the pipes open (bash.ts:152-155, :191-195).
+    pub(super) shell_ran_for: std::time::Duration,
 }
 
 impl ShellExit {
@@ -1670,12 +1820,32 @@ impl ShellExit {
         if self.aborted || self.timed_out {
             return None;
         }
+        self.resolved_exit_code()
+    }
+
+    /// The shell's own exit code regardless of timeout/abort — what upstream's
+    /// timeout path reports through `ShellTimeoutError.shellExit`, using the
+    /// same 128+signal fallback and `1` for "nothing at all".
+    pub(super) fn resolved_exit_code(&self) -> Option<i64> {
         let status = self.status.as_ref().ok();
         let mut code = status.and_then(|status| status.code()).map(i64::from);
         if code.is_none() {
             code = map_signal_exit_code(status);
         }
         code
+    }
+
+    /// `Some((code, seconds))` only for a timeout whose shell had already
+    /// exited — the status line reports it as upstream does
+    /// (`ShellTimeoutError.shellExit`, bash.ts:103-111).
+    pub(super) fn timeout_shell_exit(&self) -> Option<(i64, f64)> {
+        if !self.timed_out || !self.exited_before_deadline {
+            return None;
+        }
+        let code = self.resolved_exit_code()?;
+        // Upstream `Math.round(ms / 100) / 10`: whole tenths of a second.
+        let tenths = (self.shell_ran_for.as_millis() as f64) / 100.0;
+        Some((code, tenths.round() / 10.0))
     }
 }
 
@@ -1707,6 +1877,10 @@ pub(super) async fn drive_shell_to_exit(
         .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
     let mut timed_out = false;
     let mut aborted = false;
+    // Upstream `shellExitedAfterMs` (bash.ts:152-155): the moment the shell
+    // itself resolved, needed by the timeout line when background processes —
+    // not the shell — are what kept the call alive.
+    let mut shell_ran_for: Option<std::time::Duration> = None;
     // Live partial-result streaming (upstream `emitOutputUpdate` with
     // BASH_UPDATE_THROTTLE_MS).
     let mut last_update_total = 0usize;
@@ -1750,6 +1924,7 @@ pub(super) async fn drive_shell_to_exit(
             tokio::select! {
                 biased;
                 result = &mut wait => {
+                    shell_ran_for = Some(started_at.elapsed());
                     status = Some(result);
                     break;
                 }
@@ -1809,6 +1984,12 @@ pub(super) async fn drive_shell_to_exit(
     // the pending `read` drops the pipes, closing the read ends) and proceed
     // with whatever was captured. The absolute cap bounds the re-arming window:
     // a descendant that keeps writing cannot extend the drain past it.
+    //
+    // The deadline keeps running through this drain — that is the one case
+    // upstream reports on TOP of the plain timeout line (bash.ts:424-429): the
+    // shell exited before the deadline and only the descendant's writes kept
+    // the call alive, so firing here must set `timed_out` (not just stop
+    // draining) or the run would report the shell's exit code as success.
     let exit_at = std::time::Instant::now();
     loop {
         if out_task.is_finished() && err_task.is_finished() {
@@ -1819,6 +2000,11 @@ pub(super) async fn drive_shell_to_exit(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_chunk_at();
         let now = std::time::Instant::now();
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            timed_out = true;
+            tree_kill.terminate();
+            break;
+        }
         if now.duration_since(exit_at) >= EXIT_STDIO_ABSOLUTE_CAP
             || now.duration_since(exit_at.max(last_data)) >= EXIT_STDIO_GRACE
         {
@@ -1853,6 +2039,11 @@ pub(super) async fn drive_shell_to_exit(
         status,
         aborted,
         timed_out,
+        // `shell_ran_for` is only set by the `wait` arm above, i.e. when the
+        // shell's own exit won the race against the deadline (upstream's
+        // `exit` event before the timeout handle fires).
+        exited_before_deadline: shell_ran_for.is_some(),
+        shell_ran_for: shell_ran_for.unwrap_or_else(|| started_at.elapsed()),
     }
 }
 
@@ -2060,6 +2251,10 @@ pub fn shell_output_schema() -> serde_json::Value {
             "output": { "type": "string", "description": "Combined stdout and stderr, possibly truncated" },
             "truncated": { "type": "boolean" },
             "full_output_path": { "type": "string", "description": "Full output, when truncated" },
+            "full_output_error": {
+                "type": "string",
+                "description": "Why the full-output file could not be written, when truncation lost output"
+            },
             "exit_code": { "type": "number" },
             "wall_time_seconds": { "type": "number" }
         },
@@ -2315,16 +2510,27 @@ impl AgentTool for BashTool {
                 spawn_path.as_deref(),
                 PathDialect::Posix,
             );
-            if shell.stdin_transport() {
+            match shell.command_transport() {
                 // Legacy WSL bash: the command arrives on stdin.
-                spawn.stdin(std::process::Stdio::piped());
-            } else {
-                spawn.arg(&command);
-                // Upstream `stdio: [commandFromStdin ? "pipe" : "ignore", ...]`
-                // (bash.ts:116): never inherit the host's stdin — a host whose
-                // stdin is a held-open pipe (RPC mode) makes Git Bash block at
-                // startup until that pipe closes.
-                spawn.stdin(std::process::Stdio::null());
+                ShellCommandTransport::Stdin => {
+                    spawn.stdin(std::process::Stdio::piped());
+                }
+                // Git Bash on Windows: the command rides `PI_BASH_COMMAND` and
+                // the `-c` runner evals it (upstream `utils/shell.ts:41-47`).
+                // No argv append, so a long command cannot overflow the Win32
+                // command line.
+                ShellCommandTransport::Env => {
+                    spawn.env(PI_BASH_COMMAND, &command);
+                    spawn.stdin(std::process::Stdio::null());
+                }
+                ShellCommandTransport::Argv => {
+                    spawn.arg(&command);
+                    // Upstream `stdio: [commandFromStdin ? "pipe" : "ignore",
+                    // ...]` (bash.ts:116): never inherit the host's stdin — a
+                    // host whose stdin is a held-open pipe (RPC mode) makes
+                    // Git Bash block at startup until that pipe closes.
+                    spawn.stdin(std::process::Stdio::null());
+                }
             }
             let mut child = match spawn.spawn() {
                 Ok(child) => child,
@@ -2337,7 +2543,7 @@ impl AgentTool for BashTool {
             // explicit kill below (caller cancellation, panic, an early
             // return).
             let mut tree_kill = TreeKillGuard::arm(&child);
-            if shell.stdin_transport() {
+            if shell.command_transport() == ShellCommandTransport::Stdin {
                 if let Some(mut stdin) = child.stdin.take() {
                     use tokio::io::AsyncWriteExt;
                     // The command IS the stdin payload on this transport
@@ -2406,8 +2612,11 @@ impl AgentTool for BashTool {
                 exit.exit_code(),
                 exit.aborted,
                 exit.timed_out,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    shell_exit: exit.timeout_shell_exit(),
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                },
             )
         })
     }
@@ -2575,8 +2784,11 @@ async fn run_remote_bash(
             Some(executed.exit_code),
             false,
             false,
-            timeout_secs,
-            timeout_from_setting,
+            ShellTimeoutReport {
+                secs: timeout_secs,
+                from_setting: timeout_from_setting,
+                ..ShellTimeoutReport::default()
+            },
         ),
         Err(error) => match error.code {
             crate::env_client::ExecutionErrorCode::Aborted => finalize_shell_result(
@@ -2585,8 +2797,11 @@ async fn run_remote_bash(
                 None,
                 true,
                 false,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             ),
             crate::env_client::ExecutionErrorCode::Timeout => finalize_shell_result(
                 &mut guard,
@@ -2594,8 +2809,11 @@ async fn run_remote_bash(
                 None,
                 false,
                 true,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             ),
             _ => ToolResult::error(format!("Command failed: {}", error.message)),
         },
@@ -2717,8 +2935,11 @@ pub async fn run_with_operations(run: BashRun<'_>) -> ToolResult {
             exit_code,
             false,
             false,
-            timeout_secs,
-            timeout_from_setting,
+            ShellTimeoutReport {
+                secs: timeout_secs,
+                from_setting: timeout_from_setting,
+                ..ShellTimeoutReport::default()
+            },
         ),
         Err(message) if message == "aborted" => finalize_shell_result(
             &mut guard,
@@ -2726,8 +2947,11 @@ pub async fn run_with_operations(run: BashRun<'_>) -> ToolResult {
             None,
             true,
             false,
-            timeout_secs,
-            timeout_from_setting,
+            ShellTimeoutReport {
+                secs: timeout_secs,
+                from_setting: timeout_from_setting,
+                ..ShellTimeoutReport::default()
+            },
         ),
         Err(message) if message.starts_with("timeout:") => {
             let reported = message
@@ -2740,8 +2964,11 @@ pub async fn run_with_operations(run: BashRun<'_>) -> ToolResult {
                 None,
                 false,
                 true,
-                reported,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: reported,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             )
         }
         Err(message) => ToolResult::error(message),
@@ -2765,6 +2992,22 @@ fn map_signal_exit_code(_status: Option<&std::process::ExitStatus>) -> Option<i6
     None
 }
 
+/// The timeout fields of a finished shell run: the deadline the call ran
+/// under (with its provenance) and the shell's own exit after a timeout
+/// (upstream `ShellTimeoutError`'s `shellExit` detail). Grouped because the
+/// per-call and pooled paths pass them through unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ShellTimeoutReport {
+    /// `(exitCode, afterSeconds)` when the shell exited before the deadline
+    /// but background processes kept writing until the timeout.
+    pub shell_exit: Option<(i64, f64)>,
+    /// The deadline in seconds (`None` = no deadline configured).
+    pub secs: Option<f64>,
+    /// Whether the deadline came from the `timeout` setting rather than the
+    /// call's own argument.
+    pub from_setting: bool,
+}
+
 /// Build the final [`ToolResult`] for a finished shell run — shared by the
 /// per-call spawn path and the pooled path so both produce byte-identical
 /// `content` / `details` / `structuredContent` (upstream bash.ts
@@ -2775,8 +3018,7 @@ fn finalize_shell_result(
     exit_code: Option<i64>,
     aborted: bool,
     timed_out: bool,
-    timeout_secs: Option<f64>,
-    timeout_from_setting: bool,
+    timeout: ShellTimeoutReport,
 ) -> ToolResult {
     let (max_lines, max_bytes) = tool_output_limits();
     finalize_shell_result_with_limits(
@@ -2785,34 +3027,44 @@ fn finalize_shell_result(
         exit_code,
         aborted,
         timed_out,
-        timeout_secs,
-        timeout_from_setting,
-        max_lines,
-        max_bytes,
+        timeout,
+        ShellDisplayLimits {
+            max_lines,
+            max_bytes,
+        },
     )
+}
+
+/// Display limits for one shell result: the bash tool reads them from its
+/// settings-driven knobs, PowerShell passes its own fixed defaults.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ShellDisplayLimits {
+    pub max_lines: usize,
+    pub max_bytes: usize,
 }
 
 /// [`finalize_shell_result`] with explicit display limits: the PowerShell tool
 /// shares this builder with its own fixed `DEFAULT_MAX_LINES`/`DEFAULT_MAX_BYTES`
 /// (it does not read the bash tool's settings-driven limits).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_shell_result_with_limits(
     capture: &mut ShellCapture,
     started_at: std::time::Instant,
     exit_code: Option<i64>,
     aborted: bool,
     timed_out: bool,
-    timeout_secs: Option<f64>,
-    timeout_from_setting: bool,
-    max_lines: usize,
-    max_bytes: usize,
+    timeout: ShellTimeoutReport,
+    limits: ShellDisplayLimits,
 ) -> ToolResult {
     let content = capture.tail_string();
     // 状态条附在输出之后（上游 appendStatus 语义）。
     let status_line = if aborted {
         Some("Command aborted".to_owned())
     } else if timed_out {
-        Some(format_command_timed_out(timeout_secs, timeout_from_setting))
+        Some(format_command_timed_out(
+            timeout.secs,
+            timeout.from_setting,
+            timeout.shell_exit,
+        ))
     } else {
         match exit_code {
             None => Some("Command terminated without an exit code".to_owned()),
@@ -2865,6 +3117,9 @@ pub(super) fn finalize_shell_result_with_limits(
                     if let Some(path) = capture.spill_path() {
                         structured["full_output_path"] = serde_json::json!(path);
                     }
+                    if let Some(error) = capture.spill_failed_error() {
+                        structured["full_output_error"] = serde_json::json!(error);
+                    }
                 }
                 Some(structured)
             }
@@ -2891,18 +3146,30 @@ pub(super) fn finalize_shell_result_with_limits(
 
     // 截断（tail）+ 全量落盘 footer + details；totalLines/totalBytes 用增量
     // 维护的全量计数覆盖窗口统计（上游 OutputAccumulator.snapshot）。
-    let truncation = capture.with_full_totals(truncate_tail(&text, max_lines, max_bytes));
+    let truncation =
+        capture.with_full_totals(truncate_tail(&text, limits.max_lines, limits.max_bytes));
     if truncation.truncated {
         // The advertised full-output file must be the complete stream
         // (upstream temp-file semantics), not just the dropped prefix.
         let full_path = capture.spill_if_needed(&text);
-        // Upstream `BashToolDetails` = {truncation, fullOutputPath}.
+        // Upstream `BashToolDetails` = {truncation, fullOutputPath,
+        // fullOutputError}: the reason is set only when the output was
+        // truncated AND the spill file could not be written
+        // (`core/bash-executor.ts:143-158`).
         let mut details = serde_json::Map::new();
         details.insert("truncation".to_owned(), truncation.to_details_json());
         if let Some(path) = &full_path {
             details.insert("fullOutputPath".to_owned(), serde_json::json!(path));
         }
-        let rendered = format_shell_output(&truncation, full_path.as_deref(), empty_text);
+        if let Some(error) = capture.spill_failed_error() {
+            details.insert("fullOutputError".to_owned(), serde_json::json!(error));
+        }
+        let rendered = format_shell_output(
+            &truncation,
+            full_path.as_deref(),
+            capture.spill_failed_error(),
+            empty_text,
+        );
         return match status_line {
             None => {
                 let mut result = ToolResult::ok(rendered);
@@ -2970,8 +3237,11 @@ fn pooled_tool_result(
                 Some(rc),
                 false,
                 false,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             ))
         }
         super::shell_pool::ProtocolOutcome::TimedOut { capture } => {
@@ -2984,8 +3254,11 @@ fn pooled_tool_result(
                 None,
                 false,
                 true,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             ))
         }
         super::shell_pool::ProtocolOutcome::Aborted { capture } => {
@@ -2998,8 +3271,11 @@ fn pooled_tool_result(
                 None,
                 true,
                 false,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             ))
         }
         // The script was written before the protocol was lost: the command
@@ -3015,8 +3291,11 @@ fn pooled_tool_result(
                 None,
                 false,
                 false,
-                timeout_secs,
-                timeout_from_setting,
+                ShellTimeoutReport {
+                    secs: timeout_secs,
+                    from_setting: timeout_from_setting,
+                    ..ShellTimeoutReport::default()
+                },
             ))
         }
         super::shell_pool::ProtocolOutcome::Lost => None,

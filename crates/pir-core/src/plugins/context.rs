@@ -55,7 +55,7 @@ use std::sync::Arc;
 pub use super::services::{PluginServiceError, ServiceResult};
 
 use super::services::{
-    CancellationHandle, CompletionService, EventService, FlagService, MessageService,
+    CancellationHandle, CompletionService, EventService, FlagService, MessageService, ModeService,
     PluginServices, ProviderService, RendererService, SessionService, StatusService, ToolService,
     UiService,
 };
@@ -162,6 +162,7 @@ pub struct PluginContext {
     pub events: Option<Arc<dyn EventService>>,
     pub status: Option<Arc<dyn StatusService>>,
     pub flags: Option<Arc<dyn FlagService>>,
+    pub modes: Option<Arc<dyn ModeService>>,
     identity: Arc<PluginIdentity>,
     epoch: u64,
     epoch_cell: Arc<AtomicU64>,
@@ -253,6 +254,16 @@ impl PluginContext {
     /// The flag service, when bound.
     pub fn flags(&self) -> Option<&dyn FlagService> {
         self.flags.as_deref()
+    }
+
+    /// The read-only mode registry, when the host bound one.
+    pub fn modes(&self) -> Option<&dyn ModeService> {
+        self.modes.as_deref()
+    }
+
+    /// The mode registry as an `Arc`, for callers that must move it.
+    pub fn modes_arc(&self) -> Option<Arc<dyn ModeService>> {
+        self.modes.clone()
     }
 
     /// Arc accessors for callers that must move the service into a
@@ -388,6 +399,14 @@ impl PluginContext {
             .ok_or_else(|| PluginServiceError::unavailable("flags"))
     }
 
+    /// The mode registry, after verifying the context is not stale.
+    pub fn require_modes(&self) -> ServiceResult<&dyn ModeService> {
+        self.check_active()?;
+        self.modes
+            .as_deref()
+            .ok_or_else(|| PluginServiceError::unavailable("modes"))
+    }
+
     /// Cancellation handle, after verifying the context is not stale.
     pub fn require_signal(&self) -> ServiceResult<CancellationHandle> {
         Ok(self.require_session()?.signal())
@@ -425,6 +444,13 @@ impl PluginContext {
         self
     }
 
+    /// Attach the host's merged mode registry. Host-internal: the registry is
+    /// derived from the plugin list, so only the host knows the whole of it.
+    pub fn with_mode_service(mut self, modes: Arc<dyn ModeService>) -> Self {
+        self.modes = Some(modes);
+        self
+    }
+
     // -- introspection / perf seam -----------------------------------------
 
     /// How many services are bound. `#[doc(hidden)]` test/diagnostic seam.
@@ -441,6 +467,7 @@ impl PluginContext {
             self.events.is_some(),
             self.status.is_some(),
             self.flags.is_some(),
+            self.modes.is_some(),
         ]
         .into_iter()
         .filter(|bound| *bound)
@@ -480,6 +507,7 @@ impl From<PluginServices> for PluginContext {
             events: services.events,
             status: services.status,
             flags: services.flags,
+            modes: services.modes,
             identity: Arc::new(services.identity),
             epoch,
             epoch_cell: services.epoch_cell,

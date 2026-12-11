@@ -765,6 +765,11 @@ pub struct StoredBashExecutionMessage {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
+    /// Why the full-output file could not be written, when the output was
+    /// truncated and the spill failed (upstream
+    /// `BashExecutionMessage.fullOutputError`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_output_error: Option<String>,
     pub timestamp: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_from_context: Option<bool>,
@@ -781,6 +786,7 @@ impl StoredBashExecutionMessage {
             self.cancelled,
             self.truncated,
             self.full_output_path.as_deref(),
+            self.full_output_error.as_deref(),
         )
     }
 
@@ -799,6 +805,7 @@ pub fn bash_execution_to_text(
     cancelled: bool,
     truncated: bool,
     full_output_path: Option<&str>,
+    full_output_error: Option<&str>,
 ) -> String {
     let mut text = format!("Ran `{command}`\n");
     if output.is_empty() {
@@ -812,8 +819,16 @@ pub fn bash_execution_to_text(
         text.push_str(&format!("\n\nCommand exited with code {code}"));
     }
     if truncated {
+        // Upstream `bashTruncationNote` (core/messages.ts:103-108): where the
+        // full output is, else why it could not be saved, else a bare note.
         if let Some(path) = full_output_path {
             text.push_str(&format!("\n\n[Output truncated. Full output: {path}]"));
+        } else if let Some(error) = full_output_error {
+            text.push_str(&format!(
+                "\n\n[Output truncated. Could not save the full output: {error}]"
+            ));
+        } else {
+            text.push_str("\n\n[Output truncated]");
         }
     }
     text

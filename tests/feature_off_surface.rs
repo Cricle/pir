@@ -18,8 +18,11 @@
 //!   `grep-find`, and every core tool whose per-tool leaf (`tool-read`,
 //!   `tool-bash`, …) is off reports that leaf (the slim replacement for the
 //!   old `g_tools`-based matrix row, which cannot compile without
-//!   `tui`/`extensions`). The `cli,tool-read` profile also pins the other
-//!   direction: an enabled leaf is never diagnosed.
+//!   `tui`/`extensions`). Those runs use `pir rpc` (clean exit on closed
+//!   stdin): these profiles do not build the embedded catalog, so print would
+//!   stop at model resolution before the loadout under test. The
+//!   `cli,tool-read` profile also pins the other direction: an enabled leaf is
+//!   never diagnosed.
 //!
 //! Everything runs in a temp `PIR_AGENT_DIR` / session dir / cwd with offline
 //! mode on, so the host's `~/.pi` state is never read or written.
@@ -264,32 +267,30 @@ fn env_daemon_serve_starts_and_ends_cleanly() {
 // `extensions`).
 // ---------------------------------------------------------------------------
 
-/// A print run whose selection/loadout is reached, but whose wire adapter is
-/// compiled out in every profile that lacks `grep-find` (`cli`, `cli,mcp`,
-/// `cli,provider-openai`, `cli,tui,provider-openai`). The built-in catalog
-/// model plus an inline `--api-key` avoids `models.json`: a custom provider
-/// would fail construction inside `load_pi_environment` before the loadout,
-/// and an anthropic model has no adapter in any of those profiles, so the
-/// process stops without a network request.
+/// A `pir rpc` run whose tool selection is resolved (and therefore diagnosed)
+/// without constructing a provider. The RPC loop closes cleanly when
+/// `Command::output()` closes stdin, so no model, catalog or wire adapter is
+/// needed.
+///
+/// This is why the diagnostics are exercised through the RPC host: the
+/// embedded provider catalog rides the `catalog` feature, which the `cli`
+/// profiles do not build, so a print run there fails at model resolution
+/// before the loadout — the surface under test. (A custom `models.json`
+/// provider does not help: provider construction also precedes the loadout.)
 #[cfg(not(feature = "grep-find"))]
 fn run_with_compiled_out_tool(agent: &TempDir, cwd: &TempDir, tool: &str) -> Output {
-    pir(&agent.0, &cwd.0)
-        .args([
+    run(
+        agent,
+        cwd,
+        &[
+            "rpc",
             "--tools",
             tool,
-            "--print",
-            "hi",
             "--only-builtin",
-            "--provider",
-            "anthropic",
-            "--model",
-            "claude-sonnet-4-5",
-            "--api-key",
-            "test-key",
+            "--no-mcp",
             "--offline",
-        ])
-        .output()
-        .expect("pir binary should start")
+        ],
+    )
 }
 
 /// An explicit `--tools grep` in a build without `grep-find` must name the
@@ -311,8 +312,7 @@ fn explicit_compiled_out_tool_names_are_diagnosed() {
 
 /// An explicit `--tools <core-name>` in a build whose per-tool leaf is off
 /// must name that leaf, not the aggregate `tools` feature. The test runs in
-/// the no-`grep-find` profile shapes, where the helper above (which expects
-/// the provider adapter to be compiled out) is available.
+/// the no-`grep-find` profile shapes, where the helper above is available.
 #[cfg(all(
     not(feature = "grep-find"),
     any(
@@ -370,8 +370,8 @@ fn explicit_core_tools_name_their_leaf_feature() {
 }
 
 /// The partial-build counterpart: an enabled leaf is available, so `--tools
-/// read` in `cli,tool-read` reaches the wire-adapter construction with no
-/// tool diagnostic at all.
+/// read` in `cli,tool-read` resolves without a tool diagnostic — the rpc host
+/// then exits cleanly on closed stdin.
 #[cfg(all(
     feature = "tool-read",
     not(feature = "grep-find"),
@@ -384,8 +384,8 @@ fn enabled_leaf_is_not_diagnosed() {
     let output = run_with_compiled_out_tool(&agent, &cwd, "read");
     let stderr = text(&output.stderr);
     assert!(
-        stderr.contains("compiled without the `provider-anthropic` feature"),
-        "the run must reach provider construction after the loadout; stderr:\n{stderr}"
+        output.status.success(),
+        "rpc must exit cleanly on closed stdin; stderr:\n{stderr}"
     );
     assert!(
         !stderr.contains("pir: tool `read`"),
@@ -403,8 +403,8 @@ fn unknown_explicit_tool_names_stay_silent() {
     let output = run_with_compiled_out_tool(&agent, &cwd, "definitely-not-a-tool");
     let stderr = text(&output.stderr);
     assert!(
-        stderr.contains("compiled without the `provider-anthropic` feature"),
-        "the run must reach provider construction after the loadout; stderr:\n{stderr}"
+        output.status.success(),
+        "rpc must exit cleanly on closed stdin; stderr:\n{stderr}"
     );
     assert!(
         !stderr.contains("pir: tool "),

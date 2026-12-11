@@ -88,7 +88,7 @@ version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
 dependencies = [
- "gimli",
+ "gimli 0.34.0",
 ]
 
 [[package]]
@@ -1599,6 +1599,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "cocoa"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1987,6 +1996,140 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "cranelift-bforest"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e15d04a0ce86cb36ead88ad68cf693ffd6cda47052b9e0ac114bc47fd9cd23c4"
+dependencies = [
+ "cranelift-entity",
+]
+
+[[package]]
+name = "cranelift-bitset"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c6e3969a7ce267259ce244b7867c5d3bc9e65b0a87e81039588dfdeaede9f34"
+dependencies = [
+ "serde",
+ "serde_derive",
+]
+
+[[package]]
+name = "cranelift-codegen"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c22032c4cb42558371cf516bb47f26cdad1819d3475c133e93c49f50ebf304e"
+dependencies = [
+ "bumpalo",
+ "cranelift-bforest",
+ "cranelift-bitset",
+ "cranelift-codegen-meta",
+ "cranelift-codegen-shared",
+ "cranelift-control",
+ "cranelift-entity",
+ "cranelift-isle",
+ "gimli 0.31.1",
+ "hashbrown 0.14.5",
+ "log",
+ "regalloc2",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_derive",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-codegen-meta"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c904bc71c61b27fc57827f4a1379f29de64fe95653b620a3db77d59655eee0b8"
+dependencies = [
+ "cranelift-codegen-shared",
+]
+
+[[package]]
+name = "cranelift-codegen-shared"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40180f5497572f644ce88c255480981ae2ec1d7bb4d8e0c0136a13b87a2f2ceb"
+
+[[package]]
+name = "cranelift-control"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26d132c6d0bd8a489563472afc171759da0707804a65ece7ceb15a8c6d7dd5ef"
+dependencies = [
+ "arbitrary",
+]
+
+[[package]]
+name = "cranelift-entity"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b2d0d9618275474fbf679dd018ac6e009acbd6ae6850f6a67be33fb3b00b323"
+dependencies = [
+ "cranelift-bitset",
+ "serde",
+ "serde_derive",
+]
+
+[[package]]
+name = "cranelift-frontend"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fac41e16729107393174b0c9e3730fb072866100e1e64e80a1a963b2e484d57"
+dependencies = [
+ "cranelift-codegen",
+ "log",
+ "smallvec",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-isle"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ca20d576e5070044d0a72a9effc2deacf4d6aa650403189d8ea50126483944d"
+
+[[package]]
+name = "cranelift-module"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d55612bebcf16ff7306c8a6f5bdb6d45662b8aa1ee058ecce8807ad87db719b"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+]
+
+[[package]]
+name = "cranelift-native"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8dee82f3f1f2c4cba9177f1cc5e350fe98764379bcd29340caa7b01f85076c7"
+dependencies = [
+ "cranelift-codegen",
+ "libc",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-object"
+version = "0.116.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aad5a6d3e379493c3f8b35dc61c93d0bf5f27003bbe20614e0200b0ec372ef52"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-control",
+ "cranelift-module",
+ "log",
+ "object 0.36.7",
+ "target-lexicon",
 ]
 
 [[package]]
@@ -2638,6 +2781,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
 name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3034,6 +3189,12 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
+name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
@@ -3368,6 +3529,17 @@ checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
 dependencies = [
  "color_quant",
  "weezl",
+]
+
+[[package]]
+name = "gimli"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
+dependencies = [
+ "fallible-iterator",
+ "indexmap",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -4144,13 +4316,22 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "foldhash 0.1.5",
+]
+
+[[package]]
+name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash",
+ "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -4161,7 +4342,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash",
+ "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -6486,6 +6667,18 @@ dependencies = [
 
 [[package]]
 name = "object"
+version = "0.36.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+dependencies = [
+ "crc32fast",
+ "hashbrown 0.15.5",
+ "indexmap",
+ "memchr",
+]
+
+[[package]]
+name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
@@ -7103,32 +7296,33 @@ dependencies = [
 
 [[package]]
 name = "pir-ai-types"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "futures-util",
+ "http",
  "pir-telemetry",
  "regex",
- "reqwest",
  "serde",
  "serde_json",
  "strum 0.27.2",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "pir-builtin-codemode"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
 ]
 
 [[package]]
 name = "pir-builtin-context-mode"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "serde_json",
@@ -7136,30 +7330,31 @@ dependencies = [
 
 [[package]]
 name = "pir-builtin-mcp"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
 ]
 
 [[package]]
 name = "pir-builtin-memory"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
 ]
 
 [[package]]
 name = "pir-builtin-mode"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "serde",
  "serde_json",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
 name = "pir-builtin-phone"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "serde",
@@ -7168,7 +7363,7 @@ dependencies = [
 
 [[package]]
 name = "pir-builtin-subagent"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "serde_json",
@@ -7177,7 +7372,7 @@ dependencies = [
 
 [[package]]
 name = "pir-builtin-todo"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "serde",
@@ -7186,7 +7381,7 @@ dependencies = [
 
 [[package]]
 name = "pir-builtin-tool-repair"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "regex",
@@ -7196,7 +7391,7 @@ dependencies = [
 
 [[package]]
 name = "pir-builtin-tool-search"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-plugin-api",
  "serde_json",
@@ -7206,7 +7401,7 @@ dependencies = [
 
 [[package]]
 name = "pir-builtins"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-builtin-codemode",
  "pir-builtin-context-mode",
@@ -7223,7 +7418,7 @@ dependencies = [
 
 [[package]]
 name = "pir-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -7267,10 +7462,11 @@ dependencies = [
  "pir-plugin-api",
  "pir-protocol",
  "pir-telemetry",
+ "quickjs-jit",
+ "quickjs-jit-runtime",
  "regex",
  "reqwest",
  "rmcp",
- "rquickjs",
  "rsa 0.9.10",
  "rusqlite",
  "scrypt",
@@ -7282,7 +7478,6 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.10.9",
  "similar",
- "strum 0.27.2",
  "swc_common",
  "swc_ecma_ast",
  "swc_ecma_codegen",
@@ -7303,7 +7498,7 @@ dependencies = [
 
 [[package]]
 name = "pir-durable"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "futures-util",
  "memchr",
@@ -7322,7 +7517,7 @@ dependencies = [
 
 [[package]]
 name = "pir-native-shell"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -7339,7 +7534,7 @@ dependencies = [
 
 [[package]]
 name = "pir-phone-server"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -7366,7 +7561,7 @@ dependencies = [
 
 [[package]]
 name = "pir-plugin-api"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -7374,7 +7569,7 @@ dependencies = [
 
 [[package]]
 name = "pir-protocol"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ciborium",
  "serde",
@@ -7384,39 +7579,28 @@ dependencies = [
 
 [[package]]
 name = "pir-sdk"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
- "arboard",
  "base64 0.23.1",
  "brotli 8.0.4",
- "brush-builtins",
- "brush-core",
- "ciborium",
  "clap",
- "cm-memory",
  "criterion",
  "crossterm",
  "crossterm_winapi",
  "derive_more",
  "dhat",
- "encoding_rs",
  "flate2",
  "futures-util",
- "getrandom 0.3.4",
  "globset",
- "grep-regex",
- "grep-searcher",
  "hmac 0.12.1",
  "ignore",
  "image",
  "insta",
  "libc",
- "md-5 0.10.6",
  "memchr",
  "memmap2",
- "mermaid-text",
  "mimalloc",
  "notify",
  "pbkdf2 0.12.2",
@@ -7425,10 +7609,10 @@ dependencies = [
  "pir-telemetry",
  "pir-tui",
  "proptest",
+ "quickjs-jit",
  "regex",
  "reqwest",
  "rmcp",
- "rquickjs",
  "rsa 0.9.10",
  "rusqlite",
  "scrypt",
@@ -7438,14 +7622,6 @@ dependencies = [
  "serde_yaml",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "similar",
- "strum 0.27.2",
- "swc_common",
- "swc_ecma_ast",
- "swc_ecma_codegen",
- "swc_ecma_parser",
- "swc_ecma_transforms_base",
- "swc_ecma_transforms_typescript",
  "textwrap",
  "tokio",
  "tokio-tungstenite 0.24.0",
@@ -7460,7 +7636,7 @@ dependencies = [
 
 [[package]]
 name = "pir-site"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -7478,7 +7654,7 @@ dependencies = [
 
 [[package]]
 name = "pir-telemetry"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "pir-telemetry",
  "serde_json",
@@ -7487,7 +7663,7 @@ dependencies = [
 
 [[package]]
 name = "pir-tui"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7506,7 +7682,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "similar",
  "textwrap",
  "tokio",
  "tracing",
@@ -7681,6 +7856,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
 ]
 
 [[package]]
@@ -7920,14 +8107,13 @@ dependencies = [
 [[package]]
 name = "quickjs-jit-core"
 version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3dbd3a4da98e06d0bbc0f65a4719155b7923461194c3b26860b87e1568aff09"
 dependencies = [
  "async-lock",
  "half",
  "hashbrown 0.17.1",
  "quickjs-jit-sys",
  "relative-path",
+ "tokio",
 ]
 
 [[package]]
@@ -7943,6 +8129,28 @@ dependencies = [
  "quickjs-jit-core",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "quickjs-jit-runtime"
+version = "0.14.2"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-native",
+ "cranelift-object",
+ "gimli 0.31.1",
+ "libc",
+ "postcard",
+ "quickjs-jit-core",
+ "quickjs-jit-sys",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "target-lexicon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8292,6 +8500,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "regalloc2"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc06e6b318142614e4a48bc725abbf08ff166694835c43c9dae5a9009704639a"
+dependencies = [
+ "allocator-api2",
+ "bumpalo",
+ "hashbrown 0.15.5",
+ "log",
+ "rustc-hash 2.1.3",
+ "serde",
+ "smallvec",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8487,36 +8710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rquickjs"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
-dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
-dependencies = [
- "async-lock",
- "hashbrown 0.17.1",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8606,7 +8799,7 @@ checksum = "e806c2a9701cbd6043992cd935c30cb1fdb128fa15e7b506f3b46f97045737c0"
 dependencies = [
  "arc-swap",
  "base62",
- "foldhash",
+ "foldhash 0.2.0",
  "globwalk",
  "itertools 0.11.0",
  "normpath",
@@ -9320,6 +9513,9 @@ name = "smallvec"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "smol"
@@ -9979,6 +10175,12 @@ name = "target-features"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
+
+[[package]]
+name = "target-lexicon"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tauri-winrt-notification"

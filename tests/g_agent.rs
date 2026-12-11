@@ -102,6 +102,8 @@ mod plugins_w11;
 mod print_callability_w13;
 #[path = "suites/print_mode.rs"]
 mod print_mode;
+#[path = "suites/queued_image_normalize.rs"]
+mod queued_image_normalize;
 #[path = "suites/reload_native_w14.rs"]
 mod reload_native_w14;
 #[path = "suites/resume_system_prompt_once.rs"]

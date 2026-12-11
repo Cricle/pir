@@ -182,6 +182,10 @@ pub struct DialogOverlay {
     /// applied to an already-visible dialog — upstream dialogs have no
     /// global timeout; only the runtime wait is bounded.
     queued_deadline: Option<Instant>,
+    /// The program-status kind this dialog reports as `blocked` (upstream
+    /// `ExtensionUIDialogOptions.blockedKind`): `"permission"` for a confirm,
+    /// `"question"` for select/input/editor unless the caller overrode it.
+    pub blocked_kind: crate::program_status::ProgramStatusKind,
     /// Internal (built-in) dialog: NOT an extension `ctx.ui.*` request — its
     /// reply routes to an in-process waiter (the `/login` API-key dialog, the
     /// interactive code-paste prompt, the `/tree` summarize prompt) instead of
@@ -209,6 +213,16 @@ impl DialogOverlay {
     pub fn from_request(id: u64, kind: &str, options: &JsonValue) -> DialogOverlay {
         let body = Self::parse_body(kind, options);
         let mut overlay = Self::new(id, body);
+        // Upstream `dialogBlockedStatus(opts?.blockedKind ?? default, title)`:
+        // a confirm defaults to `permission`, every other typed dialog to
+        // `question` (interactive-mode.ts:3010-3060).
+        overlay.blocked_kind = match options.get("blockedKind").and_then(JsonValue::as_str) {
+            Some("permission") => crate::program_status::ProgramStatusKind::Permission,
+            Some("auth") => crate::program_status::ProgramStatusKind::Auth,
+            Some("question") => crate::program_status::ProgramStatusKind::Question,
+            _ if kind == "confirm" => crate::program_status::ProgramStatusKind::Permission,
+            _ => crate::program_status::ProgramStatusKind::Question,
+        };
         let now = Instant::now();
         overlay.deadline = options
             .get("timeout")
@@ -351,6 +365,9 @@ impl DialogOverlay {
             confirm_yes,
             deadline: None,
             queued_deadline: None,
+            // `from_request` refines it from `blockedKind` / the dialog kind;
+            // an internally opened dialog keeps the neutral default.
+            blocked_kind: crate::program_status::ProgramStatusKind::Question,
             internal: false,
             content_revision: 0,
             render_memo: Mutex::new(DialogRenderMemo::default()),

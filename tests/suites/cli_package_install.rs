@@ -1169,3 +1169,56 @@ fn npm_install_root_resolves_symlinks() {
         let _ = std::fs::remove_dir_all(&target);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave B #4: the `pir update` summary reports what actually happened
+// ---------------------------------------------------------------------------
+
+/// Upstream `package-manager-cli.ts:1148-1168` reports four distinct states and
+/// only claims "up to date" when the run CHECKED and found nothing. The old
+/// generic `Updated packages` line claimed success even on an offline early
+/// return, which is the defect this pins.
+#[test]
+fn update_summary_reports_the_four_upstream_states() {
+    use pir::coding_agent::package_manager::{update_summary_lines, UpdatedPackage};
+
+    let moved = [
+        UpdatedPackage::for_tests("https://x/npm:a@1.0.0 -> 2.0.0"),
+        UpdatedPackage::for_tests("https://x/git:main@abc -> def"),
+    ];
+    assert_eq!(
+        update_summary_lines(&moved, None),
+        vec![
+            "Updated 2 packages:".to_string(),
+            "  https://x/npm:a@1.0.0 -> 2.0.0".to_string(),
+            "  https://x/git:main@abc -> def".to_string(),
+        ]
+    );
+    assert_eq!(
+        update_summary_lines(&moved[..1], None),
+        vec![
+            "Updated 1 package:".to_string(),
+            "  https://x/npm:a@1.0.0 -> 2.0.0".to_string(),
+        ],
+        "the singular form is the count, not a fixed word"
+    );
+
+    // Nothing moved after a real check.
+    assert_eq!(
+        update_summary_lines(&[], None),
+        vec!["Packages are already up to date".to_string()]
+    );
+    assert_eq!(
+        update_summary_lines(&[], Some("https://x/npm:a")),
+        vec!["https://x/npm:a is already up to date".to_string()],
+        "a single-source update names the source"
+    );
+
+    // Credentials never reach the summary (pir's redaction masks the secret
+    // rather than dropping the user, the shape `redact_url_credentials`
+    // documents).
+    assert_eq!(
+        update_summary_lines(&[], Some("https://user:secret@github.com/o/r")),
+        vec!["https://***@github.com/o/r is already up to date".to_string()]
+    );
+}

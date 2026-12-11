@@ -5,13 +5,17 @@
 //! `ProviderStreamHooks` owns the request/response hooks). The built-in
 //! `reqwest` implementation, the retry loop and the streaming body plumbing
 //! stay in `pir-core`'s `ai::transport`, which re-exports these items.
+//!
+//! The request method and header types come from `http`, the crate `reqwest`
+//! re-exports them from — so this seam does not make every embedder of the
+//! value types link hyper and a TLS stack just to name a verb and a header map.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::Stream;
-use reqwest::header::HeaderMap;
-use reqwest::Method;
+use http::header::HeaderMap;
+use http::Method;
 
 use crate::error::{AiError, AiResult};
 use crate::stream::ProviderStreamHooks;
@@ -117,9 +121,14 @@ pub trait HttpTransport: Send + Sync + 'static {
     fn execute(&self, request: HttpRequest) -> BoxFuture<'_, AiResult<HttpResponse>>;
 }
 
-/// Notify the per-request observer, when installed, that the final
-/// non-retried response was received. Awaited so handlers complete before the
-/// body stream flows.
+/// Notify the per-request observer, when installed, that
+/// an HTTP response was received.
+///
+/// Fires once per response that carries a status — including 4xx/5xx and every
+/// retried attempt (upstream `retryProviderRequest` calls `onErrorResponse` per
+/// failed attempt before deciding to retry, provider-retry.ts:126-133). A
+/// pre-body network failure has no status and never fires. Awaited so handlers
+/// complete before the body stream flows.
 pub async fn apply_after_provider_response(
     status: u16,
     headers: &BTreeMap<String, String>,

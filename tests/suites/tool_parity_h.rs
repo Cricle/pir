@@ -753,6 +753,7 @@ fn bash_context_in(
     let mut context = ToolContext::new(root);
     if let Some((session_id, session_file)) = session {
         context.session_env = Some(Arc::new(ToolSessionEnv {
+            session: None,
             performance: pir::config::settings::PerformanceSettings::default(),
             live_model: None,
             live_thinking: None,

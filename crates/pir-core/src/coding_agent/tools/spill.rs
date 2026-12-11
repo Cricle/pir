@@ -165,6 +165,14 @@ impl SpillFile {
 /// responsible for handing its path out, or for deleting the file when it
 /// never gets advertised.
 pub fn create_spill_file() -> Option<SpillFile> {
+    create_spill_file_at(SPILL_MAX_FILE_BYTES).ok()
+}
+
+/// [`create_spill_file`] keeping the failure REASON: the bash tool reports it
+/// as `fullOutputError` when the output was truncated but the full-output file
+/// could not be written (upstream `BashResult.fullOutputError`,
+/// `core/bash-executor.ts:143-158`).
+pub fn try_create_spill_file() -> Result<SpillFile, String> {
     create_spill_file_at(SPILL_MAX_FILE_BYTES)
 }
 
@@ -173,7 +181,7 @@ pub fn create_spill_file() -> Option<SpillFile> {
 /// tiny file instead of writing 64 MiB.
 #[doc(hidden)]
 pub fn create_spill_file_with_limit(limit: u64) -> Option<SpillFile> {
-    create_spill_file_at(limit)
+    create_spill_file_at(limit).ok()
 }
 
 /// The one creation path: the process temp directory for the name, `limit` for
@@ -186,7 +194,7 @@ pub fn create_spill_file_with_limit(limit: u64) -> Option<SpillFile> {
 /// suite, and a thread-local one is not carried into the context where the bash
 /// tool creates the file. That suite now runs where it owns the process; see
 /// `tests/bash_eviction_utf8.rs`.
-fn create_spill_file_at(limit: u64) -> Option<SpillFile> {
+fn create_spill_file_at(limit: u64) -> Result<SpillFile, String> {
     sweep_spills();
     let path = std::env::temp_dir().join(format!(
         "{SPILL_PREFIX}{}-{}-{}",
@@ -194,23 +202,31 @@ fn create_spill_file_at(limit: u64) -> Option<SpillFile> {
         SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed),
         uuid::Uuid::new_v4().simple()
     ));
-    let file = platform::create_restricted(&path)?;
+    let file = platform::create_restricted(&path).ok_or_else(|| {
+        format!(
+            "could not create the full-output file at {}",
+            path.display()
+        )
+    })?;
     // Pin the original inode until its registration is swept. Without an open
     // handle, a Unix filesystem may immediately reuse `(dev, ino)` after
     // delete-and-recreate and make the replacement inherit this registration.
     let pin = match file.try_clone() {
         Ok(pin) => pin,
-        Err(_) => {
+        Err(error) => {
             drop(file);
             let _ = std::fs::remove_file(&path);
-            return None;
+            return Err(format!(
+                "could not open the full-output file at {}: {error}",
+                path.display()
+            ));
         }
     };
     // Capture the identity from the handle that just created the file, not
     // from the path: a handle is immune to a path swap by construction, so
     // this is the identity of the file the registration is meant to describe.
     register_created_spill(&path, crate::file_identity::identity_of(&file), pin);
-    Some(SpillFile {
+    Ok(SpillFile {
         file,
         path,
         written: 0,

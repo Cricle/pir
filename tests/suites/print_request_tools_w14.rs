@@ -604,8 +604,15 @@ fn assert_plugin_tools_declared(names: &[String]) {
     assert_declares(names, "todo");
     #[cfg(feature = "subagent")]
     assert_declares(names, "subagent");
-    #[cfg(feature = "mode")]
-    assert_declares(names, "submit_plan");
+    // `submit_plan` is the plan-mode exit and `builtin:plan` registers it, but a
+    // print run starts in the baseline mode, where the mode contract hides the
+    // declaration (the tool stays registered; the hard gate refuses a guessed
+    // call). Asserting it here would pin the 881 B of dead schema that
+    // `apply_mode_tool_contract` exists to remove.
+    assert!(
+        !names.iter().any(|name| name == "submit_plan"),
+        "a normal-mode print run must not declare the plan-mode-only `submit_plan`: {names:?}"
+    );
     // The default-off builtins must NOT be on the default wire surface.
     for absent in [
         "ctx_execute",

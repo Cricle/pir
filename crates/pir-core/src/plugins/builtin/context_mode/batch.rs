@@ -248,7 +248,11 @@ async fn run_command(
 ) -> Result<(String, String, Option<i32>), String> {
     let mut process = tokio::process::Command::new(shell.program());
     process.args(shell.args());
-    if shell.stdin_transport() {
+    if shell.env_transport() {
+        // Windows Git Bash: the command travels in `PI_BASH_COMMAND`.
+        process.env(crate::coding_agent::tools::PI_BASH_COMMAND, command);
+        process.stdin(std::process::Stdio::null());
+    } else if shell.stdin_transport() {
         process.stdin(std::process::Stdio::piped());
     } else {
         process.arg(command);

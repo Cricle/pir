@@ -89,8 +89,21 @@ step "manifest / release metadata"
 cargo metadata --no-deps --format-version 1 >/dev/null 2>&1 ||
   fail "cargo metadata failed: Cargo.toml does not parse"
 
-pkg_version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
-[ -n "$pkg_version" ] || fail "could not read [package] version from Cargo.toml"
+# The single source of truth is `[workspace.package] version`; every member
+# inherits it with `version.workspace = true`, and the root package does too, so
+# there is no `[package] version = "..."` line to scrape any more. Parse the
+# section explicitly: a plain "first version = line" scan would silently pick up
+# whatever table happens to sit above it.
+pkg_version="$(
+  awk '
+    /^\[/ { in_section = ($0 ~ /^\[workspace\.package\]/) }
+    in_section && /^version[[:space:]]*=/ {
+      v = $0; sub(/^version[[:space:]]*=[[:space:]]*"/, "", v); sub(/".*/, "", v)
+      print v; exit
+    }
+  ' Cargo.toml
+)"
+[ -n "$pkg_version" ] || fail "could not read [workspace.package] version from Cargo.toml"
 # The *package* name (pir-sdk), not the lib/bin name (pir). The first bare
 # `name = "..."` in the manifest is [package].name; [[lib]]/[[bin]] names come
 # later.
@@ -137,6 +150,26 @@ case "$changelog_top" in
   "") warn "CHANGELOG.md has no '## ' section" ;;
   *) warn "CHANGELOG.md top section is '$changelog_top': add an '## Unreleased' entry (or the current version) before releasing" ;;
 esac
+
+# Every *other* spelling of the version is anchored in scripts/bump_version.py:
+# the `[workspace.dependencies]` aliases (which cargo cannot inherit), the
+# CHANGELOG heading, the README status line / dependency snippet, and
+# `.migration-info`'s `pir_version`. Checking them here means a half-finished
+# bump fails the gate instead of publishing an unresolvable crate graph.
+if command -v python3 >/dev/null 2>&1; then
+  py=python3
+elif command -v python >/dev/null 2>&1; then
+  py=python
+else
+  py=""
+fi
+if [ -n "$py" ]; then
+  "$py" -I scripts/bump_version.py "$pkg_version" --check >/dev/null 2>&1 &&
+    echo "version consistency: workspace aliases / CHANGELOG / README / .migration-info agree" ||
+    fail "version spellings disagree with [workspace.package] $pkg_version (run: python -I scripts/bump_version.py $pkg_version)"
+else
+  warn "no python on PATH: skipped the workspace-alias/CHANGELOG/README version cross-check"
+fi
 
 # --- 2. formatting ----------------------------------------------------------
 step "cargo fmt --all -- --check"
@@ -200,7 +233,7 @@ fi
 
 # --- 6. full feature matrix (opt-in) ---------------------------------------
 if [ "$MATRIX" -eq 1 ]; then
-  step "scripts/feature_matrix.sh (125 cargo invocations)"
+  step "scripts/feature_matrix.sh (131 cargo invocations)"
   bash scripts/feature_matrix.sh || fail "feature matrix"
 else
   echo ""

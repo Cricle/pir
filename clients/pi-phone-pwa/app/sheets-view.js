@@ -33,6 +33,50 @@ function renderStatsSection() {
   `;
 }
 
+/**
+ * Inline session rename.
+ *
+ * The plugin has had `set_session_name` for as long as it has had `fork`, but
+ * the PWA never sent it: the name was display-only in three places, so the only
+ * way to rename a session was from the machine running it. This is the sender,
+ * kept inline in the details block rather than behind another page — the name
+ * is right there, and a rename is one field plus one button.
+ */
+function renderRenameRow(session) {
+  const current = String(session.sessionName || "").trim();
+
+  if (!state.renamingSession) {
+    return `
+      <div class="button-row compact">
+        <button class="secondary" data-sheet-action="rename-session">${current ? "Rename session" : "Name this session"}</button>
+      </div>
+    `;
+  }
+
+  // A snapshot can land while the field is open, and `renderSheet` rebuilds this
+  // markup from the string. Reading the live input first means an in-progress
+  // edit survives that rebuild instead of snapping back to the stored name.
+  const live = el.sheetContent?.querySelector("#session-name-input");
+  const typed = live instanceof HTMLInputElement ? live.value : null;
+  const draft = typed ?? state.sessionNameDraft ?? current;
+  return `
+    <div class="device-create">
+      <input
+        id="session-name-input"
+        type="text"
+        value="${escapeHtml(draft)}"
+        placeholder="Session name"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+      />
+      <button class="secondary" data-sheet-action="save-session-name">Save</button>
+      <button class="secondary" data-sheet-action="cancel-session-name">Cancel</button>
+    </div>
+    <div class="label">Renames the session for every client, and writes it into the session file.</div>
+  `;
+}
+
 function renderActionsSheet() {
   const session = state.snapshotState || {};
   const status = state.status || state.health || {};
@@ -81,6 +125,7 @@ function renderActionsSheet() {
           </div>
         `).join("")}
       </div>
+      ${renderRenameRow(session)}
     </section>
 
     <section class="sheet-section">
@@ -91,7 +136,6 @@ function renderActionsSheet() {
         <button class="secondary" data-sheet-action="new-parallel-session">New parallel session</button>
         <button class="secondary" data-sheet-action="compact"${streaming ? " disabled" : ""}>Compact session</button>
         <button class="secondary" data-sheet-action="tree">Session tree</button>
-        <button class="secondary" data-sheet-action="cd">Change directory</button>
       </div>
     </section>
 

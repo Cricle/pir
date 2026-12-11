@@ -315,6 +315,7 @@ async fn apply_new_session(
         session_dir,
         &SessionCommandAction::NewSession {
             parent_session: parent.map(str::to_owned),
+            setup: None,
             with_session: None,
         },
         None,

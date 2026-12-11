@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pi.dev/schemas/mcp.schema.json",
+  "$comment": "This file is generated from TypeScript source. Do not edit it manually; run npm run generate:schemas.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "mcpServers": {
+      "type": "object",
+      "patternProperties": {
+        "^[A-Za-z0-9_-]+$": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "stdio"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "One executable, not a shell command string; its arguments go in args. A leading ~/ names the home directory."
+                },
+                "args": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Arguments passed to command."
+                },
+                "env": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Added to the server's environment."
+                },
+                "cwd": {
+                  "type": "string",
+                  "description": "Relative paths resolve against the session working directory."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "What the server offers, in a sentence."
+                },
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Set to false to keep the entry without connecting.",
+                  "default": true
+                },
+                "timeout": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "description": "Per-request timeout in seconds. Progress notifications from the server reset it.",
+                  "default": 60
+                },
+                "protocol": {
+                  "anyOf": [
+                    {
+                      "const": "auto",
+                      "description": "initialize, and the stateless revision only for servers that reject it (default)."
+                    },
+                    {
+                      "const": "2026-07-28",
+                      "description": "Only the stateless revision, also for servers that speak both."
+                    }
+                  ],
+                  "description": "MCP protocol revision to use.",
+                  "default": "auto"
+                },
+                "exposure": {
+                  "anyOf": [
+                    {
+                      "const": "codemode",
+                      "description": "Callable from codemode scripts, but not declared to the model (default)."
+                    },
+                    {
+                      "const": "deferred",
+                      "description": "Not declared to the model until tool_search loads it; then called directly."
+                    },
+                    {
+                      "const": "direct",
+                      "description": "Declared to the model like a built-in tool."
+                    },
+                    {
+                      "const": "hidden",
+                      "description": "Registered but unreachable."
+                    },
+                    {
+                      "const": "codemode-deferred",
+                      "deprecated": true,
+                      "description": "Alias for \"codemode\"."
+                    }
+                  ]
+                },
+                "toolExposure": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "const": "codemode",
+                        "description": "Callable from codemode scripts, but not declared to the model (default)."
+                      },
+                      {
+                        "const": "deferred",
+                        "description": "Not declared to the model until tool_search loads it; then called directly."
+                      },
+                      {
+                        "const": "direct",
+                        "description": "Declared to the model like a built-in tool."
+                      },
+                      {
+                        "const": "hidden",
+                        "description": "Registered but unreachable."
+                      },
+                      {
+                        "const": "codemode-deferred",
+                        "deprecated": true,
+                        "description": "Alias for \"codemode\"."
+                      }
+                    ]
+                  },
+                  "description": "Exposure of single tools, overriding `exposure`."
+                }
+              },
+              "required": [
+                "command"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "anyOf": [
+                    {
+                      "const": "http"
+                    },
+                    {
+                      "const": "streamable-http"
+                    }
+                  ]
+                },
+                "url": {
+                  "type": "string",
+                  "pattern": "^https?://\\S",
+                  "description": "Streamable HTTP endpoint. The legacy SSE transport is not supported."
+                },
+                "headers": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Sent with every request."
+                },
+                "oauth": {
+                  "type": "object"
+                },
+                "auth": {
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "A provider name, as used with /login."
+                    }
+                  },
+                  "required": [
+                    "provider"
+                  ],
+                  "additionalProperties": false
+                },
+                "description": {
+                  "type": "string",
+                  "description": "What the server offers, in a sentence."
+                },
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Set to false to keep the entry without connecting.",
+                  "default": true
+                },
+                "timeout": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "description": "Per-request timeout in seconds. Progress notifications from the server reset it.",
+                  "default": 60
+                },
+                "protocol": {
+                  "anyOf": [
+                    {
+                      "const": "auto",
+                      "description": "initialize, and the stateless revision only for servers that reject it (default)."
+                    },
+                    {
+                      "const": "2026-07-28",
+                      "description": "Only the stateless revision, also for servers that speak both."
+                    }
+                  ],
+                  "description": "MCP protocol revision to use.",
+                  "default": "auto"
+                },
+                "exposure": {
+                  "anyOf": [
+                    {
+                      "const": "codemode",
+                      "description": "Callable from codemode scripts, but not declared to the model (default)."
+                    },
+                    {
+                      "const": "deferred",
+                      "description": "Not declared to the model until tool_search loads it; then called directly."
+                    },
+                    {
+                      "const": "direct",
+                      "description": "Declared to the model like a built-in tool."
+                    },
+                    {
+                      "const": "hidden",
+                      "description": "Registered but unreachable."
+                    },
+                    {
+                      "const": "codemode-deferred",
+                      "deprecated": true,
+                      "description": "Alias for \"codemode\"."
+                    }
+                  ]
+                },
+                "toolExposure": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "const": "codemode",
+                        "description": "Callable from codemode scripts, but not declared to the model (default)."
+                      },
+                      {
+                        "const": "deferred",
+                        "description": "Not declared to the model until tool_search loads it; then called directly."
+                      },
+                      {
+                        "const": "direct",
+                        "description": "Declared to the model like a built-in tool."
+                      },
+                      {
+                        "const": "hidden",
+                        "description": "Registered but unreachable."
+                      },
+                      {
+                        "const": "codemode-deferred",
+                        "deprecated": true,
+                        "description": "Alias for \"codemode\"."
+                      }
+                    ]
+                  },
+                  "description": "Exposure of single tools, overriding `exposure`."
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Overrides the user-level server's enabled state."
+                },
+                "exposure": {
+                  "anyOf": [
+                    {
+                      "const": "codemode",
+                      "description": "Callable from codemode scripts, but not declared to the model (default)."
+                    },
+                    {
+                      "const": "deferred",
+                      "description": "Not declared to the model until tool_search loads it; then called directly."
+                    },
+                    {
+                      "const": "direct",
+                      "description": "Declared to the model like a built-in tool."
+                    },
+                    {
+                      "const": "hidden",
+                      "description": "Registered but unreachable."
+                    },
+                    {
+                      "const": "codemode-deferred",
+                      "deprecated": true,
+                      "description": "Alias for \"codemode\"."
+                    }
+                  ]
+                },
+                "toolExposure": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "const": "codemode",
+                        "description": "Callable from codemode scripts, but not declared to the model (default)."
+                      },
+                      {
+                        "const": "deferred",
+                        "description": "Not declared to the model until tool_search loads it; then called directly."
+                      },
+                      {
+                        "const": "direct",
+                        "description": "Declared to the model like a built-in tool."
+                      },
+                      {
+                        "const": "hidden",
+                        "description": "Registered but unreachable."
+                      },
+                      {
+                        "const": "codemode-deferred",
+                        "deprecated": true,
+                        "description": "Alias for \"codemode\"."
+                      }
+                    ]
+                  },
+                  "description": "Exposure of single tools, overriding `exposure`."
+                }
+              },
+              "additionalProperties": false,
+              "description": "A project entry without command, url, or type: overrides only enabled, exposure, and toolExposure of the user-level server with the same name."
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "description": "Servers by name. Names may contain only letters, digits, _, and -."
+    },
+    "autoEnableCodemode": {
+      "type": "boolean",
+      "default": true,
+      "description": "Activate the codemode tool when a server with codemode exposure connects. A project value overrides the user-level one."
+    }
+  },
+  "additionalProperties": false,
+  "title": "Pi MCP Servers",
+  "description": "MCP server configuration for the pi coding agent (mcp.json)."
+}

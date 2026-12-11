@@ -36,11 +36,12 @@ pub(super) fn register_session_host_fns(
         });
     }
     {
-        // `pi.on` fail-closed validation: the prelude asks this before
-        // registering a handler. The known set is the SAME registry the hook
-        // coverage test guards (`WIRED_NATIVE_EVENTS` + native-only +
-        // synthetic + test-only), so a typo becomes a load-time TypeError
-        // instead of a handler that can never fire.
+        // `pi.on` event-name check: the prelude asks this before registering
+        // a handler and warns once when the name is outside the registry. The
+        // known set is the SAME registry the hook coverage test guards
+        // (`WIRED_NATIVE_EVENTS` + native-only + synthetic + test-only); the
+        // name is still registered so an extension built against a newer SDK
+        // loads (see `assertKnownEventName` in the prelude).
         sync_fn!("isKnownEvent", |event: String| -> bool {
             crate::plugins::coverage::is_known_event(&event)
         });
@@ -128,6 +129,17 @@ pub(super) fn register_session_host_fns(
         sync_fn!("appendEntryJson", move |json: String| -> () {
             if let Ok(payload) = serde_json::from_str::<JsonValue>(&json) {
                 lock_state(&st).push(Notification::AppendEntry { payload });
+            }
+        });
+    }
+    {
+        // `pi.appendUsage(record)` (upstream `ExtensionAPI.appendUsage`,
+        // extensions/types.ts:1807-1811): a `usage` session entry the session
+        // totals count but the LLM context never sees.
+        let st = state.clone();
+        sync_fn!("appendUsageJson", move |json: String| -> () {
+            if let Ok(payload) = serde_json::from_str::<JsonValue>(&json) {
+                lock_state(&st).push(Notification::AppendUsage { payload });
             }
         });
     }

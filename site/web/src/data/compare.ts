@@ -154,7 +154,7 @@ export const compareRows: CompareRow[] = [
 export interface Bar {
   label: Localized
   value: number
-  /** Pre-formatted for the axis label, e.g. 73.3 MiB. */
+  /** Pre-formatted for the axis label, e.g. 77.5 MiB. */
   display: string
   /** Highlight the bar the page is arguing for. */
   emphasis?: boolean
@@ -207,10 +207,11 @@ export const charts: Chart[] = [
       { label: { en: 'sdk only, no tool', zh: '仅 sdk，无工具' }, value: 8.67, display: '8.67 MiB', emphasis: true },
       { label: { en: 'sdk + session + skills + tool', zh: 'sdk + session + skills + 一个工具' }, value: 9.15, display: '9.15 MiB' },
       { label: { en: 'above + provider-openai', zh: '以上 + provider-openai' }, value: 10.11, display: '10.11 MiB' },
-      { label: { en: 'pir-minimal, zero features', zh: 'pir-minimal，零 feature' }, value: 13.7, display: '13.7 MiB' },
-      { label: { en: 'pir, full (default)', zh: 'pir，full（默认）' }, value: 73.3, display: '73.3 MiB' },
+      { label: { en: 'pir-minimal, zero features', zh: 'pir-minimal，零 feature' }, value: 12.74, display: '12.74 MiB' },
+      { label: { en: 'pir, full (default)', zh: 'pir，full（默认）' }, value: 77.48, display: '77.5 MiB' },
     ],
-    source: 'docs/sdk.md (opt-level "s", fat LTO, stripped) · docs/archive/0.3.4-plan.md §1.3',
+    source:
+      'first three: docs/sdk.md (opt-level "s", fat LTO, one CGU) · last two: default release (opt-level 3, thin LTO, stripped), measured 2026-12-11 by scripts/perf/site_facts.py',
     lowerIsBetter: true,
   },
   {
@@ -577,67 +578,90 @@ export const abRecent = {
 }
 
 /**
- * Process overhead, measured against upstream pi.
+ * Facts you can re-measure on the machine you are reading this on.
  *
- * This is deliberately not the task-cost matrix: on the 30-task coding A/B,
- * pir spent more tokens and wall time than pi. What is consistently cheaper is
- * the cost of getting a session ready and getting the first token out — spawn,
- * parse the transcript, build the request. Those are the numbers below, from
- * the 2026-11 endurance and streaming lanes; the scope note says so on the
- * page so the two results are never conflated.
+ * The previous version of this block compared session-reopen milliseconds
+ * against upstream pi. Those numbers came from a planning document rather than
+ * a measurement, and they had drifted badly: the page said 93 MB for a binary
+ * that had become 77.5 MiB, and 152 ms for a cold start that measures 10.6 ms.
+ * It also could not be reproduced by a reader, because the upstream npm tree is
+ * not vendored here.
+ *
+ * What replaced it is four numbers that `python -I scripts/perf/site_facts.py`
+ * prints from any checkout, plus the exact command and the measurement date on
+ * the page. A row that needs upstream would be unverifiable, so there is no
+ * upstream column — the honest comparison is the one a reader can run.
+ *
+ * The scope note keeps the one thing that is *not* in this block visible: on the
+ * 30-task coding A/B, pir spends more tokens and wall time than pi. That is on
+ * the Features page in full and is not contradicted by any number here.
  */
-export interface PerfRow {
-  size: Localized
-  pi: number
-  pir: number
+export interface PerfStat {
+  /** The measured value, already formatted (e.g. `77.5 MiB`). */
+  value: string
+  /** What it is, and how it is obtained. */
+  label: Localized
+  /** A single lowercase unit for the sparkline-free card layout. */
+  note: Localized
 }
 
 export const perfCompare = {
-  eyebrow: { en: 'Measured · process overhead', zh: '实测 · 进程开销' },
+  eyebrow: { en: 'Measured · re-run it yourself', zh: '实测 · 你可以自己复现' },
   title: {
-    en: 'The runtime is the difference you feel first.',
-    zh: '运行时是第一个能感觉到的差别。',
+    en: 'Four numbers, one command, no trust required.',
+    zh: '四个数字，一条命令，不需要相信我们。',
   },
   lead: {
-    en: 'Reopening a session — spawn to the first model request — on the same machine, against the same session files. Median of three runs.',
-    zh: '同一台机器、同一批会话文件，从启动进程到发出第一个模型请求的重开耗时。三次运行的中位数。',
+    en: 'Every value below is printed by a script in this repository, on the machine that built the binary. Copy the command and you get the same shape of answer — the date and the host are shown because they are the only things that legitimately differ.',
+    zh: '下面每个数值都由仓库里的脚本在本机打印出来。复制那条命令，你会得到同样形态的答案——页面标出日期与主机，因为那是唯一允许不同的东西。',
   },
-  piLabel: { en: 'pi / Node', zh: 'pi / Node' },
-  pirLabel: { en: 'pir / native', zh: 'pir / 原生' },
-  axis: { en: 'session size', zh: '会话大小' },
-  rows: [
-    { size: { en: '26 KB', zh: '26 KB' }, pi: 910, pir: 152 },
-    { size: { en: '118 KB', zh: '118 KB' }, pi: 910, pir: 152 },
-    { size: { en: '578 KB', zh: '578 KB' }, pi: 899, pir: 199 },
-    { size: { en: '2.31 MB', zh: '2.31 MB' }, pi: 925, pir: 345 },
-  ] satisfies PerfRow[],
-  stats: [
+  facts: [
     {
-      value: '2.7–6.0×',
+      value: '77.48 MiB',
       label: {
-        en: 'faster session reopen — 345 ms vs 925 ms at 2.31 MB',
-        zh: '会话重开更快——2.31 MB 时 345 ms 对 925 ms',
+        en: 'one release binary — no Node tree beside it, no runtime to install',
+        zh: '单个 release 二进制——旁边没有 Node 依赖树，也不需要安装运行时',
+      },
+      note: { en: 'stat() on target/release/pir', zh: 'target/release/pir 的 stat()' },
+    },
+    {
+      value: '~10 ms',
+      label: {
+        en: 'cold start: spawn, parse arguments, exit (`--version`), median of fresh processes; 9–11 ms across runs',
+        zh: '冷启动：启动进程、解析参数、退出（`--version`），多次全新进程的中位数；各次运行在 9–11 ms 之间',
+      },
+      note: {
+        en: 'per-process spawn, warmups discarded — a timing, so it moves a little',
+        zh: '每次全新进程，预热已丢弃——是计时，会在小范围内浮动',
       },
     },
     {
-      value: '≈ ½',
+      value: '436',
       label: {
-        en: 'peak RSS while open — 57–63 MB vs 121–140 MB',
-        zh: '打开时峰值 RSS——57–63 MB 对 121–140 MB',
+        en: 'packages in the default dependency closure — what an embedder inherits',
+        zh: '默认 feature 依赖闭包中的包数——嵌入方所继承的全部',
       },
+      note: { en: 'cargo tree -e normal', zh: 'cargo tree -e normal' },
     },
     {
-      value: '6–8×',
+      value: '149',
       label: {
-        en: 'lower first-token overhead — 110–210 ms vs 880–1320 ms',
-        zh: '更低的首字开销——110–210 ms 对 880–1320 ms',
+        en: 'packages for `--features sdk` alone, the embed-only surface',
+        zh: '仅 `--features sdk` 时的包数，纯嵌入面',
       },
+      note: { en: 'cargo tree -e normal --features sdk', zh: 'cargo tree -e normal --features sdk' },
     },
-  ],
+  ] satisfies PerfStat[],
+  reproduce: {
+    command: 'cargo build --release --bin pir && python -I scripts/perf/site_facts.py',
+    note: {
+      en: 'Measured 2026-12-11 on Windows 11 / AMD64, 16 cores. Re-running on your host will differ in the absolute values — that is expected; the ratios and the dependency counts will not.',
+      zh: '2026-12-11 在 Windows 11 / AMD64、16 核上测得。在你自己的机器上重跑，绝对值会不同——这是预期的；依赖计数不会变。',
+    },
+  },
   scope: {
-    en: 'Scope: process and streaming overhead, not model cost. On the 30-task coding matrix pir spent 23% more tokens and 20% more wall time than pi in total — that matrix is on Features in full. These numbers come from the 2026-11 endurance and streaming lanes.',
-    zh: '范围：进程与流式开销，不是模型成本。在 30 项编码任务矩阵里，pir 总计多用 23% 的 token、多花 20% 的墙钟时间——完整矩阵在 Features 页。上面的数字来自 2026-11 的耐久与流式实测。',
+    en: 'What this block is not: a task-cost comparison. On the 30-task coding matrix pir spent 23% more tokens and 20% more wall time than pi in total — that matrix is on Features in full, and no number above contradicts it. These four rows measure process overhead and dependency surface only.',
+    zh: '这个区块不做什么：任务成本对比。在 30 项编码任务矩阵里，pir 总计多用 23% 的 token、多花 20% 的墙钟时间——完整矩阵在 Features 页，上面没有任何数字与之矛盾。这四行只衡量进程开销与依赖面。',
   },
-  source: 'RESULTS.md · docs/archive/results-history-2026-11.md · lane-ab-endurance / lane-ab-streamux · 3-run median for reopen · 2026-11',
-  cta: { en: 'See task-cost measurements', zh: '查看任务成本实测' },
+  cta: { en: 'See the full task-cost matrix', zh: '查看完整任务成本矩阵' },
 }

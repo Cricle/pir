@@ -92,11 +92,6 @@ pub struct Settings {
     pub retry: Option<RetrySettings>,
     #[serde(rename = "hideThinkingBlock", skip_serializing_if = "Option::is_none")]
     pub hide_thinking_block: Option<bool>,
-    #[serde(
-        rename = "showCacheMissNotices",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub show_cache_miss_notices: Option<bool>,
     #[serde(rename = "externalEditor", skip_serializing_if = "Option::is_none")]
     pub external_editor: Option<String>,
     #[serde(rename = "shellPath", skip_serializing_if = "Option::is_none")]
@@ -198,6 +193,10 @@ pub struct Settings {
     pub markdown: Option<MarkdownSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<WarningSettings>,
+    /// Transcript notice toggles (upstream `notices`, v1.6.1). Replaces the
+    /// legacy top-level `showCacheMissNotices`, which migrates into all four.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notices: Option<NoticeSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codemode: Option<CodemodeSettings>,
     /// QuickJS resource limits of the extension runtime (pir-only;

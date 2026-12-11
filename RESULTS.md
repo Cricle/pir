@@ -8,6 +8,134 @@
   已被取代的 2026-11-16/17 旧 fixtures A/B，已移到
   [`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)。
 
+## 2026-12-11 隐藏测试质量 A/B（8 任务 × 2 臂，release）
+
+与上面所有「成本」矩阵不同的一个问题：**活到底过没过隐藏测试**。每个任务只给
+实现 prompt，判定脚本两臂都看不到；八套任务覆盖退避策略、argparse 语法、分词
+边界、日志查询、半开区间、LWW 合并、事务回滚、LRU 淘汰。
+
+仪器先自证：`--verify-fixtures` 跑完 **8/8 任务可用**——参考实现全部 100%
+（10/10、22/22、12/12、8/8、8/8、9/9、8/8、5/5），未改动的 fixture 全部低于
+100%。两臂各自拿隔离 agent dir 与仓库外工作目录。
+
+| 任务 | pir 得分 | pi 得分 | pir 墙钟/轮次/tokens | pi 墙钟/轮次/tokens |
+|---|---:|---:|---|---|
+| retry-policy | **10/10** | 10/10 | 48s / 10 / 90,198 | 29s / 5 / 22,555 |
+| argparse-spec | **17/22** | 10/22 | 184s / 41 / 711,318 | 80s / 22 / 239,578 |
+| textstats-split | 12/12 | 12/12 | 80s / 19 / 254,478 | 34s / 6 / 37,222 |
+| logq | 8/8 | 8/8 | 111s / 16 / 208,091 | 123s / 26 / 226,080 |
+| date-range | 8/8 | 8/8 | 18s / 8 / 66,156 | 31s / 7 / 36,389 |
+| crdt-lww | 9/9 | 9/9 | 139s / 12 / 154,540 | 88s / 9 / 62,373 |
+| txn-store | 7/8 | **8/8** | 366s / 34 / 723,396 | 432s / 80 / 3,131,251¹ |
+| blind-lru | 5/5 | 5/5 | 56s / 9 / 73,443 | 35s / 8 / 35,115 |
+| **合计** | **76/82 = 95.6%** | **70/82 = 93.2%**¹ | 中位 95s / 14 轮 / 181k | 中位 35s / 8 轮 / 37k |
+
+¹ `txn-store` 的 pi 腿 TTFT 14.6s（>10s 门槛）记为**非无卡顿**，其 8/8 与
+3.13M tokens 都不进入中位数；`pi` 的合计 70/82 含这条腿。
+
+**结论（方向与 11-17 成本矩阵相反，如实记录）：**
+
+- **准确率 pir 更高**：95.6% 对 93.2%（含全部 8 腿）；差异集中在
+  `argparse-spec`（17/22 对 10/22），其余 7 个任务两臂完全相同。
+  **注意**：`txn-store` 是 pir 唯一低于满分的（7/8），pi 在这条上满分。
+- **内存 pir 明显更低**：中位峰值 RSS **69 MB** 对 **148.3 MB**（pi 的
+  `txn-store` 腿飙到 295.6 MB）。这与「单二进制、进程里没有 V8」一致，
+  也是本轮最稳定的差异。
+- **速度与 token pi 明显更低**：中位墙钟 95s 对 35s，中位 tokens 181k 对
+  37k（约 4.9×）。pir 在 `argparse-spec`、`txn-store` 上轮次更多（41、34
+  对 22、80 里的后者更高但更慢）。
+- **启动 pir 快一个量级**：中位启动 52 ms 对 736 ms（pi 需起 Node）。
+  TTFT pir 1.24s 对 1.89s。这两个是**进程开销**，与 11-17 矩阵结论一致。
+- **TTFT(req) 列 pi 全空**：上游 CLI 不吐「从请求发出到首 token」的分段，
+  所以该列只有 pir 有值；这是可观测性差异，不是速度差异。
+
+**不能外推**：单模型/单网关/单机器，每任务 N=1；`argparse-spec` 的差距是单腿
+结果，需要重复才能说它是稳定优势。四类成本矩阵与这张质量表的**方向不同属于
+正常**——它们测的不是同一件事（成本 vs 正确率），两份数据都保留。
+
+> **这条表已经不成立为「双 CLI 能力对比」的证据。** 同一天用同一份 pi 二进制
+> （`cbbed84e…`、v0.73.1）在另一个网关上重跑，`argparse-spec` 的 pi 从 10/22 变成
+> 22/22，`txn-store` 的 pi token 从 3.13M 掉到 0.45M，代码一字未改。也就是说，
+> 上表里两臂之间 4~12 分的差距，**小于同一臂在两次运行之间的自身波动**。
+> 保留它是因为它确实是当天跑出来的原始记录；引用时必须带上这句话，不能把它当作
+> 「pir 比 pi 更准」的依据。要回答那个问题，只能同轮跑两臂并对 `pi` 臂归一化——
+> 见 `docs/field-verification.md` § token 花在哪，那里的做法与限制都写明了。
+
+原始数据：`ab-full/report.md`、`ab-full/summary.json`、各腿归档的
+`<task>-<cli>-r1/` 工作目录（均为工作材料，未入库）。
+
+## 2026-12-11 自审规则改动：受控对照（8 任务，同轮两臂）
+
+上一节暴露了一个问题：那条「收尾前重读规格、验证边界」的规则把四类边界
+（空输入/行尾换行/区间/错误退出）写死在 prompt 里，而这四类没有任何任务真正
+要求过。量出来的代价：`textstats-split` 的 19 轮里 10 轮是改后验证，占该任务
+66% token，而它的验收标准是结构性的（行数、导出名），`node --test` 已覆盖。
+
+改动只动措辞：把判定依据换成**任务自己声明的验收标准**（它点名的命令、引用的
+测试、规格列出的边界），并加一句「这些过了就停，不要超出任务要求的验证范围」。
+
+对照做法：把旧措辞重建为一个二进制，两臂在同一模型上背靠背，每任务 N=1，
+共 8 任务。
+
+| | 旧措辞 | 现措辞 |
+|---|---:|---:|
+| 隐藏检查通过 | 80/82 | **82/82** |
+| 最后一次编辑后的轮次（全任务） | 35 | **22** |
+| pir token 合计 | 1,101,486 | **938,339** |
+| `pir`/`pi` 比值，7 任务均值（按任务归一化） | 1.63× | **1.38×** |
+| `argparse-spec` token / 得分 | 248,019 / 20/22 | **156,823 / 22/22** |
+
+比值按任务对同一轮的 `pi` 臂归一化，因为 `pi` 臂自身总量在两次运行间会移动；
+`txn-store` 因 `pi` 腿在其中一轮塌掉（0.39×）而不计入均值。原始合计受同轮
+`pi` 基线漂移影响，不能单独引用。
+
+**一个任务反向移动，如实保留**：`textstats-split` 99,928 → 130,630（+27%）。
+旧措辞列的四类边界那个任务没提，模型跳过了；现措辞让它去验任务真正声明的
+约束，它就多花两轮数量行数和导出名。改善六个、恶化一个是取舍，不是净胜。
+
+**机制验证**：编辑后尾巴轮数 35 → 22（`logq` 11→4，`argparse-spec` 7→2）。
+同时 `argparse-spec` 从 20/22 升到 22/22，漏掉的两题正是 `.option` 拼写
+（短选项 `-c` 报成声明名 `count`）——不是靠「验得更多」发现，而是靠「验得对准
+规格」。这也反过来说明：**尾巴轮数不是质量指标**。
+
+原始数据：`ab-ctrl/`（旧措辞对照）、`ab-selfcheck/`（现措辞）。
+
+## 2026-12-11 真机实战战役（ConPTY，16 场景）
+
+用仓库自带 ConPTY harness 在伪终端里驱动真实 TUI，接真网关
+（`tinygate` / `deepseek-v4.1-flash`）。逐场景产出屏幕文本、会话 JSONL、
+磁盘产物；汇总见 [`docs/field-verification.md`](docs/field-verification.md)
+（中英双语）。
+
+| 波次 | 内容 | 结果 |
+|---|---|---|
+| A | hermetic mock，零 token UI 复核 | 6/6 |
+| B | 真网关冒烟（provider/foreman/plan） | 4/4 |
+| B2 | 真全流程（foreman 委派、对抗 plan） | 2/2 |
+| C1 | 真主线（读改测）+ 缓存探针 | 2/2 |
+| C2 | 真组合（plan 面板→审批→执行） | 1/1 |
+| C3 | 多 agent 探针（非门槛） | 1/1 |
+
+- **准确率以磁盘为准**：`r10` 的 `calc.py` 改成 `a + b` 且 unittest exit 0；
+  `r13` 的 `r13_combo.txt=COMBO_OK` 且 `phase=VERIFIED`；`r09` 的对抗 plan
+  只落 verification id、未伪造 VERIFIED。
+- **成本（只算真机计费）**：主会话 567,873 tokens、子 agent 5,362、合计
+  **573,235**；提示词缓存命中 **81.8%**（主 82.1%）。mock 波 38,316 tokens
+  不计费，已单列。
+- **缓存曲线（r14，同会话 25 轮）**：冷启动 0% → 第 2 轮单轮 **97.3%** →
+  会话末累计 **93.9%**。相关追问几乎免费。
+- **UI 逐帧**：plan band/panel、审批对话框、执行后 `PHASE: VERIFIED` 与
+  footer 实时 `CH92.2%`，均为真实渲染（详见 field-verification 页）。
+- **模型侧发现**：自由文本「并行委派两个 worker」跑了 3 次，模型一次用
+  `bash` 绕过、两次声称无 `subagent` 工具；同一 binary 上 `s52` 的工具清单含
+  `subagent`、`r04` 在 foreman 下真实委派。属模型选择问题，非产品缺陷；正式
+  多 agent 验收以 `r04`+`s52` 为准，二者皆绿。
+- **官网这几项不是手写**：`site/web/src/data/field-facts.json` 由
+  `scripts/perf/field_facts.py` 从上面这些产物（`report.json` 的 checks/verify、
+  `qa-report.json` 的 token、会话 JSONL 的逐轮 usage）生成；`scripts/check_site.py`
+  会重放该生成器，产物变了而 JSON 没重生成会直接失败。重跑一次战役即自动改写
+  页面数字，不需要人再抄一遍。
+
 ## 2026-11-20 三模式 + pi A/B（N=1，debug）
 
 同一任务（2026-11-18 mode bakeoff 的 AAA 单文件浏览器射击游戏）、同一网关/
@@ -305,11 +433,45 @@ AB_BASE_URL=http://api.tinygate.top AB_WIRE_API=anthropic-messages \
   --tag matrix-n3-<date>
 ```
 
+质量 A/B（隐藏测试）与真机 ConPTY 战役：
+
+```bash
+# 隐藏测试质量：先自证仪器，再跑全量
+node scripts/perf/harder_tasks_campaign.mjs --verify-fixtures
+node scripts/perf/harder_tasks_campaign.mjs --task all --runs 1 \
+  --pir target/release/pir.exe --pi <upstream pi> \
+  --model tinygate/deepseek-v4.1-flash --timeout-ms 600000
+
+# 受控对照（换一条 prompt 规则时的做法）：两次都跑全量，只换 --pir，
+# 并在报告里按任务对同一轮的 pi 臂归一化，因为 pi 臂自身总量会漂
+node scripts/perf/harder_tasks_campaign.mjs --task all --runs 1 \
+  --pir <旧措辞重建的二进制> --pi <upstream pi> --out <dir-a>
+node scripts/perf/harder_tasks_campaign.mjs --task all --runs 1 \
+  --pir <现二进制> --pi <upstream pi> --out <dir-b>
+# --pir 必须是绝对路径：harness 把子进程 cwd 切到临时工作目录，
+# 相对路径会被解析到那里并静默失败（0 轮 0 token），不会报错。
+
+# 真机 ConPTY：凭据只进环境，模板只含占位符
+export ZCODE_LLM_KEY='<gateway key>'
+python -I scripts/tui_conpty/run_battery.py --real-provider \
+  --models-template scripts/tui_conpty/models-template.real.json \
+  --only r10,r13,r14 --out-root scripts/tui_conpty/out
+python -I scripts/tui_conpty/run_qa_campaign.py --summarize-only \
+  --roots scripts/tui_conpty/out/<run-id>
+```
+
 ## 证据
 
 - 四类矩阵：`.play/ab/results/runs-matrix-n3-20261117.jsonl`、
   `summary-matrix-n3-20261117.json`
+- 隐藏测试质量 A/B（2026-12-11）：`ab-full/report.md`、`ab-full/summary.json`
+- 自审规则受控对照（2026-12-11）：`ab-ctrl/`（旧措辞）、`ab-selfcheck/`
+  （现措辞），各自的 `report.json` / `summary.json` / `events-*.jsonl`
+- 真机 ConPTY 战役（2026-12-11）：`scripts/tui_conpty/out/qa-20261211/` 的
+  `qa-report.md`、`qa-report.json`、`QA-SUMMARY.md`；逐场景屏幕与 JSONL 在
+  `scripts/tui_conpty/out/tmp-wave*/`。脚本：`scripts/tui_conpty/run_qa_campaign.py`、
+  `models-template.real.json`、`scenarios/r10/r11/r13/r14`。
 - 旧 fixtures A/B（N=3、N=5）原始数据路径见
   [`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
 - 历史发版/旧 profiling：[`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
-- 测试映射：`docs/test-harness-map.md`
+- 测试映射：[`docs/archive/test-harness-map.md`](docs/archive/test-harness-map.md)

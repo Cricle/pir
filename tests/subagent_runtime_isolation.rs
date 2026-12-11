@@ -219,6 +219,7 @@ fn session_env(
     agent_dir: Option<PathBuf>,
 ) -> Arc<ToolSessionEnv> {
     Arc::new(ToolSessionEnv {
+        session: None,
         performance: pir::config::settings::PerformanceSettings::default(),
         live_model: None,
         live_thinking: None,

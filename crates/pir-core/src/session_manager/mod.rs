@@ -606,6 +606,24 @@ pub fn is_default_session_dir(session_dir: &Path, cwd: &str) -> bool {
     )
 }
 
+/// Classify a requested session directory against the cwd's default — the
+/// `this.customSessionDir = customSessionDir && !pathsEqual(customSessionDir,
+/// defaultSessionDir) ? normalizePath(customSessionDir) : undefined` step of
+/// the upstream constructor (`session-manager.ts:1027-1031`, v1.8.0).
+///
+/// `None` means default storage: the requested directory is empty, or it
+/// addresses the cwd's own default (possibly under a different spelling —
+/// [`resolved_paths_equal`] handles case and separator differences).
+fn custom_session_dir_of(cwd: &str, session_dir: &Path) -> Option<PathBuf> {
+    if session_dir.as_os_str().is_empty() {
+        return None;
+    }
+    if is_default_session_dir(session_dir, cwd) {
+        return None;
+    }
+    Some(resolve_path_str(&session_dir.to_string_lossy()).into())
+}
+
 /// Encode a resolved cwd into a safe directory name (upstream
 /// `getDefaultSessionDirPath`): strip exactly ONE leading separator, map the
 /// remaining `/`, `\`, `:` to `-`, and wrap in `--...--`.
@@ -2520,6 +2538,11 @@ pub struct SessionManager {
     /// Planned/actual session file path (`None` when not persisting).
     session_file: Option<PathBuf>,
     session_dir: PathBuf,
+    /// The caller-supplied directory when it is NOT the cwd's default one
+    /// (upstream `customSessionDir`). `None` means this manager stores in the
+    /// default per-cwd directory, which is the fact `list`'s cwd filter and
+    /// `continueRecent` branch on.
+    custom_session_dir: Option<PathBuf>,
     cwd: String,
     persist: bool,
     /// Advisory `.<name>.lock` held while this manager may append; removed on
@@ -2708,6 +2731,9 @@ pub struct BashExecutionRecord<'a> {
     pub truncated: bool,
     /// Path to the full output when it was spilled to disk.
     pub full_output_path: Option<&'a str>,
+    /// Why the full-output file could not be written, when truncation lost
+    /// output (upstream `BashExecutionMessage.fullOutputError`).
+    pub full_output_error: Option<&'a str>,
     /// Whether the record is hidden from the model context.
     pub exclude_from_context: bool,
     /// Wall-clock timestamp in milliseconds.
@@ -2768,6 +2794,10 @@ impl SessionManager {
         let mut manager = Self {
             session_id: String::new(),
             session_file: None,
+            // Upstream's constructor classifies the requested directory here:
+            // the cwd's own default counts as default storage, so asking for
+            // it explicitly must NOT mark a custom directory.
+            custom_session_dir: custom_session_dir_of(&resolve_path_str(cwd), session_dir),
             session_dir: session_dir.to_path_buf(),
             cwd: resolve_path_str(cwd),
             persist: false,
@@ -2809,12 +2839,14 @@ impl SessionManager {
         preloaded_file_entries: Option<Vec<FileEntry>>,
     ) -> crate::Result<Self> {
         let cwd = resolve_path_str(cwd);
-        if persist && !session_dir.as_os_str().is_empty() && !session_dir.exists() {
-            std::fs::create_dir_all(session_dir)?;
-        }
+        // v1.8.0: the directory is created LAZILY, when the first session file
+        // is written, instead of eagerly in the constructor — a manager that
+        // never persists (or a `--help`-style run that builds one and exits)
+        // must not litter the filesystem.
         let mut manager = Self {
             session_id: String::new(),
             session_file: None,
+            custom_session_dir: custom_session_dir_of(&cwd, session_dir),
             session_dir: session_dir.to_path_buf(),
             cwd,
             persist,
@@ -4415,10 +4447,17 @@ impl SessionManager {
 
     /// Open a specific session file with the upstream
     /// `SessionManager.open(path, sessionDir, cwdOverride)` overrides:
-    /// `session_dir` replaces the branch/fork target directory (default: the
-    /// file's parent), `cwd_override` replaces the header cwd (default: the
-    /// header cwd, else the process cwd). The SDK extension bridge
-    /// (`agent_session::ext_session_ops`) exposes this face.
+    /// `session_dir` replaces the storage directory, `cwd_override` replaces
+    /// the header cwd (default: the header cwd, else the process cwd). The SDK
+    /// extension bridge (`agent_session::ext_session_ops`) exposes this face.
+    ///
+    /// v1.8.0 (`9063e9d1f`): a `None` directory means the HEADER CWD's default
+    /// directory — NOT the opened file's parent. A session file can live
+    /// anywhere (an imported or hand-moved transcript); adopting its parent
+    /// would make the next branch/fork write into that arbitrary directory
+    /// instead of the project's own session store. The upstream constructor
+    /// classifies a directory equal to the default as default storage, so
+    /// passing it explicitly is the same as omitting it.
     #[cfg(feature = "session")]
     pub fn open_with(
         path: impl AsRef<Path>,
@@ -4426,10 +4465,6 @@ impl SessionManager {
         cwd_override: Option<&str>,
     ) -> crate::Result<Self> {
         let path = path.as_ref();
-        let dir = session_dir
-            .map(Path::to_path_buf)
-            .or_else(|| path.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."));
         let cwd = match cwd_override {
             Some(cwd) => resolve_path_str(cwd),
             None => read_session_header_bounded(path)
@@ -4438,6 +4473,9 @@ impl SessionManager {
                 .map(|header| header.cwd)
                 .unwrap_or_else(current_cwd_string),
         };
+        let dir = session_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_session_dir_path(&cwd));
         let mut manager = Self::new(&cwd, &dir, Some(path.to_path_buf()), true, None, None)?;
         // `load_entries` adopts the header cwd during construction; an explicit
         // override must win for the rest of this manager's lifetime (the TUI
@@ -5263,6 +5301,26 @@ impl SessionManager {
         &self.session_dir
     }
 
+    /// The caller-supplied session directory, or `None` when this manager
+    /// stores in the cwd's DEFAULT directory (upstream v1.8.0
+    /// `getCustomSessionDir()`, `session-manager.ts:1171-1174`).
+    ///
+    /// A directory equal to the cwd's default is reported as default storage,
+    /// exactly as `list()` and `continueRecent()` treat it, so a caller that
+    /// passes the computed default explicitly still gets the unfiltered
+    /// listing behavior.
+    pub fn get_custom_session_dir(&self) -> Option<&Path> {
+        self.custom_session_dir.as_deref()
+    }
+
+    /// Whether this manager writes to the cwd's default session directory
+    /// (upstream v1.8.0 `usesDefaultSessionDir()`, `session-manager.ts:1176-
+    /// 1178`). The cwd-filter split of [`Self::list_sessions`] and
+    /// [`Self::continue_recent`] keys on the same fact.
+    pub fn uses_default_session_dir(&self) -> bool {
+        self.custom_session_dir.is_none()
+    }
+
     pub fn parent_session(&self) -> Option<&str> {
         self.header()?.parent_session.as_deref()
     }
@@ -5645,6 +5703,7 @@ impl SessionManager {
             cancelled,
             truncated,
             full_output_path,
+            full_output_error,
             exclude_from_context,
             timestamp,
         } = record;
@@ -5660,6 +5719,7 @@ impl SessionManager {
                 cancelled,
                 truncated,
                 full_output_path: full_output_path.map(str::to_owned),
+                full_output_error: full_output_error.map(str::to_owned),
                 timestamp,
                 exclude_from_context: Some(exclude_from_context).filter(|excluded| *excluded),
             }),

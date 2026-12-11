@@ -27,10 +27,11 @@ mod settings;
 pub use construction::CatalogProviderEntry;
 pub use dynamic::{
     install_remote_catalog_overlays, install_remote_catalog_overlays_with,
-    remote_catalog_initial_delay, remote_catalog_is_newer, DynamicProviderConfig,
-    PersonalizeCatalog, RefreshFn, RegisterDynamicProvider, RegisterDynamicProviderShared,
-    RemoteCatalogOverlay, RemoteCatalogOverlayConfig, REMOTE_CATALOG_DEFAULT_BASE_URL,
-    REMOTE_CATALOG_MAX_BODY_BYTES, REMOTE_CATALOG_REFRESH_INTERVAL, REMOTE_CATALOG_REQUEST_TIMEOUT,
+    migrate_openrouter_chat_image_api, remote_catalog_initial_delay, remote_catalog_is_newer,
+    DynamicProviderConfig, PersonalizeCatalog, RefreshFn, RegisterDynamicProvider,
+    RegisterDynamicProviderShared, RemoteCatalogOverlay, RemoteCatalogOverlayConfig,
+    REMOTE_CATALOG_DEFAULT_BASE_URL, REMOTE_CATALOG_MAX_BODY_BYTES,
+    REMOTE_CATALOG_REFRESH_INTERVAL, REMOTE_CATALOG_REQUEST_TIMEOUT,
 };
 pub use js_stream::{
     js_virtual_route_callback, JsStreamProvider, RegisterJsStreamProviderShared,

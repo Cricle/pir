@@ -145,7 +145,19 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 ## Session 模式
 
 `/mode` 切换当前 session 的工作模式。它是用户触发的；模型无法进入或离开某个
-模式。该命令由 `mode` builtin 注册（由 `subagent` feature 设闸）。
+模式。该命令由 `mode` builtin 注册 —— 它是模式*宿主*。模式本身由插件贡献：
+`builtin:foreman` 与 `builtin:plan` 内置提供，任何原生插件都可以用
+`ctx.register_mode(ModeDefinition::…)` 注册自己的模式，之后 `/mode <label>` 即可
+进入。宿主持有当前模式、审批队列、journal、执行契约与 `MODE:`/`PHASE:` 单元格；
+定义只说明该 label 激活时 session 如何表现（prompt 段、只读白名单、初始 phase）。
+
+模式激活时宿主还会在编辑器下方画一条状态带，而它说的是 dock 的语言而不是页脚的语言：
+`Foreman · delegating · review pending · /approvals · ctrl+shift+m` —— 界面名、此刻
+在做什么、然后是要紧的细节。它不重复 `MODE:`/`PHASE:`（那是下一行的页脚单元格），
+并且写 `/approvals` 而不是计数（数字在页脚的 `APPROVALS:` 里）。设置项只在非默认时
+出现，所以默认会话这一行只有模式、活动与快捷键。整屏面板把同样的状态列在 `Now:` 下，
+并把 `Settings:` 放在最后，因为配置是参考信息而不是活动。`ctrl+shift+m` 开 foreman
+面板，`ctrl+shift+n` 开 plan 面板，band 的提示跟着当前模式走。
 
 - **`/mode foreman`**——主 agent 变成只读 foreman/router。它制定计划，把每个工作区
   变更或命令委派给现有的 `subagent` 工具，用只读工具检查结果，并且必须在报告完成之前
@@ -168,6 +180,19 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
   退役（一次性），而通过 id 和调用仍会记入 journal 以供审计。拒绝则保持 plan 模式并
   要求修订。计划文本和决定会记入 journal，并在恢复后保留。状态行显示
   `MODE: PLAN`，直到批准或显式切换模式。
+
+  Plan 模式就是 `builtin:plan`，因此它同时是「插件定义模式」的范例：一条
+  `ModeDefinition`（只读白名单、`plan_mode` prompt 段、`Planning` phase、只读子进程、
+  `accepts_plans`）加上那个工具。`submit_plan` 还要求一个 `tasks` 数组，每项是
+  `{subject, status}` 步骤；提交内容写入 transcript 旁的 `<session>.plan.json`，
+  已批准计划的步骤会进入执行契约，所以 resume 后清单仍在。计划有自己的整屏面板
+  `ctrl+shift+n`（或 `/plan panel`）：`Plan · 1/2 steps · awaiting approval`（决定
+  之后变成 `· approved <id>` 或 `· denied <id>`——裁决来自 journal，因为侧车只记录
+  提交时的 id）、单独一行的侧车路径、每步一行 `✓`/`○`、以及验收命令，每帧重读。
+  `/plan status` 打印同样内容，`/plan clear` 撤回未决定的计划。plan 模式激活时状态
+  带加上 `1/2 steps`，而 `awaiting approval` 只在决定仍在排队时出现。checks 段读作
+  `2 checks (plan)`：计划的验收命令*就是*声明的 checks，所以是一个段而不是对同一批
+  命令的两个计数。
 - **Reviewer 闸门**——在任何非 reviewer 的 `subagent` 调用之后，`agent_before_settle` 边界会检查最新的
   reviewer 结果。首选 reviewer 回复是其第一行的 JSON 对象，
   `{"verdict":"PASS"|"FAIL","evidence":"..."}`；内置 reviewer 还会报告
@@ -176,6 +201,11 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
   `FAIL`、出错的子进程或无 reviewer 结果会注入一条可见的 `FOREMAN GATE` 消息并继续运行。
   新的 worker 会使先前的 PASS 失效。闸门对每个 worker 代数最多提醒 3 次；当
   预算耗尽时，运行可以收尾，但页脚变为 `PHASE: UNVERIFIED` 并发布警告。
+  `subagent` 调用默认后台运行，所以裁决要从结果的两个形态读取：同步的
+  `toolResult`（只写着「running in the background」）与稍后到达的
+  `backgroundToolResult` 自定义消息——后者的 agent 结果在
+  `details.details.results`，而其结构化内容经投影后只保留在
+  `contextEntries[].sourceEntry` 里。
 - **阶段**——mode 激活期间，页脚携带 `PHASE: PLANNING|DELEGATING|REVIEW|REWORK|VERIFIED|
   UNVERIFIED`。这是建议性状态，不是独立的调度器。
 - **边界组合**——来自多个插件的 `turn_end`/`agent_before_settle` 结果会组合
@@ -250,7 +280,7 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 没有可见效果——该设置仅主屏幕有效，与上游独立的 alt-screen 渲染器一致。
 
 页脚的 git 分支直接来自读取 `.git/HEAD`——每 5 秒轮询（`GIT_BRANCH_POLL_INTERVAL`，
-`src/tui/terminal.rs:4769`），遍历父目录并跟随 worktree/submodule 使用的 `gitdir:`
+`crates/pir-tui/src/terminal.rs`），遍历父目录并跟随 worktree/submodule 使用的 `gitdir:`
 间接。`git rev-parse --abbrev-ref HEAD` 仅在直接读取无法回答时作为一次性
 回退（裸设置、异常的 `GIT_DIR` 布局）。
 

@@ -1112,8 +1112,13 @@ pub enum Command {
         #[command(subcommand)]
         command: JobsCommand,
     },
+    // Gated on `foreman`, not on the `subagent` tool it delegates through:
+    // every subcommand that touches a run needs the `foreman` mode compiled
+    // in. `run` starts one, and `approve`/`deny` start the continuation that
+    // restores the mode from the sidecar. With `subagent` alone the command
+    // would exist while its child settles back to normal mode.
     /// Detached foreman runs and approvals
-    #[cfg(feature = "subagent")]
+    #[cfg(feature = "foreman")]
     Foreman {
         #[command(subcommand)]
         command: ForemanCommand,
@@ -1676,7 +1681,7 @@ pub enum AuthCommand {
     Overview,
     /// Show per-provider auth status for every provider
     Status,
-    /// Run the provider's OAuth login flow and store the credential
+    /// Run the provider's account sign-in flow and store the credential
     Login {
         /// Provider id (e.g. anthropic, openai, openai-codex, github-copilot,
         /// openrouter, kimi-coding, xai, meta, radius)
@@ -1684,6 +1689,18 @@ pub enum AuthCommand {
         /// Agent name used in the login flow (upstream `LoginOptions.agentName`)
         #[arg(long = "agent-name", value_name = "NAME")]
         agent_name: Option<String>,
+        /// Save an API key instead of signing in with an account (upstream
+        /// `cli/auth-command.ts`: "Save an API key instead of signing in
+        /// with an account"). The arg id is distinct from the global
+        /// `--api-key <KEY>` so clap does not downcast this flag as that
+        /// value-taking option; the long name is the user-facing contract.
+        #[arg(id = "login_api_key", long = "api-key")]
+        api_key: bool,
+        /// Do not open a browser; use another sign-in method, e.g. device
+        /// code (upstream `cli/auth-command.ts`: "Do not open a browser; use
+        /// another sign-in method, e.g. device code")
+        #[arg(long = "no-browser")]
+        no_browser: bool,
     },
     /// Remove the stored credential for a provider
     Logout {

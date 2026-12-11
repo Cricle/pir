@@ -324,6 +324,59 @@ pub fn remote_catalog_is_newer(
     }
 }
 
+/// Rewrite a saved OpenRouter image list written before v1.8.0, where
+/// `openrouter-images` meant the CHAT COMPLETIONS image API, to the current
+/// `openrouter-chat-images` (upstream `migrateOpenRouterChatImageApi`,
+/// `remote-catalog-provider.ts:203-210`).
+///
+/// v1.8.0 reused the wire name for the new `POST <baseUrl>/images` endpoint, so
+/// a stale saved list would send chat-only image models to a URL that does not
+/// serve them — and print mode never refreshes the catalog, so it would keep
+/// doing it. A list written after the rename always holds at least one
+/// `openrouter-chat-images` model, so "has image models but none of those" is
+/// exactly the pre-rename shape. Returning `true` alongside flags whether the
+/// caller has anything to rewrite.
+pub fn migrate_openrouter_chat_image_api(
+    models: &mut [serde_json::Value],
+    provider_id: &str,
+) -> bool {
+    if provider_id != "openrouter" {
+        return false;
+    }
+    let api_of = |model: &serde_json::Value| {
+        model
+            .get("api")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    // The two guards upstream applies before touching anything: an old list
+    // must contain the legacy name, and must NOT contain any renamed entry.
+    if !models
+        .iter()
+        .any(|model| api_of(model).as_deref() == Some("openrouter-images"))
+    {
+        return false;
+    }
+    if models
+        .iter()
+        .any(|model| api_of(model).as_deref() == Some("openrouter-chat-images"))
+    {
+        return false;
+    }
+    for model in models.iter_mut() {
+        if api_of(model).as_deref() != Some("openrouter-images") {
+            continue;
+        }
+        if let Some(object) = model.as_object_mut() {
+            object.insert(
+                "api".to_owned(),
+                serde_json::Value::String("openrouter-chat-images".to_owned()),
+            );
+        }
+    }
+    true
+}
+
 /// Default remote catalog base URL (upstream `remote-catalog-provider.ts`
 /// `DEFAULT_CATALOG_BASE_URL`). Overridable with `PI_CATALOG_BASE_URL`.
 pub const REMOTE_CATALOG_DEFAULT_BASE_URL: &str = "https://pi.dev";
@@ -834,7 +887,26 @@ impl RemoteCatalogOverlay {
         };
         let merged = merge_models(&self.baseline, remote);
         let (personalized, values) = personalize.as_ref()(merged).await?;
-        {
+        // A personalized list is persisted verbatim and restores offline, so
+        // the v1.8.0 image-API rename must land here too (upstream runs
+        // `migrateOpenRouterChatImageApi` on every catalog it publishes).
+        let mut values = values;
+        if migrate_openrouter_chat_image_api(&mut values, &self.config.provider_id) {
+            let derived: Vec<Model> = values
+                .iter()
+                .filter_map(|value| {
+                    serde_json::from_value::<RemoteCatalogModel>(value.clone()).ok()
+                })
+                .filter_map(|entry| self.runtime_model(&entry))
+                .collect();
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.etag = None;
+            state.remote_models = derived;
+            state.remote_values = values;
+        } else {
             let mut state = self
                 .state
                 .write()
@@ -871,6 +943,14 @@ impl RemoteCatalogOverlay {
         if entry.etag.is_none() && entry.models.is_empty() {
             return false;
         }
+        // v1.8.0 split OpenRouter's image API, reusing the saved wire name for
+        // a different endpoint: a list written by an older pir would dispatch
+        // chat-only image models to `POST /images`. Rewrite the RAW stored
+        // values before parsing, so the migrated list is what the state (and
+        // the next persist) carries (upstream `migrateOpenRouterChatImageApi`
+        // in the `stored` phase of `refreshModels`).
+        let mut stored_values = entry.models.clone();
+        migrate_openrouter_chat_image_api(&mut stored_values, &self.config.provider_id);
         // Upstream `remoteModels(entry, localGeneratedAt)`: a stored catalog
         // that is not newer than the built-in model data is not *applied*, so
         // the baseline stays in effect. Its raw body and validators are still
@@ -883,8 +963,7 @@ impl RemoteCatalogOverlay {
         // list).
         let applies = self.personalize.is_some()
             || remote_catalog_is_newer(entry.last_modified, self.local_generated_at);
-        let models: Vec<Model> = entry
-            .models
+        let models: Vec<Model> = stored_values
             .iter()
             .filter_map(|value| serde_json::from_value::<RemoteCatalogModel>(value.clone()).ok())
             .filter_map(|entry| self.runtime_model(&entry))
@@ -900,7 +979,7 @@ impl RemoteCatalogOverlay {
             }
             state.etag = entry.etag;
             state.last_modified = entry.last_modified;
-            state.remote_values = entry.models.clone();
+            state.remote_values = stored_values.clone();
             state.remote_models = if applies { models } else { Vec::new() };
         }
         self.apply_registration();

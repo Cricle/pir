@@ -82,16 +82,22 @@ impl ModelKind {
 #[strum(serialize_all = "kebab-case")]
 pub enum ImageApi {
     /// Image generation over OpenRouter's chat-completions endpoint
-    /// (upstream `"openrouter-images"`).
+    /// (upstream `"openrouter-chat-images"`; v1.8.0 renamed this from
+    /// `"openrouter-images"`, which now means the `POST /images` endpoint).
+    #[serde(rename = "openrouter-chat-images")]
+    OpenRouterChatImages,
+    /// Image generation over OpenRouter's `POST <baseUrl>/images` endpoint
+    /// (upstream `"openrouter-images"`, v1.8.0).
     #[serde(rename = "openrouter-images")]
     OpenRouterImages,
 }
 
 impl ImageApi {
-    /// The upstream wire name (`"openrouter-images"`): an explicit mapping,
-    /// not strum's kebab-case (which would emit `open-router-images`).
+    /// The upstream wire name: an explicit mapping, not strum's kebab-case
+    /// (which would emit `open-router-images`).
     pub fn wire_name(&self) -> &'static str {
         match self {
+            Self::OpenRouterChatImages => "openrouter-chat-images",
             Self::OpenRouterImages => "openrouter-images",
         }
     }

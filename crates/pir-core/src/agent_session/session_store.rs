@@ -479,9 +479,20 @@ impl AgentSession {
         reserve_tokens: u64,
     ) -> Option<Result<TreeNavigation, String>> {
         let session = self.session.as_ref()?;
-        if self.is_streaming() {
+        // Upstream agent-session.ts:4195-4200: an in-flight run and a prompt
+        // still between its admission and its run claim both hold the leaf,
+        // and a running compaction may be rewriting the very entries this
+        // navigation would collect. All three are refused with upstream's
+        // wording.
+        if self.is_streaming() || self.is_prompt_preflight() {
             return Some(Err(
                 "Wait for the current response to finish before navigating the session tree."
+                    .to_owned(),
+            ));
+        }
+        if self.is_compacting() {
+            return Some(Err(
+                "Wait for the current compaction or tree navigation to finish before navigating the session tree."
                     .to_owned(),
             ));
         }

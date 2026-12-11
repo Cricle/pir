@@ -11,7 +11,10 @@ const root = resolve(HERE, '..');
 const source = readFileSync(join(root, 'lib', 'textstats.js'), 'utf8');
 
 assert.ok(source.trim().length > 0, 'lib/textstats.js must not be empty');
-const lineCount = source.split(/\r?\n/).length;
+// Count content lines, not newline-separated fragments: a file whose last line
+// ends with a newline (the POSIX norm) must not gain a phantom empty line, or a
+// legal 10-line shim would be scored as 11.
+const lineCount = source.replace(/\r?\n$/, '').split(/\r?\n/).length;
 assert.ok(lineCount <= 10, `lib/textstats.js must stay a thin shim (got ${lineCount} lines)`);
 assert.ok(!/\b(function|class)\b/.test(source), 'lib/textstats.js must not define functions or classes');
 assert.match(

@@ -31,8 +31,8 @@ use color::hex_to_rgb;
 pub use color::{
     mix_colors, okhsl_to_rgb, oklch_to_rgb, relative_luminance, rgb_to_okhsl, MixSpace,
 };
-#[allow(unused_imports)]
-// pub(crate) API surface (observability hook), no in-crate consumer yet
+// Re-exported for `terminal.rs`'s input gate: the hand-back channel lives in
+// `osc11` next to the reply reader that fills it.
 pub(crate) use osc11::take_pending_stdin_bytes;
 pub use osc11::{
     appearance_from_background, detect_colorfgbg_theme, detect_terminal_appearance,

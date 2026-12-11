@@ -60,10 +60,10 @@ fn default_plan_flags_match_the_catalog() {
         .collect();
     assert_eq!(
         default_on,
-        BTreeSet::from(["subagent", "mode", "todo"]),
-        "the default plan is todo, subagent and mode only: every other builtin \
-         must be named by a flag, a setting or a tool selection, because its \
-         schema is paid for on every request"
+        BTreeSet::from(["subagent", "mode", "foreman", "plan", "todo"]),
+        "the default plan is todo, subagent, mode and its two mode plugins: every \
+         other builtin must be named by a flag, a setting or a tool selection, \
+         because its schema is paid for on every request"
     );
 }
 
@@ -92,4 +92,22 @@ fn name_sets_are_identical() {
         .filter(|name| pir::plugins::instantiate_builtin(name).is_some())
         .collect();
     assert_eq!(engine, catalog);
+}
+
+/// `--tools <name>` for a non-default builtin must bring that builtin with it,
+/// or the declared surface silently loses the tool the user asked for.
+///
+/// `memory` is the case this can regress on: it is not default-on, and the tool
+/// it registers is named `memory`, which is not a core tool name. The mapping
+/// therefore has to name it explicitly.
+#[test]
+fn an_explicit_memory_tool_selection_brings_its_builtin() {
+    let paths =
+        pir::coding_agent::tool_selection::builtin_paths_for_selected_tools(&["memory".to_owned()]);
+    assert_eq!(
+        paths,
+        vec![std::path::PathBuf::from("builtin:memory")],
+        "`--tools memory` must enable `builtin:memory`: the tool is registered by that builtin \
+         only, and the builtin is not on the default plan"
+    );
 }

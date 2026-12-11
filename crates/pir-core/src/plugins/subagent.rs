@@ -301,6 +301,7 @@ mod activity;
 mod child;
 mod discovery;
 mod dispatch;
+mod messaging;
 mod process;
 mod results;
 mod run;
@@ -316,6 +317,7 @@ pub use discovery::{
     parse_tool_list, split_frontmatter, AgentConfig, AgentFrontmatter, AgentScope, AgentSource,
     Discovery,
 };
+pub use messaging::{SendToAgentTool, SendToParentTool};
 pub use results::{
     aggregate_parallel_text, apply_previous, get_final_output, is_failed, result_output,
     truncate_parallel_output, SingleResult, UsageTotals,
@@ -636,13 +638,24 @@ impl SubagentTool {
 }
 
 /// Render the tool description against the resolved user-agent directory.
+///
+/// The description deliberately does **not** promise a default: whether a call
+/// detaches is a host property (the interactive TUI sets
+/// `subagent_background_default`; `pir print` and the SDK host leave it off),
+/// so a sentence saying "runs in the background by default" was false on the
+/// hosts that run it in the foreground. Naming the argument and what each
+/// spelling does is true everywhere.
 fn subagent_description(user_agents_dir: &std::path::Path) -> String {
     format!(
         "Delegate tasks to specialized subagents with isolated context. Modes: single (agent + task), \
          parallel (tasks array), chain (sequential with {{previous}} placeholder). Default agent scope \
          is \"user\" (from {}); when no user/project agents are configured, the built-in agents \
          scout, planner, reviewer and worker are available and inherit the parent's model. To enable \
-         project-local agents in .pi/agents, set agentScope: \"both\" (or \"project\").",
+         project-local agents in .pi/agents, set agentScope: \"both\" (or \"project\"). With \
+         \"background\": true the call returns a placeholder immediately and the result arrives as a \
+         follow-up message when the subagent finishes; with \"background\": false it waits and returns \
+         the result in the same turn. The interactive TUI defaults to the background form; hosts that \
+         cannot detach run the call in the foreground rather than failing it.",
         user_agents_dir.display()
     )
 }
@@ -776,6 +789,11 @@ impl AgentPlugin for SubagentPlugin {
         }
         .with_activity(Arc::clone(&self.activity));
         ctx.register_tool(Arc::new(tool));
+        // The parent's half of the agent-to-agent conversation. Registered
+        // beside the subagent tool so a parent can steer a run it launched;
+        // the child's `send_to_parent` reply side is per-run and lives in the
+        // child's own registry.
+        ctx.register_tool(Arc::new(SendToAgentTool::new(Arc::clone(&self.activity))));
 
         let activity = Arc::clone(&self.activity);
         let handler: crate::plugins::CommandHandler = Arc::new(move |_args: &str| {
@@ -840,6 +858,25 @@ impl AgentPlugin for SubagentPlugin {
     /// attach the JS runtime handle (the `mcp` builtin's seam).
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+
+    /// The `subagent` builtin's live run board, as a capability rather than a
+    /// concrete type: the TUI's full-view switch reads the per-run snapshot
+    /// through this instead of downcasting.
+    #[cfg(feature = "subagent")]
+    fn subagent_capability(&self) -> Option<&dyn crate::plugins::capabilities::SubagentCapability> {
+        Some(self)
+    }
+}
+
+#[cfg(feature = "subagent")]
+impl crate::plugins::capabilities::SubagentCapability for SubagentPlugin {
+    fn subagent_run_rows(&self) -> Vec<serde_json::Value> {
+        self.activity
+            .snapshots()
+            .iter()
+            .map(crate::plugins::subagent::RunSnapshot::to_row)
+            .collect()
     }
 }
 

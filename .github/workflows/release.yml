@@ -279,6 +279,17 @@ jobs:
         run: rustup target add ${{ matrix.target }}
 
       - name: Build
+        # `js-jit` is deliberately NOT enabled in the shipped build, and it would
+        # not run even if it were: the feature only makes the tiered backend
+        # *available*, and the backend is enabled per process only by
+        # `PIR_EXT_JIT=1` (see crates/pir-core/src/extensions/runtime/jit.rs).
+        #
+        # The reason is measured, not cautionary: the backend is a 1.74x win on
+        # pure-arithmetic loops but a 0.80x loss on the call-dense shape extension
+        # modules are actually made of, so defaulting it on slows the thing pir
+        # runs. (The earlier "aborts the process" note is obsolete — the vendored
+        # fork fixes the teardown abort, verified exit 101 -> 0.) The shipped
+        # engine is the QuickJS-NG interpreter baseline.
         run: |
           cargo build --release --locked --bin pir --target ${{ matrix.target }}
           cargo build --release --locked -p pir-phone-server --bin pir-phone-server --target ${{ matrix.target }}

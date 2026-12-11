@@ -25,42 +25,48 @@ path = "src/lib.rs"
 # front ends) depend on this crate; the `pir-sdk` facade re-exports it.
 [dependencies]
 anyhow = "1"
-pir-plugin-api = { path = "../pir-plugin-api", version = "0.3.4" }
+pir-plugin-api = { workspace = true }
 # Provider-neutral AI value types, the AI error, the transport seam and the
 # event stream. Re-exported at the historical `crate::ai::{types,error,
 # transport,util,event_stream}` paths so no call site changes.
-pir-ai-types = { path = "../pir-ai-types", version = "0.3.4" }
+pir-ai-types = { workspace = true }
 # Durable conversation/task/document runtime. Optional: re-exported at the
 # historical `crate::durable` path by the `durable` feature (default-on via
 # `full`), so a slim embed skips its 56k lines.
-pir-durable = { path = "../pir-durable", version = "0.3.4", optional = true }
+pir-durable = { workspace = true, optional = true }
 # Vendor-neutral span/metric/propagation/trace-store core. Pure std +
 # serde_json; no engine types. `pir-core` re-exports it at the historical
 # `crate::telemetry` path, so every internal `crate::telemetry::…` use keeps
 # resolving and the public `pir::telemetry` surface is unchanged.
-pir-telemetry = { path = "../pir-telemetry", version = "0.3.4" }
+pir-telemetry = { workspace = true }
 # Provider-agnostic wire protocol (strict CBOR, framing, schema validation).
 # Pure serde/ciborium; no engine types. Re-exported at the historical
 # `crate::protocol` path so no call site changes.
-pir-protocol = { path = "../pir-protocol", version = "0.3.4" }
+pir-protocol = { workspace = true }
 # Builtin implementation crates. The pure logic lives there; `pir-core` keeps
 # the runtime halves (QuickJS, SQLite, rmcp transports, AgentSession) and the
 # host. Each edge is optional and bound to the feature with the same name, so
 # `--no-default-features` builds none of them.
-pir-builtin-subagent = { path = "../pir-builtin-subagent", version = "0.3.4", optional = true }
-pir-builtin-mode = { path = "../pir-builtin-mode", version = "0.3.4", optional = true }
-pir-builtin-mcp = { path = "../pir-builtin-mcp", version = "0.3.4", optional = true }
-pir-builtin-codemode = { path = "../pir-builtin-codemode", version = "0.3.4", optional = true }
-pir-builtin-context-mode = { path = "../pir-builtin-context-mode", version = "0.3.4", optional = true }
-pir-builtin-tool-search = { path = "../pir-builtin-tool-search", version = "0.3.4", optional = true }
-pir-builtin-tool-repair = { path = "../pir-builtin-tool-repair", version = "0.3.4", optional = true }
-pir-builtin-todo = { path = "../pir-builtin-todo", version = "0.3.4", optional = true }
-pir-builtin-memory = { path = "../pir-builtin-memory", version = "0.3.4", optional = true }
-pir-builtin-phone = { path = "../pir-builtin-phone", version = "0.3.4", optional = true }
+#
+# `pir-builtin-mode` is the exception: its types are the plugin-facing mode
+# channel (`ModeDefinition`, `ModeSettings`, `Phase`) that
+# `plugins::mode_registry` re-exports unconditionally, and the registry is
+# always part of `PluginHost`/`PluginContext` (the service is an `Option`, not
+# a feature). Only the *host* (`plugins::builtin::mode`) follows `subagent`.
+pir-builtin-subagent = { workspace = true, optional = true }
+pir-builtin-mode = { workspace = true }
+pir-builtin-mcp = { workspace = true, optional = true }
+pir-builtin-codemode = { workspace = true, optional = true }
+pir-builtin-context-mode = { workspace = true, optional = true }
+pir-builtin-tool-search = { workspace = true, optional = true }
+pir-builtin-tool-repair = { workspace = true, optional = true }
+pir-builtin-todo = { workspace = true, optional = true }
+pir-builtin-memory = { workspace = true, optional = true }
+pir-builtin-phone = { workspace = true, optional = true }
 # The aggregate builtin catalog. `default-features = false` is load-bearing:
 # the catalog this crate installs must be exactly the set of builtins this
 # build compiled in, which is driven by the feature forwards below.
-pir-builtins = { path = "../pir-builtins", version = "0.3.4", default-features = false }
+pir-builtins = { workspace = true }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "fs", "process", "signal"] }
 clap = { version = "4", features = ["derive", "env"], optional = true }
@@ -108,11 +114,42 @@ memchr = "2"
 # agent's boxed `Send` future. `disable-assertions` drops the engine's
 # per-access debug assertions, which cost more than they catch in a host that
 # already owns every call site.
-rquickjs = { version = "0.14.0", features = [
+#
+# The dependency name stays `rquickjs` while the package is `quickjs-jit`:
+# that distribution publishes under the same Rust library name with a
+# line-for-line identical public surface (`quickjs-jit-core`'s `lib.rs` and
+# feature set match `rquickjs-core 0.14.0`, and it pins the same QuickJS-NG
+# `0fdea21` interpreter baseline), so every `use rquickjs::...` in this crate
+# compiles unchanged and behaviour is the engine this crate already had.
+# Its C sources additionally carry the versioned JIT ABI (`CONFIG_JIT_ABI`,
+# `JS_SetJitBackend`); the `js-jit` feature is the opt-in seam for attaching a
+# backend, and is NOT part of `full` (see `extensions/runtime/jit.rs` for the
+# measured reasons: no public AsyncRuntime attach, and a compile-panic path
+# that can abort the process on ordinary plugin code).
+rquickjs = { package = "quickjs-jit", version = "=0.14.2", features = [
     "futures",
     "loader",
     "parallel",
     "disable-assertions",
+], optional = true }
+# The tiered JIT backend for the engine above: Cranelift compiler tiers, the
+# code cache, and the feedback collectors. Optional, and reached only through
+# `js-jit`.
+#
+# It is pinned to the vendored fork (`vendor/quickjs-jit-runtime`, wired via
+# `[patch.crates-io]` in the workspace manifest) because the registry build has
+# three defects measured on this host: an abort-capable teardown, a compiler
+# panic that burns the retry budget, and a leaf-gating rule that exists only in
+# the Tier 2 scan. All three are fixed there and recorded in that manifest's
+# patch comment.
+#
+# `Jit::attach` needs the synchronous `rquickjs::Runtime`; the API that reaches
+# it from an `AsyncRuntime` (`AsyncRuntime::attach_jit_backend`) is part of the
+# core fork. Without that call site this dependency would only compile
+# Cranelift into every release lane and let the linker drop all of it.
+quickjs-jit-runtime = { version = "=0.14.2", features = [
+    "compiler",
+    "parallel",
 ], optional = true }
 swc_ecma_parser = { version = "46.0.0", optional = true }
 swc_ecma_codegen = { version = "32.0.3", optional = true }
@@ -127,7 +164,6 @@ ignore = { version = "0.4", optional = true }
 encoding_rs = "0.8"
 notify = { version = "8.2", optional = true }
 tokio-util = "0.7"
-strum = { version = "0.27", features = ["derive"] }
 derive_more = { version = "2", features = ["display", "from"] }
 globset = "0.4"
 semver = "1"
@@ -180,6 +216,7 @@ full = [
     "env-daemon",
     "server",
     "subagent",
+    "mode",
     "tool-repair",
     "tool-search",
     "todo",
@@ -231,8 +268,8 @@ export-html = []
 # ask for it alone. The shared start-token probe the session lock needs is NOT
 # behind this feature; it lives in `pir_core::process_probe` (always compiled).
 jobs = []
-# The embedded provider catalog: 44 JSON resources (`ai/providers/catalog/`,
-# 852 KB, `openrouter.json` alone 244 KB) compiled in via `include_str!`.
+# The embedded provider catalog: 43 JSON resources (`ai/providers/catalog/`,
+# 859 KB, `openrouter.json` alone 244 KB) compiled in via `include_str!`.
 # Off means `CATALOG_FILES` is empty, so the builtin registry contributes no
 # providers and a consumer must supply its own `models.json` — correct for
 # `pir-minimal`, which builds its one model in code. Saves 0.81 MiB.
@@ -294,6 +331,11 @@ extensions = [
     "dep:pir-builtin-codemode",
     "pir-builtins/codemode",
 ]
+js-jit = [
+    "extensions",
+    "dep:rquickjs",
+    "dep:quickjs-jit-runtime",
+]
 brush = ["dep:brush-core", "dep:brush-builtins"]
 # UI support: the edit-preview engine (`compute_edits_diff`) + confinement
 # helpers a front end renders without registering the edit tool itself.
@@ -308,13 +350,20 @@ env-daemon = ["env"]
 # that compile the server.
 server = ["pir-protocol/server"]
 client = []
-subagent = ["dep:pir-builtin-subagent", "dep:pir-builtin-mode", "pir-builtins/subagent", "pir-builtins/mode", "jobs"]
+subagent = ["dep:pir-builtin-subagent", "pir-builtins/subagent", "pir-builtins/mode", "jobs"]
 # `mode` (the foreman/plan session modes) is only meaningful on top of the
 # `subagent` tool it delegates through, so enabling it implies `subagent`. The
 # alias exists so every builtin has a feature of its own name: a consumer can
 # ask for `mode` directly, and the `feature_matrix` / catalog mapping stays
 # one-to-one (`pir-builtins`'s `mode` row names `subagent` as its host feature).
-mode = ["subagent"]
+mode = ["foreman", "plan"]
+# `foreman` and `plan` are the two modes that used to be branches of `mode`.
+# Each is a plugin that registers a `ModeDefinition`; `mode` is the host that
+# owns the singular state (active mode, approvals, journal, contract) and
+# resolves whichever definitions are loaded. Requiring `subagent` because both
+# modes delegate or fence delegation.
+foreman = ["subagent"]
+plan = ["subagent"]
 tool-repair = ["dep:pir-builtin-tool-repair", "pir-builtins/tool-repair"]
 tool-search = ["dep:pir-builtin-tool-search", "pir-builtins/tool-search"]
 todo = ["dep:pir-builtin-todo", "pir-builtins/todo"]
@@ -323,7 +372,14 @@ phone = ["dep:tokio-tungstenite", "dep:pir-builtin-phone", "pir-builtins/phone"]
 # Test-only: pull in `pir-telemetry`'s in-memory recorder (`TestTelemetry`).
 # Not part of `full` — production never constructs it; the workspace test
 # suites enable this through `pir-sdk`.
-telemetry-testing = ["pir-telemetry/testing"]
+telemetry-testing = ["otel", "pir-telemetry/testing"]
+# `otel` — outbound trace propagation and in-process span/metric recording for
+# provider requests. OFF by default and deliberately absent from `full`: the
+# portable `pir-telemetry` crate still compiles unconditionally (it is the type
+# vocabulary `StreamOptions` and the durable harness reference), but with this
+# off the engine records nothing and injects no W3C `traceparent`/`tracestate`
+# header on a provider request. Turn it on when a collector is wired.
+otel = []
 
 [lints.rust]
 unsafe_code = "deny"

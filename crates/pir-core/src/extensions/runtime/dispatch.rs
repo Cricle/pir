@@ -973,10 +973,29 @@ impl ExtensionRuntime {
     /// call timeout. A throwing callback and an unknown/expired token are both
     /// errors, never a silent success.
     pub async fn call_session_callback(&self, callback_token: u64) -> anyhow::Result<()> {
+        self.invoke_session_callback("__pir_callSessionCallback", callback_token, "withSession")
+            .await
+    }
+
+    /// Run one deferred `newSession({setup})` callback (upstream
+    /// `agent-session-runtime.ts:273-279`): the callback receives the
+    /// replacement session's manager. Same one-shot token table, timeout and
+    /// error contract as [`Self::call_session_callback`].
+    pub async fn call_session_setup(&self, callback_token: u64) -> anyhow::Result<()> {
+        self.invoke_session_callback("__pir_callSessionSetup", callback_token, "setup")
+            .await
+    }
+
+    async fn invoke_session_callback(
+        &self,
+        entry: &str,
+        callback_token: u64,
+        label: &str,
+    ) -> anyhow::Result<()> {
         let deadline = self.arm_deadline();
         let result = tokio::time::timeout(
             self.call_timeout(),
-            self.invoke_str1("__pir_callSessionCallback", callback_token.to_string()),
+            self.invoke_str1(entry, callback_token.to_string()),
         )
         .await;
         // Same heap-cap diagnosis/recovery as `call_tool`: an interrupt or
@@ -1001,7 +1020,7 @@ impl ExtensionRuntime {
             }
             Err(_elapsed) => {
                 return Err(anyhow::anyhow!(
-                    "withSession callback timed out after {:?}",
+                    "{label} callback timed out after {:?}",
                     self.call_timeout()
                 ));
             }
@@ -1022,7 +1041,11 @@ impl ExtensionRuntime {
             parsed
                 .get("error")
                 .and_then(JsonValue::as_str)
-                .unwrap_or("withSession callback failed")
+                .unwrap_or(if label == "setup" {
+                    "setup callback failed"
+                } else {
+                    "withSession callback failed"
+                })
         ))
     }
 

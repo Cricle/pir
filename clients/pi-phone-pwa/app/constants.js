@@ -11,7 +11,6 @@ export const LOCAL_COMMAND_DEFINITIONS = [
   { name: "commands", description: "Browse commands, skills, and prompts" },
   { name: "sessions", description: "Browse saved sessions" },
   { name: "tree", description: "Browse the current session tree" },
-  { name: "cd", description: "Change Pi working directory", insertOnly: true },
   { name: "refresh", description: "Refresh snapshot" },
 ];
 

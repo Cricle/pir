@@ -9,42 +9,8 @@
 
 use std::path::PathBuf;
 
-use rquickjs::loader::{ImportAttributes, Loader, Resolver};
-use rquickjs::module::Declared;
-use rquickjs::{Context, Ctx, Module, Runtime, WriteOptions, WriteOptionsEndianness};
-
-/// Compile-time stub: resolves every bare specifier to itself and hands back an
-/// empty module, so shims that `import` other builtins still compile to
-/// bytecode. The bytecode records the specifier; the real runtime resolves it
-/// again through its own loader at `Module::load`/eval time.
-struct AnyResolver;
-impl Resolver for AnyResolver {
-    fn resolve<'js>(
-        &mut self,
-        _ctx: &Ctx<'js>,
-        _base: &str,
-        name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
-    ) -> rquickjs::Result<String> {
-        Ok(name.to_owned())
-    }
-}
-
-struct StubLoader;
-impl Loader for StubLoader {
-    fn load<'js>(
-        &mut self,
-        ctx: &Ctx<'js>,
-        name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
-    ) -> rquickjs::Result<Module<'js, Declared>> {
-        Module::declare(
-            ctx.clone(),
-            name.as_bytes().to_vec(),
-            "export default undefined;",
-        )
-    }
-}
+use pir::extensions::aot::{shim_write_options, AnyResolver, StubLoader};
+use rquickjs::{Context, Ctx, Module, Runtime};
 
 const MAGIC: &[u8; 8] = b"PIRQCJS\0";
 const FORMAT_VERSION: u32 = 1;
@@ -144,16 +110,7 @@ fn compile_shim(ctx: &Ctx<'_>, label: &str, module_name: &str, source: &str) -> 
     let module = declare_shim(ctx, module_name, source)
         .unwrap_or_else(|| panic!("{label}: source does not compile as an ES module"));
     let payload = module
-        .write(WriteOptions {
-            endianness: WriteOptionsEndianness::Native,
-            // Source text is dead once compiled, but `strip_debug` also drops
-            // each function's filename: a module that calls dynamic
-            // `import()` then fails with "no function filename for import()".
-            // Keep the debug table.
-            strip_source: true,
-            strip_debug: false,
-            ..Default::default()
-        })
+        .write(shim_write_options())
         .unwrap_or_else(|e| panic!("write {label}: {e}"));
 
     let mut blob = Vec::with_capacity(HEADER_LEN + payload.len());

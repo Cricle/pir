@@ -2,7 +2,6 @@ import { renderCommandSuggestions } from "./autocomplete-controller.js";
 import { createDeviceToken, refreshDevices, revokeDevice } from "./devices.js";
 import { logout } from "./shell.js";
 import {
-  handleInsertOnlyLocalCommand,
   insertSlashCommand,
   prepareParentSessionNew,
   prepareSessionSelection,
@@ -112,7 +111,20 @@ export function handleSheetButtonAction(button) {
   if (action === "new-parent-session") return handleNewParentSession(), true;
   if (action === "new-parallel-session") return handleSpawnActiveSession(), true;
   if (action === "tree") return openSheet("tree"), true;
-  if (action === "cd") return handleInsertOnlyCommand("cd"), true;
+  if (action === "rename-session") {
+    state.renamingSession = true;
+    state.sessionNameDraft = state.snapshotState?.sessionName || "";
+    renderSheet();
+    focusSessionNameInput();
+    return true;
+  }
+  if (action === "cancel-session-name") {
+    state.renamingSession = false;
+    state.sessionNameDraft = "";
+    renderSheet();
+    return true;
+  }
+  if (action === "save-session-name") return saveSessionName(), true;
   if (action === "catalog-more") {
     if (state.socket?.readyState === WebSocket.OPEN && state.catalogNextCursor) {
       state.catalogAppending = true;
@@ -182,24 +194,12 @@ function handleSpawnActiveSession() {
 }
 
 function handleRunLocalCommand(runLocalCommand) {
-  if (handleInsertOnlyLocalCommand(runLocalCommand)) {
-    closeSheet();
-    return;
-  }
-
   const result = tryHandleLocalCommand(`/${runLocalCommand}`, { hasAttachments: state.attachments.length > 0 });
   if (result === "handled") {
     el.promptInput.value = "";
     autoResizeTextarea();
     renderCommandSuggestions();
   }
-}
-
-/** Pre-fill an insert-only command (e.g. /cd) into the composer. */
-function handleInsertOnlyCommand(commandName) {
-  handleInsertOnlyLocalCommand(commandName);
-  closeSheet();
-  el.promptInput.focus();
 }
 
 function handleInsertRunCommand(runCommand) {
@@ -218,4 +218,55 @@ function handleInsertRunCommand(runCommand) {
 function handleSelectActiveSession(activeSessionId) {
   if (!prepareSessionSelection(activeSessionId)) return showToast("Not connected to Pi.", "error");
   closeSheet();
+}
+
+/**
+ * Focus the rename field and select the existing name, so the common case
+ * ("replace it") needs no second gesture.
+ *
+ * The input is re-created on every `renderSheet()`, so this must run after the
+ * render rather than being wired at construction time.
+ */
+function focusSessionNameInput() {
+  const input = el.sheetContent.querySelector("#session-name-input");
+  if (!(input instanceof HTMLInputElement)) return;
+  input.focus();
+  input.select();
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveSessionName();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      state.renamingSession = false;
+      state.sessionNameDraft = "";
+      renderSheet();
+    }
+  });
+}
+
+/**
+ * Send the rename and close the composer.
+ *
+ * Choosing the same name is a no-op rather than a round trip, and an empty name
+ * is refused here because the host errors on it anyway — the local message is
+ * the one that keeps the field open so the user can fix it.
+ */
+function saveSessionName() {
+  const input = el.sheetContent.querySelector("#session-name-input");
+  const name = input instanceof HTMLInputElement ? input.value.trim() : "";
+  if (!name) {
+    showToast("Enter a session name first.", "error");
+    return;
+  }
+  if (name === (state.snapshotState?.sessionName || "").trim()) {
+    state.renamingSession = false;
+    state.sessionNameDraft = "";
+    renderSheet();
+    return;
+  }
+  sendRpc({ type: "set_session_name", name });
+  state.renamingSession = false;
+  state.sessionNameDraft = "";
+  renderSheet();
 }

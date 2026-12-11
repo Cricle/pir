@@ -57,14 +57,34 @@ pub fn deep_merge_settings_values(base: &mut Value, overrides: &Value) {
 // ---------------------------------------------------------------------------
 
 /// Migrate legacy settings formats in place, before typed parsing:
-/// `queueMode` -> `steeringMode`; `websockets: boolean` -> `transport`;
-/// legacy `skills: {enableSkillCommands, customDirectories}` -> `skills:
-/// string[]` (with `enableSkillCommands` hoisted);
-/// `retry.maxDelayMs` -> `retry.provider.maxRetryDelayMs`.
+/// `showCacheMissNotices` -> `notices.*`; `queueMode` -> `steeringMode`;
+/// `websockets: boolean` -> `transport`; legacy `skills:
+/// {enableSkillCommands, customDirectories}` -> `skills: string[]` (with
+/// `enableSkillCommands` hoisted); `retry.maxDelayMs` ->
+/// `retry.provider.maxRetryDelayMs`.
 pub fn migrate_settings(settings: &mut Value) {
     let Some(map) = settings.as_object_mut() else {
         return;
     };
+
+    // showCacheMissNotices -> notices.*; keys already set in notices win
+    // (upstream settings-manager.ts:412-424, v1.6.1). Only a JSON BOOLEAN fans
+    // out; the legacy key is deleted either way (`delete` sits outside the
+    // `if` upstream).
+    if let Some(shown) = map.get("showCacheMissNotices").and_then(Value::as_bool) {
+        let mut merged = serde_json::Map::new();
+        merged.insert("cacheMisses".to_string(), Value::Bool(shown));
+        merged.insert("cacheWarming".to_string(), Value::Bool(shown));
+        merged.insert("compactionCosts".to_string(), Value::Bool(shown));
+        merged.insert("reasoningDrops".to_string(), Value::Bool(shown));
+        if let Some(Value::Object(existing)) = map.get("notices") {
+            for (key, value) in existing {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        map.insert("notices".to_string(), Value::Object(merged));
+    }
+    map.remove("showCacheMissNotices");
 
     // queueMode -> steeringMode
     if map.contains_key("queueMode") && !map.contains_key("steeringMode") {

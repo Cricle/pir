@@ -589,6 +589,7 @@ const TOOL_SURFACE_FEATURES: &[(&str, &str)] = &[
     ("subagent", "subagent"),
     ("tool_search", "tool-search"),
     ("todo", "todo"),
+    ("memory", "memory"),
     ("codemode", "extensions"),
     ("ctx_execute", "context-mode"),
     ("ctx_execute_file", "context-mode"),
@@ -608,12 +609,13 @@ const TOOL_SURFACE_FEATURES: &[(&str, &str)] = &[
 ///
 /// Only the builtins that are NOT default-on need this: a default-on builtin is
 /// already on the plan, so naming its tool changes nothing. `todo`,
-/// `subagent` and `mode` are therefore absent, and so are the `memory` /
-/// `phone` / `tool-repair` builtins, which register tools under names this
-/// table cannot map back (`memory` does register `memory`, but that name is
-/// also a plain tool name the core registry can hold, and the others register
-/// no tool, a server-derived name, or an internal seam).
+/// `subagent` and `mode` are therefore absent, and so are `phone` /
+/// `tool-repair` (they register no tool) and `mcp` (its `mcp__*` names are
+/// server-derived and cannot be known statically). `memory` IS listed:
+/// `builtin:memory` owns the only tool named `memory` in any shipped build,
+/// and the builtin is not default-on, so `--tools memory` needs it added.
 const TOOL_TO_BUILTIN: &[(&str, &str)] = &[
+    ("memory", "memory"),
     ("codemode", "codemode"),
     ("tool_search", "tool-search"),
     ("ctx_execute", "context-mode"),
@@ -683,6 +685,7 @@ fn tool_feature_compiled_in(feature: &str) -> bool {
         "subagent" => cfg!(feature = "subagent"),
         "tool-search" => cfg!(feature = "tool-search"),
         "todo" => cfg!(feature = "todo"),
+        "memory" => cfg!(feature = "memory"),
         "extensions" => cfg!(feature = "extensions"),
         "context-mode" => cfg!(feature = "context-mode"),
         // A row naming a feature this match does not know is treated as

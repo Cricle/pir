@@ -23,6 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pir::ai::types::{ContentBlock, Message, TextContent, UserMessage, UserRole};
 use pir::session_manager::{
     reset_session_list_file_reads, session_list_file_reads, SessionManager,
 };
@@ -58,6 +59,22 @@ fn test_cwd() -> String {
 /// The default root a run under `agent_dir` resolves at startup.
 fn startup_root(agent_dir: &Path) -> String {
     default_session_dir_under(agent_dir, &test_cwd())
+}
+
+/// One user message for the first-write append (the `SessionManager` write face
+/// takes the model-facing `Message`, not session entries).
+fn user_message(text: &str) -> Message {
+    Message::User(UserMessage {
+        role: UserRole::User,
+        content: vec![ContentBlock::Text(TextContent {
+            text: text.to_string(),
+            text_signature: None,
+        })],
+        tools_added: None,
+        tools_removed: None,
+        timestamp: pir::ai::util::now_ms(),
+        sections: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -103,7 +120,8 @@ fn a_new_session_after_the_switch_is_created_under_the_new_root() {
 
     // `/new` re-resolves before creating (worker `WorkerCommand::NewSession`).
     let root_b = source.resolve_with(&agent_b, &cwd);
-    let manager = SessionManager::create(&cwd, &root_b).expect("create session under the new root");
+    let mut manager =
+        SessionManager::create(&cwd, &root_b).expect("create session under the new root");
     let path = manager
         .session_file()
         .expect("a persisted session has a file")
@@ -118,17 +136,24 @@ fn a_new_session_after_the_switch_is_created_under_the_new_root() {
         "new session file must not land under the old root, got {}",
         path.display()
     );
-    // The new root is exactly where the manager put the file, and the root
-    // directory now exists (the picker scans it): `SessionManager::create`
-    // materializes the directory, the file lands on the first append.
+    // The new root is exactly where the manager put the file.
     assert_eq!(
         path.parent(),
         Some(Path::new(&root_b)),
         "the manager must hold the file under the re-resolved root"
     );
+    // v1.8.0 (`9063e9d1f`): the directory is created lazily, on the first
+    // session file write — `create` alone must not materialize it.
+    assert!(
+        !Path::new(&root_b).exists(),
+        "constructing the manager must not create the new root directory"
+    );
+    manager
+        .append_message(user_message("hello"))
+        .expect("append the first message");
     assert!(
         Path::new(&root_b).is_dir(),
-        "`/new` must have materialized the new root directory"
+        "`/new` must have materialized the new root directory on the first write"
     );
     assert!(
         !Path::new(&startup_root(&agent_a)).exists(),

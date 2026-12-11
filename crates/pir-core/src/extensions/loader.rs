@@ -1262,8 +1262,16 @@ impl ExtensionModuleLoader {
                 // cache before SWC. A valid hit returns an empty `js` payload;
                 // `Loader::load` loads the precompiled module directly. On a
                 // corrupt hit it evicts and falls through to this source.
+                //
+                // A source too small to repay a blob transaction is never
+                // keyed: the blob is ~2x the source, so reading it back costs
+                // more than the compile it replaces (measurement in the cache
+                // module's docs). `key` stays `None`, which also disables the
+                // write below, so such a module takes the plain compile path
+                // with no cache I/O at all.
                 let key = super::bytecode_cache::enabled()
                     .then(|| super::bytecode_cache::key(name, source.as_bytes()));
+                let key = key.filter(|_| super::bytecode_cache::worth_caching(source.len()));
                 if let Some(key) = key.as_deref() {
                     if let Some(_payload) = super::bytecode_cache::get(key) {
                         // Do not retain the raw source when the cache is hit;
@@ -1335,6 +1343,29 @@ impl ExtensionModuleLoader {
 #[doc(hidden)]
 pub fn module_kind_and_source_for_test(path: &Path) -> (npm_resolve::ModuleKind, Option<String>) {
     module_kind_and_source(path)
+}
+
+/// Canonical real file for a relative import from `importer`, using the same
+/// lexical join, percent-decode and candidate rules the module resolver uses
+/// (`Resolver::resolve` → `resolve_path`).
+///
+/// Shared with the install-time warm pass ([`super::warm`]) so it compiles
+/// exactly the files the runtime would load, including the `.js`→`.ts`
+/// NodeNext spelling and the `.mjs`→`.mts` / `.cjs`→`.cts` ones. Returns
+/// `None` for a non-relative specifier, an unresolvable one, or a path that
+/// does not name a real file.
+pub(super) fn resolve_relative_module(importer: &Path, specifier: &str) -> Option<PathBuf> {
+    let (path_part, _suffix) = split_specifier_suffix(specifier);
+    if !is_relative_specifier(path_part) {
+        return None;
+    }
+    let base = importer.parent()?.join(percent_decode(path_part));
+    // Dot segments in relative specifiers have URL semantics; the candidate
+    // still has to be a real file, exactly as `resolve_path` requires.
+    let target = normalize_lexically(&base);
+    candidate_paths(&target)
+        .into_iter()
+        .find_map(|candidate| canonical_file(&candidate))
 }
 
 /// Test seam over the loader's relative-import probing: the first existing
@@ -1944,23 +1975,12 @@ impl rquickjs::loader::Loader for ExtensionModuleLoader {
         };
         let module = Module::declare(ctx.clone(), name, js)?;
         // Compile once, then persist for the next start (best-effort: a
-        // read-only cache dir never fails a load).
+        // read-only cache dir never fails a load). The options live in
+        // `aot::module_write_options` because the install-time warm pass
+        // writes the same cache with the same options — a blob's meaning
+        // depends on how it was written (see that function's docs).
         if let Some(key) = source.key.as_deref() {
-            if let Ok(bytes) = module.write(rquickjs::WriteOptions {
-                endianness: rquickjs::WriteOptionsEndianness::Native,
-                // NOT `strip_debug`: that also drops the function filename,
-                // and QuickJS then rejects dynamic `import()` at run time with
-                // "no function filename for import()". The AOT generator keeps
-                // debug info for exactly this reason (see `pir_gen_bytecode`).
-                strip_debug: false,
-                // NOT `strip_source` either: extension code is user code, and
-                // a stripped blob makes `Function.prototype.toString()` (and
-                // therefore `util.format("%s", fn)`, `String(fn)`, source
-                // reflection in tooling) answer "[native code]". The embedded
-                // shims are ours and stay stripped.
-                strip_source: false,
-                ..Default::default()
-            }) {
+            if let Ok(bytes) = module.write(super::aot::module_write_options()) {
                 super::bytecode_cache::put(key, &bytes);
             }
         }

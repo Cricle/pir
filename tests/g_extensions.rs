@@ -11,6 +11,8 @@ mod codemode_worker;
 mod extensions_audit_fixes;
 #[path = "suites/extensions_events.rs"]
 mod extensions_events;
+#[path = "suites/extensions_jit.rs"]
+mod extensions_jit;
 #[path = "suites/extensions_js_stream.rs"]
 mod extensions_js_stream;
 // Configurable QuickJS resource limits (`extensionLimits` / `PI_EXT_*`).
@@ -27,6 +29,8 @@ mod extensions_wiring;
 mod js_extension_api;
 #[path = "suites/npm_resolve_units.rs"]
 mod npm_resolve_units;
+#[path = "suites/subagent_messaging.rs"]
+mod subagent_messaging;
 #[path = "suites/subagent_strict.rs"]
 mod subagent_strict;
 #[path = "suites/system_prompt_options_units.rs"]

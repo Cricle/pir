@@ -108,12 +108,25 @@ export interface SizeRow {
   size: string
 }
 
+/**
+ * Release binary sizes by feature set, across two build profiles.
+ *
+ * The first three rows are the embed profile from `docs/sdk.md` (opt-level
+ * `"s"`, fat LTO, one codegen unit) — the sizes a consumer of the crate pays.
+ * The last two are the default `[profile.release]` (opt-level 3, *thin* LTO,
+ * four codegen units, stripped): what `cargo build --release` produces with no
+ * overrides. They are not comparable row-for-row, which is why the footnote
+ * names both profiles instead of implying one table.
+ *
+ * `pir, full` was re-measured at 77.5 MiB by `scripts/perf/site_facts.py`; the
+ * 73.3 MiB it replaced came from the 0.3.4 planning document and had drifted.
+ */
 export const sizeTable: SizeRow[] = [
   { features: 'sdk only', size: '8.67 MiB' },
   { features: 'sdk, session, skills + tool', size: '9.15 MiB' },
   { features: 'sdk, session, skills, tool, provider-openai', size: '10.11 MiB' },
-  { features: 'pir-minimal (zero features)', size: '13.7 MiB' },
-  { features: 'pir, full', size: '73.3 MiB' },
+  { features: 'pir-minimal (zero features)', size: '12.74 MiB' },
+  { features: 'pir, full', size: '77.5 MiB' },
 ]
 
 export interface ExampleRow {

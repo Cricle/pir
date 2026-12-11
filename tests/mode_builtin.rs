@@ -71,6 +71,21 @@ struct FakeUi {
     last_select_title: Mutex<Option<String>>,
     /// `(title, prefill)` of every editor dialog opened.
     editor_requests: Mutex<Vec<(String, String)>>,
+    /// Every static widget registration: `(key, lines, placement)`.
+    static_widgets: Mutex<Vec<(String, Vec<String>, pir::plugins::services::WidgetPlacement)>>,
+    /// Every factory widget registration: `(key, factory, placement)`.
+    factory_widgets: Mutex<
+        Vec<(
+            String,
+            Arc<dyn pir::plugins::services::WidgetFactory>,
+            pir::plugins::services::WidgetPlacement,
+        )>,
+    >,
+    /// Keys cleared through `clear_widget`.
+    cleared_widgets: Mutex<Vec<String>>,
+    /// Number of `ctx.ui.custom` opens, so the panel's opener can be
+    /// asserted without a terminal.
+    custom_opens: Mutex<u32>,
 }
 
 impl Default for FakeUi {
@@ -82,6 +97,10 @@ impl Default for FakeUi {
             select_values: Mutex::new(Vec::new()),
             last_select_title: Mutex::new(None),
             editor_requests: Mutex::new(Vec::new()),
+            static_widgets: Mutex::new(Vec::new()),
+            factory_widgets: Mutex::new(Vec::new()),
+            cleared_widgets: Mutex::new(Vec::new()),
+            custom_opens: Mutex::new(0),
         }
     }
 }
@@ -92,6 +111,66 @@ impl FakeUi {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The last factory registered under `key`, if any.
+    fn factory(&self, key: &str) -> Option<Arc<dyn pir::plugins::services::WidgetFactory>> {
+        self.factory_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(cell, _, _)| cell == key)
+            .map(|(_, factory, _)| Arc::clone(factory))
+    }
+
+    /// Render the last factory registered under `key` at `width`.
+    fn widget_at(&self, key: &str, width: usize) -> Option<Vec<String>> {
+        let factory = self.factory(key)?;
+        Some(
+            factory.render(&pir::plugins::services::FactoryRenderContext {
+                width,
+                theme: None,
+                footer_data: None,
+                request_render: None,
+            }),
+        )
+    }
+
+    /// The last static registration under `key`, if any.
+    fn static_widget(&self, key: &str) -> Option<Vec<String>> {
+        self.static_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(cell, _, _)| cell == key)
+            .map(|(_, lines, _)| lines.clone())
+    }
+
+    fn factory_placement(&self, key: &str) -> Option<pir::plugins::services::WidgetPlacement> {
+        self.factory_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(cell, _, _)| cell == key)
+            .map(|(_, _, placement)| *placement)
+    }
+
+    fn was_cleared(&self, key: &str) -> bool {
+        self.cleared_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|cell| cell == key)
+    }
+
+    fn custom_opens(&self) -> u32 {
+        *self
+            .custom_opens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Select the first option whose value starts with `prefix`.
@@ -156,6 +235,44 @@ impl UiService for FakeUi {
         // A dismissed read-only review (Esc).
         Box::pin(async { Ok(None) })
     }
+
+    fn set_widget_static(
+        &self,
+        key: &str,
+        lines: &[String],
+        placement: pir::plugins::services::WidgetPlacement,
+    ) {
+        self.static_widgets
+            .lock()
+            .unwrap()
+            .push((key.to_owned(), lines.to_vec(), placement));
+    }
+
+    fn clear_widget(&self, key: &str) {
+        self.cleared_widgets.lock().unwrap().push(key.to_owned());
+    }
+
+    fn set_widget(
+        &self,
+        key: &str,
+        factory: Arc<dyn pir::plugins::services::WidgetFactory>,
+        placement: pir::plugins::services::WidgetPlacement,
+    ) {
+        self.factory_widgets
+            .lock()
+            .unwrap()
+            .push((key.to_owned(), factory, placement));
+    }
+
+    fn custom(
+        &self,
+        _factory: Arc<dyn pir::plugins::services::OverlayComponentFactory>,
+        _options: DialogOptions,
+    ) -> ServiceFuture<'static, ServiceResult<Option<Value>>> {
+        *self.custom_opens.lock().unwrap() += 1;
+        // A dismissed panel (Esc).
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Captures follow-up user messages sent by the approval flow.
@@ -190,8 +307,11 @@ fn host_with_plan(
     ui: Arc<FakeUi>,
     messages: Arc<FakeMessages>,
 ) -> (PluginHost, Arc<dyn AgentPlugin>) {
-    let plugin = instantiate_builtin("mode").expect("mode builtin is compiled in");
-    let host = PluginHost::build(None, vec![Arc::clone(&plugin)]);
+    // Plan mode is defined by `builtin:plan`: without it the host has no
+    // definition to enter, and `submit_plan` is not registered at all.
+    let plugins = mode_plugins();
+    let plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
     host.bind_context(
         PluginServices::new()
             .with_session(session)
@@ -343,12 +463,24 @@ impl SessionService for FakeSession {
     }
 }
 
+/// Every plugin a session-mode host needs: the state owner plus the two mode
+/// definitions. A build that loads only `mode` has no modes to enter, which the
+/// registry tests pin separately.
+fn mode_plugins() -> Vec<Arc<dyn AgentPlugin>> {
+    vec![
+        instantiate_builtin("mode").expect("mode builtin is compiled in"),
+        instantiate_builtin("foreman").expect("foreman builtin is compiled in"),
+        instantiate_builtin("plan").expect("plan builtin is compiled in"),
+    ]
+}
+
 fn host_with(
     session: Arc<FakeSession>,
     status: Arc<FakeStatus>,
 ) -> (PluginHost, Arc<dyn AgentPlugin>) {
-    let plugin = instantiate_builtin("mode").expect("mode builtin is compiled in");
-    let host = PluginHost::build(None, vec![Arc::clone(&plugin)]);
+    let plugins = mode_plugins();
+    let plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
     host.bind_context(
         PluginServices::new()
             .with_session(session)
@@ -363,8 +495,9 @@ fn host_with_ui(
     status: Arc<FakeStatus>,
     ui: Arc<FakeUi>,
 ) -> (PluginHost, Arc<dyn AgentPlugin>) {
-    let plugin = instantiate_builtin("mode").expect("mode builtin is compiled in");
-    let host = PluginHost::build(None, vec![Arc::clone(&plugin)]);
+    let plugins = mode_plugins();
+    let plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
     host.bind_context(
         PluginServices::new()
             .with_session(session)
@@ -589,15 +722,15 @@ fn mode_builtin_registers_a_command_not_a_tool() {
     let mut ctx = RegistrationContext::new(&mut registrations);
     plugin.register(&mut ctx).expect("register mode plugin");
 
-    // The mode/foreman/approvals surfaces are commands, never model tools.
-    // The one registered tool is `submit_plan`, the explicit plan-mode exit
-    // surface; it stays hidden from the model unless plan mode is active.
+    // The mode/foreman/approvals surfaces are commands, never model tools, and
+    // the host registers NO tool: `submit_plan` belongs to `builtin:plan`, so a
+    // build without it has no phantom plan tool in its available set.
     let tool_names: Vec<&str> = registrations
         .tools
         .iter()
         .map(|(def, _)| def.name.as_str())
         .collect();
-    assert_eq!(tool_names, vec!["submit_plan"], "{tool_names:?}");
+    assert!(tool_names.is_empty(), "{tool_names:?}");
     assert_eq!(registrations.commands.len(), 3);
     let names: Vec<&str> = registrations
         .commands
@@ -611,6 +744,22 @@ fn mode_builtin_registers_a_command_not_a_tool() {
         .commands
         .iter()
         .all(|(_, backend)| matches!(backend, Some(pir::plugins::CommandBackend::Rust(_)))));
+    // `ctrl+shift+m`: the full-screen foreman panel. The chord is the mode
+    // builtin's own; it must be registered as a Rust shortcut, not as a
+    // generic command, so the TUI consumes the key before the editor sees it.
+    assert!(
+        registrations
+            .shortcuts
+            .iter()
+            .any(|(def, backend)| def.key == "ctrl+shift+m"
+                && matches!(backend, Some(pir::plugins::ShortcutBackend::Rust(_)))),
+        "{:?}",
+        registrations
+            .shortcuts
+            .iter()
+            .map(|(def, _)| def.key.as_str())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         plugin.events(),
         EventInterest::List(vec![
@@ -626,16 +775,154 @@ fn mode_builtin_registers_a_command_not_a_tool() {
     );
 }
 
+/// The band is the mode-specific surface: it appears under the editor while a
+/// foreman/plan session runs, names what the mode is *doing*, and disappears in
+/// normal mode. It is a factory widget, so this needs only the UI service.
+#[tokio::test(flavor = "current_thread")]
+async fn the_foreman_band_follows_the_mode() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    let band = ui
+        .widget_at("foreman_band", 160)
+        .expect("foreman mode publishes the band");
+    let line = band.join("\n");
+    // The band speaks the dock's language (`Foreman · planning · …`), not the
+    // footer's: `MODE:`/`PHASE:` stay in the status cells below it.
+    assert!(line.starts_with("Foreman · planning"), "{line}");
+    assert!(!line.contains("MODE:"), "{line}");
+    assert!(!line.contains("PHASE:"), "{line}");
+    assert!(line.contains("ctrl+shift+m"), "{line}");
+    assert_eq!(
+        ui.factory_placement("foreman_band"),
+        Some(pir::plugins::services::WidgetPlacement::BelowEditor),
+        "the band belongs under the editor, above the footer"
+    );
+
+    // Back to normal: no foreman row may linger.
+    host.dispatch_command("mode", "normal")
+        .await
+        .expect("leave foreman");
+    assert!(
+        ui.was_cleared("foreman_band"),
+        "normal mode must retire the band"
+    );
+}
+
+/// A foreman↔plan switch keeps the same initial phase (`PLANNING`), so a
+/// phase-change check alone would leave the band on the old label. Pin the
+/// mode-driven repaint explicitly.
+#[tokio::test(flavor = "current_thread")]
+async fn switching_between_foreman_and_plan_repaints_the_band() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    assert!(ui
+        .widget_at("foreman_band", 160)
+        .unwrap_or_default()
+        .join("\n")
+        .starts_with("Foreman"));
+
+    // The transition that broke the naive implementation: both modes start at
+    // `PLANNING`, so only the mode itself changed.
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("switch to plan");
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .expect("the band follows the mode")
+        .join("\n");
+    assert!(line.starts_with("Plan"), "{line}");
+    assert!(!line.contains("Foreman"), "{line}");
+    // The plan's own chord, not the foreman one: the old hint opened the
+    // wrong panel.
+    assert!(line.contains("ctrl+shift+n"), "{line}");
+    assert!(!line.contains("ctrl+shift+m"), "{line}");
+}
+
+/// The pending count has exactly one home: the footer's `APPROVALS:` cell. A
+/// static badge painted the same number on a second row, on top of the footer
+/// cell and the band, so three lines said one thing. The band names the action
+/// (`/approvals`) instead, and the badge is gone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_approval_does_not_grow_a_second_badge_row() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    assert_eq!(
+        status.text("foreman_approvals"),
+        None,
+        "an empty queue publishes no cell"
+    );
+
+    // The approval badge used to share this key and register a static widget.
+    assert!(
+        ui.widget_at("foreman_approvals", 160).is_none(),
+        "the count belongs to the footer cell, not a second dock row"
+    );
+}
+
+/// `/foreman panel` and the `ctrl+shift+m` shortcut share one opener, and that
+/// opener goes through `UiService::custom` — the same admission path `/todos`
+/// uses. Without a UI the command reports how to get the state as text.
+#[tokio::test(flavor = "current_thread")]
+async fn the_foreman_panel_opens_through_the_custom_overlay_slot() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    host.dispatch_command("foreman", "panel")
+        .await
+        .expect("open the panel");
+    assert_eq!(ui.custom_opens(), 1, "the panel rides ctx.ui.custom");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_foreman_panel_says_what_to_do_without_a_ui() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+
+    let outcome = host
+        .dispatch_command("foreman", "panel")
+        .await
+        .expect("command resolves");
+    let error = outcome.error.unwrap_or_default();
+    assert!(
+        error.contains("/foreman status"),
+        "a UI-less host must be pointed at the text form: {error}"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn foreman_hides_non_allowlisted_tool_declarations() {
     let session = FakeSession::new(true, &["subagent", "read"]);
     let status = Arc::new(FakeStatus::default());
     let (host, plugin) = host_with(session, status);
 
+    // The baseline hides the approval-exit tool: `builtin:plan` owns it, but
+    // only plan mode may call it, so every other mode keeps it out of the
+    // declaration. Nothing else is hidden with no lane chosen.
     assert_eq!(
         plugin.hidden_tool_declarations(),
         vec!["submit_plan".to_owned()],
-        "normal mode only hides the plan-exit tool"
+        "normal mode hides only the plan-exit tool"
     );
 
     host.dispatch_command("mode", "foreman")
@@ -2412,11 +2699,13 @@ async fn submit_plan_is_hidden_outside_plan_mode_and_rejects_empty_plans() {
     let status = Arc::new(FakeStatus::default());
     let (host, plugin) = host_with(session, status);
 
-    // Normal mode hides submit_plan from the model-facing declarations.
+    // Outside plan mode the approval-exit tool is not advertised: the mode
+    // that accepts plans owns the only call site, and the hard gate below is
+    // what refuses a guessed call.
     let hidden = plugin.hidden_tool_declarations();
     assert!(
         hidden.iter().any(|name| name == "submit_plan"),
-        "submit_plan hidden in normal mode: {hidden:?}"
+        "normal mode must hide the plan-exit tool: {hidden:?}"
     );
 
     // Calling it in normal mode is blocked as an unlisted tool.
@@ -4329,4 +4618,412 @@ async fn an_explicit_check_replaces_the_planned_source() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// The reviewer gate's payload shapes
+//
+// `subagent` now runs in the background by default, so a run's transcript
+// carries the same result twice: the synchronous `toolResult` the model sees
+// (a shell whose `details.results` is absent) and the later
+// `backgroundToolResult` custom message that actually holds the verdict. The
+// gate used to read only the shell, so a passing reviewer was invisible and
+// every foreman run settled `UNVERIFIED`. These pin the shapes by hand
+// because one end-to-end run cannot show which of them the gate consumed.
+// ---------------------------------------------------------------------------
+
+use pir::plugins::builtin::mode::{reviewer_passed_for_tests, worker_failed_for_tests};
+
+/// The synchronous result the model sees when a `subagent` call goes to the
+/// background: no `details.results`, only a pointer to the call id.
+fn background_shell(call_id: &str) -> serde_json::Value {
+    json!({
+        "role": "toolResult",
+        "toolCallId": call_id,
+        "toolName": "subagent",
+        "content": [{"type": "text", "text":
+            format!("Tool 'subagent' is running in the background (callId: {call_id}).")}],
+        "details": {"background": true, "callId": call_id, "toolName": "subagent"},
+        "isError": false,
+    })
+}
+
+/// The custom message the background result arrives as, nested exactly as the
+/// runtime writes it: the agent results sit one `details` level below the
+/// notice's own `details`.
+fn background_result(call_id: &str, verdict: &str) -> serde_json::Value {
+    json!({
+        "role": "custom",
+        "customType": "backgroundToolResult",
+        "content": format!("<background-tool-result tool=\"subagent\" callId=\"{call_id}\" status=\"ok\">{verdict}</background-tool-result>"),
+        "display": false,
+        "details": {
+            "callId": call_id,
+            "toolName": "subagent",
+            "status": "ok",
+            "details": {
+                "mode": "single",
+                "results": [{
+                    "agent": "reviewer",
+                    "exitCode": 0,
+                    "messages": [
+                        {"role": "user", "content": [{"type": "text", "text": "verify"}]},
+                        {"role": "assistant", "content": [{"type": "text", "text": verdict}]}
+                    ]
+                }]
+            }
+        },
+    })
+}
+
+fn gate_payload(messages: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({"context": {"llmMessages": messages, "contextEntries": []}})
+}
+
+#[test]
+fn a_background_reviewer_pass_is_seen_by_the_gate() {
+    // Only the custom message carries the verdict; the shell in `llmMessages`
+    // must not shadow it.
+    let payload = gate_payload(vec![background_result("call-9", "PASS\nEvidence: ok")]);
+    assert!(reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn the_shell_alone_is_not_a_verdict() {
+    // The empty shell says "running in the background". If the gate ever reads
+    // it as the result, every foreman run ends UNVERIFIED even after a PASS.
+    let payload = gate_payload(vec![background_shell("call-9")]);
+    assert!(!reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_custom_message_in_context_entries_is_read_too() {
+    // The projection renders a `custom_message` as plain user text and drops
+    // `details`, so the structured form survives only in `contextEntries`.
+    let payload = json!({"context": {
+        "llmMessages": [background_shell("call-9")],
+        "contextEntries": [{"sourceEntry": {
+            "type": "custom_message",
+            "custom_type": "backgroundToolResult",
+            "content": "PASS\nEvidence: ok",
+            "details": background_result("call-9", "PASS\nEvidence: ok").get("details").cloned().unwrap(),
+        }}],
+    }});
+    assert!(reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_reviewer_fail_is_a_fail() {
+    let payload = gate_payload(vec![background_result("call-9", "FAIL\nEvidence: no")]);
+    assert!(!reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn another_calls_result_does_not_count() {
+    let payload = gate_payload(vec![background_result("call-other", "PASS\nEvidence: ok")]);
+    assert!(!reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_fail_is_not_overridden_by_json_quoted_later() {
+    // A reviewer that says FAIL on its first line and then quotes the format
+    // example (or an embedded CI result) must stay a FAIL. The old parser
+    // scanned the whole message for `{...}`, so a quoted `verdict: PASS` won.
+    let fail_then_example = "FAIL\nEvidence: the smoke command exited 3.\n\
+        Format example: {\"verdict\":\"PASS\",\"evidence\":\"...\"}";
+    let payload = gate_payload(vec![background_result("call-9", fail_then_example)]);
+    assert!(!reviewer_passed_for_tests(&payload, "call-9"));
+
+    // A quoted `result`/`status` key is not this contract's verdict at all.
+    let quoted_status =
+        "FAIL\nEvidence: the upstream log said {\"status\":\"PASS\"} but the run died.";
+    let payload = gate_payload(vec![background_result("call-9", quoted_status)]);
+    assert!(!reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_first_line_pass_with_evidence_is_still_a_pass() {
+    // Tightening the parser must not reject an ordinary clean PASS: the old
+    // `CRITERIA` reversal marker made `PASS: all criteria met` a failure.
+    let payload = gate_payload(vec![background_result(
+        "call-9",
+        "PASS: all criteria met; no failures found.",
+    )]);
+    assert!(reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_message_wrapped_context_entry_is_matched() {
+    // A projected entry wraps a persisted message as `{sourceEntry, messages}`,
+    // and the tool fields then live at `sourceEntry.message.*`. Reading only
+    // the `details` shapes left this entry unmatched, so the gate saw only the
+    // shell and could never find a verdict.
+    let payload = json!({"context": {
+        "llmMessages": [],
+        "contextEntries": [{
+            "sourceEntry": {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-9",
+                    "toolName": "subagent",
+                    "content": [{"type": "text", "text": "PASS\nEvidence: ok"}],
+                    "isError": false,
+                },
+            },
+            "messages": [],
+        }],
+    }});
+    assert!(reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+/// The payload `worker_failed_for_tests` reads: one background notice.
+fn worker_gate_payload(message: serde_json::Value) -> serde_json::Value {
+    gate_payload(vec![message])
+}
+
+#[test]
+fn a_background_worker_that_errored_is_a_failure() {
+    // The synchronous shell is always `ToolResult::ok`, so `isError` is dead
+    // for a background call; `details.status` is the flag that carries it.
+    let mut message = background_result("call-9", "worker finished");
+    message["details"]["status"] = json!("error");
+    message["details"]["details"]["results"][0]["agent"] = json!("worker");
+    assert!(worker_failed_for_tests(
+        &worker_gate_payload(message),
+        "call-9"
+    ));
+}
+
+#[test]
+fn a_refused_subagent_that_ran_nothing_is_a_failure() {
+    // `subagent`'s parameter/trust gates answer `ok` with an empty child list
+    // and a message that carries no failure wording at all. The empty list is
+    // the only signal, and it used to read as a successful worker: a later
+    // reviewer PASS then certified work nobody did. The text here is
+    // deliberately neutral so the empty-result rule is what decides.
+    let mut message = background_result("call-9", "Provide exactly one mode.");
+    message["details"]["details"]["results"] = json!([]);
+    message["details"]["status"] = json!("ok");
+    assert!(worker_failed_for_tests(
+        &worker_gate_payload(message),
+        "call-9"
+    ));
+}
+
+#[test]
+fn a_clean_worker_result_is_not_a_failure() {
+    let mut message = background_result("call-9", "worker finished");
+    message["details"]["details"]["results"][0]["agent"] = json!("worker");
+    assert!(!worker_failed_for_tests(
+        &worker_gate_payload(message),
+        "call-9"
+    ));
+}
+
+#[test]
+fn a_worker_that_exited_non_zero_is_a_failure() {
+    let mut message = background_result("call-9", "worker finished");
+    message["details"]["details"]["results"][0]["agent"] = json!("worker");
+    message["details"]["details"]["results"][0]["exitCode"] = json!(2);
+    assert!(worker_failed_for_tests(
+        &worker_gate_payload(message),
+        "call-9"
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// The foreman panel component
+//
+// `foreman_panel_for_tests` is the public seam (the same shape `todo` and
+// `subagent` expose): the component itself is engine-internal, so the tests
+// that pin its render/key/live-refresh behaviour drive it directly instead of
+// reaching a terminal.
+// ---------------------------------------------------------------------------
+
+use pir::plugins::builtin::mode::foreman_panel_for_tests;
+use pir::plugins::services::{FactoryRenderContext, OverlayComponent, OverlayDone};
+use std::sync::atomic::AtomicU32;
+
+fn panel_snapshot() -> Arc<RwLock<pir::plugins::builtin::mode::panel::ForemanSnapshot>> {
+    Arc::new(RwLock::new(
+        pir::plugins::builtin::mode::panel::ForemanSnapshot {
+            mode: Some(pir::plugins::builtin::mode::ModeId::new("foreman")),
+            phase: Some(pir::plugins::builtin::mode::Phase::Delegating),
+            ..Default::default()
+        },
+    ))
+}
+
+fn panel_component(
+    snapshot: Arc<RwLock<pir::plugins::builtin::mode::panel::ForemanSnapshot>>,
+    done: OverlayDone,
+) -> Arc<dyn OverlayComponent> {
+    foreman_panel_for_tests(snapshot, done)
+}
+
+fn render(component: &Arc<dyn OverlayComponent>, width: usize) -> String {
+    component
+        .render(&FactoryRenderContext {
+            width,
+            theme: None,
+            footer_data: None,
+            request_render: None,
+        })
+        .join("\n")
+}
+
+#[test]
+fn the_foreman_panel_renders_the_active_mode_and_phase() {
+    let component = panel_component(panel_snapshot(), Arc::new(|_| {}));
+    let joined = render(&component, 120);
+    assert!(
+        joined.contains("Mode panel · Foreman · delegating"),
+        "{joined}"
+    );
+    // The panel opens with what is happening; the settings are the reference
+    // section at the bottom.
+    assert!(joined.contains("Now: delegating to workers"), "{joined}");
+    assert!(joined.contains("Settings: worktree=off"), "{joined}");
+}
+
+#[test]
+fn the_foreman_panel_re_reads_its_source_each_frame() {
+    let snapshot = panel_snapshot();
+    let component = panel_component(Arc::clone(&snapshot), Arc::new(|_| {}));
+    assert!(render(&component, 120).contains("delegating to workers"));
+    snapshot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .phase = Some(pir::plugins::builtin::mode::Phase::Review);
+    assert!(render(&component, 120).contains("reviewing the workers' output"));
+}
+
+#[test]
+fn escape_closes_the_foreman_panel_exactly_once() {
+    let hits = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&hits);
+    let component = panel_component(
+        panel_snapshot(),
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    component.handle_input("\u{1b}");
+    component.handle_input("\u{1b}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn other_keys_do_not_close_the_foreman_panel() {
+    let hits = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&hits);
+    let component = panel_component(
+        panel_snapshot(),
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    component.handle_input("j");
+    component.handle_input("\t");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_foreman_panel_asks_the_host_to_repaint() {
+    let component = panel_component(panel_snapshot(), Arc::new(|_| {}));
+    assert!(component.live_refresh());
+}
+
+#[test]
+fn a_pass_whose_evidence_starts_with_criteria_is_a_pass() {
+    // `PASS criteria met` was a reversal because the marker list contained
+    // `CRITERIA`; the marker only means anything when the criteria are *not*
+    // met. Both of these are ordinary passes.
+    for verdict in [
+        "PASS criteria met, all tests green",
+        "PASS: criteria satisfied",
+        "PASS: all criteria met; no failures found.",
+    ] {
+        let payload = gate_payload(vec![background_result("call-9", verdict)]);
+        assert!(
+            reviewer_passed_for_tests(&payload, "call-9"),
+            "`{verdict}` must be a pass"
+        );
+    }
+    // The reversal it was written for still fails.
+    for verdict in [
+        "PASS criteria not met",
+        "PASS: criteria unmet; the smoke command exited 3",
+        "PASS criteria failed",
+    ] {
+        let payload = gate_payload(vec![background_result("call-9", verdict)]);
+        assert!(
+            !reviewer_passed_for_tests(&payload, "call-9"),
+            "`{verdict}` must not be a pass"
+        );
+    }
+}
+
+#[test]
+fn an_errored_background_notice_cannot_certify_a_reviewer_pass() {
+    // The synchronous shell is always `ok`; the notice's `status` is the flag
+    // that carries a background failure. `reviewer_passed` never read it, so a
+    // run whose reviewer leg completed but whose notice says `error` was
+    // certified as verified.
+    let mut notice = background_result("call-9", "PASS: everything checks out");
+    notice["details"]["status"] = json!("error");
+    let payload = gate_payload(vec![notice]);
+    assert!(
+        !reviewer_passed_for_tests(&payload, "call-9"),
+        "an errored notice is not a pass"
+    );
+
+    // Same notice with `status: "ok"` still passes, so the fix is not blanket.
+    let mut notice = background_result("call-9", "PASS: everything checks out");
+    notice["details"]["status"] = json!("ok");
+    let payload = gate_payload(vec![notice]);
+    assert!(reviewer_passed_for_tests(&payload, "call-9"));
+}
+
+#[test]
+fn a_message_wrapped_errored_entry_is_a_failure_for_both_gates() {
+    // The authoritative `contextEntries` shape nests the message, so
+    // `isError` lives at `sourceEntry.message.isError`. Reading only the
+    // wrapper made the check dead there — for the worker gate and the reviewer
+    // gate alike.
+    let payload = json!({"context": {
+        "llmMessages": [],
+        "contextEntries": [{
+            "sourceEntry": {
+                "type": "message",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-9",
+                    "toolName": "subagent",
+                    "content": [{"type": "text", "text": "PASS\nEvidence: ok"}],
+                    "isError": true,
+                    "details": {
+                        "mode": "single",
+                        "results": [{
+                            "agent": "reviewer",
+                            "exitCode": 0,
+                            "messages": [
+                                {"role": "assistant", "content": [{"type": "text", "text": "PASS\nEvidence: ok"}]}
+                            ]
+                        }]
+                    }
+                }
+            },
+            "messages": [],
+        }],
+    }});
+    assert!(
+        !reviewer_passed_for_tests(&payload, "call-9"),
+        "an errored entry must not certify"
+    );
+    assert!(
+        worker_failed_for_tests(&payload, "call-9"),
+        "an errored entry must count as a failed worker"
+    );
 }

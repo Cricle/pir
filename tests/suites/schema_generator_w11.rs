@@ -73,7 +73,7 @@ fn w11_rendered_schemas_match_committed_artifacts() {
     }
 }
 
-/// The four committed files are the only artifacts rendered, so a new schema
+/// The committed files are the only artifacts rendered, so a new schema
 /// cannot be added to the generator without a committed counterpart (and vice
 /// versa) unnoticed.
 #[test]
@@ -84,6 +84,7 @@ fn w11_generator_renders_exactly_the_committed_artifacts() {
         rendered,
         vec![
             "schemas/keybindings.schema.json",
+            "schemas/mcp.schema.json",
             "schemas/models.schema.json",
             "schemas/settings.schema.json",
             "schemas/theme.schema.json",
@@ -396,8 +397,9 @@ fn w11_keybindings_key_id_pattern_is_regex_escaped() {
 // settings.schema.json
 // ---------------------------------------------------------------------------
 
-/// The seven booleans whose runtime defaults live in
-/// `config::defaults::settings_defaults` are published with those defaults.
+/// The booleans whose runtime defaults live in
+/// `config::defaults::settings_defaults` (plus the nested `notices.*` group,
+/// whose defaults are all `false`) are published with those defaults.
 #[test]
 fn w11_settings_publish_the_documented_boolean_defaults() {
     let settings = rendered("settings.schema.json");
@@ -405,7 +407,10 @@ fn w11_settings_publish_the_documented_boolean_defaults() {
     for (path, expected) in [
         (vec!["compaction", "enabled"], true),
         (vec!["hideThinkingBlock"], false),
-        (vec!["showCacheMissNotices"], false),
+        (vec!["notices", "cacheMisses"], false),
+        (vec!["notices", "cacheWarming"], false),
+        (vec!["notices", "compactionCosts"], false),
+        (vec!["notices", "reasoningDrops"], false),
         (vec!["collapseChangelog"], false),
         (vec!["enableInstallTelemetry"], true),
         (vec!["enableAnalytics"], false),

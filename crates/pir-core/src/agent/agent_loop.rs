@@ -62,7 +62,20 @@ use serde_json::Value as JsonValue;
 /// Emissions are skipped entirely when neither face wants the event
 /// (fast-path registry checks), so extension-free runs pay nothing.
 async fn emit_extension(deps: &LoopDeps, event: &str, payload: serde_json::Value) {
-    let (wants_native, wants_js) = extension_event_faces(deps, event);
+    let faces = extension_event_faces(deps, event);
+    emit_extension_to_faces(deps, event, faces, payload).await;
+}
+
+/// [`emit_extension`] past the face check: `faces` is the
+/// [`extension_event_faces`] answer the caller already has, so this path does
+/// not pay the registry probes twice.
+async fn emit_extension_to_faces(
+    deps: &LoopDeps,
+    event: &str,
+    faces: (bool, bool),
+    payload: serde_json::Value,
+) {
+    let (wants_native, wants_js) = faces;
     if !wants_native && !wants_js {
         return;
     }
@@ -79,7 +92,9 @@ async fn emit_extension(deps: &LoopDeps, event: &str, payload: serde_json::Value
     let Some(runtime) = deps.extensions.as_ref() else {
         return;
     };
-    if !runtime.has_handlers(event) {
+    // `wants_js` is this same runtime's `has_handlers(event)` answer from
+    // `extension_event_faces`, so the bare-runtime route needs no second probe.
+    if !wants_js {
         return;
     }
     if let Err(error) = runtime.emit(event, &mut payload).await {
@@ -112,11 +127,11 @@ async fn emit_extension_lazy<F>(deps: &LoopDeps, event: &str, build_payload: F)
 where
     F: FnOnce() -> serde_json::Value,
 {
-    let (wants_native, wants_js) = extension_event_faces(deps, event);
-    if !wants_native && !wants_js {
+    let faces = extension_event_faces(deps, event);
+    if !faces.0 && !faces.1 {
         return;
     }
-    emit_extension(deps, event, build_payload()).await;
+    emit_extension_to_faces(deps, event, faces, build_payload()).await;
 }
 
 /// Dispatch one event through the unified host (when present) or the bare JS

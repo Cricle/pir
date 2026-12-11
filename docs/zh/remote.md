@@ -167,33 +167,9 @@ JS 扩展资源限制来自**全局** `extensionLimits` 与 `PI_EXT_*`；项目�
 
 ### 快速开始
 
-```bash
-pir-phone-server init --data-dir /var/lib/pir-phone
-pir-phone-server user create alice --data-dir /var/lib/pir-phone
-pir-phone-server token create --user alice --kind user --name phone \
-  --data-dir /var/lib/pir-phone
-pir-phone-server serve --data-dir /var/lib/pir-phone \
-  --listen 0.0.0.0:8787 --public-url https://phone.example.com
-```
-
-在手机浏览器打开服务地址，输入服务 URL 与用户 token 连接。设备 token：
-
-```bash
-pir-phone-server token create --user alice --kind device --name MacBook \
-  --data-dir /var/lib/pir-phone
-```
-
-在用户机器上：
-
-```text
-/phone-start wss://phone.example.com <device-token> --device-name MacBook
-```
-
-内置能力还注册 `/phone-stop`、`/phone-status`、`/phone-token`；四个都是原生 Rust
-命令，因此在 TUI 与打印模式可用，不走 JS 运行时。如果 token 绑定到 API/PWA 创建
-的设备，再传 `--device-id <device-id>`。未绑定设备 token 允许 agent 在首次 hello
-时注册自己的稳定设备 id。agent 主动向 `/agent` 建 WebSocket；服务端从不拨回用户
-机器。
+部署、设备配对与 agent 侧的 `phone-*` 命令都在 [`phone.md`](phone.md) 里——那是
+一件「要做的事」，不是一份协议，放在一处才不会各说各话。下面只讲线协议：谁可以
+和中继说话，用什么帧。
 
 ### 数据模型
 
@@ -213,7 +189,7 @@ pir-phone-server token create --user alice --kind device --name MacBook \
 
 | 方法 | 路径 | 认证 | 用途 |
 |---|---|---|---|
-| GET | `/` `/assets/*` | 无 | PWA 静态文件 |
+| GET | `/`、`/index.html`、`/app/*`、`/styles.css`、`/shell.css`、`/app.js`、`/sw.js`、`/manifest.webmanifest`、`/icon.svg`、`/vendor/*` | 无 | PWA 静态文件，已嵌入二进制 |
 | GET | `/api/health` | 无 | 版本/协议存活检查 |
 | GET | `/api/metrics` | metrics token | 进程与中继计数；未配置时 404 |
 | GET | `/api/version` | 无 | 协议版本 |
@@ -237,8 +213,9 @@ pir-phone-server token create --user alice --kind device --name MacBook \
 `Sec-WebSocket-Protocol: pi-phone.v1, bearer.<base64url(user-token)>` 认证，或用
 `POST /api/auth/ws-ticket` 的一次性 ticket 经 `?ticket=...` 连接。启动帧是
 `server/status` 与 `sessions/catalog`；`snapshot` 跟随 `session-select` 重同步，
-而不是连接时。客户端消息包括 `sessions/list`、`session-select`、`refresh`、
-`load-earlier-messages`、`rpc`、`local-command`、`ping`。多部手机可订阅同一会话。
+而不是连接时。客户端消息类型为 `sessions/list`、`session-select`、
+`session-parent-new`、`session-spawn`、`refresh`、`load-earlier-messages`、`rpc`、
+`local-command`、`ping`。多部手机可订阅同一会话。
 
 **Agent — `/agent`**：用 `Authorization: Bearer <device-token>` 认证，并发送带
 `deviceId`、`deviceName`、`platform` 与 `sessions` 数组的 `hello` 帧。服务端 →
@@ -248,57 +225,30 @@ agent 帧为 `command`、`resync`、`ping`；agent → 服务端帧把手机信�
 
 ### 配置
 
-| 变量 / 参数 | 默认 | 用途 |
-|---|---|---|
-| `--data-dir` | `./pir-phone-data` | 数据库、secret 与 sidecar |
-| `--listen` | `127.0.0.1:8787` | HTTP/WS 绑定地址 |
-| `--public-url` | 无 | PWA/health 中显示的规范 URL |
-| `--allowed-origin` | same-origin | 额外浏览器来源（可重复） |
-| `PIR_PHONE_SERVER_PEPPER` | `<data-dir>/secret` | token 哈希 pepper（轮换需重发 token） |
-| `PIR_PHONE_SERVER_METRICS_TOKEN` | 无 | `/api/metrics` 的 bearer token |
-| `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | `100000` | 常驻会话运行时；只淘汰离线且无订阅的会话 |
-| `PIR_PHONE_SERVER_URL` | 无 | 插件默认服务 URL |
-| `PIR_PHONE_DEVICE_TOKEN` / `PIR_PHONE_DEVICE_NAME` / `PIR_PHONE_DEVICE_ID` | 无 / 主机名 / 生成 | 插件默认值 |
-| `PI_PHONE_CUSTOM_EVENTS` | 无 | 逗号分隔的 `phone.custom.*` 事件；每个上限 64 KiB |
+服务端参数与客户端侧 `PI_PHONE_*` 默认值都在
+[`phone.md`](phone.md#配置) 里列表。对协议而言只需要知道这些：每个会话、设备与
+agent 路由都要求 user 或 device token；PWA 外壳加上 `/api/health`、`/api/version`
+是匿名的；`/api/metrics` 除非另外配置了 `PIR_PHONE_SERVER_METRICS_TOKEN`，否则关闭。
 
-任何公网部署都要用 TLS：放在 Caddy/Nginx/Tailscale 之后，或在未来版本由进程终止
-TLS。Caddy 反向代理即可：
+中继自己不做 TLS。公网部署在它前面放 Caddy、Nginx 或 Tailscale，CSP 也应该设在
+那一层。
 
-```caddy
-phone.example.com {
-    reverse_proxy 127.0.0.1:8787
-}
-```
-
-数据目录含 `phone.redb` 与 `secret`。保持 secret 稳定——更换会使所有已发 token
-失效。
-
-### 限制
+### 运维要点
 
 - 服务端不存会话内容：只有元数据与最新一小段状态行。重连客户端向 agent 要新快照。
-- 先面向单节点；未实现跨节点路由。
-- 团队共享、计费、Web 管理台不在本版本范围；用户/token 用 CLI 管理。
-- `/api/quota` 代理本地 agent 的 `get_quota` RPC；agent 离线或 provider 没有配额
-  面时返回 `visible: false`。
+- 先面向单节点；协议为将来的 `nodeId`/共享总线留了位置，但未实现跨节点路由。
 - 一个 `pir` 进程注册活动父会话加最多 16 个会话池子会话；任意 subagent 进程不是
   目录行。
+- 数据目录含 `phone.redb` 与 `secret`。保持 secret 稳定——更换会让所有已发 token
+  同时失效。
 
-### 开发
-
-```bash
-bash scripts/phone_server_check.sh
-cargo run -p pir-phone-server --example mock_agent -- \
-  --server ws://127.0.0.1:8787 --token <device-token>
-cargo run --example phone_relay_demo --features phone
-```
-
-`phone_relay_demo` 打印服务 URL 与用户 token；打开 URL、登录，通过 PWA 发提示。
-基准：`scripts/phone_server_bench.sh` 与 `scripts/phone_server_load.sh`；方法与
-参考数字见 [`archive/phone-server-performance.md`](archive/phone-server-performance.md)。
+部署步骤、systemd 单元、基准 harness 与当前限制都在 [`phone.md`](phone.md) 里；
+那些是运维内容，只留一份才不会两边打架。
 
 ## 另见
 
-- [`cli.md`](cli.md) — `pir rpc`、`pir server`、`pir client`。
-- [`environment-variables.md`](environment-variables.md) — 全部 `PIR_SERVER_*`
+- [`phone.md`](phone.md) —— 部署中继、配对设备、用 PWA 驱动会话。
+- [`cli.md`](cli.md) —— `pir rpc`、`pir server`、`pir client`。
+- [`environment-variables.md`](environment-variables.md) —— 全部 `PIR_SERVER_*`
   与 `PIR_PHONE_*` 变量。
-- [`extensions.md`](extensions.md) — 通过 RPC 的扩展 UI 请求。
+- [`extensions.md`](extensions.md) —— 通过 RPC 的扩展 UI 请求。

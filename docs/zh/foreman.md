@@ -4,14 +4,49 @@
 用独立 reviewer 为每个结果设闸门，并以有界返工循环收尾。三个设置在此默认之上
 叠加持久化、审批、隔离和脱离式运行。
 
-实现：`crates/pir-builtin-mode/`（`mode.rs`、`delegation.rs`、
-`settings.rs`、`approvals.rs`、`journal.rs`）；脱离式 CLI：
-`src/main_cli/foreman_mode.rs`。
+实现：`crates/pir-builtin-mode/`（纯域：`mode.rs` 的 `ModeId` label、`Phase`，
+`delegation.rs`、`settings.rs`、`approvals.rs`、`journal.rs`、`plan_file.rs`、
+`panel.rs`）、`crates/pir-core/src/plugins/builtin/mode/` 里的模式*宿主*，
+以及本模式自己的插件 `crates/pir-core/src/plugins/builtin/foreman.rs`；
+脱离式 CLI：`src/main_cli/foreman_mode.rs`。
+
+`foreman` 与 `plan` 是两个内置能力，不是一个内置能力里的两个分支。
+`builtin:mode` 持有唯一的那份状态（当前模式、审批队列、journal、执行契约、
+状态栏单元格、band 与面板）；`builtin:foreman` 与 `builtin:plan` 各自通过
+`crates/pir-core/src/plugins/mode_registry.rs` 注册一条 `ModeDefinition` ——
+label、只读白名单、prompt 段、初始 phase。引擎通过该注册表解析 label，因此
+第三方原生插件无需改引擎就能定义模式；`tests/mode_registry.rs` 用一个只由测试
+插件定义的 `audit` 模式完整跑通来证明这一点。
+
+## Foreman 专属界面
+
+Foreman 是一套不同的运行制度——worktree 隔离、reviewer 闸门、会阻塞运行的审批
+队列——所以交互式 TUI 给它一块专属界面，而不是在共享状态行上留三个缩写：
+
+- **状态带**。foreman 或 plan 模式激活时，编辑器下方常驻一行：
+  `Foreman · delegating · 2 checks (flag) · review pending · /approvals ·
+  ctrl+shift+m`。它说的是 dock 的语言（`Todos · 1/2 completed · ctrl+shift+t`、
+  `Agents · 2 running · ctrl+shift+a`）：模式名、它此刻在做什么、以及此刻真正
+  要紧的细节。它刻意不重复 `MODE:`/`PHASE:`——那两个在下一行的页脚单元格里
+  ——并且写 `/approvals` 而不是计数，因为页脚的 `APPROVALS:` 已经带了数字。
+  设置项只在非默认时出现（`worktree=on`、`router=process`、`approvals=manual`），
+  所以默认会话这一行只有模式、活动与快捷键。按优先级构建，窄终端先丢细节，
+  但模式与快捷键最后才丢。normal 会话不增加任何行。
+- **面板**。`ctrl+shift+m`（或 `/foreman panel`）打开整屏视图，按「用户为什么
+  打开它」排序：先是 `Now:` 一句话加上 lane、worker 代数与 checks；然后是模式
+  保留的 `Plan`；然后是审批队列（每条待决审批的 id 与摘要）；`Settings` 放在
+  最后，因为配置是参考信息而不是活动。`Esc` 关闭。无 UI 的宿主会被告知改用
+  `/foreman status`，它以文本打印同样状态。
+
+两者每次重绘都读取实时状态，阶段变化或新入队的审批无需重新打开。
+面板是只读的：决定仍走 `/approvals`，审批对话框归它所有。待决数量只有一个家
+——页脚的 `APPROVALS:` 单元格——所以编辑器上方不会再长出第二个徽标行。
 
 ## 命令
 
 ```text
 /mode foreman | normal | plan | auto
+/foreman [panel|status|clean]
 /foreman [worktree on|off] [router inline|process] [approvals auto|manual]
 /approvals
 
@@ -82,15 +117,17 @@ foreman 不是更弱的 mode，而是坏掉的 mode。
 
 ## 工具表面
 
-`MODE_ALLOWED_TOOLS`（`delegation.rs`）——foreman 或 plan session 可以调用的直接工具：
+每条模式定义自带白名单（`delegation.rs`）；由定义决定，引擎不匹配 label：
 
 ```text
-submit_plan, subagent, read, grep, find, ls, tool_search, todo,
-bg_status, bg_abort
+foreman:  subagent, read, grep, find, ls, tool_search, todo, bg_status, bg_abort
+plan:     submit_plan, subagent, read, grep, find, ls, tool_search, todo,
+          bg_status, bg_abort
 ```
 
-`submit_plan` 仅在 plan mode 中可见。其余一律被阻止，因此主 session
-无法自行编辑文件。子进程的工具集更窄：
+`submit_plan` 只在 plan 的列表里 —— 这就是为什么 normal 与 foreman 会隐藏它，
+也是为什么没加载 `builtin:plan` 的构建既没有该模式也没有该工具。
+活动列表之外一律被阻止，因此主 session 无法自行编辑文件。子进程的工具集更窄：
 
 | 子进程 | 工具 |
 |---|---|
@@ -164,7 +201,10 @@ Journal 版本 `1`；审批历史上限为 64 条记录。
 `pir foreman run/status/logs/abort/approve/deny/resume/clean` 复用 `jobs`
 supervisor（`pir jobs`）。脱离式运行是一个普通的 `pir --mode json` 进程；
 mode 插件会从 `.mode.json` 附属文件恢复 `foreman`，因此不存在单独的
-daemon 协议。
+daemon 协议。这组子命令随 `foreman` builtin 一起编译，而不是只随
+`subagent`：`run` 以及 `approve`/`deny` 启动的后续运行都需要模式定义——
+没有它的构建干脆不提供 `pir foreman`，而不是提供一个子进程会退回 normal
+模式的命令。
 
 手动审批是异步的：第一次运行可能在受阻的委派处收尾，然后 `approve`/`deny`
 追加决定并启动新的运行。不存在长期存活的多客户端 daemon，也没有
@@ -177,6 +217,55 @@ daemon 协议。
 运行移交给普通执行，计划文本与决定
 持久化存储在 journal 中。脱离式 plan 审批会同时把
 journal 和附属文件切换到 normal mode。
+
+Plan 模式就是 `builtin:plan` —— 一个注册了 `ModeDefinition` 与
+`submit_plan` 工具的插件；审批由模式宿主持有。它取代第三方 `pi-plan` 包
+（`zx06/pi-packages`），`NATIVE_PRECEDENCE` 会在原生 plugin 启用时丢弃已安装的
+`pi-plan`，两个 `/plan` 命令不会并存。**不识别** `pi-plan` 的 `[DONE:n]`
+步骤标记：计划的步骤是下面这个 `tasks` 数组。
+
+### 计划存档
+
+提交的计划写在会话记录旁的 `<session>.plan.json`（随其他侧车一起被剪枝）：
+
+```json
+{
+  "version": 1,
+  "plan": "1. 拆分插件\n2. 给 plan 一个面板",
+  "verification": ["cargo test", "cargo clippy"],
+  "tasks": [
+    { "id": 1, "subject": "拆分插件", "status": "done" },
+    { "id": 2, "subject": "给 plan 一个面板", "status": "pending" }
+  ],
+  "revisedAtMs": 1760000000000,
+  "approval": "plan-3"
+}
+```
+
+- 读取时校验 `version`：更新版本的文件直接被拒绝，不做猜测。
+- `tasks` 是 `submit_plan` 的必填项（每步一个 `subject`，有序）。它同时进入
+  执行契约，所以已批准计划的清单能延续到普通执行与 resume。
+- `approval` 是决定队列识别该计划的 id。
+- 早于 `tasks` 的旧计划仍可读取：该字段是 `#[serde(default)]`，缺失即空计划，
+  不是损坏文件。
+
+整个文件在每一帧面板重读，所以 `/plan panel` 与 band 显示的是 session 真实持有的
+计划。`/plan status` 打印它，`/plan clear` 撤回未决定的计划；已决定的计划活在
+执行契约里。
+
+界面：
+
+- **状态带**在 plan 模式激活时加上 `3/7 steps`，而 `awaiting approval` 只在确实
+  有决定在排队时出现：侧车里的 `approval` 是提交时写下的 id，所以状态带与面板都
+  从 journal 的待决记录判断“还在等”，而不是读那个 id。checks 段读作
+  `2 checks (plan)` —— 计划的验收命令就是 checks，所以是一个段而不是对同一批命令
+  的两个计数。它指向 `ctrl+shift+n`（计划面板），不是 foreman 的那个。与 foreman
+  共用同一行单一发布者，两个模式不会抢 footer。
+- **面板**（`ctrl+shift+n`、`/plan panel`）是计划自己的整屏视图：
+  `Plan · 1/2 steps · awaiting approval`，用户决定之后变成 `· approved <id>`
+  或 `· denied <id>`——侧车只记录了提交时的 id，所以两个界面都从 journal 读裁决。
+  单独一行的侧车路径、带 `✓`/`○` 的清单、以及验收命令。`Esc` 关闭，每帧重读文件，
+  所以决定不需要重开面板就能看到。
 
 ## 验证底线（`--check`）
 

@@ -262,6 +262,7 @@ fn session_env_with_performance(
     performance: PerformanceSettings,
 ) -> Arc<ToolSessionEnv> {
     Arc::new(ToolSessionEnv {
+        session: None,
         performance,
         live_model: None,
         live_thinking: None,

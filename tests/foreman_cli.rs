@@ -1,4 +1,10 @@
 //! `pir foreman` CLI surface and the public journal/sidecar bridge.
+//!
+//! The subcommand group is gated on the `foreman` mode feature now, so this
+//! file is too: with `subagent` alone the binary has neither the commands
+//! nor a mode for a run to restore.
+
+#![cfg(feature = "foreman")]
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()

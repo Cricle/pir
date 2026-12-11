@@ -892,7 +892,7 @@ mod shim_deflate {
         ),
         (
             "pi_ai_providers_all_shim.js.txt",
-            "b5e23e30997ef2fc9fd0767d2d7b9c703342047b0260cdf25d55e71b774b42d0",
+            "bc1efbb28f22d173cb4ff7dc198ae4dbb37080c06e62ebd3a1114665979458fe",
         ),
         (
             "pi_ai_shim.js.txt",
@@ -912,7 +912,7 @@ mod shim_deflate {
         ),
         (
             "pi_coding_agent_shim.js.txt",
-            "4b86ef01d34d0500455219c0da11383bd7e83dc59778cf997ee3654f5503171d",
+            "ef98c53b34d23d9871ab5583efe4f714ebc776a211dc259614dff3221fe32f90",
         ),
         (
             "pi_durable_env_shim.js.txt",
@@ -978,7 +978,7 @@ mod shim_deflate {
             // AOT-MODULE: the prelude now executes as an ES module, so the
             // timer registry/sequence it shares with `process_global_stub`
             // are published on `globalThis`.
-            "df149d78a1be7efa472f783e68c38de7a2d19d5d624e0672b60f4c2fc0bc1930",
+            "5d9c59da0f14c5c89c23de603488d9e73a72c6ef2b371af9837d19722de777bd",
         ),
         (
             "process_global_stub.js.txt",

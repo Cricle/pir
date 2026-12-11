@@ -869,6 +869,7 @@ pub fn session_sidecar_paths(path: &Path) -> Vec<PathBuf> {
         parent.join(format!("{name}.checks.json")),
         parent.join(format!("{name}.lane.json")),
         parent.join(format!("{name}.attempts.json")),
+        parent.join(format!("{name}.plan.json")),
         parent.join(format!("{name}.foreman.jsonl")),
         parent.join(format!("{name}.foreman.jsonl.1")),
     ];

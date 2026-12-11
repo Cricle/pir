@@ -178,12 +178,6 @@ function handleRpcPayload(payload) {
       return;
     }
 
-    if (payload.command === "cd") {
-      showToast(`Changed directory to ${payload.data?.cwd || "the selected path"}.`);
-      refreshAll();
-      return;
-    }
-
     if (payload.command === "get_available_models") {
       state.models = payload.data?.models || [];
       renderSheet();
@@ -207,13 +201,6 @@ function handleRpcPayload(payload) {
     if (payload.command === "phone_get_tree") {
       state.tree = payload.data || null;
       renderSheet();
-      return;
-    }
-
-    if (payload.command === "new_parent_session") {
-      clearTransientState();
-      refreshAll();
-      showToast("Started a new parent session.");
       return;
     }
 
@@ -252,6 +239,15 @@ function handleRpcPayload(payload) {
 
     if (payload.command === "set_thinking_level") {
       showToast("Thinking level updated.");
+      refreshAll();
+      return;
+    }
+
+    if (payload.command === "set_session_name") {
+      // The host replies with no payload; the new name arrives in the snapshot
+      // it publishes right after renaming, so refresh rather than echoing the
+      // draft the user just typed.
+      showToast("Session renamed.");
       refreshAll();
       return;
     }

@@ -11,6 +11,19 @@ impl Drop for DoneGuard {
     }
 }
 
+/// Retires a run's live child handle on every exit path of `run_child` —
+/// normal settle, budget abort, parent abort, or a dropped future.
+struct LiveChildGuard {
+    activity: Arc<super::activity::SubagentActivity>,
+    run_id: u64,
+}
+
+impl Drop for LiveChildGuard {
+    fn drop(&mut self) {
+        self.activity.unbind_child(self.run_id);
+    }
+}
+
 /// Child session identity (newtype; never a bare `u64` at use sites).
 /// Allocated per spawned child runtime and surfaced to the child's
 /// extensions as its `session_id` (upstream's child process owns a session
@@ -60,8 +73,6 @@ fn try_acquire_child_runtime_slot() -> Option<ChildRuntimeSlot> {
 /// `run_child`.
 #[doc(hidden)]
 pub struct ChildRuntime {
-    #[allow(dead_code)]
-    session_id: SubagentSessionId,
     handle: ExtensionHandle,
     _slot: ChildRuntimeSlot,
 }
@@ -200,7 +211,6 @@ pub async fn spawn_child_runtime(
                 );
             }
             Some(ChildRuntime {
-                session_id,
                 handle,
                 _slot: slot,
             })
@@ -297,6 +307,15 @@ pub(super) struct ChildRunInputs {
     /// Optional tool allowlist override; replaces the agent's frontmatter
     /// tools for this child (hard read-only enforcement in plan mode).
     pub tools: Option<Vec<String>>,
+    /// The run this child drives, plus the board its live session is
+    /// published on: the parent's `send_to_agent` reaches a running child
+    /// through this handle, and the child's `send_to_parent` reaches the
+    /// parent through the same run id.
+    pub run_id: u64,
+    pub activity: Arc<super::activity::SubagentActivity>,
+    /// The parent session this child can message back (`send_to_parent`).
+    /// `None` when the host has no live parent session (a detached queue run).
+    pub parent_session: Option<Arc<crate::agent_session::AgentSession>>,
 }
 
 /// Run one task in a fresh, isolated, in-process ephemeral child session
@@ -326,6 +345,9 @@ pub(super) fn run_child(inputs: ChildRunInputs) -> BoxFuture<'static, SingleResu
         worktree_merge,
         executor,
         tools,
+        run_id,
+        activity,
+        parent_session,
     } = inputs;
     Box::pin(async move {
         // Wall-clock budget starts before any agent/runtime setup: a child
@@ -435,6 +457,26 @@ pub(super) fn run_child(inputs: ChildRunInputs) -> BoxFuture<'static, SingleResu
             .clone()
             .unwrap_or_else(crate::coding_agent::context::agent_dir);
         let mut child_tools = child_tool_registry(&env, &agent);
+        // The child's half of the agent-to-agent conversation. Registered
+        // HERE rather than in the shared base registry: only a child has a
+        // parent to report to, and the run id this tool stamps onto the board
+        // is per-run state the base registry cannot carry.
+        //
+        // Gated by the agent's allowlist exactly like every other child tool
+        // (`child_tool_registry` above already applied that filter to the
+        // base set): a `tools:` frontmatter is the hard capability gate, so a
+        // narrowed child must not silently gain a channel to its parent.
+        let allowlisted = match agent.tools.as_deref() {
+            Some(tools) if !tools.is_empty() => tools.iter().any(|name| name == "send_to_parent"),
+            _ => true,
+        };
+        if allowlisted && parent_session.is_some() {
+            child_tools.register(Arc::new(super::messaging::SendToParentTool::new(
+                run_id,
+                Arc::clone(&activity),
+                parent_session.clone(),
+            )));
+        }
         // Drop the dispatcher's inherited depth marker BEFORE deriving the
         // prompt's tool infos. The depth itself is registry metadata now, so
         // it can never appear as a tool — this only scrubs a stale
@@ -450,6 +492,12 @@ pub(super) fn run_child(inputs: ChildRunInputs) -> BoxFuture<'static, SingleResu
         // agent-session.ts:1705-1731). A `None`/empty allowlist means
         // registration-active (`active_names(None)`), NOT every registered
         // tool.
+        // The allowlist is the HARD capability gate (plan mode's read-only
+        // enforcement rides it), so the coordination channel is NOT injected
+        // into it: a child whose frontmatter narrows `tools` must not gain a
+        // message channel to its parent that the caller did not grant. An
+        // agent that wants mid-run reporting lists `send_to_parent` itself;
+        // the unrestricted default set already carries it.
         let tool_selection = agent
             .tools
             .as_deref()
@@ -613,6 +661,16 @@ pub(super) fn run_child(inputs: ChildRunInputs) -> BoxFuture<'static, SingleResu
             phone_child: None,
         };
         let child = Arc::new(AgentSession::new_with_agent_dir(config, &agent_dir));
+        // Publish the live session on the run board: the parent's
+        // `send_to_agent` upgrades this weak handle and calls the child's own
+        // lock-free `steer`/`follow_up` queue. Registered BEFORE the prompt
+        // starts so a message cannot race the child's first turn, and removed
+        // by the guard below on every exit path (normal settle, abort, drop).
+        activity.bind_child(run_id, agent_name.clone(), Arc::downgrade(&child));
+        let _live_child = LiveChildGuard {
+            activity: Arc::clone(&activity),
+            run_id,
+        };
         // Provider teardown (SNAP4 review P2-1 / SNAP6 P1-1): the child shares
         // `env.provider_registry` with the parent, and its first provider sync
         // installs child-built dynamic entries (its own API keys and OAuth

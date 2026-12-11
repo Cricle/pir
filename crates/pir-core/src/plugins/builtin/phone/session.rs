@@ -103,7 +103,7 @@
 //! | `phone_get_tree` | `PhoneGetTree` | session tree (`currentLeafId`, `currentPathIds`, flattened nodes) |
 //! | `fork` | `Fork` | `commandCtx.fork(entryId)` |
 //! | `phone_list_sessions` | `PhoneListSessions` | fast first-line session scan under the project session dir |
-//! | `new_session`, `switch_session`, `set_session_name`, `get_state`, `get_messages`, `get_commands`, `get_available_models`, `phone_cancel_pending_message`, `phone_open_branch_path`, `path_suggestions`, `cd`, `slash-command`, `extension_ui_response` | `Raw` | verbatim pi RPC / server-local handling |
+//! | `new_session`, `switch_session`, `set_session_name`, `get_state`, `get_messages`, `get_commands`, `get_available_models`, `phone_cancel_pending_message`, `phone_open_branch_path`, `path_suggestions`, `slash-command`, `extension_ui_response` | `Raw` | verbatim pi RPC / server-local handling |
 //! | `{"kind":"refresh"}`, `load-earlier-messages`, `session-select`, `session-spawn`, `session-parent-new` | lifecycle variants | pool selection/spawn, snapshot refresh |
 //!
 //! # Parent mirror semantics

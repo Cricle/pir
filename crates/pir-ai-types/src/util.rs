@@ -100,9 +100,15 @@ fn overflow_patterns() -> &'static [StaticRegex] {
         [
             r"prompt (?:is )?too long",   // Anthropic and z.ai token overflow
             r"prompt exceeds max length", // z.ai CN endpoint token overflow
-            r"request_too_large",         // Anthropic request byte-size overflow (HTTP 413)
+            // Anthropic request byte-size overflow (HTTP 413). The boundaries
+            // keep the code from matching inside a longer identifier (#11057);
+            // `(?:[^a-z0-9_]|$)` stands in for upstream's lookarounds, which
+            // the regex crate does not support.
+            r"(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)",
+            // OpenCode Go request byte-size limit, sent as HTTP 400.
+            r"decoded body exceeds \d+ bytes",
             r"input is too long for requested model", // Amazon Bedrock
-            r"exceeds the context window", // OpenAI (Completions & Responses API)
+            r"exceeds the context window",            // OpenAI (Completions & Responses API)
             r"exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))", // OpenAI-compatible proxies (LiteLLM)
             r"context window exceeded", // LiteLLM pre-call check (ContextWindowExceededError, #11494)
             r"input token count.*exceeds the maximum", // Google (Gemini)
@@ -288,12 +294,20 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             "model is at capacity",
             "rate.?limit",
             "too many requests",
+            // formatBedrockError uses this prefix for ThrottlingException.
+            "^throttling error:",
+            // OpenAI 429 `slow_down` (Codex) and Alibaba Qwen throttle wording.
+            "rate increased too quickly",
             // HTTP status codes are matched by
             // [`contains_retryable_status_code`] instead of this alternation:
             // upstream guards them with ASCII lookaround assertions, which the
             // regex crate does not support (#11057).
             // Also matches "The service is temporarily unavailable" (#10965).
             "service.?(?:is.?)?(?:temporarily.?)?unavailable",
+            // Gateway wording such as "The provider is temporarily
+            // unavailable. Retry shortly." "temporarily" is required: a plain
+            // "provider unavailable" is often a lasting routing error.
+            "provider.?(?:is.?)?temporarily.?unavailable",
             "server.?error",
             "internal.?error",
             // Wrapper/provider text for transient upstream failures, including
@@ -301,6 +315,9 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             // wording such as "The upstream provider returned an error"
             // (upstream #10842: the `(?:an.?)?` alternative).
             "provider.?returned.?(?:an.?)?error",
+            // Anthropic's internal error, sent as HTTP 500 before streaming and
+            // as an event without a status once the stream has started.
+            r#""type"\s*:\s*"api_error""#,
             "exceeded request buffer limit while retrying upstream",
             // Gateway upstream failures relayed as OpenAI Responses
             // `response.failed` codes without an HTTP status (upstream #10920,
@@ -311,11 +328,15 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             "upstream_stream_read_error",
             "stream was interrupted",
             "http/?2 stream failed",
+            // e.g. "upstream_error: upstream SSE stream failed".
+            "upstream.?sse.?stream.?failed",
             // Network, proxy, and fetch transport failures.
             "network.?error",
             "connection.?error",
             "connection.?refused",
             "connection.?lost",
+            // A gateway's mid-stream drop, e.g. "Connection closed."
+            "connection.?closed",
             "other side closed",
             // Windows WSAECONNRESET: the local socket was force-closed by the
             // remote host (e.g. a provider dropping an idle/streaming
@@ -331,6 +352,12 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             // (#10996, drift D37).
             r"request to \S+ failed, reason:",
             "getaddrinfo",
+            // Bare Node socket error codes, e.g. "read ECONNRESET", "write
+            // EPIPE", or "connect ETIMEDOUT 1.2.3.4:443" when a transport
+            // reports only the code. The codes must not be part of a longer
+            // identifier; `(?:[^a-z0-9_]|$)` replaces upstream's lookarounds.
+            r"(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?:[^a-z0-9_]|$)",
+            "connection reset by peer",
             "ENOTFOUND",
             "EAI_AGAIN",
             "upstream.?connect",
@@ -344,6 +371,10 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             // HTTP/fetch text.
             "websocket.?closed",
             "websocket.?error",
+            // Codex 60-minute WebSocket lifetime limit, as code
+            // `websocket_connection_limit_reached` or as prose; a retry opens
+            // a fresh connection.
+            "websocket.?connection.?limit.?reached",
             // Premature stream endings from SDKs and transports: Anthropic
             // "stream ended without ...", Bedrock/Smithy HTTP/2 no-response
             // errors and ERR_HTTP2_STREAM_CANCEL ("pending stream has been
@@ -352,6 +383,21 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             "stream ended before message_stop",
             "stream ended before a terminal response event",
             "http2 request did not get a response",
+            // An OpenAI-compatible stream that ended with `finish_reason:
+            // "error"`, which OpenRouter sends when its provider fails
+            // mid-stream; see `mapStopReason` in openai-completions.
+            "provider finish_reason: error",
+            // Mistral's `finish_reason: "error"` for a transient server
+            // failure; see `mapChatStopReason` in mistral-conversations.
+            "provider stopped with: error",
+            // Gemini's transient `MALFORMED_RESPONSE` stop on the native
+            // google-generative-ai and google-vertex adapters.
+            "provider stopped with: malformed_response",
+            // OpenRouter: "Provider returned an empty response", and its
+            // wrapper for a provider that gave up, e.g. "Upstream error from
+            // Relace: The model stopped before completing the response."
+            "returned an empty response",
+            "stopped before completing the response",
             // Codex CLI mid-stream disconnect relayed by proxies that wrap
             // it, e.g. "stream disconnected before completion: stream closed
             // before response.completed" (#11057, retry.ts:99).
@@ -361,6 +407,11 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             // the reply had begun" (#11879). Kept specific on purpose: a bare
             // "cut short" would match unrelated errors.
             "cut short after the reply had begun",
+            // Gateway mid-stream failures relayed as SSE `event: error`
+            // frames without a status code.
+            "ended the response before it was complete",
+            "connection to the provider was reset",
+            "reported a failure while generating the response",
             "pending stream has been canceled",
             // Provider-requested retry delay cap failures flow through the
             // outer retry policy so callers can surface/abort the backoff.
@@ -370,6 +421,10 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             "you can retry your request",
             "try your request again",
             "please retry your request",
+            // recursive: "Unable to process request. Repeat the request later."
+            "repeat the request later",
+            // A request that waited too long in the provider's queue.
+            "admission ceiling",
             // gRPC based providers (e.g. NVIDIA NIM).
             "ResourceExhausted",
             // Sign in with ChatGPT: usage or user data temporarily
@@ -380,11 +435,14 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
     })
 }
 
-/// HTTP status codes classified as transient (upstream retry.ts:43).
-const RETRYABLE_HTTP_STATUS_CODES: [&str; 7] = ["429", "500", "502", "503", "504", "520", "524"];
+/// HTTP status codes classified as transient (upstream retry.ts:43). 520, 524
+/// and 525 are Cloudflare's: an unknown error, a timeout, and a failed TLS
+/// handshake between Cloudflare and the provider's origin.
+const RETRYABLE_HTTP_STATUS_CODES: [&str; 8] =
+    ["429", "500", "502", "503", "504", "520", "524", "525"];
 
 /// Lookaround-free equivalent of upstream's
-/// `(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])` (retry.ts:43;
+/// `(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])` (retry.ts:43;
 /// matched case-insensitively, which does not affect digits).
 ///
 /// A candidate occurrence only counts when neither adjacent character is
@@ -490,7 +548,7 @@ pub fn append_chatgpt_usage_hint(message: &str) -> String {
 /// the provider id or the exact request host `openrouter.ai`.
 pub fn is_openrouter_model(model: &Model) -> bool {
     model.provider == "openrouter"
-        || reqwest::Url::parse(&model.base_url)
+        || url::Url::parse(&model.base_url)
             .ok()
             .and_then(|url| url.host_str().map(|host| host == "openrouter.ai"))
             .unwrap_or(false)

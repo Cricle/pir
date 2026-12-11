@@ -406,6 +406,38 @@ pub struct WarningSettings {
     pub anthropic_extra_usage: Option<bool>,
 }
 
+/// Transcript notice toggles (upstream `NoticeSettings`).
+///
+/// Replaces the legacy top-level `showCacheMissNotices` flag, which fans out
+/// to all four (`migrate_settings`). One flag per notice class: a user who
+/// wants the compaction cost line but not the cache-miss lines can say so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_misses: Option<bool>,
+    /// `notices.cacheWarming` — NOT the top-level `cacheWarming` mode field.
+    #[serde(rename = "cacheWarming", skip_serializing_if = "Option::is_none")]
+    pub cache_warming_notices: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction_costs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_drops: Option<bool>,
+}
+
+impl NoticeSettings {
+    /// The four flags with their effective defaults filled in (all `false`,
+    /// upstream `SETTINGS_DEFAULTS.notices`).
+    pub fn resolved(&self) -> [bool; 4] {
+        [
+            self.cache_misses.unwrap_or(false),
+            self.cache_warming_notices.unwrap_or(false),
+            self.compaction_costs.unwrap_or(false),
+            self.reasoning_drops.unwrap_or(false),
+        ]
+    }
+}
+
 /// Codemode presentation mode (upstream `codemode.mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

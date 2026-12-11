@@ -5,14 +5,60 @@ to workers through `subagent`, gates each result through an independent
 reviewer, and settles with a bounded rework loop. Three settings add durability,
 approvals, isolation and detached runs on top of that default.
 
-Implementation: `crates/pir-builtin-mode/` (`mode.rs`, `delegation.rs`,
-`settings.rs`, `approvals.rs`, `journal.rs`); detached CLI:
+Implementation: `crates/pir-builtin-mode/` (the engine-free domain:
+`mode.rs` — the `ModeId` label, `Phase`, `delegation.rs`, `settings.rs`,
+`approvals.rs`, `journal.rs`, `plan_file.rs`, `panel.rs`), the mode *host* in
+`crates/pir-core/src/plugins/builtin/mode/`, and this mode's own plugin in
+`crates/pir-core/src/plugins/builtin/foreman.rs`; detached CLI:
 `src/main_cli/foreman_mode.rs`.
+
+`foreman` and `plan` are two builtins, not two branches of one. `builtin:mode`
+owns the singular state (the active mode, the approval queue, the journal, the
+execution contract, the status cells, the band and the panel); `builtin:foreman`
+and `builtin:plan` each register a `ModeDefinition` — label, read-only
+allowlist, prompt section, initial phase — through
+`crates/pir-core/src/plugins/mode_registry.rs`. The engine resolves a label
+through that registry, so a third-party native plugin can define a mode without
+touching the engine; `tests/mode_registry.rs` drives an `audit` mode defined
+only by a test plugin to prove it.
+
+## The foreman surface
+
+Foreman is a different operating regime — worktree isolation, a reviewer gate,
+an approval queue that can block a run — so the interactive TUI gives it a
+surface of its own instead of three abbreviations on the shared status line:
+
+- **The band.** While foreman or plan mode is active, one row sits under the
+  editor: `Foreman · delegating · 2 checks (flag) · review pending · /approvals
+  · ctrl+shift+m`. It speaks the dock's language (`Todos · 1/2 completed ·
+  ctrl+shift+t`, `Agents · 2 running · ctrl+shift+a`): the mode name, what it is
+  doing, then the details that matter right now. It deliberately does not repeat
+  `MODE:`/`PHASE:` — those are the footer cells, one row below — and it names
+  `/approvals` rather than a count, because `APPROVALS:` in the footer already
+  carries the number. A setting appears only when it is not the default
+  (`worktree=on`, `router=process`, `approvals=manual`), so a default session's row
+  is just the mode, its activity and the key. It is built in priority order, so
+  a narrow terminal drops the details before the mode and the key. A normal session grows no
+  row.
+- **The panel.** `ctrl+shift+m` (or `/foreman panel`) opens the full-screen
+  view, ordered by what a user opens it for: a `Now:` sentence with the lane,
+  worker round and checks; then the plan when the mode keeps one; then the
+  approval queue with each pending id and summary; and `Settings` last, because
+  configuration is reference rather than activity. `Esc` closes it. A host
+  without a UI is pointed at `/foreman status`, which prints the same state as
+  text.
+
+Both read live state on every repaint, so a phase change or a newly queued
+worker approval appears without reopening anything. The panel is read-only:
+decisions still go through `/approvals`, which owns the approval dialog. The
+pending count has exactly one home — the footer's `APPROVALS:` cell — so there
+is no second badge row above the editor.
 
 ## Commands
 
 ```text
 /mode foreman | normal | plan | auto
+/foreman [panel|status|clean]
 /foreman [worktree on|off] [router inline|process] [approvals auto|manual]
 /approvals
 
@@ -89,16 +135,19 @@ prompt.
 
 ## Tool surface
 
-`MODE_ALLOWED_TOOLS` (`delegation.rs`) — the direct tools a foreman or plan
-session may call:
+Each mode definition carries its own allowlist (`delegation.rs`); the
+definition decides, so the engine matches no label:
 
 ```text
-submit_plan, subagent, read, grep, find, ls, tool_search, todo,
-bg_status, bg_abort
+foreman:  subagent, read, grep, find, ls, tool_search, todo, bg_status, bg_abort
+plan:     submit_plan, subagent, read, grep, find, ls, tool_search, todo,
+          bg_status, bg_abort
 ```
 
-`submit_plan` is visible only in plan mode. Everything else is blocked, so the
-main session cannot edit files itself. Child tool sets are narrower:
+`submit_plan` is in plan's list only — that is why normal and foreman hide it,
+and why a build without `builtin:plan` has neither the mode nor the tool.
+Everything outside the active list is blocked, so the main session cannot edit
+files itself. Child tool sets are narrower:
 
 | Child | Tools |
 |---|---|
@@ -174,7 +223,10 @@ stream and enforces the same turn/wall-clock/abort budgets as the inline path.
 `pir foreman run/status/logs/abort/approve/deny/resume/clean` reuses the `jobs`
 supervisor (`pir jobs`). A detached run is a normal `pir --mode json` process;
 the mode plugin restores `foreman` from the `.mode.json` sidecar, so no separate
-daemon protocol exists.
+daemon protocol exists. The group is compiled with the `foreman` builtin, not
+with `subagent` alone: `run`, and the continuation `approve`/`deny` start, both
+need the mode definition — a build without it has no `pir foreman` at all
+instead of a command whose child would settle back to normal mode.
 
 Manual approvals are asynchronous: the first run may settle at the blocked
 delegation, then `approve`/`deny` appends the decision and starts a new run.
@@ -187,6 +239,62 @@ There is no long-lived multi-client daemon and no live TUI attach —
 approval the run hands off to normal execution, and the plan text and decision
 are stored durably in the journal. Detached plan approvals switch both the
 journal and the sidecar to normal mode.
+
+Plan mode is `builtin:plan` — a plugin that registers a `ModeDefinition` and the
+`submit_plan` tool; the mode host owns the approval. It replaces the third-party
+`pi-plan` package (`zx06/pi-packages`), and `NATIVE_PRECEDENCE` drops an
+installed `pi-plan` when the native one is enabled, so the two `/plan` commands
+never coexist. `pi-plan`'s `[DONE:n]` step markers are **not** understood: the
+plan's steps are the `tasks` array described below.
+
+### Plan of record
+
+A submitted plan is written next to the transcript as
+`<session>.plan.json` (pruned with the other sidecars when the session is):
+
+```json
+{
+  "version": 1,
+  "plan": "1. split the plugin\n2. give plan a panel",
+  "verification": ["cargo test", "cargo clippy"],
+  "tasks": [
+    { "id": 1, "subject": "split the plugin", "status": "done" },
+    { "id": 2, "subject": "give plan a panel", "status": "pending" }
+  ],
+  "revisedAtMs": 1760000000000,
+  "approval": "plan-3"
+}
+```
+
+- `version` is checked on read: a newer file is refused rather than guessed at.
+- `tasks` is what `submit_plan` requires (`subject` per step, ordered). It is
+  also carried into the execution contract, so an approved plan's checklist
+  survives into normal execution and a resume.
+- `approval` is the id the decision queue knows the plan by.
+- A plan from before `tasks` existed still loads: the field is
+  `#[serde(default)]` and an absent list is an empty plan, not a corrupt one.
+
+The whole file is read on every panel frame, so `/plan panel` and the band show
+the plan the session actually holds. `/plan status` prints it, `/plan clear`
+withdraws an undecided plan; a decided one lives on in its execution contract.
+
+The surface:
+
+- **The band** adds `3/7 steps` while plan mode is active, and `awaiting
+  approval` only while a decision is actually queued: the sidecar's `approval`
+  id is written at submission, so the band and the panel both read "still
+  waiting" from the journal's pending records instead. The checks segment reads
+  `2 checks (plan)` — the plan's acceptance commands are the checks, so they
+  are one segment rather than two counts of the same commands. It points at
+  `ctrl+shift+n`, the plan panel, not the foreman one. The same single-writer
+  row foreman uses, so the two modes never fight over the footer.
+- **The panel** (`ctrl+shift+n`, `/plan panel`) is the plan's own full-screen
+  view: `Plan · 1/2 steps · awaiting approval`, then `· approved <id>` or
+  `· denied <id>` once the user decides — the sidecar only records the id at
+  submission, so both surfaces read the verdict from the journal. The sidecar
+  path sits on its own row, with the checklist as `✓`/`○` rows and the
+  acceptance commands below. `Esc` closes it; it re-reads the file every frame,
+  so a decision appears without reopening it.
 
 ## Verification floor (`--check`)
 

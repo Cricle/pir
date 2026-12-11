@@ -7,7 +7,7 @@
 3. local project —— 同一个文件，但以 `-l`/`--local` 写入
 
 权威的结构定义是 [`schemas/settings.schema.json`](../../schemas/settings.schema.json)
-（除 `$schema` 外 67 个顶层键，标注处使用 `deny_unknown_fields` 校验）。本页
+（除 `$schema` 外 68 个顶层键，标注处使用 `deny_unknown_fields` 校验）。本页
 按用途分组说明；schema 的 `description` 字段给出了精确
 语义。未知键会被保留而非拒绝，MCP server 配置内部除外。
 
@@ -22,7 +22,14 @@
 | `modelThinkingLevels` | 按模型覆盖 thinking level |
 | `thinkingBudgets` | 每个 thinking level 的 token 预算 |
 | `hideThinkingBlock` | 在对话记录中折叠推理内容 |
-| `showCacheMissNotices` | 显示 cache-miss 提示 |
+| `notices.cacheMisses` | 响应重新计费大部分 prompt cache 时给出提示 |
+| `notices.cacheWarming` | 显示 cache warming 请求的开销 |
+| `notices.compactionCosts` | 显示 compaction 与 branch summary 的开销 |
+| `notices.reasoningDrops` | provider 丢弃请求中的 reasoning 条目时给出提示 |
+
+`showCacheMissNotices` 是 v1.6.1 之前的写法：每次加载时展开到四个
+`notices.*` 开关（`notices` 中已设置的键优先），随后被删除。四个开关默认均为
+`false`。
 
 ## 工具
 
