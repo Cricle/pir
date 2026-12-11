@@ -260,3 +260,30 @@ fn editor_fake_cursor_suppressed_when_hardware_cursor_shown() {
         assert_eq!(visible_width(line), 20, "row width unchanged: {line:?}");
     }
 }
+
+/// E8 — `border_overflow_label` must never slice inside a multi-byte
+/// character. `scroll_border` always emits `` ↑ N more ``, but the assembler
+/// strips paint sequences and the label is located by byte offsets; a border
+/// whose arrow is preceded by a multi-byte glyph (CJK status text, an
+/// emoji-painted border) used to land `arrow - 1` on a continuation byte and
+/// panic the frame. The guard skips the leading-space peek instead.
+#[test]
+fn border_overflow_label_never_slices_a_multibyte_predecessor() {
+    use pir::tui::terminal::embed_status_in_border;
+
+    // Width 30: `── [spinner] ─ ↑ 3 more ─` shapes; the multibyte border must
+    // still produce a full-width line rather than panicking.
+    let border = format!("\x1b[38;5;1m{}\x1b[39m", "─".repeat(30));
+    let cjk_arrow = "─界↑ 3 more ─";
+    let raw = format!("\x1b[38;5;1m{cjk_arrow}\x1b[39m");
+    let painted = embed_status_in_border(&raw, 30, "⠋", "⠋ Working");
+    assert_eq!(
+        visible_width(&painted),
+        30,
+        "the assembled border keeps the width: {painted:?}"
+    );
+
+    // Also pin the ordinary path: a single-space predecessor is included.
+    let plain = embed_status_in_border(&border, 30, "⠋", "⠋ Working");
+    assert_eq!(visible_width(&plain), 30, "{plain:?}");
+}

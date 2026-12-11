@@ -6300,7 +6300,15 @@ fn border_overflow_label(raw: &str) -> Option<&str> {
     let arrow = raw.find('↑')?;
     let rest = &raw[arrow..];
     let more = rest.find(" more ")?;
-    let start = arrow.saturating_sub(1); // the label's leading space
+    // The label is built as `" ↑ N more "` (editor.rs `scroll_border`), so the
+    // byte before the arrow is always the label's leading space. Guard the
+    // boundary anyway: a non-space predecessor would make `arrow - 1` slice
+    // inside a multi-byte character.
+    let start = if arrow >= 1 && raw.as_bytes()[arrow - 1] == b' ' {
+        arrow - 1
+    } else {
+        arrow
+    };
     Some(&raw[start..arrow + more + " more ".len()])
 }
 
@@ -21979,12 +21987,35 @@ pub fn clear_session_view_fields(
     *last_routed = None;
 }
 
+/// Return the transcript to the main agent and drop the cached subagent arm.
+///
+/// Split out of [`reset_session_view_state`] (fronting the private
+/// `SubagentChatView`) so the rebind contract is testable without a
+/// terminal-bound [`App`]: every session switch must leave
+/// `agent_view == Main`, the shared cell the renderer reads at `Some(Main)`,
+/// and the cached arm defaulted — otherwise the outgoing session's subagent
+/// header/chat stays painted over the new transcript (`sync_agent_view`
+/// returns early when the new board has no such run id).
+pub fn reset_agent_view_state<V: Default>(
+    agent_view: &mut super::app::AgentView,
+    cell: &std::sync::RwLock<Option<super::app::AgentView>>,
+    subagent: &Mutex<V>,
+) {
+    *agent_view = super::app::AgentView::Main;
+    *cell
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(super::app::AgentView::Main);
+    *subagent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = V::default();
+}
+
 /// Forget the outgoing session's per-session view state: the footer's usage
 /// totals / context percentage / session name, the cache-hit and routed-model
-/// markers, the background/bash counters and the queued steering/follow-up
-/// lines. Every session rebind runs this (via [`reset_session_transcript`]):
-/// `/clear`, `/new`, `/resume`, `/fork`, `/clone`, `/import`, `/tree`
-/// navigation and the `/sessions` tab switches.
+/// markers, the background/bash counters, the queued steering/follow-up
+/// lines and the focused subagent view. Every session rebind runs this (via
+/// [`reset_session_transcript`]): `/clear`, `/new`, `/resume`, `/fork`,
+/// `/clone`, `/import`, `/tree` navigation and the `/sessions` tab switches.
 ///
 /// The program-level status is separate ([`App::program_status_session_reset`],
 /// OSC 7501): that reports the run/name to the terminal integration, this
@@ -22005,6 +22036,16 @@ fn reset_session_view_state(app: &mut App) {
     // Every in-flight `!` bash belongs to the outgoing transcript: its
     // completion must not touch the new one's block or Esc state.
     app.active_bash_request = None;
+    // The subagent focus belongs to the outgoing session's run board: the new
+    // board has different run ids (or none), so `sync_agent_view` would find
+    // no row and return early, leaving the OLD header/chat painted over the
+    // new session. Return to the main view and drop the cached arm — the same
+    // state Esc leaves behind, without waiting for a keypress.
+    reset_agent_view_state(
+        &mut app.agent_view,
+        &app.agent_view_cell,
+        &app.agent_view_subagent,
+    );
     app.pending_steering
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

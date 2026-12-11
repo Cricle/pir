@@ -3434,3 +3434,107 @@ fn task_items_accept_camel_case_worktree_merge_and_executor_fields() {
     assert_eq!(item.worktree_merge.as_deref(), Some("none"));
     assert_eq!(item.executor.as_deref(), Some("process"));
 }
+
+/// E2 — `x` must abort the child the user LAST SAW selected, not whatever
+/// run a stale index happens to land on after the board changed.
+///
+/// `snapshots()` re-sorts by run id and `begin()` prunes finished runs once
+/// the board is full (`MAX_RUNS = 64`), so between the painted frame and the
+/// keypress a bare index slides onto a different child. This reproduces the
+/// prune directly: fill the board, paint with a mid row selected, start one
+/// more run so `begin()` removes the oldest finished entry, then `x` must
+/// abort the painted run — not the neighbour the index now points at.
+#[test]
+fn subagent_overlay_abort_follows_the_painted_run_across_pruning() {
+    let activity = Arc::new(SubagentActivity::new());
+    let mut handles = Vec::new();
+    for index in 0..64 {
+        handles.push(activity.begin("bulk", format!("task {index}"), "parallel", None));
+    }
+    // Finish most of them so `begin()` has evidence to prune: only running
+    // runs are protected, finished ones are removed oldest-first.
+    for handle in handles.iter().take(63) {
+        activity.finish(
+            handle.id,
+            &activity_result("bulk", "task", false, Some("stop")),
+        );
+    }
+    // The board is full: paint with the LAST row selected (it is the single
+    // running run, #64).
+    let done: OverlayDone = Arc::new(|_| {});
+    let overlay = overlay_component_for_tests(Arc::clone(&activity), done);
+    for _ in 0..80 {
+        overlay.handle_input("\u{1b}[B");
+    }
+    let lines = overlay.render(&activity_context());
+    assert!(
+        lines.iter().any(|line| line.contains("▶ ◐ #64 bulk")),
+        "precondition: #64 painted as selected: {lines:?}"
+    );
+    let painted = handles[63].id;
+    // One more `begin()` over a full board prunes the oldest FINISHED run
+    // (#1): every later row shifts one up, so index 63 now names a different
+    // id than the painted frame (and even falls off the end of a 64-row
+    // list). Pressing `x` without a keypress repaint must still abort #64.
+    let _overflow = activity.begin("later", "overflow", "parallel", None);
+    overlay.handle_input("x");
+    assert!(
+        handles[63].signal.is_aborted(),
+        "#64 — the painted row — must be the abort target"
+    );
+    assert!(
+        !handles[0].signal.is_aborted(),
+        "#1 was pruned from the board, never a candidate"
+    );
+    assert!(
+        painted == handles[63].id,
+        "sanity: the painted handle is the last begun run"
+    );
+}
+
+/// E2 companion: a stale index past the end must clamp like the renderer
+/// instead of acting on (or panicking over) a non-existent row.
+///
+/// Select row #2 of 2, then shrink the board to one row without a repaint
+/// (`clear()` drops every run). The stored index 1 is now past the end; `x`
+/// must resolve to the only painted row (index 0) — the same clamp the
+/// renderer applies — not index out of bounds.
+#[test]
+fn subagent_overlay_abort_clamps_beyond_the_end() {
+    let activity = Arc::new(SubagentActivity::new());
+    let first = activity.begin("worker", "first", "parallel", None);
+    let second = activity.begin("scout", "second", "parallel", None);
+    let done: OverlayDone = Arc::new(|_| {});
+    let overlay = overlay_component_for_tests(Arc::clone(&activity), done);
+    // Move to #2 (index 1) and paint it, pinning the id.
+    overlay.handle_input("\u{1b}[B");
+    let lines = overlay.render(&activity_context());
+    assert!(
+        lines.iter().any(|line| line.contains("▶ ◐ #2 scout")),
+        "precondition: #2 painted: {lines:?}"
+    );
+    // Shrink the board to a single NEW run: the painted id is gone and the
+    // stored index 1 is out of range. Finish both first so `clear()`'s
+    // teardown abort (it only signals RUNNING runs) does not muddy the
+    // signal assertions below.
+    activity.finish(
+        first.id,
+        &activity_result("worker", "first", false, Some("stop")),
+    );
+    activity.finish(
+        second.id,
+        &activity_result("scout", "second", false, Some("stop")),
+    );
+    activity.clear();
+    let survivor = activity.begin("survivor", "only row", "parallel", None);
+    overlay.handle_input("x");
+    assert!(
+        survivor.signal.is_aborted(),
+        "the clamp resolves to the only row instead of indexing 1"
+    );
+    assert!(
+        !second.signal.is_aborted(),
+        "the retired child is untouched"
+    );
+    assert!(!first.signal.is_aborted(), "#1 stays retired");
+}

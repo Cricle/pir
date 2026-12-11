@@ -634,10 +634,14 @@ impl TodoOverlay {
         let state = self.store.state(&session);
         let tasks = visible_tasks(&state);
         let selected = self.selected.load(Ordering::Relaxed);
+        // A stored id that no longer exists must NOT fall back to the first
+        // task: `d` would delete an entry the user never selected. The
+        // overlay render pins the id on every frame, so a stale id here means
+        // the selection is genuinely gone — report no task and let
+        // `move_selection` re-pin it.
         let task = tasks
             .iter()
             .find(|task| task.id == selected)
-            .or_else(|| tasks.first())
             .map(|task| (*task).clone());
         (session, state, task)
     }

@@ -853,6 +853,7 @@ pub fn overlay_component_for_tests(
     Arc::new(SubagentOverlay {
         activity,
         selected: AtomicUsize::new(0),
+        selected_id: Mutex::new(None),
         expanded: AtomicBool::new(false),
         last_live_refresh: Mutex::new(None),
         done,
@@ -868,6 +869,7 @@ impl OverlayComponentFactory for SubagentOverlayFactory {
         Some(Arc::new(SubagentOverlay {
             activity: Arc::clone(&self.activity),
             selected: AtomicUsize::new(0),
+            selected_id: Mutex::new(None),
             expanded: AtomicBool::new(false),
             last_live_refresh: Mutex::new(None),
             done,
@@ -878,6 +880,11 @@ impl OverlayComponentFactory for SubagentOverlayFactory {
 struct SubagentOverlay {
     activity: Arc<SubagentActivity>,
     selected: AtomicUsize,
+    /// Run id painted under the cursor by the last render. `snapshots()`
+    /// re-sorts by id and `begin()` prunes finished runs once the board is
+    /// full, so `selected` alone can slide onto a different child between the
+    /// frame the user saw and the `x` that follows it.
+    selected_id: Mutex<Option<u64>>,
     expanded: AtomicBool,
     /// Throttles the live repaint to a few frames per second: the TUI asks
     /// `live_refresh()` every tick, but an elapsed-time list does not need a
@@ -889,6 +896,39 @@ struct SubagentOverlay {
 impl SubagentOverlay {
     fn close(&self) {
         (self.done)(JsonValue::Null);
+    }
+
+    /// Resolve the cursor against the CURRENT board. The run id painted last
+    /// wins while it still exists — pruning shifts every index — and the
+    /// stored index (clamped like the renderer) is the fallback. Returns the
+    /// index into `snapshots`; callers guard emptiness.
+    fn resolve_selected(&self, snapshots: &[RunSnapshot]) -> usize {
+        let Some(last) = snapshots.len().checked_sub(1) else {
+            return 0;
+        };
+        let clamped = self.selected.load(Ordering::Relaxed).min(last);
+        let painted = *self
+            .selected_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match painted {
+            Some(id) => snapshots
+                .iter()
+                .position(|snapshot| snapshot.id == id)
+                .unwrap_or(clamped),
+            None => clamped,
+        }
+    }
+
+    /// Store an index and the run id it points at, so the next keypress (and
+    /// the renderer) agree on which child the user actually sees selected.
+    fn set_selected(&self, snapshots: &[RunSnapshot], index: usize) {
+        self.selected.store(index, Ordering::Relaxed);
+        *self
+            .selected_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            snapshots.get(index).map(|snapshot| snapshot.id);
     }
 }
 
@@ -912,10 +952,10 @@ impl OverlayComponent for SubagentOverlay {
             lines.push("Esc closes.".to_owned());
             return lines;
         }
-        let selected = self
-            .selected
-            .load(Ordering::Relaxed)
-            .min(snapshots.len() - 1);
+        let selected = self.resolve_selected(&snapshots);
+        // Pin the index AND the id this frame painted: the next keypress must
+        // act on this child even if the board re-sorts or prunes meanwhile.
+        self.set_selected(&snapshots, selected);
         for (index, snapshot) in snapshots.iter().enumerate() {
             let marker = if index == selected { "▶" } else { " " };
             let step = snapshot
@@ -986,19 +1026,17 @@ impl OverlayComponent for SubagentOverlay {
     fn handle_input(&self, data: &str) {
         match data {
             "\u{1b}[A" | "\u{1b}OA" => {
-                let len = self.activity.snapshots().len();
-                if len > 0 {
-                    let current = self.selected.load(Ordering::Relaxed);
-                    self.selected
-                        .store(current.saturating_sub(1), Ordering::Relaxed);
+                let snapshots = self.activity.snapshots();
+                if !snapshots.is_empty() {
+                    let current = self.resolve_selected(&snapshots);
+                    self.set_selected(&snapshots, current.saturating_sub(1));
                 }
             }
             "\u{1b}[B" | "\u{1b}OB" => {
-                let len = self.activity.snapshots().len();
-                if len > 0 {
-                    let current = self.selected.load(Ordering::Relaxed);
-                    self.selected
-                        .store((current + 1).min(len - 1), Ordering::Relaxed);
+                let snapshots = self.activity.snapshots();
+                if !snapshots.is_empty() {
+                    let current = self.resolve_selected(&snapshots);
+                    self.set_selected(&snapshots, (current + 1).min(snapshots.len() - 1));
                 }
             }
             "\r" | "\n" => {
@@ -1007,9 +1045,19 @@ impl OverlayComponent for SubagentOverlay {
             }
             "x" | "X" => {
                 let snapshots = self.activity.snapshots();
-                if let Some(snapshot) = snapshots.get(self.selected.load(Ordering::Relaxed)) {
-                    self.activity.abort(snapshot.id);
+                if snapshots.is_empty() {
+                    return;
                 }
+                let selected = self.resolve_selected(&snapshots);
+                let Some(snapshot) = snapshots.get(selected) else {
+                    return;
+                };
+                // The resolved index is the child the user last SAW selected
+                // (`selected_id`), not merely a clamped offset: `snapshots()`
+                // re-sorts by id, and `begin()` prunes finished runs once the
+                // board is full — either one slides a bare index onto a
+                // different child between paint and keypress.
+                self.activity.abort(snapshot.id);
             }
             "\u{1b}" | "q" | "Q" => self.close(),
             _ => {}

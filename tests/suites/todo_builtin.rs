@@ -2192,3 +2192,64 @@ fn todo_overlay_shows_details_and_closes_on_escape() {
         1
     );
 }
+
+/// A selection whose task disappeared must not silently become task #1:
+/// `d` used to delete an entry the user never selected. The overlay render
+/// re-pins the id every frame, so `selected_state` reports no task for a
+/// stale id and `d` is a no-op.
+#[test]
+fn todo_overlay_stale_selection_never_deletes_the_first_task() {
+    // A THIRD task so the overlay can select it, after which it is removed
+    // out from under the overlay (the model deletes it between frames).
+    let store = Arc::new(TodoStore::new());
+    store.set_active_session("s");
+    let mut state = TodoState::empty();
+    for subject in ["one", "two", "three"] {
+        apply_mutation(
+            &mut state,
+            TaskAction::Create,
+            &TodoParams {
+                subject: Some(subject.to_owned()),
+                ..TodoParams::default()
+            },
+        );
+    }
+    store.replace_state("s", state);
+
+    let overlay = todo_overlay_component_for_tests(Arc::clone(&store), Arc::new(|_| {}));
+    // Render pins #1, then select #3.
+    let _ = overlay.render(&overlay_context());
+    overlay.handle_input("\u{1b}[B");
+    overlay.handle_input("\u{1b}[B");
+    assert!(overlay
+        .render(&overlay_context())
+        .iter()
+        .any(|line| line.contains("▶") && line.contains("#3 three")));
+
+    // The model deletes #3 behind the overlay's back.
+    let mut state = store.state("s");
+    apply_mutation(
+        &mut state,
+        TaskAction::Delete,
+        &TodoParams {
+            id: Some(3),
+            ..TodoParams::default()
+        },
+    );
+    store.replace_state("s", state);
+
+    // `d` without a render in between: the stored id is gone, so nothing is
+    // deleted. (Task #1 must survive.)
+    overlay.handle_input("d");
+    let state = store.state("s");
+    assert_eq!(
+        state.tasks[0].status,
+        TaskStatus::Pending,
+        "a stale selection must not delete task #1: {:?}",
+        state.tasks
+    );
+    assert!(!state
+        .tasks
+        .iter()
+        .any(|task| task.subject == "one" && task.status == TaskStatus::Deleted));
+}
