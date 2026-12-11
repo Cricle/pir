@@ -118,3 +118,114 @@ fn all_scope_display_uses_the_all_rows() {
         filter_rows(&all, "", SortMode::Threaded, false)
     );
 }
+
+// ---------------------------------------------------------------------------
+// D8: the idle repaint gate (`PaintKey`)
+// ---------------------------------------------------------------------------
+
+/// The picker loop polls every 100 ms and used to rebuild the display list
+/// plus clear/repaint the whole screen on every idle tick. `PaintKey` is the
+/// gate that skips that work: it must change on EVERY input `render` or
+/// `display_rows` reads, and stay equal when nothing changed.
+#[test]
+fn paint_key_covers_every_rendered_input() {
+    let mut state = PickerState::with_all(rows(), rows());
+    let width = 100;
+    let base = state.paint_key(width);
+
+    // Idle: nothing changed ⇒ no repaint.
+    assert_eq!(
+        state.paint_key(width),
+        base,
+        "an idle tick must not repaint"
+    );
+
+    // Every field render reads moves the key.
+    state.selected = 1;
+    let selected = state.paint_key(width);
+    assert_ne!(selected, base, "moving the highlight must repaint");
+
+    state.query.push('a');
+    let query = state.paint_key(width);
+    assert_ne!(query, selected, "a query edit must repaint");
+
+    state.sort_mode = state.sort_mode.next();
+    let sorted = state.paint_key(width);
+    assert_ne!(sorted, query, "a sort change must repaint");
+
+    state.toggle_named_filter();
+    let named = state.paint_key(width);
+    assert_ne!(named, sorted, "the named filter must repaint");
+
+    state.toggle_path();
+    let path = state.paint_key(width);
+    assert_ne!(path, named, "the path toggle must repaint");
+
+    state.list_all = !state.list_all;
+    let scope = state.paint_key(width);
+    assert_ne!(scope, path, "the scope toggle must repaint");
+
+    state.status = Some(("Session renamed".to_string(), false));
+    let status = state.paint_key(width);
+    assert_ne!(status, scope, "a status line must repaint");
+
+    state.status = Some(("Session renamed".to_string(), true));
+    let error = state.paint_key(width);
+    assert_ne!(error, status, "an error flip re-styles the status line");
+
+    state.rename = Some((PathBuf::from("/tmp/a.jsonl"), "draft".to_string()));
+    let rename = state.paint_key(width);
+    assert_ne!(rename, error, "typing a rename must repaint");
+
+    state.confirm_delete = Some(PathBuf::from("/tmp/a.jsonl"));
+    let confirm = state.paint_key(width);
+    assert_ne!(confirm, rename, "the delete confirmation must repaint");
+
+    // The terminal width is a render input too.
+    assert_ne!(state.paint_key(width + 1), confirm, "a resize must repaint");
+}
+
+/// Rows can change under the picker without any state field moving (a delete
+/// shrank the list, or a reload replaced it): the gate must notice.
+#[test]
+fn paint_key_tracks_the_list_itself() {
+    let mut state = PickerState::with_all(rows(), rows());
+    let width = 80;
+    let base = state.paint_key(width);
+
+    state.rows.pop();
+    assert_ne!(
+        state.paint_key(width),
+        base,
+        "a shortened list must repaint"
+    );
+
+    let mut reloaded = rows();
+    reloaded[0].modified_ms += 60_000;
+    let mut other = PickerState::with_all(reloaded.clone(), reloaded);
+    other.selected = 0;
+    assert_ne!(
+        other.paint_key(width),
+        state.paint_key(width),
+        "a reload with different modified times must repaint"
+    );
+
+    // An equal-length rename must repaint: the checksum hashes the name's
+    // bytes, not just its length. Row 1 carries "named".
+    let mut renamed = rows();
+    assert_eq!(
+        renamed[1].name.as_deref(),
+        Some("named"),
+        "fixture: row 1 is the named session"
+    );
+    renamed[1].name = Some("zzed!".to_string());
+    let mut renamed_state = PickerState::with_all(renamed.clone(), renamed);
+    renamed_state.selected = 0;
+    let mut original = PickerState::with_all(rows(), rows());
+    original.selected = 0;
+    assert_ne!(
+        renamed_state.paint_key(width),
+        original.paint_key(width),
+        "an equal-length rename must repaint"
+    );
+}

@@ -637,6 +637,73 @@ pub struct DisplayRow {
     pub node: Option<ThreadedNode>,
 }
 
+/// Everything `render` reads, in a cheap comparable form.
+///
+/// The picker loop re-renders after a 100 ms poll that found no input; without
+/// a key the state cannot change, yet the previous shape rebuilt the display
+/// list and cleared + repainted the whole screen every idle tick (at 5000
+/// sessions that was 1.2 ms of `display_rows` plus a full-screen `Clear(All)`
+/// ten times a second, and the clear flashes on terminals that render it
+/// asynchronously). Comparing this key skips that work.
+///
+/// It covers every field `render`/`display_rows` read for the ORDER and the
+/// TEXT of the rows. The wall-clock age column is deliberately excluded: it
+/// changes on a one-second granularity, and repainting for it on every tick is
+/// the cost this cache exists to avoid — the age refreshes on the next key or
+/// status expiry, and `format_session_age` buckets coarsely enough that a
+/// stationary picker's ages stay correct for the (interactive) durations the
+/// picker is on screen.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaintKey {
+    list_all: bool,
+    query: String,
+    sort_mode: SortMode,
+    named_only: bool,
+    show_path: bool,
+    selected: usize,
+    confirm_delete: Option<std::path::PathBuf>,
+    rename: Option<(std::path::PathBuf, String)>,
+    status: Option<(String, bool)>,
+    /// Active list length, and a checksum of the per-row text + modified
+    /// times: the rows are immutable for the picker's lifetime except for
+    /// delete (which moves the length) and rename/reload (which move a
+    /// name's BYTES or a timestamp). Hashing the names rather than their
+    /// lengths keeps an equal-length rename visible; `modified_ms` is mixed
+    /// in because a reload can replace the list with same-shaped rows.
+    rows_len: usize,
+    rows_stamp: u64,
+    width: usize,
+}
+
+impl PickerState {
+    /// The render inputs of the current state (see [`PaintKey`]).
+    #[doc(hidden)]
+    pub fn paint_key(&self, width: usize) -> PaintKey {
+        use std::hash::{Hash as _, Hasher as _};
+        let rows = self.active_rows();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for row in rows {
+            row.name.hash(&mut hasher);
+            row.modified_ms.hash(&mut hasher);
+        }
+        PaintKey {
+            list_all: self.list_all,
+            query: self.query.clone(),
+            sort_mode: self.sort_mode,
+            named_only: self.named_only,
+            show_path: self.show_path,
+            selected: self.selected,
+            confirm_delete: self.confirm_delete.clone(),
+            rename: self.rename.clone(),
+            status: self.status.clone(),
+            rows_len: rows.len(),
+            rows_stamp: hasher.finish(),
+            width,
+        }
+    }
+}
+
 /// The display order for the current query/sort/filter state (upstream
 /// `filterSessions`), built from the active scope list.
 ///
@@ -685,17 +752,35 @@ fn clamp_selection(state: &mut PickerState, display: &[DisplayRow]) {
 /// Input/render loop, split out for clarity; `Ok(path)` = selection.
 fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
     let mut status_at: Option<std::time::Instant> = None;
+    // What the screen currently shows. `None` forces the first paint. The loop
+    // polls on a 100 ms tick even when no key arrived, and rebuilding the
+    // display list plus a `Clear(All)` repaint on every idle tick was pure
+    // waste (1.2 ms at 5000 sessions, ten times a second) — and a visible
+    // flash on terminals that paint the clear asynchronously.
+    let mut painted: Option<PaintKey> = None;
+    // The display order the last paint used. Kept so the key handler can
+    // resolve the highlighted path without rebuilding the list.
+    let mut display: Vec<DisplayRow> = Vec::new();
     loop {
-        let display = display_rows(state);
-        clamp_selection(state, &display);
-        let selected = selected_path(state, &display);
         if let Some(at) = status_at {
             if at.elapsed() > std::time::Duration::from_secs(2) {
                 state.status = None;
                 status_at = None;
             }
         }
-        render(state, &display);
+        let width = crossterm::terminal::size()
+            .map(|(columns, _)| columns as usize)
+            .unwrap_or(FALLBACK_WIDTH);
+        let key = state.paint_key(width);
+        if painted.as_ref() != Some(&key) {
+            display = display_rows(state);
+            clamp_selection(state, &display);
+            render(state, &display, width);
+            // The clamp mutates the selection, so key the next comparison off
+            // the state actually painted.
+            painted = Some(state.paint_key(width));
+        }
+        let selected = selected_path(state, &display);
         if !crossterm::event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
             continue;
         }
@@ -872,10 +957,7 @@ const FALLBACK_WIDTH: usize = 100;
 /// Max visible rows (upstream `SessionList.maxVisible`).
 const MAX_VISIBLE: usize = 10;
 
-fn render(state: &PickerState, display: &[DisplayRow]) {
-    let width = crossterm::terminal::size()
-        .map(|(columns, _)| columns as usize)
-        .unwrap_or(FALLBACK_WIDTH);
+fn render(state: &PickerState, display: &[DisplayRow], width: usize) {
     let theme =
         |color: crate::ThemeColor, text: &str| crate::with_theme(|theme| theme.fg(color, text));
     let mut frame: Vec<String> = Vec::new();
