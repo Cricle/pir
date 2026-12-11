@@ -1,6 +1,5 @@
 import {
   clearAutocompleteSuggestions,
-  detectCdAutocompleteContext,
   detectMentionAutocompleteContext,
   detectSlashCommandAutocompleteContext,
   renderAutocompleteItems,
@@ -15,9 +14,6 @@ function activeAutocompleteContext() {
 
   const mention = detectMentionAutocompleteContext(value, cursor);
   if (mention) return mention;
-
-  const cd = detectCdAutocompleteContext(value, cursor);
-  if (cd) return cd;
 
   const slash = detectSlashCommandAutocompleteContext(value, cursor);
   if (slash) return slash;

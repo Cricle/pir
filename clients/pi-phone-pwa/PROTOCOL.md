@@ -273,7 +273,9 @@ index into the full transcript. Response is a `snapshot` frame with
 ```
 
 `session-select` binds this client to a pool worker; `session-parent-new`
-starts a fresh parent session (echoed as an rpc `new_parent_session` response);
+starts a fresh parent session and is fire-and-forget — `expects_response()` is
+false for it, the host returns an empty reply, and the client observes the
+result through the next snapshot rather than an rpc response;
 `session-spawn` starts a parallel `pir --mode rpc` worker (server announces it
 with `server/session-spawned`).
 
@@ -288,8 +290,7 @@ Wrapped at `app/transport.js:30-38`. Server-side local commands:
 | `command` | Fields | Source |
 |---|---|---|
 | `"reload"` | string, not an object | `transport.js:40-52` |
-| `{"type":"path-suggestions","mode":"mention"\|"cd","query":"...","requestId":N}` | | `autocomplete-controller.js:28-41` |
-| `{"type":"cd","args":"<path>"}` | | `commands.js:182-184` |
+| `{"type":"path-suggestions","mode":"mention","query":"...","requestId":N}` | | `autocomplete-controller.js:28-41` |
 | `{"type":"slash-command","text":"/name ...","images":[...]?,"streamingBehavior":"steer"\|"followUp"?}` | | `commands.js:50-71` |
 
 Slash-command notes:
@@ -521,21 +522,20 @@ Handler: `handlers.js:84-238`. Command-specific `data` the client reads:
 | `get_messages` | `{ messages: [...] }` | `handlers.js:104-108` |
 | `get_commands` | `{ commands: [{ name, description?, source? }] }`; sources `local`, `extension`, `prompt`, `skill` | `handlers.js:111-115`; `constants.js:19`; `sheets-view.js:160-163` |
 | `path_suggestions` | `{ requestId, mode, query, suggestions: [{ value, isDirectory, description?, kind?: "previous" }] }` | `handlers.js:118-135` |
-| `cd` | `{ cwd: string }` | `handlers.js:138-141` |
 | `get_available_models` | `{ models: [{ provider, id, name? }] }` | `handlers.js:144-147`; `sheets-view.js:126-131` |
 | `get_session_stats` | `{ tokens: { input, cacheRead, cacheWrite, output, reasoning }, toolCalls, totalMessages, cost }` | `handlers.js:150-154`; `sheets-view.js:6-32` |
 | `phone_list_sessions` | `{ sessions: [{ id, name, firstMessage, path, modified, isSubagent, sizeBytes? }], subagentCount }` | `handlers.js:156-162`; `sheets-view.js:192-208,250-260` |
 | `phone_get_tree` | `{ sessionFile, currentLeafId, currentPathIds: [], nodes: [{ id, depth, timestamp, label?, summary: { kind, role?, preview? } }] }` | `handlers.js:164-168`; `sheets-view.js:326-358` |
-| `new_parent_session` | any (client only refreshes) | `handlers.js:170-175` |
-| `new_session` | any | `handlers.js:177-182` |
+| `new_session` | any | `handlers.js:214-219` |
 | `compact` | any | `handlers.js:184-188` |
 | `slash_command` | `{ source?: "extension" }` | `handlers.js:190-195` |
 | `reload` | any | `handlers.js:197-202` |
 | `set_model` | any | `handlers.js:204-208` |
 | `set_thinking_level` | any | `handlers.js:210-214` |
-| `switch_session` | any | `handlers.js:216-221` |
-| `fork` | any | `handlers.js:223-228` |
-| `phone_open_branch_path` | any | `handlers.js:230-235` |
+| `set_session_name` | any (the host returns no payload; the new name arrives in the next snapshot) | `handlers.js:216-224` |
+| `switch_session` | any | `handlers.js:226-231` |
+| `fork` | any | `handlers.js:233-238` |
+| `phone_open_branch_path` | any | `handlers.js:240-245` |
 
 A failed response shows `error` as a toast (or clears path autocomplete when
 `command === "path_suggestions"`) (`handlers.js:88-95`).

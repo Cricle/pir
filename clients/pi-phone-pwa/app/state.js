@@ -38,6 +38,9 @@ export const state = {
   devices: [],
   lastDeviceToken: null,
   pendingDeviceRevoke: null,
+  /** Session rename composer: whether the input is open, and its draft. */
+  renamingSession: false,
+  sessionNameDraft: "",
   tree: null,
   stats: null,
   widgets: new Map(),
