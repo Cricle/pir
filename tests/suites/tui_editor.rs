@@ -315,3 +315,175 @@ fn consecutive_paste_chunks_share_one_undo_snapshot() {
     assert_eq!(editor.get_text(), "");
     assert_eq!(editor.undo_depth(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// D6: cursor motion serves the rendering wrap cache
+// ---------------------------------------------------------------------------
+
+/// `move_cursor_up`/`move_cursor_down` materialize their visual-line map from
+/// the warm layout cache (the layout the frame just painted) instead of
+/// re-wrapping the whole draft. The cache is authoritative only at the width
+/// it was built for, so the map must equal the uncached one there — and the
+/// map is what every vertical move, page scroll and history gate decides on.
+///
+/// Pinned observationally: two editors hold identical text at the same wrap
+/// width. One keeps the cache warm from its render; the other re-applies the
+/// same text after rendering, which moves the content revision (staling the
+/// cache) while leaving `last_width` alone, so its moves take the uncached
+/// builder at that same width. Their full cursor trajectories must match key
+/// for key — and the counters must prove both paths actually ran.
+#[test]
+fn vertical_moves_from_the_warm_cache_match_the_uncached_layout() {
+    // Enough wrap opportunities that the layout really splits: 60 chars at
+    // the width the harness renders at.
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n\
+                second short line\nthe third line is longer than the others put together";
+    let width = 40;
+
+    let cached = Editor::new();
+    cached.set_text(text);
+    let _ = cached.render_with_cursor_rows(width, 6);
+
+    let uncached = Editor::new();
+    uncached.set_text(text);
+    let _ = uncached.render_with_cursor_rows(width, 6);
+    // Same width, same text, newer content revision: the cache is stale, so
+    // motion re-wraps through the uncached builder — the reference answer.
+    uncached.set_text(text);
+
+    let moves: [(bool, (usize, usize)); 7] = [
+        (false, (0, 3)),  // start mid-line
+        (false, (0, 3)),  // down onto the wrapped chunk
+        (true, (0, 3)),   // back up
+        (false, (0, 50)), // down through the wrap boundary
+        (true, (1, 0)),   // up into the short line
+        (false, (1, 9)),  // down from it
+        (true, (2, 0)),   // up onto the long third line
+    ];
+    let cached_before = cached.layout_cache_stats();
+    let uncached_before = uncached.layout_cache_stats();
+    for (up, (line, col)) in moves {
+        cached.set_cursor_position(line, col);
+        uncached.set_cursor_position(line, col);
+        if up {
+            cached.move_cursor_up();
+            uncached.move_cursor_up();
+        } else {
+            cached.move_cursor_down();
+            uncached.move_cursor_down();
+        }
+        let cached_state = cached.state_snapshot();
+        let uncached_state = uncached.state_snapshot();
+        assert_eq!(
+            (cached_state.cursor_line, cached_state.cursor_col),
+            (uncached_state.cursor_line, uncached_state.cursor_col),
+            "cursor position after moving {} from ({line}, {col})",
+            if up { "up" } else { "down" }
+        );
+        assert_eq!(
+            cached.is_on_first_visual_line(),
+            uncached.is_on_first_visual_line(),
+            "first-visual-line gate after moving {} from ({line}, {col})",
+            if up { "up" } else { "down" }
+        );
+        assert_eq!(
+            cached.is_on_last_visual_line(),
+            uncached.is_on_last_visual_line(),
+            "last-visual-line gate after moving {} from ({line}, {col})",
+            if up { "up" } else { "down" }
+        );
+    }
+
+    let cached_after = cached.layout_cache_stats();
+    let uncached_after = uncached.layout_cache_stats();
+    // Two map builds per step: the move itself plus the two history gates.
+    let steps = 3 * moves.len() as u64;
+    assert_eq!(
+        cached_after.nav_cache_hits - cached_before.nav_cache_hits,
+        steps,
+        "the warm editor must serve every map from the layout cache"
+    );
+    assert_eq!(
+        cached_after.nav_rebuilds, cached_before.nav_rebuilds,
+        "the warm editor must never fall back to the uncached map"
+    );
+    assert_eq!(
+        uncached_after.nav_rebuilds - uncached_before.nav_rebuilds,
+        steps,
+        "the reference editor must exercise the uncached builder"
+    );
+    assert_eq!(
+        uncached_after.nav_cache_hits, uncached_before.nav_cache_hits,
+        "the staled cache must not serve a map"
+    );
+    for editor in [&cached, &uncached] {
+        let stats = editor.layout_cache_stats();
+        assert_eq!(
+            stats.full_builds, 1,
+            "cursor motion must never rebuild the wrap layout: {stats:?}"
+        );
+    }
+}
+
+/// A 128 KB single-line draft re-wrapped per arrow key was the reported
+/// hang: one fill of the layout cache must serve every keypress, and the
+/// moves must stay cheap (this is the regression guard, not a benchmark — it
+/// only asserts the linear-in-draft work is gone from the hot path).
+#[test]
+fn arrow_keys_on_a_huge_single_line_never_rewrap_the_draft() {
+    let editor = Editor::new();
+    let mut line = String::with_capacity(128 * 1024 + 32);
+    let mut n = 0usize;
+    while line.len() < 128 * 1024 {
+        line.push_str(&format!("word{n} "));
+        n += 1;
+    }
+    editor.set_text(&line);
+    let _ = editor.render_with_cursor_rows(80, 8);
+    let before = editor.layout_cache_stats();
+
+    // Alternate down/up so every keypress has a target.
+    for i in 0..50 {
+        if i % 2 == 0 {
+            editor.move_cursor_down();
+        } else {
+            editor.move_cursor_up();
+        }
+    }
+    let after = editor.layout_cache_stats();
+    assert_eq!(
+        after.full_builds, before.full_builds,
+        "no arrow key may rebuild the wrap layout: {:?} -> {:?}",
+        before, after
+    );
+    assert_eq!(
+        after.nav_rebuilds, before.nav_rebuilds,
+        "no arrow key may fall back to the uncached map"
+    );
+    assert_eq!(after.nav_cache_hits - before.nav_cache_hits, 50);
+}
+
+/// An edit between moves must invalidate the navigation map: the cache is
+/// keyed on the content revision, so the next move re-wraps (and the map it
+/// uses must reflect the edited text, not the stale plan).
+#[test]
+fn an_edit_between_moves_invalidates_the_navigation_map() {
+    let editor = Editor::new();
+    editor.set_text("one\ntwo\nthree");
+    let _ = editor.render_with_cursor_rows(20, 4);
+    editor.set_cursor_position(0, 0);
+    editor.move_cursor_down();
+    assert_eq!(editor.state_snapshot().cursor_line, 1);
+
+    // Rewrite the text so the wrap layout changes shape.
+    editor.set_text("one\nwrapping text that is much longer than the width\nthree");
+    let _ = editor.render_with_cursor_rows(20, 4);
+    editor.set_cursor_position(0, 0);
+    editor.move_cursor_down();
+    let state = editor.state_snapshot();
+    assert_eq!(state.cursor_line, 1, "down onto the rewritten line 1");
+    assert!(
+        state.cursor_col < "wrapping text that is much longer than the width".len(),
+        "the move must land inside the first wrapped chunk: {state:?}"
+    );
+}

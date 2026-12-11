@@ -333,6 +333,10 @@ pub struct LayoutCacheStats {
     pub render_passes: u64,
     pub rendered_lines: u64,
     pub cache_hits: u64,
+    /// Cursor-motion map served from the warm layout cache.
+    pub nav_cache_hits: u64,
+    /// Cursor-motion map that had to re-wrap (cache cold or stale).
+    pub nav_rebuilds: u64,
 }
 
 /// Input-pipeline counters (TUI-P4 burst probes and regression tests).
@@ -511,6 +515,10 @@ pub struct Editor {
     layout_render_passes: std::sync::atomic::AtomicU64,
     layout_rendered_lines: std::sync::atomic::AtomicU64,
     layout_cache_hits: std::sync::atomic::AtomicU64,
+    /// Navigation-map accounting: cursor motion served by the warm layout
+    /// cache versus re-wrapping the draft (the regression seam for D6).
+    layout_nav_cache_hits: std::sync::atomic::AtomicU64,
+    layout_nav_rebuilds: std::sync::atomic::AtomicU64,
     /// Input-pipeline diagnostic counters ([`EditorIoStats`]).
     io_insert_calls: std::sync::atomic::AtomicU64,
     io_insert_chars: std::sync::atomic::AtomicU64,
@@ -563,6 +571,8 @@ impl Editor {
             layout_render_passes: std::sync::atomic::AtomicU64::new(0),
             layout_rendered_lines: std::sync::atomic::AtomicU64::new(0),
             layout_cache_hits: std::sync::atomic::AtomicU64::new(0),
+            layout_nav_cache_hits: std::sync::atomic::AtomicU64::new(0),
+            layout_nav_rebuilds: std::sync::atomic::AtomicU64::new(0),
             io_insert_calls: std::sync::atomic::AtomicU64::new(0),
             io_insert_chars: std::sync::atomic::AtomicU64::new(0),
             io_insert_bursts: std::sync::atomic::AtomicU64::new(0),
@@ -611,6 +621,8 @@ impl Editor {
             render_passes: self.layout_render_passes.load(Relaxed),
             rendered_lines: self.layout_rendered_lines.load(Relaxed),
             cache_hits: self.layout_cache_hits.load(Relaxed),
+            nav_cache_hits: self.layout_nav_cache_hits.load(Relaxed),
+            nav_rebuilds: self.layout_nav_rebuilds.load(Relaxed),
         }
     }
 
@@ -1705,7 +1717,7 @@ impl Editor {
         } else {
             // At the end of the last line — remember the visual column
             // (upstream `editor.ts:1921-1927`).
-            let visual_lines = self.build_visual_line_map(&state, self.last_width());
+            let visual_lines = self.visual_line_map_at_last_width(&state);
             let current = find_current_visual_line(&visual_lines, &state);
             if let Some(vl) = visual_lines.get(current) {
                 *self
@@ -1770,7 +1782,7 @@ impl Editor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let visual_lines = self.build_visual_line_map(&state, self.last_width());
+        let visual_lines = self.visual_line_map_at_last_width(&state);
         let current = find_current_visual_line(&visual_lines, &state);
         if current > 0 {
             self.move_to_visual_line(&mut state, &visual_lines, current, current - 1);
@@ -1784,7 +1796,7 @@ impl Editor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let visual_lines = self.build_visual_line_map(&state, self.last_width());
+        let visual_lines = self.visual_line_map_at_last_width(&state);
         let current = find_current_visual_line(&visual_lines, &state);
         if current + 1 < visual_lines.len() {
             self.move_to_visual_line(&mut state, &visual_lines, current, current + 1);
@@ -1805,6 +1817,11 @@ impl Editor {
     /// `editor.ts:1836-1861`): for each logical line either a single entry
     /// (fits `width` cells) or one entry per wrapped chunk, carrying
     /// `(logical line, start column, char length)`.
+    ///
+    /// This is the uncached builder, kept for the callers whose width is not
+    /// the one the layout cache was built at (the click hit-test derives its
+    /// own `layout_width`). Cursor motion goes through
+    /// [`Self::visual_line_map_at_last_width`], which serves the cache.
     fn build_visual_line_map(&self, state: &EditorState, width: usize) -> Vec<VisualLine> {
         let valid_ids = self.valid_paste_ids();
         let mut visual_lines = Vec::new();
@@ -1834,6 +1851,63 @@ impl Editor {
             }
         }
         visual_lines
+    }
+
+    /// The visual-line map at [`Self::last_width`], served from the rendering
+    /// [`LayoutCache`] when it is warm there.
+    ///
+    /// The cache holds exactly the `(start_char, end_char)` chunks
+    /// [`Self::build_visual_line_map`] would compute — it is the layout the
+    /// frame just painted, keyed on `(content_rev, width)` — so a vertical
+    /// move can materialize the map from it instead of re-wrapping the whole
+    /// draft. Each arrow key on a 128 KB single-line draft used to re-wrap
+    /// every cluster (one `String` per unit inside `word_wrap_line`), which
+    /// measured 10.6 ms per keypress.
+    ///
+    /// The cache is authoritative only when it is valid, built at this
+    /// width, at the current `content_rev`, and with the current line count;
+    /// otherwise the uncached builder runs (the next render rebuilds the
+    /// cache anyway).
+    fn visual_line_map_at_last_width(&self, state: &EditorState) -> Vec<VisualLine> {
+        let width = self.last_width();
+        let revision = self.content_rev.load(std::sync::atomic::Ordering::Relaxed);
+        let cache = self
+            .layout_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.valid
+            && cache.width == width
+            && cache.revision == revision
+            && cache.lines.len() == state.lines.len()
+        {
+            let total: usize = cache.lines.iter().map(LineLayoutPlan::visual_count).sum();
+            let mut visual_lines = Vec::with_capacity(total);
+            for (line_index, plan) in cache.lines.iter().enumerate() {
+                if plan.chunks.is_empty() {
+                    // Empty line: one zero-length visual line.
+                    visual_lines.push(VisualLine {
+                        logical_line: line_index,
+                        start_col: 0,
+                        length: 0,
+                    });
+                } else {
+                    for chunk in &plan.chunks {
+                        visual_lines.push(VisualLine {
+                            logical_line: line_index,
+                            start_col: chunk.start_char,
+                            length: chunk.end_char - chunk.start_char,
+                        });
+                    }
+                }
+            }
+            self.layout_nav_cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return visual_lines;
+        }
+        drop(cache);
+        self.layout_nav_rebuilds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.build_visual_line_map(state, width)
     }
 
     /// The visual line containing `(line, col)` — port of upstream
@@ -1910,16 +1984,50 @@ impl Editor {
 
         state.cursor_line = target_vl.logical_line;
         let target_col = target_vl.start_col + move_to_visual_col;
+        // The cursor clamps to the line's char length. An ASCII line's char
+        // length IS its byte length, so the 128 KB common case skips the
+        // whole-draft `chars().count()` scan.
+        let line_is_ascii = state
+            .lines
+            .get(target_vl.logical_line)
+            .is_some_and(|line| line.is_ascii());
+        let line_len = match state.lines.get(target_vl.logical_line) {
+            Some(line) if line_is_ascii => line.len(),
+            Some(line) => line.chars().count(),
+            None => 0,
+        };
+        state.cursor_col = target_col.min(line_len);
+
+        // Snap the cursor to an atomic segment boundary (e.g. a paste
+        // marker) so it never lands mid-marker (upstream
+        // `editor.ts:1518-1558`).
+        //
+        // A multi-char atomic segment is either a registered `[paste #N …]`
+        // marker or a multi-code-point grapheme cluster, and an ASCII line
+        // has neither without a registered paste: every cluster is one code
+        // point. The whole check — the line clone, its `Vec<char>`, the
+        // full-line segmentation — can then be skipped; it is O(line) and
+        // used to cost ~3 ms per keypress on a 128 KB draft whose arrow key
+        // did not even move.
+        let has_pastes = !self
+            .paste_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pastes
+            .is_empty();
+        if line_is_ascii && !has_pastes {
+            // No snap occurred — the sticky pre-snap position is resolved.
+            *self
+                .snapped_from_cursor_col
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return;
+        }
         let logical_line = state
             .lines
             .get(target_vl.logical_line)
             .cloned()
             .unwrap_or_default();
-        state.cursor_col = target_col.min(logical_line.chars().count());
-
-        // Snap the cursor to an atomic segment boundary (e.g. a paste
-        // marker) so it never lands mid-marker (upstream
-        // `editor.ts:1518-1558`).
         let chars: Vec<char> = logical_line.chars().collect();
         let valid_ids = self.valid_paste_ids();
         for (seg_index, seg_len) in atomic_char_segments(&chars, &valid_ids) {
@@ -2938,7 +3046,7 @@ impl Editor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let visual_lines = self.build_visual_line_map(&state, self.last_width());
+        let visual_lines = self.visual_line_map_at_last_width(&state);
         let current = find_current_visual_line(&visual_lines, &state);
         let target = if down {
             (current + page).min(visual_lines.len().saturating_sub(1))
@@ -2956,7 +3064,7 @@ impl Editor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let visual_lines = self.build_visual_line_map(&state, self.last_width());
+        let visual_lines = self.visual_line_map_at_last_width(&state);
         find_current_visual_line(&visual_lines, &state) == 0
     }
 
@@ -2968,7 +3076,7 @@ impl Editor {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let visual_lines = self.build_visual_line_map(&state, self.last_width());
+        let visual_lines = self.visual_line_map_at_last_width(&state);
         find_current_visual_line(&visual_lines, &state) + 1 == visual_lines.len()
     }
 
