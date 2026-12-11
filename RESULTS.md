@@ -512,6 +512,30 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   **3/3 PASS**（`out/20261211-232152`），判定为全量并发下的退出时延竞争，
   不是缺陷；14 个 SKIP 是 `needs real provider` 与 `clipboard unavailable`。
 
+### 第二轮实测性能（真实进程，2026-12-11/12）
+
+- **冷启动/单轮（`scripts/perf/cli_cold_start.mjs`，debug 构建，N=8）**：
+  `pir --version` median 23.6 ms（harness 底 22.5 ms）；`pir print
+  --no-session`（live mock）median **135.0 ms**（min 129.7，p90 141.6）；
+  上游 `pi print` 同条件 median **805.1 ms**（min 789.6）—— pir 约 6 倍快。
+- **100 MB 会话载入（`scripts/perf/big_session_probe.py`，peak RSS 进程树）**：
+  基线 2 MB 会话 71.3 MB → 100 MB 会话 71.9 MB，**增量 0.6 MB**（预算
+  20 MB）；stderr 记录 `session opened paged`：窗口 525 418 B / 跳过
+  104 348 842 B / 解析 357 条 —— D1 分页在真实大会上生效。
+  注：该探针自报的 `requests=247` 是它自己的计数缺陷（`STATE["bodies"]`
+  跨 leg 未清）；用同一 mock 实现独立复测，大会话一轮只发 **1 个请求**
+  （93 543 B，压缩摘要 + 尾窗）。
+- **5000 会话 picker（真实 ConPTY，120×40）**：`/resume` 2 s 内出帧并列出
+  会话（选中 4999）；↓ 移动高亮 4999→4998；**空闲 3 s 帧字节 7696→7696
+  完全未变**（D8 门控生效，不再 10 Hz 全屏重绘）；单次 `/quit` 即退出。
+- **200k 字符单行粘贴（真实 ConPTY）**：粘贴 + 2 s 内稳定，随后 5 次左移
+  1 s 内出帧、PageUp 正常（D6 编辑器导航路径）。
+- **resume 扫描（300 个会话，live mock，N=5）**：新建 median 220 ms /
+  resume median 175 ms —— 扫描无退化（D2 作为“记录不改”保持）。
+- **TUI turn 延迟（`probe_turn_latency.py --mode mock`）**：首字节 0.127 s、
+  ready 3.797 s、工具行 0.101 s、工具结果/终稿 0.177 s，进程 CPU 0.17 s、
+  RSS 73→85 MB。
+
 ## 本轮已核实为“记录不改”的项
 
 - **`ctrl+shift+<字母>` 快捷键（E6）**：pir 有意不启用 Kitty keyboard
