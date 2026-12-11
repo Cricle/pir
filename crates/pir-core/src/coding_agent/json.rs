@@ -813,26 +813,6 @@ fn write_json_line(line: &str) {
     }
 }
 
-/// Emit one live `tool_execution_update` line on stdout (upstream
-/// `print-mode.ts` subscribes every session event and writes it verbatim, so
-/// the tool partial-result stream reaches JSON/SDK consumers too — not just
-/// extension handlers). The caller supplies the projected payload
-/// (`{type, toolCallId, toolName, args, partialResult}`); a closed stdout pipe
-/// exits quietly, other write failures are reported on stderr, like
-/// [`print_event`].
-pub fn print_tool_update(payload: &serde_json::Value) {
-    let line = match serde_json::to_string(payload) {
-        Ok(line) => line,
-        Err(error) => {
-            let _ = crate::coding_agent::output::write_stderr_line(&format!(
-                "pir json: cannot serialize tool update: {error}"
-            ));
-            return;
-        }
-    };
-    write_json_line(&line);
-}
-
 /// Emit one JSON event line on stdout (upstream `writeRawStdout`). A closed
 /// stdout pipe exits the process quietly; other write failures are reported
 /// on stderr. The event stream never panics.

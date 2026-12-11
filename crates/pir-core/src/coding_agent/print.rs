@@ -4450,33 +4450,20 @@ pub async fn run_print_with_environment(
     // (`agent_session::extension_tool_update_channel`: same payload
     // projection — `{toolCallId, toolName, args, partialResult,
     // parentToolCallId?}` — and the same bounded fire-and-forget dispatch),
-    // handed to the loop through `LoopDeps::tool_updates`. JSON mode also
-    // writes each frame to stdout: upstream's print sink subscribes to every
-    // session event, so SDK consumers see the partials even without any
-    // extension installed.
-    let extension_updates =
-        crate::agent_session::extension_tool_update_channel(extensions.as_ref());
-    let tool_updates: Option<crate::agent::tool_execution::ToolUpdateFn> =
-        if options.mode == OutputMode::Json {
-            Some(std::sync::Arc::new(move |partial: serde_json::Value| {
-                if let Some(dispatch) = extension_updates.as_ref() {
-                    // Two consumers: the JSON line and the extension channel
-                    // both need an owned value, so one copy is unavoidable.
-                    crate::coding_agent::json::print_tool_update(
-                        &crate::agent::tool_execution::tool_update_payload(&partial),
-                    );
-                    dispatch(partial);
-                } else {
-                    // JSON line is the only consumer: move the snapshot into
-                    // the wire payload instead of deep-copying it.
-                    crate::coding_agent::json::print_tool_update(
-                        &crate::agent::tool_execution::tool_update_payload_owned(partial),
-                    );
-                }
-            }))
-        } else {
-            extension_updates
-        };
+    // handed to the loop through `LoopDeps::tool_updates`.
+    //
+    // The JSON stdout frame is NOT written here. The loop already emits every
+    // live snapshot as `AgentEvent::ToolExecutionUpdate` on `options.events`
+    // (agent_loop.rs's single update seam; `print_event` serializes it), so
+    // writing a second line from this channel produced TWO
+    // `tool_execution_update` frames per snapshot — one with the clean
+    // `partialResult` (the loop's `tool_update_parts` projection) and one
+    // carrying the scheduler identity stamps inside `partialResult`
+    // (`tool_update_payload`). Upstream has exactly one producer
+    // (`emitToolExecutionUpdate` → the single `emit` sink), and its
+    // `partialResult` is the tool's raw snapshot. The channel therefore only
+    // feeds the extension runtime.
+    let tool_updates = crate::agent_session::extension_tool_update_channel(extensions.as_ref());
 
     let tool_call_wait = print_tool_call_wait(plugins.as_ref());
     // `settings.retry.provider.*` for this invocation (upstream sdk.ts:341-352

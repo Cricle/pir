@@ -539,6 +539,15 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   --no-fail-fast` **8438/8438 PASS，0 failed，56 skipped**（114.8 s）。上一轮
   唯一失败项是 `ac3a7a4` 留下的过期 durable 测试（读侧不再截断 torn
   tail），已由 `d4bb214` 按新契约重写并单独验证 `pir-durable` 811/811。
+- **`--mode json` 的 tool update 双发（PIR-BIN-112，已修）**：同一段
+  mock 对话（一次 `bash echo`）在两边逐帧对齐后发现：上游
+  `tool_execution_update` 2 帧，pir 4 帧；多出的两帧来自 print 自己的
+  `tool_updates` 闭包，且其 `partialResult` 里还留着调度器的
+  `toolCallId`/`toolName`/`args`（上游 `partialResult` 是工具原始快照）。
+  修复后两边均为 2 帧、`partialResult` 干净。回归：
+  `print_tool_update_json::json_mode_emits_one_tool_execution_update_per_snapshot`
+  （回退修复即 FAIL，恢复即 PASS）；`zz_merged_4` 4/4、`zz_merged_7`
+  `print_mode` 73/73。
 
 ## 本轮已核实为“记录不改”的项
 
