@@ -5435,3 +5435,107 @@ fn first_print_request_honours_the_lane_declaration() {
         "the persisted `toolsAdded` row must record the lane's declaration"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-118: a `before_agent_start` handler that mutates
+// `systemPromptOptions` must not re-render the prompt from the PRE-lane
+// `hiddenTools` snapshot — the render uses the post-dispatch declaration
+// filter, exactly like upstream `_preparePromptAndToolLoadout` overwriting
+// `options.hiddenTools` after the handlers ran.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn before_agent_start_section_mutation_keeps_the_lane_surface() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("lane-options-mutation");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections = {
+      ...(event.systemPromptOptions.sections || {}),
+      memory_brief: "BRIEF-MARKER",
+    };
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    let wire = request_tool_names(&bodies[0]);
+    let prompt_tools = request_prompt_tool_names(&bodies[0]);
+
+    // The handler's section mutation must not widen the declaration back to
+    // the pre-lane set: the lane still hides these from both the wire and the
+    // prompt.
+    for absent in [
+        "find",
+        "grep",
+        "ls",
+        "bg_abort",
+        "bg_status",
+        "todo",
+        "subagent",
+    ] {
+        assert!(
+            !wire.iter().any(|name| name == absent),
+            "the lane's wire must not declare `{absent}` after an options mutation: {wire:?}"
+        );
+        assert!(
+            !prompt_tools.iter().any(|name| name == absent),
+            "the prompt must not list `{absent}` after an options mutation: {prompt_tools:?}"
+        );
+    }
+    let wire_without_snippetless: Vec<String> = wire
+        .iter()
+        .filter(|name| name.as_str() != "send_to_agent")
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompt_tools, wire_without_snippetless,
+        "the mutated-options prompt must still describe exactly the wire surface"
+    );
+
+    // The handler's contribution itself must survive the re-render.
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).expect("request JSON");
+    let prompt = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"].as_str() == Some("system"))
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        prompt.contains("BRIEF-MARKER"),
+        "the handler's `memory_brief` section must reach the prompt: {prompt}"
+    );
+}

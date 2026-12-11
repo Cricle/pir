@@ -107,6 +107,14 @@ pub async fn dispatch_before_agent_start_with_rules(
         payload["images"] =
             serde_json::to_value(request.images).unwrap_or(JsonValue::Array(Vec::new()));
     }
+    // The plugin-level declaration filter BEFORE the handlers run. The `mode`
+    // builtin chooses the task lane during this same emit, so its hidden set
+    // grows here; a handler that also mutates `systemPromptOptions` would
+    // otherwise re-render the prompt from the pre-dispatch `hiddenTools` and
+    // advertise tools the lane just hid (PIR-BIN-118). Upstream corrects
+    // `options.hiddenTools = [..._hiddenDeclarations]` AFTER the handlers
+    // (`_preparePromptAndToolLoadout`), then renders.
+    let plugin_hidden_before = plugins.hidden_tool_declarations();
     let outcome = match plugins.emit("before_agent_start", &mut payload).await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -132,8 +140,38 @@ pub async fn dispatch_before_agent_start_with_rules(
     // systemPromptOptions)`).
     if let Some(options) = payload.get("systemPromptOptions") {
         if options != &request.system_prompt_options {
+            // PIR-BIN-118: the render must use the POST-dispatch declaration
+            // filter. Replace only the plugin-level contribution: names the
+            // pre-dispatch snapshot already carried leave, the current set
+            // joins; any other hidden entry (registry-non-declared,
+            // `prepareLoadout` hides) the host put there is preserved.
+            let mut options = options.clone();
+            let plugin_hidden_after = plugins.hidden_tool_declarations();
+            if let Some(object) = options.as_object_mut() {
+                let mut hidden: Vec<String> = object
+                    .get("hiddenTools")
+                    .and_then(JsonValue::as_array)
+                    .map(|names| {
+                        names
+                            .iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                hidden.retain(|name| !plugin_hidden_before.contains(name));
+                for name in plugin_hidden_after {
+                    if !hidden.iter().any(|existing| existing == &name) {
+                        hidden.push(name);
+                    }
+                }
+                object.insert(
+                    "hiddenTools".to_owned(),
+                    JsonValue::Array(hidden.into_iter().map(JsonValue::String).collect()),
+                );
+            }
             let rendered =
-                SystemPromptOptions::from_json(options).render_with_rules(package_dir, self_check);
+                SystemPromptOptions::from_json(&options).render_with_rules(package_dir, self_check);
             system_prompt = Some(rendered);
         }
     }
