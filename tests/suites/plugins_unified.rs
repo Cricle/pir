@@ -1800,3 +1800,91 @@ async fn hanging_native_tool_call_gate_times_out_fail_closed() {
         "a blocked call must never reach the scheduler"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-120: a `before_agent_start` handler's explicit `selectedTools` edit
+// drives the session's active set for the run (upstream `_prepareRun` →
+// `_preparePromptAndToolLoadout(options.selectedTools)`), so the declared
+// tool list follows the handler's choice instead of the pre-dispatch loadout.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn before_agent_start_selected_tools_edit_narrows_the_session_loadout() {
+    let temp = TempDir::new("selected-tools");
+    let runtime = load_runtime(
+        &temp,
+        &[(
+            "select.ts",
+            r#"
+        export default function (pi) {
+            pi.on("before_agent_start", (event) => {
+                event.systemPromptOptions.selectedTools = ["read"];
+                return undefined;
+            });
+        }
+    "#,
+        )],
+    )
+    .await;
+
+    let recorder = ContextRecorder(Arc::new(Mutex::new(Vec::new())));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(RecordingFake {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        recorder: recorder.clone(),
+    }));
+
+    let mut tools = ToolRegistry::new();
+    pir::coding_agent::tools::register_core_tools(&mut tools);
+    let agent = AgentSession::new(AgentSessionConfig {
+        performance: Default::default(),
+        provider_registry: Arc::new(registry),
+        model: fake_model(),
+        api_key: None,
+        thinking: ThinkingLevel::Off,
+        tools,
+        session: None,
+        compaction: None,
+        max_turns: 2,
+        system_prompt: None,
+        cwd: Some(temp.0.clone()),
+        event_stream: None,
+        extensions: Some(runtime),
+        tool_selection: None,
+        phone_child: None,
+    });
+    agent.prompt("hi", Arc::new(|_| {})).await.expect("prompt");
+
+    let contexts = recorder
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let context = contexts.first().expect("first request");
+    let mut names: Vec<String> = context
+        .tools
+        .as_ref()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["read".to_owned()],
+        "the request declarations must follow the handler's selectedTools"
+    );
+    // The prompt advertises the same set: exactly one `<tools>` bullet.
+    let prompt = context.system_prompt.as_deref().unwrap_or_default();
+    let start = prompt.find("<tools>").expect("<tools> section");
+    let end = prompt[start..].find("</tools>").expect("</tools>");
+    let bullets: Vec<&str> = prompt[start..start + end]
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(|line| line.split(':').next().unwrap_or(line))
+        .collect();
+    assert_eq!(
+        bullets,
+        vec!["read"],
+        "the prompt must describe exactly the wire surface"
+    );
+}

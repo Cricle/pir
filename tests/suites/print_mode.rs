@@ -5237,6 +5237,13 @@ fn no_session_multi_prompt_keeps_the_conversation() {
 // narrowing chosen in `before_agent_start` — a fresh print run must declare
 // the same small-lane surface RPC and a resumed print declare, not the full
 // pre-lane default loadout.
+//
+// PIR-BIN-120: a handler that explicitly chooses the active set
+// (`systemPromptOptions.selectedTools`, or `pi.setActiveTools()` during the
+// dispatch) must drive BOTH the request declarations and the prompt, exactly
+// like upstream `_prepareRun` applying `_applyToolLoadout(options.selected
+// Tools)`. Before the fix the prompt was re-rendered from the edited options
+// while the wire kept the lane's original names (prompt 2 vs wire 5).
 // ---------------------------------------------------------------------------
 
 /// First provider request's declared tool names, sorted.
@@ -5647,5 +5654,198 @@ fn before_agent_start_section_mutation_is_recorded_in_the_declaration() {
             .and_then(serde_json::Value::as_str)
             .is_some_and(|text| text.contains("BRIEF-MARKER")),
         "the persisted declaration must record the handler's section: {persisted}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-120: a `before_agent_start` handler's explicit active-set choice
+// must drive the request declarations as well as the prompt.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn before_agent_start_selected_tools_edits_the_declaration() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("selected-tools-edit");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.selectedTools = ["read", "edit"];
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    assert_eq!(
+        request_tool_names(&bodies[0]),
+        vec!["edit".to_owned(), "read".to_owned()],
+        "the request must declare exactly the handler-chosen tools"
+    );
+    assert_eq!(
+        request_prompt_tool_names(&bodies[0]),
+        vec!["edit".to_owned(), "read".to_owned()],
+        "the prompt must describe exactly the wire surface"
+    );
+    assert_eq!(
+        persisted_declaration_names(&temp),
+        vec!["edit".to_owned(), "read".to_owned()],
+        "the persisted system declaration must record the same surface"
+    );
+}
+
+#[test]
+fn before_agent_start_set_active_tools_edits_the_declaration() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("set-active-tools-edit");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", () => {
+    pi.setActiveTools(["read", "bash"]);
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    // `pi.setActiveTools()` writes the runtime override store; the print host
+    // must apply it to THIS run's loadout (upstream `getActiveToolNames()`),
+    // not only to later prompts.
+    assert_eq!(
+        request_tool_names(&bodies[0]),
+        vec!["bash".to_owned(), "read".to_owned()],
+        "the request must declare exactly the active-tools override"
+    );
+    assert_eq!(
+        request_prompt_tool_names(&bodies[0]),
+        vec!["bash".to_owned(), "read".to_owned()],
+        "the prompt must describe exactly the wire surface"
+    );
+}
+
+#[test]
+fn before_agent_start_selected_tools_can_add_an_inactive_tool() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("selected-tools-add");
+    write_closed_pipe_agent(&temp, port);
+    // Disable the mode/plan builtins: their lane narrowing is a separate,
+    // pir-specific declaration filter that would hide `grep` regardless of
+    // the handler's choice (covered by the lane tests above). Without it this
+    // test isolates the pure handler expansion path.
+    std::fs::write(
+        temp.0.join("agent").join("settings.json"),
+        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
+    )
+    .expect("write settings.json");
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    // `grep` is inactive by default (the small lane declares a narrower set)
+    // but is a registered tool; the handler's explicit choice must switch it
+    // ON in both the wire and the prompt.
+    event.systemPromptOptions.selectedTools = ["read", "grep"];
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    assert_eq!(
+        request_tool_names(&bodies[0]),
+        vec!["grep".to_owned(), "read".to_owned()],
+        "a handler-selected inactive tool must join the wire declaration"
+    );
+    assert_eq!(
+        request_prompt_tool_names(&bodies[0]),
+        vec!["grep".to_owned(), "read".to_owned()],
+        "a handler-selected inactive tool must join the prompt"
     );
 }

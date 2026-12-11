@@ -910,6 +910,12 @@ pub struct PrintBeforeAgentStartOutcome {
     /// mutated `systemPromptOptions` (PIR-BIN-119). The host records these as
     /// the run's system declaration, so a resume replays what the model saw.
     pub system_prompt_sections: Option<crate::system_prompt::SystemPromptSections>,
+    /// The active tool names a handler chose for this prompt (PIR-BIN-120):
+    /// an explicit `selectedTools` edit, or `pi.setActiveTools()` during the
+    /// dispatch. The print host writes it into the invocation's active-set
+    /// cell before re-deriving the request, so the wire and the prompt follow
+    /// the same list (upstream `_applyToolLoadout(options.selectedTools)`).
+    pub selected_tools: Option<Vec<String>>,
     pub injected_messages: Vec<String>,
 }
 
@@ -972,6 +978,7 @@ pub async fn dispatch_print_before_agent_start_with_rules(
     PrintBeforeAgentStartOutcome {
         system_prompt: outcome.system_prompt,
         system_prompt_sections: outcome.system_prompt_sections,
+        selected_tools: outcome.selected_tools,
         injected_messages: outcome.injected_messages,
     }
 }
@@ -5036,6 +5043,18 @@ pub async fn run_print_with_environment(
                 .await;
                 handler_prompt = before.system_prompt;
                 handler_sections = before.system_prompt_sections;
+                // PIR-BIN-120: a handler that edited `selectedTools` (or called
+                // `pi.setActiveTools()` during this dispatch) chooses this
+                // prompt's active set. Upstream applies the result through
+                // `_applyToolLoadout(options.selectedTools)` before rendering;
+                // print's twin is its active-set cell, which
+                // `print_request_definitions` / `PrintPromptCache::sync` both
+                // read, so the wire and prompt follow the same list.
+                if let Some(names) = before.selected_tools {
+                    *resolved_active
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(names);
+                }
                 for text in before.injected_messages {
                     before_agent_injected.push(Message::User(UserMessage {
                         role: UserRole::User,
@@ -5061,6 +5080,14 @@ pub async fn run_print_with_environment(
                 .as_deref()
                 .map(crate::plugins::PluginHost::hidden_tool_declarations)
                 .unwrap_or_default();
+            // Re-read the active-set cell: the dispatch above may have written
+            // a handler-chosen `selectedTools` into it (PIR-BIN-120), so the
+            // prompt and the request definitions must use the post-dispatch
+            // selection, not the pre-dispatch snapshot read at the top.
+            let current = resolved_active
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let rebuilt_prompt =
                 prompt_cache.sync(&registry, &active, current.as_deref(), &plugin_hidden);
             // PIR-BIN-119: a handler that mutated `systemPromptOptions` produced

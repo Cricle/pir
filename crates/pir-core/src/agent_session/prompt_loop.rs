@@ -72,6 +72,17 @@ pub struct BeforeAgentStartOutcome {
     /// its own cached sections) or when a handler returned opaque forced text
     /// (upstream records no sections for a forced prompt).
     pub system_prompt_sections: Option<crate::system_prompt::SystemPromptSections>,
+    /// The active tool names a handler explicitly chose for this run
+    /// (PIR-BIN-120). Upstream `_prepareRun` compares the post-dispatch
+    /// `systemPromptOptions.selectedTools` with the pre-dispatch snapshot; an
+    /// explicit edit wins over the live loadout, and
+    /// `_preparePromptAndToolLoadout` then applies it via `_applyToolLoadout`,
+    /// so the request's declarations follow the same list. `Some` also when a
+    /// handler called `pi.setActiveTools()` during the dispatch (the live
+    /// override store changed): upstream then uses `getActiveToolNames()`,
+    /// which is that store. The host writes the list into its active-set cell
+    /// before deriving this run's loadout.
+    pub selected_tools: Option<Vec<String>>,
     /// Custom messages handlers injected ahead of the turn. The caller
     /// delivers them through its own queue/preamble (AgentSession enqueues
     /// steering; print appends them to the starting context).
@@ -123,6 +134,13 @@ pub async fn dispatch_before_agent_start_with_rules(
     // `options.hiddenTools = [..._hiddenDeclarations]` AFTER the handlers
     // (`_preparePromptAndToolLoadout`), then renders.
     let plugin_hidden_before = plugins.hidden_tool_declarations();
+    // PIR-BIN-120: `pi.setActiveTools()` called from a handler writes the
+    // runtime's override store (never the options object). Upstream treats
+    // that store as the run's loadout when the handler did not edit
+    // `selectedTools` explicitly (`result.systemPromptOptions.selectedTools =
+    // this.getActiveToolNames()`). Capture it before the emit to tell a call
+    // made by this dispatch from an earlier session-level one.
+    let plugin_tools_before = plugins.active_tools_override();
     let outcome = match plugins.emit("before_agent_start", &mut payload).await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -142,6 +160,31 @@ pub async fn dispatch_before_agent_start_with_rules(
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
     let mut system_prompt_sections: Option<crate::system_prompt::SystemPromptSections> = None;
+    // PIR-BIN-120: an explicit handler edit of `selectedTools` is the run's
+    // active set (upstream `_prepareRun` compares against the pre-dispatch
+    // snapshot and `_preparePromptAndToolLoadout` applies the result through
+    // `_applyToolLoadout`). Detect it from the final options object before the
+    // plugin-hidden correction below; the host turns it into its active-set
+    // cell so the request declarations follow the same names the prompt does.
+    let mut selected_tools: Option<Vec<String>> = None;
+    if let Some(options) = payload.get("systemPromptOptions") {
+        if options != &request.system_prompt_options && request.system_prompt_options.is_object() {
+            let before_selected =
+                SystemPromptOptions::from_json(&request.system_prompt_options).selected_tools;
+            let after_selected = SystemPromptOptions::from_json(options).selected_tools;
+            if after_selected != before_selected {
+                selected_tools = Some(after_selected);
+            }
+        }
+    }
+    if selected_tools.is_none() {
+        let plugin_tools_after = plugins.active_tools_override();
+        if plugin_tools_after != plugin_tools_before {
+            if let Some(names) = plugin_tools_after {
+                selected_tools = Some(names);
+            }
+        }
+    }
     // The mutable options object is shared across handlers and rides the
     // payload home (in-place edits and full replacements alike). When it
     // changed, this run renders its prompt from the final object with the
@@ -179,7 +222,25 @@ pub async fn dispatch_before_agent_start_with_rules(
                     JsonValue::Array(hidden.into_iter().map(JsonValue::String).collect()),
                 );
             }
-            let parsed = SystemPromptOptions::from_json(&options);
+            let mut parsed = SystemPromptOptions::from_json(&options);
+            // PIR-BIN-120: when the handler chose a new selection, the
+            // snapshot's `hiddenTools` still describes the OLD active set — a
+            // tool the handler switched ON is listed there only because it
+            // was inactive before, and would be filtered out of the prompt
+            // even though the request now declares it. Upstream rewrites
+            // `hiddenTools = [..._hiddenDeclarations]` from the applied
+            // loadout BEFORE rendering. Drop the newly-selected names, minus
+            // the ones the plugin-level declaration filter still hides (the
+            // `mode` lane's narrowing stays authoritative: a selected name
+            // outside the lane is declared nowhere, so the prompt must not
+            // advertise it either).
+            if let Some(selected) = selected_tools.as_deref() {
+                let plugin_hidden_after = plugins.hidden_tool_declarations();
+                parsed.hidden_tools.retain(|name| {
+                    !selected.iter().any(|selected| selected == name)
+                        || plugin_hidden_after.iter().any(|hidden| hidden == name)
+                });
+            }
             // PIR-BIN-119: record the sections this render produces, so the
             // host's system declaration stores the prompt the model actually
             // sees (a `memory_brief` section added by a handler included),
@@ -210,6 +271,7 @@ pub async fn dispatch_before_agent_start_with_rules(
     BeforeAgentStartOutcome {
         system_prompt,
         system_prompt_sections,
+        selected_tools,
         injected_messages,
     }
 }
@@ -2042,6 +2104,18 @@ impl AgentSession {
                 if let Some(prompt) = before.system_prompt {
                     run_system_prompt = Some(prompt);
                     run_system_prompt_overridden = true;
+                }
+                // PIR-BIN-120: a handler that edited `selectedTools` (or called
+                // `setActiveTools` during this dispatch) chooses this run's
+                // active set. Write it into the session's override cell before
+                // the settle loop builds the loadout, exactly like upstream
+                // `_prepareRun` applying `_applyToolLoadout(options.selectedTools)`
+                // before `_preparePromptAndToolLoadout`. The loadout's
+                // `active_names_after` normalizes order and drops unknown names.
+                if let Some(names) = before.selected_tools {
+                    if let Ok(mut override_names) = self.active_tools_override.write() {
+                        *override_names = Some(names);
+                    }
                 }
                 for message in before.injected_messages {
                     self.enqueue_steering(agent_loop::PromptMessage::text(message));
