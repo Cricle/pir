@@ -384,9 +384,10 @@ approval_id 授权面、审批消费持久化等门禁修复）。
     Linux TUI 实跑环境。
   - 修复面（按实际落代码的条目计）：AI 线协议 6 项（A3 核实为上游
     `#partial()` 语义、不改；A7 的 `session_start` 补丁另计）、工具/任务
-    5 项、耐久性 2 项（C1/C2；C3 核实为 warn 已可见）、性能 3 项（D1/D3/
-    D7；D2 因与 PIR-BIN-056 语义冲突不做）、UI 正确性 7 项（E1/E2/E3/E4/
-    E5/E7/E8/E9 里 E5+E9 同 commit；E6/E10 核实不改）。
+    5 项、耐久性 2 项（C1/C2；C3 核实为 warn 已可见）、性能 6 项（D1/D3/
+    D5/D6/D7/D8；D2 因与 PIR-BIN-056 语义冲突不做，D4 核实前提已被
+    PIR-TUI-010/011 解决且残留落在帧预算内）、UI 正确性 7 项（E1/E2/E3/
+    E4/E5/E7/E8/E9 里 E5+E9 同 commit；E6/E10 核实不改）。
     “已核实为记录不改”的完整清单见上一节。
 - 新 TUI 面：
   - `/subagents` 或 `ctrl+shift+a`：列出 live/recent subagent runs，
@@ -436,6 +437,46 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `bg: N` 与完成 notice，没有 job picker。
 - A/B 只覆盖单模型/单网关；新任务矩阵 N=3，任务级结论不稳定。
 
+## 本轮性能改动实测（release，临时 example 基准，改后已删）
+
+- **D1 尾页分页（`find_page_start`）**：`memchr::memrchr` 反向跳行替代逐
+  字节反扫，语义逐项保持（行首偏移、条数上限、不劈开超长行）。64MB 缓冲
+  在生产常量下 1.07ms→60.8µs；退化单行文件 132ms→26.7ms（单行仍需扫到
+  文件头，见“剩余边界”）。
+- **D3 `sync_agent_view`**：先读两数组长度比对缓存计数，未变直接返回，
+  变了才 clone + parse；每帧省掉两次整数组 clone。
+- **D7 plan/foreman 面板**：`(mtime, len)` 指纹命中即复用已建行，未变时
+  不再每帧同步 fs 读 + 逐行 JSON。
+- **D5 `clamp_row_width`**：ASCII 行第二个宽度测量是死代码——两模型对
+  ASCII 都给“可打印码点各 1 格、tab 3 格”，且 `terminal_safe_width` 的
+  strip 是 `visible_width` 跳过的超集，故 ASCII 行 `safe ≤ visible`，而
+  `visible > width` 分支已提前返回，padding 裁剪分支永不触发。跳过它：
+  整帧钳制 35.9–36.3µs→32.2–32.4µs（−9.7%~−11.4%，48 行 × 80 列、含
+  clone、3 次运行）；分类看 plain ASCII 5.07→2.60µs（−48.6%）、styled
+  ASCII 16.93→7.64µs（−54.9%），CJK/emoji 行不变（它们的 safe 测量只
+  0.08µs/行）。不变式由 `ascii_rows_never_measure_wider_at_the_terminal`
+  钉住（覆盖 SGR 与 `strip_ansi` 多删的 DCS/字符集/两字节转义）。
+- **D6 编辑器光标移动**：`move_cursor_up/down`、翻页、首末行判定改从渲染
+  用的 `LayoutCache`（键 `(content_rev, width)`，光标移动不推进
+  `content_rev`）物化 visual line map；缓存冷或宽度不符时回落原建图函数。
+  另修 `move_to_visual_line` 的原子段吸附：ASCII 且无注册 paste 的行上每段
+  恒为单码点，吸附不可能命中，跳过整行 clone + `Vec<char>` + 全行 grapheme
+  分段。128KB 单行草稿每次方向键 10.6ms→3.11ms（仅缓存复用）→5.7µs（加上
+  吸附快速路径），−99.95%。轨迹等价由
+  `vertical_moves_from_the_warm_cache_match_the_uncached_layout` 双编辑器
+  逐键对比锁住（计数器证明两条路径都真跑），另有
+  `arrow_keys_on_a_huge_single_line_never_rewrap_the_draft` 与
+  `an_edit_between_moves_invalidates_the_navigation_map`。
+- **D8 会话选择器空闲重绘**：`picker_loop` 每 100ms 轮询一次，没按键也重建
+  `display_rows`（5000 会话 1.16ms、1000 会话 0.22ms、200 会话 0.036ms）并
+  `Clear(All)` 全屏重绘；改为 `PaintKey` 门控——覆盖 `render`/`display_rows`
+  读到的全部状态（选中项、query、排序、named/path、作用域、确认删除、
+  rename 缓冲、状态行、列表长度、每行 name 字节 + modified 时间的校验和、
+  终端宽度）——未变则只 poll 不重绘。空闲态从“每秒 ~12ms 工作 + 10 次全屏
+  clear”变成零工作。注意首版校验和只混入 name 长度，会把等长改名（
+  “named”→“zzed!”）当成无变化吞掉，已改为哈希字节并由
+  `paint_key_tracks_the_list_itself` 锁定。
+
 ## 本轮已核实为“记录不改”的项
 
 - **`ctrl+shift+<字母>` 快捷键（E6）**：pir 有意不启用 Kitty keyboard
@@ -455,6 +496,16 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   时间相反”的 fixture 锁定了这个语义。活动时间与 mtime 无单调关系，
   “下一个候选 mtime ≤ 最佳活动时间就停”会在该 fixture 上选错会话，所以
   不做——这是语义要求，不是性能漏项。
+- **搜索语料的惰性 text/lower（D4）**：计划前提是“每次带区滑动重建整段
+  `text`+`lower`（多 MB join）”，该形态在 PIR-TUI-010/011 之后已不存在：
+  `SearchCorpus::splice` 复用前缀/后缀的 text、lower 与 fold offsets，只
+  重折中段与尾部；`parse_rows_reusing_old` 还按原始行内容跨索引复用解析；
+  `query_edits_reuse_the_materialized_band_cache` 已用计数锁死“查询编辑 0
+  次行重解析、0 次语料重建、只跑匹配”。实测（20k 带 SGR 行，release）
+  一行带区滑动 `sync mode=2` 4.2–5.2ms，其中 splice 1.4–1.8ms，其余是行
+  列表整段重建（20k 条 `CachedSearchRow` move）；匹配扫描另 0.45ms。这已
+  落在 60Hz 帧预算内，且只在“搜索打开 + 每帧带区滑动”的窄窗口出现；继续
+  优化需要把 rows 也做成双缓冲/游标视图，改动面远大于收益，记不改。
 
 ## 复现
 
