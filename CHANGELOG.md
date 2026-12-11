@@ -112,6 +112,27 @@ gained a single version anchor: every intra-workspace edge now inherits
   serialized), `Store::count_users`/`count_devices`/`count_sessions` (no
   callers, no tests), and the `ReadableTableMetadata` import the last of those
   was the only user of.
+- **The phone PWA's `/cd` path was dead end to end**, so it is gone. The
+  autocomplete, the path-suggestion request, the `local-command` sender and a
+  response handler were all present, but no host ever implemented the command:
+  `phone_raw_command` has no `"cd"` arm, so the only reachable outcome was
+  `Command \`cd\` is not supported by the live native session host`. The
+  **Change directory** button could only fail. Its `PROTOCOL.md` rows and the
+  `detectCdAutocompleteContext`/`insertCdCommand` helpers went with it.
+- `handlers.js` waited for a `new_parent_session` response that nothing emits:
+  `session-parent-new` is fire-and-forget (`expects_response()` is false, the
+  host returns an empty reply), and `grep new_parent_session` over the Rust tree
+  finds no producer. Removed, and `PROTOCOL.md` now says how the result actually
+  arrives (the next snapshot) instead of documenting a frame that never comes.
+
+### Phone
+
+- **The PWA can rename a session.** `set_session_name` was implemented in the
+  plugin — variant, wire name, parser, dispatch and handler all present — but
+  the PWA never sent it, and the session name was display-only in the top bar,
+  the details list and the session rows. The only way to rename a session was
+  from the machine running it. The name row is now editable inline (Enter
+  saves, Escape cancels), and the draft survives a snapshot landing mid-edit.
 
 ### Docs
 
@@ -144,6 +165,110 @@ gained a single version anchor: every intra-workspace edge now inherits
   models (pinned test and `providers.md` say 1,775), the docs indexes said 67
   settings keys (the schema has 68 besides `$schema`), and the
   `terminal.rs` line count in `architecture.md` was 32.7k against 33.4k.
+- **The handbook is now layered by reader task.** Both indexes group pages into
+  six layers — get it running, sessions and long work, configure, extend, embed,
+  phone — and each layer assumes only the ones above it, so a reader can stop as
+  soon as their task is covered. The grouping is not cosmetic: the site
+  navigation is *parsed* from these index files, so the markdown is the
+  information architecture. `scripts/check_site.py` replays that parser to
+  print what the sidebar will show.
+- **`docs/phone.md` added** (and its `docs/zh/phone.md` twin): relay deployment,
+  device pairing, the four `/phone-*` commands, the PWA's feature and command
+  matrix, the session pool, configuration, and the security model. The phone
+  material was previously only in `remote.md` and the superseded
+  `archive/superseded/phone-server.md`; the operational half now lives in one
+  place there, and `remote.md` keeps the wire protocol, so the two cannot
+  disagree about what a flag defaults to.
+- `check_pwa.py` is new. The PWA has no bundler and there is no node on the
+  build hosts, so an import of a symbol a module does not export was a
+  `SyntaxError` only a browser would find. It resolves every relative import
+  against the exporting module and checks bracket balance with a tokenizer that
+  understands regex literals and `${...}` template expressions. Both checks were
+  proven to fire by mutating the tree.
+- The site landing page's evidence block stopped quoting a planning document.
+  It now shows four values that `scripts/perf/site_facts.py` prints from any
+  checkout — binary size, cold-start median, and two dependency-closure counts —
+  next to the command that produces them and the date they were measured. The
+  numbers it replaced had drifted to claiming 93 MB for a 77.5 MiB binary and
+  152 ms for a 10.6 ms start, and could not be reproduced because the upstream
+  npm tree is not vendored here.
+- **`docs/field-verification.md` added** (and its zh twin): the record of the
+  ConPTY campaign against a real gateway — sixteen scenarios, the artefact each
+  one was gated on, the token and cache totals, the per-turn cache curve, and the
+  actual screen frames from the plan → approve → verify composition. Every figure
+  comes from a session JSONL or a file on disk; the page also records the one
+  probe where the *model* declined to use a tool, so the report does not read as
+  an unqualified pass.
+- **The handbook gained a seventh layer, "See the evidence".** It sits after the
+  six task layers and holds that page, so a reader who wants proof before
+  choosing a tool does not have to know which of the six layers to search.
+- **The landing page has a new `FieldEvidence` block**, between the measured
+  numbers and the verification mechanism. It draws three things instead of
+  describing them: a wave-by-wave scoreboard, an SVG cache curve that draws
+  itself once on entry (per-turn hit rate against the cumulative line — the shape
+  the average hides), and three real terminal frames from one session. Motion is
+  one-way and opt-out: `data-motion="off"` renders the final state with no
+  transition, the same rule every other animated section already follows.
+- **None of that section's figures are typed into the site.** `scripts/perf/
+  field_facts.py` reads the campaign's own artefacts — `report.json` for the
+  per-scenario checks, `verify:` outcomes and pass/fail, `qa-report.json` for
+  tokens and cache totals, and the session JSONL for the per-turn cache curve —
+  and writes `site/web/src/data/field-facts.json`, which `data/field.ts` renders.
+  `check_site.py` re-runs the generator in `--check` mode, so a re-run campaign
+  whose JSON was not regenerated fails the gate instead of leaving the page
+  quoting a previous run. Re-running a campaign is now the whole update
+  procedure for the evidence page. The curve keeps its first four turns when it
+  downsamples, because an evenly spaced stride drops turn 2 — the one point the
+  chart exists to show.
+- **The Features page gained the hidden-test quality table.** The existing A/B
+  matrix answers what the same work *cost*; this one answers whether it *passed*,
+  scored by eight hidden suites the agent cannot walk to. Both tables stay on the
+  page because they measure different things, and the quality half is generated
+  from the harness's `summary.json` rather than typed either.
+- `scripts/check_pwa.py`-style guard for the new site section: `FieldEvidence.vue`
+  and the two new data modules were added to `check_site.py`'s balance list, so a
+  truncated edit to the SVG path arithmetic is caught without node.
+
+### Measurement
+
+- **A second A/B harness landed: `scripts/perf/harder_tasks_campaign.mjs`.** It
+  runs eight tasks against both CLIs with a hidden verdict neither arm can see,
+  gives each leg an isolated agent dir and a work dir outside the repository,
+  refuses to score a run that never reached the model, and — with
+  `--verify-fixtures` — proves the instrument first (reference 100%, fixture
+  below 100% on all eight). This is a quality signal; the existing matrix is a
+  cost signal, and the two disagree on direction, which is why they are reported
+  separately.
+- **A reusable real-TUI campaign runner landed: `scripts/tui_conpty/run_qa_campaign.py`**
+  plus `models-template.real.json` and scenarios `r10`, `r11`, `r13`, `r14`. The
+  template carries only a `${ZCODE_LLM_KEY}` placeholder, so a campaign can be
+  re-run from the repository without a key ever being written next to the run:
+  the summariser splits billable from hermetic runs and reports main-session and
+  subagent usage separately.
+- **The finish-line verification rule now names the task's own acceptance
+  criteria.** It previously listed four edge cases of its own choosing ("empty
+  input, trailing newlines, ranges, and error exits"), and no benchmark task
+  stated them: the model built differential harnesses to satisfy the list,
+  spending 66% of `textstats-split`'s tokens on 10 post-edit verification turns
+  for a task whose criteria are line counts and export names. The rule now says
+  to verify against the commands, tests and edge cases the task states, and to
+  stop once those pass. A controlled comparison (previous wording rebuilt as a
+  binary, both arms back to back on one model) moved the post-edit tail from 35
+  turns to 22 and the per-task `pir`/`pi` token ratio from 1.63× to 1.38× across
+  seven tasks, with hidden checks 80/82 → 82/82 — one task, `textstats-split`,
+  got 27% more expensive, which is recorded rather than dropped.
+  `PromptRuleOptions::self_check` still omits the rule on `efficient`.
+- **The campaign harness has a sharp edge worth knowing**: `--pir` is resolved
+  by each leg's process, whose cwd is the temporary work directory, so a
+  relative path starts a binary that exits immediately and the leg scores near
+  zero with `turns: 0, tokens: 0` — without an error. `RESULTS.md` now says to
+  pass an absolute path.
+- **Cross-run variance is larger than the arms' separation on some tasks.** The
+  same pi binary scored 10/22 on `argparse-spec` in one run and 22/22 in another
+  on the same day, and its `txn-store` total moved 3.13M → 0.45M tokens with no
+  code change. `RESULTS.md` now carries that caveat on the table rather than
+  leaving a reader to assume the `pir`/`pi` gaps are stable; quality comparisons
+  are normalised per task against the same run's `pi` arm.
 
 ### Tools and builtins
 
