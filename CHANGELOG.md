@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.5 (2026-12-11)
+## 0.3.5-rc.1 (2026-12-11)
 
 Modes became plugins, a subagent call stopped blocking the parent's turn,
 and foreman/plan grew a surface that says what the mode is doing. Packaging

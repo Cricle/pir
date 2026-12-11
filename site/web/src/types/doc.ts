@@ -90,7 +90,7 @@ export interface SiteInfo {
 export const SITE_INFO_FALLBACK: SiteInfo = {
   name: 'pir',
   description: 'Pi coding agent, reimagined in Rust',
-  version: '0.3.5',
+  version: '0.3.5-rc.1',
   license: 'MIT OR Apache-2.0',
   protocol_version: 8,
   repository: 'https://github.com/Cricle/pir',

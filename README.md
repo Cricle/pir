@@ -95,7 +95,7 @@ and the first three layers are enough to use pir every day.
 
 ## Status
 
-0.3.5. End-to-end functional: agent loop, providers, sessions, extensions, TUI,
+0.3.5-rc.1. End-to-end functional: agent loop, providers, sessions, extensions, TUI,
 RPC, server/client, SDK, builtins, and durable multi-phase tasks. The crate is
 the product; the CLI is one front end.
 
