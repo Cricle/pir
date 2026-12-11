@@ -403,7 +403,9 @@ approval_id 授权面、审批消费持久化等门禁修复）。
 - context-mode 的 LLM 调用本身不在 timeout 覆盖范围内（deadline 只作用于
   本地代码执行）；WAL/FTS5 外部内容索引仍是下一步结构性优化。
 - session listing 仍是全目录扫描 + 每文件窗口读；超大单行 paged 打开比
-  full 更慢；没有 sidecar 索引/分段 session。
+  full 更慢（tail 扫描已换成 `memchr::memrchr` 跳行：64MB 缓冲在生产常量
+  512KiB/1024 条下 1.07ms→60.8µs，退化单行文件 132ms→26.7ms，但单行
+  仍要扫到文件头）；没有 sidecar 索引/分段 session。
 - 带 JS 扩展的 TUI 峰值约 97.5MB（JS runtime floor ~25MB）；native-only
   场景 QuickJS 零消耗。
 - subagent 是 in-process 子会话（上下文隔离，不是 OS sandbox）；嵌套深度
@@ -411,6 +413,26 @@ approval_id 授权面、审批消费持久化等门禁修复）。
 - persistent `pir jobs` 仍是 CLI 面；TUI 目前显示 background tool 的
   `bg: N` 与完成 notice，没有 job picker。
 - A/B 只覆盖单模型/单网关；新任务矩阵 N=3，任务级结论不稳定。
+
+## 本轮已核实为“记录不改”的项
+
+- **`ctrl+shift+<字母>` 快捷键（E6）**：pir 有意不启用 Kitty keyboard
+  protocol 与 xterm modifyOtherKeys（`stdin_buffer.rs` 顶部偏差说明：
+  crossterm 解析不了 modifyOtherKeys，启用会把 Shift+Enter 变成它丢弃的
+  `CSI 27;2;13~`）。在传统终端里 `ctrl+shift+a/t/m/n` 与裸控制字节不可
+  区分，无法匹配；上游在同样的终端里也做不到（`keys.ts` 只在
+  `_kittyProtocolActive` 时匹配 shift+ctrl 序列）。若将来启用 Kitty，
+  `key_combo_string` 已经会带上 `shift`，无需改匹配器。
+- **JS overlay 的 Esc 兜底（E10）**：宿主已经按上游语义转发 Esc 给组件
+  （`external_overlay_key_route`），真正的保证退出是 Ctrl+C 与请求
+  deadline；上游的 custom overlay（如 MCP manager）同样要求组件自己在
+  `handleInput` 里 `done()`。再加宿主级 Esc 会抢掉组件的“返回上一层”。
+- **resume 的 mtime 提前停止（D2）**：上游 `findMostRecentSession` 按 mtime
+  排序，pir 按文件内活动时间排序（PIR-BIN-056），且
+  `listing_and_continue_recent_order_by_in_file_activity` 用“mtime 与活动
+  时间相反”的 fixture 锁定了这个语义。活动时间与 mtime 无单调关系，
+  “下一个候选 mtime ≤ 最佳活动时间就停”会在该 fixture 上选错会话，所以
+  不做——这是语义要求，不是性能漏项。
 
 ## 复现
 

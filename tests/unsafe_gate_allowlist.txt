@@ -54,7 +54,7 @@ crates/pir-core/src/session_manager/tail_page.rs 1 0 0  # memmap2 read-only map 
 crates/pir-tui/src/alloc_trace.rs 0 4 1  # process-global GlobalAlloc delegation (R62 counters moved from lib to bin; PIR-BIN-022 zero-size fallback stays inside the impl)
 crates/pir-tui/src/spill_preview.rs 1 0 0  # memmap2 read-only map of a spill file (Arc<Mmap> preview, see PIR-TUI-023/R61 spill decision)
 crates/pir-tui/src/stdin_buffer.rs 3 0 0  # Win32 console input + Unix termios FFI
-crates/pir-tui/src/terminal.rs 1 0 0  # libc::raise(SIGTSTP) for terminal suspend
+crates/pir-tui/src/terminal.rs 2 0 0  # libc::raise(SIGTSTP) for terminal suspend; sigaction termination latch (async-signal-safe atomic store)
 crates/pir-tui/src/theme/osc11.rs 5 0 0  # libc fcntl/poll/read on the process' own stdin
 
 # total: 34 file(s), 189 unsafe block(s), 8 unsafe fn, 5 unsafe impl/trait
