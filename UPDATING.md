@@ -70,7 +70,16 @@ cargo fmt --all -- --check
 cargo clippy --workspace --exclude pir-native-shell --all-targets --all-features --locked -- -D warnings
 cargo test -p pir-sdk --test zz_merged_1        # ... through zz_merged_8
 python -I scripts/check_docs.py
+python -I scripts/check_pwa.py
+python -I scripts/check_site.py
 ```
+
+`check_pwa.py` and `check_site.py` exist because two surfaces have no build step
+in CI: the phone PWA is plain ES modules with no bundler, and the site
+navigation is parsed out of the markdown indexes by `nav.rs::parse`. Neither had
+a test, so an import typo or a re-layered index was a browser-only failure.
+`check_site.py` also runs `scripts/perf/field_facts.py --check`, so a site that
+quotes a campaign it has not regenerated fails here.
 
 If a shim (`crates/pir-core/src/extensions/api/js/*.js.txt`) changed, also
 regenerate its assets before testing:
