@@ -559,6 +559,11 @@ approval_id 授权面、审批消费持久化等门禁修复）。
 
 ## 本轮已核实为“记录不改”的项
 
+- **print 多 positional prompt 的 run 边界（核实无偏差）**：三个 positional
+  在两边都产生三段独立的 `agent_start → turn_start → turn_end → agent_end
+  → agent_settled`，各发 1 个请求（共 3 个），顺序与数量完全一致。这是
+  PIR-BIN-111 修复后复测的相邻面，确认「每个 positional 一个 run」的语义
+  没有被改坏。
 - **`ctrl+shift+<字母>` 快捷键（E6）**：pir 有意不启用 Kitty keyboard
   protocol 与 xterm modifyOtherKeys（`stdin_buffer.rs` 顶部偏差说明：
   crossterm 解析不了 modifyOtherKeys，启用会把 Shift+Enter 变成它丢弃的
