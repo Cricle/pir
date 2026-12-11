@@ -293,7 +293,21 @@ job.
 ## Test and script paths
 
 `python -I scripts/check_docs.py` verifies the handbook against the code
-(links, settings/env coverage, protocol version, catalog counts, CLI surface).
+(links, anchors, settings/env coverage, protocol version, catalog counts, CLI
+surface, and zh/en structural parity).
+
+`python -I scripts/check_pwa.py` covers the phone PWA, which has no bundler and
+no build step: it resolves every relative import against the exporting module
+and checks bracket balance with a tokenizer that understands regex literals and
+`${...}` template expressions. It exists because there is no node on the build
+hosts, so an import typo is otherwise a `SyntaxError` that only a browser finds.
+
+`python -I scripts/check_site.py` covers the site. It replays
+`site/server/src/nav.rs::parse` against both handbook indexes and prints the
+layers the sidebar will show (the markdown index *is* the navigation, and that
+parser has no Rust tests), checks that the landing page's doc-entry block names
+the same layers, and does a bracket-balance smoke test on the TS/Vue files the
+site build would otherwise be the only thing to check.
 
 
 The gates that used to walk `src/` know the new roots:

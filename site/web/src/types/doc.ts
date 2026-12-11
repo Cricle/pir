@@ -41,9 +41,11 @@ export interface SearchEntry {
 }
 
 /**
- * Group titles come from the per-language index page (`docs/zh/README.md`), so
- * the Chinese tree already carries Chinese headings and no mapping is needed.
- * The map is kept for the legacy flat `docs/README.md`, which is English.
+ * Group titles come from the per-language index page, so the Chinese tree
+ * already carries Chinese headings and needs no mapping. This stays as the
+ * seam for a *mixed* tree — a legacy English index served to a zh reader — and
+ * is keyed on the headings the flat index used before the handbook was layered
+ * by reader task.
  */
 export const GROUP_LABELS_ZH: Record<string, string> = {
   'Start here': '从这里开始',

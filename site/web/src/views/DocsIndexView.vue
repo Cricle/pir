@@ -59,6 +59,22 @@ const groups = computed(() => {
 })
 
 const total = computed(() => groups.value.reduce((sum, g) => sum + g.docs.length, 0))
+
+/**
+ * Group titles are headings from the index page, so they carry the layer number
+ * ("1. Get it running"). Rendered as a fragment id they keep spaces and a dot,
+ * which no `#anchor` can address — so the id is a slug and the heading stays
+ * intact for the reader.
+ */
+function groupId(group: string): string {
+  return (
+    group
+      .toLowerCase()
+      .replace(/^\d+\.\s*/, '')
+      .replace(/[^\p{L}\p{N}]+/gu, '-')
+      .replace(/^-|-$/g, '') || 'docs'
+  )
+}
 </script>
 
 <template>
@@ -99,7 +115,7 @@ const total = computed(() => groups.value.reduce((sum, g) => sum + g.docs.length
     </div>
 
     <div v-else data-reveal="doc-index" class="mt-10 space-y-10 reveal" :class="{ 'is-in': listIn }">
-      <section v-for="bucket in groups" :id="bucket.group" :key="bucket.group">
+      <section v-for="bucket in groups" :id="groupId(bucket.group)" :key="bucket.group">
         <div class="mb-3 flex items-baseline gap-2 border-b border-[var(--line)] pb-2">
           <h2 class="text-sm font-semibold tracking-tight text-[var(--text)]">
             {{ groupLabel(bucket.group, locale) }}
