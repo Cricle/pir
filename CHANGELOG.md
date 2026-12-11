@@ -1,11 +1,14 @@
 # Changelog
 
-## 0.3.5 (unreleased)
+## 0.3.5 (2026-12-11)
 
 Modes became plugins, a subagent call stopped blocking the parent's turn,
 and foreman/plan grew a surface that says what the mode is doing. Packaging
 gained a single version anchor: every intra-workspace edge now inherits
-`[workspace.dependencies]`, so a release bump is one edit.
+`[workspace.dependencies]`, so a release bump is one edit. The handbook was
+re-layered by reader task, the site's numbers became generated from the run
+that produced them, and the finish-line prompt rule stopped naming edge cases
+no task states.
 
 ### Packaging
 
