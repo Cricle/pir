@@ -4665,11 +4665,11 @@ fn has_reversal_word(first_line: &str) -> bool {
 /// message (a reviewer quoting the format example, or an embedded CI/tool
 /// result) while still accepting the fenced shape the contract recommends:
 ///
-/// ```text
+/// ````text
 /// ```json
 /// {"verdict":"PASS","evidence":"…"}
 /// ```
-/// ```
+/// ````
 ///
 /// A first line that merely starts with `PASS` and then contains `{` (e.g.
 /// `PASS {not valid json`) is not a JSON verdict; it returns `None` so the
