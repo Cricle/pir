@@ -1530,7 +1530,29 @@ pub(super) async fn run() -> Result<()> {
                         &file_text,
                         &entry.messages,
                     );
-                    if prompts.initial_message.is_none() {
+                    // Upstream `runPrintMode` runs an empty pass only when
+                    // NOTHING is promptable: `if (initialMessage)` guards the
+                    // initial turn, but the follow-up `messages` loop is
+                    // unconditional — so `pi "" "say hi"` (which
+                    // `buildInitialMessage` turns into no initial message plus
+                    // one follow-up) still prompts `say hi`. Gating on the
+                    // initial message alone dropped those follow-ups and exited
+                    // 0 without a single request.
+                    //
+                    // The opt-in breakpoint continuation is the one promptless
+                    // run that must still start: `pir print --resume` already
+                    // relaxes its own prompt requirement on the same
+                    // `(is_continuing && resume_on_error_enabled())`
+                    // condition; the bare entry shape had no counterpart here,
+                    // so `pir --resume` exited "no prompt given" while
+                    // `pir print --resume` continued the run. `run_print`
+                    // then substitutes the non-empty synthetic turn.
+                    let resume_continuation = (cli.continue_session || cli.resume)
+                        && pir::coding_agent::print::resume_on_error_enabled();
+                    if prompts.initial_message.is_none()
+                        && prompts.additional_messages.is_empty()
+                        && !resume_continuation
+                    {
                         if app_mode == AppMode::Json {
                             // Upstream print-mode.ts:122-127 still creates the
                             // session and writes its header when no prompt is

@@ -4326,7 +4326,24 @@ pub async fn run_print_with_environment(
 
     // One prompt per entry (upstream `runPrintMode`): the initial message
     // first, then each remaining positional message in its own turn.
-    let mut prompts: Vec<String> = vec![prompt_text];
+    //
+    // Upstream guards the initial prompt with `if (initialMessage)`
+    // (print-mode.ts:137) while iterating `messages` unconditionally
+    // (:141), and `buildInitialMessage` yields `undefined` for an empty
+    // join — so an EMPTY initial message runs nothing at all, but the
+    // follow-up messages still run. Inserting the initial string
+    // unconditionally sent one empty user turn
+    // (`pir print ""` ⇒ one chat request with `""`), and the CLI's
+    // "no prompt given" gate on `initial_message.is_none()` then dropped
+    // the follow-ups (`pir "" "say hi"` ⇒ zero requests where upstream
+    // prompts `say hi`). `prompt_text` is only non-empty here for a real
+    // prompt: the resume-continuation path above substitutes a non-empty
+    // synthetic turn, and the CLI gate keeps the truly-empty invocation out.
+    let initial_prompt_sent = !prompt_text.is_empty();
+    let mut prompts: Vec<String> = Vec::with_capacity(1 + options.additional_messages.len());
+    if initial_prompt_sent {
+        prompts.push(prompt_text);
+    }
     prompts.extend(options.additional_messages.iter().cloned());
 
     let registry = Arc::new(registry);
@@ -4615,7 +4632,7 @@ pub async fn run_print_with_environment(
         // model call. `initialImages` ride the FIRST prompt only; a transform
         // may replace both text and images, and a `handled` outcome consumes
         // the prompt without starting a turn.
-        let input_images: Vec<ContentBlock> = if turn_index == 0 {
+        let input_images: Vec<ContentBlock> = if turn_index == 0 && initial_prompt_sent {
             options
                 .images
                 .iter()
