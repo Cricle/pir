@@ -1282,3 +1282,7 @@ python -I scripts/tui_conpty/run_qa_campaign.py --summarize-only \
 ## PIR-BIN-151 — quadratic streamed line/block prefix rescans (fixed)
 
 Shared SSE framer, pi-messages block framer and the remote text line reader rescanned the growing prefix on every chunk. Added search cursors and deterministic `scanned_bytes` regression seams. Microbench: SSE 1 MiB/64 KiB chunks 2.23 ms -> 0.35 ms; remote reader 16 MiB/64 KiB chunks 93.6 ms -> 4.4 ms. Tests: SSE 42/42, pi-messages 10/10, text-line 2/2, new unit tests 2/2. Commit `49d7de8`.
+
+## PIR-BIN-154 — GNU screen truecolor downgrade (fixed)
+
+`screen*` no longer trusts an inherited `COLORTERM`; only `screen-*-direct` or an explicit `PI_TRUE_COLOR`/settings override enables RGB. Upstream #10618. Tests: D21 capability suite 7/7 PASS. Commit `aa83fb9`.
