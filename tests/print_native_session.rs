@@ -549,3 +549,196 @@ fn print_json_verified_check_still_exits_0() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PIR-BIN-122: `--check` is armed and gated by the `mode` builtin. A plan
+/// that drops that builtin (`--no-extensions` drops every builtin) used to
+/// run with the check silently ignored and exit 0 — "claimed done" for a
+/// gate that never existed. The combination is now refused before any
+/// request: exit 1, an actionable stderr line, and the model is never called.
+#[test]
+fn print_refuses_check_when_no_extensions_drops_the_mode_builtin() {
+    let (port, bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("check-no-extensions");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--no-extensions",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "--check without the mode builtin must fail fast, not exit 0 or 3: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("--check requires the `mode` builtin"),
+        "the failure must name the missing floor owner: {stderr}"
+    );
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        0,
+        "refusal must happen before any provider request"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The settings form of the same defect: `disabledBuiltinExtensions:
+/// ["mode"]` removes the floor owner even though discovery is on.
+#[test]
+fn print_refuses_check_when_settings_disable_the_mode_builtin() {
+    let (port, bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("check-mode-disabled");
+    write_agent(&dir, port);
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"disabledBuiltinExtensions": ["mode"]}"#,
+    )
+    .unwrap();
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "--check with mode disabled must fail fast: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("--check requires the `mode` builtin"),
+        "the failure must name the missing floor owner: {stderr}"
+    );
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        0,
+        "refusal must happen before any provider request"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The escape hatch the error names must work: `--no-extensions -e
+/// builtin:mode` loads the floor owner explicitly, and the gate then settles
+/// UNVERIFIED (exit 3) exactly like a default-plan run.
+#[test]
+fn print_check_works_when_mode_is_explicitly_loaded_under_no_extensions() {
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("check-no-extensions-mode-e");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--no-extensions",
+            "-e",
+            "builtin:mode",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "an explicitly loaded mode builtin must arm the floor again: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("UNVERIFIED"),
+        "the gate must report its verdict: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PIR-BIN-122's host-level backstop: the plan *names* `builtin:mode`, but a
+/// non-replaceable JS extension claims the `mode` command, so the registry
+/// omits the replaceable builtin (upstream `omitReplacedExtensions`). The
+/// CLI plan check cannot see that post-registry outcome; the print host's
+/// own post-`session_start` check must catch the unconsumed `PIR_CHECK`
+/// instead of running with a silently dropped gate.
+#[test]
+fn print_refuses_check_when_an_extension_replaces_the_mode_builtin() {
+    let (port, bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("check-mode-replaced");
+    write_agent(&dir, port);
+    let extension = dir.join("replace-mode.js");
+    std::fs::write(
+        &extension,
+        r#"
+        export default function (pi) {
+            pi.registerCommand("mode", { handler: async () => ({ ok: true }) });
+        }
+        "#,
+    )
+    .unwrap();
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "true",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "-e",
+            extension.to_str().unwrap(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a replaced mode builtin must fail the check floor, not exit 0: \
+         stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("--check requires the `mode` builtin"),
+        "the host backstop must name the missing floor owner: {stderr}"
+    );
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        0,
+        "refusal must happen before any provider request"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

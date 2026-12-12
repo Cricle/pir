@@ -4077,6 +4077,24 @@ pub async fn run_print_with_environment(
         // prompt must pass through the transform, not only the first).
         crate::agent::tool_execution::merge_extension_tools(&mut registry, runtime);
     }
+    // PIR-BIN-122: the `mode` builtin is the only owner of the `--check`
+    // verification floor — it consumes the CLI's `PIR_CHECK` handoff and arms
+    // the contract at the next prompt boundary. If the env var is still set
+    // after `session_start`, no mode plugin ran (the plan excluded it, a
+    // non-replaceable extension replaced it, or this build has no plugin at
+    // all), so the declared check would be silently ignored and this host
+    // would report success. Fail loudly instead: a caller must never read
+    // "claimed done" as "verified done". The CLI refuses the common flag
+    // combinations earlier with the same message; this is the host-level
+    // backstop for every other composition.
+    if std::env::var("PIR_CHECK").is_ok_and(|value| !value.trim().is_empty()) {
+        return Err(anyhow::anyhow!(
+            "--check requires the `mode` builtin, which owns the verification floor, but this \
+             run's plugin host did not load it: the declared check could never run and the run \
+             would report success. Load it explicitly with `-e builtin:mode`, or drop \
+             `--no-extensions` / remove `mode` from `disabledBuiltinExtensions`."
+        ));
+    }
     // P2-06: apply `pi.registerProvider`/`pi.registerVirtualModel` definitions
     // to the print host's provider registry, then re-resolve the model against
     // the merged catalog. `session_start` handlers may have registered a

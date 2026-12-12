@@ -336,6 +336,12 @@ replace the stored list; without it, the session keeps its checks. There is no
 `settings.json` key. It does not gate `foreman` or `plan`: foreman has its own
 independent reviewer, and plan installs the approved plan's contract.
 
+The floor is owned by the `mode` builtin, so the flag needs it on the plan: a
+run whose extensions exclude `builtin:mode` (`--no-extensions`,
+`disabledBuiltinExtensions: ["mode"]`, or a replacement that claims the `mode`
+command) is refused at startup with an error naming `-e builtin:mode` rather
+than running with the check silently dropped.
+
 ## Known constraints
 
 - **Approval waiting blocks the turn.** The approval gate returns

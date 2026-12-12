@@ -660,6 +660,34 @@ pub(super) async fn run() -> Result<()> {
         builtins
     };
 
+    // PIR-BIN-122: `--check` has no owner outside the `mode` builtin. The CLI
+    // hands the declared commands over through `PIR_CHECK`, and only the mode
+    // plugin's `session_start` consumes it (`take_declared_checks_from_env`)
+    // before arming the verification floor at the next prompt boundary. A
+    // plan that excludes `builtin:mode` — `--no-extensions` drops every
+    // builtin, `disabledBuiltinExtensions: ["mode"]` removes this one, and a
+    // build without the `subagent` feature has no mode plugin at all — would
+    // otherwise run, ignore the flag and exit 0: a caller reading the exit
+    // status would record "claimed done" for a check that never ran. Refuse
+    // the combination before any host starts and name both ways to make the
+    // gate available. `pir task` is exempt: its checks travel through the
+    // durable `CheckSpec`, not this floor (see `task_owns_checks` above).
+    if host_loads_extensions && !task_owns_checks && !cli.check.is_empty() {
+        let has_mode_builtin = extension_paths
+            .iter()
+            .any(|path| pir::plugins::builtin_name(&path.to_string_lossy()) == Some("mode"));
+        if !has_mode_builtin {
+            eprintln!(
+                "Error: --check requires the `mode` builtin, which owns the verification \
+                 floor, but this run's extension plan does not include it: the declared check \
+                 could never run and the run would report success. Load it explicitly with \
+                 `-e builtin:mode`, or drop `--no-extensions` / remove `mode` from \
+                 `disabledBuiltinExtensions`."
+            );
+            std::process::exit(1);
+        }
+    }
+
     // Upstream `loadExtensionPaths` failure semantics: an extension that
     // fails to load is a hard error with a `-ne` hint, before any mode starts.
     // The validating load is not thrown away: the runtime that proved the set
