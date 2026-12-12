@@ -1159,6 +1159,36 @@ fn clean_removes_terminal_jobs_only_when_allowed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A huge `--older-than-days` value must mean "delete nothing", not "delete
+/// everything": `Duration::as_millis()` is u128 and the comparison used to
+/// cast it to u64, wrapping values past 2^64 ms to a small number. A caller
+/// asking for an age no job can reach then had every terminal job removed.
+#[test]
+fn clean_with_an_unreachable_age_removes_nothing() {
+    let root = temp_root("clean-huge-age");
+    let store = job_store(&root);
+    let jobs_root = root.join("jobs");
+    let dir = jobs_root.join("job-old");
+    std::fs::create_dir_all(&dir).expect("job dir");
+    // A terminal record that ended long ago: with the wrapped age (≈9.5 h)
+    // it looks old enough to remove; with the requested age it must survive.
+    let mut meta = manual_meta(&root, "job-old", JobStatus::Exited);
+    meta.ended_at_ms = Some(2);
+    pir::jobs::__test_write_meta(&dir, &meta).expect("write meta");
+
+    // The first whole-day value whose millisecond count wraps to a small u64
+    // (~34.4M ms ≈ 9.5 h) when cast.
+    let older_than = Duration::from_secs(213_503_982_335u64 * 86_400);
+    assert!(older_than.as_millis() > u64::MAX as u128);
+    let report = store.clean(older_than, false);
+    assert!(
+        report.removed.is_empty(),
+        "an unreachable age must not remove old-terminal records: {report:?}"
+    );
+    assert!(store.status("job-old").is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn spawn_argv_runs_without_a_shell_command_string() {
     let root = temp_root("argv");

@@ -783,7 +783,11 @@ impl JobStore {
             }
             let ended = meta.ended_at_ms.unwrap_or(meta.created_at_ms);
             let age_ms = now.saturating_sub(ended);
-            if !all && age_ms < older_than.as_millis() as u64 {
+            // `as_millis` is u128: a huge `--older-than-days` (still within
+            // u64 seconds) wraps when truncated to u64 and used to look like
+            // a few-hour age — deleting old-terminal jobs the caller asked to
+            // keep. Compare in u128 so an unreachable age removes nothing.
+            if !all && u128::from(age_ms) < older_than.as_millis() {
                 continue;
             }
             match std::fs::remove_dir_all(&dir) {
