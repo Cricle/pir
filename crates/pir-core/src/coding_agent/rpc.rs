@@ -135,6 +135,11 @@ const UI_POLL_MAX_INTERVAL: Duration = Duration::from_millis(500);
 /// The check is one mutex plus a short vector scan, and it only runs while the
 /// host is idle.
 const SHUTDOWN_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// Upper bound on how long the shutdown-signal arm waits for an in-flight run
+/// to settle before tearing down anyway. The `agent_settled` observer fires
+/// its notification in the same event dispatch where the run's claims clear,
+/// so the wait is normally sub-tick; the cap only guards a wedged run.
+const SHUTDOWN_IDLE_WAIT_MS: u32 = 5_000;
 
 /// The next extension-UI poll interval: `found` (the last poll drained at
 /// least one notification) resets to the 50 ms base; an empty poll doubles the
@@ -3172,13 +3177,32 @@ impl RpcServer {
                 // below instead of waiting for another input line (upstream
                 // `checkShutdownRequested`, rpc-mode.ts:746/789).
                 _ = state.shutdown_signal.notified() => {
-                    // A request latched just as a prompt arrived must not tear
-                    // down a run: the request stays latched, and the run's
-                    // settled observer re-raises the signal
-                    // (`run_in_flight` reads both claims and the session's
-                    // streaming state).
+                    // The shutdown request is a LATCHING intent: whoever
+                    // notified (the watcher peeking an idle request, the
+                    // post-command check, or the `agent_settled` observer)
+                    // may have consumed it already, so this arm must NOT
+                    // simply defer when a run is still in flight — deferring
+                    // here would drop the request forever (the run's observer
+                    // fires `agent_settled` just BEFORE `prompt_claim` clears,
+                    // so the first notification can land while
+                    // `run_in_flight()` is still true).
+                    //
+                    // Instead, wait out the in-flight run and then leave
+                    // through the normal teardown. The run task clears its
+                    // claims itself, so this wait does not depend on the serve
+                    // loop making progress. Bounded so a wedged run cannot
+                    // hold the exit forever; the teardown below is bounded
+                    // too (upstream's `checkShutdownRequested` waits for
+                    // `session.isIdle` before exiting, rpc-mode.ts:750-759).
+                    let mut waited = 0u32;
+                    while state.run_in_flight() && waited < SHUTDOWN_IDLE_WAIT_MS {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        waited += 10;
+                    }
                     if state.run_in_flight() {
-                        continue;
+                        eprintln!(
+                            "pir rpc: shutdown requested but a run is still active; exiting anyway"
+                        );
                     }
                     eprintln!("pir rpc: shutdown requested by an extension");
                     break;
