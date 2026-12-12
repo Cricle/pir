@@ -1419,7 +1419,11 @@ impl RpcServerState {
     /// serialized by [`crate::coding_agent::json::to_session_event_json`] and
     /// streamed BARE on stdout like every other protocol line — including
     /// outside prompt runs (manual `compact`, idle steering, RPC `bash`).
-    fn build_and_attach(&self, session: Option<SessionManager>) -> Result<Arc<AgentSession>, String> {
+    fn build_and_attach(
+        &self,
+        session: Option<SessionManager>,
+        out: &Out,
+    ) -> Result<Option<(Value, Arc<AgentSession>)>, String> {
         // Replacing the session while a prompt run is in flight would let the
         // old run and the new session interleave frames on the same output.
         if self.run_in_flight() {
@@ -3534,9 +3538,9 @@ fn default_session_factory(
     // `settings.compaction`, so a keep-recent window that covered the whole
     // transcript rejected a manual `/compact` with "nothing to compact
     // (session too small)" where upstream compacts.
-    let compaction_config = crate::compaction::settings_compaction_config(
+    let compaction_config = crate::agent_session::settings_compaction_config(
         &environment.settings,
-        &crate::compaction::threshold_model_for(&provider_registry, &selection.model),
+        &crate::agent_session::threshold_model_for(&provider_registry, &selection.model),
     );
     let agent_session = AgentSession::new_arc(crate::agent_session::AgentSessionConfig {
         provider_registry,
