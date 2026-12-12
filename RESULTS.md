@@ -908,16 +908,22 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   修法：serve loop 增加 `shutdown_watcher`（100 ms tick，只**窥视**不消费：
   新增 `ExtensionHandle::has_notification` + `AgentSession::shutdown_requested`，
   仅在 `prompt_claim`/`storage_claim` 清除且 `!is_streaming && !is_compacting`
-  时 notify `shutdown_signal`；signal 分支再查一次 `run_in_flight`，让运行中
-  提出的请求留到该 run 的 settled 边界）；`RpcServer::exit_process_when_done()`
-  只由 CLI 入口设置，`serve` 在完整 teardown 之后按上游 `process.exit` 语义
-  退出（成功/断管 0，其他错误 1 并打 `Error:`），库内嵌保持 Result 契约；
-  `build_and_attach` 之后三个 attach 入口（startup/create/attach）走
-  `dispatch_attach_session_start` 在响应之前发一次 `session_start`
-  （once-guarded，prompt 路径不会重发）。回归：`rpc_extension_ui` 的
-  `idle_extension_shutdown_ends_the_rpc_host_without_another_command` 与
-  `session_start_fires_at_attach_before_any_command`（台账 `PIR-BIN-148`，
-  含每步实测数字）。
+  时 notify `shutdown_signal`；signal 分支不再 `continue`——`agent_settled`
+  observer 在 run 的 flags 还没清时就消费了 latch 并 notify，旧的 `continue`
+  会永久丢请求，实测 30 s 不退出——改为**等待** run settle，有界 5 s）；
+  `RpcServer::exit_process_when_done()` 只由 CLI 入口设置，`serve` 在完整
+  teardown 之后按上游 `process.exit` 语义退出（成功/断管 0，其他错误 1 并打
+  `Error:`），库内嵌保持 Result 契约；CLI startup session 在 read loop 前
+  发一次 `session_start`（上游 `bindExtensions` 顺序，once-guarded）。显式
+  `create`/`attach` 命令故意**不** await 该派发：`session_start` handler 里
+  `await ctx.ui.select()` 会与 create 响应互相等待而死锁（4 个既有 UI 测试
+  复现），这些路径保留 pir 记录在案的 first-prompt 派发。
+  修后实测：pi 1.30 s / pir 0.25 s（startup 同步 shutdown）；pi 0.92 s /
+  pir 8.64 s rc 0（跑完一轮后的空闲 timer shutdown，其中约 6 s 是独立的
+  PIR-BIN-150 teardown 延迟，shutdown 本身已正确退出）。回归：
+  `rpc_extension_ui` 9/9 PASS（含新增
+  `idle_extension_shutdown_ends_the_rpc_host_without_another_command`），
+  台账 `PIR-BIN-148`。
 - **`pir rpc` 没有优雅的 SIGTERM/SIGHUP 关闭（PIR-BIN-149，记录不改）**：
   `rpc.rs` 里没有任何信号注册（`grep SIGTERM` 无命中），所以进程管理器
   （Paseo、systemd、`kill`、容器停止）发 SIGTERM 时按 OS 默认立即终止：
