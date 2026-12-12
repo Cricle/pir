@@ -2162,19 +2162,13 @@ impl RpcServerState {
                         generation,
                     )
                     .await;
-                // The response carries the handler's whole `BashResult` plus
-                // pir's historical `isError` boolean: the boolean is what the
-                // RPC client and the TUI's status line read, and it is exactly
-                // upstream's `success`/error signal (a non-zero exit code).
-                let mut payload =
-                    serde_json::to_value(&result).map_err(|error| error.to_string())?;
-                if let Some(map) = payload.as_object_mut() {
-                    map.insert(
-                        "isError".to_owned(),
-                        serde_json::Value::Bool(result.exit_code.is_some_and(|code| code != 0)),
-                    );
-                }
-                return Ok(Some(payload));
+                // The handler's whole `BashResult`, and nothing else: upstream
+                // answers `success(id, "bash", eventResult.result)` verbatim
+                // (rpc-mode.ts:577-586), so an extra `isError` key would be a
+                // field upstream never sends (PIR-BIN-137 re-check).
+                return Ok(Some(
+                    serde_json::to_value(&result).map_err(|error| error.to_string())?,
+                ));
             }
             crate::agent_session::UserBashOutcome::Operations { operations } => {
                 // Upstream rpc-mode.ts:579-583 passes
