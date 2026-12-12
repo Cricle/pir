@@ -1318,3 +1318,7 @@ Inline rename currently handles only chars and Backspace; Home/End/arrows/word-d
 ## PIR-BIN-158 — extension/tool audit (2026-12-13)
 
 Fixed: `pi.registerCommand` now rejects handler-less commands at registration like upstream; regenerated prelude shim/bytecode assets, extensions suite 237/237. Checked and rejected: /memory error-slot, find pattern normalization, exec maxBuffer. Grep context/limit duplicate-row candidate recorded for a future reproducer. Commit `df2d710`.
+
+## PIR-BIN-158 follow-up: grep context/limit probe
+
+The remaining grep duplicate-row candidate was reproduced hermetically with `search_sync` (three adjacent matches, context=2, limit=2): rows are `(1 match, 2 match, 3 context)` and `limit_reached=true`, matching upstream. No production change; regression test `grep_limit_does_not_duplicate_a_context_line` 1/1 PASS.

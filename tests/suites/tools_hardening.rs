@@ -1641,3 +1641,47 @@ async fn file_tools_accept_dotdot_inside_the_workspace() {
     );
     tokio::fs::remove_dir_all(&base).await.expect("remove root");
 }
+
+/// Regression probe for the grep context/limit audit: three adjacent
+/// matching lines with context=2 and limit=2 must not duplicate a line that
+/// was already emitted as context when searcher reports it again as a match.
+#[test]
+fn grep_limit_does_not_duplicate_a_context_line() {
+    use std::sync::atomic::AtomicBool;
+
+    use pir::coding_agent::tools::grep_engine::{search_sync, SearchRequest};
+
+    let root = temp_workspace();
+    std::fs::create_dir_all(&root).expect("workspace");
+    let file = root.join("hits.txt");
+    std::fs::write(&file, "x\nx\nx\n").expect("fixture");
+    let abort = AtomicBool::new(false);
+    let (matches, limit_reached, _) = search_sync(SearchRequest {
+        root: &root,
+        is_directory: true,
+        pattern: "x",
+        ignore_case: false,
+        literal: true,
+        word: false,
+        globs: &[],
+        excludes: &[],
+        respect_ignore: false,
+        limit: 2,
+        context: 2,
+        abort: &abort,
+    })
+    .expect("grep search");
+    let lines: Vec<(u64, bool)> = matches
+        .iter()
+        .map(|m| (m.line_number, m.is_context))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![(1, false), (2, false), (3, true)],
+        "each line appears once: line 3 is context within the last match's window"
+    );
+    assert!(
+        limit_reached,
+        "an additional match still proves the limit was reached"
+    );
+}
