@@ -892,8 +892,7 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   渲染）。回归：`extensions_audit_fixes.rs` 断言 handler 的 `exitCode: 3`
   与截断结果的 `fullOutputPath`，`js_extension_api.rs` 断言 `exitCode: 0`。
   `cargo check -p pir-core -p pir-tui --all-targets` 干净。
-- **抛异常的扩展不告诉 RPC 客户端任何事（PIR-BIN-138，已实测确认，修复
-  待编译）**：上游给扩展 runtime 装了 `onError`
+- **抛异常的扩展不告诉 RPC 客户端任何事（PIR-BIN-138，已修复）**：上游给扩展 runtime 装了 `onError`
   （`rpc-mode.ts:370-372`），处理器抛异常时输出
   `{type:"extension_error", extensionPath, event, error}` 帧。pir 的
   `crates/`/`src/`/`docs/` 里 grep 不到 `extension_error`，异常被压成
@@ -902,8 +901,31 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   pi 先发带真实异常文本的 `extension_error` 帧、bash 的 `error` 也是异常
   原文；pir 无帧、无原文，stdout/stderr 都没有。反射层其实已经产出了
   `{extId, event, error}`（`prelude.js.txt:4133-4140`），只是在这个边界被
-  丢了。修复要点：把 dispatch 失败变成宿主可 drain 的通知，RPC 事件泵按
-  上游形状发帧；命令的拒绝保留，但错误文本用处理器的原话。
+  丢了。
+  **修复**：失败的条目本来就挂在 `EmitOutcome.errors` 上
+  （`{extId, event, error, timedOut}`），只是拒绝路径把它丢掉了，所以没有
+  新增通知通道。`UserBashOutcome::Aborted` 改为携带
+  `errors: Vec<EventError>`；`runtime_loader` 转发 dispatch 的真实条目，
+  dispatch 本身返回 `Err` 时与 `bash.rs` 的调用侧超时各补一条合成条目
+  （event `user_bash`，超时置 `timed_out`），保证拒绝总有原因。RPC 的
+  `bash` 处理对每条失败经 session-event 桥（`line_tx`，与请求自己的事件
+  同序）发一个 `{type:"extension_error", extensionPath, event, error}` 帧，
+  再用**最后一条**处理器的原话拒绝请求；`extensionPath` 用运行时加载时记
+  录的脱敏身份（`ExtensionHandle::extension_identity`，绝不带用户主目录），
+  没有身份的合成条目（id 0）回成 `extension#0`。TUI 的 `!` 路径同样显示
+  处理器的原话。
+  **记录不改的分歧**：上游 `extensionPath` 是完整磁盘路径；pir 在所有对外
+  面（`PI_TIMING` 行早已如此）都用脱敏身份，既能唯一定位扩展又不会泄露
+  用户的目录结构。
+  回归 `rpc_commands::rpc_reports_a_throwing_user_bash_handler_with_its_own_message`
+  （真实扩展在 `user_bash` 抛异常：必须有 `extension_error` 帧、event 为
+  `user_bash`、带原话与非空 `extensionPath`，bash 响应 `success:false` 且
+  错误文本同原话，命令未执行）；`extensions_audit_fixes` 里两处
+  `Aborted` 匹配改为断言原因随行。回退检查（去掉发帧与原话）该测试即失败，
+  报出的正是缺陷原形——完全没有帧，错误是固定的
+  `bash command aborted by an extension handler`。`zz_merged_4 rpc_commands`
+  **25/25 PASS**、`zz_merged_3 g_extensions + p0_jobs` **254/254 PASS**；
+  `ab_extension_error.py` 的重跑（需重建的 `pir.exe`）仍是收尾测量。
 - **`get_fork_messages` 在压缩后丢掉压缩前的 fork 点（PIR-BIN-139，已实测
   确认，修复待编译）**：同一份含 `compaction`（`firstKeptEntryId: u2222222`）
   的会话文件，两边 `get_entries` 完全一致（u1111111 / a1111111 / c1111111 /
