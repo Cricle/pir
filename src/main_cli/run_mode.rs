@@ -1973,7 +1973,7 @@ fn run_checkpoint_command(
 #[cfg(feature = "jobs")]
 fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> {
     use pir::coding_agent::cli::JobsCommand;
-    use pir::jobs::{JobSpec, JobStore, DEFAULT_CLEAN_AGE_DAYS};
+    use pir::jobs::{JobSpec, JobStore};
 
     let store = JobStore::with_root(pir::coding_agent::context::agent_dir().join("jobs"));
     match command {
@@ -2177,20 +2177,9 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
             all,
             json,
         } => {
-            let days = if older_than_days == 0 {
-                DEFAULT_CLEAN_AGE_DAYS
-            } else {
-                older_than_days
-            };
-            // `days` is a raw `u64` from the command line: the multiply must not
-            // wrap. Without this check a release build turns
-            // `--older-than-days 9223372036854775808` into a ZERO duration
-            // (`2^63 * 86_400 ≡ 0 mod 2^64`) and deletes every terminal job
-            // regardless of age, while a debug build panics outright.
-            let seconds = days
-                .checked_mul(86_400)
-                .ok_or_else(|| anyhow::anyhow!("--older-than-days {days} is too large"))?;
-            let report = store.clean(std::time::Duration::from_secs(seconds), all);
+            let seconds =
+                pir::jobs::clean_age(older_than_days).map_err(|error| anyhow::anyhow!(error))?;
+            let report = store.clean(seconds, all);
             let had_errors = !report.errors.is_empty();
             if json {
                 println!(

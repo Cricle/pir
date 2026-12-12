@@ -44,6 +44,20 @@ pub const MAX_LOG_LINES: usize = 4096;
 /// Terminal jobs older than this are removed by `jobs clean` by default.
 pub const DEFAULT_CLEAN_AGE_DAYS: u64 = 7;
 
+/// Age threshold for `jobs clean --older-than-days DAYS`.
+///
+/// `0` means "every terminal job is old enough": the CLI's default is
+/// already 7 days (clap `default_value_t`), so coercing an explicit `0` back
+/// to 7 silently ignored what the user asked for. The multiply must be
+/// checked: `2^63 * 86_400` wraps to ZERO in release builds and would delete
+/// every terminal job regardless of age.
+pub fn clean_age(days: u64) -> Result<Duration, String> {
+    let seconds = days
+        .checked_mul(86_400)
+        .ok_or_else(|| format!("--older-than-days {days} is too large"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
 /// How long `kill` waits for the job tree to exit after SIGTERM before
 /// escalating to SIGKILL.
 #[cfg(unix)]
@@ -523,30 +537,45 @@ impl JobStore {
         supervisor_args.push("--command".into());
         supervisor_args.push(spec.command.as_str().into());
 
-        #[cfg(windows)]
-        let supervisor_pid = spawn_supervisor_detached(&supervisor, &supervisor_args, &spec.cwd)
-            .map_err(|error| format!("spawn job supervisor: {error}"))?;
-        #[cfg(not(windows))]
-        let supervisor_pid = {
-            let mut command = std::process::Command::new(&supervisor);
-            command
-                .args(&supervisor_args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .current_dir(&spec.cwd);
-            #[cfg(unix)]
+        let spawn_result: Result<u32, String> = {
+            #[cfg(windows)]
             {
-                use std::os::unix::process::CommandExt;
-                // Put the supervisor in its own process group so terminal
-                // signals (Ctrl-C/SIGHUP) do not reach it and `kill` can
-                // target the whole job tree with one negative-pid signal.
-                command.process_group(0);
+                spawn_supervisor_detached(&supervisor, &supervisor_args, &spec.cwd)
+                    .map_err(|error| format!("spawn job supervisor: {error}"))
             }
-            let child = command
-                .spawn()
-                .map_err(|error| format!("spawn job supervisor: {error}"))?;
-            child.id()
+            #[cfg(not(windows))]
+            {
+                let mut command = std::process::Command::new(&supervisor);
+                command
+                    .args(&supervisor_args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .current_dir(&spec.cwd);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // Put the supervisor in its own process group so terminal
+                    // signals (Ctrl-C/SIGHUP) do not reach it and `kill` can
+                    // target the whole job tree with one negative-pid signal.
+                    command.process_group(0);
+                }
+                command
+                    .spawn()
+                    .map(|child| child.id())
+                    .map_err(|error| format!("spawn job supervisor: {error}"))
+            }
+        };
+        let supervisor_pid = match spawn_result {
+            Ok(pid) => pid,
+            Err(error) => {
+                // The record is committed before spawning so the detached
+                // supervisor can find its own directory. If the spawn never
+                // happened, leaving that record behind shows a phantom job
+                // (`starting` -> `lost`) in `jobs list` forever. Undo it.
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(error);
+            }
         };
         // The re-read in `record_supervisor_start` keeps a fast supervisor's
         // child-pid/terminal record instead of overwriting it with `Starting`.

@@ -26,6 +26,40 @@ fn job_store(root: &Path) -> JobStore {
     JobStore::with_root(root.join("jobs")).with_supervisor(env!("CARGO_BIN_EXE_pir"))
 }
 
+/// An explicit `--older-than-days 0` means "no age filter"; it must not be
+/// silently replaced by the 7-day default (the CLI default is already applied
+/// by clap). Huge values stay rejected rather than wrapping to zero.
+#[test]
+fn clean_age_zero_means_no_filter_and_huge_values_are_rejected() {
+    assert_eq!(pir::jobs::clean_age(0), Ok(Duration::ZERO));
+    assert_eq!(pir::jobs::clean_age(7), Ok(Duration::from_secs(7 * 86_400)));
+    assert!(pir::jobs::clean_age(u64::MAX).is_err());
+}
+
+/// A failed supervisor spawn must not leave the pre-committed record behind:
+/// before the cleanup, `jobs list` showed a phantom `starting` -> `lost` job
+/// for a start that had exited 1.
+#[test]
+fn failed_supervisor_spawn_removes_the_job_record() {
+    let root = temp_root("spawn-failure");
+    let store =
+        JobStore::with_root(root.join("jobs")).with_supervisor(root.join("no-such-supervisor.exe"));
+    let mut spec = shell_spec("echo never");
+    spec.cwd = root.clone();
+    assert!(store.spawn(&spec).is_err(), "the missing supervisor fails");
+    assert!(
+        store.list().is_empty(),
+        "a job that never started has no persisted record"
+    );
+    assert!(
+        std::fs::read_dir(root.join("jobs"))
+            .expect("job root")
+            .next()
+            .is_none(),
+        "the job directory was removed too"
+    );
+}
+
 fn shell_spec(command: &str) -> JobSpec {
     let config = pir::coding_agent::tools::resolve_shell_config(None).expect("shell");
     assert!(!config.stdin_transport(), "test shell must support -c");
@@ -1212,9 +1246,7 @@ fn a_shell_whose_background_descendant_holds_the_pipe_still_finishes_promptly() 
         ))
         .expect("spawn");
     let started = std::time::Instant::now();
-    let done = store
-        .wait(&meta.id, Duration::from_secs(15))
-        .expect("wait");
+    let done = store.wait(&meta.id, Duration::from_secs(15)).expect("wait");
     assert!(
         done.status.is_terminal(),
         "the shell exited, so the job must be terminal: {done:?}"

@@ -81,7 +81,10 @@ pub fn parse_min_expiry(value: &str) -> Result<u64, String> {
         .unwrap_or(trimmed.len());
     let (digits, unit) = trimmed.split_at(split);
     let amount: u64 = digits.parse().map_err(|_| invalid())?;
-    let unit_ms: u128 = match unit {
+    // Upstream's regex is case-insensitive; normalize before matching so
+    // `30M` / `1H` / `500MS` behave like their lowercase spellings.
+    let unit = unit.to_ascii_lowercase();
+    let unit_ms: u128 = match unit.as_str() {
         "" | "s" => 1_000,
         "ms" => 1,
         "m" => 60_000,
@@ -90,7 +93,14 @@ pub fn parse_min_expiry(value: &str) -> Result<u64, String> {
     };
     let ms = u128::from(amount) * unit_ms;
     let seconds = ms.div_ceil(1_000);
-    u64::try_from(seconds).map_err(|_| invalid())
+    // The consumer converts this to `i64` milliseconds. A value above
+    // `i64::MAX / 1000` would become NEGATIVE there, making an expired token
+    // look fresh; reject it instead (upstream caps at JS number precision).
+    let seconds = u64::try_from(seconds).map_err(|_| invalid())?;
+    if seconds > (i64::MAX as u64) / 1_000 {
+        return Err(invalid());
+    }
+    Ok(seconds)
 }
 
 /// Normalize the `--mode` value. An invalid value is a hard error (upstream
@@ -2397,10 +2407,18 @@ pub async fn run_mcp_command_code_in(
         // without the `mcp` feature they are not built; the catch-all reports
         // that honestly instead of dropping the subcommand silently.
         #[cfg(feature = "mcp")]
-        McpCommand::Check { server, json } => {
-            run_mcp_check(server.as_deref(), json, project_trusted, agent_dir).await?;
-            Ok(0)
-        }
+        McpCommand::Check { server, json } => Ok(if run_mcp_check(
+            server.as_deref(),
+            json,
+            project_trusted,
+            agent_dir,
+        )
+        .await?
+        {
+            0
+        } else {
+            1
+        }),
         #[cfg(feature = "mcp")]
         McpCommand::List { json } => Ok(if run_mcp_list(json, project_trusted, agent_dir).await? {
             0
@@ -3212,13 +3230,19 @@ async fn run_mcp_logout(
 }
 
 /// `pir mcp check [server] [--json]`.
+///
+/// Answers whether every checked server connected: `Ok(true)` when they all
+/// did, `Ok(false)` when any is `failed` — the same contract `pir mcp list`
+/// already had (`run_mcp_list`), so `pir mcp check && use-the-servers` cannot
+/// run on a store whose only server just failed. A disabled server is not a
+/// failure (it is not expected to connect).
 #[cfg(all(feature = "mcp", feature = "cli"))]
 async fn run_mcp_check(
     only: Option<&str>,
     json: bool,
     project_trusted: bool,
     agent_dir: &Path,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let manager = crate::mcp::manager::McpManager::new(agent_dir, &cwd);
     manager.load_config_files(agent_dir, project_trusted);
@@ -3248,7 +3272,7 @@ async fn run_mcp_check(
                 crate::config::mcp::global_mcp_path(agent_dir).display()
             );
         }
-        return Ok(());
+        return Ok(true);
     }
 
     let mut entries: Vec<McpCheckEntry> = Vec::new();
@@ -3305,12 +3329,15 @@ async fn run_mcp_check(
     // Shut down any connections the check opened.
     manager.shutdown().await;
 
+    // A `failed` server is the verdict the exit code carries (a `disabled` one
+    // is not: it was never expected to connect).
+    let all_connected = !entries.iter().any(|entry| entry.status == "failed");
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_owned())
         );
-        return Ok(());
+        return Ok(all_connected);
     }
     for entry in &entries {
         match entry.status.as_str() {
@@ -3343,7 +3370,7 @@ async fn run_mcp_check(
             }
         }
     }
-    Ok(())
+    Ok(all_connected)
 }
 
 /// One server row of `pir mcp list` (upstream `ServerReport`,

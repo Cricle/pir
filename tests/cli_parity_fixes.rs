@@ -150,6 +150,33 @@ fn min_expiry_accepts_bare_seconds_and_duration_suffixes() {
     // Sub-second durations round up to one second (whole-second granularity).
     assert_eq!(parse_min_expiry("500ms"), Ok(1));
     assert_eq!(parse_min_expiry("0ms"), Ok(0));
+    // Upstream's regex is case-insensitive (`/iu`); uppercase suffixes are
+    // legal and must not be rejected by the CLI.
+    assert_eq!(parse_min_expiry("30M"), Ok(1_800));
+    assert_eq!(parse_min_expiry("1H"), Ok(3_600));
+    assert_eq!(parse_min_expiry("500MS"), Ok(1));
+}
+
+#[test]
+fn min_expiry_rejects_values_that_would_overflow_the_i64_ms_window() {
+    // The consumer multiplies by 1000 and casts to i64; a larger value would
+    // wrap negative and make an EXPIRED token look fresh.
+    for huge in [
+        "18446744073709551615",
+        "9223372036854775807ms",
+        "9223372036854776s",
+    ] {
+        assert!(
+            parse_min_expiry(huge).is_err(),
+            "{huge} must be rejected instead of wrapping negative"
+        );
+    }
+    // The largest still-safe duration is accepted: 9223372036854775 whole
+    // seconds is exactly i64::MAX / 1000.
+    assert_eq!(
+        parse_min_expiry("9223372036854775000ms"),
+        Ok(9_223_372_036_854_775)
+    );
 }
 
 #[test]
@@ -516,9 +543,11 @@ fn bare_mcp_prints_help_without_test_connecting_any_server() {
         "bare `pir mcp` must not test-connect configured servers: {text}"
     );
 
-    // The explicit `pir mcp check` keeps the test-connect surface.
+    // The explicit `pir mcp check` keeps the test-connect surface, and its
+    // exit code IS the verdict: a `failed` server means the store is not
+    // usable, so `pir mcp check && use-the-servers` cannot proceed on it.
     let output = run_pir(&agent, &agent, &["mcp", "check"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
         stdout(&output).contains("broken"),
         "`pir mcp check` still checks every configured server: {}",
