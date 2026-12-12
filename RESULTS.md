@@ -873,8 +873,7 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `ExpectedInitResult(InitializeResult)` 给一句人话（点名服务器选的
   `protocolVersion`，并提示该服务器需要 `"protocol": "2026-07-28"`），另两种
   “回答形状不对”各一句短句，其余仍回落 `{0:?}`。
-- **扩展接管的 `bash` 丢掉 `exitCode`/`fullOutputPath`（PIR-BIN-137，已实测
-  确认，修复待编译）**：`user_bash` 处理器返回上游的
+- **扩展接管的 `bash` 丢掉 `exitCode`/`fullOutputPath`（PIR-BIN-137，已修复）**：`user_bash` 处理器返回上游的
   `{result: BashResult}`（`bash-executor.ts:26-42`）后，pir 把它压成
   `{output, isError}`，并从 BashResult 里**不存在的** `isError` 键推导向
   `exit_code = 0/1`。同一扩展文件、顺序 RPC（`.play/evidence/ab-round3/`）：
@@ -891,7 +890,12 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `[extension reported an error]` 后缀随之删除——非零 exitCode 由记录自行
   渲染）。回归：`extensions_audit_fixes.rs` 断言 handler 的 `exitCode: 3`
   与截断结果的 `fullOutputPath`，`js_extension_api.rs` 断言 `exitCode: 0`。
-  `cargo check -p pir-core -p pir-tui --all-targets` 干净。
+  `cargo check -p pir-core -p pir-tui --all-targets` 干净。收尾测量（重建后
+  的 `pir.exe`，`ab_bash_result.py`）：两边响应 `data_keys` 完全一致
+  `["cancelled","exitCode","fullOutputPath","output","truncated"]`（额外的
+  `isError` 已随本次收口删除），`exitCode: 42`、`fullOutputPath` 同为
+  `C:/tmp/extension-full-output.log`，转录 `bashExecution` 逐字段相同
+  （仅 `timestamp` 按墙钟不同）。
 - **抛异常的扩展不告诉 RPC 客户端任何事（PIR-BIN-138，已修复）**：上游给扩展 runtime 装了 `onError`
   （`rpc-mode.ts:370-372`），处理器抛异常时输出
   `{type:"extension_error", extensionPath, event, error}` 帧。pir 的
@@ -924,10 +928,13 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `Aborted` 匹配改为断言原因随行。回退检查（去掉发帧与原话）该测试即失败，
   报出的正是缺陷原形——完全没有帧，错误是固定的
   `bash command aborted by an extension handler`。`zz_merged_4 rpc_commands`
-  **25/25 PASS**、`zz_merged_3 g_extensions + p0_jobs` **254/254 PASS**；
-  `ab_extension_error.py` 的重跑（需重建的 `pir.exe`）仍是收尾测量。
-- **`get_fork_messages` 在压缩后丢掉压缩前的 fork 点（PIR-BIN-139，已实测
-  确认，修复待编译）**：同一份含 `compaction`（`firstKeptEntryId: u2222222`）
+  **25/25 PASS**、`zz_merged_3 g_extensions + p0_jobs` **254/254 PASS**。
+  收尾测量（重建后的 `pir.exe`，`ab_extension_error.py`）：两边帧序列同为
+  `response, extension_error, response, response`；`extension_error` 的
+  `event`（`user_bash`）与 `error`（`EXT_THROW_MARKER user_bash handler
+  exploded`）逐字相同，bash 响应的 `error` 同为该文本；`extensionPath` 的
+  差异按上文记录——pi 是完整磁盘路径，pir 是脱敏的 `scripts/ext_throwing.ts`。
+- **`get_fork_messages` 在压缩后丢掉压缩前的 fork 点（PIR-BIN-139，已修复）**：同一份含 `compaction`（`firstKeptEntryId: u2222222`）
   的会话文件，两边 `get_entries` 完全一致（u1111111 / a1111111 / c1111111 /
   u2222222 / a2222222），但 `get_fork_messages`：pi 返回
   `[{u1111111, "OLD-TURN-BEFORE-COMPACTION"}, {u2222222,
@@ -970,8 +977,10 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   context 提供 env/存储凭证/无声明 五种情况与异步版逐条一致）。回退检查
   （短路过滤体）该测试第一条断言即失败，报出的正是缺陷原形——未配置
   provider 的两个模型与已配置的并列。`zz_merged_2 ai_lane_g_w17::` **31/31
-  PASS**、`g_protocol::` **146/146 PASS**。README 里那条实测重跑（需要重建
-  的 `pir.exe`）仍是收尾测量。
+  PASS**、`g_protocol::` **146/146 PASS**。收尾测量（重建后的 `pir.exe`，
+  `.play/evidence/ab-round3/scripts/ab_available_models.py`）：同一份只含
+  `mock` 一个 provider/一个模型的 agent dir，两边都回 **1 个模型 / 1 个
+  provider**（`mock-model`），修复前 pir 回 1675 / 43。
 - **`server` 接受任意 `thinkingLevel` 并静默按 `medium` 运行（PIR-BIN-141，
   已修复）**：协议 schema 明写
   `require_string_literal(…, ["off","minimal","low","medium","high","xhigh","max"])`
@@ -1008,7 +1017,11 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `{entryId, text}`；投影路径保留给 `get_messages`。回归
   `rpc_get_fork_messages_keeps_pre_compaction_user_turns` 用真实
   `append_compaction` 切点：先断言 `llm` 投影**不含**被摘要的 turn（证明夹具
-  确实切了），再断言 fork 列表两个 turn 都在且都有 entryId。
+  确实切了），再断言 fork 列表两个 turn 都在且都有 entryId。收尾测量（重建
+  后的 `pir.exe`，`ab_fork_messages.py` 把 `compaction.keepRecentTokens` 设为
+  1 以强制真实切点）：两边 `compact` 都 `success:true`（`firstKeptEntryId`
+  有值、`tokensBefore: 1236`），`get_fork_messages` 都回 4 条且逐条文本相同
+  （三个压缩前 user turn + 摘要 turn），脚本打印 `SAME fork-point list`。
 
 ## 本轮已核实为“记录不改”的项
 
