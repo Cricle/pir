@@ -1306,3 +1306,7 @@ Failed `jobs start` no longer leaves a phantom record; uppercase `--min-expiry` 
 ## Serial full gate after PIR-BIN-155 (2026-12-13)
 
 Harnesses 4/5/6 fully green; all targeted suites green. Remaining failures are the same in-flight JS-runtime migration cluster (`pi_exec_runs_subprocess`, phone bridge events, background-tool hooks, `pirSessionOpenJson`, phone JS package 120s timeout), one source-hygiene hit from the concurrent `plugins/subagent/results.rs` inline tests, and one `rpc_writer_death` test that passes in isolation. None of these touch the commits in this round.
+
+## PIR-BIN-156 — session picker filter + undo history browsing (fixed)
+
+Changed non-empty search queries now highlight the top match; undo exits history browsing so a stale draft cannot be restored. Jump-to-char audit candidate was verified as a false positive. Both regression tests 1/1 PASS. Commit `f4f1992`.
