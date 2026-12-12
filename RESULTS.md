@@ -1314,3 +1314,7 @@ Changed non-empty search queries now highlight the top match; undo exits history
 ## PIR-BIN-157 — session rename input navigation (recorded)
 
 Inline rename currently handles only chars and Backspace; Home/End/arrows/word-delete are dropped. Deferred because `state.rename` has no cursor state and correct parity requires changing that shape; ledger `.play/issues/PIR-BIN-157.md` has the fix sketch.
+
+## PIR-BIN-158 — extension/tool audit (2026-12-13)
+
+Fixed: `pi.registerCommand` now rejects handler-less commands at registration like upstream; regenerated prelude shim/bytecode assets, extensions suite 237/237. Checked and rejected: /memory error-slot, find pattern normalization, exec maxBuffer. Grep context/limit duplicate-row candidate recorded for a future reproducer. Commit `df2d710`.
