@@ -884,6 +884,40 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `null`。pir 自己的 phone 桥（`plugins/builtin/phone/mod.rs:320-326`）优先读
   `node["id"]`，`tree_depth_safety`/`rpc_commands` 也钉了这个键：这是有意的
   兼容扩展，删除会破坏自家客户端，故只记录（`PIR-BIN-147`）。
+- **空闲 `ctx.shutdown()` 结束不了 `pir rpc`（PIR-BIN-148，已修）**：同一个
+  症状下面其实是三个缺陷。
+  (1) 扩展在**空闲**时（定时器/微任务里）调用 `ctx.shutdown()`：RPC 宿主只有
+  「命令处理完」和 `agent_settled` 两个消费点，空闲状态下两者都不会发生，
+  请求永远躺着。上游 #11746 正是在 shutdown handler 里
+  `setImmediate(checkShutdownRequested)` 修掉 #11599 的。
+  (2) 就算消费了也退不掉：`serve()` 返回后进程落回 tokio 运行时，而 tokio 的
+  stdin 读取是停在内核 read 上的 blocking 任务，drop 运行时会等它，于是进程
+  一直活到**客户端**关管道为止。实测同一二进制：stdin EOF 0.15 s 退出；stdin
+  保持打开时（关闭 stdout 或启动 attach 报错）都挂住，与 latch 完全无关。
+  (3) `session_start` 被推迟到首次 prompt：attach 只建会话、装事件桥，不发
+  生命周期事件（上游 `rpc-mode.ts:338/397` 在 read loop 前 await
+  `bindExtensions`），所以扩展在 `session_start` 里挂的定时器、注册的工具、
+  发起的 shutdown 在客户端开口之前全都不存在——#11599 的「session_start 里
+  同步 shutdown」在这种实现下连触发都做不到。
+  真机 A/B（`.play/evidence/ab-round3/scripts/`，pi v1.8.0 vs pir）：
+  `probe_start_shutdown*.py` pi 0.28-0.35 s 退出且有 marker，pir 无 marker、
+  8 s 仍活；`probe_idle_shutdown_after_run.py`（跑完一轮后定时器触发）pi
+  0.89-1.0 s 退出 rc 0，pir 30 s 仍活，但 stderr 已有
+  `[ext] shutdown requested by an extension (ctx.shutdown)`——请求确实到了、
+  也确实被 latch 住，只是没人消费。
+  修法：serve loop 增加 `shutdown_watcher`（100 ms tick，只**窥视**不消费：
+  新增 `ExtensionHandle::has_notification` + `AgentSession::shutdown_requested`，
+  仅在 `prompt_claim`/`storage_claim` 清除且 `!is_streaming && !is_compacting`
+  时 notify `shutdown_signal`；signal 分支再查一次 `run_in_flight`，让运行中
+  提出的请求留到该 run 的 settled 边界）；`RpcServer::exit_process_when_done()`
+  只由 CLI 入口设置，`serve` 在完整 teardown 之后按上游 `process.exit` 语义
+  退出（成功/断管 0，其他错误 1 并打 `Error:`），库内嵌保持 Result 契约；
+  `build_and_attach` 之后三个 attach 入口（startup/create/attach）走
+  `dispatch_attach_session_start` 在响应之前发一次 `session_start`
+  （once-guarded，prompt 路径不会重发）。回归：`rpc_extension_ui` 的
+  `idle_extension_shutdown_ends_the_rpc_host_without_another_command` 与
+  `session_start_fires_at_attach_before_any_command`（台账 `PIR-BIN-148`，
+  含每步实测数字）。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
