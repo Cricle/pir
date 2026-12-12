@@ -852,6 +852,25 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `status: Running`/`ended_at_ms: None`；真实二进制修后 3 秒即
   `exited (exit 0)`（日志 14 字节）而子孙还剩 22 秒；`p0_jobs::`
   **20/20 PASS**；中英文档同步说明「终态取自 shell 本身」。
+- **`get_last_assistant_text` 在最后一条助手消息是无文本工具调用时返回
+  `null`（PIR-BIN-144，已修）**：两条反向遍历（持久化
+  `projection.rs::last_assistant_text_from_entries_indexed` 与会话内
+  `transcript.rs::last_assistant_text_in`）只跳过 `aborted && content.is_empty()`。
+  上游 `getLastAssistantText`（`agent-session.ts:4564-4587`，v1.8.0 的
+  `ede360e4d` 已含）的规则是：结束不正常的无文本回合（toolUse/aborted/
+  error）跳过并继续找上一条；正常 `stop` 的空回合仍是最后一条（返回空）。
+  种子会话实测：末尾为 `{content:[toolCall], stopReason:"toolUse"}` 时修前
+  `{"text": null}`，修后与 pi v1.8.0 都返回上一条
+  `LAST-TEXT-MARKER: the previous reply`。修法：`has_text` 判定 +
+  `stop_reason != Stop` 才跳过。回归
+  `session_manager::last_assistant_text_skips_a_text_less_tool_turn_and_keeps_searching`
+  （三种结尾：toolUse→上一条、error→上一条、stop 空→None），修前
+  `left: None, right: Some("first answer")`，修后 2/2 PASS。
+  **参照物补记**：`C:\wp\empty\pi` 里预置的 `dist/bundle` 是 2026-10-29
+  构建（版本 1.4.0-198-gbabe30a7e），而 v1.8.0 tag 是 2026-12-03；旧 bundle
+  的 `getLastAssistantText` 仍是「只跳过 aborted 空消息」，直接对比会把缺陷
+  误判为对等。本轮先用 v1.8.0 源码重建了全部 workspace 包与
+  `dist/bundle`（脚本 `scripts/build-coding-agent-bundle.mjs`）再测。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
