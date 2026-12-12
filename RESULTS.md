@@ -1302,3 +1302,7 @@ Real binary builds. Targeted suites: AI 575/575, RPC 52/52, MCP 75/75, backend c
 ## PIR-BIN-155 — four reproducible CLI/jobs defects (fixed)
 
 Failed `jobs start` no longer leaves a phantom record; uppercase `--min-expiry` suffixes are accepted; overflowing `--min-expiry` values are rejected instead of wrapping negative; explicit `jobs clean --older-than-days 0` means no age filter. All four reproduced with the real binary before and after. min-expiry 4/4, jobs 22/22. Commit `8f6eab5`.
+
+## Serial full gate after PIR-BIN-155 (2026-12-13)
+
+Harnesses 4/5/6 fully green; all targeted suites green. Remaining failures are the same in-flight JS-runtime migration cluster (`pi_exec_runs_subprocess`, phone bridge events, background-tool hooks, `pirSessionOpenJson`, phone JS package 120s timeout), one source-hygiene hit from the concurrent `plugins/subagent/results.rs` inline tests, and one `rpc_writer_death` test that passes in isolation. None of these touch the commits in this round.
