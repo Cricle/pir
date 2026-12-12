@@ -778,24 +778,27 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   pir 多 `entry_appended`（`docs/hooks.md:11-13` 的 synthetic 事件，为每个
   持久化条目补发一帧）与 `message_update` 更细（`docs/hooks.md:262-269`：
   pir 额外发 `start`/`delta`/`end` 帧，上游合并得更粗）。
-- **stateless-only MCP 服务器：两边都连不上（核实为对等，不是缺陷）**：
-  一台只答 `server/discover`、对 `initialize` 回 `-32020` 的服务器，
-  pi 与 pir 都在 `initialize` 后放弃、`mcp list` 都是 `failed`。上游
-  `src/`、`CHANGELOG.md` 描述了 1.8.0 的 stateless 回退（拒绝后重启一次 stdio
-  并说 `server/discover`），但**实际运行的 bundle** 里 grep 不到
-  `server/discover` 也没有 `-32020`（`dist/bundle/chunks/`，Oct 29 构建），
-  只有 `LATEST_PROTOCOL_VERSION`/`2025-11-25`。所以可执行参照本身没有这条
-  回退，pir 的 stdio 单次尝试与它表现一致。这条候选据此关闭为“对等”，
-  不单方面给 pir 加回退（会在上游有该能力时再对齐）。
-
-  更精确的一次实测（拒绝后**进程退出**的 rmcp 风格 mock）：pir 的 stdio
-  重启**确实发生**（`manager.rs:2345-2370` 的 restart slot，日志记
-  “initialize was rejected; retrying with the stateless revision”），随后发出
-  `server/discover`，但 linked rmcp 把 discover 的回答按 `initialize` 结果校验，
-  报 `expect initialized result, but received: …InitializeResult`。所以功能代码
-  在、`rmcp` 的 stdio Discover 生命周期不完整。pi 在该夹具上连重启都没有
-  （帧只有 `initialize` + `-32020`）。已把这条限制写进 `docs/mcp.md` 的
-  Protocol revision 段（含 `initialize` 恒发 `2025-11-25` 的理由）。
+- **stateless-only MCP 服务器：旧结论已推翻（PIR-BIN-145，已修）**：
+  round 2 曾判“两边都连不上、对等、不是缺陷”——该结论建立在**过期的参照
+  bundle** 上（`dist/bundle` 是 2026-10-29 构建的 1.4.0-198，grep 不到
+  `server/discover`），而 v1.8.0 tag（2026-12-03）的源码有完整回退。用
+  v1.8.0 源码重建 bundle 后实测：同一台只答 `server/discover`、对
+  `initialize` 回 `-32020` 的服务器，pi `connected, 1 tool`，pir `failed`
+  ——`MCP protocol error: MCP server selected unsupported protocol version
+  2026-07-28`。根因：`finish_connect` 在 `server/discover` 握手**成功后**
+  又用 `SUPPORTED_PROTOCOL_VERSIONS` 复查协商版本，而该列表故意不含
+  `2026-07-28`（无 initialize 握手的版本）；上游只在 `initialize()` 检查
+  该列表（`client.ts:408`），`discover()` 接受无状态版本
+  （`client.ts:427`）。修法：`ConnectedService` 记录
+  `stateless_handshake`，仅 Discover 握手放行 `2026-07-28`。回归
+  `mcp_residuals_w13::a_stateless_only_server_connects_and_registers_its_tools`
+  （auto 与显式 `protocol: "2026-07-28"` 两路；回退一行即复现上述错误，
+  修后 1/1 PASS）。真实二进制 A/B：不退出型、拒绝后退出重启型、显式
+  `protocol: "2026-07-28"` 三组夹具，pi 与修后 pir 全部
+  `connected, 1 tool`。**残留依赖限制**：rmcp 3.5.1 的 `DiscoverResult`
+  要求 `resultType`/`ttlMs`/`cacheScope`，上游 pi 只要求
+  `supportedVersions`+`capabilities`；省略基础字段的 server 仍会失败，
+  记 PIR-BIN-146。
 - **RPC 命令的 `type` 非字符串时诊断为空（PIR-BIN-131，已修）**：
   `dispatch` 用 `and_then(Value::as_str).unwrap_or("")` 同时服务于“匹配”和
   “回显”，于是 `{"type":123}` / `{"type":null}` / 无 `type` 三种输入全部变成
