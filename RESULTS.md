@@ -779,8 +779,36 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   并说 `server/discover`），但**实际运行的 bundle** 里 grep 不到
   `server/discover` 也没有 `-32020`（`dist/bundle/chunks/`，Oct 29 构建），
   只有 `LATEST_PROTOCOL_VERSION`/`2025-11-25`。所以可执行参照本身没有这条
-  回退，pir 的 stdio 单次尝试与它表现一致。PIR-BIN-129 候选据此关闭为
-  “对等”，不单方面给 pir 加回退（会在上游有该能力时再对齐）。
+  回退，pir 的 stdio 单次尝试与它表现一致。这条候选据此关闭为“对等”，
+  不单方面给 pir 加回退（会在上游有该能力时再对齐）。
+
+  更精确的一次实测（拒绝后**进程退出**的 rmcp 风格 mock）：pir 的 stdio
+  重启**确实发生**（`manager.rs:2345-2370` 的 restart slot，日志记
+  “initialize was rejected; retrying with the stateless revision”），随后发出
+  `server/discover`，但 linked rmcp 把 discover 的回答按 `initialize` 结果校验，
+  报 `expect initialized result, but received: …InitializeResult`。所以功能代码
+  在、`rmcp` 的 stdio Discover 生命周期不完整。pi 在该夹具上连重启都没有
+  （帧只有 `initialize` + `-32020`）。已把这条限制写进 `docs/mcp.md` 的
+  Protocol revision 段（含 `initialize` 恒发 `2025-11-25` 的理由）。
+- **RPC 命令的 `type` 非字符串时诊断为空（PIR-BIN-131，已修）**：
+  `dispatch` 用 `and_then(Value::as_str).unwrap_or("")` 同时服务于“匹配”和
+  “回显”，于是 `{"type":123}` / `{"type":null}` / 无 `type` 三种输入全部变成
+  `command: ""` + `Unknown command: `（冒号后什么都没有）。上游按原值回显
+  （`rpc-mode.ts:722-724`）：数字 → `command: 123` / `Unknown command: 123`，
+  `null` → `command: null`，缺字段 → 不出 `command` 键 + `Unknown command:
+  undefined`。修法：`dispatch` 同时保留原始 `type` 值，未知命令分支从它直接
+  作答（`response_value_with` 接受 `Option<Value>`，`None` 时不发该字段）。
+  实测四种畸形输入修后与上游**逐字节一致**；负向对照恢复旧回显即复现
+  `{"command":"","error":"Unknown command: "}`。`rpc_commands` 套件 22/22。
+- **`jobs list` / `jobs status` 对 env-transport job 显示空命令
+  （PIR-BIN-130，已修）**：Git Bash（`commandTransport == "env"`）下
+  `jobs start` 故意把命令放进 `PI_BASH_COMMAND`、`spec.command` 留空以免
+  Win32 命令行溢出；但两处文本视图直接打印 `spec.command`，于是
+  `jobs list` 的尾列空白、`jobs status` 打 `command:` 空值（`--json` 一直
+  正确，命令在 `spec.env` 里）。修法：`JobSpec::display_command()` 复用
+  spawn 校验的同一判据（`command` 非空则用它，否则取非空的
+  `PI_BASH_COMMAND`），两处文本视图改调它。实测 `jobs list` 从空白变为
+  `sh -c 'echo fixed-output'`；`p0_jobs` 套件 16/16。
 
 ## 本轮已核实为“记录不改”的项
 

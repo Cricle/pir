@@ -32,6 +32,14 @@ Each server entry may pin `protocol` (upstream v1.8.0 `McpProtocolMode`):
   revision"; any other correlated rejection takes the same path). A rejection, not a timeout: a server that
   ignores `initialize` keeps the handshake revision, and a second rejection ends the attempt. A stdio server
   that exits after rejecting is started once more with `2026-07-28`, since rmcp servers of that revision do exit.
+
+  The `initialize` request itself always asks for `2025-11-25` (upstream `LATEST_PROTOCOL_VERSION`), never for
+  the stateless revision: `2026-07-28` has no `initialize` handshake, so asking for it would leave a server that
+  honours the request answering with a version this client rejects. Known limit of the fallback: the linked
+  `rmcp` does not complete a stateless `server/discover` over stdio (it validates the answer as an `initialize`
+  result: `expect initialized result, but received: …InitializeResult`), so a stateless-only stdio server still
+  fails after the restart. The shipped upstream bundle has no stateless fallback at all, so this is not a
+  regression against it.
 - `"2026-07-28"` — speaks only the stateless revision: every request carries the protocol version and client
   info/capabilities in `_meta`, with no `initialize` and no session. Use it for a server that has no handshake.
 
