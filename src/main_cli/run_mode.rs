@@ -708,7 +708,14 @@ pub(super) async fn run() -> Result<()> {
     // the combination before any host starts and name both ways to make the
     // gate available. `pir task` is exempt: its checks travel through the
     // durable `CheckSpec`, not this floor (see `task_owns_checks` above).
-    if host_loads_extensions && !task_owns_checks && !cli.check.is_empty() {
+    // Metadata commands (`--list-models` / `--help-extensions`) never run a
+    // prompt or claim work is verified, so a stray `--check` there is not a
+    // gate that could be lost; they keep their output path.
+    if host_loads_extensions
+        && !task_owns_checks
+        && !cli.is_metadata_command()
+        && !cli.check.is_empty()
+    {
         let has_mode_builtin = extension_paths
             .iter()
             .any(|path| pir::plugins::builtin_name(&path.to_string_lossy()) == Some("mode"));

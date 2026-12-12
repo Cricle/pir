@@ -873,3 +873,43 @@ fn print_accepts_repeated_checks_and_keeps_the_gate() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PIR-BIN-122 scoping: metadata commands (`--list-models`,
+/// `--help-extensions`) never run a prompt and never claim work is verified,
+/// so a stray `--check` there must not turn a metadata query into an error —
+/// even under `--no-extensions` (which does drop the mode builtin).
+#[test]
+fn metadata_commands_ignore_a_stray_check_flag() {
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("metadata-check");
+    write_agent(&dir, port);
+    for args in [
+        vec![
+            "print",
+            "--help-extensions",
+            "--check",
+            "true",
+            "--no-extensions",
+        ],
+        vec![
+            "print",
+            "--list-models",
+            "--check",
+            "true",
+            "--no-extensions",
+        ],
+    ] {
+        let output = run_pir(&dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "metadata command {args:?} must keep its output path: stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("--check requires"),
+            "a metadata command must not be refused for an unused --check: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
