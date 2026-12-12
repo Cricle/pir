@@ -1310,3 +1310,7 @@ Harnesses 4/5/6 fully green; all targeted suites green. Remaining failures are t
 ## PIR-BIN-156 — session picker filter + undo history browsing (fixed)
 
 Changed non-empty search queries now highlight the top match; undo exits history browsing so a stale draft cannot be restored. Jump-to-char audit candidate was verified as a false positive. Both regression tests 1/1 PASS. Commit `f4f1992`.
+
+## PIR-BIN-157 — session rename input navigation (recorded)
+
+Inline rename currently handles only chars and Backspace; Home/End/arrows/word-delete are dropped. Deferred because `state.rename` has no cursor state and correct parity requires changing that shape; ledger `.play/issues/PIR-BIN-157.md` has the fix sketch.
