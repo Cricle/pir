@@ -3082,6 +3082,71 @@ fn models_json_api_keys(agent_dir: &Path) -> std::collections::BTreeMap<String, 
 }
 
 impl AgentSession {
+    /// Mirror of [`Self::request_api_key_for`] as a yes/no question:
+    /// "could this session actually send a request to `provider_id`?"
+    ///
+    /// Mirrors the sources [`Self::request_api_key_for`] resolves for a
+    /// request, so the "available models" list and the request path agree:
+    ///
+    /// 1. the explicit key the session was built with, but only for the
+    ///    provider it was resolved for ([`AgentSessionConfig::api_key`]);
+    /// 2. a key an extension registered for this provider
+    ///    (`pi.registerProvider({apiKey})`);
+    /// 3. the provider's `models.json` `apiKey`
+    ///    ([`Self::request_api_key_for`] resolves it through the same
+    ///    stamp-cached map; the cached read is what keeps this a cheap,
+    ///    synchronous check);
+    /// 4. a stored `auth.json` credential (api-key or OAuth) or a set
+    ///    api-key/bearer environment variable, decided by
+    ///    [`ProviderRegistry::check_auth_sync`] against this registry's own
+    ///    auth context (so a test's map context is honoured, not the process
+    ///    environment).
+    ///
+    /// Upstream's `ModelRuntime.getAvailableSnapshot()` filters to
+    /// `configuredProviders`; without it every built-in catalog row is
+    /// reported as available even when its provider cannot be used.
+    ///
+    /// A provider with NO declared credential source is treated as configured:
+    /// keyless local endpoints (a `models.json` provider with a bare
+    /// `baseUrl`) are deliberately usable, and upstream's "every provider has
+    /// auth semantics" rule means an empty `api_key_auth` here is a build with
+    /// no env-var knowledge, not a permanent lockout.
+    pub(super) fn provider_is_configured(&self, provider_id: &str) -> bool {
+        if let Some(api_key) = &self.api_key {
+            if api_key.provider == provider_id {
+                return true;
+            }
+        }
+        if self
+            .extension_api_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(provider_id)
+        {
+            return true;
+        }
+        if models_json_api_keys(&self.agent_dir).contains_key(provider_id) {
+            return true;
+        }
+        // The provider's own declared source plus any stored `auth.json`
+        // credential. `check_auth_sync` is an exact mirror of `check_auth`,
+        // so its `Some(false)` also covers a provider that declares NO
+        // credential source at all; those are the keyless local endpoints
+        // (a `models.json` provider with a bare `baseUrl`) that upstream
+        // deliberately keeps usable, so an empty declaration means
+        // "configured". An unknown provider (a virtual model whose physical id
+        // has no box) stays visible too: dropping the row would hide a model
+        // the session can still route.
+        match self.registry.check_auth_sync(provider_id) {
+            None => true,
+            Some(true) => true,
+            Some(false) => self
+                .registry
+                .provider_api_key_auth_is_empty(provider_id)
+                .unwrap_or(true),
+        }
+    }
+
     /// The API key to send with a request that runs under `model`.
     ///
     /// Provider-scoped by construction, in precedence order:

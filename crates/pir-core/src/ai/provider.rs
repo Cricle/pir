@@ -643,7 +643,7 @@ impl ProviderRegistry {
     /// session (SNAP8 P2-1). Entries that belong to no session (static,
     /// registry-wide dynamic, or programmatic plugin registrations) keep their
     /// usual visibility.
-    fn provider_box(&self, id: &str) -> Option<ProviderBox> {
+    pub(crate) fn provider_box(&self, id: &str) -> Option<ProviderBox> {
         self.provider_box_for(None, id)
     }
 
@@ -2087,6 +2087,43 @@ impl ProviderRegistry {
         let credential = self.stored_credential(provider_id)?;
         self.check_provider_auth(provider.as_ref(), credential.as_ref())
             .await
+    }
+
+    /// The synchronous form of [`Self::check_auth`] for list-building callers
+    /// (PIR-BIN-140: `get_available_models` and the model selectors).
+    ///
+    /// Uses the same provider and credential resolution as `check_auth` but
+    /// answers from what can be decided without awaiting: a stored
+    /// `auth.json` credential, or a resolved api-key/bearer environment
+    /// variable. `None` means the registry does not know the provider; an
+    /// unreadable credential store reports `Some(true)`, because hiding a
+    /// provider on a transient read error would be worse than listing it (the
+    /// request path reports the real error).
+    pub fn check_auth_sync(&self, provider_id: &str) -> Option<bool> {
+        let provider = self.provider_box(provider_id)?;
+        let credential = match self.stored_credential(provider_id) {
+            Ok(credential) => credential,
+            Err(_) => return Some(true),
+        };
+        if credential.is_some() {
+            // Stored api-key or OAuth: configured, with the request path
+            // responsible for any refresh.
+            return Some(true);
+        }
+        let ctx = self.auth_context.as_ref();
+        Some(provider.api_key_auth().iter().any(|auth| {
+            auth.resolve(ctx, None)
+                .map(|resolved| resolved.is_some())
+                .unwrap_or(true)
+        }))
+    }
+
+    /// Whether a provider declares NO api-key credential source (PIR-BIN-140:
+    /// the list-filter caller treats such a provider as usable, because
+    /// keyless local endpoints have no credential to configure). `None` for
+    /// an unknown provider.
+    pub fn provider_api_key_auth_is_empty(&self, provider_id: &str) -> Option<bool> {
+        Some(self.provider_box(provider_id)?.api_key_auth().is_empty())
     }
 
     /// Chat models whose providers have complete auth configuration (upstream
