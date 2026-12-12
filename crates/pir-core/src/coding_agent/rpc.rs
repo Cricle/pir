@@ -140,6 +140,11 @@ const SHUTDOWN_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// its notification in the same event dispatch where the run's claims clear,
 /// so the wait is normally sub-tick; the cap only guards a wedged run.
 const SHUTDOWN_IDLE_WAIT_MS: u32 = 5_000;
+/// How long the exit path waits for a healthy writer flush (PIR-BIN-150). A
+/// writer blocked on `write_all` (a client that never drains stdout) is killed
+/// with the process anyway, so only a short grace is useful; the old 5 s wait
+/// ran full on every post-prompt exit.
+const WRITER_DRAIN_FLUSH: Duration = Duration::from_millis(200);
 
 /// The next extension-UI poll interval: `found` (the last poll drained at
 /// least one notification) resets to the 50 ms base; an empty poll doubles the
@@ -3398,16 +3403,39 @@ impl RpcServer {
         }
         ui_poller.abort();
         shutdown_watcher.abort();
+        // Writer drain (PIR-BIN-150): the old code waited up to 5 s for the
+        // writer channel's senders to drop naturally. A prompt run's `Out`
+        // clone (its `task_out`, held on a dedicated run thread) routinely
+        // outlives the teardown, so that grace window ran FULL on every
+        // post-prompt exit — measured 5.00 s of pure idle wait, while
+        // `session.shutdown()` itself took 256 µs. A client closing stdin
+        // after one prompt waited 6 s for EOF (pi: 0 s).
+        //
+        // Instead, queue a Barrier on the SAME channel the writer drains:
+        // when it is answered, every response/event queued before teardown
+        // has been written. Then stop the writer explicitly. This keeps the
+        // flush guarantee (no normal line is lost) without waiting for a
+        // sender that is only still alive because its thread is winding down.
+        // The barrier answer is bounded so a stalled client cannot wedge the
+        // exit; on timeout we stop the writer as the old 5 s path did.
+        let (barrier_done, barrier_wait) = tokio::sync::oneshot::channel();
+        let barrier_queued = match tokio::time::timeout(
+            WRITER_DRAIN_FLUSH,
+            out.send_wire(OutWire::Barrier(barrier_done)),
+        )
+        .await
+        {
+            Ok(Ok(())) => true,
+            _ => false,
+        };
+        if barrier_queued {
+            let _ = tokio::time::timeout(WRITER_DRAIN_FLUSH, barrier_wait).await;
+        }
         drop(out);
         let _ = ui_poller.await;
         let _ = shutdown_watcher.await;
-        // Bounded writer drain: queued responses/events get their chance to
-        // flush, but a sender that outlived the teardown (a leaked `Arc`
-        // clone held by a task or a session handler) can no longer hang the
-        // exit. The grace window is far longer than a healthy drain; after it
-        // the writer is explicitly stopped so its output handle is released
-        // even when a leaked sender keeps the channel open.
-        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut writer).await {
+        let _ = writer_stop_tx.send(true);
+        match tokio::time::timeout(WRITER_DRAIN_FLUSH, &mut writer).await {
             // A dead output writer is an ERROR for the host, broken pipe
             // included: upstream's `runRpcMode` rejects when its stdout
             // stream fails, and answering `Ok` would hide a run (or a
@@ -3419,9 +3447,7 @@ impl RpcServer {
                 "rpc writer thread exited without reporting its result"
             )),
             Err(_elapsed) => {
-                eprintln!("pir rpc: output writer still open after stdin closed; ending session");
-                let _ = writer_stop_tx.send(true);
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
+                eprintln!("pir rpc: writer did not stop within the drain window; ending session");
                 Ok(())
             }
         }
