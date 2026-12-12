@@ -1737,3 +1737,48 @@ fn openai_provider_chunked_truncated_stream_still_errors() {
         error.error_message
     );
 }
+
+/// The shared framer must search each byte of an incomplete line once, not
+/// rescan the whole retained prefix on every chunk. Pre-fix, 1 MiB in 16
+/// 64 KiB chunks cost ~9 MiB of byte comparisons.
+#[test]
+fn shared_sse_framer_scans_a_partial_line_linearly() {
+    use pir::ai::api::{sse_feed_lines, SseLineBuffer};
+
+    let mut buffer = SseLineBuffer::default();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..16 {
+        sse_feed_lines(&chunk, &mut buffer, |_| Ok(())).expect("partial line accepted");
+    }
+    assert_eq!(buffer.len(), MAX_SSE_LINE_BYTES);
+    assert_eq!(
+        buffer.scanned_bytes(),
+        MAX_SSE_LINE_BYTES as u64,
+        "each buffered byte was searched once"
+    );
+}
+
+/// Completing many lines must also be linear: the search cursor advances
+/// past drained prefixes instead of restarting at byte zero.
+#[test]
+fn shared_sse_framer_scans_many_lines_linearly() {
+    use pir::ai::api::{sse_feed_lines, SseLineBuffer};
+
+    let mut buffer = SseLineBuffer::default();
+    let chunk = "line\n".repeat(1024);
+    let mut lines = 0;
+    for _ in 0..16 {
+        sse_feed_lines(chunk.as_bytes(), &mut buffer, |_| {
+            lines += 1;
+            Ok(())
+        })
+        .expect("complete lines accepted");
+    }
+    assert_eq!(lines, 16 * 1024);
+    assert_eq!(
+        buffer.scanned_bytes(),
+        (chunk.len() * 16) as u64,
+        "one search per byte, including the newlines"
+    );
+    assert!(buffer.is_empty());
+}
