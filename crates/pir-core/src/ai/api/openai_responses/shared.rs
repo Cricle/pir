@@ -1403,7 +1403,7 @@ enum SlotKind {
 /// ([`parse_responses_sse`]) and the streaming path drive the same state
 /// machine. Public for tests/.
 pub struct ResponsesSseParser {
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
     /// (`Arc::make_mut(&mut self.message)`) so partial snapshots are O(1)
@@ -1436,7 +1436,7 @@ pub struct ResponsesSseParser {
 impl ResponsesSseParser {
     pub fn new(model: &Model) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(base_message(model)),
             slots: HashMap::new(),

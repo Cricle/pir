@@ -162,16 +162,54 @@ pub fn provider_env_value(name: &str, env: Option<&ProviderEnv>) -> Option<Strin
 /// never allocates a decoded copy.
 pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
+/// Accumulation buffer for [`sse_feed_lines`] with the newline search cursor
+/// kept beside the bytes.
+///
+/// A provider stream can deliver one logical line across many body chunks.
+/// Searching the whole retained prefix on every chunk made an unterminated
+/// line quadratic in its own length (the cap below bounds the damage, but a
+/// 1 MiB line split into 64 KiB chunks still rescans ~9 MiB). `scanned` is the
+/// first byte that has not yet been searched for `\n`, so each byte is
+/// examined at most once across all `feed` calls. `scanned_bytes` counts the
+/// bytes handed to the search, giving the regression tests a deterministic
+/// linearity oracle instead of a wall-clock assertion.
+#[derive(Default)]
+pub struct SseLineBuffer {
+    bytes: Vec<u8>,
+    scanned: usize,
+    scanned_bytes: u64,
+}
+
+impl SseLineBuffer {
+    /// Bytes searched for line breaks since construction (test seam).
+    pub fn scanned_bytes(&self) -> u64 {
+        self.scanned_bytes
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.scanned = 0;
+    }
+}
+
+impl std::ops::Deref for SseLineBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Feed one raw SSE body chunk through the shared framing: complete lines
 /// (newline and trailing CR stripped) are handed to `on_line` in order, and a
 /// trailing partial line — including multi-byte UTF-8 split across chunks —
 /// is buffered in `buffer` until the next call.
 pub fn sse_feed_lines(
     chunk: &[u8],
-    buffer: &mut Vec<u8>,
+    buffer: &mut SseLineBuffer,
     mut on_line: impl FnMut(&str) -> AiResult<()>,
 ) -> AiResult<()> {
-    buffer.extend_from_slice(chunk);
+    buffer.bytes.extend_from_slice(chunk);
     // INVARIANT (in-place line decode): each complete line is decoded straight
     // out of the accumulation buffer and the consumed prefix is drained ONCE
     // after the loop (or when a line fails), so a body chunk costs zero
@@ -189,8 +227,21 @@ pub fn sse_feed_lines(
     // the same discipline for any future callback.
     let mut consumed = 0usize;
     let mut outcome = Ok(());
-    while let Some(relative) = buffer[consumed..].iter().position(|&byte| byte == b'\n') {
-        let end = consumed + relative;
+    loop {
+        let search_from = consumed.max(buffer.scanned);
+        let Some(relative) = buffer.bytes[search_from..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        else {
+            // No newline in the newly arrived bytes: everything is a partial
+            // line, so remember that this prefix was already searched.
+            buffer.scanned = buffer.bytes.len();
+            buffer.scanned_bytes += (buffer.bytes.len() - search_from) as u64;
+            break;
+        };
+        let end = search_from + relative;
+        buffer.scanned_bytes += (end + 1 - search_from) as u64;
+        buffer.scanned = buffer.scanned.max(end + 1);
         // Cap BEFORE the UTF-8 decode: a hostile/broken provider that sends
         // one enormous complete line must not make the parser allocate a
         // decoded `String` proportional to it. The newline-terminated line is
@@ -203,7 +254,7 @@ pub fn sse_feed_lines(
             )));
             break;
         }
-        let line = String::from_utf8_lossy(&buffer[consumed..end]);
+        let line = String::from_utf8_lossy(&buffer.bytes[consumed..end]);
         if let Err(error) = on_line(line.trim_end_matches('\r')) {
             consumed = end + 1;
             outcome = Err(error);
@@ -211,9 +262,10 @@ pub fn sse_feed_lines(
         }
         consumed = end + 1;
     }
-    buffer.drain(..consumed);
-    if outcome.is_ok() && buffer.len() > MAX_SSE_LINE_BYTES {
-        let buffered = buffer.len();
+    buffer.bytes.drain(..consumed);
+    buffer.scanned = buffer.scanned.saturating_sub(consumed);
+    if outcome.is_ok() && buffer.bytes.len() > MAX_SSE_LINE_BYTES {
+        let buffered = buffer.bytes.len();
         // Drop the oversized partial line: the stream is unusable, and the
         // caller may keep the parser around while reporting the error.
         buffer.clear();
@@ -994,4 +1046,50 @@ pub fn thinking_budget_for_level(level: ThinkingLevel, budgets: Option<&Thinking
         ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => budgets.high,
     });
     overridden.unwrap_or_else(|| default_thinking_budget(level))
+}
+
+#[cfg(test)]
+mod sse_buffer_tests {
+    use super::*;
+
+    /// A large line split into 64 KiB chunks must scan each byte at most once.
+    /// The pre-fix framer rescanned the whole retained prefix on each chunk,
+    /// so feeding 1 MiB cost ~9 MiB of byte comparisons.
+    #[test]
+    fn sse_feed_lines_scans_a_partial_line_linearly() {
+        let mut buffer = SseLineBuffer::default();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..16 {
+            sse_feed_lines(&chunk, &mut buffer, |_| Ok(())).expect("partial line accepted");
+        }
+        assert_eq!(buffer.bytes.len(), MAX_SSE_LINE_BYTES);
+        assert_eq!(
+            buffer.scanned_bytes(),
+            MAX_SSE_LINE_BYTES as u64,
+            "each buffered byte was searched once"
+        );
+    }
+
+    /// Consuming many lines must not rescan earlier bytes either: the search
+    /// cursor moves with the drained prefix.
+    #[test]
+    fn sse_feed_lines_scans_many_lines_linearly() {
+        let mut buffer = SseLineBuffer::default();
+        let chunk = "line\n".repeat(1024);
+        let mut lines = 0;
+        for _ in 0..16 {
+            sse_feed_lines(chunk.as_bytes(), &mut buffer, |_| {
+                lines += 1;
+                Ok(())
+            })
+            .expect("complete lines accepted");
+        }
+        assert_eq!(lines, 16 * 1024);
+        assert_eq!(
+            buffer.scanned_bytes(),
+            (chunk.len() * 16) as u64,
+            "one search per byte, including the newlines"
+        );
+        assert!(buffer.bytes.is_empty());
+    }
 }

@@ -579,6 +579,51 @@ fn unknown_event_types_are_ignored_instead_of_failing_the_stream() {
     assert_eq!(text_of(&message), "kept");
 }
 
+/// A long unterminated block fed in fixed chunks must be searched once per
+/// byte, not once per accumulated prefix. Pre-fix, every 64 KiB chunk copied
+/// and reverse-scanned the whole retained block (the same quadratic shape as
+/// the shared SSE framer, with a larger constant factor).
+#[test]
+fn pi_messages_block_buffer_scans_linearly() {
+    let model = sample_model();
+    let mut parser = PiMessagesParser::new(&model);
+    let mut out = Vec::new();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..16 {
+        parser
+            .feed(&chunk, &mut out)
+            .expect("a partial block is buffered");
+    }
+    assert!(
+        parser.scanned_bytes() <= (chunk.len() + 1) as u64 * 16,
+        "one separator search per byte (plus a 1-byte boundary overlap): {}",
+        parser.scanned_bytes()
+    );
+}
+
+/// Complete blocks separated across chunk boundaries are still dispatched.
+#[test]
+fn pi_messages_block_split_across_chunks_still_parses() {
+    let model = sample_model();
+    let mut parser = PiMessagesParser::new(&model);
+    let body = format!(
+        "{}{}",
+        sse(json!({"type": "text_start", "contentIndex": 0})),
+        sse(json!({"type": "text_delta", "contentIndex": 0, "delta": "hi"}))
+    )
+    .into_bytes();
+    let mut out = Vec::new();
+    for chunk in body.chunks(3) {
+        parser
+            .feed(chunk, &mut out)
+            .expect("split SSE block parses");
+    }
+    assert!(out.iter().any(|event| matches!(
+        event,
+        AssistantMessageEvent::TextDelta { delta, .. } if delta == "hi"
+    )));
+}
+
 /// A KNOWN event type with a malformed payload still fails: that is a broken
 /// gateway, not additive growth.
 #[test]

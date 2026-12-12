@@ -404,7 +404,7 @@ struct ProxyDecoder {
     /// `true` once a terminal `done`/`error` was applied.
     terminated: bool,
     /// Trailing bytes of an SSE line not yet newline-terminated.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
 }
 
 impl ProxyDecoder {
@@ -415,7 +415,7 @@ impl ProxyDecoder {
             tool_json: BTreeMap::new(),
             tool_mirror: BTreeMap::new(),
             terminated: false,
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
         }
     }
 

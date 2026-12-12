@@ -1681,7 +1681,13 @@ pub struct TextLineReader {
 pub struct TextLineBuffer {
     text: String,
     cursor: usize,
+    /// First byte of the current unterminated line not yet searched for
+    /// `\n`. Without it a reader receiving one huge line rescans the whole
+    /// retained prefix on every 64 KiB chunk.
+    scanned: usize,
     compacted_bytes: usize,
+    /// Bytes handed to the newline search (linear-cost regression seam).
+    scanned_bytes: u64,
 }
 
 /// Compact the consumed prefix once it reaches this size (and at least half
@@ -1693,18 +1699,34 @@ impl TextLineBuffer {
         TextLineBuffer::default()
     }
 
-    /// Append one decoded chunk.
+    /// Append one decoded chunk. Bytes added here have not yet been searched
+    /// for a line break, so `scanned` stays where it was.
     pub fn push_str(&mut self, chunk: &str) {
         self.text.push_str(chunk);
     }
 
+    /// How much of the current line has already been searched for a newline.
+    /// The `read_line` loop calls this whenever a chunk produced no complete
+    /// line; the test seam calls it directly for the pure buffer.
+    pub fn mark_scanned(&mut self) {
+        let from = self.cursor.max(self.scanned);
+        let to = self.text.len();
+        self.scanned_bytes += to.saturating_sub(from) as u64;
+        self.scanned = to;
+    }
+
     /// The next newline-terminated line (newline excluded), or `None` when the
-    /// buffer holds no complete line yet.
+    /// buffer holds no complete line yet. Searching starts at `scanned`, so a
+    /// line that spans many chunks is examined once per byte, not once per
+    /// accumulated prefix.
     pub fn next_line(&mut self) -> Option<String> {
-        let relative = self.text[self.cursor..].find('\n')?;
-        let newline = self.cursor + relative;
+        let search_from = self.cursor.max(self.scanned);
+        let relative = self.text[search_from..].find('\n')?;
+        let newline = search_from + relative;
+        self.scanned_bytes += (newline + 1 - search_from) as u64;
         let line = self.text[self.cursor..newline].to_string();
         self.cursor = newline + 1;
+        self.scanned = self.cursor;
         self.compact();
         Some(line)
     }
@@ -1717,6 +1739,7 @@ impl TextLineBuffer {
         let rest = self.text[self.cursor..].to_string();
         self.text.clear();
         self.cursor = 0;
+        self.scanned = 0;
         Some(rest)
     }
 
@@ -1725,10 +1748,17 @@ impl TextLineBuffer {
         self.compacted_bytes
     }
 
+    /// Bytes searched for newlines so far (the quadratic-rescan regression
+    /// seam, analogous to `compacted_bytes`).
+    pub fn scanned_bytes(&self) -> u64 {
+        self.scanned_bytes
+    }
+
     fn compact(&mut self) {
         if self.cursor >= LINE_BUFFER_COMPACT_THRESHOLD && self.cursor * 2 >= self.text.len() {
             self.compacted_bytes += self.text.len() - self.cursor;
             self.text.drain(..self.cursor);
+            self.scanned = self.scanned.saturating_sub(self.cursor);
             self.cursor = 0;
         }
     }
@@ -1773,6 +1803,9 @@ impl TextLineReader {
                     terminated: true,
                 }));
             }
+            // The chunk we just tried had no newline. Remember the searched
+            // prefix so the next 64 KiB read is not rescanned from byte zero.
+            self.buffered.mark_scanned();
             if self.ended {
                 let Some(text) = self.buffered.take_rest() else {
                     return Ok(None);

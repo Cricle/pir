@@ -43,7 +43,7 @@ pub fn parse_openai_sse(body: &[u8], model: &Model) -> Result<Vec<AssistantMessa
 /// and emits the block end / done events. Public for tests/.
 pub struct OpenAiSseParser {
     /// Body bytes received but not yet forming a complete line.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     /// `data:` field lines accumulated for the current event block.
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
@@ -140,7 +140,7 @@ impl OpenAiSseParser {
     pub fn new(model: &Model) -> Self {
         let compat = super::compat_detect::resolve_compat(model);
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(base_message(model)),
             model_provider: model.provider.clone(),

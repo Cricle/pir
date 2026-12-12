@@ -38,7 +38,7 @@ pub fn parse_google_sse(body: &[u8], model: &Model) -> Result<Vec<AssistantMessa
 /// event block and emits the block end / done events. Public for tests/.
 pub struct GoogleSseParser {
     /// Body bytes received but not yet forming a complete line.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     /// `data:` field lines accumulated for the current event block.
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
@@ -78,7 +78,7 @@ struct CurrentBlock {
 impl GoogleSseParser {
     pub fn new(model: &Model) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(base_message(model)),
             current: None,

@@ -670,7 +670,7 @@ async fn mistral_stream(
 /// ([`parse_mistral_sse`]) and the streaming path drive the same state
 /// machine. Public for tests/.
 struct MistralSseParser {
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
     /// (`Arc::make_mut(&mut self.message)`) so partial snapshots are O(1)
@@ -708,7 +708,7 @@ struct CurrentBlock {
 impl MistralSseParser {
     pub fn new(model: &Model) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(crate::ai::api::base_message(model)),
             current: None,
