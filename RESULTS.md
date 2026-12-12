@@ -809,8 +809,194 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   spawn 校验的同一判据（`command` 非空则用它，否则取非空的
   `PI_BASH_COMMAND`），两处文本视图改调它。实测 `jobs list` 从空白变为
   `sh -c 'echo fixed-output'`；`p0_jobs` 套件 16/16。
+- **`jobs clean --older-than-days` 溢出（PIR-BIN-132，已修）**：年龄是
+  clap 的裸 `u64`，`days * 86_400` 未检查。debug 直接 panic（rc 101）；
+  release 回绕 mod 2^64，`2^63 * 86_400 ≡ 0`，于是
+  `--older-than-days 9223372036854775808` 变成 `Duration::ZERO`，把所有
+  terminal job 全删（`age_ms < 0` 永真）。修法：`checked_mul(86_400)`，
+  溢出报 `Error: --older-than-days … is too large`（rc 1）。实测修前
+  rc 101 panic / 修后 rc 1 且目录不动；回归
+  `clean_rejects_an_older_than_span_that_does_not_fit_a_duration`（`p0_jobs`）。
+- **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
+  `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
+  `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
+  id 报日志缺失。reap 是最后一次收集机会，误报成功即静默丢输出。修法：
+  `ok_or_else(|| "job {id} has no readable output.log to reap")`，记录不再
+  被标记。实测修前 rc 0 空输出 / 修后 rc 1 且 `reapedAt` 保持 `None`；
+  回归 `reap_refuses_a_job_whose_output_log_is_gone`（`p0_jobs`）。
+- **`exposure: "codemode-deferred"` 被 loader 拒绝（PIR-BIN-134，已修）**：
+  `pir mcp add --exposure codemode-deferred` 会归一化，schema 也列了它，
+  但 `McpExposure` 的 serde 没有别名，手写配置因此被丢弃（上游
+  `MCP_EXPOSURE_ALIASES`，`mcp-servers.ts:65` 视其为 `codemode` 别名）。
+  修法：`#[serde(alias = "codemode-deferred")]`（`toolExposure` 走同一枚举，
+  自动生效）。实测修前 server 消失 / 修后 `connected, 2 tools`；回归
+  `the_codemode_deferred_exposure_alias_loads_as_codemode`
+  （`mcp_config_shape`）。
+- **`timeout: 0` 被接受并以 `timed out after 0ms` 失败（PIR-BIN-135，
+  已修）**：`timeout` 在共享 base 上，`validate_server` 从不检查；上游
+  schema 是 `exclusiveMinimum: 0`。结果是一次配置错字表现为“服务器连上但
+  每个请求超时”。修法：校验前移到 transport 分支之前，返回
+  `server "<name>": timeout must be a positive number of seconds`。实测
+  修前 `failed` + 0ms 超时 / 修后 `config error: …`；回归
+  `a_zero_timeout_is_reported_instead_of_timing_out_every_request`
+  （`mcp_config_shape`）。
+- **RPC steer/follow_up 丢图片并回 `handled`（PIR-BIN-136，已修）**：
+  `handle_steer`/`handle_follow_up` 只读 `message_text`，图片从未被读；答复
+  取 `is_busy()`，空闲会话因此回 `handled`。同一条流式 `prompt` 的两个
+  `streamingBehavior` 分支（streaming 与 manual compaction）同样把
+  `PromptRun::WithImages` 丢掉。上游
+  （`rpc-mode.ts:437-445` → `agent-session.ts:2388-2415,2453-2478`）把
+  images 拼进 `{role:"user", content:[text, ...images]}`，且 `_queueUserInput`
+  只在该路径返回 `queued`（`handled` 仅留给 input handler 消费）。修法：
+  `agent_session::user_message` 提升为 `pub(crate)`；两处 RPC 处理在有图片时
+  走 `steer_message`/`follow_up_message` 并恒答 `queued`；两个 prompt 分支
+  按 `PromptRun` 分支投递。实测修后 pi `queued`+image / pir
+  `queued`+`['text','image']`；回归
+  `rpc_steer_and_follow_up_images_ride_the_queued_user_message` +
+  既有断言改为 `queued`（`rpc_commands`）。**补记**：同一条契约还有第二处
+  断言在 `tests/suites/agent_session.rs` 的
+  `rpc_prompt_steer_and_follow_up_report_dispositions`（空闲 steer/follow_up
+  期望 `handled`），首轮只改了 `rpc_commands.rs`，`zz_merged_7` 的 105 条
+  会话测试因此打红一条；已改成 `queued` 并注明 `agent-session.ts:2411`，
+  重跑 `zz_merged_7 -E 'test(/agent_session|model_registry|available_models|cycle_model/)'`
+  **105/105 PASS**。
+- **`pir mcp check` 永不非零退出（同批修，无单独编号）**：`check` 的 doc
+  comment 与 `docs/mcp.md` 都承诺“连接失败或配置无效时非零”，但
+  `run_mcp_check` 返回 `crate::Result<()>`，`McpCommand::Check` 恒 `Ok(0)`；
+  `list` 早在 PIR-BIN-090 就修成 0/1。于是 `pir mcp check && …` 会在唯一
+  server `failed` 时继续跑。修法：`run_mcp_check` 返回 `Result<bool>`
+  （任一 `failed` 即 `false`，`disabled` 不算失败），`Check` 分支映射 0/1；
+  `docs/mcp.md` 与 `docs/zh/mcp.md` 的 CLI 段改成“list 与 check 都非零”。
+- **`mcp initialize` 被拒时的错误是一坨 rmcp Debug（诊断改进，无单独
+  编号）**：`map_initialize_error` 的 `other =>` 分支用 `{0:?}` 打印整个
+  `ClientInitializeError`，实测 500+ 字节的内部类型转储。现在为
+  `ExpectedInitResult(InitializeResult)` 给一句人话（点名服务器选的
+  `protocolVersion`，并提示该服务器需要 `"protocol": "2026-07-28"`），另两种
+  “回答形状不对”各一句短句，其余仍回落 `{0:?}`。
+- **扩展接管的 `bash` 丢掉 `exitCode`/`fullOutputPath`（PIR-BIN-137，已实测
+  确认，修复待编译）**：`user_bash` 处理器返回上游的
+  `{result: BashResult}`（`bash-executor.ts:26-42`）后，pir 把它压成
+  `{output, isError}`，并从 BashResult 里**不存在的** `isError` 键推导向
+  `exit_code = 0/1`。同一扩展文件、顺序 RPC（`.play/evidence/ab-round3/`）：
+  pi 的响应带 `exitCode: 42` + `fullOutputPath`，转录 `bashExecution` 是
+  `exitCode: 42`；pir 的响应只剩 `{output, isError: false, cancelled,
+  truncated}`，转录是 `exitCode: 0`。模型可见后果：pir 自己的
+  `bash_execution_to_text` 只在 `exitCode != 0` 时渲染
+  `Command exited with code N`，于是扩展判定失败的命令在模型眼里是成功的。
+  修复（已落）：`UserBashOutcome::Handled` 携带完整 `BashResult`
+  （`output/exitCode/cancelled/truncated/fullOutputPath/fullOutputError`，
+  去掉凭空的 `isError`）；`runtime_loader.rs` 按字段读取；两条记录路径
+  （`record_extension_bash_result*`）改为收 `&BashResult` 原样落盘；
+  RPC `bash` 与 TUI `!` 命令都直接序列化该结果（TUI 旧的
+  `[extension reported an error]` 后缀随之删除——非零 exitCode 由记录自行
+  渲染）。回归：`extensions_audit_fixes.rs` 断言 handler 的 `exitCode: 3`
+  与截断结果的 `fullOutputPath`，`js_extension_api.rs` 断言 `exitCode: 0`。
+  `cargo check -p pir-core -p pir-tui --all-targets` 干净。
+- **抛异常的扩展不告诉 RPC 客户端任何事（PIR-BIN-138，已实测确认，修复
+  待编译）**：上游给扩展 runtime 装了 `onError`
+  （`rpc-mode.ts:370-372`），处理器抛异常时输出
+  `{type:"extension_error", extensionPath, event, error}` 帧。pir 的
+  `crates/`/`src/`/`docs/` 里 grep 不到 `extension_error`，异常被压成
+  `!outcome.errors.is_empty()` → `UserBashOutcome::Aborted`，再答一句固定的
+  `bash command aborted by an extension handler`。实测（同一个抛异常扩展）：
+  pi 先发带真实异常文本的 `extension_error` 帧、bash 的 `error` 也是异常
+  原文；pir 无帧、无原文，stdout/stderr 都没有。反射层其实已经产出了
+  `{extId, event, error}`（`prelude.js.txt:4133-4140`），只是在这个边界被
+  丢了。修复要点：把 dispatch 失败变成宿主可 drain 的通知，RPC 事件泵按
+  上游形状发帧；命令的拒绝保留，但错误文本用处理器的原话。
+- **`get_fork_messages` 在压缩后丢掉压缩前的 fork 点（PIR-BIN-139，已实测
+  确认，修复待编译）**：同一份含 `compaction`（`firstKeptEntryId: u2222222`）
+  的会话文件，两边 `get_entries` 完全一致（u1111111 / a1111111 / c1111111 /
+  u2222222 / a2222222），但 `get_fork_messages`：pi 返回
+  `[{u1111111, "OLD-TURN-BEFORE-COMPACTION"}, {u2222222,
+  "KEPT-TURN-AFTER-COMPACTION"}]`，pir 只返回后者。pir 的 handler 走
+  `build_context_entries_with_ids()`（**保留上下文**投影，压缩后前缀被摘要
+  替换），上游 `getUserMessagesForForking`（`agent-session.ts:4378-4397`）走
+  `sessionManager.getEntries()` 原始条目表。后果：压缩后无法再从任何早期
+  turn 分叉（条目还在文件里，`fork` 按 id 仍能用，是选择器少了它们）。修复
+  要点：改为遍历原始 entry 列表（与 `get_entries` 同序）。
+- **`get_available_models` 返回整份内置目录而不是本机可用的模型
+  （PIR-BIN-140，已修复）**：只配置了 `mock`（一个模型、
+  无其他凭证）的 agent dir，两边都跑 `get_available_models`：pi 回
+  **1 个模型 / 1 个 provider**，pir 回 **1675 个模型 / 43 个 provider**
+  （amazon-bedrock、anthropic、azure…）。上游的
+  `getAvailableSnapshot()` 按 `configuredProviders` 过滤
+  （`model-runtime.ts:339`），pir 的 `ProviderRegistry::get_models()` 把每个
+  已注册 provider 全拼起来。所有基于它的选择器/模型轮换/手机端模型页都会
+  列出跑不起来的东西。**相邻候选 `set_model` 的实测结果不同、不并入本条**：
+  两边都拒绝目录里不存在的 provider/id；目录内但无凭证的
+  `anthropic/claude-sonnet-4-5` pi 拒绝、pir 接受，随后 prompt 仍在 provider
+  边界干净地失败（未崩溃）——是否在 `set_model` 里加凭证校验是更大的改动，
+  记为本条的后继项。
+  **修复**：`ProviderRegistry::check_auth_sync`（`ai/provider.rs`）是
+  `check_auth` 的同步镜像——同一个 `provider_box` 解析顺序（plugin/dynamic/
+  static）、同一个 `stored_credential`、同一套 `ApiKeyAuth::resolve`（走
+  registry 自己的 `AuthContext`，所以测试的 map context 也算，不读进程环境），
+  返 `Some(false)`=已知但未配置、`None`=未知 id；`provider_api_key_auth_is_empty`
+  单独暴露“无任何 api-key 声明”这一事实，供调用方保留 keyless 本地端点。
+  `AgentSession::provider_is_configured`（`agent_session/providers.rs`）按
+  `request_api_key_for` **同一条凭证链**判断：显式 session key（provider 作用
+  域）、扩展 `registerProvider({apiKey})`、本会话 agent dir 的 `models.json`
+  key（stamp 缓存），最后 `check_auth_sync`；声明为空或没有 box（虚拟模型的
+  物理 provider）都保持可见。`available_models`（`agent_session/models.rs`）
+  用它过滤 `registry.get_models()`，按 provider id 记忆化（判定要碰文件和
+  环境，而目录按 provider 分组）。回归
+  `ai_lane_g_w17::available_models_lists_only_providers_the_session_can_reach`
+  （配置/未配置两个 provider：只列配置那个，`provider_registry().get_models()`
+  仍含两者，`cycle_model()` 回 `None` 不会踩到未配置 provider）与
+  `ai_lane_g_w17::check_auth_sync_agrees_with_check_auth`（未知 id/未设 env/
+  context 提供 env/存储凭证/无声明 五种情况与异步版逐条一致）。回退检查
+  （短路过滤体）该测试第一条断言即失败，报出的正是缺陷原形——未配置
+  provider 的两个模型与已配置的并列。`zz_merged_2 ai_lane_g_w17::` **31/31
+  PASS**、`g_protocol::` **146/146 PASS**。README 里那条实测重跑（需要重建
+  的 `pir.exe`）仍是收尾测量。
+- **`server` 接受任意 `thinkingLevel` 并静默按 `medium` 运行（PIR-BIN-141，
+  已修复）**：协议 schema 明写
+  `require_string_literal(…, ["off","minimal","low","medium","high","xhigh","max"])`
+  （`validate.rs:284-302`、`:331-340`），但这条规则属于 legacy v1 `request`
+  （`parse_client_message` 只在没有 `target` 时调用 `validate_command`）；
+  v8 活协议走 `parse_service_call`（`rpc.rs:233-264`），只校验 `args` 是合法
+  JSON。于是 `dispatch.rs:566-578` 原样收下字符串，`set_thinking` 把它存进
+  `record.thinking_level` 并回显在快照里（`to_snapshot`），而重建 agent 时
+  `parse_thinking_level`（`session.rs:1725-1735`）把未知值落成 `Medium` ——
+  客户端看到的等级与实际运行的等级不一致，且没有任何错误。RPC 面相反：
+  `handle_set_thinking_level` 用严格解析，未知值回
+  `Invalid thinking level: <值>`。修复有两种落点（在 `parse_service_call`
+  做成员级校验 / 在 dispatch 处理函数里返回命名错误）。**取后者**：
+  `dispatch.rs` 新增 `THINKING_LEVELS`（与 schema 同一组七个值）和
+  `validate_thinking_level(level, member)`，`create`（仅当带了该字段）与
+  `set_thinking` 在触碰 `ServerState` 之前调用它，未声明值返回
+  `RequestError::invalid_request`，措辞沿用 schema 的
+  `{member}.thinkingLevel: expected one of [...], got "<值>"`；被拒调用既不
+  改会话也不发快照。`server/session.rs` 的宽松解析保留给“从持久化投影恢复
+  的等级”，注释已改成这个语义。回归
+  `g_protocol::protocol::create_and_set_thinking_reject_an_undeclared_level`
+  （真实 TCP server + 分帧 v8 客户端）：负向 `create "hi"` 与
+  `set_thinking "high "` 都必须 `ok:false`/`invalid_request` 且消息点名
+  member、字段和值；正向七个声明值全部被 `create` 接受并在快照里回显，
+  被拒之后 `set_thinking max` 仍然生效。回退校验（把检查短路）该测试第一
+  条断言即失败，回显的正是缺陷原形 `ok:true` + `thinkingLevel:"hi"`；
+  `zz_merged_2 g_protocol` **146/146 PASS**。
+- **fork 点列表在无压缩时是对等的（核实无偏差）**：三个 user turn 的普通
+  会话，两边都返回 3 条、`entryId` 齐全、文本一致。所以 PIR-BIN-139 的范围
+  严格限定在“压缩之后”，不是普遍缺项。
+- **PIR-BIN-139 修复（已落）**：`handle_get_fork_messages` 改走
+  `resident_entries()` 原始条目表（与 `get_entries` 同序），只保留
+  `FileEntry::Message` 中文本非空的 user 消息，逐条回报
+  `{entryId, text}`；投影路径保留给 `get_messages`。回归
+  `rpc_get_fork_messages_keeps_pre_compaction_user_turns` 用真实
+  `append_compaction` 切点：先断言 `llm` 投影**不含**被摘要的 turn（证明夹具
+  确实切了），再断言 fork 列表两个 turn 都在且都有 entryId。
 
 ## 本轮已核实为“记录不改”的项
+
+- **RPC `prompt` 的响应会不会丢失、把会话卡在 `turn`（候选 #12，核实不成立）**：
+  `dispatch_prompt` 在 spawn 之前就用 `out.response(...).await?` 发出
+  `disposition`，`PromptClaimGuard` 也在 spawn 之前构造（`rpc.rs:1707-1760`），
+  而 `spawn_prompt_run`（`:832-854`）的线程/runtime 启动失败只 `eprintln!`
+  并让 guard 在线程函数返回时释放。所以“响应没发出去但 claim 被占死”这个
+  组合不存在；唯一能让响应消失的情况是写 stdout 失败，此时客户端已经断开、
+  收不到任何帧，不构成协议层缺陷。
 
 - **print 多 positional prompt 的 run 边界（核实无偏差）**：三个 positional
   在两边都产生三段独立的 `agent_start → turn_start → turn_end → agent_end

@@ -44,7 +44,7 @@ pir 以 builtin 插件的形式运行 MCP servers（rmcp 3.5 客户端）。在 
 ## CLI
 
 - `pir mcp list [--json]` / `pir mcp check [<server>] [--json]` —— 列出已配置的 servers 及其作用域、exposure、
-  连接状态和错误（list 在连接失败或配置无效时以非零码退出），并执行一次有界的
+  连接状态和错误（list 与 check 都在连接失败或配置无效时以非零码退出），并执行一次有界的
   测试连接，可选择只针对一个 server。直接运行 `pir mcp` 会打印该帮助（同 `pi mcp`）；`check` 是
   pir 的 extension。
 - `pir mcp login <server>` / `pir mcp logout <server>` —— 远程 server 的 OAuth（支持动态客户端注册）。

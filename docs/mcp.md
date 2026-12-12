@@ -53,7 +53,7 @@ silent fallback to `auto`. `schemas/mcp.schema.json` declares the same two value
 ## CLI
 
 - `pir mcp list [--json]` / `pir mcp check [<server>] [--json]` — configured servers with scope, exposure,
-  connection state and errors (list exits non-zero on a failed connect or invalid config), plus a bounded
+  connection state and errors (both exit non-zero on a failed connect or invalid config), plus a bounded
   test-connect, optionally for one server. Bare `pir mcp` prints this help (like bare `pi mcp`); `check` is a
   pir extension.
 - `pir mcp login <server>` / `pir mcp logout <server>` — OAuth for remote servers (dynamic client registration
