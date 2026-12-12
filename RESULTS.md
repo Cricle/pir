@@ -1298,3 +1298,7 @@ Resolve the new leaf before collecting the abandoned branch (upstream #12576): a
 ## Gate after PIR-BIN-151..154 (2026-12-13)
 
 Real binary builds. Targeted suites: AI 575/575, RPC 52/52, MCP 75/75, backend copy audit 17/17, branch summarization 19/19. Full eight-harness nextest: harnesses 4/5/6 fully green; the remaining failures were either parallel-load flakes (re-run alone PASS: rpc_writer_death, harness-8 builtin_only_plan timeout) or symptoms of the concurrent JS-runtime refactor still in flight in the worktree (`pirSessionOpenJson` unavailable in `sdk_agent_session_errors` and two `sdk_extended` background-tool tests). One outdated `ctx_navigate_tree` expectation was updated for upstream #12576 and now passes. The `source_hygiene` inline-test violation introduced by the SSE linearity tests was fixed by moving them into `tests/suites/ai_sse.rs`; the remaining `plugins/subagent/results.rs` inline-test hit belongs to the concurrent refactor, not to these commits.
+
+## PIR-BIN-155 — four reproducible CLI/jobs defects (fixed)
+
+Failed `jobs start` no longer leaves a phantom record; uppercase `--min-expiry` suffixes are accepted; overflowing `--min-expiry` values are rejected instead of wrapping negative; explicit `jobs clean --older-than-days 0` means no age filter. All four reproduced with the real binary before and after. min-expiry 4/4, jobs 22/22. Commit `8f6eab5`.
