@@ -1790,6 +1790,83 @@ fn binary_task_command_keeps_its_mode_flag_and_runs_the_task_host() {
     );
 }
 
+/// PIR-BIN-127: `--task-id` for a task that never existed must say so.
+///
+/// A store-wide `.task-session-path` pointer is what a resume falls back to
+/// when the requested id has no per-task pointer. That pointer names whichever
+/// task wrote it last, so resuming a nonexistent id read the OTHER task's
+/// transcript and refused with "belongs to task N, not task M; refusing to
+/// resume the wrong transcript" — which blames the caller for resuming a
+/// transcript they never named and offers no way out. The real fact is that the
+/// requested task does not exist, and that is what the message must say.
+///
+/// The refusal itself is correct and must not change: silently appending a new
+/// task's phases to another task's transcript is far worse than an error.
+#[test]
+fn binary_resuming_an_unknown_task_id_explains_it_does_not_exist() {
+    let mock = PrintMock::start();
+    let sandbox = PrintSandbox::new("task-unknown-id", &mock);
+    let flags = [
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--provider",
+        "mock",
+        "--model",
+        "mock-model",
+    ];
+    let mut first = vec!["task", "first objective"];
+    first.extend(flags);
+    let first_output = sandbox.run(&first);
+    assert!(
+        first_output.status.success(),
+        "the first task must settle; stderr:\n{}",
+        String::from_utf8_lossy(&first_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&first_output.stdout);
+    let real_id = stdout
+        .split_whitespace()
+        .skip_while(|word| *word != "task")
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        !real_id.is_empty(),
+        "the settle line must name the task id, got:\n{stdout}"
+    );
+
+    // An id that was never allocated. It is far above any the sandbox's fresh
+    // store will have handed out.
+    let mut resume = vec!["task", "--task-id", "999999"];
+    resume.extend(flags);
+    let output = sandbox.run(&resume);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "resuming an unknown task must fail, not silently continue: {stderr}"
+    );
+    assert!(
+        stderr.contains("999999"),
+        "the error must name the id the caller asked for: {stderr}"
+    );
+    assert!(
+        stderr.contains("does not exist") || stderr.contains("no transcript"),
+        "an unknown id must be reported as missing, not as the caller's mistake: {stderr}"
+    );
+    assert!(
+        stderr.contains("records task"),
+        "the error must say which task the fallback transcript belongs to: {stderr}"
+    );
+    assert!(
+        stderr.contains("store-wide"),
+        "the error must explain WHY the fallback pointer was consulted: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("--task-id {real_id}")),
+        "the error must name the id that does exist ({real_id}) as the way forward: {stderr}"
+    );
+}
+
 #[test]
 fn binary_documented_print_subcommand_still_prompts() {
     let mock = PrintMock::start();
