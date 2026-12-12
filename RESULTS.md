@@ -662,6 +662,27 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   以及 prompt_of 里新识别的 `Command::Task` 让既有用例覆盖到它）。
   `zz_merged_4` cli 过滤 346/346。`cargo fmt --all -- --check` 与
   `cargo clippy -p pir-core --all-targets -- -D warnings` 均干净。
+- **`sessions prune --dry-run` 与真实删除不一致、且恒报 `freed 0 bytes`
+  （PIR-BIN-126，已修）**：dry run 只跑纯保留算术
+  （`plan_session_prune`），真实删除 `execute_plan` 另有三个逐文件保护
+  ——live writer lock、1 小时 active-write 安全窗、TOCTOU 二次 stat——所以
+  「dry run 说删 2 个」而「真跑删 0 个、skipped 2 active」。另一处
+  `bytes_freed` 根本没被 dry run 填充，于是同一行输出里既列出
+  `removed <file> (… 8777 bytes)` 又写 `freed 0 bytes`。实测（真实二进制，
+  3 个 session、`--max-sessions 1`）：mtimes 新鲜时 dry 报 `pruned 2`、
+  真跑 `pruned 0 skipped 2 active`；mtimes 2 小时前时 dry 报 `freed 0`、
+  真跑 `freed 17554 bytes`。修复把逐文件判定抽成
+  `planned_deletion_skip`（header 重读 + live lock + 安全窗）供两条路径共用，
+  并新增 `plan_session_prune_report` 作为 dry-run 报告器（填充
+  `bytes_freed`、沿用执行器的 errors/notices 形状），`run_mode.rs`
+  的 `dry_run_report` 改为逐目录 merge。修复后两种 fixture 下 dry 与真跑
+  完全一致（0/0 与 2 个/17554 bytes）。回归 3 条
+  （`p0_session_retention` 41/41），只回退 dry-run 判定的负向对照三条全红，
+  输出即为原缺陷形态。“记录不改”：`--check` 多行值在 `pir task` 下按
+  shell 语义整段执行（最后一条命令的状态码），与 PIR-BIN-123 给 print 宿主
+  加的换行拒绝不同——`pir task` 的检查走 durable `CheckSpec`，本来就是
+  「一个 script 一个检查」，`true\nfalse` 与 `false && true` 实测都正确
+  rc 1 unverified。
 
 ## 本轮已核实为“记录不改”的项
 
