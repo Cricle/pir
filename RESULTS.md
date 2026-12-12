@@ -874,6 +874,16 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   的 `getLastAssistantText` 仍是「只跳过 aborted 空消息」，直接对比会把缺陷
   误判为对等。本轮先用 v1.8.0 源码重建了全部 workspace 包与
   `dist/bundle`（脚本 `scripts/build-coding-agent-bundle.mjs`）再测。
+- **`get_tree` 节点多两个键（PIR-BIN-147，记录不改）**：同一段脚本会话
+  的 `get_tree`，pi v1.8.0 根节点键为 `["children","entry"]`，pir 为
+  `["children","entry","id","label"]`。上游 `SessionTreeNode`
+  （`session-manager.ts:199-207`）没有顶层 `id`，`label` 未设置时
+  `JSON.stringify` 直接省略；pir 的 `TreeNode` 带一个
+  `id: String`（`mod.rs:7165-7185`，注释明说「kept from the previous flat
+  shape for compatibility」），`label` 无 `skip_serializing_if` 所以恒发
+  `null`。pir 自己的 phone 桥（`plugins/builtin/phone/mod.rs:320-326`）优先读
+  `node["id"]`，`tree_depth_safety`/`rpc_commands` 也钉了这个键：这是有意的
+  兼容扩展，删除会破坏自家客户端，故只记录（`PIR-BIN-147`）。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
