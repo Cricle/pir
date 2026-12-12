@@ -1252,20 +1252,42 @@ impl RpcServerState {
             .ok_or_else(|| "no attached session; send attach or create first".to_owned())
     }
 
-    /// Steer a message into the attached session and answer with the REAL
-    /// disposition the session reports (upstream `QueuedInputDisposition`:
-    /// `"handled"` when delivered into a live run, `"queued"` when parked).
+    /// Steer a message into the attached session (upstream `steer`).
+    ///
+    /// The answer is `disposition: "queued"` — unconditionally. Upstream's
+    /// `_queueUserInput` returns `"queued"` on every path that reaches the
+    /// steer/follow-up queue (`agent-session.ts:2411`) and `"handled"` only
+    /// when an extension input handler consumed the message. pir used to answer
+    /// from `is_busy()`, so an idle session reported `"handled"` for a message
+    /// that had in fact been parked in the queue.
+    ///
+    /// `images` ride the queued user message (upstream
+    /// `session.steer(command.message, command.images, …)`,
+    /// `rpc-mode.ts:437-445`); a base64 image used to be dropped here, so the
+    /// model received the text alone.
     fn handle_steer(&self, value: &Value) -> CommandOutcome {
         let session = self.attached()?;
-        let disposition = session.steer(&message_text(value));
-        Ok(Some(json!({ "disposition": disposition })))
+        let text = message_text(value);
+        let images = inline_image_blocks(&prompt_images(value));
+        if images.is_empty() {
+            session.steer(&text);
+        } else {
+            session.steer_message(crate::agent_session::user_message(&text, images));
+        }
+        Ok(Some(json!({ "disposition": "queued" })))
     }
 
     /// Follow-up variant of [`Self::handle_steer`] (upstream `follow_up`).
     fn handle_follow_up(&self, value: &Value) -> CommandOutcome {
         let session = self.attached()?;
-        let disposition = session.follow_up(&message_text(value));
-        Ok(Some(json!({ "disposition": disposition })))
+        let text = message_text(value);
+        let images = inline_image_blocks(&prompt_images(value));
+        if images.is_empty() {
+            session.follow_up(&text);
+        } else {
+            session.follow_up_message(crate::agent_session::user_message(&text, images));
+        }
+        Ok(Some(json!({ "disposition": "queued" })))
     }
 
     fn handle_list(&self) -> CommandOutcome {
@@ -1590,7 +1612,8 @@ impl RpcServerState {
             // processing. …"), never silently steered. `"followUp"` routes
             // into the follow-up queue, every other truthy value steers
             // (upstream's `if (=== "followUp") … else steer`); both answer
-            // disposition "queued".
+            // disposition "queued", and both keep the images the prompt
+            // carried (upstream queues `processedInput.images`).
             let Some(behavior) = behavior else {
                 return Err(
                     "Agent is already processing. Specify streamingBehavior ('steer' or \
@@ -1599,9 +1622,25 @@ impl RpcServerState {
                 );
             };
             let disposition = if behavior.as_str() == Some("followUp") {
-                session.follow_up(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.follow_up_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.follow_up(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             } else {
-                session.steer(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.steer_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.steer(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             };
             let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
             return out
@@ -1622,6 +1661,9 @@ impl RpcServerState {
         // With an explicit `streamingBehavior` the message is ordinary queued
         // input: steering/follow-up survives the compaction and is delivered
         // exactly once by the next run. Without one, reject synchronously.
+        //
+        // Same contract as the streaming branch above: answer `queued`, and
+        // keep the images the prompt carried.
         if session.is_compacting() {
             let Some(behavior) = behavior else {
                 return Err("Cannot submit a prompt while compaction is in progress. \
@@ -1629,9 +1671,25 @@ impl RpcServerState {
                     .to_owned());
             };
             let disposition = if behavior.as_str() == Some("followUp") {
-                session.follow_up(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.follow_up_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.follow_up(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             } else {
-                session.steer(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.steer_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.steer(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             };
             let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
             return out
@@ -2014,22 +2072,46 @@ impl RpcServerState {
             .dispatch_user_bash_event(command, exclude_from_context)
             .await;
         match outcome {
-            crate::agent_session::UserBashOutcome::Handled { output, is_error } => {
+            crate::agent_session::UserBashOutcome::Handled {
+                output,
+                exit_code,
+                cancelled,
+                truncated,
+                full_output_path,
+                full_output_error,
+            } => {
+                // The handler's own `BashResult`, echoed unchanged (upstream
+                // `success(id, "bash", eventResult.result)`, rpc-mode.ts:577-586)
+                // and recorded verbatim, so its exit code and spill path reach
+                // both the client and the model's transcript (PIR-BIN-137).
+                let result = crate::agent_session::BashResult {
+                    output,
+                    exit_code: exit_code.map(|code| code as i32),
+                    cancelled,
+                    truncated,
+                    full_output_path,
+                    full_output_error,
+                };
                 session
                     .record_extension_bash_result_at_generation(
                         command,
-                        &output,
-                        is_error,
+                        &result,
                         exclude_from_context,
                         generation,
                     )
                     .await;
-                return Ok(Some(json!({
-                    "output": output,
-                    "cancelled": false,
-                    "truncated": false,
-                    "isError": is_error,
-                })));
+                // The response carries the handler's whole `BashResult` plus
+                // pir's historical `isError` boolean: the boolean is what the
+                // RPC client and the TUI's status line read, and it is exactly
+                // upstream's `success`/error signal (a non-zero exit code).
+                let mut payload = serde_json::to_value(&result).map_err(|error| error.to_string())?;
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert(
+                        "isError".to_owned(),
+                        serde_json::Value::Bool(result.exit_code.is_some_and(|code| code != 0)),
+                    );
+                }
+                return Ok(Some(payload));
             }
             crate::agent_session::UserBashOutcome::Operations { operations } => {
                 // Upstream rpc-mode.ts:579-583 passes
@@ -2441,18 +2523,26 @@ impl RpcServerState {
 
     /// Upstream `getUserMessagesForForking`: the user text messages on the
     /// current branch, each as `{ entryId, text }`.
+    ///
+    /// Walks the RAW entry list, like upstream
+    /// (`agent-session.ts:4378-4397`: `sessionManager.getEntries()` →
+    /// `entry.type === "message"` → `entry.message.role === "user"`). The
+    /// projected context is the wrong source here: after a compaction it
+    /// starts at the cut point, so every user turn the summary replaced
+    /// silently stopped being a fork point (PIR-BIN-139).
     async fn handle_get_fork_messages(&self) -> CommandOutcome {
         let session = self.attached()?;
         // The branch covers the whole session, not just its tail window.
         ensure_full_session(&session).await?;
         let messages = session
             .with_session_manager(|sm| {
-                let entries = sm.build_context_entries_with_ids().unwrap_or_default();
-                entries
-                    .into_iter()
-                    .filter_map(|(entry_id, message)| {
-                        let entry_id = entry_id?;
-                        let Message::User(user) = message else {
+                sm.resident_entries()
+                    .iter()
+                    .filter_map(|entry| {
+                        let crate::session_manager::FileEntry::Message(message) = &**entry else {
+                            return None;
+                        };
+                        let Message::User(user) = Message::from(message.message.clone()) else {
                             return None;
                         };
                         let text = user
@@ -2464,7 +2554,9 @@ impl RpcServerState {
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
-                        Some(json!({ "entryId": entry_id, "text": text }))
+                        // Upstream keeps only entries with non-empty text
+                        // (`if (text)`).
+                        (!text.is_empty()).then(|| json!({ "entryId": message.id, "text": text }))
                     })
                     .collect::<Vec<Value>>()
             })

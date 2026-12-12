@@ -2209,20 +2209,22 @@ async fn rpc_prompt_steer_and_follow_up_report_dispositions() {
     // the idle steer.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    // steer while idle is "handled" (delivered immediately at the next poll);
-    // while a run streams it reports "queued" (pinned upstream contract).
+    // steer reports "queued" on EVERY path, idle included (PIR-BIN-136):
+    // upstream `_queueUserInput` returns "queued" whenever it reaches the
+    // queue, and the idle steer is delivered at the next poll from that same
+    // queue (agent-session.ts:2411).
     client.send(serde_json::json!({ "type": "steer", "text": "redirect" }));
     let steered = client.wait_for(|value| value["command"] == "steer").await;
     assert_eq!(steered["success"], serde_json::json!(true), "{steered}");
-    assert_eq!(steered["data"]["disposition"], "handled", "{steered}");
+    assert_eq!(steered["data"]["disposition"], "queued", "{steered}");
 
-    // follow_up is a passthrough command with the same shape.
+    // follow_up is a passthrough command with the same shape and vocabulary.
     client.send(serde_json::json!({ "type": "follow_up", "text": "afterwards" }));
     let followed = client
         .wait_for(|value| value["command"] == "follow_up")
         .await;
     assert_eq!(followed["success"], serde_json::json!(true), "{followed}");
-    assert_eq!(followed["data"]["disposition"], "handled", "{followed}");
+    assert_eq!(followed["data"]["disposition"], "queued", "{followed}");
 
     // The queued follow-up reaches the session's pending queue.
     let state = {
