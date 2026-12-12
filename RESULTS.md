@@ -939,15 +939,19 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   验证信号路径，而改动会牵动 CLI 退出码契约。台账 `PIR-BIN-149` 已写明修法
   （复用 print 模式的两步规则、把信号映射到 shutdown watcher 的 break、
   带 143/129 退出码），待 Linux runner 上验证。
-- **prompt 后 RPC 退出固定慢 6 秒（PIR-BIN-150，记录不改）**：同一个二进制
+- **prompt 后 RPC 退出固定慢 6 秒（PIR-BIN-150，已修）**：同一个二进制
   `pir --mode rpc`，stdin EOF：无 prompt 0.01 s 退出 rc 0，跑过一轮 prompt
   后 6.01 s 退出 rc 0（pi v1.8.0 两者都 0.0 s）。idle `ctx.shutdown()` 在
-  prompt 后退出 8.6 s，其中约 6 s 就是这个既有 teardown 延迟。根因是两个
-  顺序执行的 bounded 等待：`session.shutdown()` 的 2 s 外超时
-  (`rpc.rs:3388`) 加 writer drain 的 5 s 宽限期（`Out` clone 泄漏使通道不关，
-  打 `output writer still open after stdin closed`）。都不是 hang（rc 0），
-  但 healthy path 也每次付全款。修法需先量出是哪一段（或修结构性泄漏的
-  sender），台账 `PIR-BIN-150`。
+  prompt 后退出 8.64 s。实测定位：`session.shutdown()` 只用 256 µs，6 s 全在
+  writer drain 的 5 s 宽限期——prompt run 的 `Out` clone（`task_out`，在独立
+  run 线程上）比 teardown 活得久，等 sender 自然 drop 每次都跑满；而对一个
+  不读 stdout 的客户端，writer 还可能卡在 `write_all`，进程退出时 OS 会直接
+  结束它，等待毫无意义。修法：teardown 改向 writer channel 发一个
+  `OutWire::Barrier`，有界 200 ms 等它答完（证明之前排队的行都已写出），
+  然后显式 stop writer，三个等待共用 `WRITER_DRAIN_FLUSH = 200 ms`。
+  修后实测：prompt 后 EOF 6.01 s → **0.43 s**，idle shutdown 8.64 s →
+  **3.36 s**（pi 1.09 s），均 rc 0。回归：`rpc_extension_ui` 9/9、
+  `rpc_commands` 25/25 PASS，无响应/事件帧丢失（台账 `PIR-BIN-150`）。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
