@@ -82,6 +82,10 @@ pub fn serve_mock_requests() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let notify_tools_list_changed = std::env::var("PIR_MOCK_NOTIFY_TOOLS").as_deref() == Ok("1");
+    // Upstream #12430: some servers echo a numeric request id as a JSON
+    // string. rmcp's pending map normalizes canonical numeric strings back
+    // to numbers; this switch pins that behavior through pir's client.
+    let string_ids = std::env::var("PIR_MOCK_STRING_IDS").as_deref() == Ok("1");
     let no_resource_name = std::env::var("PIR_MOCK_NO_RESOURCE_NAME").as_deref() == Ok("1");
     let list_counter = std::env::var("PIR_MOCK_LIST_COUNTER").ok();
     if let Ok(trigger) = std::env::var("PIR_MOCK_NOTIFY_FILE") {
@@ -337,6 +341,14 @@ pub fn serve_mock_requests() {
                 );
                 continue;
             }
+        };
+        let id = if string_ids {
+            match id.as_i64() {
+                Some(number) => json!(number.to_string()),
+                None => id,
+            }
+        } else {
+            id
         };
         let response = json!({ "jsonrpc": "2.0", "id": id, "result": reply });
         if delayed {

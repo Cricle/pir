@@ -1286,3 +1286,7 @@ Shared SSE framer, pi-messages block framer and the remote text line reader resc
 ## PIR-BIN-154 — GNU screen truecolor downgrade (fixed)
 
 `screen*` no longer trusts an inherited `COLORTERM`; only `screen-*-direct` or an explicit `PI_TRUE_COLOR`/settings override enables RGB. Upstream #10618. Tests: D21 capability suite 7/7 PASS. Commit `aa83fb9`.
+
+## PIR-BIN-152 — MCP stringified numeric IDs (already landed, verified)
+
+Upstream #12430 is covered by rmcp 3.5.1 (3.5.0 accepted stringified numeric response IDs, scoped to the pending set). Added PIR_MOCK_STRING_IDS to the hermetic MCP mock and a test driving initialize/tools-list/ping through pir's real rmcp client: 1/1 PASS. No production change.

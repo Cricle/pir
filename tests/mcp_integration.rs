@@ -583,6 +583,19 @@ async fn connect_mock_stdio_env(extra_env: &[(&str, &str)]) -> (Arc<McpClient>, 
     (client, manager)
 }
 
+/// Upstream #12430 / rmcp 3.5.0: a server that echoes numeric request IDs
+/// as strings must still correlate responses (initialize, tools/list, ping).
+/// Our mock flips every numeric `id` to its decimal string form; without
+/// normalization the handshake itself would time out.
+#[tokio::test]
+async fn stdio_client_accepts_numeric_ids_echoed_as_strings() {
+    let (client, _manager) = connect_mock_stdio_env(&[("PIR_MOCK_STRING_IDS", "1")]).await;
+    assert_eq!(client.protocol_version(), Some("2025-06-18"));
+    let tools = client.list_all_tools().await.expect("tools/list");
+    assert_eq!(tools.len(), 3, "string-echoed tools/list correlates");
+    assert!(client.ping().await.is_ok(), "string-echoed ping correlates");
+}
+
 #[tokio::test]
 async fn stdio_client_handshake_and_round_trip() {
     let (client, manager) = connect_mock_stdio().await;
