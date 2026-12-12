@@ -51,6 +51,15 @@ const KILL_TERM_GRACE: Duration = Duration::from_secs(2);
 /// How long `kill` waits after SIGKILL before reporting failure.
 const KILL_FINAL_GRACE: Duration = Duration::from_secs(5);
 
+/// Post-exit log drain: keep reading while output arrives, and stop after this
+/// quiet window. The shell's own exit is the job's outcome — a background
+/// descendant that inherited the pipe must not hold the record `running` for
+/// its whole lifetime. Same discipline as the bash tool's `EXIT_STDIO_GRACE`.
+const LOG_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Absolute bound on the post-exit drain, however chatty the descendant is
+/// (the bash tool's `EXIT_STDIO_ABSOLUTE_CAP`).
+const LOG_DRAIN_ABSOLUTE_CAP: Duration = Duration::from_secs(5);
+
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1456,18 +1465,42 @@ pub fn run_supervisor(args: &[String]) -> i32 {
     report_meta_write(&dir, &meta);
 
     let mut readers = Vec::new();
+    // Tracks pipe readers still blocked on an inherited write end. A normal
+    // command closes the pipes at exit, both threads see EOF and this reaches
+    // zero immediately; only a background descendant keeps it above zero.
+    let readers_alive = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     if let Some(stdout) = child.stdout.take() {
         let sink = std::sync::Arc::clone(&sink);
-        readers.push(std::thread::spawn(move || copy_pipe(stdout, sink)));
+        readers_alive.fetch_add(1, Ordering::SeqCst);
+        let readers_alive = std::sync::Arc::clone(&readers_alive);
+        readers.push(std::thread::spawn(move || {
+            copy_pipe(stdout, sink);
+            readers_alive.fetch_sub(1, Ordering::SeqCst);
+        }));
     }
     if let Some(stderr) = child.stderr.take() {
         let sink = std::sync::Arc::clone(&sink);
-        readers.push(std::thread::spawn(move || copy_pipe(stderr, sink)));
+        readers_alive.fetch_add(1, Ordering::SeqCst);
+        let readers_alive = std::sync::Arc::clone(&readers_alive);
+        readers.push(std::thread::spawn(move || {
+            copy_pipe(stderr, sink);
+            readers_alive.fetch_sub(1, Ordering::SeqCst);
+        }));
     }
     let status = child.wait();
-    for reader in readers {
-        let _ = reader.join();
+    // The shell's exit is the job's outcome: drain the pipes for a bounded
+    // quiet window instead of joining unconditionally. A background descendant
+    // that inherited stdout/stderr would otherwise hold the record `running`
+    // for its whole lifetime even though the command finished; the readers are
+    // left to die with the supervisor process after the cap.
+    let drain_started = std::time::Instant::now();
+    while readers_alive.load(Ordering::SeqCst) > 0 && sink.drain_should_continue(drain_started) {
+        std::thread::sleep(Duration::from_millis(10));
     }
+    // Detach: do not join, the readers may still be blocked on the inherited
+    // pipe. They write through the shared sink; `finish` below flushes what was
+    // collected so far.
+    drop(readers);
     let (log_bytes, truncated) = sink.finish();
     meta.log_bytes = log_bytes;
     meta.log_truncated = truncated;
@@ -1510,6 +1543,8 @@ struct LogSink {
     file: std::sync::Mutex<std::fs::File>,
     written: AtomicU64,
     truncated: std::sync::atomic::AtomicBool,
+    /// Monotonic instant of the last byte written (the drain's re-arm clock).
+    last_write: std::sync::Mutex<std::time::Instant>,
 }
 
 impl LogSink {
@@ -1518,6 +1553,7 @@ impl LogSink {
             file: std::sync::Mutex::new(file),
             written: AtomicU64::new(0),
             truncated: std::sync::atomic::AtomicBool::new(false),
+            last_write: std::sync::Mutex::new(std::time::Instant::now()),
         }
     }
 
@@ -1535,9 +1571,28 @@ impl LogSink {
         if take < bytes.len() {
             self.truncated.store(true, Ordering::Relaxed);
         }
+        if let Ok(mut last) = self.last_write.lock() {
+            *last = std::time::Instant::now();
+        }
         if file.write_all(&bytes[..take]).is_ok() {
             self.written.fetch_add(take as u64, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the drain window is still open: output arrived within
+    /// [`LOG_DRAIN_GRACE`] of now, and the absolute cap has not elapsed since
+    /// the shell exited.
+    fn drain_should_continue(&self, drain_started: std::time::Instant) -> bool {
+        let now = std::time::Instant::now();
+        if now.duration_since(drain_started) >= LOG_DRAIN_ABSOLUTE_CAP {
+            return false;
+        }
+        let last_write = self
+            .last_write
+            .lock()
+            .map(|last| *last)
+            .unwrap_or(drain_started);
+        now.duration_since(last_write) < LOG_DRAIN_GRACE
     }
 
     fn finish(&self) -> (u64, bool) {

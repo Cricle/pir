@@ -1189,6 +1189,54 @@ fn clean_with_an_unreachable_age_removes_nothing() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A job whose shell exits while a background descendant it started still
+/// holds stdout must reach a terminal record promptly: the shell's exit is the
+/// job's outcome, and the descendant is not part of it. Joining the pipe
+/// readers unconditionally kept the record `running` for the descendant's
+/// whole lifetime (`(sleep 60; …) & exit 0` → one minute; `sleep 1h &` → an
+/// hour), so `jobs wait`/`reap`/`clean` all blocked on a job that had already
+/// finished.
+///
+/// The drain is bounded the same way the bash tool's is (upstream
+/// `waitForChildProcess`): keep reading while output arrives, stop after a
+/// quiet window, and never block on the descendant indefinitely.
+#[test]
+fn a_shell_whose_background_descendant_holds_the_pipe_still_finishes_promptly() {
+    let root = temp_root("descendant-pipe");
+    let store = job_store(&root);
+    // 60 s of descendant lifetime is far beyond the assertion budget, so a
+    // regression (unconditional join) fails the test instead of waiting it out.
+    let meta = store
+        .spawn(&shell_spec(
+            "(sleep 60; echo GRANDCHILD-DONE) & echo SHELL-EXITING; exit 0",
+        ))
+        .expect("spawn");
+    let started = std::time::Instant::now();
+    let done = store
+        .wait(&meta.id, Duration::from_secs(15))
+        .expect("wait");
+    assert!(
+        done.status.is_terminal(),
+        "the shell exited, so the job must be terminal: {done:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the record must not wait for the background descendant: {done:?}"
+    );
+    assert_eq!(done.exit_code, Some(0), "meta: {done:?}");
+    let log = store
+        .read_log(&meta.id, 64 * 1024, MAX_LOG_LINES)
+        .expect("log");
+    assert!(
+        log.text.contains("SHELL-EXITING"),
+        "the shell's own output is collected: {:?}",
+        log.text
+    );
+    // Do not leave a minute-long `sleep` behind.
+    let _ = store.kill(&meta.id);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn spawn_argv_runs_without_a_shell_command_string() {
     let root = temp_root("argv");
