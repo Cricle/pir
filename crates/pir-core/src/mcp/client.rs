@@ -831,6 +831,14 @@ impl ClientHandler for PirClientHandler {
             capabilities,
             Implementation::new(CLIENT_NAME, CLIENT_VERSION),
         )
+        // Ask for the version this client can itself accept. rmcp leaves
+        // `protocolVersion` at `ProtocolVersion::default()`, and that moved to
+        // the stateless `2026-07-28` revision — which has no `initialize`
+        // handshake, so a server that honors the request answers with a
+        // version this client then rejects as unsupported. Upstream always
+        // sends `LATEST_PROTOCOL_VERSION` here (`client.ts:397`); the stateless
+        // revision is only ever reached through `server/discover`.
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
     }
 }
 
@@ -1247,6 +1255,15 @@ impl McpClient {
                 // already tree-killed and reaped there. A second pid-based
                 // sweep after that point could signal a RECYCLED process group
                 // (pid reuse), so it is deliberately not repeated here.
+                //
+                // A server that answers `initialize` with the stateless
+                // revision is not a version mismatch: it has no handshake at
+                // all. Upstream reports that as its own error
+                // (`StatelessInitializeError`, `client.ts:405`) and the
+                // lifecycle policy retries with `server/discover`; the
+                // message must keep naming the revision so
+                // `initialize_rejection` classifies it the same way here
+                // instead of surfacing a dead end.
                 return Err(McpError::Protocol(format!(
                     "MCP server selected unsupported protocol version {version}"
                 )));
