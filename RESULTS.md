@@ -823,6 +823,18 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   溢出报 `Error: --older-than-days … is too large`（rc 1）。实测修前
   rc 101 panic / 修后 rc 1 且目录不动；回归
   `clean_rejects_an_older_than_span_that_does_not_fit_a_duration`（`p0_jobs`）。
+- **`jobs clean --older-than-days` 的第二处回绕：`as_millis() as u64`
+  （PIR-BIN-142，已修）**：132 只堵住了 `days * 86_400` 的构造路径，store
+  里的比较还有一处独立截断——`Duration::as_millis()` 是 u128，转 u64 时
+  超过 2^64 ms 的值回绕成小值。`--older-than-days 213503982335`
+  （秒数仍在 u64 内，毫秒数 ≈1.8446744e22）转成 34_448_384 ms ≈ 9.5 小时，
+  于是“保留所有”的清理把很久以前结束的 job 全删了。修法：比较改在 u128
+  （`u128::from(age_ms) < older_than.as_millis()`），不可达年龄什么都不删。
+  回归 `p0_jobs::clean_with_an_unreachable_age_removes_nothing`：回退旧代码
+  即报 `CleanReport { removed: ["job-old"] }`；真实二进制
+  `jobs clean --older-than-days 213503982335 --json` 修前
+  `{"removed":["job-old"]}` / 修后 `{"removed":[]}` 且目录仍在；
+  `p0_jobs::` **19/19 PASS**。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
