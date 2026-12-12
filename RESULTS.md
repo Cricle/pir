@@ -715,6 +715,73 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `cargo fmt --all -- --check`、`cargo clippy -p pir-core --all-targets --
   -D warnings`、`cargo clippy --bin pir -- -D warnings` 均干净。
 
+### 上游 A/B round 2（pi 1.8.0 vs pir 0.3.5-rc.1，2026-12-12）
+
+第一次把两边钉在同一版本（`pi` 1.8.0、`pir` 0.3.5-rc.1）上做真实对比。
+夹具：同一台最小 stdio MCP 服务器 + `scripts/tui_conpty/mock_llm.py`
+脚本对话，两边各自隔离的 agent dir，证据在
+`.play/evidence/ab-round2/{scripts,out,work}`。round-1 的 30 个 lane 跑的是
+**pi 1.4.0**，`lane-ab-server` / `lane-ab-mcp` 只留下了起跑行，所以 MCP 与
+协议层这次才第一次真正被测。
+
+- **MCP `initialize` 握手请求了没有握手的协议版本（PIR-BIN-128，已修）**：
+  pir 发 `protocolVersion: "2026-07-28"`（stateless revision，无
+  `initialize` 握手），再用自己的 `SUPPORTED_PROTOCOL_VERSIONS` 拒掉服务器
+  对它的回答。同一台服务器：`pi mcp list` → `connected, 2 tools
+  (codemode, global)`；`pir mcp list` → `failed`，`MCP server "abmock"
+  failed to connect: MCP protocol error: MCP server selected unsupported
+  protocol version 2026-07-28`。抓帧确认版本号就是 pir 自己发的
+  （pi 发 `2025-11-25`）。根因：`ClientConfig::new` 不写版本，取
+  `ProtocolVersion::default()`；linked rmcp 3.5.1 把该默认从 `2025-11-25`
+  挪到了 `2026-07-28`（`rmcp-3.5.1/src/model.rs:176`），一次依赖升级静默改了
+  协商内容。修法：`get_info` 显式
+  `.with_protocol_version(ProtocolVersion::V_2025_11_25)`（= 上游
+  `client.ts:397` 的 `LATEST_PROTOCOL_VERSION`）。修后帧逐字节对齐上游，
+  `mcp list --json` 去掉 agent-dir 路径后**完全相同**，`mcp_residuals_w13`
+  29/29 绿。
+- **`--list-models` 缺 “See: <docs>” 指引（核实为有意，不改）**：无模型时
+  pi 打两行 doc 路径，pir 只打第一句。`cli_commands.rs:149-176` 的注释与
+  PIR-BIN-061 已定规则：只列本安装**确实存在**的 doc 文件，
+  `package_dir()` 探测不到就整段省掉，避免打印发布包里不存在的悬空路径。
+  差异是规则的直接后果，非缺陷。
+- **默认 MCP exposure：pir 是 `direct`，上游是 `codemode`（核实为有意，
+  不改）**：默认配置下模型直呼 `mcp__abmock__echo`，pir 会执行工具、pi 报
+  `Tool mcp__abmock__echo not found`（`codemode` = 只可被 codemode 脚本调用，
+  不声明给模型）。实测把 `mcp.json` 的 `builtinTools` 设为 `false` 后，pir
+  也**完全不调用**，与 pi 一致。`docs/mcp.md:96-117` 明确记录该默认值分歧
+  （pir 默认 `builtinTools: true` → `direct`；`false` 才是上游 pi 的
+  `codemode`）。`exposure: "direct"` 显式设置时两边行为完全一致（都调一次
+  `echo`）。
+- **`read` 读不存在的文件：错误文本不同（核实为有意，不改）**：同一夹具下
+  pi 透传 Node fs 的 `ENOENT: no such file or directory, access '<abs>'`，
+  pir 打 `Path not found: <abs>`。`read.rs:420/474/486/603/950` 对
+  NotFound / 目录 / 权限分别给分类消息（目录那条还提示 `use ls`），注释说明
+  这是**跨平台确定性**的有意选择（Windows 与 Unix 对目录 open 的原始错误
+  不同）。`find`/`ls`/`grep` 两边本来就都用 `Path not found`（上游
+  `find.ts:120` / `ls.ts:88` / `grep.ts:143`），只有 `read` 因为上游让
+  fs 错误直接冒泡而分叉。未在 docs 记录，本轮补记于此。
+- **`--export <file> --help` 的解析边界（记录不改）**：pir 的
+  `num_args = 1..=2` 把 `--help` 吸成第二个值，报 “a value is required for
+  '--export …’”；上游把 `--help` 当文件 path，报 `File not found: <cwd>\--help`。
+  两边都失败、都退出非 0，只是错误文本不同；`--export f.html` 正常导出。
+  argv 解析器（clap vs 手写 parseArgs）的边界差异，不值得为它改 clap 的
+  arity 规则。
+- **print 会话帧序列（核实为已知设计差异）**：`text`/`bash`/`bash_fail`
+  三个场景归一化后逐行相同（事件类型、顺序、role、content、工具结果、
+  请求数 1/1、2/2、2/2 全一致），只剩两处 docs 已记录的口径差：
+  pir 多 `entry_appended`（`docs/hooks.md:11-13` 的 synthetic 事件，为每个
+  持久化条目补发一帧）与 `message_update` 更细（`docs/hooks.md:262-269`：
+  pir 额外发 `start`/`delta`/`end` 帧，上游合并得更粗）。
+- **stateless-only MCP 服务器：两边都连不上（核实为对等，不是缺陷）**：
+  一台只答 `server/discover`、对 `initialize` 回 `-32020` 的服务器，
+  pi 与 pir 都在 `initialize` 后放弃、`mcp list` 都是 `failed`。上游
+  `src/`、`CHANGELOG.md` 描述了 1.8.0 的 stateless 回退（拒绝后重启一次 stdio
+  并说 `server/discover`），但**实际运行的 bundle** 里 grep 不到
+  `server/discover` 也没有 `-32020`（`dist/bundle/chunks/`，Oct 29 构建），
+  只有 `LATEST_PROTOCOL_VERSION`/`2025-11-25`。所以可执行参照本身没有这条
+  回退，pir 的 stdio 单次尝试与它表现一致。PIR-BIN-129 候选据此关闭为
+  “对等”，不单方面给 pir 加回退（会在上游有该能力时再对齐）。
+
 ## 本轮已核实为“记录不改”的项
 
 - **print 多 positional prompt 的 run 边界（核实无偏差）**：三个 positional
