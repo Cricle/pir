@@ -96,7 +96,17 @@ impl AgentSession {
                     "[ext] user_bash dispatch timed out after {}s; command not run",
                     USER_BASH_DISPATCH_TIMEOUT.as_secs()
                 );
-                crate::agent_session::UserBashOutcome::Aborted
+                crate::agent_session::UserBashOutcome::Aborted {
+                    errors: vec![crate::extensions::EventError {
+                        ext_id: 0,
+                        event: "user_bash".to_owned(),
+                        error: format!(
+                            "user_bash dispatch timed out after {}s",
+                            USER_BASH_DISPATCH_TIMEOUT.as_secs()
+                        ),
+                        timed_out: true,
+                    }],
+                }
             }
         }
     }

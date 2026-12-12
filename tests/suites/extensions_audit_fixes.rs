@@ -115,7 +115,17 @@ async fn user_bash_throwing_handler_aborts_instead_of_local_execution() {
     .await;
 
     match dispatch_user_bash(&handle, "ls -la", false).await {
-        UserBashOutcome::Aborted => {}
+        // The refusal carries the handler's own failure so the host can
+        // report it (PIR-BIN-138): upstream emits the text as an
+        // `extension_error` frame and refuses with it.
+        UserBashOutcome::Aborted { errors } => {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].event, "user_bash", "{errors:?}");
+            assert!(
+                errors[0].error.contains("bash handler exploded"),
+                "the handler's message must survive the refusal: {errors:?}"
+            );
+        }
         other => panic!("expected Aborted, got {other:?}"),
     }
 }
@@ -158,7 +168,12 @@ async fn user_bash_invalid_shapes_are_rejected_like_upstream() {
 
     for case in 0..8 {
         match dispatch_user_bash(&handle, "ls", false).await {
-            UserBashOutcome::Aborted => {}
+            UserBashOutcome::Aborted { errors } => {
+                assert!(
+                    !errors.is_empty(),
+                    "case {case}: a refusal without a reason"
+                );
+            }
             other => panic!("case {case}: expected Aborted, got {other:?}"),
         }
         let seen = probe(&handle, "globalThis.__lastCase").await;

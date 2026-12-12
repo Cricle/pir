@@ -3320,3 +3320,117 @@ async fn rpc_steer_after_abort_runs_before_a_later_prompt() {
          the steer: {requests:?}"
     );
 }
+
+/// PIR-BIN-138: a `user_bash` handler that throws must reach the client.
+///
+/// Upstream installs `onError` on the extension runtime
+/// (`rpc-mode.ts:370-372`) and emits `{type:"extension_error", extensionPath,
+/// event, error}`, then answers the request with the handler's message. pir
+/// collapsed the failure into a generic `bash command aborted by an extension
+/// handler` and emitted no frame, so the client never learned what the
+/// extension said.
+const THROWING_USER_BASH_EXTENSION: &str = r#"
+export default function (pi) {
+    pi.on("user_bash", () => { throw new Error("EXT_USER_BASH_EXPLODED"); });
+}
+"#;
+
+async fn throwing_user_bash_factory(temp: &TempDir) -> SessionFactory {
+    let extension_path = temp.0.join("throwing-user-bash.ts");
+    std::fs::write(&extension_path, THROWING_USER_BASH_EXTENSION).expect("write extension");
+    let handle = ExtensionHandle::start(ExtensionConfig {
+        cwd: temp.0.clone(),
+        mode: "rpc".to_string(),
+        has_ui: false,
+        limits: Some(Default::default()),
+        ..Default::default()
+    })
+    .expect("extension runtime should start");
+    let loaded = handle
+        .load(std::slice::from_ref(&extension_path))
+        .await
+        .expect("extension load should not fail at the transport level");
+    assert!(
+        loaded.errors.is_empty(),
+        "extension load errors: {:?}",
+        loaded.errors
+    );
+    Arc::new(move |session: Option<SessionManager>| {
+        let registry = fake_registry(Arc::new(|_index, _context| {
+            assistant(vec![text("ok")], StopReason::Stop)
+        }));
+        Ok(Arc::new(AgentSession::new(AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: registry,
+            model: fake_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: ToolRegistry::new(),
+            session,
+            compaction: None,
+            max_turns: 2,
+            system_prompt: None,
+            cwd: None,
+            event_stream: None,
+            extensions: Some(handle.clone()),
+            tool_selection: None,
+            phone_child: None,
+        })))
+    })
+}
+
+#[tokio::test]
+async fn rpc_reports_a_throwing_user_bash_handler_with_its_own_message() {
+    let temp = TempDir::new("throwing-user-bash");
+    let factory = throwing_user_bash_factory(&temp).await;
+    let (mut client, _server_temp) = rpc_pair_with("throwing-user-bash", factory).await;
+
+    client.send(json!({ "type": "create" }));
+    let created = client
+        .wait_for(|value| value["command"] == "create" && value["success"] == true)
+        .await;
+    assert_eq!(created["success"], json!(true), "{created}");
+
+    client.send(json!({ "id": "b1", "type": "bash", "command": "echo SHOULD_NOT_RUN" }));
+    // The extension_error frame and the response may arrive in either order on
+    // the wire (the frame rides the session-event bridge), so collect both.
+    let frames = client
+        .collect_until(|value| value["command"] == "bash" && value["id"] == "b1")
+        .await;
+    let frame = frames
+        .iter()
+        .find(|value| value["type"] == "extension_error")
+        .unwrap_or_else(|| panic!("no extension_error frame: {frames:?}"));
+    assert_eq!(frame["event"], json!("user_bash"), "{frame}");
+    assert!(
+        frame["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("EXT_USER_BASH_EXPLODED"),
+        "the frame must carry the handler's message: {frame}"
+    );
+    assert!(
+        frame["extensionPath"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty()),
+        "the frame names the extension: {frame}"
+    );
+
+    let response = frames
+        .iter()
+        .find(|value| value["command"] == "bash" && value["id"] == "b1")
+        .unwrap_or_else(|| panic!("missing bash response: {frames:?}"));
+    assert_eq!(response["success"], json!(false), "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("EXT_USER_BASH_EXPLODED"),
+        "the refusal must quote the handler, not a generic sentence: {response}"
+    );
+    // The command itself never ran.
+    assert!(
+        !response.to_string().contains("SHOULD_NOT_RUN"),
+        "a refused command must not execute: {response}"
+    );
+}

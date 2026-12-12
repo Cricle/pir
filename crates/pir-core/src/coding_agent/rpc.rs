@@ -958,6 +958,68 @@ impl RpcServerState {
             .take();
     }
 
+    /// Emit one upstream `extension_error` frame per handler failure
+    /// (PIR-BIN-138; upstream `rpc-mode.ts:370-372`:
+    /// `{type:"extension_error", extensionPath, event, error}`).
+    ///
+    /// `extensionPath` is upstream's display path for the extension that
+    /// threw. pir identifies an extension by the sanitized identity the
+    /// runtime records at load (`extension_identity`: the part that names the
+    /// extension, never the user's home directory), so that identity is what
+    /// the frame carries; an id with no identity (a dispatch-level failure
+    /// recorded with id 0) falls back to the raw id.
+    ///
+    /// The frames ride the session-event bridge (`line_tx`) so they stay
+    /// ordered behind the events already emitted on the same request; without
+    /// a bridge (no attached session) they are dropped, exactly like a
+    /// session event.
+    async fn emit_extension_errors(&self, errors: &[crate::extensions::EventError]) {
+        if errors.is_empty() {
+            return;
+        }
+        let Some(line_tx) = self
+            .session_event_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let identities: Vec<Option<String>> = errors
+            .iter()
+            .map(|error| {
+                self.session
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|session| session.extensions_handle())
+                    .and_then(|extensions| extensions.extension_identity(error.ext_id))
+            })
+            .collect();
+        let frames: Vec<Value> = errors
+            .iter()
+            .zip(identities)
+            .map(|(error, identity)| {
+                json!({
+                    "type": "extension_error",
+                    "extensionPath": identity
+                        .unwrap_or_else(|| format!("extension#{}", error.ext_id)),
+                    "event": error.event,
+                    "error": error.error,
+                })
+            })
+            .collect();
+        let queued = tokio::task::spawn_blocking(move || {
+            for frame in frames {
+                if line_tx.send(OutWire::Value(frame)).is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        let _ = queued;
+    }
+
     /// Bind `get_commands`' discovery context to a session's cwd and the agent
     /// dir in effect when that session was built.
     fn bind_resource_env(&self, cwd: impl Into<PathBuf>) {
@@ -2104,7 +2166,8 @@ impl RpcServerState {
                 // pir's historical `isError` boolean: the boolean is what the
                 // RPC client and the TUI's status line read, and it is exactly
                 // upstream's `success`/error signal (a non-zero exit code).
-                let mut payload = serde_json::to_value(&result).map_err(|error| error.to_string())?;
+                let mut payload =
+                    serde_json::to_value(&result).map_err(|error| error.to_string())?;
                 if let Some(map) = payload.as_object_mut() {
                     map.insert(
                         "isError".to_owned(),
@@ -2136,8 +2199,18 @@ impl RpcServerState {
                     serde_json::to_value(&result).map_err(|error| error.to_string())?,
                 ));
             }
-            crate::agent_session::UserBashOutcome::Aborted => {
-                return Err("bash command aborted by an extension handler".to_owned());
+            crate::agent_session::UserBashOutcome::Aborted { errors } => {
+                // Upstream reports every handler failure through the
+                // extension runtime's `onError` as its own frame
+                // (`rpc-mode.ts:370-372`), and the `bash` request is refused
+                // with the handler's message -- a generic sentence left the
+                // client with no idea what the extension said (PIR-BIN-138).
+                self.emit_extension_errors(&errors).await;
+                let message = errors
+                    .last()
+                    .map(|error| error.error.clone())
+                    .unwrap_or_else(|| "bash command aborted by an extension handler".to_owned());
+                return Err(message);
             }
             crate::agent_session::UserBashOutcome::Local => {}
         }

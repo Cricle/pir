@@ -1115,11 +1115,16 @@ pub async fn dispatch_user_bash_with_host(
     {
         Ok(outcome) => {
             // A handler threw or returned an invalid shape (reported by the
-            // dispatch layer): abort instead of running locally (P1-1).
+            // dispatch layer): abort instead of running locally (P1-1). The
+            // failures ride the outcome so the host can emit the upstream
+            // `extension_error` frame and quote the handler's own message
+            // (PIR-BIN-138); `aborted` without a recorded error still refuses.
             if !outcome.errors.is_empty()
                 || outcome.result.get("aborted").and_then(JsonValue::as_bool) == Some(true)
             {
-                return UserBashOutcome::Aborted;
+                return UserBashOutcome::Aborted {
+                    errors: outcome.errors,
+                };
             }
             let result = &outcome.result;
             if let Some(bash_result) = result.get("result").filter(|value| value.is_object()) {
@@ -1163,7 +1168,16 @@ pub async fn dispatch_user_bash_with_host(
         }
         Err(error) => {
             crate::ext_diag!("[ext] user_bash dispatch failed: {error}");
-            UserBashOutcome::Aborted
+            UserBashOutcome::Aborted {
+                errors: vec![crate::extensions::EventError {
+                    // A dispatch-level failure has no handler identity; the
+                    // frame still carries the event it happened on.
+                    ext_id: 0,
+                    event: "user_bash".to_owned(),
+                    error: error.to_string(),
+                    timed_out: false,
+                }],
+            }
         }
     }
 }

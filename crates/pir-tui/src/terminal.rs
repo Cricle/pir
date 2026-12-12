@@ -31019,8 +31019,15 @@ async fn run_user_bash(
         // Upstream interactive-mode does not fall back to local execution when
         // a user_bash handler failed (P1-1); the failed attempt is still a
         // transcript fact, recorded as cancelled.
-        pir_core::agent_session::UserBashOutcome::Aborted => {
-            let output = "bash command not run: a user_bash extension handler failed".to_string();
+        pir_core::agent_session::UserBashOutcome::Aborted { errors } => {
+            // The extension's own failure message is what the user needs to
+            // see (upstream reports every handler error through the runtime's
+            // `onError`); the generic sentence is the fallback for an abort with
+            // no recorded error.
+            let output = match errors.last() {
+                Some(error) => format!("bash command not run: {}", error.error),
+                None => "bash command not run: a user_bash extension handler failed".to_string(),
+            };
             let result = pir_core::agent_session::BashResult {
                 output: output.clone(),
                 exit_code: None,

@@ -274,7 +274,14 @@ pub enum UserBashOutcome {
     Operations { operations: JsonValue },
     /// A handler threw or returned an invalid shape: the command is NOT run
     /// locally (upstream interactive-mode refuses the fallback).
-    Aborted,
+    ///
+    /// `errors` are the handler failures that caused the refusal, in dispatch
+    /// order. Upstream reports each one through the extension runtime's
+    /// `onError` (`rpc-mode.ts:370-372` →
+    /// `{type: "extension_error", extensionPath, event, error}`), and the RPC
+    /// host answers the `bash` request with the handler's own message rather
+    /// than a generic sentence (PIR-BIN-138).
+    Aborted { errors: Vec<EventError> },
 }
 
 /// Metadata for an extension-registered LLM tool (no `execute` —that stays
