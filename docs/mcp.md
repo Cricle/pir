@@ -35,11 +35,12 @@ Each server entry may pin `protocol` (upstream v1.8.0 `McpProtocolMode`):
 
   The `initialize` request itself always asks for `2025-11-25` (upstream `LATEST_PROTOCOL_VERSION`), never for
   the stateless revision: `2026-07-28` has no `initialize` handshake, so asking for it would leave a server that
-  honours the request answering with a version this client rejects. Known limit of the fallback: the linked
-  `rmcp` does not complete a stateless `server/discover` over stdio (it validates the answer as an `initialize`
-  result: `expect initialized result, but received: …InitializeResult`), so a stateless-only stdio server still
-  fails after the restart. The shipped upstream bundle has no stateless fallback at all, so this is not a
-  regression against it.
+  honours the request answering with a version this client rejects. A `server/discover` handshake accepts the
+  stateless revision as its negotiated version (upstream checks `SUPPORTED_PROTOCOL_VERSIONS` only in
+  `initialize()`). Dependency limit of the fallback: the linked `rmcp` deserializes `server/discover` results
+  into a `DiscoverResult` that requires `resultType`, `ttlMs` and `cacheScope`, while upstream pi tolerates a
+  result carrying only `supportedVersions` and `capabilities`. A stateless server that omits those base fields
+  therefore still fails after the restart; a spec-conformant 2026-07-28 server (they carry the fields) connects.
 - `"2026-07-28"` — speaks only the stateless revision: every request carries the protocol version and client
   info/capabilities in `_meta`, with no `initialize` and no session. Use it for a server that has no handshake.
 

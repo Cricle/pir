@@ -903,6 +903,14 @@ struct ConnectedService {
     stderr_tail: Option<Arc<Mutex<Vec<u8>>>>,
     client_options: McpClientOptions,
     handlers: RequestHandlers,
+    /// True when the handshake was `server/discover`. Such a handshake
+    /// negotiates the stateless revision, which is not in
+    /// [`super::protocol::SUPPORTED_PROTOCOL_VERSIONS`] on purpose: that list
+    /// is what an `initialize` answer may name, and `2026-07-28` has no
+    /// handshake to answer. Upstream makes the same split — only
+    /// `initialize()` checks the list (`client.ts:408`); `discover()` accepts
+    /// the stateless revision (`client.ts:427`).
+    stateless_handshake: bool,
 }
 
 /// The live rmcp client service plus pir's connection bookkeeping.
@@ -1173,6 +1181,9 @@ impl McpClient {
             client_options,
             lifecycle,
         } = options;
+        // `Auto` maps to `Initialize` in the stdio/HTTP constructors, so the
+        // only non-`Initialize` lifecycle here is the stateless handshake.
+        let stateless_handshake = matches!(lifecycle, ClientLifecycleMode::Discover { .. });
         let handlers: RequestHandlers = Arc::new(RwLock::new(HashMap::new()));
         let handler = PirClientHandler::new(HandlerOptions {
             roots: client_options.roots.clone(),
@@ -1217,6 +1228,7 @@ impl McpClient {
                 stderr_tail,
                 client_options,
                 handlers,
+                stateless_handshake,
             },
         )
         .await
@@ -1238,6 +1250,7 @@ impl McpClient {
             stderr_tail,
             client_options,
             handlers,
+            stateless_handshake,
         } = connected;
         let mut protocol_version = None;
         let mut capabilities = None;
@@ -1246,9 +1259,16 @@ impl McpClient {
         if let Some(info) = service.peer_info() {
             // Servers answer with their own latest version; reject versions
             // we do not support and drop the connection (upstream client.ts:
-            // `SUPPORTED_PROTOCOL_VERSIONS` check + close).
+            // `SUPPORTED_PROTOCOL_VERSIONS` check + close). A `server/discover`
+            // handshake negotiates the stateless revision, which the list
+            // omits because it has no `initialize` handshake — upstream checks
+            // the list only in `initialize()` (`client.ts:408`), not in
+            // `discover()` (`client.ts:427`).
             let version = info.protocol_version.as_str().to_owned();
-            if !super::protocol::SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
+            let supported = super::protocol::SUPPORTED_PROTOCOL_VERSIONS
+                .contains(&version.as_str())
+                || (stateless_handshake && version == STATELESS_REVISION);
+            if !supported {
                 let _ = tokio::time::timeout(CLOSE_TIMEOUT, service.cancel()).await;
                 // `cancel` consumes the service and awaits its task, which drops
                 // the stdio transport and runs its `ChildGuard`: the child was

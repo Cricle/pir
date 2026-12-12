@@ -70,6 +70,10 @@ const MOCK_EXECUTE_THEN_CLOSE: &str = "execute-then-close";
 /// records that version to [`ECHO_VERSION_LOG_ENV`] so a test can assert what
 /// went on the wire.
 const MOCK_ECHO_VERSION: &str = "echo-version";
+/// A server that only speaks the stateless `2026-07-28` revision: it answers
+/// `initialize` with the reserved -32020 code and `server/discover` with the
+/// shape upstream pi accepts (`supportedVersions` + `capabilities`).
+const MOCK_STATELESS: &str = "stateless";
 
 /// Where an echo-version child records the `protocolVersion` it was asked for.
 const ECHO_VERSION_LOG_ENV: &str = "PIR_W13_ECHO_VERSION_LOG";
@@ -161,6 +165,22 @@ fn serve_mock(mode: &str, delay_ms: u64, init_delay_ms: u64) {
                     // startup budget cancels it).
                     continue;
                 }
+                if mode == MOCK_STATELESS {
+                    // The stateless revision has no handshake: the server
+                    // answers with the reserved code that means "use
+                    // server/discover" (upstream `STATELESS_ERROR_CODES`,
+                    // `protocol/stateless.ts:12-21`).
+                    let line = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32020,
+                            "message": "initialize is not supported by the stateless revision; use server/discover",
+                        },
+                    });
+                    write_line(&stdout, &line);
+                    continue;
+                }
                 if init_delay_ms > 0 {
                     std::thread::sleep(Duration::from_millis(init_delay_ms));
                 }
@@ -193,6 +213,22 @@ fn serve_mock(mode: &str, delay_ms: u64, init_delay_ms: u64) {
             }
             "tools/list" => Some(json!({
                 "tools": [{ "name": "work", "inputSchema": { "type": "object" } }],
+            })),
+            "server/discover" if mode == MOCK_STATELESS => Some(json!({
+                // The shape the real 2026-07-28 revision defines (rmcp's
+                // `DiscoverResult` requires these base fields) with the
+                // server name in `_meta` as upstream reads it.
+                "resultType": "complete",
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": { "tools": {} },
+                "instructions": "Stateless mock",
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "w13b-stateless", "version": "1.0.0"
+                    }
+                },
             })),
             "tools/call" => {
                 match mode {
@@ -1180,6 +1216,60 @@ fn the_initialize_handshake_asks_for_a_version_it_can_accept() {
         requested, LATEST_PROTOCOL_VERSION,
         "upstream asks for LATEST_PROTOCOL_VERSION, not the raw SDK default"
     );
+}
+
+/// A stateless-only stdio server (`initialize` rejected with -32020,
+/// `server/discover` answers `2026-07-28`) must connect, both through the
+/// `auto` restart and through an explicit `protocol: "2026-07-28"`.
+///
+/// The pinned defect: after the discover handshake negotiated `2026-07-28`,
+/// `finish_connect` re-checked the negotiated version against
+/// `SUPPORTED_PROTOCOL_VERSIONS` — a list that deliberately omits the
+/// stateless revision because it has no `initialize` handshake to answer.
+/// The connection therefore died at its own handshake:
+///
+///     MCP server "stateless" failed to connect: MCP protocol error:
+///     MCP server selected unsupported protocol version 2026-07-28
+///
+/// Upstream checks that list only in `initialize()` (`client.ts:408`);
+/// `discover()` accepts the stateless revision (`client.ts:427`).
+#[test]
+fn a_stateless_only_server_connects_and_registers_its_tools() {
+    for explicit_protocol in [false, true] {
+        let manager = McpManager::without_log(&std::env::current_dir().expect("cwd"));
+        let (command, args) = in_binary_mock_spawn();
+        let mut config = json!({
+            "command": command,
+            "args": args,
+            "env": { "PIR_W13_MOCK": MOCK_STATELESS },
+            "timeout": 20,
+        });
+        if explicit_protocol {
+            config["protocol"] = json!("2026-07-28");
+        }
+        let config: McpServerConfig = serde_json::from_value(config).expect("stateless config");
+        manager.registry().register(McpServerEntry {
+            name: "stateless".to_owned(),
+            config,
+            source: McpServerSource::Extension("w13b".to_owned()),
+        });
+        runtime().block_on(async {
+            let report = manager.discover_all_bounded(Duration::from_secs(30)).await;
+            assert!(
+                report.failed.is_empty(),
+                "a stateless-only server must connect (explicit protocol: {explicit_protocol}): {report:?}"
+            );
+            assert_eq!(
+                report
+                    .snapshot
+                    .get("stateless")
+                    .map(|tools| tools.iter().map(|tool| tool.tool.name.as_str()).collect::<Vec<_>>()),
+                Some(vec!["work"]),
+                "the stateless server's tools must be registered (explicit protocol: {explicit_protocol})"
+            );
+            manager.shutdown().await;
+        });
+    }
 }
 
 /// A failing server is recorded with a bounded reason and the healthy sibling
