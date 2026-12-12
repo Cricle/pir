@@ -1647,9 +1647,11 @@ pub fn current_system_message_from_entries<E: Borrow<FileEntry>>(
 /// the whole `SessionProjection` (one clone of every message) just to read one
 /// string. This walks the retained entries backwards instead, applies the same
 /// context-edit replacement/omission rules, and returns exactly what the
-/// projection-based walk returned: the first non-aborted assistant message
-/// decides (an all-whitespace one yields `None`, it does not fall through to
-/// an older message).
+/// projection-based walk returned: the last assistant message whose turn ended
+/// normally (`stop`) or that carries text decides. A text-less turn from a
+/// non-normal ending (tool use, aborted, failed) is skipped and the search
+/// continues to the previous reply; an all-whitespace normally-stopped reply
+/// still yields `None` rather than falling through to an older message.
 pub fn last_assistant_text_from_entries<E: Borrow<FileEntry>>(
     entries: &[E],
     leaf_id: Option<&str>,
@@ -1695,7 +1697,16 @@ pub fn last_assistant_text_from_entries_indexed<E: Borrow<FileEntry>>(
             .and_then(|edit| edit.replacement.as_ref())
             .map(|replacement| content_blocks(&replacement.content));
         let content: &[ContentBlock] = replaced.as_deref().unwrap_or(&assistant.content);
-        if assistant.stop_reason == StopReason::Aborted && content.is_empty() {
+        // Upstream `getLastAssistantText` (agent-session.ts:4564-4587) keeps
+        // the last message that ENDED NORMALLY or carries text; a text-less
+        // turn from a non-normal ending (tool use, aborted, failed) is
+        // skipped — the search continues to the previous reply. A normal
+        // `stop` with no text still IS the last reply (returns empty).
+        let has_text = content.iter().any(|block| match block {
+            ContentBlock::Text(text) => !text.text.trim().is_empty(),
+            _ => false,
+        });
+        if assistant.stop_reason != StopReason::Stop && !has_text {
             continue;
         }
         let text: String = content

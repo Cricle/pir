@@ -488,12 +488,23 @@ impl AgentSession {
 
 /// The message-list walk behind [`AgentSession::last_assistant_text`]
 /// (ephemeral history).
+///
+/// Same rule as the persisted reader ([`crate::session_manager::projection`]'s
+/// `last_assistant_text_from_entries_indexed`) and upstream
+/// `getLastAssistantText` (agent-session.ts:4564-4587): the last assistant
+/// message that ENDED NORMALLY or carries text. A text-less turn from a
+/// non-normal ending (tool use, aborted, failed) is skipped and the search
+/// continues to the previous reply.
 fn last_assistant_text_in(messages: &[Message]) -> Option<String> {
     for message in messages.iter().rev() {
         let Message::Assistant(assistant) = message else {
             continue;
         };
-        if assistant.stop_reason == StopReason::Aborted && assistant.content.is_empty() {
+        let has_text = assistant.content.iter().any(|block| match block {
+            ContentBlock::Text(text) => !text.text.trim().is_empty(),
+            _ => false,
+        });
+        if assistant.stop_reason != StopReason::Stop && !has_text {
             continue;
         }
         let text = assistant
