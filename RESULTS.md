@@ -389,7 +389,13 @@ approval_id 授权面、审批消费持久化等门禁修复）。
     - `mcp_integration::default_max_total_timeout…` 单独 **PASS 3.4s**
       （全量时 11.8s）；
     - `shell_command_timeout::a_shell_that_exited_before_a_chatty…`
-      单独 **PASS 2.8s**（全量时 6.3s）；
+      全量时失败（`The shell exited with code 0` 缺失）。收口核实：产品侧
+      的 `biased` select 与上游 `exit`/timeout 监听语义一致（shell 先退出 →
+      `shellExit` 有值；deadline 先到 → 该注解确实不该出现），单独与
+      10 路并行各重跑均 PASS；根因是夹具的 1 秒预算在满载机器上可能连
+      MSYS shell 的启动都覆盖不了（shell 还没跑起来就超时，注解自然缺失）。
+      已把夹具的 `timeout` 改为 2 秒并保留全部断言，改后 20/20 并行 PASS
+      （单跑 2.4s）。
     - `http_shims::server_streams_chunked_request_body_to_handler`
       单独 PASS。
     全部为 CPU/IO 争用导致的计时失败，无代码回归（机器空闲时 CPU 0%、
