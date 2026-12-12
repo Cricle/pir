@@ -129,6 +129,13 @@ const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// an idle session wakes twice a second instead of twenty times.
 const UI_POLL_MAX_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Idle cadence for the extension shutdown watcher (see `serve`): with no
+/// command arriving and no run settling, nothing else re-checks the latch, so
+/// an idle `ctx.shutdown()` (upstream issue #11599 / fix #11746) needs a tick.
+/// The check is one mutex plus a short vector scan, and it only runs while the
+/// host is idle.
+const SHUTDOWN_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// The next extension-UI poll interval: `found` (the last poll drained at
 /// least one notification) resets to the 50 ms base; an empty poll doubles the
 /// current interval up to the 500 ms ceiling. Pure so the backoff policy can
@@ -1117,8 +1124,8 @@ impl RpcServerState {
                 "protocol": "pir-rpc-jsonl",
             }))),
             "list" => self.handle_list(),
-            "create" => self.handle_create(&value, out),
-            "attach" => self.handle_attach(&value, out),
+            "create" => self.handle_create(&value, out).await,
+            "attach" => self.handle_attach(&value, out).await,
             "steer" => self.handle_steer(&value),
             "follow_up" => self.handle_follow_up(&value),
             // Upstream `abort` answers with bare success (no data payload) AND
@@ -1412,11 +1419,7 @@ impl RpcServerState {
     /// serialized by [`crate::coding_agent::json::to_session_event_json`] and
     /// streamed BARE on stdout like every other protocol line — including
     /// outside prompt runs (manual `compact`, idle steering, RPC `bash`).
-    fn build_and_attach(
-        &self,
-        session: Option<SessionManager>,
-        out: &Out,
-    ) -> Result<Option<Value>, String> {
+    fn build_and_attach(&self, session: Option<SessionManager>) -> Result<Arc<AgentSession>, String> {
         // Replacing the session while a prompt run is in flight would let the
         // old run and the new session interleave frames on the same output.
         if self.run_in_flight() {
@@ -1514,16 +1517,37 @@ impl RpcServerState {
         *self
             .session
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(agent_session);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&agent_session));
         // Bind the command-discovery context to the session just built: the
         // cwd its storage carries, and the agent dir resolved NOW (the same
         // moment the factory resolved the session's configuration), so a
         // later agent-dir change cannot redirect `get_commands`.
         self.bind_resource_env(session_cwd.unwrap_or_else(current_cwd_string));
-        Ok(Some(data))
+        Ok(Some((data, agent_session)))
     }
 
-    fn handle_create(&self, value: &Value, out: &Out) -> CommandOutcome {
+    /// Dispatch `session_start` at ATTACH, before the attach/create response
+    /// (and so before any command the client sends next) reaches the wire.
+    ///
+    /// Upstream's RPC host awaits `session.bindExtensions` before its read
+    /// loop (`rpc-mode.ts:338/397`), and `bindExtensions` emits the session's
+    /// startup event (`agent-session.ts:3498`). pir deferred that event to the
+    /// first prompt (`ensure_session_start` from the prompt path), so an
+    /// extension that armed a timer, registered a tool, or called
+    /// `ctx.shutdown()` from `session_start` did nothing until the client
+    /// prompted — a sync shutdown there could never end an idle host
+    /// (upstream #11599/#11746).
+    ///
+    /// Called AFTER `build_and_attach` installed the event bridge and
+    /// published the session: an entry a handler appends, a status it queues,
+    /// and the `ctx` facade it reads must all see the live session. The
+    /// dispatch is once-guarded (`ensure_session_start`), so the prompt paths
+    /// never re-emit.
+    async fn dispatch_attach_session_start(session: &AgentSession) {
+        session.ensure_session_start().await;
+    }
+
+    async fn handle_create(&self, value: &Value, out: &Out) -> CommandOutcome {
         let cwd = value
             .get("cwd")
             .and_then(Value::as_str)
@@ -1531,15 +1555,19 @@ impl RpcServerState {
             .unwrap_or_else(current_cwd_string);
         let session = SessionManager::create(&cwd, &self.session_dir)
             .map_err(|error| format!("cannot create session: {error}"))?;
-        self.build_and_attach(Some(session), out).map_err(|error| {
+        let outcome = self.build_and_attach(Some(session), out).map_err(|error| {
             if std::env::var_os("PIR_DEBUG_RPC").is_some() {
                 eprintln!("[rpc-debug] create attach failed: {error}");
             }
             error
-        })
+        })?;
+        if let Some((_, session)) = &outcome {
+            Self::dispatch_attach_session_start(session).await;
+        }
+        Ok(outcome.map(|(data, _)| data))
     }
 
-    fn handle_attach(&self, value: &Value, out: &Out) -> CommandOutcome {
+    async fn handle_attach(&self, value: &Value, out: &Out) -> CommandOutcome {
         let session = match value.get("session").and_then(Value::as_str) {
             Some(name) => self
                 .resolve_session_file(name)
@@ -1547,7 +1575,11 @@ impl RpcServerState {
             None => SessionManager::continue_recent(&self.session_dir, &current_cwd_string())
                 .map_err(|error| format!("cannot open recent session: {error}"))?,
         };
-        self.build_and_attach(Some(session), out)
+        let outcome = self.build_and_attach(Some(session), out)?;
+        if let Some((_, session)) = &outcome {
+            Self::dispatch_attach_session_start(session).await;
+        }
+        Ok(outcome.map(|(data, _)| data))
     }
 
     async fn handle_prompt(&self, value: &Value, out: &Out) -> Result<(), String> {
@@ -2869,6 +2901,18 @@ pub struct RpcServer {
     /// hands `runRpcMode` the session the CLI already created/opened). `None`
     /// keeps the library-embedder behavior: no session until `attach`/`create`.
     startup_session: Option<crate::coding_agent::session_resolve::SessionPlan>,
+    /// Force the PROCESS to exit once `serve` finishes, instead of letting
+    /// the caller's tokio runtime shut down.
+    ///
+    /// Upstream's RPC host ends every path with `process.exit()`; pir's
+    /// `serve` returns instead, which is right for embedders but not for the
+    /// CLI: tokio's stdin reader is a blocking task parked inside
+    /// `ReadFile`/`read(2)`, so dropping the runtime waits for a read that
+    /// only completes when the client closes the pipe. A host-initiated exit —
+    /// an idle `ctx.shutdown()` (#11599), a dead output writer, a startup
+    /// attach error — would then hang until the client happened to close
+    /// stdin. Set by the CLI entry points; `false` for library embedders.
+    exit_process_when_done: bool,
 }
 
 impl RpcServer {
@@ -2879,7 +2923,16 @@ impl RpcServer {
             session_dir,
             factory,
             startup_session: None,
+            exit_process_when_done: false,
         }
+    }
+
+    /// Make `serve` end the process instead of only returning (see
+    /// [`Self::exit_process_when_done`]). The CLI's RPC entry points set this;
+    /// a library embedder must not, or it would take the host process down.
+    pub fn exit_process_when_done(mut self) -> Self {
+        self.exit_process_when_done = true;
+        self
     }
 
     /// Attach `plan`'s session BEFORE the first protocol line is read
@@ -2900,6 +2953,37 @@ impl RpcServer {
     /// Serve the JSON-line protocol until `input` closes or the output writer
     /// dies.
     pub async fn serve<R, W>(&self, input: R, output: W) -> crate::Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let result = self.serve_inner(input, output).await;
+        if self.exit_process_when_done {
+            // CLI process boundary (see [`Self::exit_process_when_done`]):
+            // every teardown in `serve_inner` is done, so leave NOW instead of
+            // returning into a runtime whose stdin reader is still parked in a
+            // blocking read. The client kept the pipe open — exactly the case
+            // an extension-requested exit must handle (`ctx.shutdown()`,
+            // upstream #11599) — and `process.exit` is what upstream's RPC
+            // `shutdown()` does. A closed consumer pipe (`pir rpc | head`)
+            // stays the conventional quiet exit 0, as at the other CLI
+            // boundaries.
+            match &result {
+                Ok(()) => std::process::exit(0),
+                Err(error) if crate::coding_agent::output::is_broken_pipe_error(error) => {
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    // Same shape the binary's `Result` return produces.
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        result
+    }
+
+    async fn serve_inner<R, W>(&self, input: R, output: W) -> crate::Result<()>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -2957,6 +3041,59 @@ impl RpcServer {
             })
         };
 
+        // Idle `ctx.shutdown()` watcher (upstream #11599, fixed in #11746): an
+        // extension can request a shutdown from a timer or promise
+        // continuation while the session is idle — no command arrives and no
+        // run settles, so neither the post-command check nor the
+        // `agent_settled` observer would ever see it. Upstream's shutdown
+        // handler schedules `setImmediate(checkShutdownRequested)` for exactly
+        // that case (`rpc-mode.ts:364-368`); pir's notification queue is
+        // pull-only, so this watcher is that tick.
+        //
+        // It only PEEKS, never consumes: the exit boundary owns the request,
+        // and one raised while a run is streaming must stay latched for that
+        // run's own settled observer. It also wakes only an IDLE host; a busy
+        // one leaves the latch to the run boundary.
+        let shutdown_watcher = {
+            let session_slot = Arc::clone(&state.session);
+            let shutdown_signal = Arc::clone(&state.shutdown_signal);
+            let prompt_claim = Arc::clone(&state.prompt_claim);
+            let storage_claim = Arc::clone(&state.storage_claim);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(SHUTDOWN_IDLE_CHECK_INTERVAL).await;
+                    let session = session_slot
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let Some(session) = session else {
+                        continue;
+                    };
+                    if prompt_claim.load(Ordering::SeqCst)
+                        || storage_claim.load(Ordering::SeqCst)
+                        || session.is_streaming()
+                        || session.is_compacting()
+                    {
+                        continue;
+                    }
+                    let pending = session.shutdown_requested()
+                        || session.extensions_handle().is_some_and(|runtime| {
+                            runtime.has_notification(|notification| {
+                                matches!(notification, Notification::ShutdownRequest)
+                            })
+                        });
+                    if pending {
+                        // One notification is enough: the serve loop either
+                        // exits on it or finds a run that started meanwhile and
+                        // leaves the request latched (the settled observer
+                        // re-raises the signal).
+                        shutdown_signal.notify_one();
+                        return;
+                    }
+                }
+            })
+        };
+
         // Startup attach (upstream `runRpcMode(runtime)`): materialize the
         // CLI's session plan and build the attached session before the read
         // loop, so the very first command already sees it. A failure (stored
@@ -2967,6 +3104,7 @@ impl RpcServer {
                 Ok(session) => session,
                 Err(error) => {
                     ui_poller.abort();
+                    shutdown_watcher.abort();
                     // The writer is a dedicated thread now: dropping the
                     // result receiver plus the `Out` senders closes its
                     // channel, so it drains and exits (no `JoinHandle`).
@@ -2974,7 +3112,17 @@ impl RpcServer {
                     return Err(error);
                 }
             };
-            if let Err(error) = state.build_and_attach(session, &out) {
+            match state.build_and_attach(session, &out) {
+                Ok(Some((_, attached))) => {
+                    // Upstream binds extensions (and so dispatches
+                    // `session_start`) BEFORE the read loop
+                    // (`rpc-mode.ts:338/397`): a handler's timer, tool or
+                    // `ctx.shutdown()` is live from startup, not from the first
+                    // prompt. See `dispatch_attach_session_start`.
+                    RpcServerState::dispatch_attach_session_start(&attached).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
                 // A model-less build (for example the `cli`-only feature row,
                 // or a fresh install before `auth login`) can still serve the
                 // protocol: the client may `set_model`/`create` later. The RPC
@@ -2985,12 +3133,14 @@ impl RpcServer {
                     eprintln!("pir rpc: startup session deferred: {error}");
                 } else {
                     ui_poller.abort();
+                    shutdown_watcher.abort();
                     // See above: dropping the result receiver and the senders
                     // ends the dedicated writer thread.
                     drop(writer);
                     return Err(anyhow::anyhow!(
                         "cannot attach the startup session: {error}"
                     ));
+                }
                 }
             }
         }
@@ -3018,6 +3168,14 @@ impl RpcServer {
                 // below instead of waiting for another input line (upstream
                 // `checkShutdownRequested`, rpc-mode.ts:746/789).
                 _ = state.shutdown_signal.notified() => {
+                    // A request latched just as a prompt arrived must not tear
+                    // down a run: the request stays latched, and the run's
+                    // settled observer re-raises the signal
+                    // (`run_in_flight` reads both claims and the session's
+                    // streaming state).
+                    if state.run_in_flight() {
+                        continue;
+                    }
                     eprintln!("pir rpc: shutdown requested by an extension");
                     break;
                 }
@@ -3206,8 +3364,10 @@ impl RpcServer {
             }
         }
         ui_poller.abort();
+        shutdown_watcher.abort();
         drop(out);
         let _ = ui_poller.await;
+        let _ = shutdown_watcher.await;
         // Bounded writer drain: queued responses/events get their chance to
         // flush, but a sender that outlived the teardown (a leaked `Arc`
         // clone held by a task or a session handler) can no longer hang the
@@ -3544,7 +3704,7 @@ pub async fn run_rpc_with_options(
             max_turns,
         )
     });
-    let mut server = RpcServer::new(PathBuf::from(session_dir), factory);
+    let mut server = RpcServer::new(PathBuf::from(session_dir), factory).exit_process_when_done();
     if let Some(plan) = startup_session {
         server = server.with_startup_session(plan);
     }

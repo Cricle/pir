@@ -236,6 +236,19 @@ impl ExtensionHandle {
             .len()
     }
 
+    /// Whether a queued notification matches `predicate`, WITHOUT consuming
+    /// it. The idle shutdown watcher needs this: a request raised from a timer
+    /// with no command arriving must wake the serve loop, but the request
+    /// itself is consumed at the exit boundary (or by the run's own
+    /// `agent_settled` observer), never by the watcher.
+    pub fn has_notification(&self, predicate: impl Fn(&Notification) -> bool) -> bool {
+        let state = crate::extensions::runtime::lock_state(&self.state);
+        state
+            .notifications
+            .iter()
+            .any(|(_, notification)| predicate(notification))
+    }
+
     /// Queue one host-originated notification on the SAME bounded queue the
     /// JS host functions write (`ctx.ui.*`, `pi.sendMessage`, ...).
     ///
