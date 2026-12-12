@@ -3127,24 +3127,24 @@ impl RpcServer {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                // A model-less build (for example the `cli`-only feature row,
-                // or a fresh install before `auth login`) can still serve the
-                // protocol: the client may `set_model`/`create` later. The RPC
-                // host must not exit on closed stdin just because no startup
-                // model exists. Every command that needs a session reports the
-                // same typed error through the normal dispatch path.
-                if error.contains("no model available") {
-                    eprintln!("pir rpc: startup session deferred: {error}");
-                } else {
-                    ui_poller.abort();
-                    shutdown_watcher.abort();
-                    // See above: dropping the result receiver and the senders
-                    // ends the dedicated writer thread.
-                    drop(writer);
-                    return Err(anyhow::anyhow!(
-                        "cannot attach the startup session: {error}"
-                    ));
-                }
+                    // A model-less build (for example the `cli`-only feature row,
+                    // or a fresh install before `auth login`) can still serve the
+                    // protocol: the client may `set_model`/`create` later. The RPC
+                    // host must not exit on closed stdin just because no startup
+                    // model exists. Every command that needs a session reports the
+                    // same typed error through the normal dispatch path.
+                    if error.contains("no model available") {
+                        eprintln!("pir rpc: startup session deferred: {error}");
+                    } else {
+                        ui_poller.abort();
+                        shutdown_watcher.abort();
+                        // See above: dropping the result receiver and the senders
+                        // ends the dedicated writer thread.
+                        drop(writer);
+                        return Err(anyhow::anyhow!(
+                            "cannot attach the startup session: {error}"
+                        ));
+                    }
                 }
             }
         }

@@ -847,13 +847,8 @@ export default function (pi) {
 #[tokio::test]
 async fn idle_extension_shutdown_ends_the_rpc_host_without_another_command() {
     let temp = TempDir::new("shutdown-timer");
-    let handle = start_extension_runtime(
-        &temp,
-        "shutdown-timer",
-        SHUTDOWN_FROM_TIMER_EXTENSION,
-        None,
-    )
-    .await;
+    let handle =
+        start_extension_runtime(&temp, "shutdown-timer", SHUTDOWN_FROM_TIMER_EXTENSION, None).await;
     let (mut client, _temp) = rpc_pair("shutdown-timer", session_factory(handle)).await;
     // `attach` answers only AFTER the attach-time `session_start` dispatch
     // (the event is emitted before the response, upstream
