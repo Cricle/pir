@@ -561,6 +561,17 @@ impl PickerState {
         }
     }
 
+    /// Call after a search-input key changed `query`. A non-empty changed
+    /// query selects the top (best-match) row; cursor keys leave the query
+    /// unchanged and keep the highlight (upstream
+    /// `session-selector.ts::handleSearchInput`). Clearing the query does
+    /// NOT reset — the user may be backing out of a filter.
+    pub fn note_query_changed(&mut self, previous: &str) {
+        if self.query != previous && !self.query.trim().is_empty() {
+            self.selected = 0;
+        }
+    }
+
     /// Toggle the scope (upstream Tab → `listAll`): the display rebuilds from
     /// the other list and the highlight restarts at the top.
     pub fn toggle_list_all(&mut self) {
@@ -915,7 +926,9 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 let _ = state.start_delete_confirm(Some(path));
                             }
                         } else {
+                            let previous = state.query.clone();
                             state.query.pop();
+                            state.note_query_changed(&previous);
                         }
                     }
                     KeyCode::Enter => {
@@ -933,10 +946,14 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                         return None;
                     }
                     KeyCode::Backspace => {
+                        let previous = state.query.clone();
                         state.query.pop();
+                        state.note_query_changed(&previous);
                     }
                     KeyCode::Char(character) => {
+                        let previous = state.query.clone();
                         state.query.push(character);
+                        state.note_query_changed(&previous);
                     }
                     _ => {}
                 }

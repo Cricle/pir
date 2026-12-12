@@ -229,3 +229,29 @@ fn paint_key_tracks_the_list_itself() {
         "an equal-length rename must repaint"
     );
 }
+
+/// Typing into the filter selects the top match (upstream
+/// `session-selector.ts::handleSearchInput`). Without the reset, a highlight
+/// set before the query survives filtering and Enter resumes a different
+/// session than the row at the top of the filtered list.
+#[test]
+fn changing_the_query_resets_the_selection_to_the_top_match() {
+    let mut state = PickerState::with_all(rows(), rows());
+    state.selected = 2;
+    let previous = state.query.clone();
+    state.query.push('a');
+    state.note_query_changed(&previous);
+    assert_eq!(state.selected, 0, "a non-empty query selects the top row");
+
+    // No-change keys leave `selected` alone.
+    let previous = state.query.clone();
+    state.note_query_changed(&previous);
+    assert_eq!(state.selected, 0);
+
+    // Clearing the query must NOT reset (backing out of a filter).
+    state.selected = 2;
+    let previous = state.query.clone();
+    state.query.clear();
+    state.note_query_changed(&previous);
+    assert_eq!(state.selected, 2, "clearing the filter keeps the highlight");
+}

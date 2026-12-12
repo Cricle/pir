@@ -2774,6 +2774,18 @@ impl Editor {
         let Some(snapshot) = snapshot else {
             return;
         };
+        // Upstream `undo()` calls `exitHistoryBrowsing()` before restoring
+        // the snapshot. Undo while browsing history would otherwise leave
+        // `historyIndex`/`historyDraft` set, so a later Down restored a stale
+        // draft instead of the editor's own content.
+        *self
+            .history_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .history_draft
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         {
             let mut state = self
                 .state
