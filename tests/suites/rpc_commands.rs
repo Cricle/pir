@@ -236,6 +236,28 @@ fn read_response(
     panic!("no {command} response arrived");
 }
 
+/// [`read_response`] correlated by `id` instead of `command`.
+///
+/// Needed for the malformed-`type` cases: their `command` field carries the
+/// client's raw JSON value (`123`, `null`, absent), which a string comparison
+/// cannot address, while the string form is exactly what must NOT be matched.
+fn read_response_by_id(
+    reader: &mut BufReader<std::process::ChildStdout>,
+    id: &str,
+) -> serde_json::Value {
+    for _ in 0..200 {
+        let value = read_line(reader);
+        assert_ne!(
+            value["type"], "event",
+            "events must not be wrapped: {value}"
+        );
+        if value["type"] == "response" && value["id"] == id {
+            return value;
+        }
+    }
+    panic!("no response for id {id} arrived");
+}
+
 // ---------------------------------------------------------------------------
 // Session-control commands that need no model (process level)
 // ---------------------------------------------------------------------------
@@ -377,6 +399,38 @@ fn rpc_session_control_commands_answer_without_a_model() {
     assert_eq!(response["success"], false, "{response}");
     assert_eq!(
         response["error"], "Unknown command: definitely-not-a-command",
+        "{response}"
+    );
+
+    // A malformed `type` still names what the client sent. Upstream echoes
+    // `command.type` verbatim in both fields (`rpc-mode.ts:722-724`): a number
+    // answers `command: 123` / `Unknown command: 123`, JSON null answers
+    // `command: null` / `Unknown command: null`, and a MISSING `type` answers
+    // no `command` field at all plus the text `undefined`.
+    //
+    // Matched by `id`: the helper's `command ==` filter compares JSON values,
+    // so `123` and `"123"` are different answers and must not be confused.
+    send(&mut stdin, r#"{"type":123,"id":"u1"}"#);
+    let response = read_response_by_id(&mut reader, "u1");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["command"], 123, "{response}");
+    assert_eq!(response["error"], "Unknown command: 123", "{response}");
+
+    send(&mut stdin, r#"{"type":null,"id":"u2"}"#);
+    let response = read_response_by_id(&mut reader, "u2");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["command"], serde_json::Value::Null, "{response}");
+    assert_eq!(response["error"], "Unknown command: null", "{response}");
+
+    send(&mut stdin, r#"{"id":"u3"}"#);
+    let response = read_response_by_id(&mut reader, "u3");
+    assert_eq!(response["success"], false, "{response}");
+    assert!(
+        response.get("command").is_none(),
+        "upstream sends no command field when the client sent no type: {response}"
+    );
+    assert_eq!(
+        response["error"], "Unknown command: undefined",
         "{response}"
     );
 

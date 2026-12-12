@@ -524,9 +524,24 @@ fn session_event_wire(event: &crate::agent_session::SessionEvent) -> OutWire {
 /// The wire object of one response line (`type: "response"` + correlation id
 /// + success/data or error).
 fn response_value(id: Option<&str>, command: &str, result: CommandOutcome) -> Value {
+    response_value_with(id, Some(json!(command)), result)
+}
+
+/// [`response_value`] with the `command` field already shaped for the wire.
+///
+/// The unknown-command path needs this: upstream echoes the client's raw
+/// `type` value (`rpc-mode.ts:722-724`), so a non-string `type` must reach the
+/// response as that value rather than as the empty string the dispatch used
+/// for matching.
+fn response_value_with(id: Option<&str>, command: Option<Value>, result: CommandOutcome) -> Value {
     let mut object = Map::new();
     object.insert("type".into(), json!("response"));
-    object.insert("command".into(), json!(command));
+    // Omitted when the client sent no `type` at all: upstream's response is
+    // typed by its `command` field, so it has none to send
+    // (`rpc-mode.ts:722-724` answers a bare `{"id":"b"}` with no `command`).
+    if let Some(command) = command {
+        object.insert("command".into(), command);
+    }
     if let Some(id) = id {
         object.insert("id".into(), json!(id));
     }
@@ -547,6 +562,37 @@ fn response_value(id: Option<&str>, command: &str, result: CommandOutcome) -> Va
 
 /// Result of dispatching one command.
 type CommandOutcome = Result<Option<Value>, String>;
+
+/// The `command` field for an unknown-command response, shaped the way
+/// upstream's response is (`rpc-mode.ts:722-724`):
+///
+/// * a present `type` is passed through with its own JSON type and text — a
+///   string stays `"bogus"`, a number stays `123`, `null` stays `null`;
+/// * a MISSING `type` yields `None`, i.e. no `command` field at all, which is
+///   what upstream sends for a bare `{"id":"b"}` (its template literal still
+///   renders `undefined`, but only in the error message).
+///
+/// The dispatch's match arm already knows the string form (`""` for anything
+/// else), so `fallback` is only the `command` value for the `Err` message.
+fn unknown_command_wire(raw_type: Option<&Value>, fallback: &str) -> Option<Value> {
+    match raw_type {
+        Some(value) => Some(value.clone()),
+        None if fallback.is_empty() => None,
+        None => Some(Value::String(fallback.to_owned())),
+    }
+}
+
+/// The model-facing message for a command this RPC surface does not know.
+/// Upstream builds it from the same raw value (`Unknown command: ${type}`), so
+/// a non-string or missing `type` names what was actually sent
+/// (`Unknown command: 123`, `Unknown command: undefined`).
+fn unknown_command_message(echoed: Option<&Value>) -> String {
+    match echoed {
+        Some(Value::String(text)) => format!("Unknown command: {text}"),
+        Some(other) => format!("Unknown command: {other}"),
+        None => "Unknown command: undefined".to_owned(),
+    }
+}
 
 /// Serialize a session tree WITHOUT recursing over its nesting depth.
 ///
@@ -952,8 +998,16 @@ impl RpcServerState {
     /// reading further commands into a closed channel.
     async fn dispatch(&self, value: Value, out: &Out) -> Result<(), String> {
         let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
-        let command = value
-            .get("type")
+        // The wire value of `type` is kept alongside the string form the
+        // dispatch matches on. Upstream echoes `command.type` as-is in the
+        // unknown-command response (`rpc-mode.ts:722-724`: a JSON `123` answers
+        // `command: 123`, a missing field answers `command: undefined`), so a
+        // client that sent the wrong shape can see what it actually sent.
+        // Collapsing to `""` erased that and produced `Unknown command: ` with
+        // nothing after the colon.
+        let raw_command = value.get("type").cloned();
+        let command = raw_command
+            .as_ref()
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
@@ -1084,7 +1138,24 @@ impl RpcServerState {
             "background_calls" => self.handle_background_calls(),
             "abort_background" => self.handle_abort_background(&value),
             "abort_all_background" => self.handle_abort_all_background(),
-            other => Err(format!("Unknown command: {other}")),
+            other => {
+                // Unknown command: answer with the client's raw `type` value in
+                // `command`, exactly as upstream does (`rpc-mode.ts:722-724`).
+                // Going through the `&str` path would send `""` for a
+                // non-string or missing `type`, which hides what was sent.
+                let echoed = unknown_command_wire(raw_command.as_ref(), other);
+                let response = out
+                    .send(response_value_with(
+                        id.as_deref(),
+                        echoed.clone(),
+                        CommandOutcome::Err(unknown_command_message(echoed.as_ref())),
+                    ))
+                    .await;
+                if !self.run_in_flight() && self.take_extension_shutdown_request() {
+                    self.shutdown_signal.notify_one();
+                }
+                return response;
+            }
         };
         let response = out.response(id.as_deref(), &command, outcome).await;
         // `ctx.shutdown()` raised while idle ends the host after the command
