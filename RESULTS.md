@@ -633,6 +633,12 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   js_register_tool_parses_exposure_fields_and_loadout_hook`）——单跑 0.06 s
   通过，是已知的全量并发/管道退出竞争，重跑全量即 0 failed；不是本分支
   改动引入。
+- **全量测试收口（2026-12-12，PIR-BIN-124 后）**：`cargo nextest run
+  --workspace` **8463/8463 PASS，0 failed，56 skipped**（163.8 s；比上一条
+  多出的 3 条即 PIR-BIN-124 的两个单测与一个真实二进制回归）。
+  `zz_merged_8` 832/832、`zz_merged_1` 的 mode+foreman 142 条、
+  `print_native_session` 16/16。`cargo fmt --all -- --check` 与
+  `cargo clippy -p pir-core --all-targets -- -D warnings` 均干净。
 
 ## 本轮已核实为“记录不改”的项
 
