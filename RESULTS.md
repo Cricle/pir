@@ -639,6 +639,29 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `zz_merged_8` 832/832、`zz_merged_1` 的 mode+foreman 142 条、
   `print_native_session` 16/16。`cargo fmt --all -- --check` 与
   `cargo clippy -p pir-core --all-targets -- -D warnings` 均干净。
+- **`pir task "…" --mode text|json` 静默跑成 print（PIR-BIN-125，已修）**：
+  `print_surface_selected` 只按 flag 决定宿主，把子命令自己的 `--mode`
+  当成 print 选择器——于是 argv 被重新解析成 `["task", "do it"]` 两个
+  prompt，durable task 从未启动。实测（hermetic mock）：`pir task "do it"
+  --mode text` rc 0、**2 个请求**、第一个 user 消息就是字面量 `task`、
+  stdout `DONE`，没有 task 记录；修复后同一命令 rc 0、**1 个请求**（携带
+  真实 objective 与 phase prompt）、stdout `task 7 settled:
+  status=verified lane=small …`。同族受影响面：`version|models|config|
+  list|sessions --mode …` 全部被吞成 prompt。修复沿用上游既有规则
+  （`handlePackageCommand` / `handleConfigCommand` / `runAuthCommand` 都在
+  `parseArgs` 之前只看 `args[0]`）：argv[0] 的子命令拥有自己的 flag，而显式
+  `--print`/`-p` 仍把首词降级为 prompt（保住 PIR-BIN-030 的
+  `version --print` → prompt）。`--mode json task`（flag 在前）仍是 prompt，
+  与上游 `pi --mode json config` 一致。回归 2 条（parse 矩阵 + 真实二进制
+  settle 断言），移除 guard 的负向对照两条全红、PIR-BIN-030 既有用例仍绿。
+  已知未改：`pir interactive --mode json` 仍启动 TUI 并丢弃 `--mode json`
+  （仅 `--mode rpc` 在 interactive 内被尊重），见下方“记录不改”清单。
+- **全量测试收口（2026-12-12，PIR-BIN-125 后）**：`cargo nextest run
+  --workspace` **8466/8466 PASS，0 failed，56 skipped**（172.8 s；比上一条
+  多出的 3 条 = PIR-BIN-125 的 parse 矩阵回归 + 真实二进制 task 宿主回归，
+  以及 prompt_of 里新识别的 `Command::Task` 让既有用例覆盖到它）。
+  `zz_merged_4` cli 过滤 346/346。`cargo fmt --all -- --check` 与
+  `cargo clippy -p pir-core --all-targets -- -D warnings` 均干净。
 
 ## 本轮已核实为“记录不改”的项
 
@@ -654,6 +677,13 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   区分，无法匹配；上游在同样的终端里也做不到（`keys.ts` 只在
   `_kittyProtocolActive` 时匹配 shift+ctrl 序列）。若将来启用 Kitty，
   `key_combo_string` 已经会带上 `shift`，无需改匹配器。
+- **`pir interactive --mode json` 丢弃 `--mode json`（记录不改）**：
+  `interactive` 是显式的“启动 TUI”请求，宿主只在其内部尊重 `--mode rpc`
+  （`run_mode.rs:1103` 的 rpc 分支），`--mode json`/`text` 被忽略、TUI 照常
+  启动。上游没有 `interactive` 子命令，没有可对照的语义；若把它改成
+  “`--mode json` 覆盖子命令”就等于让一个全局 flag 静默改写用户显式点名的
+  宿主，与 PIR-BIN-125 修好的方向相反。想要 JSON 宿主用 flag 在前的
+  `pir --mode json "…"`（实测正确），已在 PIR-BIN-125 台账记录为后续项。
 - **JS overlay 的 Esc 兜底（E10）**：宿主已经按上游语义转发 Esc 给组件
   （`external_overlay_key_route`），真正的保证退出是 Ctrl+C 与请求
   deadline；上游的 custom overlay（如 MCP manager）同样要求组件自己在
