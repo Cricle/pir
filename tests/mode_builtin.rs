@@ -2441,16 +2441,18 @@ async fn persisted_mode_restores_and_rebuilds_the_gate_on_resume() {
 
     // Resume: a fresh plugin instance sees the same session path and the
     // journaled worker call, so it restores foreman and the pending gate.
+    // The transcript is the FLAT message array both hosts publish
+    // (`SessionContextSnapshot.entries`); before PIR-BIN-124 this fixture
+    // wrapped it in `{messages:[...]}`, a shape no host produces, so the
+    // reconstruct path scanned zero messages while appearing to work.
     let session2 = FakeSession::with_path(true, &["subagent", "read"], path.clone());
     session2.set_entries(json!([{
-        "messages": [{
-            "role": "assistant",
-            "content": [{
-                "type": "toolCall",
-                "id": "call-worker",
-                "name": "subagent",
-                "arguments": { "agent": "worker", "task": "write" }
-            }]
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-worker",
+            "name": "subagent",
+            "arguments": { "agent": "worker", "task": "write" }
         }]
     }]));
     let status2 = Arc::new(FakeStatus::default());
@@ -2495,6 +2497,55 @@ async fn persisted_mode_restores_and_rebuilds_the_gate_on_resume() {
     let (_host4, _plugin4) = host_with(session4, Arc::clone(&status4));
     assert_eq!(status4.text("mode"), None);
     assert_eq!(status4.text("mode_phase"), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PIR-BIN-124's foreman half: when the journal is missing but the mode
+/// sidecar still says `foreman`, `reconstruct_gate` rebuilds the worker
+/// generation from `SessionService::entries()`. That array is the FLAT
+/// `Message` list both hosts publish; the scan used to look for
+/// `{messages:[...]}` views, see nothing, and fall through to a journal read
+/// that also finds nothing — so a resumed foreman session silently restarted
+/// at `Planning` with no worker evidence.
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_foreman_gate_rebuilds_from_the_flat_transcript_without_a_journal() {
+    let dir = plan_dir("reconstruct-flat");
+    let path = dir.join("session.jsonl");
+
+    // The sidecar is what tells a fresh host the session is in foreman; no
+    // journal exists, so only the transcript can supply the worker call.
+    std::fs::write(
+        mode_sidecar(&path),
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "mode": "foreman",
+            "settings": { "approvals": "auto", "router": "inline", "worktree": false }
+        }))
+        .expect("encode mode sidecar"),
+    )
+    .expect("write mode sidecar");
+
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    session.set_entries(json!([{
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-worker",
+            "name": "subagent",
+            "arguments": { "agent": "worker", "task": "write the file" }
+        }]
+    }]));
+    let status = Arc::new(FakeStatus::default());
+    let (_host, _plugin) = host_with(session, Arc::clone(&status));
+
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: DELEGATING"),
+        "a worker call in the flat transcript must rebuild the generation; \
+         Planning means the scan saw nothing"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2957,16 +3008,15 @@ async fn preapproved_shell_calls_cannot_satisfy_the_contract_without_the_marker(
     let path = dir.join("session.jsonl");
     let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
     // The command was already in the transcript when the plan was approved;
-    // its call id must be part of the persisted baseline.
+    // its call id must be part of the persisted baseline. Flat message array,
+    // the shape both hosts publish (PIR-BIN-124).
     session.set_entries(json!([{
-        "messages": [{
-            "role": "assistant",
-            "content": [{
-                "type": "toolCall",
-                "id": "call-before",
-                "name": "bash",
-                "arguments": { "command": "python -m unittest" }
-            }]
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-before",
+            "name": "bash",
+            "arguments": { "command": "python -m unittest" }
         }]
     }]));
     let status = Arc::new(FakeStatus::default());
@@ -3406,20 +3456,19 @@ async fn a_resumed_failed_worker_still_blocks_a_later_reviewer_pass() {
     drop(host1);
 
     let session2 = FakeSession::with_path(true, &["subagent", "read"], path);
-    session2.set_entries(json!([{
-        "messages": [
-            {
-                "role": "assistant",
-                "content": [{
-                    "type": "toolCall",
-                    "id": "call-worker",
-                    "name": "subagent",
-                    "arguments": { "agent": "worker", "task": "write the file" }
-                }]
-            },
-            worker_failure_result("call-worker", "error")
-        ]
-    }]));
+    // Flat message array: the real `SessionContextSnapshot.entries` shape.
+    session2.set_entries(json!([
+        {
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-worker",
+                "name": "subagent",
+                "arguments": { "agent": "worker", "task": "write the file" }
+            }]
+        },
+        worker_failure_result("call-worker", "error")
+    ]));
     let status2 = Arc::new(FakeStatus::default());
     let (host2, _plugin2) = host_with(session2, status2);
 
