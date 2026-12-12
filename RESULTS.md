@@ -607,11 +607,12 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   只随原 session 持久化）——记录为预期语义。corrupt `.checks.json` 读作
   无检查、不 panic（记录不改：损坏状态降级为无底线，与 mode sidecar 同策）。
 - **全量测试收口（2026-12-12，PIR-BIN-123 后）**：`cargo nextest run
-  --workspace` **8458/8459 PASS，1 timeout，56 skipped**（252 s）。唯一的
-  timeout 是 `zz_merged_8 g_tools::tool_exposure_virtual_models::
-  js_register_tool_parses_exposure_fields_and_loadout_hook`——单跑 0.06 s
-  通过，是已知的全量并发/管道退出竞争（同一项在早前全量里也偶发），不是
-  本分支改动引入。
+  --workspace` **8460/8460 PASS，0 failed，56 skipped**（140.5 s）。此前
+  同命令的一次 8459 测试 run 出现过 1 个 timeout
+  （`zz_merged_8 g_tools::tool_exposure_virtual_models::
+  js_register_tool_parses_exposure_fields_and_loadout_hook`）——单跑 0.06 s
+  通过，是已知的全量并发/管道退出竞争，重跑全量即 0 failed；不是本分支
+  改动引入。
 
 ## 本轮已核实为“记录不改”的项
 
