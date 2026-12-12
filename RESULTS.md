@@ -683,6 +683,11 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   加的换行拒绝不同——`pir task` 的检查走 durable `CheckSpec`，本来就是
   「一个 script 一个检查」，`true\nfalse` 与 `false && true` 实测都正确
   rc 1 unverified。
+- **全量测试收口（2026-12-12，PIR-BIN-126 后）**：`cargo nextest run
+  --workspace` **8469/8469 PASS，0 failed，56 skipped**（166.8 s；比上一条
+  多出的 3 条即 PIR-BIN-126 的 dry-run 一致性回归）。`cargo fmt --all
+  -- --check`、`cargo clippy -p pir-core --all-targets -- -D warnings`、
+  `cargo clippy --bin pir -- -D warnings` 均干净。
 
 ## 本轮已核实为“记录不改”的项
 
