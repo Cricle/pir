@@ -259,7 +259,43 @@ pub(super) async fn run() -> Result<()> {
         // Same process-local handoff as `--perf-profile`: the mode plugin
         // reads it when it arms the verification floor. Newline-joined so a
         // command containing spaces survives the trip without a second
-        // encoding; commands cannot contain a newline.
+        // encoding.
+        //
+        // PIR-BIN-123: validate the values here, BEFORE the encoding turns
+        // them into something else. `PIR_CHECK` separates commands with `\n`
+        // and the mode plugin drops blank lines, so an empty value would be
+        // filtered out and the flag would silently become a no-op while the
+        // run still reports success; a value containing a newline would
+        // round-trip as several commands, and a model running only one of
+        // them could satisfy the gate. Both are silent reinterpretations of
+        // a user-declared correctness gate, so refuse them with the fix in
+        // the message. (`pir task` is exempt: its checks travel through
+        // `CheckSpec` and are executed as one script each.)
+        if let Some(index) = cli
+            .check
+            .iter()
+            .position(|command| command.trim().is_empty())
+        {
+            eprintln!(
+                "Error: --check value #{} is empty; a declared check must be a command that can \
+                 run and exit 0 (omit the flag if you do not want a check)",
+                index + 1
+            );
+            std::process::exit(1);
+        }
+        if let Some(index) = cli
+            .check
+            .iter()
+            .position(|command| command.contains('\n') || command.contains('\r'))
+        {
+            eprintln!(
+                "Error: --check value #{} contains a newline, which the check handoff uses as \
+                 its command separator; pass each command as its own --check, or join them with \
+                 `&&` / a script file so one value stays one command",
+                index + 1
+            );
+            std::process::exit(1);
+        }
         std::env::set_var("PIR_CHECK", cli.check.join("\n"));
     }
 

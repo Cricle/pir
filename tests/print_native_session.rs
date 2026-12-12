@@ -742,3 +742,134 @@ fn print_refuses_check_when_an_extension_replaces_the_mode_builtin() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PIR-BIN-123 shape 1: an empty or whitespace-only `--check` is a flag with
+/// no command. It used to be filtered out of `PIR_CHECK` silently, so the
+/// run looked verified and exited 0. Reject it before any request, with the
+/// same intent `pir task` already enforces for its `CheckSpec`s.
+#[test]
+fn print_rejects_an_empty_declared_check() {
+    for (label, value) in [("empty", ""), ("blank", "   ")] {
+        let (port, bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+        let dir = temp_dir(&format!("check-{label}"));
+        write_agent(&dir, port);
+        let output = run_pir(
+            &dir,
+            &[
+                "print",
+                "Fix the duration parser.",
+                "--check",
+                value,
+                "--mode",
+                "text",
+                "--no-context-files",
+                "--provider",
+                "mock",
+                "--model",
+                "mock-model",
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "--check {value:?} must be refused, not treated as no check: \
+             stdout={} stderr={stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("--check value #1 is empty"),
+            "the refusal must name the empty value: {stderr}"
+        );
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            0,
+            "refusal must happen before any provider request"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// PIR-BIN-123 shape 2: `PIR_CHECK` uses `\n` as its command separator, so a
+/// single `--check` value containing a newline used to round-trip as several
+/// commands. A model that ran only the last line satisfied the gate. The
+/// value is one command; refuse the ambiguity and name the two supported
+/// spellings.
+#[test]
+fn print_rejects_a_multiline_declared_check() {
+    let (port, bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("check-newline");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "false\ntrue",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a multiline --check must be refused, not split into alternatives: \
+         stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("--check value #1 contains a newline"),
+        "the refusal must explain the separator: {stderr}"
+    );
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        0,
+        "refusal must happen before any provider request"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The documented repeated-flag spelling is untouched: two `--check` values
+/// stay two commands, and the run settles UNVERIFIED when neither runs.
+#[test]
+fn print_accepts_repeated_checks_and_keeps_the_gate() {
+    let (port, _bodies) = spawn_scripted_mock(vec![Step::Text("DONE")]);
+    let dir = temp_dir("check-repeated");
+    write_agent(&dir, port);
+    let output = run_pir(
+        &dir,
+        &[
+            "print",
+            "Fix the duration parser.",
+            "--check",
+            "printf A",
+            "--check",
+            "printf B",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "repeated --check values must still arm the floor: stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("UNVERIFIED"),
+        "the gate must report its verdict: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
