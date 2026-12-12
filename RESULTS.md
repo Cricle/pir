@@ -834,7 +834,24 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   即报 `CleanReport { removed: ["job-old"] }`；真实二进制
   `jobs clean --older-than-days 213503982335 --json` 修前
   `{"removed":["job-old"]}` / 修后 `{"removed":[]}` 且目录仍在；
-  `p0_jobs::` **19/19 PASS**。
+  `p0_jobs::` **20/20 PASS**。
+- **后台子孙持有管道时 job 永远停在 `running`（PIR-BIN-143，已修）**：
+  supervisor 在 `child.wait()` 之后无条件 `join` 两个管道读取线程；后台
+  子孙继承了 stdout/stderr 的写端，EOF 不会到来，于是终态记录（状态/退出码
+  /结束时间）一直不写。实测 `jobs start -- sh -c '(sleep 25; …) & exit 0'`
+  在 3 秒时仍是 `status: running`、`log bytes: 0`，要等子孙退出才变
+  `exited`；`(sleep 60; …) & exit 0` 在 16 秒断言窗口里始终 `Running` /
+  `ended_at_ms: None`。后果是 `jobs wait` 阻塞、`reap` 拒绝、`clean` 跳过，
+  `(sleep 3600; …) &` 就是一个小时。修法对齐 bash 工具已有的有界排空：
+  `LogSink` 增加最后写入时钟，`LOG_DRAIN_GRACE`（500 ms，按到达输出重置）
+  + `LOG_DRAIN_ABSOLUTE_CAP`（5 秒）；用 `AtomicUsize` 跟踪读取线程，正常
+  命令 EOF 后立即结束（零额外等待），读取句柄不再 join 而随 supervisor
+  进程退出。回归
+  `p0_jobs::a_shell_whose_background_descendant_holds_the_pipe_still_finishes_promptly`
+  （60 秒子孙，要求 15 秒内终态且日志含 `SHELL-EXITING`）：回退旧代码即报
+  `status: Running`/`ended_at_ms: None`；真实二进制修后 3 秒即
+  `exited (exit 0)`（日志 14 字节）而子孙还剩 22 秒；`p0_jobs::`
+  **20/20 PASS**；中英文档同步说明「终态取自 shell 本身」。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
