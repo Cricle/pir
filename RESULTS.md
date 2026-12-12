@@ -1290,3 +1290,7 @@ Shared SSE framer, pi-messages block framer and the remote text line reader resc
 ## PIR-BIN-152 — MCP stringified numeric IDs (already landed, verified)
 
 Upstream #12430 is covered by rmcp 3.5.1 (3.5.0 accepted stringified numeric response IDs, scoped to the pending set). Added PIR_MOCK_STRING_IDS to the hermetic MCP mock and a test driving initialize/tools-list/ping through pir's real rmcp client: 1/1 PASS. No production change.
+
+## PIR-BIN-153 — /tree summary includes the selected prompt (fixed)
+
+Resolve the new leaf before collecting the abandoned branch (upstream #12576): a selected user/custom message is now included in the summary, and selecting a user message at the leaf moves to its parent. Branch-summarization suite 19/19 PASS. Commit `3d891fb`.
