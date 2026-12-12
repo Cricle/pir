@@ -247,6 +247,28 @@ pub struct JobSpec {
     pub env: Vec<(String, String)>,
 }
 
+impl JobSpec {
+    /// The command as a human should read it.
+    ///
+    /// A shell on the `env` transport (Git Bash on Windows) carries the command
+    /// in [`crate::coding_agent::tools::PI_BASH_COMMAND`] and leaves
+    /// [`JobSpec::command`] empty on purpose, so the Win32 command line stays
+    /// short. Displaying `command` alone then prints nothing at all, which
+    /// hides what the job runs; the env value is the same command.
+    pub fn display_command(&self) -> &str {
+        if !self.command.trim().is_empty() {
+            return &self.command;
+        }
+        self.env
+            .iter()
+            .find(|(key, value)| {
+                key == crate::coding_agent::tools::PI_BASH_COMMAND && !value.trim().is_empty()
+            })
+            .map(|(_, value)| value.as_str())
+            .unwrap_or(&self.command)
+    }
+}
+
 /// Build the `-c` command string for a caller-supplied argv vector without
 /// losing argument boundaries (`pir jobs start -- prog "two words"`).
 ///

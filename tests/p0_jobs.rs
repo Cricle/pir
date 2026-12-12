@@ -190,6 +190,52 @@ fn manual_meta(root: &Path, id: &str, status: JobStatus) -> JobMeta {
 }
 
 #[test]
+fn a_job_spec_reports_the_command_an_env_transport_carries() {
+    // Git Bash on Windows hands the command over in `PI_BASH_COMMAND` and
+    // leaves `command` empty (a long command would overflow the Win32 command
+    // line). `pir jobs list` / `pir jobs status` printed that empty field, so
+    // the operator could not see what a job ran.
+    let env_spec = JobSpec {
+        command: String::new(),
+        cwd: std::env::current_dir().expect("cwd"),
+        program: "bash".to_owned(),
+        args: vec!["-c".to_owned(), "eval -- \"$PI_BASH_COMMAND\"".to_owned()],
+        env: vec![(
+            pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+            "echo from-env".to_owned(),
+        )],
+    };
+    assert_eq!(
+        env_spec.display_command(),
+        "echo from-env",
+        "the env-transport command is the command: {env_spec:?}"
+    );
+
+    // An argv-transport spec keeps its own `command`, and an empty env value
+    // never becomes the display text.
+    let argv_spec = JobSpec {
+        command: "echo from-argv".to_owned(),
+        env: Vec::new(),
+        ..env_spec.clone()
+    };
+    assert_eq!(argv_spec.display_command(), "echo from-argv");
+
+    let blank_env = JobSpec {
+        command: String::new(),
+        env: vec![(
+            pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+            "   ".to_owned(),
+        )],
+        ..env_spec
+    };
+    assert_eq!(
+        blank_env.display_command(),
+        "",
+        "a blank env value is not a command to display"
+    );
+}
+
+#[test]
 fn job_runs_detached_and_records_exit_code_and_output() {
     let root = temp_root("run");
     let store = job_store(&root);

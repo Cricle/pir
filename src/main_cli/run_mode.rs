@@ -2050,7 +2050,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                         job.exit_code
                             .map(|code| code.to_string())
                             .unwrap_or_else(|| "-".to_owned()),
-                        job.spec.command
+                        job.spec.display_command()
                     );
                 }
             }
@@ -2068,7 +2068,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
             } else {
                 println!("id: {}", meta.id);
                 println!("status: {}", meta.status_line());
-                println!("command: {}", meta.spec.command);
+                println!("command: {}", meta.spec.display_command());
                 println!("cwd: {}", meta.spec.cwd.display());
                 println!(
                     "pid: {}  supervisor: {}",
