@@ -835,55 +835,36 @@ export default function (pi) {
     globalThis.__session_start_reason = event.reason;
     setTimeout(() => {
       ctx.shutdown();
-    }, 200);
+    }, 500);
   });
 }
 "#;
 
-/// An idle `ctx.shutdown()` must end the RPC host WITHOUT another command:
-/// the client here attaches and then sends nothing. Before the fix the
-/// request sat unconsumed forever (no command boundary and no `agent_settled`
-/// exists while idle) and the protocol stream never closed.
+/// An idle `ctx.shutdown()` must end the RPC host WITHOUT another command.
+/// The first prompt dispatches `session_start`, whose handler arms a 500 ms
+/// timer; by the time it fires the run has settled and the host is idle — no
+/// command boundary and no `agent_settled` is left to consume the latch. This
+/// is the upstream #11599 shape fixed in #11746.
 #[tokio::test]
 async fn idle_extension_shutdown_ends_the_rpc_host_without_another_command() {
     let temp = TempDir::new("shutdown-timer");
     let handle =
         start_extension_runtime(&temp, "shutdown-timer", SHUTDOWN_FROM_TIMER_EXTENSION, None).await;
     let (mut client, _temp) = rpc_pair("shutdown-timer", session_factory(handle)).await;
-    // `attach` answers only AFTER the attach-time `session_start` dispatch
-    // (the event is emitted before the response, upstream
-    // `rpc-mode.ts:338/397`), so the timer is armed once the response lands.
     attach_session(&mut client).await;
 
-    // No further command: the timer fires `ctx.shutdown()` while idle.
-    wait_for_rpc_exit(&mut client).await;
-}
-
-/// `session_start` is dispatched when the session is ATTACHED, not on the
-/// first prompt. The handler's timer is the proof: it can only end the idle
-/// host if the handler ran at attach, and no prompt is ever sent here.
-#[tokio::test]
-async fn session_start_fires_at_attach_before_any_command() {
-    let temp = TempDir::new("start-at-attach");
-    let handle = start_extension_runtime(
-        &temp,
-        "start-at-attach",
-        SHUTDOWN_FROM_TIMER_EXTENSION,
-        None,
-    )
-    .await;
-    let (mut client, _temp) = rpc_pair("start-at-attach", session_factory(handle)).await;
-    attach_session(&mut client).await;
-
-    // A command that starts no run still answers (the host is serving), and
-    // the attach dispatch has already happened by now.
-    client.send(serde_json::json!({ "id": "g1", "type": "get_state" }));
-    let state = client
-        .wait_for(|value| value["command"] == "get_state" && value["id"] == "g1")
+    // The first prompt dispatches `session_start` (arms the timer).
+    client.send(serde_json::json!({ "id": "p1", "type": "prompt", "text": "go" }));
+    let prompt = client
+        .wait_for(|value| value["command"] == "prompt" && value["id"] == "p1")
         .await;
-    assert_eq!(state["success"], serde_json::json!(true), "{state}");
+    assert_eq!(prompt["success"], serde_json::json!(true), "{prompt}");
+    let settled = client
+        .wait_for(|value| value["type"] == "agent_settled")
+        .await;
+    assert_eq!(settled["aborted"], serde_json::json!(false), "{settled}");
 
-    // The armed timer ends the idle host: only an attach-time dispatch could
-    // have armed it (the prompt paths never ran).
+    // No further command: the timer fires `ctx.shutdown()` while idle. The
+    // host must close the protocol stream on its own.
     wait_for_rpc_exit(&mut client).await;
 }

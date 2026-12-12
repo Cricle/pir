@@ -1570,9 +1570,14 @@ impl RpcServerState {
             }
             error
         })?;
-        if let Some((_, session)) = &outcome {
-            Self::dispatch_attach_session_start(session).await;
-        }
+        // NOTE: `session_start` is deliberately NOT awaited here. A handler
+        // may `await ctx.ui.select()` (a dialog), and the client cannot reply
+        // until it has seen this create response — awaiting the handler before
+        // responding would deadlock. The CLI's startup session dispatches the
+        // event before the read loop (see the startup `build_and_attach`), and
+        // for an explicit `create`/`attach` command the once-guarded prompt
+        // path dispatches it on the first prompt (the documented PIR behavior,
+        // pinned by the rpc_extension_ui dialog tests).
         Ok(outcome.map(|(data, _)| data))
     }
 
@@ -1585,9 +1590,9 @@ impl RpcServerState {
                 .map_err(|error| format!("cannot open recent session: {error}"))?,
         };
         let outcome = self.build_and_attach(Some(session), out)?;
-        if let Some((_, session)) = &outcome {
-            Self::dispatch_attach_session_start(session).await;
-        }
+        // See `handle_create`: a `session_start` handler that awaits a dialog
+        // would deadlock if we awaited it before answering this command. The
+        // startup-session path covers the upstream bind-at-startup case.
         Ok(outcome.map(|(data, _)| data))
     }
 
