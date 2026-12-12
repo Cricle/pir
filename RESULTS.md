@@ -688,6 +688,32 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   多出的 3 条即 PIR-BIN-126 的 dry-run 一致性回归）。`cargo fmt --all
   -- --check`、`cargo clippy -p pir-core --all-targets -- -D warnings`、
   `cargo clippy --bin pir -- -D warnings` 均干净。
+- **未知 `--task-id` 被报成“恢复了错误的 transcript”（PIR-BIN-127，已修）**：
+  `resolve_resume_transcript` 只返回路径，丢弃了“这条 transcript 来自
+  per-task 指针还是 store-wide legacy 指针”这一位，于是
+  `verify_transcript_task_association` 只能看到 id 不匹配，一律输出
+  「belongs to task N, not task M; refusing to resume the wrong transcript」。
+  实测：store 里只有 task 7 时，`pir task --task-id 999999` 读的是 task 7 的
+  transcript，报错却像在指责用户把两条 transcript 搞混了——而 999999 根本
+  从未创建，且报错没给任何出路。修复让解析器返回
+  `ResumeTranscript { path, from_per_task_pointer }`，校验器据此分两种措辞：
+  per-task 指针指向别的任务 → 警告 store 被改过、需要人工检查；legacy
+  fallback → 直接说「该 task 不存在」并给出两条出路
+  （`--task-id <recorded>` 恢复真实任务，或重新 `pir task "<objective>"`）。
+  拒绝本身不变（绝不打开不匹配的 transcript）。回归 1 条真实二进制用例
+  （建 task 7 → resume 999999），只回退旧句子的负向对照即红；
+  `--task-id 7/8` 仍 rc 0 正常 settle。
+- **全量测试收口（2026-12-12，PIR-BIN-127 后）**：`cargo nextest run
+  --workspace` **8470/8470 PASS，0 failed，56 skipped**（171.8 s）。首次全量
+  出现 3 个红：`task_resume_refuses_a_transcript_recorded_for_another_task`
+  是本轮改措辞后需要同步的断言（已改为校验新的 per-task 警告文案，仍断言
+  rc 1）；另两个
+  （`openai_stream_applies_backpressure_at_the_queue_bound`、
+  `valid_arguments_are_left_untouched` / 复跑后的
+  `js_register_tool_parses_exposure_fields_and_loadout_hook`）单跑均
+  0.02–0.2 s 通过，是已知的全量并发 flake，重跑全量即 0 failed。
+  `cargo fmt --all -- --check`、`cargo clippy -p pir-core --all-targets --
+  -D warnings`、`cargo clippy --bin pir -- -D warnings` 均干净。
 
 ## 本轮已核实为“记录不改”的项
 
