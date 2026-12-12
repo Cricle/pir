@@ -2288,13 +2288,14 @@ fn dry_run_report(
     policy: &pir::session_manager::SessionRetentionPolicy,
 ) -> pir::session_manager::PruneReport {
     use pir::session_manager::{
-        is_durable_task_store_root, plan_session_prune, scan_session_files_with_notices,
-        PruneReport, SessionRetentionPolicy,
+        is_durable_task_store_root, plan_session_prune_report, PruneReport, SessionRetentionPolicy,
     };
 
-    /// Plan one directory WITHOUT deleting: the dry run must mirror the real
-    /// pass's decisions (including the durable-store refusal) without its
-    /// mutations.
+    /// Plan one directory WITHOUT deleting. The per-file decisions (the live
+    /// writer lock, the 1h active-write safety window, the header re-read)
+    /// live in `plan_session_prune_report`, so this loop only has to walk and
+    /// merge — the dry run and the real pass cannot disagree about what is
+    /// deletable right now (PIR-BIN-126).
     fn plan_dir(dir: &std::path::Path, policy: &SessionRetentionPolicy, report: &mut PruneReport) {
         if is_durable_task_store_root(dir) {
             report.notices.push(format!(
@@ -2303,13 +2304,7 @@ fn dry_run_report(
             ));
             return;
         }
-        let (files, notices) = scan_session_files_with_notices(dir);
-        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
-        report.kept += plan.kept;
-        report.removed.extend(plan.remove);
-        // Ignored files are informational, not failures (they were never
-        // eligible for deletion).
-        report.notices.extend(notices);
+        report.merge(plan_session_prune_report(dir, policy, None));
     }
 
     fn visit(

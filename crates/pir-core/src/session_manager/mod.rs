@@ -201,8 +201,8 @@ impl SessionTailPage {
     }
 }
 pub use retention::{
-    format_prune_report, is_durable_task_store_root, plan_session_prune, prune_session_dir,
-    prune_sessions_root, resolve_all_prune_root, same_path, scan_session_files,
+    format_prune_report, is_durable_task_store_root, plan_session_prune, plan_session_prune_report,
+    prune_session_dir, prune_sessions_root, resolve_all_prune_root, same_path, scan_session_files,
     scan_session_files_with_notices, session_sidecar_paths, task_pointer_target, PlannedPrune,
     PrunePlan, PruneReason, PruneReport, SessionFileInfo, SessionRetentionPolicy,
 };

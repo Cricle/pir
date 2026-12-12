@@ -847,6 +847,114 @@ pub fn plan_session_prune(
     }
 }
 
+/// Why the executing pass would refuse one planned deletion right now.
+///
+/// Each variant maps to a `continue` in [`execute_plan`]; the dry run has to
+/// make the same decisions or it promises deletions the real pass will not
+/// perform (PIR-BIN-126).
+enum PlannedSkip {
+    /// A live writer lock, or a file inside the active-write safety window.
+    Active,
+    /// The candidate is no longer a regular file (or vanished).
+    Gone,
+    /// The header no longer parses as a session.
+    NotASession(String),
+}
+
+/// Whether the executing pass would delete this candidate right now.
+///
+/// This is the per-file half of [`execute_plan`]'s loop, extracted so the dry
+/// run cannot drift from it: the header re-read, the live-lock check, and the
+/// second stat with the safety window are exactly the protections a real pass
+/// applies, and a dry run that skipped them reported `pruned 2` for sessions
+/// the real pass then kept (PIR-BIN-126).
+fn planned_deletion_skip(entry: &PlannedPrune) -> Option<PlannedSkip> {
+    if super::read_session_header_for_discovery(&entry.path).is_none() {
+        return Some(PlannedSkip::NotASession(entry.path.display().to_string()));
+    }
+    let lock_path = session_lock_path(&entry.path);
+    if lock_path
+        .as_deref()
+        .is_some_and(|lock| session_lock_snapshot(lock).state == SessionLockState::Live)
+    {
+        return Some(PlannedSkip::Active);
+    }
+    let metadata = match std::fs::symlink_metadata(&entry.path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return Some(PlannedSkip::Gone),
+    };
+    let recently_written = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age < ACTIVE_WRITE_SAFETY_WINDOW);
+    let changed_since_scan = metadata.len() != entry.bytes
+        || entry
+            .modified
+            .is_some_and(|scan_modified| metadata.modified().ok() != Some(scan_modified));
+    if recently_written || changed_since_scan {
+        return Some(PlannedSkip::Active);
+    }
+    None
+}
+
+/// Plan a prune pass WITHOUT deleting anything, reporting exactly what a real
+/// pass would do right now.
+///
+/// The plan itself ([`plan_session_prune`]) is pure retention arithmetic. What
+/// decides whether a planned file is actually unlinked is [`execute_plan`]'s
+/// per-file re-check, which is why the dry run must run the same predicates:
+/// a `pruned N` that the real pass turns into `pruned 0` is a false promise,
+/// and the reverse hides work the caller is about to do. `bytes_freed` is the
+/// sum of the candidates that survive those checks, so `--dry-run` and the
+/// real pass report the same number for the same directory.
+///
+/// `errors`/`notices` keep the executing pass's shape: a refused non-session
+/// file is an error, and every scanned-but-ignored file is a notice.
+pub fn plan_session_prune_report(
+    dir: &Path,
+    policy: &SessionRetentionPolicy,
+    active: Option<&Path>,
+) -> PruneReport {
+    if is_durable_task_store_root(dir) {
+        let mut report = PruneReport::default();
+        report.notices.push(format!(
+            "skipping durable task store (not a session directory): {}",
+            dir.display()
+        ));
+        return report;
+    }
+    let (files, notices) = scan_session_files_with_notices(dir);
+    let plan = plan_session_prune(files, policy, SystemTime::now(), active);
+    let mut report = PruneReport {
+        kept: plan.kept,
+        ..PruneReport::default()
+    };
+    for entry in plan.remove {
+        if is_active(&entry.path, active) {
+            // Defense in depth, exactly as `execute_plan` does it.
+            report.kept += 1;
+            continue;
+        }
+        match planned_deletion_skip(&entry) {
+            None => {
+                report.bytes_freed = report.bytes_freed.saturating_add(entry.bytes);
+                report.removed.push(entry);
+            }
+            Some(PlannedSkip::Active) => {
+                report.skipped_active += 1;
+                report.kept += 1;
+            }
+            Some(PlannedSkip::Gone) => report.kept += 1,
+            Some(PlannedSkip::NotASession(path)) => report
+                .errors
+                .push(format!("refusing to prune non-session file: {path}")),
+        }
+    }
+    report.notices.extend(notices);
+    report
+}
+
 /// Known sidecars stored next to a session transcript. Keep this list in one
 /// place so retention and the checkpoint store cannot drift.
 ///
@@ -929,50 +1037,28 @@ fn execute_plan(plan: PrunePlan, active: Option<&Path>) -> PruneReport {
             report.kept += 1;
             continue;
         }
-        // Never delete a random `.jsonl`: prove the header parses.
-        if super::read_session_header_for_discovery(&entry.path).is_none() {
-            report.errors.push(format!(
-                "refusing to prune non-session file: {}",
-                entry.path.display()
-            ));
-            continue;
-        }
-        // B-02: a live writer lock means another process has the session
-        // open. Liveness is pid-based, so an idle-but-alive writer (even with
-        // a lock mtime older than an hour) is never mistaken for a crash.
+        // The shared predicate covers the header re-read, the live writer
+        // lock and the second stat with the safety window. `--dry-run` calls
+        // the same function, so the two passes cannot disagree about what is
+        // deletable right now (PIR-BIN-126).
         let lock_path = session_lock_path(&entry.path);
-        if lock_path
-            .as_deref()
-            .is_some_and(|lock| session_lock_snapshot(lock).state == SessionLockState::Live)
-        {
-            report.skipped_active += 1;
-            report.kept += 1;
-            continue;
-        }
-        // Second stat closes the TOCTOU gap between scan and unlink: a file
-        // that grew/shifted mtime since the scan, or one modified inside the
-        // safety window, may still have an active writer without a lock.
-        let current = std::fs::symlink_metadata(&entry.path);
-        let metadata = match current {
-            Ok(metadata) if metadata.is_file() => metadata,
-            _ => {
+        match planned_deletion_skip(&entry) {
+            None => {}
+            Some(PlannedSkip::NotASession(path)) => {
+                report
+                    .errors
+                    .push(format!("refusing to prune non-session file: {path}"));
+                continue;
+            }
+            Some(PlannedSkip::Active) => {
+                report.skipped_active += 1;
                 report.kept += 1;
                 continue;
             }
-        };
-        let recently_written = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age < ACTIVE_WRITE_SAFETY_WINDOW);
-        let changed_since_scan = metadata.len() != entry.bytes
-            || entry
-                .modified
-                .is_some_and(|scan_modified| metadata.modified().ok() != Some(scan_modified));
-        if recently_written || changed_since_scan {
-            report.skipped_active += 1;
-            report.kept += 1;
-            continue;
+            Some(PlannedSkip::Gone) => {
+                report.kept += 1;
+                continue;
+            }
         }
         // Final live-lock re-check immediately before the unlink. A writer
         // that opened the session after the checks above (including the

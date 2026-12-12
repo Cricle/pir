@@ -145,6 +145,11 @@ Pruning is deliberately conservative about anything still referenced:
   as are `main.jsonl` / `ids.jsonl` and the task transcripts under them.
 - Deleting a transcript removes its `.checkpoints` / `.mode.json` /
   `.checks.json` / `.lane.json` / `.attempts.json` sidecars and the writer lock.
+- A session with a live writer lock, or one modified within the last hour
+  (the active-write safety window), is never deleted.
+- `--dry-run` predicts exactly that: same removals, same `skipped N active`,
+  same `freed N bytes` as the real pass would produce right now. Re-run it after
+  the safety window if a candidate is still "active".
 - `--json` reports genuine failures in `errors` and skipped or junk files in
   `notices`.
 
