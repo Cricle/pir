@@ -918,6 +918,21 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `idle_extension_shutdown_ends_the_rpc_host_without_another_command` 与
   `session_start_fires_at_attach_before_any_command`（台账 `PIR-BIN-148`，
   含每步实测数字）。
+- **`pir rpc` 没有优雅的 SIGTERM/SIGHUP 关闭（PIR-BIN-149，记录不改）**：
+  `rpc.rs` 里没有任何信号注册（`grep SIGTERM` 无命中），所以进程管理器
+  （Paseo、systemd、`kill`、容器停止）发 SIGTERM 时按 OS 默认立即终止：
+  `session_shutdown`、MCP teardown、进行中的 token refresh 全部丢掉。上游
+  在 RPC 模式下把 SIGTERM/SIGHUP 当作有序关闭（#11752 / `ace560c30`，是
+  #11746 的后续），并规定「一旦关闭开始，stdin EOF 或**单次**信号不得打断
+  ——只有第二次信号才立即退出」。pir 的 print 模式早已实现同一套
+  （`print.rs:6262-6320`：SIGTERM→143、SIGHUP→129、SIGINT→130，Windows 用
+  console close / ctrl-break / ctrl-c 映射），RPC 只缺这段接线；它自己的
+  teardown（`session.shutdown()` 2 s + writer drain）是现成的。
+  未在本轮修改的原因：当前工作区是 win32，SIGTERM 无法投递给控制台子进程
+  （探针 `probe_rpc_signal_shutdown.py` 在 win32 自跳过），没有 Unix 机器可
+  验证信号路径，而改动会牵动 CLI 退出码契约。台账 `PIR-BIN-149` 已写明修法
+  （复用 print 模式的两步规则、把信号映射到 shutdown watcher 的 break、
+  带 143/129 退出码），待 Linux runner 上验证。
 - **`jobs reap` 在 `output.log` 缺失时报成功（PIR-BIN-133，已修）**：
   `read_log(...).unwrap_or_default()` 把“读不到”变成空日志，随后仍写
   `reapedAt`，于是 `reap` 回 rc 0 + `"output": ""`，而 `jobs log` 对同一
