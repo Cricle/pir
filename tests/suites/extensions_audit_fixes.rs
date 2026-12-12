@@ -185,6 +185,17 @@ async fn user_bash_valid_results_still_reach_the_host() {
                 if (event.command === "ops") {
                     return { operations: { exec: async () => {} } };
                 }
+                if (event.command === "spill") {
+                    return {
+                        result: {
+                            output: "truncated body",
+                            exitCode: 0,
+                            cancelled: false,
+                            truncated: true,
+                            fullOutputPath: "C:/tmp/full.log",
+                        },
+                    };
+                }
                 return undefined;
             });
         }
@@ -193,9 +204,24 @@ async fn user_bash_valid_results_still_reach_the_host() {
     .await;
 
     match dispatch_user_bash(&handle, "handled", false).await {
-        UserBashOutcome::Handled { output, is_error } => {
+        UserBashOutcome::Handled {
+            output,
+            exit_code,
+            cancelled,
+            truncated,
+            full_output_path,
+            full_output_error,
+        } => {
             assert_eq!(output, "out");
-            assert!(!is_error);
+            // The handler's BashResult is carried field for field: a non-zero
+            // exitCode is what `bashExecutionToText` renders as "Command
+            // exited with code 3" for the model. Reading a non-existent
+            // `isError` and synthesizing 0 lost it (PIR-BIN-137).
+            assert_eq!(exit_code, Some(3), "{exit_code:?}");
+            assert!(!cancelled);
+            assert!(!truncated);
+            assert_eq!(full_output_path, None);
+            assert_eq!(full_output_error, None);
         }
         other => panic!("expected Handled, got {other:?}"),
     }
@@ -211,6 +237,23 @@ async fn user_bash_valid_results_still_reach_the_host() {
     match dispatch_user_bash(&handle, "plain", false).await {
         UserBashOutcome::Local => {}
         other => panic!("expected Local, got {other:?}"),
+    }
+
+    // A truncated result keeps its spill path: `bashExecutionToText` renders
+    // "[Output truncated. Full output: <path>]" only when it has one
+    // (PIR-BIN-137).
+    match dispatch_user_bash(&handle, "spill", false).await {
+        UserBashOutcome::Handled {
+            truncated,
+            full_output_path,
+            exit_code,
+            ..
+        } => {
+            assert!(truncated);
+            assert_eq!(full_output_path.as_deref(), Some("C:/tmp/full.log"));
+            assert_eq!(exit_code, Some(0));
+        }
+        other => panic!("expected Handled, got {other:?}"),
     }
 }
 

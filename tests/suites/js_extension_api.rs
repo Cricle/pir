@@ -392,11 +392,21 @@ async fn before_provider_request_user_bash_and_context_with_system_dispatch() {
     assert_eq!(outcome.result["extra"], true);
 
     // user_bash: no decision → local execution; a {result} object is handled.
+    // The handler's full `BashResult` crosses the boundary field for field
+    // (PIR-BIN-137): the exit code is the handler's, not a synthesized flag.
     let outcome = dispatch_user_bash(&handle, "handled", false).await;
     match outcome {
-        UserBashOutcome::Handled { output, is_error } => {
+        UserBashOutcome::Handled {
+            output,
+            exit_code,
+            cancelled,
+            truncated,
+            ..
+        } => {
             assert_eq!(output, "from extension");
-            assert!(!is_error);
+            assert_eq!(exit_code, Some(0));
+            assert!(!cancelled);
+            assert!(!truncated);
         }
         other => panic!("expected Handled, got {other:?}"),
     }

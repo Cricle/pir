@@ -1123,16 +1123,35 @@ pub async fn dispatch_user_bash_with_host(
             }
             let result = &outcome.result;
             if let Some(bash_result) = result.get("result").filter(|value| value.is_object()) {
-                let output = bash_result
-                    .get("output")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let is_error = bash_result
-                    .get("isError")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or_else(|| bash_result.get("error").is_some_and(|e| !e.is_null()));
-                return UserBashOutcome::Handled { output, is_error };
+                // The handler's `BashResult` is carried through field for
+                // field (upstream `success(id, "bash", eventResult.result)`,
+                // rpc-mode.ts:577-586). `isError` is NOT a BashResult field —
+                // the earlier reduction read one and re-derived an exit code
+                // from it, so every extension-handled command recorded as
+                // exit 0 (PIR-BIN-137).
+                let string_field = |name: &str| {
+                    bash_result
+                        .get(name)
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                };
+                let bool_field = |name: &str| {
+                    bash_result
+                        .get(name)
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false)
+                };
+                return UserBashOutcome::Handled {
+                    output: string_field("output").unwrap_or_default(),
+                    // A missing/`undefined` exitCode stays `None`: upstream
+                    // renders no "Command exited with code" line for it, while
+                    // a synthesized 0 claimed success.
+                    exit_code: bash_result.get("exitCode").and_then(JsonValue::as_i64),
+                    cancelled: bool_field("cancelled"),
+                    truncated: bool_field("truncated"),
+                    full_output_path: string_field("fullOutputPath"),
+                    full_output_error: string_field("fullOutputError"),
+                };
             }
             if let Some(operations) = result.get("operations").filter(|value| value.is_object()) {
                 return UserBashOutcome::Operations {

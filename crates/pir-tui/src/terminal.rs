@@ -30965,25 +30965,37 @@ async fn run_user_bash(
         state: std::sync::Mutex::new(LiveBashTail::new()),
     });
     let (output, exit_code, cancelled) = match outcome {
-        pir_core::agent_session::UserBashOutcome::Handled { output, is_error } => {
-            // Upstream records the extension-supplied result like a local one;
-            // the error suffix is display-only. `record_extension_bash_result`
-            // maps `isError` to the upstream exit code (1/0).
+        pir_core::agent_session::UserBashOutcome::Handled {
+            output,
+            exit_code,
+            cancelled,
+            truncated,
+            full_output_path,
+            full_output_error,
+        } => {
+            // Upstream records the extension-supplied `BashResult` like a
+            // local one (`recordBashResult`), so the transcript keeps the
+            // handler's own exit code and spill path (PIR-BIN-137). The old
+            // `[extension reported an error]` suffix existed only because the
+            // two-field `{output, isError}` reduction had thrown the code
+            // away; a non-zero `exitCode` now renders from the record itself.
+            let result = pir_core::agent_session::BashResult {
+                output: output.clone(),
+                exit_code: exit_code.map(|code| code as i32),
+                cancelled,
+                truncated,
+                full_output_path,
+                full_output_error,
+            };
             session
                 .record_extension_bash_result_at_generation(
                     command,
-                    &output,
-                    is_error,
+                    &result,
                     exclude_from_context,
                     generation,
                 )
                 .await;
-            let output = if is_error {
-                format!("{output}\n[extension reported an error]")
-            } else {
-                output
-            };
-            (output, None, false)
+            (output, exit_code.map(|code| code as i32), cancelled)
         }
         pir_core::agent_session::UserBashOutcome::Operations { operations } => {
             // The extension supplied custom `BashOperations`. Upstream

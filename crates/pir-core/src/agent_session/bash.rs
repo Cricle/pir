@@ -297,50 +297,35 @@ impl AgentSession {
     pub async fn record_extension_bash_result_at_generation(
         &self,
         command: &str,
-        output: &str,
-        is_error: bool,
+        result: &BashResult,
         exclude_from_context: bool,
         generation: u64,
     ) -> bool {
         if !self.session_storage_generation_matches(generation) {
             return false;
         }
-        let result = BashResult {
-            output: output.to_owned(),
-            exit_code: Some(if is_error { 1 } else { 0 }),
-            cancelled: false,
-            truncated: false,
-            full_output_path: None,
-            full_output_error: None,
-        };
-        self.record_bash_result_with_generation(command, &result, exclude_from_context, generation)
+        self.record_bash_result_with_generation(command, result, exclude_from_context, generation)
             .await;
         true
     }
 
     /// Record a bash result an extension handled itself (upstream
-    /// rpc-mode.ts:569-573: `recordBashResult(command, eventResult.result,
-    /// { excludeFromContext })`). The reduced
-    /// [`UserBashOutcome::Handled`](crate::extensions::UserBashOutcome::Handled)
-    /// shape carries only `{output, isError}`, so the error flag maps onto
-    /// the recorded exit code (1/0); cancellation/truncation never apply on
-    /// this path.
+    /// rpc-mode.ts:577-586: `session.recordBashResult(command.command,
+    /// eventResult.result, { excludeFromContext })`).
+    ///
+    /// The handler's `BashResult` is recorded VERBATIM — its exit code, its
+    /// cancellation/truncation flags and its spill path. The earlier version
+    /// took a two-field `{output, isError}` and synthesized `exitCode` 1/0,
+    /// which recorded a failing extension-owned command as a success and made
+    /// `bashExecutionToText` drop the "Command exited with code N" line the
+    /// model relies on (PIR-BIN-137).
     pub async fn record_extension_bash_result(
         &self,
         command: &str,
-        output: &str,
-        is_error: bool,
+        result: &BashResult,
         exclude_from_context: bool,
     ) {
-        let result = BashResult {
-            output: output.to_owned(),
-            exit_code: Some(if is_error { 1 } else { 0 }),
-            cancelled: false,
-            truncated: false,
-            full_output_path: None,
-            full_output_error: None,
-        };
-        self.record_bash_result(command, &result, exclude_from_context)
+        self.record_bash_result(command, result, exclude_from_context)
             .await;
     }
 
