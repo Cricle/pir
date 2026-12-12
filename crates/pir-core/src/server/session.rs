@@ -1720,8 +1720,12 @@ fn build_session_agent(
     agent
 }
 
-/// Parse the protocol thinking-level string into a [`ThinkingLevel`]
-/// (unknown values fall back to `medium`, the RPC host default).
+/// Parse the protocol thinking-level string into a [`ThinkingLevel`].
+///
+/// Wire values are already checked against the declared set in `dispatch.rs`
+/// (PIR-BIN-141), so the fallback here only serves a level recovered from a
+/// persisted/session-file projection that was written by an older or
+/// hand-edited source; it keeps `medium`, the RPC host default.
 fn parse_thinking_level(level: &str) -> ThinkingLevel {
     match level {
         "off" => ThinkingLevel::Off,

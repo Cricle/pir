@@ -30,6 +30,11 @@ const MEMBER_SET_THINKING: &str = "set_thinking";
 /// the member is added without touching `PROTOCOL_VERSION`).
 const MEMBER_REMOVE_SESSION: &str = "remove_session";
 
+/// The declared `thinkingLevel` set (`validate.rs` `create`/`set_thinking`).
+/// The v8 envelope is validated structurally only, so the members that accept
+/// a level check it here against this same list.
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 pub(super) async fn handle_request(
     ctx: &ConnectionCtx<'_>,
     value: &Value,
@@ -347,6 +352,9 @@ async fn route_session_call(
                         .and_then(|o| field_opt(o, "thinkingLevel"))
                         .and_then(Value::as_str)
                         .map(|s| s.to_owned());
+                    if let Some(level) = &thinking_level {
+                        validate_thinking_level(level, MEMBER_CREATE)?;
+                    }
                     let session_id_for_create = Uuid::new_v4().to_string();
                     let timestamp = crate::ai::util::now_ms();
                     let snapshot = ctx
@@ -573,6 +581,7 @@ async fn route_session_call(
                                 "set_thinking requires args[0] with thinkingLevel",
                             )
                         })?;
+                    validate_thinking_level(level, MEMBER_SET_THINKING)?;
                     let session = ctx
                         .state
                         .set_thinking(&session_id, &attachment_id, level.to_owned())
@@ -619,6 +628,23 @@ fn optional_args_object(
         Some(_) => Err(RequestError::invalid_request(
             "args[0] must be an object when present",
         )),
+    }
+}
+
+/// Reject a `thinkingLevel` outside the declared set (PIR-BIN-141).
+///
+/// The v8 envelope only gets structural validation (`parse_service_call`), so
+/// the literal set that `validate.rs` declares for the legacy v1 shape never
+/// runs here. Without this check the value is stored verbatim and published in
+/// the snapshot while the agent is rebuilt through a lenient parser that falls
+/// back to `medium` — the client is told one level and runs another.
+fn validate_thinking_level(level: &str, member: &str) -> Result<(), RequestError> {
+    if THINKING_LEVELS.contains(&level) {
+        Ok(())
+    } else {
+        Err(RequestError::invalid_request(format!(
+            "{member}.thinkingLevel: expected one of {THINKING_LEVELS:?}, got \"{level}\""
+        )))
     }
 }
 
