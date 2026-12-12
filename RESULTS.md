@@ -1278,3 +1278,7 @@ python -I scripts/tui_conpty/run_qa_campaign.py --summarize-only \
   [`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
 - 历史发版/旧 profiling：[`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
 - 测试映射：[`docs/archive/test-harness-map.md`](docs/archive/test-harness-map.md)
+
+## PIR-BIN-151 — quadratic streamed line/block prefix rescans (fixed)
+
+Shared SSE framer, pi-messages block framer and the remote text line reader rescanned the growing prefix on every chunk. Added search cursors and deterministic `scanned_bytes` regression seams. Microbench: SSE 1 MiB/64 KiB chunks 2.23 ms -> 0.35 ms; remote reader 16 MiB/64 KiB chunks 93.6 ms -> 4.4 ms. Tests: SSE 42/42, pi-messages 10/10, text-line 2/2, new unit tests 2/2. Commit `49d7de8`.
