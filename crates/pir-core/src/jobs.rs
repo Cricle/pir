@@ -731,7 +731,14 @@ impl JobStore {
                 "job {id} still has a live child process; wait for it before reaping"
             ));
         }
-        let log = self.read_log(id, max_bytes, max_lines).unwrap_or_default();
+        // A missing or unreadable `output.log` is a failure to collect, not an
+        // empty output. Returning it as `""` and marking the job reaped told
+        // the caller the output was collected (exit 0, `logBytes: 0`) while
+        // `jobs log` on the same id reported the log missing, and reaping is
+        // the last chance to read it.
+        let log = self
+            .read_log(id, max_bytes, max_lines)
+            .ok_or_else(|| format!("job {id} has no readable output.log to reap"))?;
         meta.reaped_at_ms = Some(now_ms());
         write_meta(&dir, &meta)?;
         Ok(JobReap { meta, log })

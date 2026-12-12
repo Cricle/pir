@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use pir::coding_agent::cli::{mcp_config_remove, mcp_config_upsert};
-use pir::config::mcp::{load_mcp_configs, parse_mcp_config, McpProtocolMode, McpServerConfig};
+use pir::config::mcp::{
+    load_mcp_configs, parse_mcp_config, McpExposure, McpProtocolMode, McpServerConfig,
+};
 
 /// A temp directory removed on drop.
 struct TempDir(PathBuf);
@@ -336,5 +338,102 @@ fn the_protocol_mode_parses_and_defaults_to_auto() {
     assert!(
         diagnostics[0].contains("protocol"),
         "the problem must name the offending field: {diagnostics:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `codemode-deferred` (upstream `MCP_EXPOSURE_ALIASES`) and `timeout: 0`
+// ---------------------------------------------------------------------------
+
+/// `exposure: "codemode-deferred"` is upstream's alias spelling
+/// (`MCP_EXPOSURE_ALIASES`, mcp-servers.ts:65). `pir mcp add` normalizes it
+/// and the schema lists it, but the loader rejected it outright, so a
+/// hand-written config that works upstream silently lost its server.
+#[test]
+fn the_codemode_deferred_exposure_alias_loads_as_codemode() {
+    let text = serde_json::json!({
+        "mcpServers": {
+            "aliased": {
+                "command": "node",
+                "args": ["server.js"],
+                "exposure": "codemode-deferred"
+            },
+            "plain": {
+                "command": "node",
+                "args": ["server.js"],
+                "exposure": "codemode"
+            }
+        }
+    })
+    .to_string();
+    let (config, diagnostics) = parse_mcp_config(&text);
+    assert!(
+        diagnostics.is_empty(),
+        "the alias must load: {diagnostics:?}"
+    );
+    for name in ["aliased", "plain"] {
+        let entry = config.get(name).unwrap_or_else(|| panic!("{name} loads"));
+        assert_eq!(
+            entry.base().exposure,
+            Some(McpExposure::Codemode),
+            "the alias must normalize to codemode, not a distinct variant: {entry:?}"
+        );
+    }
+
+    // The per-tool map takes the same alias (one enum, one serde impl).
+    let text = serde_json::json!({
+        "mcpServers": {
+            "tools": {
+                "command": "node",
+                "exposure": "direct",
+                "toolExposure": { "search": "codemode-deferred" }
+            }
+        }
+    })
+    .to_string();
+    let (config, diagnostics) = parse_mcp_config(&text);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let entry = config.get("tools").expect("tools entry");
+    assert_eq!(
+        entry
+            .base()
+            .tool_exposure
+            .as_ref()
+            .and_then(|map| map.get("search"))
+            .copied(),
+        Some(McpExposure::Codemode),
+        "{entry:?}"
+    );
+}
+
+/// `timeout: 0` is rejected by the loader: upstream's schema declares
+/// `exclusiveMinimum: 0`, and accepting it turned every request into
+/// "MCP request timed out after 0ms" instead of reporting the config typo.
+#[test]
+fn a_zero_timeout_is_reported_instead_of_timing_out_every_request() {
+    let text = serde_json::json!({
+        "mcpServers": {
+            "zero": { "command": "node", "timeout": 0 },
+            "legal": { "command": "node", "timeout": 5 }
+        }
+    })
+    .to_string();
+    let (config, diagnostics) = parse_mcp_config(&text);
+    assert!(
+        config.get("zero").is_none(),
+        "the zero-timeout entry must be dropped: {config:?}"
+    );
+    assert!(
+        config.contains_key("legal"),
+        "a positive timeout stays valid: {config:?}"
+    );
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("timeout"),
+        "the problem must name the field: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics[0].contains("positive"),
+        "the problem must say what is wrong: {diagnostics:?}"
     );
 }

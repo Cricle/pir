@@ -10,9 +10,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// How a server's tools are exposed (upstream `McpExposure`).
+///
+/// `codemode-deferred` is accepted as an alias of `Codemode`
+/// (upstream `MCP_EXPOSURE_ALIASES`, `mcp-servers.ts:65`). It must be accepted
+/// here as well as in `pir mcp add` and in `schemas/mcp.schema.json`: without
+/// the alias a hand-written config that works upstream is dropped by this
+/// loader, while the same spelling added through the CLI is normalized to
+/// `codemode` and works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpExposure {
+    #[serde(alias = "codemode-deferred")]
     Codemode,
     Deferred,
     Direct,
@@ -474,6 +482,16 @@ pub fn validate_server(name: &str, config: &McpServerConfig) -> Option<String> {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
     if !server_name_ok {
         return Some(format!("server \"{name}\": name must match [A-Za-z0-9_-]+"));
+    }
+    // `timeout` is on the shared base, so it is checked before the transport
+    // split. Upstream's schema says `exclusiveMinimum: 0` and its loader
+    // rejects the entry outright; this loader accepted `0` and turned it into
+    // a connect deadline of zero, so the server answered every request with
+    // "MCP request timed out after 0ms" instead of the config being reported.
+    if config.base().timeout == Some(0) {
+        return Some(format!(
+            "server \"{name}\": timeout must be a positive number of seconds"
+        ));
     }
     match config {
         McpServerConfig::Stdio(config) => {

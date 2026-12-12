@@ -733,6 +733,90 @@ fn read_log_returns_a_bounded_tail() {
 }
 
 #[test]
+fn reap_refuses_a_job_whose_output_log_is_gone() {
+    // `reap` is the last chance to collect a job's output. A deleted
+    // `output.log` used to answer rc 0 with `"output": ""` while marking the
+    // job reaped, so the collector could not tell "no output" from "output
+    // lost" — and `jobs log` on the same id reported the log missing.
+    let root = temp_root("reap-no-log");
+    let jobs_root = root.join("jobs");
+    let dir = jobs_root.join("job-nolog");
+    std::fs::create_dir_all(&dir).expect("job dir");
+    let meta = manual_meta(&root, "job-nolog", JobStatus::Exited);
+    pir::jobs::__test_write_meta(&dir, &meta).expect("meta");
+    let store = JobStore::with_root(&jobs_root);
+
+    let error = store
+        .reap("job-nolog", 64 * 1024, MAX_LOG_LINES)
+        .expect_err("a missing log must fail the reap");
+    assert!(
+        error.contains("no readable output.log"),
+        "the error must say why: {error}"
+    );
+    // The record is untouched: a later reap (after log recovery) still works,
+    // and nothing claims the output was collected.
+    let after = store.status("job-nolog").expect("status");
+    assert_eq!(
+        after.reaped_at_ms, None,
+        "a failed reap must not mark: {after:?}"
+    );
+
+    // With a log present the same record reaps cleanly.
+    std::fs::write(dir.join("output.log"), "recovered output\n").expect("log");
+    let reaped = store
+        .reap("job-nolog", 64 * 1024, MAX_LOG_LINES)
+        .expect("reap with a log");
+    assert!(reaped.log.text.contains("recovered output"));
+    assert!(reaped.meta.reaped_at_ms.is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clean_rejects_an_older_than_span_that_does_not_fit_a_duration() {
+    // `pir jobs clean --older-than-days N` multiplies the raw u64 by 86_400.
+    // A debug build panicked on overflow (rc 101) and a release build wrapped
+    // `2^63` days to a ZERO duration — deleting every terminal job regardless
+    // of age. The CLI now refuses the span instead.
+    let root = temp_root("clean-overflow");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args(["jobs", "clean", "--older-than-days", "9223372036854775808"])
+        .env("PIR_AGENT_DIR", &root)
+        .env("PIR_NO_CONTEXT_FILES", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run pir jobs clean");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an overflowing span must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("too large"),
+        "the error must explain the overflow: {stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an ordinary error, not a panic: {stderr}"
+    );
+
+    // A legal span still cleans (and the store root was created/read fine).
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args(["jobs", "clean", "--older-than-days", "1"])
+        .env("PIR_AGENT_DIR", &root)
+        .env("PIR_NO_CONTEXT_FILES", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run pir jobs clean within range");
+    assert!(
+        output.status.success(),
+        "a legal span must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn job_survives_the_process_that_started_it() {
     let root = temp_root("survive");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
