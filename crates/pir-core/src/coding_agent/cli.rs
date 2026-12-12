@@ -172,11 +172,132 @@ pub fn resolve_app_mode(
 /// - `--` ends option recognition: what follows is trailing positional data in
 ///   clap's own grammar, which [`parse_cli`] leaves to the normal parse.
 ///
+/// **A subcommand in argv[0] owns its own `--mode`.** `pir task "do it"
+/// --mode json` must run the durable task host, whose `--mode` option selects
+/// its output format; treating the flag as a print selector re-parsed argv as
+/// `pir --mode json` with prompts `["task", "do it"]`, so the task never ran
+/// and the model was asked to "do" the literal word `task` (PIR-BIN-125).
+///
+/// The exception preserves PIR-BIN-030: an explicit `--print`/`-p` ANYWHERE
+/// still demotes a leading subcommand word to a prompt (`version --print`),
+/// because upstream parses flags by name regardless of order. So a leading
+/// subcommand suppresses the print surface only when the selection rests on
+/// `--mode json|text` alone — i.e. the subcommand's own option.
+///
 /// The input must be the argv [`preprocess_args`] produced (bundled shorts
 /// already normalized, unknown extension flags removed), which is exactly what
 /// clap sees.
 #[cfg(feature = "cli")]
 fn print_surface_selected(raw_args: &[String]) -> bool {
+    let selected = print_surface_flags(raw_args);
+    if !selected {
+        return false;
+    }
+    selected && !(leading_subcommand(raw_args).is_some() && !print_flag_present(raw_args))
+}
+
+/// The subcommand named by argv[0], if any.
+///
+/// Only the first token is considered, because that is the ONLY place upstream
+/// looks: `handlePackageCommand`/`handleConfigCommand`/`runAuthCommand` all test
+/// `args[0]` and return `false` for anything else, before `parseArgs` runs. So
+/// upstream's own rule is "a subcommand at argv[0] owns the whole argv,
+/// including `--mode`", and `pi --mode json config` is a model prompt rather
+/// than the config command. Both spellings keep that split here:
+///
+/// - `pir task "do it" --mode json` → the task host (PIR-BIN-125);
+/// - `pir --mode json task "do it"` → a prompt, like upstream (a caller that
+///   wants the task puts it first, as the help spells it).
+///
+/// A flags-first spelling stays a prompt even though clap would happily
+/// normalize it into a subcommand: silently running a durable task because a
+/// global flag happened to come first would be a bigger surprise than keeping
+/// upstream's exact rule, and PIR-BIN-030 already established that a positional
+/// in a print run is a prompt.
+#[cfg(feature = "cli")]
+fn leading_subcommand(raw_args: &[String]) -> Option<&str> {
+    let first = raw_args.first()?;
+    if first.starts_with('-') {
+        return None;
+    }
+    let command = <Cli as clap::CommandFactory>::command();
+    command.find_subcommand(first).map(|_| first.as_str())
+}
+
+/// Whether argv asks for the print host with `--print`/`-p` explicitly.
+///
+/// Mirrors the short-cluster walk in [`print_surface_flags`]: an attached value
+/// (`-e/path`) is never read as `p`, and a value-taking short consumes the rest
+/// of the cluster or the next token.
+#[cfg(feature = "cli")]
+fn print_flag_present(raw_args: &[String]) -> bool {
+    let command = <Cli as clap::CommandFactory>::command();
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, attached) = match rest.split_once('=') {
+                Some((name, attached)) => (name, Some(attached)),
+                None => (rest, None),
+            };
+            if name == "print" {
+                return true;
+            }
+            if attached.is_none() {
+                if let Some(option) = command.get_arguments().find(|candidate| {
+                    candidate.get_long() == Some(name)
+                        || candidate
+                            .get_visible_aliases()
+                            .into_iter()
+                            .flatten()
+                            .any(|alias| alias == name)
+                }) {
+                    if option_consumes_detached_value(option) {
+                        index += 1;
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            for (offset, short) in rest.char_indices() {
+                let Some(option) = command
+                    .get_arguments()
+                    .find(|candidate| candidate.get_short().is_some_and(|c| c == short))
+                else {
+                    break;
+                };
+                if short != 'p'
+                    && (option_consumes_detached_value(option)
+                        || option
+                            .get_num_args()
+                            .is_some_and(|range| range.max_values() > 0))
+                {
+                    if offset + short.len_utf8() >= rest.len() {
+                        index += 1;
+                    }
+                    break;
+                }
+                if short == 'p' {
+                    return true;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The flag half of [`print_surface_selected`], split out so the subcommand
+/// guard above runs first.
+#[cfg(feature = "cli")]
+fn print_surface_flags(raw_args: &[String]) -> bool {
     let command = <Cli as clap::CommandFactory>::command();
     let mut mode: Option<String> = None;
     let mut print_flag = false;
