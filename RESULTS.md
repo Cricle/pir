@@ -572,6 +572,47 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   副产物：无会话历史裁剪（`trim_ephemeral_history`）现在会保留紧邻窗口的
   system 声明，否则 `--no-session` 的第二轮会重发整份声明。
 
+## 第三轮真实执行找 bug（2026-12-12，hermetic mock LLM + 请求日志 + upstream A/B）
+
+- **handler 选定的工具集没有到达请求声明（PIR-BIN-120，已修 `e1b8b70`）**：
+  `before_agent_start` 里改 `event.systemPromptOptions.selectedTools`（或调用
+  `pi.setActiveTools()`）只重渲染了提示词，wire 的 `tools[]` 仍是调度前的
+  loadout。print 与 RPC 两条宿主都中；A/B 上游 1.8.0 确认 wire 跟随 handler。
+  修复：dispatch 返回 `selected_tools`（显式编辑，或 dispatch 内 active
+  override 变化），宿主写回 active-set cell，并在重渲染时把“新选中但被
+  lane 过滤隐藏”的名字保留在 hiddenTools。回归 4 条（print 3 + 会话 1），
+  回退对应 cell 写入即 FAIL。`zz_merged_7` 1170/1170。
+- **json 模式的 UNVERIFIED 退出码（PIR-BIN-121，已修 `1137a57`）**：
+  `--mode json` 下同样 `--check` 未满足却 rc 0，违反 docs/cli.md 的 exit-3
+  契约；去掉 `!json_output` 守卫，两模式一致，`agent_end.terminal` 仍在流内。
+  回归 `print_json_reports_an_unverified_check_as_exit_3` + 反向对照。
+- **`--check` 在 `mode` builtin 缺席时静默失效（PIR-BIN-122，已修
+  `c29984f` + `56c5eaf`）**：`--no-extensions` 或
+  `disabledBuiltinExtensions:["mode"]` 时声明检查从未注入，rc 0。CLI 在
+  扩展计划解析后若 `--check` 且计划无 `builtin:mode` 直接报错（exit 1，指出
+  `-e builtin:mode` 与两种恢复方式）；print 宿主在 `session_start` 后
+  `PIR_CHECK` 仍未被消费时兜底报错（覆盖非 replaceable 扩展顶掉 `mode`
+  命令的路径）。`pir task` 仍走 durable `CheckSpec` 不受影响；metadata
+  命令（`--list-models`/`--help-extensions`）不被误伤。回归 5 条，含
+  回退两层的负向对照。
+- **`--check` 空值/多行值（PIR-BIN-123，已修 `915314e`）**：`--check ""`
+  与纯空白被静默当作“无检查”（rc 0，与 `pir task` 拒绝同值不一致）；单个
+  `--check $'false\ntrue'` 经 `PIR_CHECK` 的换行分隔被拆成两条候选命令，
+  模型只跑 `true` 即 rc 0（绕过）。CLI 在 handoff 前拒绝空值与含 `\n`/`\r`
+  的值并给出替代写法；重复 `--check a --check b` 仍按文档工作。回归 3 条。
+- **多 prompt / resume 的检查底线复核（无偏差）**：两个 positional prompt
+  各请求都带 `<declared_verification>`；`--continue` 会从 `.checks.json`
+  恢复检查并重新武装（模型跑 B 而非持久化的 A → rc 3；`--check B` 覆盖后
+  → rc 0）。`--fork` 不复制 `.checks.json`（fork 是新的 invocation，检查
+  只随原 session 持久化）——记录为预期语义。corrupt `.checks.json` 读作
+  无检查、不 panic（记录不改：损坏状态降级为无底线，与 mode sidecar 同策）。
+- **全量测试收口（2026-12-12，PIR-BIN-123 后）**：`cargo nextest run
+  --workspace` **8458/8459 PASS，1 timeout，56 skipped**（252 s）。唯一的
+  timeout 是 `zz_merged_8 g_tools::tool_exposure_virtual_models::
+  js_register_tool_parses_exposure_fields_and_loadout_hook`——单跑 0.06 s
+  通过，是已知的全量并发/管道退出竞争（同一项在早前全量里也偶发），不是
+  本分支改动引入。
+
 ## 本轮已核实为“记录不改”的项
 
 - **print 多 positional prompt 的 run 边界（核实无偏差）**：三个 positional
