@@ -2376,30 +2376,16 @@ impl ModeState {
         };
         let mut scanned = false;
         if let Some(entries) = session.entries() {
-            if let Some(views) = entries.as_array() {
-                for view in views {
-                    if let Some(messages) = view.get("messages").and_then(Value::as_array) {
-                        for message in messages {
-                            scan_subagent_calls(
-                                message,
-                                &mut generation,
-                                &mut last_reviewer,
-                                &mut last_worker,
-                            );
-                            scanned = true;
-                        }
-                    } else if let Some(message) =
-                        view.get("entry").and_then(|entry| entry.get("message"))
-                    {
-                        scan_subagent_calls(
-                            message,
-                            &mut generation,
-                            &mut last_reviewer,
-                            &mut last_worker,
-                        );
-                        scanned = true;
-                    }
-                }
+            if entries.as_array().is_some() {
+                for_each_transcript_message(&entries, |message| {
+                    scan_subagent_calls(
+                        message,
+                        &mut generation,
+                        &mut last_reviewer,
+                        &mut last_worker,
+                    );
+                    scanned = true;
+                });
             }
         }
         if generation == 0 && !scanned {
@@ -5212,10 +5198,42 @@ you manufactured its input is worse than an unverified run, and it will be
 reported as such.
 </declared_verification>"#;
 
-/// Apply an approval decision's side effects: send the follow-up message and,
-/// for an approved plan, switch the session to normal mode so the follow-up
-/// executes with the full tool surface. A denied plan stays in plan mode with
-/// the submitted plan retained for revision.
+/// The one transcript shape both hosts publish, with the older wrapped views
+/// still accepted.
+///
+/// `SessionContextSnapshot.entries` is the FLAT message array
+/// `serialize_projection_snapshot` builds (`Vec<Message>` -> JSON) for both the
+/// interactive host and `pir print`. An earlier reader here assumed each
+/// element was a view object (`{"messages":[...]}` or
+/// `{"entry":{"message":...}}`) — the shape of the JS `getSessionManagerJson`
+/// projection, which is not what `SessionService::entries()` returns. On a real
+/// run that made every lookup scan a flat array for keys that never exist, so
+/// `shell_call_baseline` returned `Some([])` where the truth was "the
+/// transcript already contains these calls" — a fail-open that let a previous
+/// prompt's successful `--check` satisfy the next task's freshly armed
+/// contract (PIR-BIN-124). Accepting a bare message element first fixes the
+/// real wire; the wrapped forms stay for hosts that publish per-entry views.
+fn for_each_transcript_message(entries: &Value, mut visit: impl FnMut(&Value)) {
+    let Some(items) = entries.as_array() else {
+        return;
+    };
+    for item in items {
+        if item.get("role").is_some() {
+            visit(item);
+            continue;
+        }
+        if let Some(messages) = item.get("messages").and_then(Value::as_array) {
+            for message in messages {
+                visit(message);
+            }
+            continue;
+        }
+        if let Some(message) = item.get("entry").and_then(|entry| entry.get("message")) {
+            visit(message);
+        }
+    }
+}
+
 /// Hashes of shell tool calls already present in the session transcript. Used
 /// as the evidence baseline when a plan is approved, so investigation-time
 /// commands can never satisfy the execution contract even if the approval
@@ -5234,17 +5252,14 @@ reported as such.
 fn shell_call_baseline(context: &PluginContext) -> Option<Vec<u64>> {
     let session = context.session()?;
     let entries = session.entries()?;
-    let views = entries.as_array()?;
+    // `entries.as_array()?` used to be the gate: a host that answers with a
+    // non-array is "cannot tell me", which still fails closed. An empty array
+    // is a complete answer (no history) and yields an empty baseline.
+    entries.as_array()?;
     let mut hashes = Vec::new();
-    for view in views {
-        if let Some(messages) = view.get("messages").and_then(Value::as_array) {
-            for message in messages {
-                collect_shell_call_hashes(message, &mut hashes);
-            }
-        } else if let Some(message) = view.get("entry").and_then(|entry| entry.get("message")) {
-            collect_shell_call_hashes(message, &mut hashes);
-        }
-    }
+    for_each_transcript_message(&entries, |message| {
+        collect_shell_call_hashes(message, &mut hashes);
+    });
     hashes.sort_unstable();
     hashes.dedup();
     Some(hashes)
@@ -5271,6 +5286,10 @@ fn collect_shell_call_hashes(message: &Value, hashes: &mut Vec<u64>) {
     }
 }
 
+/// Apply an approval decision's side effects: send the follow-up message and,
+/// for an approved plan, switch the session to normal mode so the follow-up
+/// executes with the full tool surface. A denied plan stays in plan mode with
+/// the submitted plan retained for revision.
 fn apply_decision(
     state: &Arc<ModeState>,
     messages: Option<&dyn crate::plugins::services::MessageService>,

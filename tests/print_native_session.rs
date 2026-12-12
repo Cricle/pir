@@ -913,3 +913,55 @@ fn metadata_commands_ignore_a_stray_check_flag() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PIR-BIN-124: each positional prompt is its own task boundary, so the floor
+/// re-arms and the PREVIOUS prompt's successful `--check` must not count as
+/// evidence for the next one.
+///
+/// Real-binary shape: prompt 1 answers with `bash {"command":"true"}` (the
+/// declared check) and text; prompt 2 answers only text. Before the fix the
+/// host published `entries: null`/a misshapen array for the in-memory
+/// transcript, `shell_call_baseline` was empty, and the gate accepted prompt
+/// 1's tool result — the run exited 0 even though prompt 2 never ran the
+/// check. The assertion is exit 3 with UNVERIFIED, and it applies to both the
+/// persisted and the storage-less (`--no-session`) host.
+#[test]
+fn a_second_positional_prompt_cannot_reuse_the_first_prompts_check() {
+    for extra in [Vec::<&str>::new(), vec!["--no-session"]] {
+        let (port, _bodies) = spawn_scripted_mock(vec![
+            Step::Tool("bash", r#"{"command": "true"}"#),
+            Step::Text("done"),
+        ]);
+        let dir = temp_dir("second-prompt-reuse");
+        write_agent(&dir, port);
+        let mut args = vec![
+            "print",
+            "first task",
+            "second task",
+            "--check",
+            "true",
+            "--mode",
+            "text",
+            "--no-context-files",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ];
+        args.extend(extra.iter().copied());
+        let output = run_pir(&dir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "prompt 2 must not inherit prompt 1's check evidence (extra={extra:?}): \
+             stdout={} stderr={stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("UNVERIFIED"),
+            "the second prompt must report its own unverified verdict (extra={extra:?}): {stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

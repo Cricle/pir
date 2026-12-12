@@ -101,11 +101,15 @@ impl FakeSession {
         })
     }
 
-    /// The transcript the baseline is computed from. The host exposes it as a
-    /// list of *views*, each holding `messages` (or a single `entry.message`);
-    /// `shell_call_baseline` walks that shape, so a flat message array would
-    /// silently produce an empty baseline. `None` makes the function return
-    /// `None`, which the gate treats as "unknown history" and fails closed on.
+    /// The transcript the baseline is computed from. Both real hosts publish
+    /// the FLAT message array (`snapshot.entries`), and `shell_call_baseline`
+    /// reads that shape; `None` makes the function return `None`, which the
+    /// gate treats as "unknown history" and fails closed on.
+    ///
+    /// This fixture used to wrap the list in `[{ "messages": [...] }]`, a shape
+    /// no host publishes — so the "baseline covers earlier evidence" test
+    /// passed against a baseline that was always empty, hiding the fail-open
+    /// PIR-BIN-124 fixed.
     fn set_entries(&self, entries: Option<Value>) {
         *self
             .entries
@@ -113,9 +117,10 @@ impl FakeSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = entries;
     }
 
-    /// Wrap a flat message list the way the real host does.
+    /// Publish a flat message list the way `serialize_projection_snapshot`
+    /// does.
     fn set_message_views(&self, messages: &[Value]) {
-        self.set_entries(Some(json!([{ "messages": messages }])));
+        self.set_entries(Some(Value::Array(messages.to_vec())));
     }
 }
 
@@ -688,6 +693,64 @@ async fn a_second_prompt_is_gated_again() {
     assert!(
         was_gated(&result),
         "a second prompt must regain the floor: {result}"
+    );
+}
+
+/// PIR-BIN-124: the previous prompt's successful check is part of the
+/// transcript the NEXT prompt starts from, so it must be in that task's
+/// evidence baseline. On a real `pir print` run the flat `snapshot.entries`
+/// array never matched the retired wrapper shape, the baseline was always
+/// empty, and a model that answered "DONE" with no tool call exited 0 after a
+/// first prompt that had already run the check.
+///
+/// The shape here is the one both hosts publish (a flat `Message` array); the
+/// old fixture wrapped messages in `{"messages": [...]}`, which no host does,
+/// so this test could not have caught the fail-open before.
+#[tokio::test(flavor = "current_thread")]
+async fn the_previous_prompts_check_cannot_satisfy_the_next_task() {
+    let floor = open_floor("prior-evidence", Some(&[CHECK])).await;
+
+    // Prompt 1 runs the check and settles verified; its turn is now history.
+    let _ = emit_prompt(&floor).await;
+    let prior = ran_command_turn("call-prior", CHECK, 0);
+    let first = settle(&floor, prior.clone()).await;
+    assert!(!was_gated(&first), "the first prompt verifies: {first}");
+    floor.session.set_message_views(&prior);
+
+    // Prompt 2 starts over that history. Its settle payload is the full
+    // projection, exactly like the real host: the prior tool result is visible
+    // to the gate, and only the baseline can tell it apart from new evidence.
+    let _ = emit_prompt(&floor).await;
+    let mut turn = prior;
+    turn.push(json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "second task" }]
+    }));
+    turn.push(json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "done" }],
+        "stopReason": "stop"
+    }));
+    floor.session.set_message_views(&turn);
+    let result = settle(&floor, turn).await;
+    assert!(
+        was_gated(&result),
+        "the previous task's check result is not this task's evidence: {result}"
+    );
+}
+
+/// The counterpart that keeps the fix honest: a check run in THIS task, after
+/// the prompt boundary, still settles — the baseline must not reject all
+/// history blindly.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_run_after_the_boundary_still_counts() {
+    let floor = open_floor("post-boundary", Some(&[CHECK])).await;
+    let _ = emit_prompt(&floor).await;
+
+    let result = settle(&floor, ran_command_turn("call-this-task", CHECK, 0)).await;
+    assert!(
+        !was_gated(&result),
+        "evidence produced after the boundary satisfies the task: {result}"
     );
 }
 

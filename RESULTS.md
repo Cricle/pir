@@ -600,12 +600,32 @@ approval_id 授权面、审批消费持久化等门禁修复）。
   `--check $'false\ntrue'` 经 `PIR_CHECK` 的换行分隔被拆成两条候选命令，
   模型只跑 `true` 即 rc 0（绕过）。CLI 在 handoff 前拒绝空值与含 `\n`/`\r`
   的值并给出替代写法；重复 `--check a --check b` 仍按文档工作。回归 3 条。
-- **多 prompt / resume 的检查底线复核（无偏差）**：两个 positional prompt
-  各请求都带 `<declared_verification>`；`--continue` 会从 `.checks.json`
-  恢复检查并重新武装（模型跑 B 而非持久化的 A → rc 3；`--check B` 覆盖后
-  → rc 0）。`--fork` 不复制 `.checks.json`（fork 是新的 invocation，检查
+- **多 prompt / resume 的检查底线复核（发现并修复 PIR-BIN-124）**：两个
+  positional prompt 各请求都带 `<declared_verification>`；`--continue` 会从
+  `.checks.json` 恢复检查并重新武装（模型跑 B 而非持久化的 A → rc 3；`--check B`
+  覆盖后 → rc 0）。`--fork` 不复制 `.checks.json`（fork 是新的 invocation，检查
   只随原 session 持久化）——记录为预期语义。corrupt `.checks.json` 读作
   无检查、不 panic（记录不改：损坏状态降级为无底线，与 mode sidecar 同策）。
+- **`--check` 证据基线在真实宿主上永远是空集（PIR-BIN-124，已修）**：
+  `shell_call_baseline` 按退役的 per-entry view 形状
+  （`{messages:[...]}` / `{entry:{message}}`）遍历 `session.entries()`，而
+  两个宿主发布的都是扁平的 `Vec<Message>` 数组——遍历匹配不到任何元素，
+  返回 `Some([])`（“transcript 里没有 shell 调用”）而不是真实集合。后果是
+  每个 prompt 边界的新契约都被上一个任务的成功 `--check` 满足：
+  两个 positional prompt（第一个跑检查、第二个只答 DONE）实测 rc 0、3 个
+  请求；`--no-session` 同样 rc 0（且 `entries: null` 让 todo replay 也丢
+  状态）；bare `--continue` 恢复已持久化的检查后，第一次运行的 `printf A`
+  成功结果直接通过新闸门（1 个请求 rc 0）。修复：`mode/mod.rs` 的
+  `for_each_transcript_message` 统一遍历扁平数组（保留旧包装形状兼容），
+  `shell_call_baseline` 与 foreman `reconstruct_gate` 共用；print 宿主在
+  `--no-session` 每次 run 后把 `ephemeral_history` 作为 `entries` 发布。
+  三个读取点各自的负向对照都能单独打红。单测 fixture 原先也用了同样的
+  错误形状，是这次漏检的直接原因，现已改为真实 wire 形状。
+  回归：`verification_floor_normal` 24/24（+2），`print_native_session`
+  16/16（+1，真实二进制、persisted 与 `--no-session` 双分支）。
+  修复后实测：多 prompt persisted rc 3（6 请求）、`--no-session` rc 3
+  （6 请求）、bare resume rc 3（4 请求）；单 prompt `--no-session --check`
+  仍 rc 0（2 请求，不误伤）。
 - **全量测试收口（2026-12-12，PIR-BIN-123 后）**：`cargo nextest run
   --workspace` **8460/8460 PASS，0 failed，56 skipped**（140.5 s）。此前
   同命令的一次 8459 测试 run 出现过 1 个 timeout

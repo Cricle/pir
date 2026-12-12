@@ -412,6 +412,7 @@ pub fn print_transport_hooks_with_model(
 async fn print_session_snapshot(
     model: &crate::ai::types::Model,
     session: &SharedSession,
+    ephemeral_history: Option<&[crate::ai::types::Message]>,
 ) -> SessionContextSnapshot {
     let (entries, session_id, session_path, session_dir, cwd, session_persisted) = {
         let guard = session.lock().await;
@@ -447,7 +448,27 @@ async fn print_session_snapshot(
             // Storage-less (`--no-session`): no manager at all — reported as
             // not persisted, so a recorded `ctx.fork(entryId)` is rejected at
             // record time instead of false-succeeding and warning on stderr.
-            None => (serde_json::Value::Null, None, None, None, None, Some(false)),
+            //
+            // Once a positional prompt has run, however, the host DOES hold
+            // the conversation in memory (`ephemeral_history`; PIR-BIN-116).
+            // Publishing `null` after every turn claimed "no history", which
+            // is wrong twice: plugins that replay the transcript (`todo`) lost
+            // state between prompts, and the `mode` gate's
+            // `shell_call_baseline` — "everything already in the transcript
+            // cannot be evidence for the NEXT task" — saw an empty set and let
+            // the previous prompt's successful `--check` satisfy a fresh
+            // contract (PIR-BIN-124). The upstream in-memory `SessionManager`
+            // exposes those messages through `getEntries()` too, so this is the
+            // same contract, not a pir extension.
+            None => {
+                let entries = match ephemeral_history.filter(|messages| !messages.is_empty()) {
+                    Some(messages) => {
+                        serde_json::to_value(messages).unwrap_or(serde_json::Value::Null)
+                    }
+                    None => serde_json::Value::Null,
+                };
+                (entries, None, None, None, None, Some(false))
+            }
         }
     };
     SessionContextSnapshot {
@@ -4598,7 +4619,7 @@ pub async fn run_print_with_environment(
     // Print resolves ONE model for the whole run, so the model part needs no
     // later refresh; the entries are refreshed after every prompt run below.
     if let Some(plugins) = &plugins {
-        let snapshot = print_session_snapshot(&model, &session).await;
+        let snapshot = print_session_snapshot(&model, &session, None).await;
         if let Some(service) = &print_session_service {
             service.set_entries(Arc::clone(&snapshot.entries));
         }
@@ -5842,7 +5863,7 @@ pub async fn run_print_with_environment(
         // the settle drain just persisted) before the NEXT positional prompt
         // in this same print invocation.
         if let Some(plugins) = &plugins {
-            let snapshot = print_session_snapshot(&model, &session).await;
+            let snapshot = print_session_snapshot(&model, &session, Some(&ephemeral_history)).await;
             if let Some(service) = &print_session_service {
                 service.set_entries(Arc::clone(&snapshot.entries));
             }
