@@ -2627,8 +2627,14 @@ function makePi(extId) {
     registerCommand(name, options) {
       assertActive(extId);
       if (typeof name !== "string" || !name) throw new TypeError("command name must be a non-empty string");
+      // Upstream `core/extensions/loader.ts` rejects a handler-less command
+      // at registration time; accepting it leaves `/name` to fail opaquely
+      // later. Must run BEFORE the registry is mutated.
+      if (!options || typeof options.handler !== "function") {
+        throw new TypeError(`Command "/${name}" must define handler()`);
+      }
       const ext = extRecord(extId);
-      ext.commands[name] = options ?? {};
+      ext.commands[name] = options;
       markRegistryDirty();
       // Every registration is exported (cross-extension duplicates feed the
       // host-side `name:2` invocation dedup, upstream resolveRegisteredCommands).

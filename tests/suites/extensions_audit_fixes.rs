@@ -98,6 +98,37 @@ async fn probe(handle: &ExtensionHandle, code: &str) -> Value {
 // P1-1 + P2-4: user_bash abort semantics and the full result-shape check
 // ---------------------------------------------------------------------------
 
+/// Upstream `core/extensions/loader.ts` rejects a command with no handler at
+/// registration time. pir used to accept it and let `/name` fail opaquely on
+/// first dispatch.
+#[tokio::test(flavor = "current_thread")]
+async fn register_command_requires_a_handler() {
+    let dir = fixture_dir("cmd-no-handler");
+    let handle = ExtensionHandle::start(handle_config(&dir, false)).expect("runtime");
+    let path = dir.join("broken.ts");
+    std::fs::write(
+        &path,
+        r#"
+        export default function (pi) {
+            pi.registerCommand("broken", { description: "no handler" });
+        }
+        "#,
+    )
+    .expect("write fixture");
+    let result = handle
+        .load(std::slice::from_ref(&path))
+        .await
+        .expect("load");
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|load_error| load_error.error.contains("must define handler")),
+        "the load must fail with the handler-specific message: {:?}",
+        result.errors
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn user_bash_throwing_handler_aborts_instead_of_local_execution() {
     let dir = fixture_dir("ub-throw");

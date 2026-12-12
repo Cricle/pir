@@ -978,7 +978,9 @@ mod shim_deflate {
             // AOT-MODULE: the prelude now executes as an ES module, so the
             // timer registry/sequence it shares with `process_global_stub`
             // are published on `globalThis`.
-            "5d9c59da0f14c5c89c23de603488d9e73a72c6ef2b371af9837d19722de777bd",
+            // PIR-BIN-158: `registerCommand` now rejects a handler-less
+            // command at registration time (upstream `loader.ts`).
+            "564a3ccd420c60d335cd72344c0117ef0822af5c36fc011732bec5c495eadac0",
         ),
         (
             "process_global_stub.js.txt",
@@ -1173,7 +1175,7 @@ mod shim_deflate {
                 "{name}: decompressed bytes drifted from the pre-deflate source"
             );
 
-            let disk = std::fs::read(format!("crates/pir-core/src/extensions/api/js/{name}"))
+            let disk = std::fs::read(format!("crates/pir-js-runtime/assets/js/{name}"))
                 .unwrap_or_else(|error| panic!("{name}: cannot read source: {error}"));
             // The blobs are generated from canonical LF bytes (see
             // scripts/gen_shims_deflate.py); a Windows checkout with
@@ -1211,7 +1213,7 @@ mod shim_deflate {
         use std::collections::BTreeMap;
 
         let manifest_text =
-            std::fs::read_to_string("crates/pir-core/assets/bytecode/virtual-manifest.txt")
+            std::fs::read_to_string("crates/pir-js-runtime/assets/bytecode/virtual-manifest.txt")
                 .expect("read virtual manifest");
         let manifest: BTreeMap<&str, &str> = manifest_text
             .lines()
@@ -1278,7 +1280,7 @@ mod shim_deflate {
             payload.len() * 2 < pir::extensions::api::HOST_PRELUDE.source().len(),
             "prelude bytecode should be materially smaller than its source"
         );
-        let manifest = std::fs::read_to_string("crates/pir-core/assets/bytecode/manifest.txt")
+        let manifest = std::fs::read_to_string("crates/pir-js-runtime/assets/bytecode/manifest.txt")
             .expect("manifest");
         let expected = manifest
             .lines()
@@ -1372,7 +1374,7 @@ mod shim_deflate {
         assert_eq!(embedded.len(), 90, "embedded shim count");
 
         let mut sources: BTreeSet<String> = BTreeSet::new();
-        for entry in std::fs::read_dir("crates/pir-core/src/extensions/api/js")
+        for entry in std::fs::read_dir("crates/pir-js-runtime/assets/js")
             .expect("read shim source dir")
         {
             let path = entry.expect("shim source dir entry").path();
@@ -1410,7 +1412,7 @@ mod shim_deflate {
         }
 
         let mut blob_sources: BTreeSet<String> = BTreeSet::new();
-        for entry in std::fs::read_dir("crates/pir-core/assets/shims").expect("read shim blob dir")
+        for entry in std::fs::read_dir("crates/pir-js-runtime/assets/shims").expect("read shim blob dir")
         {
             let path = entry.expect("shim blob dir entry").path();
             let name = path
@@ -1490,7 +1492,7 @@ mod shim_deflate {
             .unwrap_or_else(|_| vec!["prelude.js.txt".to_owned()]);
         for name in &names {
             let name = name.as_str();
-            let source_path = format!("crates/pir-core/src/extensions/api/js/{name}");
+            let source_path = format!("crates/pir-js-runtime/assets/js/{name}");
             let source = std::fs::read(&source_path)
                 .unwrap_or_else(|error| panic!("{source_path}: {error}"));
             // Canonical bytes are LF regardless of the checkout's
@@ -1508,7 +1510,7 @@ mod shim_deflate {
             let blob = encoder
                 .finish()
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let out = format!("crates/pir-core/assets/shims/{name}.deflate");
+            let out = format!("crates/pir-js-runtime/assets/shims/{name}.deflate");
             std::fs::write(&out, &blob).unwrap_or_else(|error| panic!("{out}: {error}"));
             eprintln!("[regen] {out}: {} -> {} bytes", source.len(), blob.len());
         }

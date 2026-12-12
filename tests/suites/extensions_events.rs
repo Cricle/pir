@@ -1906,7 +1906,7 @@ async fn registration_inside_dispatch_is_visible_when_emit_returns() {
                     parameters: { type: "object", properties: {} },
                     execute: async () => ({ content: [{ type: "text", text: "late" }] }),
                 });
-                pi.registerCommand("late-command", { description: "registered during dispatch" });
+                pi.registerCommand("late-command", { description: "registered during dispatch", handler: async () => {} });
                 pi.registerShortcut("ctrl-l", { description: "late", handler: async () => {} });
                 pi.registerMessageRenderer("late-type", {});
             });
