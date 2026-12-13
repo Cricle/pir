@@ -7,8 +7,10 @@
 #          (bare minimal core, minimal + CLI, tui/extensions/...), then each
 #          non-provider feature alone — every selectable root-package feature in
 #          Cargo.toml except `default`/`full`/`js-jit`/`telemetry-testing`/
-#          `sdk-testkit` has its own row (`sdk-testkit` is a test-double add-on
-#          covered by the `sdk` consumer rows; `minimal` is inert), (including the seven per-tool leaves
+#          `sdk-testkit` has its own row (`sdk-testkit` is an opt-in test-double
+#          add-on, not a shipping surface; `minimal` is inert; `mimalloc-alloc`
+#          is a binary-only switch with a `bin(cli,mimalloc-alloc)` row),
+#          including the seven per-tool leaves
 #          `tool-read`/`tool-bash`/`tool-powershell`/`tool-edit`/`tool-write`/
 #          `tool-ls`/`tool-background`, their `tool-leaves` union, the `tools`
 #          meta-feature, `grep-find`, `print`, `rpc`, `export-html`, `env`,

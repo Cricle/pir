@@ -651,10 +651,10 @@ pub fn builtin_paths_for_selected_tools(names: &[String]) -> Vec<std::path::Path
 
 /// Whether `name` is one of the `ctx_*` tools the context-mode builtin owns.
 ///
-/// The names are gated on the crate dependency rather than named
-/// unconditionally: `pir-builtin-context-mode` is optional, so a build without
-/// the `context-mode` feature must not reference it. Its `TOOL_NAMES` array is
-/// the one authoritative list when the crate IS present.
+/// The names come from `pir_plugin_api::CTX_TOOL_NAMES`, the engine-free
+/// protocol crate that is always present. Using that shared constant keeps
+/// trimmed builds working without an optional-crate dependency while still
+/// giving the builtin one authoritative list.
 fn is_context_mode_tool(name: &str) -> bool {
     pir_plugin_api::CTX_TOOL_NAMES.contains(&name)
 }

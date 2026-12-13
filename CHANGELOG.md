@@ -45,8 +45,10 @@ crate: a preset for offline runs, a one-call provider path, a text-returning
   OAuth, phone presence, session build) and the SDK's hand-built default
   session path onto the `pir-ai-types` leaf helpers.
 - Split the compaction JSON wire shapes out of the 2,051-line `impl
-  AgentSession` module into `agent_session/compact_wire.rs`; all historical
-  paths still resolve through re-exports.
+  AgentSession` module into `agent_session/compact_wire.rs`, and the print
+  host's pure background-report formatters into
+  `coding_agent/print/background_reports.rs`; all historical paths still
+  resolve through re-exports.
 - `pir-js-runtime/src` is now covered by both source gates; its unsafe
   inventory was generated and reviewed, and the stale allowlist rows from the
   earlier extraction were removed.

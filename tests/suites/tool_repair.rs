@@ -2398,11 +2398,13 @@ fn area0_non_openai_provider_tool_shapes_are_sanitized() {
         json!("foo")
     );
 
+    // pir's Gemini converter emits the full JSON-Schema under
+    // `parametersJsonSchema` (ai/api/google/shared.rs), not `parameters`.
     let mut gemini = json!({
         "model": "glm-4.6",
         "tools": [{"functionDeclarations": [{
             "name": "lookup",
-            "parameters": {
+            "parametersJsonSchema": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "pattern": "^bar$"}},
             },
@@ -2413,9 +2415,33 @@ fn area0_non_openai_provider_tool_shapes_are_sanitized() {
         "Gemini functionDeclarations anchor must be sanitized: {gemini}"
     );
     assert_eq!(
-        gemini["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["path"]
+        gemini["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["path"]
             ["pattern"],
         json!("bar")
+    );
+
+    // Both shapes are sanitized in one pass when an upstream/older payload
+    // carries both keys.
+    let mut gemini_both = json!({
+        "model": "glm-4.6",
+        "tools": [{"functionDeclarations": [{
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"a": {"pattern": "^a$"}},
+            },
+            "parametersJsonSchema": {
+                "type": "object",
+                "properties": {"b": {"pattern": "^b$"}},
+            },
+        }]}],
+    });
+    assert!(sanitize_request_payload(&mut gemini_both, Some("glm-4.6")));
+    let declaration = &gemini_both["tools"][0]["functionDeclarations"][0];
+    assert_eq!(declaration["parameters"]["properties"]["a"]["pattern"], json!("a"));
+    assert_eq!(
+        declaration["parametersJsonSchema"]["properties"]["b"]["pattern"],
+        json!("b")
     );
 }
 

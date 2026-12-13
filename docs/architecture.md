@@ -281,9 +281,10 @@ invocations: 96 root-package rows (67 library, 19 binary, 2 SDK-consumer,
 feature except `default`/`full` has its own
 `cargo check --lib --no-default-features --features <f>` row, apart from
 `js-jit` (covered by the `all-features` row), the test-only
-`telemetry-testing`, and the inert `minimal` marker (the bare `minimal` row
-is that profile); `mimalloc-alloc`'s switch lives in `src/main.rs`, so its
-row is `bin(cli,mimalloc-alloc)`.
+`telemetry-testing`, the opt-in test-double add-on `sdk-testkit`, and the
+inert `minimal` marker (the bare `minimal` row is that profile);
+`mimalloc-alloc`'s switch lives in `src/main.rs`, so its row is
+`bin(cli,mimalloc-alloc)`.
 
 The rows run across `MATRIX_JOBS` parallel shards (default 4), each with its
 own target dir; the row set, flags and assertions are identical to a serial

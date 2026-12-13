@@ -1272,8 +1272,10 @@ pub fn sanitize_schema_anchors(schema: &JsonValue) -> JsonValue {
 ///   `convert_tool` emits (`src/ai/api/openai/mod.rs:500-535`);
 /// - `tools[].input_schema` — Anthropic Messages (`ai/api/anthropic.rs:1503`),
 ///   used in pir by the gated MiniMax models (`api: "anthropic-messages"`);
-/// - `tools[].functionDeclarations[].parameters` — Gemini
-///   (`ai/api/google/shared.rs:662`);
+/// - `tools[].functionDeclarations[].parametersJsonSchema` — the full
+///   JSON-Schema shape pir's Gemini converter emits
+///   (`ai/api/google/shared.rs:695-704`); `parameters` is sanitized too for
+///   upstream/older-shape compatibility.
 /// - `response_format.json_schema.schema` — upstream parity (no pir adapter
 ///   emits it today).
 ///
@@ -1299,7 +1301,9 @@ pub fn sanitize_request_payload(payload: &mut JsonValue, model: Option<&str>) ->
             if let Some(input_schema) = tool.get_mut("input_schema") {
                 changed |= sanitize_schema_anchors_in_place(input_schema);
             }
-            // Gemini tools[].functionDeclarations[].parameters.
+            // Gemini tools[].functionDeclarations[]: pir emits the full
+            // JSON-Schema under `parametersJsonSchema`; sanitize the legacy
+            // `parameters` key too for compatibility.
             if let Some(declarations) = tool
                 .get_mut("functionDeclarations")
                 .and_then(JsonValue::as_array_mut)
@@ -1307,6 +1311,9 @@ pub fn sanitize_request_payload(payload: &mut JsonValue, model: Option<&str>) ->
                 for declaration in declarations {
                     if let Some(parameters) = declaration.get_mut("parameters") {
                         changed |= sanitize_schema_anchors_in_place(parameters);
+                    }
+                    if let Some(schema) = declaration.get_mut("parametersJsonSchema") {
+                        changed |= sanitize_schema_anchors_in_place(schema);
                     }
                 }
             }
