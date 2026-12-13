@@ -1184,12 +1184,14 @@ fn build_cached_ws_request_body(full_body: &Value, continuation: &Continuation) 
     Some(body)
 }
 
-/// Whether two request bodies are equal ignoring `input` and
-/// `previous_response_id` — WITHOUT cloning either body. The former
-/// `body_without_input` cloned both transcript-sized values and removed the
-/// two keys just to compare the rest.
-fn body_without_input_eq(left: &Value, right: &Value) -> bool {
-    const OMITTED: [&str; 2] = ["input", "previous_response_id"];
+/// Whether two request bodies are equal ignoring `input`,
+/// `previous_response_id` and `max_output_tokens` — WITHOUT cloning either
+/// body. Upstream `requestBodyWithoutInput` drops `max_output_tokens` too:
+/// the context-window clamp changes it as the transcript grows, and OpenAI
+/// applies a changed limit to a continued response (#12444).
+/// Public for the continuation-regression test.
+pub fn body_without_input_eq(left: &Value, right: &Value) -> bool {
+    const OMITTED: [&str; 3] = ["input", "previous_response_id", "max_output_tokens"];
     let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else {
         return left == right;
     };

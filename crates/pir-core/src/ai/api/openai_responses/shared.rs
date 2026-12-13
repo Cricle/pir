@@ -477,6 +477,23 @@ pub fn responses_effort_for_level(model: &Model, level: ThinkingLevel) -> String
         .unwrap_or_else(|| key.to_string())
 }
 
+/// Effort carried by a `configuration_update` item. Upstream maps an `off`
+/// request to `"none"` (or the model's `off` map entry) instead of filtering
+/// it out: switching back to off must preserve the cached prefix too.
+pub fn responses_effort_for_configuration_update(model: &Model, level: ThinkingLevel) -> String {
+    if level == ThinkingLevel::Off {
+        model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get("off"))
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| "none".to_owned())
+    } else {
+        responses_effort_for_level(model, level)
+    }
+}
+
 /// Append one `configuration_update` input item (upstream
 /// `pushConfigurationUpdate`): it changes the reasoning effort from that point
 /// on without changing the cached prompt prefix.
@@ -1281,9 +1298,13 @@ pub fn build_responses_params(
         if model.provider == "xai" {
             params["include"] = json!(["reasoning.encrypted_content"]);
         }
+        // Keep an `off` request when a configuration_update carries the
+        // level: upstream pins request effort to `"medium"` in that case so
+        // switching back to off does not change the cached prefix. Filtering
+        // it here would fall through to the direct `"none"` request effort.
         let requested = options
             .reasoning
-            .filter(|level| !matches!(level, ThinkingLevel::Off));
+            .filter(|level| !matches!(level, ThinkingLevel::Off) || configuration_update_effort.is_some());
         if let Some(level) = requested {
             // With configuration_update items the request effort stays fixed
             // so the cached prefix does not change; the level rides in the
