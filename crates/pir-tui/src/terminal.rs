@@ -16322,7 +16322,7 @@ fn handle_sessions_overlay_key(
             if let Some(dialog_key) =
                 crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
             {
-                use crate::session_pick::{RenameKeyOutcome, RenameState};
+                use crate::session_pick::RenameKeyOutcome;
                 let outcome = selector
                     .rename
                     .as_mut()
@@ -16330,19 +16330,22 @@ fn handle_sessions_overlay_key(
                 match outcome {
                     Some(RenameKeyOutcome::Submit(value)) => {
                         if !value.trim().is_empty() {
-                            let state: RenameState =
-                                selector.rename.take().expect("rename state present");
-                            match selector.apply_rename(state.path(), &value) {
-                                Ok(()) => {
-                                    selector.status = Some(("Session renamed".to_string(), false));
-                                    tab_effect = TabEffect::Renamed {
-                                        path: state.path().clone(),
-                                        name: value.trim().to_string(),
-                                    };
-                                }
-                                Err(error) => {
-                                    selector.status =
-                                        Some((format!("Rename failed: {error}"), true));
+                            // Submit came from the same `rename` state borrowed
+                            // above, so this take is present; keep it infallible.
+                            if let Some(state) = selector.rename.take() {
+                                match selector.apply_rename(state.path(), &value) {
+                                    Ok(()) => {
+                                        selector.status =
+                                            Some(("Session renamed".to_string(), false));
+                                        tab_effect = TabEffect::Renamed {
+                                            path: state.path().clone(),
+                                            name: value.trim().to_string(),
+                                        };
+                                    }
+                                    Err(error) => {
+                                        selector.status =
+                                            Some((format!("Rename failed: {error}"), true));
+                                    }
                                 }
                             }
                         }

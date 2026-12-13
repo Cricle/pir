@@ -37,7 +37,7 @@ impl AgentSession {
     /// Re-resolve the live compaction config for `model` from the installed
     /// host settings snapshot, preserving the current enabled/disabled state
     /// and the performance clamp. No-op when no snapshot was installed.
-    pub(super) fn refresh_compaction_config_for_model(&self, model: &crate::ai::types::Model) {
+    pub(super) fn refresh_compaction_config_for_model(&self, model: &pir_ai_types::Model) {
         let settings_guard = self
             .compaction_settings_source
             .read()
@@ -54,7 +54,9 @@ impl AgentSession {
         if live.is_none() {
             return;
         }
-        let threshold_model = super::threshold_model_for(self.provider_registry(), model);
+        // Read the registry field directly: the `provider_registry()` accessor
+        // is `sdk`-gated, but this refresh runs in every build.
+        let threshold_model = super::threshold_model_for(&self.registry, model);
         let mut resolved = super::settings_compaction_config(settings, &threshold_model);
         if let Some(config) = resolved.as_mut() {
             if self.performance.profile() == PerformanceProfile::Efficient {

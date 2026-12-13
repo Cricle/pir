@@ -430,7 +430,10 @@ impl AgentTool for ToolSearchTool {
 /// stale shadow, so the baseline replaces the current value; every other case
 /// starts from the cell's CURRENT value so a concurrent search's matches are
 /// preserved. Matches are deduplicated in both paths.
-fn merge_active_names(
+///
+/// Public so the merge rule can be pinned from the integration test suite
+/// instead of an in-source test module.
+pub fn merge_active_names(
     current: Option<&[String]>,
     baseline: &std::collections::BTreeSet<String>,
     matches: &[(String, String)],
@@ -552,83 +555,5 @@ impl AgentPlugin for ToolSearchPlugin {
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn baseline(names: &[&str]) -> std::collections::BTreeSet<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    fn matches(names: &[&str]) -> Vec<(String, String)> {
-        names
-            .iter()
-            .map(|name| ((*name).to_owned(), String::new()))
-            .collect()
-    }
-
-    #[test]
-    fn write_back_unions_into_the_current_cell_value() {
-        let base = baseline(&["tool_search", "core_helper"]);
-        // A parallel search already wrote `other_match` after our snapshot.
-        let current = vec![
-            "tool_search".to_owned(),
-            "core_helper".to_owned(),
-            "other_match".to_owned(),
-        ];
-        let merged =
-            merge_active_names(Some(&current), &base, &matches(&["deferred_widget"]), false);
-        assert_eq!(
-            merged,
-            vec![
-                "tool_search",
-                "core_helper",
-                "other_match",
-                "deferred_widget"
-            ]
-        );
-    }
-
-    #[test]
-    fn write_back_deduplicates_repeated_matches() {
-        let base = baseline(&["tool_search"]);
-        let merged = merge_active_names(
-            None,
-            &base,
-            &matches(&["deferred_widget", "deferred_widget"]),
-            false,
-        );
-        assert_eq!(merged, vec!["tool_search", "deferred_widget"]);
-    }
-
-    #[test]
-    fn reconcile_starts_from_baseline_but_keeps_new_matches() {
-        let base = baseline(&["tool_search", "core_helper"]);
-        // Stale cell shadows the JS store; reconcile must not keep it.
-        let current = vec!["stale_shadow".to_owned()];
-        let merged =
-            merge_active_names(Some(&current), &base, &matches(&["deferred_widget"]), true);
-        assert_eq!(
-            merged,
-            vec!["core_helper", "tool_search", "deferred_widget"]
-        );
-    }
-
-    #[test]
-    fn no_cell_keeps_the_explicit_print_loadout_baseline() {
-        // A print/headless host seeds the resolved-active cell from the
-        // explicit `--tools` loadout. When that cell is `None`, write-back
-        // must start from the same baseline instead of an empty set, or a
-        // successful search un-declares `tool_search` itself.
-        let base = baseline(&["tool_search", "core_helper"]);
-        let merged = merge_active_names(None, &base, &matches(&["deferred_widget"]), false);
-        assert_eq!(
-            merged,
-            vec!["core_helper", "tool_search", "deferred_widget"]
-        );
-        assert!(merged.iter().any(|name| name == "tool_search"));
     }
 }

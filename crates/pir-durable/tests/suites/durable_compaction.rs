@@ -1587,3 +1587,20 @@ fn value_helpers_are_exported_through_both_paths() {
     );
     assert!(module::compaction_status(&live, TaskId::from_raw(1)).is_some());
 }
+
+// ── Estimator constants (moved out of the src/ inline test module) ──────────
+
+#[test]
+fn estimator_constants_are_stable() {
+    use pir_durable::harness::compaction::{CHARS_PER_TOKEN, ESTIMATED_IMAGE_CHARS};
+    assert_eq!(CHARS_PER_TOKEN, 3.5);
+    assert_eq!(ESTIMATED_IMAGE_CHARS, 4800);
+    assert_eq!(
+        CHARS_PER_TOKEN,
+        pir_ai_types::tokens::CONSERVATIVE_CHARS_PER_TOKEN
+    );
+    assert_eq!(
+        ESTIMATED_IMAGE_CHARS,
+        pir_ai_types::tokens::ESTIMATED_IMAGE_CHARS
+    );
+}

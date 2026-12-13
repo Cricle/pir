@@ -221,25 +221,6 @@ pub const CHARS_PER_TOKEN: f64 = pir_ai_types::tokens::CONSERVATIVE_CHARS_PER_TO
 /// Character weight of an image block (upstream `ESTIMATED_IMAGE_CHARS`).
 pub const ESTIMATED_IMAGE_CHARS: usize = pir_ai_types::tokens::ESTIMATED_IMAGE_CHARS;
 
-#[cfg(test)]
-mod estimator_constants_tests {
-    use super::*;
-
-    #[test]
-    fn estimator_constants_are_stable() {
-        assert_eq!(CHARS_PER_TOKEN, 3.5);
-        assert_eq!(ESTIMATED_IMAGE_CHARS, 4800);
-        assert_eq!(
-            CHARS_PER_TOKEN,
-            pir_ai_types::tokens::CONSERVATIVE_CHARS_PER_TOKEN
-        );
-        assert_eq!(
-            ESTIMATED_IMAGE_CHARS,
-            pir_ai_types::tokens::ESTIMATED_IMAGE_CHARS
-        );
-    }
-}
-
 // ─── Task input, checkpoint and result ──────────────────────────────────────
 
 /// Why a compaction runs.

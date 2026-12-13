@@ -964,21 +964,26 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                             .map(|rename| rename.apply_rename_key(dialog_key));
                         match outcome {
                             Some(RenameKeyOutcome::Submit(buffer)) => {
-                                let path = state
+                                // The `as_mut()` borrow above ended and Submit
+                                // came from that same state, so the take is
+                                // present; keep the no-op branch infallible.
+                                if let Some(path) = state
                                     .rename
                                     .take()
                                     .map(|rename| rename.path().clone())
-                                    .expect("rename state present");
-                                match state.apply_rename(&path, &buffer) {
-                                    Ok(()) => {
-                                        state.status = Some(("Session renamed".to_string(), false));
+                                {
+                                    match state.apply_rename(&path, &buffer) {
+                                        Ok(()) => {
+                                            state.status =
+                                                Some(("Session renamed".to_string(), false));
+                                        }
+                                        Err(error) => {
+                                            state.status =
+                                                Some((format!("Rename failed: {error}"), true));
+                                        }
                                     }
-                                    Err(error) => {
-                                        state.status =
-                                            Some((format!("Rename failed: {error}"), true));
-                                    }
+                                    status_at = Some(std::time::Instant::now());
                                 }
-                                status_at = Some(std::time::Instant::now());
                             }
                             Some(RenameKeyOutcome::Cancel) => state.rename = None,
                             _ => {}

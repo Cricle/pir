@@ -1686,3 +1686,90 @@ async fn tool_search_error_surfaces_are_stable() {
     );
     fixture.session.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Active-name write-back merge (moved out of the src/ inline test module)
+// ---------------------------------------------------------------------------
+
+use pir::plugins::builtin::tool_search::merge_active_names;
+
+fn merge_baseline(names: &[&str]) -> std::collections::BTreeSet<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn merge_matches(names: &[&str]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|name| ((*name).to_owned(), String::new()))
+        .collect()
+}
+
+#[test]
+fn write_back_unions_into_the_current_cell_value() {
+    let base = merge_baseline(&["tool_search", "core_helper"]);
+    // A parallel search already wrote `other_match` after our snapshot.
+    let current = vec![
+        "tool_search".to_owned(),
+        "core_helper".to_owned(),
+        "other_match".to_owned(),
+    ];
+    let merged = merge_active_names(
+        Some(&current),
+        &base,
+        &merge_matches(&["deferred_widget"]),
+        false,
+    );
+    assert_eq!(
+        merged,
+        vec![
+            "tool_search",
+            "core_helper",
+            "other_match",
+            "deferred_widget"
+        ]
+    );
+}
+
+#[test]
+fn write_back_deduplicates_repeated_matches() {
+    let base = merge_baseline(&["tool_search"]);
+    let merged = merge_active_names(
+        None,
+        &base,
+        &merge_matches(&["deferred_widget", "deferred_widget"]),
+        false,
+    );
+    assert_eq!(merged, vec!["tool_search", "deferred_widget"]);
+}
+
+#[test]
+fn reconcile_starts_from_baseline_but_keeps_new_matches() {
+    let base = merge_baseline(&["tool_search", "core_helper"]);
+    // Stale cell shadows the JS store; reconcile must not keep it.
+    let current = vec!["stale_shadow".to_owned()];
+    let merged = merge_active_names(
+        Some(&current),
+        &base,
+        &merge_matches(&["deferred_widget"]),
+        true,
+    );
+    assert_eq!(
+        merged,
+        vec!["core_helper", "tool_search", "deferred_widget"]
+    );
+}
+
+#[test]
+fn no_cell_keeps_the_explicit_print_loadout_baseline() {
+    // A print/headless host seeds the resolved-active cell from the explicit
+    // `--tools` loadout. When that cell is `None`, write-back must start from
+    // the same baseline instead of an empty set, or a successful search
+    // un-declares `tool_search` itself.
+    let base = merge_baseline(&["tool_search", "core_helper"]);
+    let merged = merge_active_names(None, &base, &merge_matches(&["deferred_widget"]), false);
+    assert_eq!(
+        merged,
+        vec!["core_helper", "tool_search", "deferred_widget"]
+    );
+    assert!(merged.iter().any(|name| name == "tool_search"));
+}
