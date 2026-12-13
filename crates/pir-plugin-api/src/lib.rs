@@ -30,6 +30,25 @@ pub mod builtin_names {
     pub const PHONE: &str = "phone";
 }
 
+/// Every user-selectable tool name owned by the `context-mode` builtin.
+///
+/// Lives here (rather than in the optional `pir-builtin-context-mode` crate)
+/// so a trimmed host can still diagnose `--tools ctx_*` names as "compiled
+/// without context-mode" instead of silently treating them as unknown.
+pub const CTX_TOOL_NAMES: [&str; 11] = [
+    "ctx_execute",
+    "ctx_execute_file",
+    "ctx_batch_execute",
+    "ctx_batch",
+    "ctx_index",
+    "ctx_search",
+    "ctx_resume",
+    "ctx_fetch_and_index",
+    "ctx_stats",
+    "ctx_purge",
+    "ctx_doctor",
+];
+
 /// Prefix that marks a plugin path as a compiled-in builtin (`builtin:<name>`).
 pub const BUILTIN_PATH_PREFIX: &str = "builtin:";
 

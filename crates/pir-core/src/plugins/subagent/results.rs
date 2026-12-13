@@ -482,21 +482,28 @@ mod tests {
         let mut done = SingleResult::placeholder("a", "t");
         done.pending = false;
         done.stop_reason = Some("stop".to_owned());
-        done.messages.push(Message::Assistant(crate::ai::types::AssistantMessage {
-            content: vec![crate::ai::types::ContentBlock::Text(
-                crate::ai::types::TextContent {
-                    text: "done text".to_owned(),
-                    text_signature: None,
-                },
-            )],
-            ..Default::default()
-        }));
+        done.messages
+            .push(Message::Assistant(crate::ai::types::AssistantMessage {
+                content: vec![crate::ai::types::ContentBlock::Text(
+                    crate::ai::types::TextContent {
+                        text: "done text".to_owned(),
+                        text_signature: None,
+                    },
+                )],
+                ..Default::default()
+            }));
         fixtures.push(done);
 
         for result in &fixtures {
             let projected = to_crate_result(result);
-            assert_eq!(is_failed(result), pir_builtin_subagent::is_failed(&projected));
-            assert_eq!(result_output(result), pir_builtin_subagent::result_output(&projected));
+            assert_eq!(
+                is_failed(result),
+                pir_builtin_subagent::is_failed(&projected)
+            );
+            assert_eq!(
+                result_output(result),
+                pir_builtin_subagent::result_output(&projected)
+            );
         }
 
         // The host's light aggregate must stay byte-identical to the crate's

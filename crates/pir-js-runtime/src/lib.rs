@@ -15,8 +15,8 @@
 //!   anchor on.
 //! - `api` — the embedded JS shims (Node builtin modules, the CJS runtime, the
 //!   `Buffer`/`process`/`fetch` globals) and the boots that install them.
-//! - `loader`, `npm_resolve`, `transpile`, `esm_cjs`, `cjs_lexer` — module
-//!   resolution and the TypeScript strip / ESM→CJS transform.
+//! - `loader` (with `loader::npm_resolve` and `loader::cjs_lexer`), `transpile`,
+//!   `esm_cjs` — module resolution and the TypeScript strip / ESM→CJS transform.
 //! - `runtime` — the QuickJS host: the async engine, the C-ABI value bridge,
 //!   hook dispatch and the JS-visible `process`/stdio routing.
 //!
@@ -31,8 +31,8 @@ pub mod limits;
 pub mod limits_settings;
 pub mod message_update;
 pub mod paths;
-pub mod strip_jsonc;
 pub mod pir_node;
+pub mod strip_jsonc;
 pub mod timings;
 pub mod types;
 pub mod user_bash_sink;
@@ -48,13 +48,9 @@ pub mod api;
 #[cfg(feature = "js-engine")]
 pub mod bytecode_cache;
 #[cfg(feature = "js-engine")]
-pub mod cjs_lexer;
-#[cfg(feature = "js-engine")]
 pub mod esm_cjs;
 #[cfg(feature = "js-engine")]
 pub mod loader;
-#[cfg(feature = "js-engine")]
-pub mod npm_resolve;
 // Two-tier like the module it replaces: the data-only half (`RuntimeState`,
 // `EventBacklog`, the dispatch epoch, the build watch) is always compiled; the
 // engine half behind `js-engine`. A minimal SDK build keeps the former.
@@ -62,11 +58,11 @@ pub mod runtime;
 // The per-runtime streaming cell: the `waitForIdle`/`isIdle` host fns (engine)
 // read it, and the agent session pushes into it — so the table must exist in
 // every build, exactly like `runtime`.
+#[cfg(feature = "js-engine")]
+pub mod script;
 pub mod session_stream;
 #[cfg(feature = "js-engine")]
 pub mod tool_arg_baselines;
-#[cfg(feature = "js-engine")]
-pub mod script;
 #[cfg(feature = "js-engine")]
 pub mod transpile;
 #[cfg(feature = "js-engine")]

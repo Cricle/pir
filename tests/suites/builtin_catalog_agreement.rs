@@ -15,6 +15,8 @@ use pir::plugins::builtin::{
     builtin_extension_def, builtin_names, BUILTIN_EXTENSION_FACTORIES, KNOWN_BUILTINS,
 };
 use pir::plugins::plugin_api::builtin_names as builtin;
+use pir::plugins::plugin_api::{is_builtin_path, BuiltinPlugin};
+use pir::plugins::AgentPlugin;
 
 #[test]
 fn factory_table_and_known_table_list_the_same_names() {
@@ -101,6 +103,117 @@ fn every_factory_entry_resolves_by_name() {
         assert_eq!(resolved.name, def.name);
     }
     assert!(builtin_names().contains(&builtin::MCP));
+}
+
+#[test]
+fn plugin_shell_names_match_the_protocol_and_catalog() {
+    // The two distinct shell shapes (core-owned and protocol-crate-owned)
+    // must resolve through the same identity helper.
+    let shell_names = [
+        (
+            builtin::TOOL_SEARCH,
+            pir::plugins::builtin::builtin_plugin_info(builtin::TOOL_SEARCH),
+        ),
+        (
+            builtin::TOOL_REPAIR,
+            pir::plugins::builtin::builtin_plugin_info(builtin::TOOL_REPAIR),
+        ),
+    ];
+    for (name, info) in &shell_names {
+        assert_eq!(info.name, *name);
+        assert_eq!(info.path, format!("builtin:{name}"));
+        assert!(is_builtin_path(&info.path));
+        assert!(info.replaceable);
+        assert!(
+            KNOWN_BUILTINS.iter().any(|row| row.name == info.name),
+            "{} has no catalog row",
+            info.name
+        );
+    }
+
+    assert_eq!(
+        pir::plugins::builtin::foreman::PLUGIN_NAME,
+        builtin::FOREMAN
+    );
+    assert_eq!(pir::plugins::builtin::plan::PLUGIN_NAME, builtin::PLAN);
+}
+
+#[test]
+fn builtin_name_constants_are_the_catalog_names() {
+    assert_eq!(
+        [
+            builtin::SUBAGENT,
+            builtin::MODE,
+            builtin::FOREMAN,
+            builtin::PLAN,
+            builtin::MCP,
+            builtin::CODEMODE,
+            builtin::CONTEXT_MODE,
+            builtin::TOOL_SEARCH,
+            builtin::TOOL_REPAIR,
+            builtin::TODO,
+            builtin::MEMORY,
+            builtin::PHONE,
+        ],
+        [
+            "subagent",
+            "mode",
+            "foreman",
+            "plan",
+            "mcp",
+            "codemode",
+            "context-mode",
+            "tool-search",
+            "tool-repair",
+            "todo",
+            "memory",
+            "phone",
+        ],
+        "the protocol name table must stay a literal golden: it is the shared \
+         identity used by the catalog, factories, loader and plugin shells"
+    );
+    for name in builtin_names() {
+        assert!(
+            [
+                builtin::SUBAGENT,
+                builtin::MODE,
+                builtin::FOREMAN,
+                builtin::PLAN,
+                builtin::MCP,
+                builtin::CODEMODE,
+                builtin::CONTEXT_MODE,
+                builtin::TOOL_SEARCH,
+                builtin::TOOL_REPAIR,
+                builtin::TODO,
+                builtin::MEMORY,
+                builtin::PHONE,
+            ]
+            .contains(&name),
+            "{name} has no protocol constant"
+        );
+    }
+}
+
+#[test]
+fn ctx_tool_name_table_is_an_eleven_name_identity() {
+    assert_eq!(
+        pir::plugins::plugin_api::CTX_TOOL_NAMES,
+        [
+            "ctx_execute",
+            "ctx_execute_file",
+            "ctx_batch_execute",
+            "ctx_batch",
+            "ctx_index",
+            "ctx_search",
+            "ctx_resume",
+            "ctx_fetch_and_index",
+            "ctx_stats",
+            "ctx_purge",
+            "ctx_doctor",
+        ],
+        "the shared `ctx_*` table is a model-visible identity; adding, removing \
+         or reordering it changes every consumer of the protocol crate"
+    );
 }
 
 /// The enabled name set is identical on both sides (order is pinned by

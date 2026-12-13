@@ -1483,10 +1483,7 @@ fn codex_continuation_ignores_max_output_tokens() {
         "max_output_tokens": 4096,
         "reasoning": {"effort":"high"},
     });
-    assert!(codex_ws::body_without_input_eq(
-        &first,
-        &continued
-    ));
+    assert!(codex_ws::body_without_input_eq(&first, &continued));
 
     let changed_effort = serde_json::json!({
         "model": "gpt-5.3-codex",
@@ -1494,8 +1491,5 @@ fn codex_continuation_ignores_max_output_tokens() {
         "max_output_tokens": 8192,
         "reasoning": {"effort":"low"},
     });
-    assert!(!codex_ws::body_without_input_eq(
-        &first,
-        &changed_effort
-    ));
+    assert!(!codex_ws::body_without_input_eq(&first, &changed_effort));
 }

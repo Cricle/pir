@@ -165,15 +165,13 @@ impl ToolSearchTool {
     /// when no session service is bound behind this tool (a host that drives
     /// `agent_loop` without an `AgentSession`); the caller then falls back to
     /// the exposure defaults.
-    fn resolved_active(&self) -> Arc<[Arc<str>]> {
+    fn resolved_active(&self) -> Option<Arc<[Arc<str>]>> {
         let context = self
             .context
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(session) = context.as_ref().and_then(|context| context.session()) else {
-            return Arc::from(Vec::new());
-        };
-        session.active_tools()
+        let session = context.as_ref().and_then(|context| context.session())?;
+        Some(session.active_tools())
     }
 
     /// Tool names the session's default-tools selection explicitly excluded
@@ -194,7 +192,6 @@ impl ToolSearchTool {
         };
         session.default_tool_exclusions()
     }
-
 }
 
 impl AgentTool for ToolSearchTool {
@@ -282,14 +279,11 @@ impl AgentTool for ToolSearchTool {
             // lock held; the write-back re-reads the cell and unions into its
             // latest value, so parallel searches cannot lose each other's
             // matches.
-            let initial_cell: Option<Vec<String>> = env
-                .active_override
-                .as_ref()
-                .and_then(|cell| {
-                    cell.read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                });
+            let initial_cell: Option<Vec<String>> = env.active_override.as_ref().and_then(|cell| {
+                cell.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
             // Names present in the run's merged registry. When a JS
             // `setActiveTools` override is in effect, `merge_plugin_tools`
             // pruned the registry to exactly that override's names, so every
@@ -334,30 +328,28 @@ impl AgentTool for ToolSearchTool {
                     ),
                     (None, false) => {
                         // No cell, no JS prune: the baseline is the session's
-                        // RESOLVED active set (upstream `getActiveTools()`:
-                        // JS store, host selection, then the exposure
-                        // defaults) — not the exposure defaults alone, which
-                        // would drop a `--tools tool_search,...` selection
-                        // from the write-back and un-declare this very tool.
-                        // The session service answers with the names it
-                        // resolves against ITS merged registry, so intersect
-                        // with the run's live registry like the cell branch.
-                        let baseline = resolved_active
-                            .iter()
-                            .filter(|name| live_names.contains(name.as_ref()))
-                            .map(|name| name.to_string())
-                            .collect();
+                        // RESOLVED active set when one is bound (upstream
+                        // `getActiveTools()`), otherwise the registry's
+                        // exposure defaults. A print/headless host drives the
+                        // loop without an `AgentSession`, so there is no
+                        // session service to ask; fall back to the live
+                        // registry instead of starting from an empty set
+                        // (which would un-declare `--tools` selections).
+                        let baseline = match resolved_active {
+                            Some(names) => names
+                                .iter()
+                                .filter(|name| live_names.contains(name.as_ref()))
+                                .map(|name| name.to_string())
+                                .collect(),
+                            None => live_tools
+                                .active_names(None)
+                                .into_iter()
+                                .filter(|name| live_names.contains(name.as_str()))
+                                .collect(),
+                        };
                         (baseline, false)
                     }
                 };
-            if reconcile_to_js {
-                if let Some(cell) = env.active_override.as_ref() {
-                    let mut guard = cell
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = Some(baseline.iter().cloned().collect());
-                }
-            }
             // Candidates: searchable exposure (codemode | deferred), not
             // already active (upstream `searchAndLoad`'s filter).
             //
@@ -415,25 +407,48 @@ impl AgentTool for ToolSearchTool {
             // Additive union into the active set (upstream
             // `setActiveTools([...active, ...matches])`). Take the write guard
             // only here and union into its CURRENT value, not the earlier
-            // snapshot: a parallel search's matches are preserved.
+            // snapshot: a parallel search's matches are preserved. When the
+            // JS override owns the run and the stale cell shadowed it, start
+            // from the reconciled baseline; otherwise start from the cell's
+            // current value (re-read under the same guard).
             if let Some(cell) = env.active_override.as_ref() {
                 let mut guard = cell
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut names = guard
-                    .as_deref()
-                    .map(|current| current.to_vec())
-                    .unwrap_or_else(|| baseline.iter().cloned().collect());
-                for (name, _) in &matches {
-                    if !names.iter().any(|current| current == name) {
-                        names.push(name.clone());
-                    }
-                }
+                let names =
+                    merge_active_names(guard.as_deref(), &baseline, &matches, reconcile_to_js);
                 *guard = Some(names);
             }
             loaded_result(&matches)
         })
     }
+}
+
+/// Merge one search's matches into the active-set cell under its write guard.
+///
+/// `reconcile_to_js` means the JS override owns the run and the cell was a
+/// stale shadow, so the baseline replaces the current value; every other case
+/// starts from the cell's CURRENT value so a concurrent search's matches are
+/// preserved. Matches are deduplicated in both paths.
+fn merge_active_names(
+    current: Option<&[String]>,
+    baseline: &std::collections::BTreeSet<String>,
+    matches: &[(String, String)],
+    reconcile_to_js: bool,
+) -> Vec<String> {
+    let mut names = if reconcile_to_js {
+        baseline.iter().cloned().collect::<Vec<_>>()
+    } else {
+        current
+            .map(|current| current.to_vec())
+            .unwrap_or_else(|| baseline.iter().cloned().collect())
+    };
+    for (name, _) in matches {
+        if !names.iter().any(|entry| entry == name) {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 fn tool_error(message: &str) -> ToolResult {
@@ -537,5 +552,83 @@ impl AgentPlugin for ToolSearchPlugin {
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn baseline(names: &[&str]) -> std::collections::BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn matches(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), String::new()))
+            .collect()
+    }
+
+    #[test]
+    fn write_back_unions_into_the_current_cell_value() {
+        let base = baseline(&["tool_search", "core_helper"]);
+        // A parallel search already wrote `other_match` after our snapshot.
+        let current = vec![
+            "tool_search".to_owned(),
+            "core_helper".to_owned(),
+            "other_match".to_owned(),
+        ];
+        let merged =
+            merge_active_names(Some(&current), &base, &matches(&["deferred_widget"]), false);
+        assert_eq!(
+            merged,
+            vec![
+                "tool_search",
+                "core_helper",
+                "other_match",
+                "deferred_widget"
+            ]
+        );
+    }
+
+    #[test]
+    fn write_back_deduplicates_repeated_matches() {
+        let base = baseline(&["tool_search"]);
+        let merged = merge_active_names(
+            None,
+            &base,
+            &matches(&["deferred_widget", "deferred_widget"]),
+            false,
+        );
+        assert_eq!(merged, vec!["tool_search", "deferred_widget"]);
+    }
+
+    #[test]
+    fn reconcile_starts_from_baseline_but_keeps_new_matches() {
+        let base = baseline(&["tool_search", "core_helper"]);
+        // Stale cell shadows the JS store; reconcile must not keep it.
+        let current = vec!["stale_shadow".to_owned()];
+        let merged =
+            merge_active_names(Some(&current), &base, &matches(&["deferred_widget"]), true);
+        assert_eq!(
+            merged,
+            vec!["core_helper", "tool_search", "deferred_widget"]
+        );
+    }
+
+    #[test]
+    fn no_cell_keeps_the_explicit_print_loadout_baseline() {
+        // A print/headless host seeds the resolved-active cell from the
+        // explicit `--tools` loadout. When that cell is `None`, write-back
+        // must start from the same baseline instead of an empty set, or a
+        // successful search un-declares `tool_search` itself.
+        let base = baseline(&["tool_search", "core_helper"]);
+        let merged = merge_active_names(None, &base, &matches(&["deferred_widget"]), false);
+        assert_eq!(
+            merged,
+            vec!["core_helper", "tool_search", "deferred_widget"]
+        );
+        assert!(merged.iter().any(|name| name == "tool_search"));
     }
 }

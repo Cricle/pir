@@ -39,11 +39,11 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use pir_ai_types::{Message, Model, Tool};
 use crate::session_manager::{
     parse_entry_line_with_version, FileEntry, PagedWindow, SessionManager, SessionProjection,
     MAX_PREFIX_ENTRY_LINE_BYTES, SESSION_READ_BUFFER_SIZE,
 };
+use pir_ai_types::{Message, Model, Tool};
 
 use super::algorithm::{
     estimate_request_messages_tokens, estimate_request_messages_tokens_floor,

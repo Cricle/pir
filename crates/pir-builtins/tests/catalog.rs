@@ -52,8 +52,8 @@ fn known_or_panic_agrees_with_known() {
         assert_eq!(known_or_panic(row.name), row);
         assert_eq!(known(row.name), Some(row));
     }
-    assert_eq!(known_or_panic("todo").default_enabled, true);
-    assert_eq!(known_or_panic("phone").replaceable, true);
+    assert!(known_or_panic("todo").default_enabled);
+    assert!(known_or_panic("phone").replaceable);
 }
 
 #[test]

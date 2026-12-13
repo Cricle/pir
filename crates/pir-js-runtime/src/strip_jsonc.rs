@@ -79,4 +79,3 @@ pub fn strip_jsonc(contents: &str) -> String {
     }
     out
 }
-

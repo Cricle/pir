@@ -399,8 +399,7 @@ pub fn undeclared_tool_units(
     let Some(declared) = declared else {
         return full_list_units.unwrap_or_else(|| tool_declaration_units(Some(tools)));
     };
-    let declared_names: BTreeSet<&str> =
-        declared.iter().map(|tool| tool.name.as_str()).collect();
+    let declared_names: BTreeSet<&str> = declared.iter().map(|tool| tool.name.as_str()).collect();
     let mut units = 0u64;
     let mut undeclared = 0u64;
     for tool in tools {

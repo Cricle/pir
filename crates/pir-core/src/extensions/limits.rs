@@ -38,7 +38,11 @@ pub fn global_settings_from_dir(global_dir: &Path) -> ExtensionLimitsSettings {
     {
         crate::ext_diag_debug!("pir-ext: global settings: {message}");
     }
-    manager.settings.extension_limits.clone().unwrap_or_default()
+    manager
+        .settings
+        .extension_limits
+        .clone()
+        .unwrap_or_default()
 }
 /// The host's whole settings snapshot answers the runtime's limit seam: the
 /// `extensionLimits` section is one field of it.

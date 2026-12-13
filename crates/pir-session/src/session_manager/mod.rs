@@ -221,8 +221,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use pir_ai_types::{Message, Usage};
+use pir_ai_types::paths::resolve_path_str_with as resolve_path_str_with_inner;
 use pir_ai_types::util::now_ms;
+use pir_ai_types::{Message, Usage};
 use serde_json::Value as JsonValue;
 
 /// Trait imports for line writes and the activity-tail read.
@@ -464,93 +465,12 @@ pub fn sessions_dir_in(agent_dir: &Path) -> PathBuf {
 }
 
 /// Resolve a path to an absolute, lexically normalized string against an
-/// EXPLICIT `home` and `cwd` — the pure core of [`resolve_path_str`]
-/// (upstream `resolvePath`: tilde expansion + `path.resolve`; symlinks are
-/// not followed so the encoding is stable without touching the filesystem).
-/// `home = None` leaves a leading `~` verbatim instead of reading
-/// `$HOME`/`$USERPROFILE` (the `expand_tilde_in_pattern` precedent), and
-/// `cwd` is the base for relative paths instead of the process cwd. UNC paths
-/// (`\\server\share\...`) keep their `\\server\share` prefix, mirroring
-/// Node's win32 `path.resolve`.
+/// EXPLICIT `home` and `cwd`.
+///
+/// Compatibility wrapper around [`pir_ai_types::paths::resolve_path_str_with`],
+/// which owns the resolver used by the JS runtime and the session manager.
 pub fn resolve_path_str_with(path: &str, home: Option<&Path>, cwd: &Path) -> String {
-    let expanded = {
-        let trimmed = path.trim();
-        if trimmed == "~" {
-            home.map(|home| home.to_string_lossy().into_owned())
-                .unwrap_or_else(|| trimmed.to_owned())
-        } else if let Some(rest) = trimmed
-            .strip_prefix("~/")
-            .or_else(|| trimmed.strip_prefix("~\\"))
-        {
-            match home {
-                Some(home) => home.join(rest).to_string_lossy().into_owned(),
-                None => trimmed.to_owned(),
-            }
-        } else {
-            trimmed.to_owned()
-        }
-    };
-    let absolute = if Path::new(&expanded).is_absolute() {
-        expanded
-    } else {
-        cwd.join(&expanded).to_string_lossy().into_owned()
-    };
-    // Lexically normalize separators and `.`/`..` components. UNC prefixes
-    // (`\\server\share`) are preserved as the root, like Node's win32
-    // `path.resolve`; drive and POSIX roots keep the pre-existing handling.
-    let is_separator = |byte: u8| byte == b'/' || byte == b'\\';
-    let bytes = absolute.as_bytes();
-    if bytes.len() >= 2 && is_separator(bytes[0]) && is_separator(bytes[1]) {
-        let mut parts = absolute[2..]
-            .split(['/', '\\'])
-            .filter(|part| !part.is_empty());
-        let server = parts.next().unwrap_or_default();
-        let share = parts.next().unwrap_or_default();
-        let mut tail: Vec<String> = Vec::new();
-        for part in parts {
-            match part {
-                "." => {}
-                ".." => {
-                    tail.pop();
-                }
-                other => tail.push(other.to_owned()),
-            }
-        }
-        if share.is_empty() {
-            return format!(r"\\{server}");
-        }
-        if tail.is_empty() {
-            return format!(r"\\{server}\{share}");
-        }
-        return format!(r"\\{server}\{share}\{}", tail.join("\\"));
-    }
-    let mut components: Vec<String> = Vec::new();
-    let mut prefix = String::new();
-    for (index, part) in absolute.split(['/', '\\']).enumerate() {
-        if index == 0 && part.len() == 2 && part.as_bytes()[1] == b':' {
-            prefix = format!("{part}\\");
-            continue;
-        }
-        if index == 0 && part.is_empty() {
-            prefix = String::from("/");
-            continue;
-        }
-        match part {
-            "" | "." => {}
-            ".." => {
-                components.pop();
-            }
-            other => components.push(other.to_owned()),
-        }
-    }
-    if prefix.is_empty() && cfg!(windows) && absolute.len() >= 2 && absolute.as_bytes()[1] == b':' {
-        prefix = format!("{}\\", &absolute[..2]);
-    }
-    if prefix == "/" {
-        format!("/{}", components.join("/"))
-    } else {
-        format!("{prefix}{}", components.join("\\"))
-    }
+    resolve_path_str_with_inner(path, home, cwd)
 }
 
 /// [`resolve_path_str_with`] against the ambient process state: [`home_dir`]
@@ -6547,7 +6467,10 @@ impl SessionManager {
     /// "newest entry is a compaction" short-circuit read. The full
     /// [`Self::branch_entries`] view (a deep copy of every entry on the path)
     /// is only needed when a caller hands the branch to an extension.
-    pub fn branch_path_meta(&self, from_id: Option<&str>) -> Vec<crate::projection_types::PathEntryMeta> {
+    pub fn branch_path_meta(
+        &self,
+        from_id: Option<&str>,
+    ) -> Vec<crate::projection_types::PathEntryMeta> {
         self.projected_branch_path(from_id)
             .into_iter()
             .map(|entry| crate::projection_types::PathEntryMeta {

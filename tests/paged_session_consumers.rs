@@ -1165,8 +1165,10 @@ async fn rpc_whole_session_reads_answer_with_the_full_history() {
                                 _ => None,
                             })
                             .collect::<Vec<_>>()
-                            .join("
-");
+                            .join(
+                                "
+",
+                            );
                         (!text.is_empty())
                             .then(|| serde_json::json!({ "entryId": message.id, "text": text }))
                     })

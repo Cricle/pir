@@ -11,9 +11,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::api::script_boot_source;
+use crate::limits::ExtensionLimits;
 use crate::loader::{module_name_for, script_entry_module_js};
 use crate::runtime::package_entry_root;
-use crate::limits::ExtensionLimits;
 use crate::runtime::ExtensionRuntime;
 use crate::types::ExtensionConfig;
 

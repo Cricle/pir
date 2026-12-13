@@ -37,7 +37,6 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use pir_ai_types::{Message, Model, Usage};
 use crate::session_manager::projection::{
     custom_message_text, framed_user_message, push_context_entry_messages, user_text_message,
     BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX, COMPACTION_SUMMARY_PREFIX,
@@ -45,6 +44,7 @@ use crate::session_manager::projection::{
 };
 use crate::session_manager::types::ms_from_iso;
 use crate::session_manager::{ContextEditEntry, FileEntry, SessionManager};
+use pir_ai_types::{Message, Model, Usage};
 
 use super::algorithm::estimate_message_tokens;
 use super::{

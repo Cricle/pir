@@ -10,8 +10,8 @@ fn tools(names: &[&str]) -> Vec<String> {
 const BUILTIN: &[&str] = &["read", "bash", "edit", "write"];
 
 use pir::coding_agent::tool_selection::{
-    compiled_out_selection_diagnostics, compiled_out_tool_message, resolve_tool_selection,
-    unavailable_tool_message,
+    compiled_out_selection_diagnostics, compiled_out_tool_feature_with, compiled_out_tool_message,
+    resolve_tool_selection, unavailable_tool_message,
 };
 use pir::coding_agent::ToolSelection;
 
@@ -226,6 +226,30 @@ fn unavailable_tool_message_names_the_missing_feature() {
         unavailable_tool_message("grep", "grep-find"),
         "tool `grep` is unavailable: this build was compiled without the `grep-find` feature"
     );
+}
+
+#[test]
+fn context_mode_tools_are_diagnosed_even_when_compiled_out() {
+    // Exercise the compiled-out branch explicitly: a full build has the
+    // cargo feature enabled and would otherwise only assert silence.
+    for name in pir::plugins::plugin_api::CTX_TOOL_NAMES {
+        assert_eq!(
+            compiled_out_tool_feature_with(name, false),
+            Some("context-mode"),
+            "`{name}` must be diagnosed when context-mode is compiled out"
+        );
+        assert_eq!(
+            compiled_out_tool_feature_with(name, true),
+            None,
+            "`{name}` must stay silent when context-mode is compiled in"
+        );
+        assert_eq!(
+            compiled_out_tool_message(name),
+            (!cfg!(feature = "context-mode"))
+                .then(|| unavailable_tool_message(name, "context-mode")),
+            "`{name}` diagnostic must match the actual build feature"
+        );
+    }
 }
 
 #[test]

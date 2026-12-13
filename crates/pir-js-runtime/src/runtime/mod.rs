@@ -55,8 +55,8 @@ use super::loader::{discover_extensions, ExtensionModuleLoader, SourceCache};
 #[cfg(feature = "js-engine")]
 use super::{loader, transpile};
 
-/// File-backed shim assets embedded below this module (the worker boot
-/// overlay), aggregated by `api::all_shims` for the byte-identity test.
+// File-backed shim assets embedded below this module (the worker boot
+// overlay), aggregated by `api::all_shims` for the byte-identity test.
 // `DEFAULT_CALL_TIMEOUT` / `HOOK_CALL_TIMEOUT` live with the data types in
 // `crate::types`; the glob re-export below brings them into scope.
 

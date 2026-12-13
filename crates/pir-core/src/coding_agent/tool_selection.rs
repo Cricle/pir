@@ -5,6 +5,7 @@
 
 use crate::agent::tool_execution::{ToolExposure, ToolRegistry};
 use crate::config::settings::{apply_tool_modifiers, get_tool_list_error, is_tool_modifier};
+use pir_plugin_api::builtin_names;
 
 /// The resolved tool selection (upstream CLI `tools` + `excludeTools`
 /// semantics).
@@ -586,8 +587,8 @@ const TOOL_SURFACE_FEATURES: &[(&str, &str)] = &[
     ("background_abort", "tool-background"),
     ("grep", "grep-find"),
     ("find", "grep-find"),
-    ("subagent", "subagent"),
-    ("tool_search", "tool-search"),
+    ("subagent", builtin_names::SUBAGENT),
+    ("tool_search", builtin_names::TOOL_SEARCH),
     ("todo", "todo"),
     ("memory", "memory"),
     ("codemode", "extensions"),
@@ -604,9 +605,9 @@ const TOOL_SURFACE_FEATURES: &[(&str, &str)] = &[
 /// `builtin:memory` owns the only tool named `memory` in any shipped build,
 /// and the builtin is not default-on, so `--tools memory` needs it added.
 const TOOL_TO_BUILTIN: &[(&str, &str)] = &[
-    ("memory", "memory"),
-    ("codemode", "codemode"),
-    ("tool_search", "tool-search"),
+    ("memory", builtin_names::MEMORY),
+    ("codemode", builtin_names::CODEMODE),
+    ("tool_search", builtin_names::TOOL_SEARCH),
 ];
 
 /// The `builtin:<name>` entries a tool selection requires to actually resolve.
@@ -630,12 +631,11 @@ pub fn builtin_paths_for_selected_tools(names: &[String]) -> Vec<std::path::Path
         if plain.contains('*') || plain.starts_with('+') || plain.starts_with('-') {
             continue;
         }
-        // The `ctx_*` family is one builtin with twelve tool names; the list
-        // lives in `pir-builtin-context-mode` so this table does not restate
-        // it.
+        // The `ctx_*` family is one builtin with eleven tool names; the list
+        // lives in `pir-plugin-api` so this table does not restate it.
         let builtin = match TOOL_TO_BUILTIN.iter().find(|(tool, _)| *tool == plain) {
             Some((_, builtin)) => *builtin,
-            None if is_context_mode_tool(plain) => "context-mode",
+            None if is_context_mode_tool(plain) => builtin_names::CONTEXT_MODE,
             None => continue,
         };
         if seen.insert(builtin) {
@@ -656,17 +656,7 @@ pub fn builtin_paths_for_selected_tools(names: &[String]) -> Vec<std::path::Path
 /// the `context-mode` feature must not reference it. Its `TOOL_NAMES` array is
 /// the one authoritative list when the crate IS present.
 fn is_context_mode_tool(name: &str) -> bool {
-    #[cfg(feature = "context-mode")]
-    {
-        pir_builtin_context_mode::TOOL_NAMES.contains(&name)
-    }
-    #[cfg(not(feature = "context-mode"))]
-    {
-        // The feature is off, so `compiled_out_tool_feature` reports the row
-        // from its own table below; nothing here should claim the name.
-        let _ = name;
-        false
-    }
+    pir_plugin_api::CTX_TOOL_NAMES.contains(&name)
 }
 
 /// Whether `feature` is compiled into this build (a compile-time constant per
@@ -686,11 +676,11 @@ fn tool_feature_compiled_in(feature: &str) -> bool {
         "tool-background" => cfg!(feature = "tool-background"),
         "grep-find" => cfg!(feature = "grep-find"),
         "subagent" => cfg!(feature = "subagent"),
-        "tool-search" => cfg!(feature = "tool-search"),
+        builtin_names::TOOL_SEARCH => cfg!(feature = "tool-search"),
         "todo" => cfg!(feature = "todo"),
         "memory" => cfg!(feature = "memory"),
         "extensions" => cfg!(feature = "extensions"),
-        "context-mode" => cfg!(feature = "context-mode"),
+        builtin_names::CONTEXT_MODE => cfg!(feature = "context-mode"),
         // A row naming a feature this match does not know is treated as
         // compiled in, so adding a table entry cannot claim "compiled out"
         // before its cfg arm exists.
@@ -703,8 +693,19 @@ fn tool_feature_compiled_in(feature: &str) -> bool {
 /// enabled feature: those stay silent (an unknown name is upstream's silent
 /// drop).
 pub fn compiled_out_tool_feature(name: &str) -> Option<&'static str> {
+    compiled_out_tool_feature_with(name, cfg!(feature = "context-mode"))
+}
+
+/// Feature-independent core of [`compiled_out_tool_feature`]. `context_mode_compiled_in`
+/// is passed explicitly so tests can pin the compiled-out branch even in a
+/// full build where the cargo feature is enabled.
+#[doc(hidden)]
+pub fn compiled_out_tool_feature_with(
+    name: &str,
+    context_mode_compiled_in: bool,
+) -> Option<&'static str> {
     if is_context_mode_tool(name) {
-        return (!cfg!(feature = "context-mode")).then_some("context-mode");
+        return (!context_mode_compiled_in).then_some(builtin_names::CONTEXT_MODE);
     }
     let (_, feature) = TOOL_SURFACE_FEATURES
         .iter()
@@ -873,15 +874,6 @@ pub fn plugin_available_tools<'a>(
         }
     }
     tools
-}
-
-/// Tool names the compiled builtin plugin factories register for
-/// `builtin_names` — the name-only view of [`plugin_available_tools`].
-pub fn plugin_tool_names<'a>(builtin_names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    plugin_available_tools(builtin_names)
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect()
 }
 
 /// The tools the builtin plugin host registers for a CLI-derived extension

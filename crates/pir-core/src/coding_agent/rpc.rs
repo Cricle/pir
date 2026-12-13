@@ -3419,15 +3419,14 @@ impl RpcServer {
         // The barrier answer is bounded so a stalled client cannot wedge the
         // exit; on timeout we stop the writer as the old 5 s path did.
         let (barrier_done, barrier_wait) = tokio::sync::oneshot::channel();
-        let barrier_queued = match tokio::time::timeout(
-            WRITER_DRAIN_FLUSH,
-            out.send_wire(OutWire::Barrier(barrier_done)),
-        )
-        .await
-        {
-            Ok(Ok(())) => true,
-            _ => false,
-        };
+        let barrier_queued = matches!(
+            tokio::time::timeout(
+                WRITER_DRAIN_FLUSH,
+                out.send_wire(OutWire::Barrier(barrier_done)),
+            )
+            .await,
+            Ok(Ok(()))
+        );
         if barrier_queued {
             let _ = tokio::time::timeout(WRITER_DRAIN_FLUSH, barrier_wait).await;
         }

@@ -31,7 +31,9 @@ use pir::ai::types::{
     AssistantMessage, ContentBlock, Context, Message, Model, ModelCost, ModelCostRates,
     OpenAiCompat, StopReason, StreamOptions, TextContent, Usage,
 };
-use pir::compaction::{self, projection_cut_refs, CompactionConfig, CompleteFn, ProjectionEntryMeta};
+use pir::compaction::{
+    self, projection_cut_refs, CompactionConfig, CompleteFn, ProjectionEntryMeta,
+};
 use pir::session_manager::{SessionManager, DEFAULT_TAIL_PAGE_BYTES, DEFAULT_TAIL_PAGE_ENTRIES};
 
 fn temp_dir(label: &str) -> PathBuf {

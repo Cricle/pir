@@ -53,35 +53,22 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 use tracing::Instrument;
 
-use pir_ai_types::{BoxFuture, seam::CompactionFn};
-use pir_ai_types::{
-    AssistantMessage, ContentBlock, Context, Message, Model, StopReason, Usage,
-};
-use pir_ai_types::util::now_ms;
 use crate::session_manager::projection::{user_text_message, user_text_message_owned};
 pub use algorithm::{
     estimate_projected_context_tokens, estimate_projected_context_tokens_with_tail,
     estimate_request_projected_context_tokens, estimate_request_projected_context_tokens_floor,
-    estimate_request_projected_context_tokens_pair, find_projected_cut_point,
-    is_cut_point_message, is_turn_start_message, materialize_projected_tail,
-    projection_cut_refs, projection_materializations, reset_projection_materializations,
-    should_compact,
-    should_compact_tokens, CompactionConfig, CutEntry, CutEntryRef, CutPointResult,
-    PathEntry, PathEntryMeta, PathEntryShared, ProjectedEntry, ProjectionEntryMeta,
+    estimate_request_projected_context_tokens_pair, find_projected_cut_point, is_cut_point_message,
+    is_turn_start_message, materialize_projected_tail, projection_cut_refs,
+    projection_materializations, reset_projection_materializations, should_compact,
+    should_compact_tokens, CompactionConfig, CutEntry, CutEntryRef, CutPointResult, PathEntry,
+    PathEntryMeta, PathEntryShared, ProjectedEntry, ProjectionEntryMeta,
 };
+use pir_ai_types::util::now_ms;
+use pir_ai_types::{seam::CompactionFn, BoxFuture};
+use pir_ai_types::{AssistantMessage, ContentBlock, Context, Message, Model, StopReason, Usage};
 // Token estimation lives in `pir_ai_types::tokens` (the request path needs it
 // with compaction compiled out); re-exported here so every historical
 // `crate::compaction::estimate_*` path resolves unchanged.
-pub use pir_ai_types::{
-    calculate_context_tokens, char_token_units, estimate_context_tokens,
-    estimate_context_tokens_conservative, estimate_message_tokens,
-    estimate_message_tokens_conservative, estimate_prompt_tokens,
-    estimate_prompt_tokens_conservative, estimate_request_context_tokens,
-    estimate_request_context_tokens_conservative, estimate_request_messages_tokens,
-    estimate_request_messages_tokens_floor, estimate_text_tokens,
-    estimate_text_tokens_conservative, text_token_units, ContextUsageEstimate, MessageSequence,
-    CHARS_PER_TOKEN, CONSERVATIVE_CHARS_PER_TOKEN, ESTIMATED_IMAGE_CHARS,
-};
 pub use branch_summarization::{
     branch_summary_max_tokens, collect_entries_for_branch_summary, collect_entries_for_new_leaf,
     generate_branch_summary, generate_branch_summary_with_observer, prepare_branch_entries,
@@ -96,6 +83,16 @@ pub use chunking::{
 pub use paged::{
     compact_paged, paged_chunk_budget, paged_requires_widening, resident_kept_messages,
     PagedCompaction, PagedCompactionError, PagedCompactionStats,
+};
+pub use pir_ai_types::{
+    calculate_context_tokens, char_token_units, estimate_context_tokens,
+    estimate_context_tokens_conservative, estimate_message_tokens,
+    estimate_message_tokens_conservative, estimate_prompt_tokens,
+    estimate_prompt_tokens_conservative, estimate_request_context_tokens,
+    estimate_request_context_tokens_conservative, estimate_request_messages_tokens,
+    estimate_request_messages_tokens_floor, estimate_text_tokens,
+    estimate_text_tokens_conservative, text_token_units, ContextUsageEstimate, MessageSequence,
+    CHARS_PER_TOKEN, CONSERVATIVE_CHARS_PER_TOKEN, ESTIMATED_IMAGE_CHARS,
 };
 
 /// Injectable non-streaming completion callback.  The caller supplies the

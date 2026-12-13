@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use pir::plugins::builtin_bridge::{adapt_builtin, outcome_from_protocol};
 use pir::plugins::plugin_api as api;
-use pir::plugins::{AgentPlugin, PluginEvent, PluginEventOutcome};
+use pir::plugins::{AgentPlugin, MergedEmit, PluginEvent, PluginEventOutcome};
 use serde_json::json;
 
 /// A protocol plugin that records what the host pushed and returns a fixed
@@ -132,6 +132,36 @@ fn continue_maps_to_none_and_handled_maps_per_family() {
 }
 
 #[test]
+fn bare_handled_stops_dispatch_without_faking_a_result() {
+    for event in ["tool_call", "session_start", "agent_end", "unknown_family"] {
+        let mut merged = MergedEmit::new();
+        merged.merge(event, "builtin:tool-search", PluginEventOutcome::Handled);
+        assert!(
+            merged.stop,
+            "`{event}` must short-circuit on a bare Handled"
+        );
+        assert_eq!(
+            merged.result,
+            json!(null),
+            "`{event}` must not invent a wire result for a protocol consumer"
+        );
+        assert!(merged.errors.is_empty());
+    }
+
+    // A prior payload result survives the short circuit: `Handled` means this
+    // plugin consumed the event, not that it erased another plugin's payload.
+    let mut merged = MergedEmit::new();
+    merged.merge(
+        "project_trust",
+        "js:prior",
+        PluginEventOutcome::Generic(json!({ "trusted": true })),
+    );
+    merged.merge("project_trust", "builtin:mode", PluginEventOutcome::Handled);
+    assert!(merged.stop);
+    assert_eq!(merged.result, json!({ "trusted": true }));
+}
+
+#[test]
 fn replace_is_decoded_with_the_same_wire_rules_as_a_js_result() {
     // The protocol's `Replace` carries a wire result, so the family decides
     // the typed outcome — exactly what a JS handler's return value gets.
@@ -180,8 +210,8 @@ fn errors_join_messages_and_empty_lists_are_no_opinion() {
     match joined {
         PluginEventOutcome::Error { error, timed_out } => {
             assert_eq!(error, "first; second");
-        // A protocol error that carries the deadline marker preserves it.
-        assert!(timed_out);
+            // A protocol error that carries the deadline marker preserves it.
+            assert!(timed_out);
         }
         other => panic!("expected Error, got {other:?}"),
     }

@@ -41,9 +41,7 @@ use pir::ai::types::{
 use pir::ai::util::is_context_overflow;
 use pir::ai::virtual_::{PhysicalModelRef, VirtualModelRegistration};
 use pir::compaction::CompactionConfig;
-use pir::config::settings::{
-    CompactionModelOverride, CompactionSettings, Settings as PiSettings,
-};
+use pir::config::settings::{CompactionModelOverride, CompactionSettings, Settings as PiSettings};
 use pir::session_manager::SessionManager;
 
 /// The command-action queue is process-global: only one test may hold a
@@ -547,14 +545,18 @@ async fn set_model_refreshes_per_model_compaction_override() {
     });
     session.set_compaction_settings(settings);
 
-    let config_a = session.compaction_config().expect("compaction enabled on A");
+    let config_a = session
+        .compaction_config()
+        .expect("compaction enabled on A");
     assert_eq!(config_a.reserve_tokens, 111);
     assert_eq!(config_a.keep_recent_tokens, 222);
 
     let mut model_b = model_a.clone();
     model_b.id = "b".into();
     session.set_model(model_b).await.expect("set model B");
-    let config_b = session.compaction_config().expect("compaction enabled on B");
+    let config_b = session
+        .compaction_config()
+        .expect("compaction enabled on B");
     assert_eq!(
         config_b.reserve_tokens, 333,
         "B's override must apply after the model switch: {config_b:?}"

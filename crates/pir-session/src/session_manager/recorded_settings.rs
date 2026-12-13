@@ -5,8 +5,8 @@
 //! --features cli`). Reading it walks only the branch's state entries, so it
 //! never materializes the transcript projection.
 
-use pir_ai_types::ThinkingLevel;
 use crate::session_manager::{FileEntry, SessionManager, StoredMessage};
+use pir_ai_types::ThinkingLevel;
 
 /// The two recorded settings an attach/branch restore needs.
 ///

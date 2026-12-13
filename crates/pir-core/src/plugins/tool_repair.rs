@@ -377,7 +377,9 @@ impl ToolRepairPlugin {
         // from one helper; the crate shell owns the protocol identity and the
         // model gate.
         Self {
-            info: crate::plugins::builtin::builtin_plugin_info(pir_builtin_tool_repair::TOOL_REPAIR_PLUGIN_NAME),
+            info: crate::plugins::builtin::builtin_plugin_info(
+                pir_builtin_tool_repair::TOOL_REPAIR_PLUGIN_NAME,
+            ),
             config: OnceLock::new(),
             agent_dir,
             inner: pir_builtin_tool_repair::ToolRepairPlugin::new(),

@@ -26092,8 +26092,7 @@ fn build_agent_session(
     );
     // PIR-BIN-175: keep the host settings so a live /model switch re-resolves
     // the per-model compaction override.
-    agent_session
-        .set_compaction_settings(configured.settings.clone());
+    agent_session.set_compaction_settings(configured.settings.clone());
     if let Some(scoped_models) = scoped_models {
         agent_session.set_scoped_models(scoped_models);
     }

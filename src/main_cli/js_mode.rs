@@ -59,7 +59,6 @@ use pir_js_runtime::script::{resolve_script_path, run_eval, run_script};
 /// binary, and `process.versions.node` remains the host stub's value).
 const NODE_COMPAT_VERSION: &str = "v24.19.0";
 
-
 /// Stack for the script thread: the entry module transpile (swc) and the
 /// QuickJS runtime both recurse on deep module graphs; match the generous
 /// main-thread budget rather than the 2 MB spawn default. Shared with
@@ -381,4 +380,3 @@ fn script_argv(entry: &Entry) -> Vec<String> {
         Entry::Eval { args, .. } => args.clone(),
     }
 }
-

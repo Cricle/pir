@@ -21,7 +21,7 @@ pub mod journal;
 pub use batch::{
     batch_source, cap_reply, check_query_limits, query_list, source_label, BatchRequest,
     QueryLimitError, DEFAULT_TIMEOUT_SECS, HITS_PER_QUERY, MAX_COMMANDS, MAX_QUERY_BYTES,
-    MAX_SEARCH_QUERIES, MAX_TIMEOUT_SECS, OUTPUT_CAP,
+    MAX_SEARCH_QUERIES, MAX_TIMEOUT_SECS, OUTPUT_CAP, TRUNCATION_MARKER,
 };
 pub use chunk::{chunk_document, IndexDoc, ParsedChunk};
 pub use fetch::{
@@ -34,8 +34,8 @@ pub use journal::{
 
 /// Tool names owned by the context-mode builtin (the host registers the tool
 /// implementations; the names stay stable here).
-pub const CTX_BATCH_TOOL_NAME: &str = "ctx_batch";
-pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = "ctx_fetch_and_index";
+pub const CTX_BATCH_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[3];
+pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[7];
 
 /// Every user-selectable tool name the context-mode builtin registers, in
 /// registration order.
@@ -44,19 +44,7 @@ pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = "ctx_fetch_and_index";
 /// array instead of restating the eleven `ctx_*` rows (a new tool is then one
 /// entry here). `ctx_execute_tool` is the nested proxy name, not a
 /// user-selectable row, so it is absent.
-pub const TOOL_NAMES: [&str; 11] = [
-    "ctx_execute",
-    "ctx_execute_file",
-    "ctx_batch_execute",
-    CTX_BATCH_TOOL_NAME,
-    "ctx_index",
-    "ctx_search",
-    "ctx_resume",
-    CTX_FETCH_AND_INDEX_TOOL_NAME,
-    "ctx_stats",
-    "ctx_purge",
-    "ctx_doctor",
-];
+pub const TOOL_NAMES: [&str; 11] = pir_plugin_api::CTX_TOOL_NAMES;
 
 /// Truncate `text` on a UTF-8 boundary (the index and tool results store valid
 /// text; a byte-index cut inside a multi-byte char would panic).

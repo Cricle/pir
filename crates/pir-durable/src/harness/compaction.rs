@@ -211,13 +211,34 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages.";
 
 /// Chars-per-token of pi-ai's `utils/estimate.ts`, which upstream durable
-/// imports. `crate::compaction::algorithm` pins 4.0 for the *coding-agent*
+/// imports. The value is re-exported from the shared estimator constants so
+/// the durable task and other consumers of the conservative estimate cannot
+/// drift. `crate::compaction::algorithm` pins 4.0 for the *coding-agent*
 /// algorithm and is deliberately not reused (spec §8.7 sizes compactions with
 /// pi-ai's estimator).
-pub const CHARS_PER_TOKEN: f64 = 3.5;
+pub const CHARS_PER_TOKEN: f64 = pir_ai_types::tokens::CONSERVATIVE_CHARS_PER_TOKEN;
 
 /// Character weight of an image block (upstream `ESTIMATED_IMAGE_CHARS`).
-pub const ESTIMATED_IMAGE_CHARS: usize = 4800;
+pub const ESTIMATED_IMAGE_CHARS: usize = pir_ai_types::tokens::ESTIMATED_IMAGE_CHARS;
+
+#[cfg(test)]
+mod estimator_constants_tests {
+    use super::*;
+
+    #[test]
+    fn estimator_constants_are_stable() {
+        assert_eq!(CHARS_PER_TOKEN, 3.5);
+        assert_eq!(ESTIMATED_IMAGE_CHARS, 4800);
+        assert_eq!(
+            CHARS_PER_TOKEN,
+            pir_ai_types::tokens::CONSERVATIVE_CHARS_PER_TOKEN
+        );
+        assert_eq!(
+            ESTIMATED_IMAGE_CHARS,
+            pir_ai_types::tokens::ESTIMATED_IMAGE_CHARS
+        );
+    }
+}
 
 // ─── Task input, checkpoint and result ──────────────────────────────────────
 

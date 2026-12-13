@@ -33,11 +33,12 @@ use crate::plugins::services::{
 use crate::plugins::source::PluginInfo;
 use crate::plugins::{CommandBackend, CommandHandler, RegistrationContext};
 use pir_builtin_mode::ApprovalKind;
+use pir_plugin_api::builtin_names;
 
 pub mod submit_plan;
 
 /// `builtin:plan` name (the `builtin:` prefix is added by [`PluginInfo`]).
-pub const PLUGIN_NAME: &str = "plan";
+pub const PLUGIN_NAME: &str = builtin_names::PLAN;
 /// The slash command that inspects and manages the plan of record.
 pub const COMMAND_NAME: &str = "plan";
 /// The chord that opens the plan panel. Free at the time of writing;

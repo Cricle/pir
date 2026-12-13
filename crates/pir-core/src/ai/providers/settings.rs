@@ -35,7 +35,6 @@ pub fn resolve_agent_dir_at(
     pir_ai_types::paths::resolve_agent_dir_at(candidates, home)
 }
 
-
 /// Project config dir: `<cwd>/.pi`.
 pub fn project_config_dir(cwd: &Path) -> PathBuf {
     cwd.join(".pi")

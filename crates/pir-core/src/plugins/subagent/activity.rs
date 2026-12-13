@@ -483,11 +483,12 @@ impl SubagentActivity {
         };
         run.usage = result.usage;
         run.model = result.model.clone();
-        // Live updates keep a bounded preview of the latest assistant turn.
-        // Building the full 50 KB transcript here would re-serialize the whole
-        // child conversation on every turn; `finish()` builds it once.
-        let live = !result.pending;
-        run.messages = Arc::from(if live {
+        // Settled updates build the full bounded transcript; running partials
+        // keep only the latest assistant turn. The agent view can be opened
+        // while a child is running, so a partial is a preview, not the final
+        // full-view contract — `finish()` writes the complete bounded rows.
+        let settled = !result.pending;
+        run.messages = Arc::from(if settled {
             result.bounded_messages()
         } else {
             result.bounded_messages_live()

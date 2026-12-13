@@ -16,21 +16,21 @@
 //! The cut point walks *projected* entries so omitted (context-edited)
 //! entries and the newest-compaction-only rule are respected.
 
+use crate::session_manager::{FileEntry, StoredMessage};
 use pir_ai_types::{
     assistant_usage, calculate_context_tokens, ceil_units, estimate_message_units,
     message_timestamp, request_floor_prompt_units, request_floor_prompt_units_precomputed,
     system_describes_prompt, text_token_units, tool_declaration_units, ContentBlock, Context,
     Message, Model, Tool, Usage,
 };
-use crate::session_manager::{FileEntry, StoredMessage};
 
 // The estimator surface re-exported at its historical `algorithm::` path, so a
 // `crate::compaction::algorithm::estimate_*` reference keeps resolving even
 // though the implementation now lives in `pir_ai_types::tokens`.
 pub use pir_ai_types::{
     add_request_prompt_prefix, char_token_units, estimate_context_tokens,
-    estimate_context_tokens_conservative, estimate_context_tokens_over,
-    estimate_message_tokens, estimate_message_tokens_conservative, estimate_prompt_tokens,
+    estimate_context_tokens_conservative, estimate_context_tokens_over, estimate_message_tokens,
+    estimate_message_tokens_conservative, estimate_prompt_tokens,
     estimate_prompt_tokens_conservative, estimate_request_context_tokens,
     estimate_request_context_tokens_conservative, estimate_request_messages_tokens,
     estimate_request_messages_tokens_floor, estimate_text_tokens,
@@ -74,7 +74,6 @@ pub fn should_compact_tokens(
         config.enabled,
     )
 }
-
 
 /// [`estimate_request_projected_context_tokens`] ignoring any usage record.
 ///
@@ -160,7 +159,6 @@ pub fn projection_cut_refs<'a>(
     refs.extend(live[index..].iter().map(CutEntryRef::from_message));
     refs
 }
-
 
 /// A projection entry reduced to what cut-point selection and preparation
 /// need (the projection's `sourceEntry` plus its projected messages).

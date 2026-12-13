@@ -7594,8 +7594,7 @@ fn print_compaction_hook_impl(
                         // SILENT, exactly like the resident path below.
                         let metas =
                             compaction::ProjectionEntryMeta::from_projection(&projection.entries);
-                        let refs =
-                            compaction::projection_cut_refs(&metas, &projection.messages);
+                        let refs = compaction::projection_cut_refs(&metas, &projection.messages);
                         if !print_compaction_threshold_met(
                             &refs,
                             &branch,

@@ -68,8 +68,8 @@ use crate::extensions::types::{EventDispatchTimeout, LoadedExtension};
 // Re-exported so every historical `crate::extensions::handle::session_stream_*`
 // path keeps resolving.
 pub use pir_js_runtime::session_stream::{
-    session_stream_cell_count, session_stream_cell_state, session_stream_key,
-    session_stream_push, session_stream_remove, session_stream_snapshot, SessionStreamShared,
+    session_stream_cell_count, session_stream_cell_state, session_stream_key, session_stream_push,
+    session_stream_remove, session_stream_snapshot, SessionStreamShared,
 };
 
 mod accessors;

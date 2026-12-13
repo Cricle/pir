@@ -158,8 +158,8 @@ pub fn build_threaded_order_with_work(rows: &[SessionRow]) -> (Vec<ThreadedNode>
     let mut postorder: Vec<usize> = Vec::with_capacity(rows.len());
     let mut seen = vec![false; rows.len()];
     let mut walk = roots.clone();
-    for index in 0..rows.len() {
-        if !seen[index] {
+    for (index, was_seen) in seen.iter().enumerate() {
+        if !was_seen {
             walk.push(index);
         }
     }

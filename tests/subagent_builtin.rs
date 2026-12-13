@@ -3265,6 +3265,109 @@ fn activity_result(agent: &str, task: &str, pending: bool, stop: Option<&str>) -
     }
 }
 
+fn activity_message(role: &str, text: &str) -> Message {
+    let content = vec![ContentBlock::Text(TextContent {
+        text: text.to_owned(),
+        text_signature: None,
+    })];
+    match role {
+        "user" => Message::User(UserMessage {
+            role: UserRole::User,
+            content,
+            tools_added: None,
+            tools_removed: None,
+            sections: None,
+            timestamp: 1,
+        }),
+        _ => Message::Assistant(AssistantMessage {
+            content,
+            ..Default::default()
+        }),
+    }
+}
+
+fn activity_result_with_messages(messages: Vec<Message>, pending: bool) -> SingleResult {
+    let mut result = activity_result("worker", "do work", pending, None);
+    result.messages = messages;
+    result
+}
+
+#[test]
+fn subagent_activity_preview_and_finish_transcript_contract() {
+    let activity = SubagentActivity::new();
+    let handle = activity.begin("worker", "do work", "single", None);
+
+    let running = activity_result_with_messages(
+        vec![
+            activity_message("user", "first user turn"),
+            activity_message("assistant", "first answer"),
+            activity_message("assistant", "latest answer"),
+        ],
+        true,
+    );
+    activity.update(handle.id, &running);
+    let snapshots = activity.snapshots();
+    let preview = snapshots[0].messages.as_ref();
+    assert_eq!(preview.len(), 1, "running updates keep a one-turn preview");
+    assert_eq!(
+        preview[0]
+            .get("content")
+            .and_then(|content| content[0].get("text"))
+            .and_then(|text| text.as_str()),
+        Some("latest answer")
+    );
+
+    let mut settled = activity_result_with_messages(running.messages.clone(), false);
+    settled.stop_reason = Some("stop".to_owned());
+    activity.finish(handle.id, &settled);
+    let snapshots = activity.snapshots();
+    let full = snapshots[0].messages.as_ref();
+    assert_eq!(full.len(), 3, "finish writes the full bounded transcript");
+    assert_eq!(
+        full[0]
+            .get("content")
+            .and_then(|content| content[0].get("text"))
+            .and_then(|text| text.as_str()),
+        Some("first user turn")
+    );
+}
+
+#[test]
+fn subagent_activity_settled_update_keeps_full_transcript_and_terminal_state() {
+    let activity = SubagentActivity::new();
+    let handle = activity.begin("worker", "do work", "single", None);
+
+    let mut settled = activity_result_with_messages(
+        vec![
+            activity_message("user", "first user turn"),
+            activity_message("assistant", "first answer"),
+            activity_message("assistant", "latest answer"),
+        ],
+        false,
+    );
+    settled.stop_reason = Some("stop".to_owned());
+    activity.update(handle.id, &settled);
+
+    let snapshots = activity.snapshots();
+    assert_eq!(snapshots[0].state, RunState::Done);
+    assert!(snapshots[0].finished.is_some());
+    assert_eq!(
+        snapshots[0].messages.as_ref().len(),
+        3,
+        "a settled update already owns the full transcript"
+    );
+}
+
+#[test]
+fn subagent_activity_live_preview_handles_no_assistant_message() {
+    let activity = SubagentActivity::new();
+    let handle = activity.begin("worker", "do work", "single", None);
+    let running =
+        activity_result_with_messages(vec![activity_message("user", "only a user turn")], true);
+    activity.update(handle.id, &running);
+    assert!(activity.snapshots()[0].messages.is_empty());
+}
+
 fn activity_context() -> FactoryRenderContext<'static> {
     FactoryRenderContext {
         width: 90,

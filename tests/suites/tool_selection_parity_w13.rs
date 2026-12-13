@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use pir::agent::tool_execution::{ToolExposure, ToolRegistry};
 use pir::coding_agent::tool_selection::{
-    builtin_plan_available_tools, builtin_plan_tool_names, plugin_tool_names,
+    builtin_plan_available_tools, builtin_plan_tool_names, plugin_available_tools,
     resolve_tool_selection, resolve_tool_selection_with_availability, tool_selection_requested,
     AvailableTool,
 };
@@ -376,9 +376,9 @@ fn default_plan_offers_every_enabled_builtin_tool() {
 
 #[test]
 fn unknown_builtin_names_contribute_nothing() {
-    assert!(plugin_tool_names(["no-such-builtin"]).is_empty());
+    assert!(plugin_available_tools(["no-such-builtin"]).is_empty());
     // Compiled-out builtins resolve through the same `None` path.
-    assert!(plugin_tool_names(["definitely-not-compiled"]).is_empty());
+    assert!(plugin_available_tools(["definitely-not-compiled"]).is_empty());
 }
 
 // ---------------------------------------------------------------------------

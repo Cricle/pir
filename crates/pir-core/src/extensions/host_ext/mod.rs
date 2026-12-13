@@ -40,11 +40,12 @@ impl pir_js_runtime::host_seams::HostFnExtension for AgentHostFns {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let session_fence = crate::agent_session::ext_session_ops::SessionPathFence::with_shared_roots(
-            effective_roots,
-            fence.allowed_roots,
-            fence.cwd,
-        );
+        let session_fence =
+            crate::agent_session::ext_session_ops::SessionPathFence::with_shared_roots(
+                effective_roots,
+                fence.allowed_roots,
+                fence.cwd,
+            );
         crate::agent_session::ext_session_ops::register_ext_session_ops(host, session_fence)?;
         tool_exec_fns::register_tool_exec_host_fns(host, state)?;
         codemode_fns::register_codemode_host_fns(host, state)?;

@@ -454,9 +454,7 @@ fn search_ranges_are_indexed_by_row() {
     assert_eq!(indexed.len(), 60);
     assert_eq!(indexed[&1].len(), 84); // 5000 matches over 60 rows: 83 full cycles + remainder
     assert!(
-        indexed[&1]
-            .iter()
-            .any(|&(_, _, current)| current),
+        indexed[&1].iter().any(|&(_, _, current)| current),
         "the selected match keeps its current-match marker"
     );
     assert_eq!(indexed[&1][0], (1, 5, false));

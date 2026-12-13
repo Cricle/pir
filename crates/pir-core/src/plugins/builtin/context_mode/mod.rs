@@ -106,14 +106,15 @@ use index::{IndexDoc, IndexStore};
 // ---------------------------------------------------------------------------
 
 /// Run JavaScript/TypeScript in the embedded sandbox; only stdout enters.
-pub const CTX_EXECUTE_TOOL_NAME: &str = "ctx_execute";
+pub const CTX_EXECUTE_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[0];
 /// Invoke one registered callable tool through the normal nested scheduler.
+/// The proxy is host-only and deliberately absent from the model-facing table.
 pub const CTX_EXECUTE_TOOL_PROXY_NAME: &str = "ctx_execute_tool";
 /// Run JavaScript over one confined file (`CTX_FILE`); only stdout enters.
-pub const CTX_EXECUTE_FILE_TOOL_NAME: &str = "ctx_execute_file";
+pub const CTX_EXECUTE_FILE_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[1];
 /// Run several JavaScript analyses in one call; outputs are auto-indexed and
 /// the optional queries return matched sections in the same round trip.
-pub const CTX_BATCH_EXECUTE_TOOL_NAME: &str = "ctx_batch_execute";
+pub const CTX_BATCH_EXECUTE_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[2];
 /// Run shell commands sequentially; outputs are indexed and the required
 /// queries return matched sections (upstream tool name).
 ///
@@ -121,18 +122,18 @@ pub const CTX_BATCH_EXECUTE_TOOL_NAME: &str = "ctx_batch_execute";
 /// the one that parses the request); re-exported for the historical paths.
 pub use pir_builtin_context_mode::{CTX_BATCH_TOOL_NAME, CTX_FETCH_AND_INDEX_TOOL_NAME};
 /// Index inline content or a file/directory into the FTS5 knowledge base.
-pub const CTX_INDEX_TOOL_NAME: &str = "ctx_index";
+pub const CTX_INDEX_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[4];
 /// BM25 search over the knowledge base (multiple queries per call).
-pub const CTX_SEARCH_TOOL_NAME: &str = "ctx_search";
+pub const CTX_SEARCH_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[5];
 /// Rebuild the bounded session-state block from the journal.
-pub const CTX_RESUME_TOOL_NAME: &str = "ctx_resume";
+pub const CTX_RESUME_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[6];
 /// Process counters + knowledge-base statistics.
-pub const CTX_STATS_TOOL_NAME: &str = "ctx_stats";
+pub const CTX_STATS_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[8];
 /// Delete indexed chunks (requires `confirm: true`).
-pub const CTX_PURGE_TOOL_NAME: &str = "ctx_purge";
+pub const CTX_PURGE_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[9];
 /// Local, read-only diagnostics (the port of upstream `ctx_doctor`; see the
 /// module docs for the absent `ctx_upgrade`/`ctx_insight`).
-pub const CTX_DOCTOR_TOOL_NAME: &str = "ctx_doctor";
+pub const CTX_DOCTOR_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[10];
 
 // ---------------------------------------------------------------------------
 // Hook thresholds and switches
@@ -1016,7 +1017,9 @@ fn tool_result_title(tool: &str, input: Option<&JsonValue>) -> String {
         input
             .get("command")
             .and_then(JsonValue::as_str)
-            .map(|command| truncate_chars_trimmed(command.split_whitespace().next().unwrap_or(""), 80))
+            .map(|command| {
+                truncate_chars_trimmed(command.split_whitespace().next().unwrap_or(""), 80)
+            })
     });
     match detail.filter(|detail| !detail.is_empty()) {
         Some(detail) => format!("{tool}: {detail}"),
@@ -1066,7 +1069,8 @@ impl ContextModePlugin {
     /// before the database is first opened.
     #[doc(hidden)]
     pub fn with_retention_limits(path: impl Into<PathBuf>, limits: index::RetentionLimits) -> Self {
-        let info = crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
+        let info =
+            crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
         Self {
             info,
             state: Arc::new(ContextModeState::new_with_limits(
@@ -1078,7 +1082,8 @@ impl ContextModePlugin {
     }
 
     fn build(db_path: Option<PathBuf>, db_base_dir: Option<PathBuf>) -> Self {
-        let info = crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
+        let info =
+            crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
         Self {
             info,
             state: Arc::new(ContextModeState::new(db_path, db_base_dir)),

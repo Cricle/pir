@@ -244,8 +244,7 @@ pub fn diag_warn(message: &str) {
 
 /// Route one debug diagnostic through the installed sink, else nothing.
 pub fn diag_debug(message: &str) {
-    match DIAGNOSTIC_SINK.get() {
-        Some(sink) => sink.debug(message),
-        None => {}
+    if let Some(sink) = DIAGNOSTIC_SINK.get() {
+        sink.debug(message);
     }
 }

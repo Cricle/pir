@@ -179,7 +179,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // build without the `subagent` feature, so `builtin:subagent` reports the
     // unknown-builtin error there.
     #[cfg(feature = "subagent")]
-    builtin_def(pir_plugin_api::builtin_names::SUBAGENT, new_subagent_plugin, Some(rewire_subagent)),
+    builtin_def(
+        pir_plugin_api::builtin_names::SUBAGENT,
+        new_subagent_plugin,
+        Some(rewire_subagent),
+    ),
     // The mode HOST: the active session mode, the approval queue, the foreman
     // journal, the execution contract, the status cells and the mode panel.
     // Every one of those must have exactly one owner, which is why the modes
@@ -190,7 +194,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // mutation through `subagent` and requires an independent reviewer PASS
     // before the run may settle.
     #[cfg(feature = "foreman")]
-    builtin_def(pir_plugin_api::builtin_names::FOREMAN, new_foreman_plugin, None),
+    builtin_def(
+        pir_plugin_api::builtin_names::FOREMAN,
+        new_foreman_plugin,
+        None,
+    ),
     // `plan`: a plugin-defined mode. Read-only investigation that exits through
     // its own `submit_plan` tool; the plan of record is
     // `<session>.plan.json`, with an ordered check-list.
@@ -203,7 +211,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // it; `--no-mcp` disables it outright. Absent in a build without the `mcp`
     // feature, so `builtin:mcp` reports the unknown-builtin error there.
     #[cfg(feature = "mcp")]
-    builtin_def(pir_plugin_api::builtin_names::MCP, new_mcp_plugin, Some(rewire_mcp)),
+    builtin_def(
+        pir_plugin_api::builtin_names::MCP,
+        new_mcp_plugin,
+        Some(rewire_mcp),
+    ),
     // pi's codemode tool-composition sandbox (upstream
     // packages/coding-agent/src/extensions/codemode), ported natively: a
     // minimal QuickJS runtime per call whose only capability is the
@@ -212,7 +224,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // `extensions` feature (no embedded QuickJS engine), so `builtin:codemode`
     // reports the unknown-builtin error there.
     #[cfg(feature = "extensions")]
-    builtin_def(pir_plugin_api::builtin_names::CODEMODE, new_codemode_plugin, None),
+    builtin_def(
+        pir_plugin_api::builtin_names::CODEMODE,
+        new_codemode_plugin,
+        None,
+    ),
     // The native `context-mode` port: "think in code" execution
     // (`ctx_execute` / `ctx_execute_file`: only stdout enters context) plus an
     // FTS5/BM25 knowledge base (`ctx_index` / `ctx_search` /
@@ -227,7 +243,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // `context-mode` feature, so `builtin:context-mode` reports the
     // unknown-builtin error there.
     #[cfg(feature = "context-mode")]
-    builtin_def(pir_plugin_api::builtin_names::CONTEXT_MODE, new_context_mode_plugin, None),
+    builtin_def(
+        pir_plugin_api::builtin_names::CONTEXT_MODE,
+        new_context_mode_plugin,
+        None,
+    ),
     // The BM25 tool_search builtin (upstream extensions/tool-search):
     // searches the NOT-yet-active codemode/deferred tools and loads the
     // matches (`defaultActive: false`; activated via `--tools` /
@@ -239,7 +259,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // recognizes a `tool_search`-named tool whether or not this builtin is
     // compiled in).
     #[cfg(feature = "tool-search")]
-    builtin_def(pir_plugin_api::builtin_names::TOOL_SEARCH, new_tool_search_plugin, None),
+    builtin_def(
+        pir_plugin_api::builtin_names::TOOL_SEARCH,
+        new_tool_search_plugin,
+        None,
+    ),
     // pi-tool-repair (monotykamary/pi-tool-repair 0.3.6), ported natively:
     // the assistant `message_end` repair pipeline (GLM token-leak strip,
     // anchor-bleed strip, grammar-leak recovery, live-schema repair, phantom
@@ -259,7 +283,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // `pi-tool-repair` fallback then stays on the plan — the same shape as a
     // `disabledBuiltinExtensions` omission).
     #[cfg(feature = "tool-repair")]
-    builtin_def(pir_plugin_api::builtin_names::TOOL_REPAIR, new_tool_repair_plugin, None),
+    builtin_def(
+        pir_plugin_api::builtin_names::TOOL_REPAIR,
+        new_tool_repair_plugin,
+        None,
+    ),
     // The npm `@juicesharp/rpiv-todo` 2.12.0 package ported natively: the
     // model-facing `todo` task list (six actions, the status machine,
     // blockedBy edges, tombstones, the response envelope) plus the `/todos`
@@ -280,7 +308,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // without the `memory` feature, so `builtin:memory` reports the
     // unknown-builtin error there.
     #[cfg(feature = "memory")]
-    builtin_def(pir_plugin_api::builtin_names::MEMORY, new_memory_plugin, Some(rewire_memory)),
+    builtin_def(
+        pir_plugin_api::builtin_names::MEMORY,
+        new_memory_plugin,
+        Some(rewire_memory),
+    ),
     // pi-phone, ported natively: the phone-first remote UI (local HTTP+WS
     // server, parent-session mirror, parallel RPC sessions, Tailscale).
     // DEFAULT OFF: it binds a local port and holds a server task, so it joins

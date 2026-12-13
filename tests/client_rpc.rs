@@ -1254,7 +1254,8 @@ async fn jsonl_client_sends_upstream_command_bodies() {
         .await
         .expect("bash");
 
-    // The upstream teardown spelling.
+    // The upstream teardown spelling is still pinned as a deprecated alias.
+    #[allow(deprecated)]
     client.stop().await.expect("stop");
     assert!(client.is_closed());
     server.await.expect("fake server join");

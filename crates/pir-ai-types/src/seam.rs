@@ -36,8 +36,7 @@ use crate::BoxFuture;
 /// names the hook, and the compaction crate produces one. Neither has to know
 /// the other. `pir-core`'s `agent::agent_loop::CompactionFn` and the
 /// compaction module's `CompleteFn` both name this alias.
-pub type CompactionFn =
-    Box<dyn Fn(Arc<Context>) -> BoxFuture<'static, Arc<Context>> + Send + Sync>;
+pub type CompactionFn = Box<dyn Fn(Arc<Context>) -> BoxFuture<'static, Arc<Context>> + Send + Sync>;
 
 /// The summarizer's non-streaming completion callback (the `CompleteFn` a
 /// compaction run is injected with).
@@ -46,8 +45,9 @@ pub type CompactionFn =
 /// inject fakes. Returning `Err` fails the compaction. Declared here with the
 /// other seams because it is a pure signature over this crate's types — the
 /// compaction algorithms are behind a feature, this alias is not.
-pub type CompleteFn =
-    Box<dyn Fn(Context) -> BoxFuture<'static, Result<crate::AssistantMessage, String>> + Send + Sync>;
+pub type CompleteFn = Box<
+    dyn Fn(Context) -> BoxFuture<'static, Result<crate::AssistantMessage, String>> + Send + Sync,
+>;
 
 /// Awaitable sink for streamed response body chunks.
 ///

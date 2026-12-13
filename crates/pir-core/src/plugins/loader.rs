@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 use super::builtin::BuiltinCatalog;
 use super::source::{builtin_name, is_builtin_path, BUILTIN_PATH_PREFIX};
+use pir_plugin_api::builtin_names;
 
 /// Native-first precedence pairs: `(builtin name, JS package path component)`.
 /// When the native builtin is on the effective plan the matching JS package
@@ -56,19 +57,19 @@ use super::source::{builtin_name, is_builtin_path, BUILTIN_PATH_PREFIX};
 /// implementation for a scripted one. `PIR_PREFER_NATIVE=0` (also
 /// `false`/`off`) restores upstream's first-wins behavior for them.
 pub const NATIVE_PRECEDENCE: &[(&str, &str)] = &[
-    ("tool-repair", "pi-tool-repair"),
-    ("phone", "@malinamnam/pi-phone"),
-    ("subagent", "pi-subagents"),
-    ("mcp", "pi-mcp"),
-    ("codemode", "pi-codemode"),
-    ("tool-search", "pi-tool-search"),
-    ("todo", "rpiv-todo"),
+    (builtin_names::TOOL_REPAIR, "pi-tool-repair"),
+    (builtin_names::PHONE, "@malinamnam/pi-phone"),
+    (builtin_names::SUBAGENT, "pi-subagents"),
+    (builtin_names::MCP, "pi-mcp"),
+    (builtin_names::CODEMODE, "pi-codemode"),
+    (builtin_names::TOOL_SEARCH, "pi-tool-search"),
+    (builtin_names::TODO, "rpiv-todo"),
     // The native plan mode replaces the third-party `pi-plan` extension
     // (`/plan`, `Ctrl+Alt+P`, a plan of record). Both on one path plan would
     // offer two plan tools and two plan files, so the native face wins.
-    ("plan", "pi-plan"),
-    ("plan", "@zx06/pi-plan"),
-    ("context-mode", "context-mode"),
+    (builtin_names::PLAN, "pi-plan"),
+    (builtin_names::PLAN, "@zx06/pi-plan"),
+    (builtin_names::CONTEXT_MODE, "context-mode"),
 ];
 
 /// Whether the native-first set (beyond the always-on determinism rules) is
@@ -129,7 +130,7 @@ fn apply_native_precedence(paths: &mut Vec<PathBuf>) {
             .iter()
             .any(|path| builtin_name(&path.to_string_lossy()) == Some(*builtin));
         if builtin_on_plan {
-            if *builtin == "phone" {
+            if *builtin == builtin_names::PHONE {
                 // The phone package resolves through `package.json` names and
                 // the `npm:` install shape, not just path components (see
                 // `default_disabled_package_name`). Keep that resolution.

@@ -1,4 +1,3 @@
-
 //! The projection metadata types both planes share.
 //!
 //! These live outside `compaction` because `SessionManager` builds them: its
@@ -13,7 +12,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use pir_ai_types::{Message, session::types::FileEntry};
+use pir_ai_types::{session::types::FileEntry, Message};
 
 pub use pir_ai_types::session::{PathEntry, PathEntryMeta, PathEntryShared};
 

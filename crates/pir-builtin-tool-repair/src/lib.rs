@@ -112,11 +112,8 @@ pub struct ToolRepairPlugin {
 
 impl ToolRepairPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin(TOOL_REPAIR_PLUGIN_NAME);
-        // Mirrors the `pir-builtins` descriptor (`replaceable: true`).
-        info.replaceable = true;
         Self {
-            info,
+            info: PluginInfo::builtin_replaceable(TOOL_REPAIR_PLUGIN_NAME),
             model_id: RwLock::new(None),
         }
     }

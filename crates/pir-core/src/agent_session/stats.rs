@@ -142,10 +142,8 @@ impl AgentSession {
                     // leaf; otherwise build one (cold path).
                     None => match prebuilt_projection {
                         Some(projection) => {
-                            let refs = compaction::projection_cut_refs(
-                                &metas,
-                                &projection.messages,
-                            );
+                            let refs =
+                                compaction::projection_cut_refs(&metas, &projection.messages);
                             Some(
                                 compaction::estimate_projected_context_tokens_with_tail(
                                     &refs,

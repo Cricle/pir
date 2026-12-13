@@ -3315,8 +3315,7 @@ impl AgentSession {
                     let compacted = {
                         let metas =
                             compaction::ProjectionEntryMeta::from_projection(&projection.entries);
-                        let refs =
-                            compaction::projection_cut_refs(&metas, &projection.messages);
+                        let refs = compaction::projection_cut_refs(&metas, &projection.messages);
                         match compaction::prepare_compaction_refs(&refs, &branch, &config) {
                             Some(preparation) => {
                                 // `session_before_compact` (overflow): a

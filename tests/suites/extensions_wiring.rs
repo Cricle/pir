@@ -1280,8 +1280,9 @@ mod shim_deflate {
             payload.len() * 2 < pir::extensions::api::HOST_PRELUDE.source().len(),
             "prelude bytecode should be materially smaller than its source"
         );
-        let manifest = std::fs::read_to_string("crates/pir-js-runtime/assets/bytecode/manifest.txt")
-            .expect("manifest");
+        let manifest =
+            std::fs::read_to_string("crates/pir-js-runtime/assets/bytecode/manifest.txt")
+                .expect("manifest");
         let expected = manifest
             .lines()
             .filter(|line| !line.starts_with('#'))
@@ -1374,8 +1375,8 @@ mod shim_deflate {
         assert_eq!(embedded.len(), 90, "embedded shim count");
 
         let mut sources: BTreeSet<String> = BTreeSet::new();
-        for entry in std::fs::read_dir("crates/pir-js-runtime/assets/js")
-            .expect("read shim source dir")
+        for entry in
+            std::fs::read_dir("crates/pir-js-runtime/assets/js").expect("read shim source dir")
         {
             let path = entry.expect("shim source dir entry").path();
             let name = path
@@ -1412,7 +1413,8 @@ mod shim_deflate {
         }
 
         let mut blob_sources: BTreeSet<String> = BTreeSet::new();
-        for entry in std::fs::read_dir("crates/pir-js-runtime/assets/shims").expect("read shim blob dir")
+        for entry in
+            std::fs::read_dir("crates/pir-js-runtime/assets/shims").expect("read shim blob dir")
         {
             let path = entry.expect("shim blob dir entry").path();
             let name = path

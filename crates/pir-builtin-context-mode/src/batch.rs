@@ -20,6 +20,8 @@ use crate::truncate_utf8;
 
 /// Reply budget (upstream `OUTPUT_CAP`).
 pub const OUTPUT_CAP: usize = 16 * 1024;
+/// Marker appended by [`cap_reply`] when a reply is clipped.
+pub const TRUNCATION_MARKER: &str = "\n... [reply truncated at 16 KiB] ...";
 /// Commands per call (upstream A13 bound).
 pub const MAX_COMMANDS: usize = 16;
 /// Upper bound on the number of queries in one call (matches `ctx_search`).
@@ -106,9 +108,7 @@ pub enum QueryLimitError {
 /// Check a query list against the shared bounds.
 pub fn check_query_limits(queries: &[String]) -> Result<(), QueryLimitError> {
     if queries.len() > MAX_SEARCH_QUERIES {
-        return Err(QueryLimitError::TooMany {
-            got: queries.len(),
-        });
+        return Err(QueryLimitError::TooMany { got: queries.len() });
     }
     if let Some((index, query)) = queries
         .iter()
@@ -216,9 +216,8 @@ pub fn cap_reply(reply: String) -> String {
     if reply.len() <= OUTPUT_CAP {
         return reply;
     }
-    const MARKER: &str = "\n... [reply truncated at 16 KiB] ...";
-    let budget = OUTPUT_CAP - MARKER.len();
+    let budget = OUTPUT_CAP - TRUNCATION_MARKER.len();
     let mut capped = truncate_utf8(&reply, budget).to_owned();
-    capped.push_str(MARKER);
+    capped.push_str(TRUNCATION_MARKER);
     capped
 }
