@@ -62,6 +62,9 @@ pub struct OpenAiSseParser {
     /// `isOpenRouterModel`); OpenRouter's usage chunks carry billed cost
     /// accounting.
     openrouter: bool,
+    /// Last non-empty OpenRouter `native_finish_reason` seen on a choice, kept
+    /// across repeated finish chunks (upstream `nativeFinishReason`).
+    openrouter_native_finish_reason: Option<String>,
     text_started: bool,
     thinking_started: bool,
     // Content indices of the (single) text/thinking blocks inside
@@ -146,6 +149,7 @@ impl OpenAiSseParser {
             model_provider: model.provider.clone(),
             model_cost: model.cost.clone(),
             openrouter: crate::ai::util::is_openrouter_model(model),
+            openrouter_native_finish_reason: None,
             text_started: false,
             thinking_started: false,
             text_index: 0,
@@ -344,6 +348,18 @@ impl OpenAiSseParser {
                 self.message_mut().usage = usage;
             }
         }
+        // OpenRouter reports the upstream provider's own finish reason next to
+        // the normalized OpenAI-style one. Keep the last NON-EMPTY value: a
+        // trailing keep-alive/duplicate finish chunk may omit it entirely.
+        if self.openrouter {
+            if let Some(native) = choice
+                .get("native_finish_reason")
+                .and_then(Value::as_str)
+                .filter(|native| !native.is_empty())
+            {
+                self.openrouter_native_finish_reason = Some(native.to_owned());
+            }
+        }
         // Upstream `if (choice.finish_reason)` (openai-completions.ts:581):
         // an empty finish_reason is not a terminal signal, so it must not map
         // to an error stop (some providers send `""` on keep-alive chunks).
@@ -358,6 +374,11 @@ impl OpenAiSseParser {
             if self.finish == StopReason::Error {
                 self.message_mut().error_message =
                     Some(format!("Provider finish_reason: {reason}"));
+            }
+            let native = self.openrouter_native_finish_reason.clone();
+            if let Some(native) = native {
+                let stop = self.finish;
+                apply_openrouter_native_finish_reason(self.message_mut(), reason, &native, stop);
             }
         }
         let Some(delta) = choice.get("delta") else {
@@ -825,6 +846,18 @@ impl OpenAiSseParser {
                 StopReason::Stop
             };
         }
+        // OpenRouter's `native_finish_reason: malformed_response` turns a
+        // "stop" with no visible output (thinking-only is not output) into a
+        // retryable empty response (upstream openai-completions.ts:616-618).
+        if self.openrouter && self.finish == StopReason::Stop {
+            if let Some(native) = self.openrouter_native_finish_reason.as_deref() {
+                if flag_openrouter_empty_stop(&self.message, native) {
+                    return Err(AiError::Retryable(format!(
+                        "OpenRouter returned an empty response (native_finish_reason: {native})"
+                    )));
+                }
+            }
+        }
         if self.finish == StopReason::Error {
             return Err(AiError::NonRetryable(
                 self.message_mut()
@@ -896,6 +929,48 @@ fn openai_error_frame_text(error: &Value) -> String {
     }
     text
 }
+/// Fold OpenRouter's upstream-native finish reason into the provider-facing
+/// fields (upstream `openai-completions.ts:485-500`). The normalized reason
+/// still decides the stop class; the native reason is only diagnostic suffix
+/// data and must never duplicate an equal normalized reason.
+fn apply_openrouter_native_finish_reason(
+    message: &mut AssistantMessage,
+    finish_reason: &str,
+    native: &str,
+    stop: StopReason,
+) {
+    if native.is_empty() || native == finish_reason {
+        return;
+    }
+    message.raw_stop_reason = Some(format!("{finish_reason}.{native}"));
+    if stop == StopReason::Error {
+        let suffix = format!(" (native_finish_reason: {native})");
+        match message.error_message.as_mut() {
+            Some(error) if !error.ends_with(&suffix) => error.push_str(&suffix),
+            Some(_) => {}
+            None => {
+                message.error_message =
+                    Some(format!("Provider finish_reason: {finish_reason}{suffix}"))
+            }
+        }
+    }
+}
+
+/// Whether OpenRouter reported `malformed_response` for a stop with no visible
+/// text and no tool call. Thinking-only responses count as empty (upstream
+/// `openai-completions.ts:616-618`): the agent must retry rather than accept a
+/// silent result.
+fn flag_openrouter_empty_stop(message: &AssistantMessage, native: &str) -> bool {
+    if !native.eq_ignore_ascii_case("malformed_response") {
+        return false;
+    }
+    !message.content.iter().any(|block| match block {
+        ContentBlock::Text(text) => !text.text.trim().is_empty(),
+        ContentBlock::ToolCall(_) => true,
+        _ => false,
+    })
+}
+
 fn map_stop(reason: &str) -> StopReason {
     match reason {
         "stop" | "end" => StopReason::Stop,

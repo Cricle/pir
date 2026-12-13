@@ -382,6 +382,191 @@ fn openai_chunk(delta: Value, finish_reason: Value) -> String {
     )
 }
 
+fn openrouter_model() -> Model {
+    let mut model = base_model("openai-completions", "openrouter", "google/gemini-4-neon");
+    model.base_url = "https://openrouter.ai/api/v1".into();
+    model
+}
+
+/// One SSE data frame carrying an OpenAI-style choice, including optional
+/// OpenRouter fields. No `[DONE]` so callers can append follow-up chunks.
+fn openai_choice_frame(choice: Value) -> String {
+    format!("data: {}\n\n", json!({"id": "c1", "choices": [choice]}))
+}
+
+fn done_suffix() -> &'static str {
+    "data: [DONE]\n\n"
+}
+
+#[test]
+fn openrouter_native_finish_reason_recorded_on_successful_stop() {
+    let model = openrouter_model();
+    let mut body =
+        openai_choice_frame(json!({"index": 0, "delta": {"content": "ok"}, "finish_reason": null}));
+    body.push_str(&openai_choice_frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+        "native_finish_reason": "MALFORMED_RESPONSE",
+    })));
+    body.push_str(done_suffix());
+    let done = done_of(&parse_openai_sse(body.as_bytes(), &model).expect("parses"));
+    assert_eq!(done.stop_reason, StopReason::Stop);
+    assert_eq!(
+        done.raw_stop_reason.as_deref(),
+        Some("stop.MALFORMED_RESPONSE")
+    );
+    assert!(done.error_message.is_none());
+}
+
+#[test]
+fn openrouter_native_finish_reason_appended_to_error_stop() {
+    let model = openrouter_model();
+    let body = format!(
+        "{}{}",
+        openai_choice_frame(json!({
+            "index": 0,
+            "delta": {},
+            "finish_reason": "error",
+            "native_finish_reason": "MALFORMED_FUNCTION_CALL",
+        })),
+        done_suffix()
+    );
+    let error = parse_openai_sse(body.as_bytes(), &model).expect_err("error stop reason");
+    let text = error.to_string();
+    assert!(
+        text.contains("Provider finish_reason: error"),
+        "got: {text}"
+    );
+    assert!(
+        text.contains("(native_finish_reason: MALFORMED_FUNCTION_CALL)"),
+        "got: {text}"
+    );
+}
+
+#[test]
+fn openrouter_native_finish_reason_survives_finish_reason_repeat() {
+    let model = openrouter_model();
+    let mut body = openai_choice_frame(json!({
+        "index": 0,
+        "delta": {"content": "ok"},
+        "finish_reason": "stop",
+        "native_finish_reason": "MALFORMED_RESPONSE",
+    }));
+    body.push_str(&openai_choice_frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+    })));
+    body.push_str(done_suffix());
+    let done = done_of(&parse_openai_sse(body.as_bytes(), &model).expect("parses"));
+    assert_eq!(
+        done.raw_stop_reason.as_deref(),
+        Some("stop.MALFORMED_RESPONSE")
+    );
+}
+
+#[test]
+fn openrouter_malformed_response_after_reasoning_only_is_retryable() {
+    let model = openrouter_model();
+    let mut body = openai_choice_frame(json!({
+        "index": 0,
+        "delta": {"reasoning_content": "thinking only"},
+        "finish_reason": null,
+    }));
+    body.push_str(&openai_choice_frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+        "native_finish_reason": "malformed_response",
+    })));
+    body.push_str(done_suffix());
+    let error = parse_openai_sse(body.as_bytes(), &model).expect_err("empty response must retry");
+    assert_eq!(
+        error.to_string(),
+        "OpenRouter returned an empty response (native_finish_reason: malformed_response)"
+    );
+    assert_eq!(error.turn_retry_class(), TurnRetryClass::RetryableTurn);
+}
+
+#[test]
+fn openrouter_malformed_response_with_visible_text_is_not_an_error() {
+    let model = openrouter_model();
+    // Whitespace-only text is NOT visible output: upstream still reports an
+    // empty response so the agent retries.
+    let mut body = openai_choice_frame(json!({
+        "index": 0,
+        "delta": {"content": "  \n"},
+        "finish_reason": null,
+    }));
+    body.push_str(&openai_choice_frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+        "native_finish_reason": "MALFORMED_RESPONSE",
+    })));
+    body.push_str(done_suffix());
+    let error = parse_openai_sse(body.as_bytes(), &model)
+        .expect_err("whitespace-only content is still an empty response");
+    assert_eq!(
+        error.to_string(),
+        "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)"
+    );
+
+    // Non-whitespace text is visible output: a normal stop, no retry.
+    let mut body = openai_choice_frame(json!({
+        "index": 0,
+        "delta": {"content": "visible"},
+        "finish_reason": null,
+    }));
+    body.push_str(&openai_choice_frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+        "native_finish_reason": "MALFORMED_RESPONSE",
+    })));
+    body.push_str(done_suffix());
+    let done = done_of(
+        &parse_openai_sse(body.as_bytes(), &model).expect("visible text stays a normal stop"),
+    );
+    assert_eq!(done.stop_reason, StopReason::Stop);
+}
+
+#[test]
+fn openrouter_native_finish_reason_equal_to_finish_reason_not_duplicated() {
+    let model = openrouter_model();
+    let body = format!(
+        "{}{}",
+        openai_choice_frame(json!({
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop",
+            "native_finish_reason": "stop",
+        })),
+        done_suffix()
+    );
+    let done = done_of(&parse_openai_sse(body.as_bytes(), &model).expect("parses"));
+    assert_eq!(done.raw_stop_reason.as_deref(), Some("stop"));
+}
+
+#[test]
+fn openrouter_native_finish_reason_ignored_for_non_openrouter() {
+    let mut model = base_model("openai-completions", "test", "gpt");
+    model.base_url = "https://example.invalid/v1".into();
+    let body = format!(
+        "{}{}",
+        openai_choice_frame(json!({
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop",
+            "native_finish_reason": "MALFORMED_RESPONSE",
+        })),
+        done_suffix()
+    );
+    let done = done_of(&parse_openai_sse(body.as_bytes(), &model).expect("parses"));
+    assert_eq!(done.raw_stop_reason.as_deref(), Some("stop"));
+}
+
 #[test]
 fn openai_content_filter_finish_reason_surfaces_as_stream_error() {
     // P1-2: upstream mapStopReason maps content_filter / network_error /
