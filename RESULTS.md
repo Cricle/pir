@@ -1322,3 +1322,7 @@ Fixed: `pi.registerCommand` now rejects handler-less commands at registration li
 ## PIR-BIN-158 follow-up: grep context/limit probe
 
 The remaining grep duplicate-row candidate was reproduced hermetically with `search_sync` (three adjacent matches, context=2, limit=2): rows are `(1 match, 2 match, 3 context)` and `limit_reached=true`, matching upstream. No production change; regression test `grep_limit_does_not_duplicate_a_context_line` 1/1 PASS.
+
+## PIR-BIN-159/160 (2026-12-13)
+
+Codex prompt cache: `off` now rides a configuration_update with effort none while request effort stays medium; WebSocket continuation ignores `max_output_tokens`. AI harness 770/770. Subagent focused view header now refreshes on live metadata (TUI harness 912/912). TUI perf candidates requiring larger refactors were recorded in the PIR-BIN-160 ledger, not changed.
