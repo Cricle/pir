@@ -208,10 +208,11 @@ pub fn search_ranges_by_row(
     for (match_index, matched) in matches.iter().enumerate() {
         let current = selected == Some(match_index);
         for segment in &matched.segments {
-            by_row
-                .entry(segment.row)
-                .or_default()
-                .push((segment.start_col, segment.end_col, current));
+            by_row.entry(segment.row).or_default().push((
+                segment.start_col,
+                segment.end_col,
+                current,
+            ));
         }
     }
     by_row
@@ -3535,7 +3536,11 @@ pub fn decorate_frame(
                         ranges.push((
                             start_col,
                             end_col,
-                            if current { CURRENT_MATCH_OPEN } else { MATCH_OPEN },
+                            if current {
+                                CURRENT_MATCH_OPEN
+                            } else {
+                                MATCH_OPEN
+                            },
                             if current {
                                 CURRENT_MATCH_CLOSE
                             } else {
