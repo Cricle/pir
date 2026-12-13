@@ -68,9 +68,9 @@ async fn list_with_operations(
     cwd: &std::path::Path,
     path: &str,
     effective_limit: usize,
-    abort_signal: Option<crate::ai::types::AbortSignal>,
+    abort_signal: Option<pir_ai_types::AbortSignal>,
 ) -> ToolResult {
-    use crate::ai::types::AbortSignal;
+    use pir_ai_types::AbortSignal;
 
     let list_path = match workspace_path(cwd, path) {
         Ok(path) => path,

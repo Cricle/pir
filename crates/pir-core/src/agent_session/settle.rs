@@ -316,7 +316,7 @@ impl BoundarySession<'_> {
     async fn find_persisted_turn_entry_ids(
         &self,
         message: &AssistantMessage,
-        tool_results: &[crate::ai::types::ToolResultMessage],
+        tool_results: &[pir_ai_types::ToolResultMessage],
     ) -> (Option<String>, Vec<String>) {
         match self {
             Self::Direct(session) => {
@@ -997,7 +997,7 @@ pub struct CompactionAppend<'a> {
     pub first_kept_entry_id: Option<String>,
     pub tokens_before: u64,
     pub details: Option<JsonValue>,
-    pub usage: Option<crate::ai::types::Usage>,
+    pub usage: Option<pir_ai_types::Usage>,
     pub from_hook: bool,
 }
 

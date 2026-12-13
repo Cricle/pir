@@ -15,8 +15,8 @@ use super::super::http::{post_form, post_json, redact_oauth_body_text, required_
 use super::super::interaction::{AuthEvent, AuthInteraction, AuthPrompt, SelectOption};
 use super::super::pkce::generate_pkce;
 use super::{decode_jwt_payload, now_ms, LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";

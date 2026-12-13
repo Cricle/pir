@@ -35,7 +35,7 @@ use serde_json::Value as JsonValue;
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext, ToolExposure};
 use crate::ai::providers::catalog;
-use crate::ai::types::{ClassifierContext, ClassifierOptions, ImagesContent, ImagesContext};
+use pir_ai_types::{ClassifierContext, ClassifierOptions, ImagesContent, ImagesContext};
 
 /// The bridge tool that resolves `models.generateImages(...)`
 /// (upstream `"models.generateImages"` nested-call rows).
@@ -85,7 +85,7 @@ fn ok_json(value: &impl serde::Serialize) -> ToolResult {
 /// the catalog error instead of masking it as "unknown model". The error is
 /// the user-facing message (`fail()` wraps it at the call site), which keeps
 /// the `Err` variant small (clippy `result_large_err`).
-fn lookup<T>(result: crate::ai::error::AiResult<Option<T>>) -> Result<Option<T>, String> {
+fn lookup<T>(result: pir_ai_types::error::AiResult<Option<T>>) -> Result<Option<T>, String> {
     match result {
         Ok(found) => Ok(found),
         Err(error) => Err(error.user_message()),
@@ -216,7 +216,7 @@ impl AgentTool for ModelBridgeTool {
                         }
                         Err(message) => return fail(message),
                     };
-                    let image_options = crate::ai::types::ImagesOptions {
+                    let image_options = pir_ai_types::ImagesOptions {
                         api_key: options.api_key,
                         headers: options.headers,
                     };

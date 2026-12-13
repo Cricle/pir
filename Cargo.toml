@@ -341,8 +341,9 @@ full = [
 durable = ["pir-core/durable"]
 session = ["pir-core/session", "pir-tui?/session"]
 # Alias of `session`: compaction shares the session switch (see the note in
-# pir-core/Cargo.toml and docs/crate-extraction.md).
-compaction = ["pir-core/compaction"]
+# pir-core/Cargo.toml and docs/crate-extraction.md). `pir-tui?/session` mirrors
+# the `session` feature so enabling either name gives the same build.
+compaction = ["pir-core/compaction", "pir-tui?/session"]
 skills = ["pir-core/skills"]
 sdk = ["pir-core/sdk"]
 # Offline SDK test doubles (`pir::sdk::testing`): a scripted Provider, an

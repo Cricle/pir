@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use reqwest::Url;
 
-use crate::ai::types::{ContentBlock, Message, Model, ProviderHeaders};
+use pir_ai_types::{ContentBlock, Message, Model, ProviderHeaders};
 
 /// Whether a model routes through GitHub Copilot (upstream checks
 /// `model.provider === "github-copilot"`; pir also matches the Copilot hosts

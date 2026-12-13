@@ -10,8 +10,8 @@ use crate::ai::api::constrained_sampling::{
     get_json_schema_tool_parameters, resolve_json_schema_strict_sampling,
 };
 use crate::ai::api::transform::transform_messages_lazy_refs;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{
     ContentBlock, Context, Message, Model, StopReason, ThinkingBudgets, ThinkingLevel, Tool,
     ToolChoice, ToolResultMessage, UserMessage,
 };
@@ -418,7 +418,7 @@ fn normalize_tool_call_id(model_id: &str, id: &str) -> String {
         .collect()
 }
 
-fn is_same_provider_and_model(model: &Model, message: &crate::ai::types::AssistantMessage) -> bool {
+fn is_same_provider_and_model(model: &Model, message: &pir_ai_types::AssistantMessage) -> bool {
     message.provider == model.provider && message.model == model.id
 }
 
@@ -449,12 +449,12 @@ pub fn convert_google_contents(model: &Model, context: &Context) -> (Vec<Value>,
     for message in &context.messages {
         match message {
             Message::System(system) | Message::Developer(system) => {
-                let text = crate::ai::types::leading_system_fragment(system, live_prompt);
+                let text = pir_ai_types::leading_system_fragment(system, live_prompt);
                 if !text.trim().is_empty() {
                     system_parts.push(text);
                 }
             }
-            Message::User(user) if user.role != crate::ai::types::UserRole::User => {
+            Message::User(user) if user.role != pir_ai_types::UserRole::User => {
                 let text = blocks_joined(&user.content);
                 if !text.trim().is_empty() {
                     system_parts.push(text);
@@ -518,7 +518,7 @@ fn user_parts(user: &UserMessage) -> Vec<Value> {
         .collect()
 }
 
-fn assistant_parts(model: &Model, assistant: &crate::ai::types::AssistantMessage) -> Vec<Value> {
+fn assistant_parts(model: &Model, assistant: &pir_ai_types::AssistantMessage) -> Vec<Value> {
     let same = is_same_provider_and_model(model, assistant);
     let mut parts: Vec<Value> = Vec::new();
     for block in &assistant.content {

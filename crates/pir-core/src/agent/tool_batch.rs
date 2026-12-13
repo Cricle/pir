@@ -83,7 +83,7 @@ pub struct ToolResult {
     /// carry `{type: "image", data, mimeType}` blocks; the `read` tool emits
     /// one for image files). Not sent to non-vision models — the adapter
     /// transform downgrades them to placeholders.
-    pub images: Vec<crate::ai::types::ImageContent>,
+    pub images: Vec<pir_ai_types::ImageContent>,
     /// Optional structured details payload.
     pub details: Option<serde_json::Value>,
     /// Machine-readable result matching the tool's declared output schema, for
@@ -149,7 +149,7 @@ pub struct FinalizedToolCall {
     /// Usage reported by the `afterToolCall` hook (upstream
     /// `AgentToolResult.usage`). Not part of [`ToolResult`] in pir, so the
     /// finalization carries it to the tool-result message.
-    pub usage: Option<crate::ai::types::Usage>,
+    pub usage: Option<pir_ai_types::Usage>,
     /// Milliseconds `execute()` took, measured with a monotonic clock
     /// (upstream `AgentToolCallOutcome.durationMs`); `None` when the tool did
     /// not run (blocked, aborted, or skipped).
@@ -194,7 +194,7 @@ pub struct DetachedToolCall {
     /// additionally reports this id as `parentToolCallId` (when `Some`).
     pub parent_call_id: Option<String>,
     /// The detached call's own abort signal (see the type docs).
-    pub abort: crate::ai::types::AbortSignal,
+    pub abort: pir_ai_types::AbortSignal,
     /// Usage reported by the `afterToolCall` hook for the real result.
     ///
     /// The detached future returns a [`ToolResult`], which has no usage slot
@@ -203,7 +203,7 @@ pub struct DetachedToolCall {
     /// adopter takes it with [`Self::take_usage`] once the future has run, so
     /// a background completion can carry the same usage a foreground
     /// tool-result message carries.
-    pub usage: std::sync::Arc<std::sync::Mutex<Option<crate::ai::types::Usage>>>,
+    pub usage: std::sync::Arc<std::sync::Mutex<Option<pir_ai_types::Usage>>>,
     /// The execution future. `Some` while the call awaits adoption; the sink
     /// TAKES it when it adopts the call (see [`Self::take_future`]), which
     /// leaves the call in the batch's `detached` report usable for
@@ -229,7 +229,7 @@ impl DetachedToolCall {
     /// Take the `afterToolCall`-reported usage once the detached future has
     /// completed. `None` when no hook reported usage (or the hook ran for a
     /// blocked/aborted call that never produced a real result).
-    pub fn take_usage(&self) -> Option<crate::ai::types::Usage> {
+    pub fn take_usage(&self) -> Option<pir_ai_types::Usage> {
         self.usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

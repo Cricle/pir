@@ -7,7 +7,7 @@ pub(super) fn agent_event_to_progress(
     message_id: &str,
 ) -> Option<crate::protocol::schemas::TranscriptProgress> {
     use crate::agent::agent_loop::AgentEvent;
-    use crate::ai::types::AssistantMessageEvent;
+    use pir_ai_types::AssistantMessageEvent;
     match event {
         AgentEvent::StreamEvent { event, .. } => match event {
             AssistantMessageEvent::Start { partial } => {
@@ -122,8 +122,8 @@ fn delta_progress(
     }
 }
 
-fn finished_assistant_status(stop_reason: crate::ai::types::StopReason) -> (&'static str, String) {
-    use crate::ai::types::StopReason;
+fn finished_assistant_status(stop_reason: pir_ai_types::StopReason) -> (&'static str, String) {
+    use pir_ai_types::StopReason;
     match stop_reason {
         StopReason::Length => ("complete", "length".to_owned()),
         StopReason::ToolUse => ("complete", "toolUse".to_owned()),
@@ -135,7 +135,7 @@ fn finished_assistant_status(stop_reason: crate::ai::types::StopReason) -> (&'st
 }
 
 fn assistant_progress_item(
-    message: &crate::ai::types::AssistantMessage,
+    message: &pir_ai_types::AssistantMessage,
     status: &str,
     message_id: &str,
     stop_reason: Option<String>,
@@ -178,17 +178,17 @@ fn tool_progress_item(
         usage: None,
         status: status.to_owned(),
         is_error,
-        timestamp: crate::ai::util::now_ms() as i64,
+        timestamp: pir_ai_types::util::now_ms() as i64,
     })
 }
 
 fn assistant_content_blocks(
-    blocks: &[crate::ai::types::ContentBlock],
+    blocks: &[pir_ai_types::ContentBlock],
 ) -> Vec<crate::protocol::schemas::AssistantContent> {
     blocks
         .iter()
         .filter_map(|block| match block {
-            crate::ai::types::ContentBlock::Text(text) => {
+            pir_ai_types::ContentBlock::Text(text) => {
                 Some(crate::protocol::schemas::AssistantContent::Text(
                     crate::protocol::schemas::TextContent {
                         type_: "text".to_owned(),
@@ -196,7 +196,7 @@ fn assistant_content_blocks(
                     },
                 ))
             }
-            crate::ai::types::ContentBlock::Thinking(thinking) => {
+            pir_ai_types::ContentBlock::Thinking(thinking) => {
                 Some(crate::protocol::schemas::AssistantContent::Thinking(
                     crate::protocol::schemas::ThinkingContent {
                         type_: "thinking".to_owned(),
@@ -205,7 +205,7 @@ fn assistant_content_blocks(
                     },
                 ))
             }
-            crate::ai::types::ContentBlock::ToolCall(call) => {
+            pir_ai_types::ContentBlock::ToolCall(call) => {
                 Some(crate::protocol::schemas::AssistantContent::ToolCall(
                     crate::protocol::schemas::ToolCallContent {
                         type_: "toolCall".to_owned(),
@@ -216,7 +216,7 @@ fn assistant_content_blocks(
                     },
                 ))
             }
-            crate::ai::types::ContentBlock::Image(_) => None,
+            pir_ai_types::ContentBlock::Image(_) => None,
         })
         .collect()
 }

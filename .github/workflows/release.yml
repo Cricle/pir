@@ -53,7 +53,7 @@ env:
   #   pir-telemetry       span/metric/trace core; no workspace dependencies
   #   pir-ai-types        AI value types (depends on pir-telemetry)
   #   pir-session         session tree + compaction (depends on pir-ai-types)
-  #   pir-durable         durable runtime; no workspace dependencies
+  #   pir-durable         durable runtime (depends on pir-ai-types + pir-telemetry)
   #   pir-builtin-*       each depends only on pir-plugin-api + third party
   #   pir-builtins        the aggregate catalog (depends on the builtins)
   #   pir-core            the engine (depends on the catalog + builtins + the

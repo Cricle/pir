@@ -69,7 +69,7 @@ use serde_json::Value as JsonValue;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use crate::agent::nested_tool_calls::NestedToolExecutor;
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 // Post-timeout / post-interrupt recovery: the same helper the thread sandbox
 // uses (see the parent module's imports).
 use crate::extensions::runtime::recover_interrupted as recover;

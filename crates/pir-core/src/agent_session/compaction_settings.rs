@@ -11,7 +11,7 @@
 //! `coding_agent::print` (`pub use crate::agent_session::…`), so the callers in
 //! `coding_agent/rpc.rs`, the TUI and `main_cli/run_mode.rs` are unchanged.
 
-use crate::ai::types::{CompactionConfig, Model};
+use pir_ai_types::{CompactionConfig, Model};
 
 /// The model compaction thresholds are checked against (agent_session
 /// `threshold_model_for`): a virtual selection checks the ROUTED physical

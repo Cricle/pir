@@ -335,7 +335,7 @@ pub fn trim_ephemeral_history(
     let mut reason: Option<&'static str> = None;
     for (index, message) in messages.iter().enumerate().rev() {
         let next_tokens =
-            kept_tokens.saturating_add(crate::compaction::estimate_message_tokens(message));
+            kept_tokens.saturating_add(pir_ai_types::tokens::estimate_message_tokens(message));
         let next_count = messages.len() - index;
         if next_count > max_messages {
             reason = Some("messages");
@@ -737,7 +737,7 @@ impl AgentSession {
         }
         let context = std::mem::replace(
             &mut result.context,
-            Arc::new(crate::ai::types::Context::default()),
+            Arc::new(pir_ai_types::Context::default()),
         );
         let Ok(context) = Arc::try_unwrap(context) else {
             // A host event still holds the run result; do not deep-clone the
@@ -941,9 +941,9 @@ struct InitialSystemDeclaration {
     /// rendered section is already replayed).
     sections: Option<std::collections::BTreeMap<String, Option<String>>>,
     /// Tool definitions this request adds (new or redefined).
-    tools_added: Option<Vec<crate::ai::types::Tool>>,
+    tools_added: Option<Vec<pir_ai_types::Tool>>,
     /// Declared tools that stop being available.
-    tools_removed: Option<Vec<crate::ai::types::ToolReference>>,
+    tools_removed: Option<Vec<pir_ai_types::ToolReference>>,
 }
 
 /// [`InitialSystemDeclaration::sections`]'s plain map from a section diff.
@@ -964,7 +964,7 @@ fn section_patch_map(
 /// (upstream `declarationsEqual`, transcript.ts:140-142): name, description,
 /// parameters and the constrained-sampling hint. A redefinition must be
 /// re-sent, so every field participates.
-fn declarations_equal(left: &crate::ai::types::Tool, right: &crate::ai::types::Tool) -> bool {
+fn declarations_equal(left: &pir_ai_types::Tool, right: &pir_ai_types::Tool) -> bool {
     left.name == right.name
         && left.description == right.description
         && left.parameters == right.parameters
@@ -1390,16 +1390,16 @@ impl AgentSession {
     async fn prepare_initial_system_declaration(
         &self,
         transcript: &[Message],
-        definitions: &[crate::ai::types::Tool],
+        definitions: &[pir_ai_types::Tool],
         rendered_sections: Option<&crate::system_prompt::SystemPromptSections>,
     ) -> Option<agent_loop::PreambleMessage> {
         let facts = self
             .initial_system_declaration_facts(transcript, definitions, rendered_sections)
             .ok()
             .flatten()?;
-        let timestamp = crate::ai::util::now_ms();
-        let message = Message::System(crate::ai::types::UserMessage {
-            role: crate::ai::types::UserRole::System,
+        let timestamp = pir_ai_types::util::now_ms();
+        let message = Message::System(pir_ai_types::UserMessage {
+            role: pir_ai_types::UserRole::System,
             content: Vec::new(),
             tools_added: facts.tools_added,
             tools_removed: facts.tools_removed,
@@ -1424,7 +1424,7 @@ impl AgentSession {
     fn initial_system_declaration_facts(
         &self,
         transcript: &[Message],
-        definitions: &[crate::ai::types::Tool],
+        definitions: &[pir_ai_types::Tool],
         rendered_sections: Option<&crate::system_prompt::SystemPromptSections>,
     ) -> crate::Result<Option<InitialSystemDeclaration>> {
         let sections = match rendered_sections {
@@ -1450,7 +1450,7 @@ impl AgentSession {
         // redefinition counts as a removal + addition (a changed schema must
         // be re-sent), which `declarations_equal` encodes.
         let tools = definitions;
-        let mut recorded: Vec<crate::ai::types::Tool> = Vec::new();
+        let mut recorded: Vec<pir_ai_types::Tool> = Vec::new();
         for message in transcript {
             let Message::System(system) = message else {
                 continue;
@@ -1468,8 +1468,8 @@ impl AgentSession {
                 }
             }
         }
-        let mut tools_added: Vec<crate::ai::types::Tool> = Vec::new();
-        let mut tools_removed: Vec<crate::ai::types::ToolReference> = Vec::new();
+        let mut tools_added: Vec<pir_ai_types::Tool> = Vec::new();
+        let mut tools_removed: Vec<pir_ai_types::ToolReference> = Vec::new();
         for tool in tools {
             match recorded.iter().find(|existing| existing.name == tool.name) {
                 None => tools_added.push(tool.clone()),
@@ -1481,7 +1481,7 @@ impl AgentSession {
         }
         for tool in &recorded {
             if !tools.iter().any(|current| current.name == tool.name) {
-                tools_removed.push(crate::ai::types::ToolReference {
+                tools_removed.push(pir_ai_types::ToolReference {
                     name: tool.name.clone(),
                 });
             }
@@ -1895,7 +1895,7 @@ impl AgentSession {
         // tool declarations are large never compacts at prompt start (A2-01).
         // The settle loop still builds its own per-iteration loadout; this one
         // exists only for the gate's estimate.
-        let gate_tools: Option<Vec<crate::ai::types::Tool>> = if self.compaction_config().is_some()
+        let gate_tools: Option<Vec<pir_ai_types::Tool>> = if self.compaction_config().is_some()
         {
             Some(
                 self.build_tool_loadout(self.plugins.as_deref())
@@ -2815,7 +2815,7 @@ impl AgentSession {
                     provider: current_model.provider.clone(),
                     model: current_model.id.clone(),
                     stop_reason: StopReason::Aborted,
-                    timestamp: crate::ai::util::now_ms(),
+                    timestamp: pir_ai_types::util::now_ms(),
                     ..AssistantMessage::default()
                 };
                 result.terminal = aborted.clone();
@@ -2842,11 +2842,11 @@ impl AgentSession {
                 // 3044), so a mid-run `set_model` is reflected here too
                 // (PIR-SDK-010).
                 let threshold_model = self.threshold_model_for(&self.current_model());
-                let terminal_overflow = crate::ai::util::is_context_overflow(
+                let terminal_overflow = pir_ai_types::util::is_context_overflow(
                     &result.terminal,
                     Some(threshold_model.context_window),
                 );
-                let recoverable_length = crate::ai::util::is_recoverable_length(
+                let recoverable_length = pir_ai_types::util::is_recoverable_length(
                     &result.terminal,
                     threshold_model.max_tokens,
                 );

@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ai::types::ThinkingLevel;
+use pir_ai_types::ThinkingLevel;
 use crate::config::defaults::settings_defaults as defaults;
 
 mod context_files;

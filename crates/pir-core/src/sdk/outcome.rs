@@ -1,6 +1,6 @@
 //! The result of a completed prompt run.
 
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, ContentBlock, Message, StopReason, ToolResultMessage, Usage,
 };
 

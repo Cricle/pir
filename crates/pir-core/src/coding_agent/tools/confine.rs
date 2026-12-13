@@ -100,7 +100,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 use super::util::{atomic_temp_name, cancellable_for_write};
 

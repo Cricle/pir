@@ -393,7 +393,7 @@ impl<R: Read> Read for Seen<R> {
         let read = self.inner.read(buffer)?;
         if read > 0 {
             self.last_seen
-                .store(crate::ai::util::now_ms(), Ordering::Relaxed);
+                .store(pir_ai_types::util::now_ms(), Ordering::Relaxed);
         }
         Ok(read)
     }
@@ -755,7 +755,7 @@ pub fn serve(token: &str) -> io::Result<()> {
         terminals: Arc::new(Mutex::new(HashMap::new())),
         long_requests: Arc::new(AtomicU64::new(0)),
     });
-    let last_seen = Arc::new(AtomicU64::new(crate::ai::util::now_ms()));
+    let last_seen = Arc::new(AtomicU64::new(pir_ai_types::util::now_ms()));
     {
         let output = output.clone();
         let last_seen = last_seen.clone();
@@ -765,7 +765,7 @@ pub fn serve(token: &str) -> io::Result<()> {
                 thread::sleep(PING_INTERVAL);
                 output.control(Frame::new(PING, 0, json!({})));
                 // A client that went silent (a phone that lost its network) leaves nothing running.
-                if crate::ai::util::now_ms().saturating_sub(last_seen.load(Ordering::Relaxed))
+                if pir_ai_types::util::now_ms().saturating_sub(last_seen.load(Ordering::Relaxed))
                     > SILENCE_LIMIT_MS
                 {
                     kill_all(&groups);

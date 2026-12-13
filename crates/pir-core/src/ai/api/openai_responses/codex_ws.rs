@@ -63,9 +63,9 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
-use crate::ai::types::{
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
+use pir_ai_types::{
     AbortSignal, AssistantMessage, AssistantMessageEvent, CacheRetention, Context,
     Message as AiMessage, Model, StreamOptions,
 };

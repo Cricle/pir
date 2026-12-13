@@ -55,7 +55,7 @@ use rmcp::{ClientHandler, Peer, ServiceError};
 
 use serde_json::Value as JsonValue;
 
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 use super::error::McpError;
 use super::http;

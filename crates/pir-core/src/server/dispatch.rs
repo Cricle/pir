@@ -356,7 +356,7 @@ async fn route_session_call(
                         validate_thinking_level(level, MEMBER_CREATE)?;
                     }
                     let session_id_for_create = Uuid::new_v4().to_string();
-                    let timestamp = crate::ai::util::now_ms();
+                    let timestamp = pir_ai_types::util::now_ms();
                     let snapshot = ctx
                         .state
                         .create_session(

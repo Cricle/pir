@@ -78,10 +78,7 @@ static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    pir_ai_types::util::now_ms()
 }
 
 fn now_secs() -> u64 {

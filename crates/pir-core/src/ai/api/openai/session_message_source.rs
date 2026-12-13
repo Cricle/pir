@@ -34,7 +34,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::ai::types::{
+use pir_ai_types::{
     approximate_message_json_bytes, message_has_tool_history, Message, MessageSource,
     MessageSourceSummary, SourceMessage,
 };

@@ -38,8 +38,8 @@ use regex::Regex;
 
 use super::{sigv4_sign, SigV4Request};
 use crate::ai::api::provider_env_value;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ProviderEnv;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ProviderEnv;
 
 /// Bound on the ECS credentials endpoint fetch (the SDK uses a short
 /// container-metadata budget; the endpoint is link-local).

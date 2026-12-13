@@ -10,7 +10,7 @@ use futures_util::Stream;
 
 use crate::agent::agent_loop::{AgentEvent, EventHandler};
 use crate::agent_session::{AgentSession, ClearedQueue, ContextUsage, SessionEvent, SessionStats};
-use crate::ai::types::{ContentBlock, ImageContent, Usage};
+use pir_ai_types::{ContentBlock, ImageContent, Usage};
 use crate::config::settings::{FollowUpMode, SteeringMode};
 use crate::session_manager::{FileEntry, SessionManager, StoredMessage};
 
@@ -1454,17 +1454,17 @@ impl Agent {
     }
 
     /// Full current model metadata for UI/catalog hosts.
-    pub fn model_info(&self) -> crate::ai::types::Model {
+    pub fn model_info(&self) -> pir_ai_types::Model {
         self.inner.session.current_model()
     }
 
     /// Models the current session registry can serve.
-    pub fn available_models(&self) -> Vec<crate::ai::types::Model> {
+    pub fn available_models(&self) -> Vec<pir_ai_types::Model> {
         self.inner.session.available_models()
     }
 
     /// Thinking ladder supported by the current model.
-    pub fn available_thinking_levels(&self) -> Vec<crate::ai::types::ThinkingLevel> {
+    pub fn available_thinking_levels(&self) -> Vec<pir_ai_types::ThinkingLevel> {
         self.inner.session.available_thinking_levels()
     }
 
@@ -1880,7 +1880,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn thinking_level(&self) -> crate::ai::types::ThinkingLevel {
+    pub fn thinking_level(&self) -> pir_ai_types::ThinkingLevel {
         // `session.thinking_level()` reads just the level cell; `state()`
         // would clone the whole model snapshot for one `Copy` field.
         self.inner.session.thinking_level()
@@ -1923,7 +1923,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn set_model(&self, model: crate::ai::types::Model) -> Result<(), SdkError> {
+    pub async fn set_model(&self, model: pir_ai_types::Model) -> Result<(), SdkError> {
         self.inner
             .session
             .set_model(model)
@@ -1963,8 +1963,8 @@ impl Agent {
     /// ```
     pub async fn set_thinking_level(
         &self,
-        level: crate::ai::types::ThinkingLevel,
-    ) -> Result<crate::ai::types::ThinkingLevel, SdkError> {
+        level: pir_ai_types::ThinkingLevel,
+    ) -> Result<pir_ai_types::ThinkingLevel, SdkError> {
         let effective = self.inner.session.set_thinking_level(level).await;
         // An explicit runtime switch is a pin: a later attach must not
         // replace it with the attached session's recorded level.
@@ -2024,7 +2024,7 @@ impl Agent {
     /// needs the newest messages should walk the prefix with
     /// [`Agent::transcript_cursor`] / [`Agent::older_transcript_messages`],
     /// which stream one bounded page at a time and leave the session paged.
-    pub async fn transcript(&self) -> Vec<crate::ai::types::Message> {
+    pub async fn transcript(&self) -> Vec<pir_ai_types::Message> {
         self.inner.session.transcript().await
     }
 
@@ -2073,7 +2073,7 @@ impl Agent {
         cursor: u64,
         max_bytes: usize,
         max_entries: usize,
-    ) -> Result<Option<(Vec<crate::ai::types::Message>, u64)>, SdkError> {
+    ) -> Result<Option<(Vec<pir_ai_types::Message>, u64)>, SdkError> {
         self.inner
             .session
             .older_transcript_messages(cursor, max_bytes, max_entries)
@@ -2108,7 +2108,7 @@ impl Agent {
     pub async fn next_older_page(
         &self,
         cursor: u64,
-    ) -> Result<Option<(Vec<crate::ai::types::Message>, u64)>, SdkError> {
+    ) -> Result<Option<(Vec<pir_ai_types::Message>, u64)>, SdkError> {
         self.older_transcript_messages(
             cursor,
             crate::session_manager::DEFAULT_TAIL_PAGE_BYTES,
@@ -2161,7 +2161,7 @@ impl Agent {
     /// every user, assistant, and tool-result message appended so far, in run
     /// order. Returns an empty vector for a persisted session — read
     /// [`Agent::transcript`] there.
-    pub async fn ephemeral_transcript(&self) -> Vec<crate::ai::types::Message> {
+    pub async fn ephemeral_transcript(&self) -> Vec<pir_ai_types::Message> {
         self.inner.session.ephemeral_transcript().await
     }
 
@@ -2370,7 +2370,7 @@ fn fold_entry_stats(stats: &mut SessionStats, entry: &FileEntry) {
             stats.total_messages += 1;
             match &message_entry.message {
                 StoredMessage::User(user) => {
-                    if matches!(user.role, crate::ai::types::UserRole::User) {
+                    if matches!(user.role, pir_ai_types::UserRole::User) {
                         stats.user_messages += 1;
                     }
                 }
@@ -2386,7 +2386,7 @@ fn fold_entry_stats(stats: &mut SessionStats, entry: &FileEntry) {
                         .content
                         .iter()
                         .filter(|block| {
-                            matches!(block, crate::ai::types::ContentBlock::ToolCall(_))
+                            matches!(block, pir_ai_types::ContentBlock::ToolCall(_))
                         })
                         .count();
                     add_usage(stats, &assistant.usage);

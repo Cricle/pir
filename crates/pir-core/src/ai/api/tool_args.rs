@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::ai::types::ToolCall;
+use pir_ai_types::ToolCall;
 
 /// The finalized arguments of one finished tool call plus the upstream
 /// `ToolCall.argumentsError` (always `None` on success).

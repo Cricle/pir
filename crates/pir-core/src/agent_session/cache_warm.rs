@@ -119,8 +119,8 @@ impl AgentSession {
         &self,
         registry: Arc<crate::ai::provider::ProviderRegistry>,
         provider_session: crate::ai::provider::ProviderSessionKey,
-        model: crate::ai::types::Model,
-        context: crate::ai::types::Context,
+        model: pir_ai_types::Model,
+        context: pir_ai_types::Context,
         api_key: Option<String>,
         idle_delay: Option<std::time::Duration>,
     ) {
@@ -206,12 +206,12 @@ impl AgentSession {
     pub async fn warm_context_snapshot(
         &self,
         run_system_prompt: Option<String>,
-    ) -> crate::ai::types::Context {
+    ) -> pir_ai_types::Context {
         let messages = match &self.session {
             Some(session) => session.lock().await.build_session_messages(),
             None => history_owned(self.history_snapshot()),
         };
-        crate::ai::types::Context {
+        pir_ai_types::Context {
             system_prompt: run_system_prompt,
             messages,
             tools: None,
@@ -251,29 +251,29 @@ fn cache_warming_economics(
         .input
         .saturating_add(terminal.usage.cache_read)
         .saturating_add(terminal.usage.cache_write);
-    let mut hit = crate::ai::types::Usage {
+    let mut hit = pir_ai_types::Usage {
         cache_read: prompt_tokens,
-        ..crate::ai::types::Usage::default()
+        ..pir_ai_types::Usage::default()
     };
-    let cache_hit_cost = crate::ai::types::calculate_cost(model, &mut hit).total;
+    let cache_hit_cost = pir_ai_types::calculate_cost(model, &mut hit).total;
     let mut miss = if model.cost.rates.cache_write > 0.0 {
-        crate::ai::types::Usage {
+        pir_ai_types::Usage {
             cache_write: prompt_tokens,
-            ..crate::ai::types::Usage::default()
+            ..pir_ai_types::Usage::default()
         }
     } else {
-        crate::ai::types::Usage {
+        pir_ai_types::Usage {
             input: prompt_tokens,
-            ..crate::ai::types::Usage::default()
+            ..pir_ai_types::Usage::default()
         }
     };
-    let cache_miss_cost = crate::ai::types::calculate_cost(model, &mut miss).total;
-    let mut warm = crate::ai::types::Usage {
+    let cache_miss_cost = pir_ai_types::calculate_cost(model, &mut miss).total;
+    let mut warm = pir_ai_types::Usage {
         cache_read: prompt_tokens,
         output: 1,
-        ..crate::ai::types::Usage::default()
+        ..pir_ai_types::Usage::default()
     };
-    let warm_cost = crate::ai::types::calculate_cost(model, &mut warm).total;
+    let warm_cost = pir_ai_types::calculate_cost(model, &mut warm).total;
     let miss_cost = (cache_miss_cost - cache_hit_cost).max(0.0);
     let continuation_probability = if mode == crate::config::settings::CacheWarmingMode::Idle {
         0.15

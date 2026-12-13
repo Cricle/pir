@@ -11,7 +11,7 @@
 //! the upstream model resolution order, and `construction` holds the
 //! protocol-adapter selection shared by both.
 
-use crate::ai::error::AiResult;
+use pir_ai_types::error::AiResult;
 
 pub mod catalog;
 pub mod config_value;

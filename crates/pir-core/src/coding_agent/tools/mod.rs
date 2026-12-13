@@ -108,7 +108,7 @@ pub use util::{workspace_path_parts, WorkspacePathParts};
 mod write;
 
 use crate::agent::tool_execution::ToolRegistry;
-use crate::ai::types::Tool;
+use pir_ai_types::Tool;
 
 #[cfg(feature = "tool-background")]
 use background::{BackgroundAbortTool, BackgroundStatusTool};

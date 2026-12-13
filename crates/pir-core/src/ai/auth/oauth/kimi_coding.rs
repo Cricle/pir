@@ -14,8 +14,8 @@ use super::super::device_code::{poll_device_code_flow, DevicePoll};
 use super::super::http::{positive_number, post_form, redact_oauth_body_text, required_string};
 use super::super::interaction::{AuthEvent, AuthInteraction};
 use super::{now_ms, LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{ModelAuth, ProviderHeaders};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{ModelAuth, ProviderHeaders};
 
 pub const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const DEFAULT_OAUTH_HOST: &str = "https://auth.kimi.com";

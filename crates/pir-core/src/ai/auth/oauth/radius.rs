@@ -16,8 +16,8 @@ use super::super::http::{post_form, redact_oauth_body_text};
 use super::super::interaction::{AuthEvent, AuthInteraction, AuthPrompt, SelectOption};
 use super::super::pkce::generate_pkce;
 use super::{now_ms, LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 pub const DEFAULT_RADIUS_GATEWAY: &str = "https://radius.pi.dev";
 /// Gateway base-URL override (upstream `core/radius.ts`

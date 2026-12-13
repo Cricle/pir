@@ -51,7 +51,7 @@ use std::sync::Arc;
 use crate::agent::tool_execution::ToolRegistry;
 use crate::agent_session::{AgentSession, AgentSessionConfig};
 use crate::ai::providers::resolution::DEFAULT_THINKING_LEVEL;
-use crate::ai::types::{Model, ThinkingLevel};
+use pir_ai_types::{Model, ThinkingLevel};
 use crate::coding_agent::resources::DiscoveredResources;
 use crate::compaction::CompactionConfig;
 use crate::config::settings::SettingsManager;
@@ -520,11 +520,7 @@ fn resolve_agent_dir(options: &CreateAgentSessionOptions) -> PathBuf {
 
 /// `<agent_dir>/sessions/<encoded-cwd>`, the CLI's default session root.
 fn default_session_dir(agent_dir: &Path, cwd: &Path) -> PathBuf {
-    crate::session_manager::sessions_dir_in(agent_dir).join(
-        crate::session_manager::encode_cwd_dir_name(&crate::session_manager::resolve_path_str(
-            &cwd.to_string_lossy(),
-        )),
-    )
+    pir_ai_types::paths::default_session_dir_path_in(agent_dir, &cwd.to_string_lossy())
 }
 
 /// Resolve the service half of `options`, returning the options with those

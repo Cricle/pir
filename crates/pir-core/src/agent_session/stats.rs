@@ -348,7 +348,7 @@ fn add_stored_message_to_stats(stats: &mut SessionStats, message: &StoredMessage
 /// Fold one assistant message's tool calls and usage into the totals.
 fn add_assistant_to_stats(
     stats: &mut SessionStats,
-    assistant: &crate::ai::types::AssistantMessage,
+    assistant: &pir_ai_types::AssistantMessage,
 ) {
     stats.assistant_messages += 1;
     stats.tool_calls += assistant
@@ -362,7 +362,7 @@ fn add_assistant_to_stats(
 /// Fold one tool-result message's usage into the totals.
 fn add_tool_result_to_stats(
     stats: &mut SessionStats,
-    result: &crate::ai::types::ToolResultMessage,
+    result: &pir_ai_types::ToolResultMessage,
 ) {
     stats.tool_results += 1;
     if let Some(usage) = &result.usage {
@@ -371,7 +371,7 @@ fn add_tool_result_to_stats(
 }
 
 /// Fold one usage record into the running token/cost totals.
-fn add_usage_to_stats(stats: &mut SessionStats, usage: &crate::ai::types::Usage) {
+fn add_usage_to_stats(stats: &mut SessionStats, usage: &pir_ai_types::Usage) {
     stats.tokens.input = stats.tokens.input.saturating_add(usage.input);
     stats.tokens.output = stats.tokens.output.saturating_add(usage.output);
     stats.tokens.cache_read = stats.tokens.cache_read.saturating_add(usage.cache_read);
@@ -413,7 +413,7 @@ pub fn usage_cost_breakdown(
     let mut totals: std::collections::HashMap<String, (f64, u64)> =
         std::collections::HashMap::new();
 
-    let mut add = |key: String, usage: &crate::ai::types::Usage| {
+    let mut add = |key: String, usage: &pir_ai_types::Usage| {
         if !totals.contains_key(&key) {
             order.push(key.clone());
         }

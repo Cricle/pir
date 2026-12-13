@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 // live in the core (`crate::ai::api`) and keep compiling when `provider-openai`
 // is off; `openai` re-exports them for external users.
 use crate::ai::api::thinking_budget_for_level;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// Whitelisted raw reasoning field names on assistant messages (upstream
 /// `OPENAI_COMPLETIONS_REASONING_FIELDS`); e.g. llama.cpp + gpt-oss.

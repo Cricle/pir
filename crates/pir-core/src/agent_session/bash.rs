@@ -354,7 +354,7 @@ impl AgentSession {
         let truncated = details["truncated"].as_bool().unwrap_or(false);
         let full_output_path = details["fullOutputPath"].as_str();
         let full_output_error = details["fullOutputError"].as_str();
-        let timestamp = crate::ai::util::now_ms();
+        let timestamp = pir_ai_types::util::now_ms();
         match &self.session {
             Some(session) => {
                 let mut session = session.lock().await;

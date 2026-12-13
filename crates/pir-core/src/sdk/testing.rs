@@ -34,20 +34,20 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::{Provider, ProviderRegistry};
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, ErrorReason, Message,
     StopReason, StreamOptions, TerminalReason, TextContent, ToolCall, Usage,
 };
 
 /// A minimal chat model for a keyless mock provider.
 ///
-/// Every field is explicit because [`Model`](crate::ai::types::Model) has no
+/// Every field is explicit because [`Model`](pir_ai_types::Model) has no
 /// `Default`; the two limits are non-zero so
 /// [`AgentBuilder::with_registry`](crate::sdk::AgentBuilder::with_registry)
 /// accepts it.
-pub fn model() -> crate::ai::types::Model {
+pub fn model() -> pir_ai_types::Model {
     crate::ai::providers::construction::model(crate::ai::providers::construction::ModelSpec {
         provider: "mock",
         id: "mock-model",
@@ -177,7 +177,7 @@ impl ScriptedProvider {
     /// expects.
     pub fn registry(
         replies: Vec<AssistantMessage>,
-    ) -> (Arc<ProviderRegistry>, crate::ai::types::Model) {
+    ) -> (Arc<ProviderRegistry>, pir_ai_types::Model) {
         let (registry, model, _requests) = Self::registry_recording(replies);
         (registry, model)
     }
@@ -189,7 +189,7 @@ impl ScriptedProvider {
         replies: Vec<AssistantMessage>,
     ) -> (
         Arc<ProviderRegistry>,
-        crate::ai::types::Model,
+        pir_ai_types::Model,
         Arc<Mutex<Vec<Context>>>,
     ) {
         let provider = Self::new(replies);
@@ -209,7 +209,7 @@ impl Provider for ScriptedProvider {
         "scripted mock provider"
     }
 
-    fn get_models(&self) -> Vec<crate::ai::types::Model> {
+    fn get_models(&self) -> Vec<pir_ai_types::Model> {
         vec![model()]
     }
 
@@ -221,7 +221,7 @@ impl Provider for ScriptedProvider {
 
     fn stream(
         &self,
-        _model: &crate::ai::types::Model,
+        _model: &pir_ai_types::Model,
         context: Context,
         _options: StreamOptions,
     ) -> AssistantMessageEventStream {
@@ -299,7 +299,7 @@ impl AbortableProvider {
     /// [`Agent::abort`](crate::sdk::Agent::abort).
     pub fn registry() -> (
         Arc<ProviderRegistry>,
-        crate::ai::types::Model,
+        pir_ai_types::Model,
         Arc<tokio::sync::Notify>,
     ) {
         let provider = Self::new();
@@ -325,7 +325,7 @@ impl Provider for AbortableProvider {
         "abortable mock provider"
     }
 
-    fn get_models(&self) -> Vec<crate::ai::types::Model> {
+    fn get_models(&self) -> Vec<pir_ai_types::Model> {
         vec![model()]
     }
 
@@ -335,7 +335,7 @@ impl Provider for AbortableProvider {
 
     fn stream(
         &self,
-        _model: &crate::ai::types::Model,
+        _model: &pir_ai_types::Model,
         _context: Context,
         options: StreamOptions,
     ) -> AssistantMessageEventStream {

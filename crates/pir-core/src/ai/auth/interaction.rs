@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::ai::error::AiResult;
+use pir_ai_types::error::AiResult;
 
 /// Events a login flow emits for display (upstream `AuthEvent`).
 #[derive(Debug, Clone)]
@@ -111,9 +111,9 @@ impl std::fmt::Debug for LoginOptions {
 impl LoginOptions {
     /// Resolve the device id, erroring like upstream when the app did not
     /// supply `getDeviceId` but the flow needs it.
-    pub fn device_id(&self) -> crate::ai::error::AiResult<String> {
+    pub fn device_id(&self) -> pir_ai_types::error::AiResult<String> {
         self.get_device_id.as_ref().map(|get| get()).ok_or_else(|| {
-            crate::ai::error::AiError::Authentication(
+            pir_ai_types::error::AiError::Authentication(
                 "Sign in with ChatGPT requires a device ID (UUID) for this installation"
                     .to_string(),
             )

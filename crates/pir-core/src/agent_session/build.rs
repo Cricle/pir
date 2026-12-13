@@ -465,7 +465,7 @@ impl AgentSession {
         let restore_recorded_loadout = tool_selection
             .as_ref()
             .is_none_or(|selection| selection.uses_default_tools);
-        let tool_history: Vec<crate::ai::types::Message> =
+        let tool_history: Vec<pir_ai_types::Message> =
             match (&config.session, restore_recorded_loadout) {
                 (Some(session), true) => session_recorded_system_messages(session),
                 _ => Vec::new(),
@@ -1919,7 +1919,7 @@ fn session_recorded_system_messages(session: &SessionManager) -> Vec<Message> {
                     systems.push(inner.message.clone().into());
                 }
                 crate::session_manager::StoredMessage::User(user)
-                    if user.role == crate::ai::types::UserRole::System =>
+                    if user.role == pir_ai_types::UserRole::System =>
                 {
                     systems.push(inner.message.clone().into());
                 }
@@ -1969,10 +1969,7 @@ fn phone_plugin_from_host(
 
 #[cfg(feature = "phone")]
 fn phone_now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    pir_ai_types::util::now_ms()
 }
 
 impl AgentSession {

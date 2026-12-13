@@ -12,9 +12,9 @@ use crate::config::settings::Settings;
 use super::config_value::{resolve_config_value, resolve_config_value_in, resolve_headers_in};
 use super::construction::{build_provider_from_models, model, ModelSpec};
 use super::settings;
-use crate::ai::error::AiResult;
+use pir_ai_types::error::AiResult;
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::{Model, ModelCostRates, OpenAiCompat};
+use pir_ai_types::{Model, ModelCostRates, OpenAiCompat};
 
 /// Per-million-token rates as written in a models.json `cost` object
 /// (upstream `model-config.ts` camelCase shape). All fields are optional so
@@ -991,7 +991,7 @@ fn pi_model_from_config(
         let mut merged = default_headers.clone();
         if let Some(entry_headers) = target.headers.take() {
             for (name, value) in entry_headers {
-                crate::ai::types::insert_header(&mut merged, &name, value);
+                pir_ai_types::insert_header(&mut merged, &name, value);
             }
         }
         target.headers = Some(merged);
@@ -1180,7 +1180,7 @@ fn apply_provider_headers(model: &mut Model, provider_headers: &BTreeMap<String,
     let mut merged = provider_headers.clone();
     if let Some(model_headers) = &model.headers {
         for (name, value) in model_headers {
-            crate::ai::types::insert_header(&mut merged, name, value.clone());
+            pir_ai_types::insert_header(&mut merged, name, value.clone());
         }
     }
     model.headers = Some(merged);

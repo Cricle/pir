@@ -424,7 +424,7 @@ impl AgentSession {
         &self,
         entry_id: Option<&str>,
         summary: &str,
-        usage: Option<crate::ai::types::Usage>,
+        usage: Option<pir_ai_types::Usage>,
         from_hook: bool,
     ) -> Option<crate::Result<String>> {
         let session = self.session.as_ref()?;
@@ -559,7 +559,7 @@ impl AgentSession {
         let mut extension_summary: Option<(
             String,
             Option<JsonValue>,
-            Option<crate::ai::types::Usage>,
+            Option<pir_ai_types::Usage>,
         )> = None;
         let mut label: Option<String> = None;
         if let Some(plugins) = &self.plugins {
@@ -673,7 +673,7 @@ impl AgentSession {
         // it bypasses the model call entirely.
         let mut summary_text: Option<String> = None;
         let mut summary_details: Option<JsonValue> = None;
-        let mut summary_usage: Option<crate::ai::types::Usage> = None;
+        let mut summary_usage: Option<pir_ai_types::Usage> = None;
         let mut from_extension = false;
         if let Some((text, details, usage)) = extension_summary {
             summary_text = Some(text);

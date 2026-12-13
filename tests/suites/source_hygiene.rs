@@ -91,6 +91,10 @@ fn source_roots() -> Vec<(PathBuf, &'static str)> {
             "crates/pir-ai-types/src/",
         ),
         (
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-js-runtime/src"),
+            "crates/pir-js-runtime/src/",
+        ),
+        (
             Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-session/src"),
             "crates/pir-session/src/",
         ),
@@ -253,6 +257,47 @@ fn src_tree_contains_only_expected_file_kinds() {
     assert!(
         unexpected.is_empty(),
         "src/ contains unexpected non-source files: {unexpected:?}"
+    );
+}
+
+/// Engine internals must name the shared leaf crate directly. `crate::ai::types`,
+/// `crate::ai::error`, `crate::ai::util` and `crate::ai::event_stream` are public
+/// re-exports kept only for the `pir::ai::…` facade; internal callers using them
+/// hide the real owner of `Message`/`Model`/`Context` and make the leaf split
+/// invisible. Doc comments may still name the historical paths.
+#[test]
+fn pir_core_uses_the_leaf_crate_for_shared_types() {
+    let core_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-core/src");
+    let forbidden = [
+        "crate::ai::types::",
+        "crate::ai::error::",
+        "crate::ai::util::",
+        "crate::ai::event_stream::",
+        "crate::compaction::estimate_",
+    ];
+    let mut files = Vec::new();
+    collect_files(&core_src, &mut files);
+    let mut violations: Vec<String> = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with("*") {
+                continue;
+            }
+            for marker in forbidden {
+                if line.contains(marker) {
+                    violations.push(format!("{}:{}: {}", path.display(), index + 1, marker));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "pir-core internals must use `pir_ai_types` directly (keep the historical paths only as public re-exports):\n{}",
+        violations.join("\n")
     );
 }
 

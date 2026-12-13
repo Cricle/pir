@@ -21,7 +21,7 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::Value as JsonValue;
 
-use crate::ai::types::{Model, ModelKind};
+use pir_ai_types::{Model, ModelKind};
 
 /// API id of virtual catalog entries. Requests for it fail unless routed
 /// first (upstream `VIRTUAL_MODEL_API`).
@@ -197,8 +197,8 @@ impl VirtualModelRegistration {
             input: physical
                 .map(|model| model.input.clone())
                 .unwrap_or_else(|| vec!["text".to_owned(), "image".to_owned()]),
-            cost: crate::ai::types::ModelCost {
-                rates: crate::ai::types::ModelCostRates {
+            cost: pir_ai_types::ModelCost {
+                rates: pir_ai_types::ModelCostRates {
                     input: 0.0,
                     output: 0.0,
                     cache_read: 0.0,

@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 use super::connection::{lock, Connection, EventFn, RequestOptions};
 use super::errors::{is_connection_lost, to_file_error, FileError, FileErrorCode, RemoteError};

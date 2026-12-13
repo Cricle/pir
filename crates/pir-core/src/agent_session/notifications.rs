@@ -1477,14 +1477,14 @@ impl AgentSession {
         let mut text = blocks
             .iter()
             .filter_map(|block| match block {
-                crate::ai::types::ContentBlock::Text(text) => Some(text.text.as_str()),
+                pir_ai_types::ContentBlock::Text(text) => Some(text.text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let mut images: Vec<crate::ai::types::ContentBlock> = blocks
+        let mut images: Vec<pir_ai_types::ContentBlock> = blocks
             .into_iter()
-            .filter(|block| matches!(block, crate::ai::types::ContentBlock::Image(_)))
+            .filter(|block| matches!(block, pir_ai_types::ContentBlock::Image(_)))
             .collect();
 
         // Upstream `prompt()`: an extension command executes immediately

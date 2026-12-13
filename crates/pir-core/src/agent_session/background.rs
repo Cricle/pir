@@ -667,7 +667,7 @@ struct BackgroundFinish<'a> {
     /// from the detached call once its future settled (upstream
     /// `AgentToolResult.usage`; a foreground call carries it on the
     /// tool-result message).
-    usage: Option<crate::ai::types::Usage>,
+    usage: Option<pir_ai_types::Usage>,
     /// Wall-clock duration of the detached future.
     duration_ms: Option<u64>,
 }

@@ -109,7 +109,7 @@ pub mod grammar {
 
     use std::collections::BTreeSet;
 
-    use crate::ai::types::AssistantMessage;
+    use pir_ai_types::AssistantMessage;
 
     use super::api;
     use super::config::GrammarRepairConfig;
@@ -136,7 +136,7 @@ pub mod repair {
 
     use serde_json::Value as JsonValue;
 
-    use crate::ai::types::AssistantMessage;
+    use pir_ai_types::AssistantMessage;
 
     use super::api;
     use super::config::GrammarRepairConfig;
@@ -195,13 +195,13 @@ pub use grammar::{
 /// message round-trip in ONE place — [`to_dto`] / [`from_dto`] — so a caller
 /// never has to know the crate exists.
 ///
-/// [`AssistantMessage`]: crate::ai::types::AssistantMessage
+/// [`AssistantMessage`]: pir_ai_types::AssistantMessage
 pub mod api {
     use std::collections::BTreeSet;
 
     use serde_json::Value as JsonValue;
 
-    use crate::ai::types::AssistantMessage;
+    use pir_ai_types::AssistantMessage;
 
     use super::config::GrammarRepairConfig;
     use super::grammar::GrammarRepairResult;

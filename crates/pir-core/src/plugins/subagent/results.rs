@@ -335,7 +335,7 @@ pub fn get_final_output(messages: &[Message]) -> Option<String> {
             return None;
         };
         assistant.content.iter().find_map(|block| match block {
-            crate::ai::types::ContentBlock::Text(text) => Some(text.text.clone()),
+            pir_ai_types::ContentBlock::Text(text) => Some(text.text.clone()),
             _ => None,
         })
     })
@@ -482,9 +482,9 @@ mod tests {
         let mut done = SingleResult::placeholder("a", "t");
         done.pending = false;
         done.stop_reason = Some("stop".to_owned());
-        done.messages.push(Message::Assistant(crate::ai::types::AssistantMessage {
-            content: vec![crate::ai::types::ContentBlock::Text(
-                crate::ai::types::TextContent {
+        done.messages.push(Message::Assistant(pir_ai_types::AssistantMessage {
+            content: vec![pir_ai_types::ContentBlock::Text(
+                pir_ai_types::TextContent {
                     text: "done text".to_owned(),
                     text_signature: None,
                 },

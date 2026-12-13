@@ -34,6 +34,23 @@ crate: a preset for offline runs, a one-call provider path, a text-returning
 `ask`, a concrete event stream, and offline test doubles behind
 `sdk-testkit`.
 
+### Structure cleanup
+
+- `pir-core` internals now name `pir_ai_types` directly for the shared value
+  types (`Message`, `Model`, `Context`, token estimators, `AiError`, `now_ms`,
+  the event stream) instead of routing through the engine's historical
+  `crate::ai::*` re-exports; a hygiene test keeps the old paths from creeping
+  back in. The public `pir::ai::…` surface is unchanged.
+- De-duplicated the local `now_ms` / `SystemTime` copies (jobs, checkpoints,
+  OAuth, phone presence, session build) and the SDK's hand-built default
+  session path onto the `pir-ai-types` leaf helpers.
+- Split the compaction JSON wire shapes out of the 2,051-line `impl
+  AgentSession` module into `agent_session/compact_wire.rs`; all historical
+  paths still resolve through re-exports.
+- `pir-js-runtime/src` is now covered by both source gates; its unsafe
+  inventory was generated and reviewed, and the stale allowlist rows from the
+  earlier extraction were removed.
+
 ### Builtins
 
 - **One metadata owner.** `pir_builtins::KNOWN_BUILTINS` is now the only

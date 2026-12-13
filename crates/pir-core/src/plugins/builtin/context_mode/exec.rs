@@ -31,7 +31,7 @@ use super::{
 };
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 /// Execution languages the sandbox supports. Upstream context-mode also
 /// spawns `python`, `shell` and `powershell` runtimes; this port deliberately

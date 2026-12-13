@@ -56,7 +56,7 @@ pub mod settings_defaults {
     pub const RETRY_ENABLED: bool = true;
     pub const RETRY_MAX_RETRIES: u32 = 3;
     pub const RETRY_BASE_DELAY_MS: u64 = 2_000;
-    pub const RETRY_MAX_AGENT_DELAY_MS: u64 = crate::ai::util::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+    pub const RETRY_MAX_AGENT_DELAY_MS: u64 = pir_ai_types::util::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
     pub const RETRY_PROVIDER_MAX_RETRY_DELAY_MS: u64 = 60_000;
     pub const HIDE_THINKING_BLOCK: bool = false;
     pub const COLLAPSE_CHANGELOG: bool = false;

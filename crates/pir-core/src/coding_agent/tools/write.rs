@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 use super::confine::{confinement_error, ConfinedTarget};
 use super::util::{
@@ -106,9 +106,9 @@ impl AgentTool for WriteTool {
     }
     /// Upstream `write.ts:57`: the write tool prefers strict JSON-schema
     /// constrained sampling.
-    fn constrained_sampling(&self) -> Option<crate::ai::types::ConstrainedSamplingConfig> {
-        Some(crate::ai::types::ConstrainedSamplingConfig::JsonSchema {
-            strict: crate::ai::types::StrictPreference::Prefer,
+    fn constrained_sampling(&self) -> Option<pir_ai_types::ConstrainedSamplingConfig> {
+        Some(pir_ai_types::ConstrainedSamplingConfig::JsonSchema {
+            strict: pir_ai_types::StrictPreference::Prefer,
         })
     }
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {

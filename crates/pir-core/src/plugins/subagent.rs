@@ -111,7 +111,7 @@ use crate::agent::tool_execution::{
     AgentTool, BoxFuture, ToolContext, ToolRegistry, ToolSessionEnv, ToolUpdateFn,
 };
 use crate::agent_session::{AgentSession, AgentSessionConfig, ModelCatalog};
-use crate::ai::types::{AbortSignal, Message, Model, StopReason};
+use pir_ai_types::{AbortSignal, Message, Model, StopReason};
 use crate::coding_agent::ToolSelection;
 use crate::config::settings::PerformanceSettings;
 use crate::extensions::{CommandOutcome, ExtensionHandle};

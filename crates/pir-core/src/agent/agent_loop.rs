@@ -40,10 +40,10 @@ use crate::agent::tool_execution::{
     ToolRegistry,
 };
 use crate::agent::tool_scheduler::{ToolScheduler, ToolSchedulerConfig};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::AbortSignal;
-use crate::ai::types::{
+use pir_ai_types::AbortSignal;
+use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, Model, StopReason,
     StreamOptions, TextContent, ThinkingLevel, Tool, ToolResultMessage, ToolResultRole,
     UserMessage, UserRole,
@@ -394,7 +394,7 @@ async fn apply_extension_context(deps: &LoopDeps, context: &mut Arc<Context>) {
     if replaced.iter().eq(visible.iter()) {
         return;
     }
-    let mut restored = crate::ai::types::get_current_system_message(&context.messages)
+    let mut restored = pir_ai_types::get_current_system_message(&context.messages)
         .into_iter()
         .collect::<Vec<_>>();
     restored.extend(replaced);
@@ -446,7 +446,7 @@ async fn apply_extension_context_with_system(deps: &LoopDeps, context: &mut Arc<
                 tools_added: None,
                 tools_removed: None,
                 sections: None,
-                timestamp: crate::ai::util::now_ms(),
+                timestamp: pir_ai_types::util::now_ms(),
             })
         });
     let had_leading_system = leading_system_message.is_some()
@@ -764,10 +764,10 @@ impl PromptMessage {
     /// shape).
     pub fn text(text: impl Into<String>) -> Self {
         Self {
-            message: Message::User(crate::ai::types::UserMessage {
-                role: crate::ai::types::UserRole::User,
-                content: vec![crate::ai::types::ContentBlock::Text(
-                    crate::ai::types::TextContent {
+            message: Message::User(pir_ai_types::UserMessage {
+                role: pir_ai_types::UserRole::User,
+                content: vec![pir_ai_types::ContentBlock::Text(
+                    pir_ai_types::TextContent {
                         text: text.into(),
                         text_signature: None,
                     },
@@ -775,7 +775,7 @@ impl PromptMessage {
                 tools_added: None,
                 tools_removed: None,
                 sections: None,
-                timestamp: crate::ai::util::now_ms(),
+                timestamp: pir_ai_types::util::now_ms(),
             }),
             wire: None,
             persist: None,
@@ -1298,7 +1298,7 @@ pub struct LoopOptions {
     /// and storage. See [`PreambleMessage`].
     pub preamble: Vec<PreambleMessage>,
     /// Tool names a transcript prefix (carried outside `context.messages` by a
-    /// streaming [`crate::ai::types::MessageSource`]) already declared.
+    /// streaming [`pir_ai_types::MessageSource`]) already declared.
     ///
     /// `declareToolChanges` seeds its state from the transcript's system
     /// declaration messages. A host that streams the history supplies those
@@ -1340,7 +1340,7 @@ impl Default for LoopOptions {
 /// surface once status-class retries moved to this layer).
 pub trait RetryWaitAbort: Send + Sync {
     /// Arm a fresh signal for ONE backoff wait.
-    fn arm(&self) -> crate::ai::types::AbortSignal;
+    fn arm(&self) -> pir_ai_types::AbortSignal;
 }
 
 /// Dependencies for a single agent run.
@@ -1448,7 +1448,7 @@ pub struct LoopDeps {
     /// (`StreamOptions::max_retries`): the loop re-issues the whole turn once
     /// per attempt, and never re-issues a status failure the transport
     /// already exhausted (see [`retryable_turn_error`]).
-    pub retry: Option<crate::ai::util::AgentRetryPolicy>,
+    pub retry: Option<pir_ai_types::util::AgentRetryPolicy>,
     /// Observer for the agent-level retry lifecycle (upstream
     /// `auto_retry_start` / `auto_retry_end`). The loop is the only writer: a
     /// scheduled retry reports `Start` before its backoff, and the lifecycle
@@ -1512,7 +1512,7 @@ impl Default for LoopDeps {
             tool_result_max_bytes: 0,
             soft_turn_budget: 0,
             max_total_tokens: 0,
-            retry: Some(crate::ai::util::AgentRetryPolicy {
+            retry: Some(pir_ai_types::util::AgentRetryPolicy {
                 max_retries: crate::config::defaults::settings_defaults::RETRY_MAX_RETRIES,
                 base_delay_ms: crate::config::defaults::settings_defaults::RETRY_BASE_DELAY_MS,
                 max_agent_delay_ms:
@@ -1767,7 +1767,7 @@ async fn run_with_options_in_span_inner(
             serde_json::json!({
                 "type": "turn_start",
                 "turnIndex": 0,
-                "timestamp": crate::ai::util::now_ms(),
+                "timestamp": pir_ai_types::util::now_ms(),
             }),
         )
         .await;
@@ -1872,7 +1872,7 @@ async fn run_with_options_in_span_inner(
     // The structural verdict of the LAST finalized attempt: kept beside the
     // retry counter so the run's `will_retry` is computed from the same loop
     // state that decided (or refused) a re-issue.
-    let mut last_turn_retry_class: Option<crate::ai::error::TurnRetryClass> = None;
+    let mut last_turn_retry_class: Option<pir_ai_types::error::TurnRetryClass> = None;
     // Queue-poll discipline (upstream agent-loop.ts:176,201,295): the
     // steering queue is polled at most once per model request. A delivery
     // made after a completed turn is carried into the next request instead of
@@ -2021,7 +2021,7 @@ async fn run_with_options_in_span_inner(
                 tools_added: None,
                 tools_removed: None,
                 sections: None,
-                timestamp: crate::ai::util::now_ms(),
+                timestamp: pir_ai_types::util::now_ms(),
             });
             // Transient by design: this is a runtime hint for the remaining
             // requests of THIS run, not a user message. Never append it to
@@ -2150,7 +2150,7 @@ async fn run_with_options_in_span_inner(
                 serde_json::json!({
                     "type": "turn_start",
                     "turnIndex": turn_index,
-                    "timestamp": crate::ai::util::now_ms(),
+                    "timestamp": pir_ai_types::util::now_ms(),
                 }),
             )
             .await;
@@ -2345,7 +2345,7 @@ async fn run_with_options_in_span_inner(
             // BEFORE any event, replacement, history, or persistence: the
             // carrier is an internal diagnostic and the message that leaves
             // this point is byte-identical to what the provider emitted.
-            let turn_retry_class = crate::ai::error::take_turn_retry_class(&mut message);
+            let turn_retry_class = pir_ai_types::error::take_turn_retry_class(&mut message);
             last_turn_retry_class = turn_retry_class;
             // Single post-finalization `StreamEnd` (the stream's own tail event
             // carries the pre-finalization message; only this one is emitted).
@@ -2432,7 +2432,7 @@ async fn run_with_options_in_span_inner(
                         ) =>
                 {
                     retry_attempt += 1;
-                    Some(crate::ai::util::retry_delay_ms(
+                    Some(pir_ai_types::util::retry_delay_ms(
                         policy.base_delay_ms,
                         u64::from(retry_attempt),
                         Some(policy.max_agent_delay_ms),
@@ -3238,7 +3238,7 @@ async fn run_with_options_in_span_inner(
                         tools_added: None,
                         tools_removed: None,
                         sections: None,
-                        timestamp: crate::ai::util::now_ms(),
+                        timestamp: pir_ai_types::util::now_ms(),
                     });
                     Arc::make_mut(&mut context).messages.push(nudge.clone());
                     Arc::make_mut(&mut new_messages).push(nudge.clone());
@@ -3263,7 +3263,7 @@ async fn run_with_options_in_span_inner(
                         model: message.model.clone(),
                         stop_reason: StopReason::Error,
                         error_message: Some(error),
-                        timestamp: crate::ai::util::now_ms(),
+                        timestamp: pir_ai_types::util::now_ms(),
                         ..AssistantMessage::default()
                     };
                     emit_lazy_if_message_lifecycle(&options.events, options.event_interest, || {
@@ -4128,7 +4128,7 @@ fn turn_cap_error(max_turns: usize, last: &AssistantMessage) -> AssistantMessage
              finished. Raise the limit with PIR_MAX_TURNS (print/RPC/server) or \
              AgentBuilder::max_turns (SDK) and re-run, or give the model a narrower task."
         )),
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
         ..AssistantMessage::default()
     }
 }
@@ -4147,7 +4147,7 @@ fn token_budget_error(max_total_tokens: u64, last: &AssistantMessage) -> Assista
              the run is incomplete. Raise performance.maxTotalTokens or give the model a \
              narrower task."
         )),
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
         ..AssistantMessage::default()
     }
 }
@@ -4158,7 +4158,7 @@ fn token_budget_error(max_total_tokens: u64, last: &AssistantMessage) -> Assista
 /// - Only a [`StopReason::Error`] qualifies; an abort is terminal.
 /// - The retry decision is STRUCTURAL, never textual: the provider/transport
 ///   finalizer classifies the failure while it is still a typed `AiError` and
-///   carries [`TurnRetryClass`](crate::ai::error::TurnRetryClass) on the
+///   carries [`TurnRetryClass`](pir_ai_types::error::TurnRetryClass) on the
 ///   terminal message. Adapter prefixes ("OpenAI API error: …") and the
 ///   flattened text of `AiError::RetryExhausted` cannot hide the verdict.
 ///   Only [`TurnRetryClass::RetryableTurn`] may be re-issued; a
@@ -4176,9 +4176,9 @@ fn token_budget_error(max_total_tokens: u64, last: &AssistantMessage) -> Assista
 fn retryable_turn_error(
     message: &AssistantMessage,
     model: Option<&Model>,
-    retry_class: Option<crate::ai::error::TurnRetryClass>,
+    retry_class: Option<pir_ai_types::error::TurnRetryClass>,
 ) -> bool {
-    use crate::ai::error::TurnRetryClass;
+    use pir_ai_types::error::TurnRetryClass;
 
     if message.stop_reason != StopReason::Error {
         return false;
@@ -4186,10 +4186,10 @@ fn retryable_turn_error(
     if retry_class != Some(TurnRetryClass::RetryableTurn) {
         return false;
     }
-    if crate::ai::util::is_context_overflow(message, model.map(|model| model.context_window)) {
+    if pir_ai_types::util::is_context_overflow(message, model.map(|model| model.context_window)) {
         return false;
     }
-    crate::ai::util::is_retryable_assistant_error(message)
+    pir_ai_types::util::is_retryable_assistant_error(message)
 }
 
 /// Digest of one single-call turn: tool name + canonical arguments + the
@@ -4915,17 +4915,17 @@ struct RoleOnlyMessageWire {
 /// (tests/) compares it against the reference message on every stream shape.
 #[derive(serde::Serialize)]
 struct NativePartialMessageWire<'a> {
-    role: &'a crate::ai::types::AssistantRole,
-    api: &'a crate::ai::types::ApiId,
-    provider: &'a crate::ai::types::ProviderId,
+    role: &'a pir_ai_types::AssistantRole,
+    api: &'a pir_ai_types::ApiId,
+    provider: &'a pir_ai_types::ProviderId,
     model: &'a str,
     #[serde(rename = "responseModel", skip_serializing_if = "Option::is_none")]
     response_model: Option<&'a str>,
     #[serde(rename = "responseId", skip_serializing_if = "Option::is_none")]
     response_id: Option<&'a str>,
-    usage: &'a crate::ai::types::Usage,
+    usage: &'a pir_ai_types::Usage,
     #[serde(rename = "stopReason")]
-    stop_reason: crate::ai::types::StopReason,
+    stop_reason: pir_ai_types::StopReason,
     #[serde(rename = "errorMessage", skip_serializing_if = "Option::is_none")]
     error_message: Option<&'a str>,
     #[serde(rename = "rawStopReason", skip_serializing_if = "Option::is_none")]
@@ -5042,7 +5042,7 @@ async fn consume_stream(
         // carry no carrier; Done messages never carry one.
         let mut event = event;
         if let AssistantMessageEvent::Error { error: message, .. } = &mut event {
-            let _ = crate::ai::error::take_turn_retry_class(message);
+            let _ = pir_ai_types::error::take_turn_retry_class(message);
         }
         // `message_update` (upstream: token-by-token assistant streaming).
         // The event is queued after the loop's own consumers got it, and
@@ -5094,7 +5094,7 @@ async fn consume_stream(
         // carrier-free view (the caller still takes the verdict from the
         // returned `final_message`).
         let mut started = final_message.clone();
-        let _ = crate::ai::error::take_turn_retry_class(&mut started);
+        let _ = pir_ai_types::error::take_turn_retry_class(&mut started);
         if event_interest.message_lifecycle {
             emit(
                 handler,
@@ -5239,10 +5239,10 @@ fn declare_tool_changes(
     // the common unchanged-turn path allocates no per-name copies.
     let current: std::collections::BTreeSet<&str> =
         definitions.iter().map(|tool| tool.name.as_str()).collect();
-    let removed: Vec<crate::ai::types::ToolReference> = last_declared
+    let removed: Vec<pir_ai_types::ToolReference> = last_declared
         .iter()
         .filter(|name| !current.contains(name.as_str()))
-        .map(|name| crate::ai::types::ToolReference { name: name.clone() })
+        .map(|name| pir_ai_types::ToolReference { name: name.clone() })
         .collect();
     if added.is_empty() && removed.is_empty() {
         return None;
@@ -5258,7 +5258,7 @@ fn declare_tool_changes(
             Some(removed)
         },
         sections: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     }))
 }
 
@@ -5337,8 +5337,8 @@ pub fn registry_stream_unchecked(
 fn to_tool_result_message(
     finalized: crate::agent::tool_batch::FinalizedToolCall,
     assistant: &AssistantMessage,
-    nested_calls: Option<crate::ai::types::NestedToolCalls>,
-    usage: Option<crate::ai::types::Usage>,
+    nested_calls: Option<pir_ai_types::NestedToolCalls>,
+    usage: Option<pir_ai_types::Usage>,
     max_text_bytes: usize,
 ) -> ToolResultMessage {
     // Consume the finalized call: the tool result's text, details, structured
@@ -5369,7 +5369,7 @@ fn to_tool_result_message(
     // Image blocks (upstream tool results carry `{type: "image"}` blocks; the
     // adapter transform downgrades them for non-vision models).
     content_blocks.extend(images.into_iter().map(|image| {
-        ContentBlock::Image(crate::ai::types::ImageContent {
+        ContentBlock::Image(pir_ai_types::ImageContent {
             data: image.data,
             mime_type: image.mime_type,
         })

@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use super::oauth_page::{oauth_error_html, oauth_success_html};
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 
 /// How long a single browser connection may take to deliver its request.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);

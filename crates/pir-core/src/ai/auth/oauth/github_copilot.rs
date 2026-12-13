@@ -15,8 +15,8 @@ use super::super::device_code::{poll_device_code_flow, DevicePoll};
 use super::super::http::{get_json, post_form, redact_oauth_body_text};
 use super::super::interaction::{AuthEvent, AuthInteraction, AuthPrompt};
 use super::{LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 /// Upstream decodes this from base64 (`Iv1.b507a08c87ecfe98`).
 pub const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";

@@ -156,7 +156,7 @@ fn not_a_system_one_shape() -> String {
 // `detectCompat`)
 // ---------------------------------------------------------------------------
 
-use crate::ai::types::ImageContent;
+use pir_ai_types::ImageContent;
 
 /// TypeSafe's opt-in header for its experimental image input.
 const IMAGE_OPT_IN_HEADER: &str = "TypeSafe-Danger-Zone-Images";
@@ -385,7 +385,7 @@ pub(super) async fn classify_system_one(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> ClassifierResult {
     let mut result = empty_result(model);
     // Image-input conversion (upstream `classifySystemOne`): a context with

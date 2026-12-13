@@ -26,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{
     ClassifierModel, ImageModel, InputModality, Model, ModelCost, ModelCostRates, ModelCostTier,
     ModelKind, OpenAiCompat, OutputModality,
 };
@@ -87,7 +87,7 @@ fn with_static_headers(
         (None, Some(model_headers)) => Some(model_headers),
         (Some(mut static_headers), Some(model_headers)) => {
             for (name, value) in model_headers {
-                crate::ai::types::insert_header(&mut static_headers, &name, value);
+                pir_ai_types::insert_header(&mut static_headers, &name, value);
             }
             Some(static_headers)
         }
@@ -250,7 +250,7 @@ impl CatalogModel {
         }
         let input = input_modalities(&self.input);
         let cost = self.cost.unwrap_or_default();
-        let api = serde_json::from_value::<crate::ai::types::ImageApi>(serde_json::Value::String(
+        let api = serde_json::from_value::<pir_ai_types::ImageApi>(serde_json::Value::String(
             self.api.clone(),
         ))
         .map_err(|_| {
@@ -309,7 +309,7 @@ impl CatalogModel {
         }
         let input = input_modalities(&self.input);
         let cost = self.cost.unwrap_or_default();
-        let api = serde_json::from_value::<crate::ai::types::ClassifierApi>(
+        let api = serde_json::from_value::<pir_ai_types::ClassifierApi>(
             serde_json::Value::String(self.api.clone()),
         )
         .map_err(|_| {

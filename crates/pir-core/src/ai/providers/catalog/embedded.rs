@@ -11,7 +11,7 @@
 /// same way they already do for an unknown file name — `CATALOG_FILES` is
 /// empty in that build, so nothing reaches this function.
 #[cfg(feature = "catalog")]
-pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> {
+pub fn embedded_catalog(file: &str) -> pir_ai_types::error::AiResult<&'static str> {
     match file {
         "amazon-bedrock.json" => Ok(include_str!("amazon-bedrock.json")),
         "anthropic.json" => Ok(include_str!("anthropic.json")),
@@ -56,7 +56,7 @@ pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> 
         "xiaomi-token-plan-sgp.json" => Ok(include_str!("xiaomi-token-plan-sgp.json")),
         "zai.json" => Ok(include_str!("zai.json")),
         "zai-coding-cn.json" => Ok(include_str!("zai-coding-cn.json")),
-        other => Err(crate::ai::error::AiError::Authentication(format!(
+        other => Err(pir_ai_types::error::AiError::Authentication(format!(
             "unknown catalog resource: {other}"
         ))),
     }
@@ -64,8 +64,8 @@ pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> 
 
 /// Feature-off twin: no resource is compiled in, so every name is unknown.
 #[cfg(not(feature = "catalog"))]
-pub fn embedded_catalog(file: &str) -> crate::ai::error::AiResult<&'static str> {
-    Err(crate::ai::error::AiError::Authentication(format!(
+pub fn embedded_catalog(file: &str) -> pir_ai_types::error::AiResult<&'static str> {
+    Err(pir_ai_types::error::AiError::Authentication(format!(
         "no embedded provider catalog in this build (feature `catalog` is off): {file}"
     )))
 }

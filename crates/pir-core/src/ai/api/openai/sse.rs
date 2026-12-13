@@ -8,8 +8,8 @@ use serde_json::Value;
 use super::reasoning::{append_openai_reasoning_detail, parse_openai_reasoning_detail};
 use crate::ai::api::partial_mirror::{apply_json_changes, JsonChange, StreamingJsonMirror};
 use crate::ai::api::tool_args::FinalToolArguments;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::*;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::*;
 
 /// Maximum bytes retained for one not-yet-terminated SSE line (1 MiB, matching
 /// the MCP protocol-frame cap); the shared `sse_feed_lines` framing enforces it
@@ -113,7 +113,7 @@ pub struct OpenAiSseParser {
     close_delimited_eof: bool,
     /// Upstream `options.onProviderStreamEvent`: each parsed provider chunk
     /// before pir normalization.
-    stream_event_hook: Option<crate::ai::types::StreamHook>,
+    stream_event_hook: Option<pir_ai_types::StreamHook>,
     /// How many times a mutation had to copy the accumulator because a
     /// snapshot (or a `Weak`) was outstanding. One per block start is the
     /// healthy shape; one per delta means a consumer is holding the partial.
@@ -153,7 +153,7 @@ impl OpenAiSseParser {
             message: Arc::new(base_message(model)),
             model_provider: model.provider.clone(),
             model_cost: model.cost.clone(),
-            openrouter: crate::ai::util::is_openrouter_model(model),
+            openrouter: pir_ai_types::util::is_openrouter_model(model),
             openrouter_native_finish_reason: None,
             text_started: false,
             thinking_started: false,
@@ -178,7 +178,7 @@ impl OpenAiSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider chunk before pir normalization).
-    pub fn with_stream_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_stream_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.stream_event_hook = hook;
         self
     }
@@ -1070,9 +1070,9 @@ fn parse_chunk_usage(value: &Value, model_cost: &ModelCost, openrouter: bool) ->
             .saturating_add(cache_write),
         ..Usage::default()
     };
-    crate::ai::types::calculate_cost_with(model_cost, &mut usage);
+    pir_ai_types::calculate_cost_with(model_cost, &mut usage);
     if openrouter {
-        crate::ai::util::apply_openrouter_reported_cost(&mut usage, value);
+        pir_ai_types::util::apply_openrouter_reported_cost(&mut usage, value);
     }
     usage
 }

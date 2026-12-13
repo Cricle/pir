@@ -35,7 +35,7 @@ const DEFAULT_INPUT_SOURCE: &str = "interactive";
 /// consumers as that module: `print`, `tool-read`, and the queue's
 /// `image-resize` normalization.
 #[cfg(any(feature = "print", feature = "tool-read", feature = "image-resize"))]
-impl crate::coding_agent::tools::image::ImageResizeLimitsSource for crate::ai::types::Model {
+impl crate::coding_agent::tools::image::ImageResizeLimitsSource for pir_ai_types::Model {
     fn image_resize_input_limits(&self) -> Option<&serde_json::Value> {
         self.compat
             .as_ref()
@@ -76,7 +76,7 @@ fn images_to_content_blocks(images: &JsonValue) -> Vec<ContentBlock> {
                 .get("mimeType")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("image/png");
-            Some(ContentBlock::Image(crate::ai::types::ImageContent {
+            Some(ContentBlock::Image(pir_ai_types::ImageContent {
                 data: data.to_owned(),
                 mime_type: mime_type.to_owned(),
             }))

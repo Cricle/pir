@@ -138,7 +138,7 @@ use crate::agent::tool_execution::{
     AgentTool, BoxFuture, ToolContext, ToolExposure, ToolLoadout, ToolLoadoutChanges,
     ToolNamespace, ToolReach,
 };
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 // Post-timeout / post-interrupt recovery: the shared
 // `extensions::runtime::recover_interrupted` helper (clear the pending
 // uncatchable interrupt exception and drain the pending-job queue), the same
