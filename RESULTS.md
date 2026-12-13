@@ -1326,3 +1326,7 @@ The remaining grep duplicate-row candidate was reproduced hermetically with `sea
 ## PIR-BIN-159/160 (2026-12-13)
 
 Codex prompt cache: `off` now rides a configuration_update with effort none while request effort stays medium; WebSocket continuation ignores `max_output_tokens`. AI harness 770/770. Subagent focused view header now refreshes on live metadata (TUI harness 912/912). TUI perf candidates requiring larger refactors were recorded in the PIR-BIN-160 ledger, not changed.
+
+## PIR-BIN-161 — TUI hot paths (2026-12-13)
+
+Threaded session picker: bottom-up subtree-activity pass replaces a per-comparison recursive walk (3001-row caterpillar: ~4.5M old node visits -> 3000 comparator lookups); harness 4 852/852. Alt-screen search: row-indexed match segments replace a per-row scan of all matches (~300k -> O(matches+rows) per frame); harness 5 913/913. Commits `0537eb9`, `fb5c595`.
