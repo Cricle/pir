@@ -1302,9 +1302,9 @@ pub fn build_responses_params(
         // level: upstream pins request effort to `"medium"` in that case so
         // switching back to off does not change the cached prefix. Filtering
         // it here would fall through to the direct `"none"` request effort.
-        let requested = options
-            .reasoning
-            .filter(|level| !matches!(level, ThinkingLevel::Off) || configuration_update_effort.is_some());
+        let requested = options.reasoning.filter(|level| {
+            !matches!(level, ThinkingLevel::Off) || configuration_update_effort.is_some()
+        });
         if let Some(level) = requested {
             // With configuration_update items the request effort stays fixed
             // so the cached prefix does not change; the level rides in the
