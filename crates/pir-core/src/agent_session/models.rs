@@ -44,6 +44,10 @@ impl AgentSession {
                 let _ = session.append_model_change(&model.provider, &model.id);
             }
         }
+        // PIR-BIN-175: the per-model compaction override follows the live
+        // selection (upstream `getCompactionSettings(this.model)`). No-op when
+        // no host settings snapshot was installed or compaction is disabled.
+                self.refresh_compaction_config_for_model(&model);
         // Upstream `_emitModelSelect` returns early when the previous and next
         // models are equal (`modelsAreEqual`): no event for a no-op switch.
         if previous.provider == model.provider && previous.id == model.id {

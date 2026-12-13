@@ -3623,6 +3623,9 @@ fn default_session_factory(
         tool_selection,
         phone_child: None,
     });
+    // PIR-BIN-175: keep the host settings so a live model switch re-resolves
+    // the per-model compaction override.
+    agent_session.set_compaction_settings(environment.settings.clone());
     if !selection.scoped_models.is_empty() {
         agent_session.set_scoped_models(selection.scoped_models);
     }

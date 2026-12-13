@@ -796,6 +796,10 @@ impl AgentSession {
                 }
                 compaction
             }))),
+            // PIR-BIN-175: no host settings snapshot by default; hosts that
+            // resolve compaction from settings call set_compaction_settings to
+            // enable live per-model override re-resolution on set_model.
+            compaction_settings_source: std::sync::RwLock::new(None),
             max_turns: config.max_turns,
             performance,
             cwd,

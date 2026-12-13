@@ -734,6 +734,10 @@ pub struct AgentSession {
     /// `set_auto_compaction` can flip it at any time (upstream
     /// `setAutoCompactionEnabled`).
     compaction: Arc<RwLock<Option<CompactionConfig>>>,
+    /// Host settings snapshot used to re-resolve the per-model compaction
+    /// override when the selected model changes (PIR-BIN-175). `None` means the
+    /// host never supplied one, so the construction-time config stays frozen.
+    compaction_settings_source: std::sync::RwLock<Option<crate::config::settings::Settings>>,
     max_turns: usize,
     performance: PerformanceSettings,
     cwd: PathBuf,

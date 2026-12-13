@@ -9386,6 +9386,7 @@ struct AgentViewComponent {
 /// part of the fingerprint: a running child changes that header every second
 /// without necessarily adding a transcript row.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn subagent_view_unchanged(
     run: Option<u64>,
     message_count: usize,
@@ -26089,6 +26090,10 @@ fn build_agent_session(
         true,
         true,
     );
+    // PIR-BIN-175: keep the host settings so a live /model switch re-resolves
+    // the per-model compaction override.
+    agent_session
+        .set_compaction_settings(configured.settings.clone());
     if let Some(scoped_models) = scoped_models {
         agent_session.set_scoped_models(scoped_models);
     }

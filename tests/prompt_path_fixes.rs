@@ -40,6 +40,10 @@ use pir::ai::types::{
 };
 use pir::ai::util::is_context_overflow;
 use pir::ai::virtual_::{PhysicalModelRef, VirtualModelRegistration};
+use pir::compaction::CompactionConfig;
+use pir::config::settings::{
+    CompactionModelOverride, CompactionSettings, Settings as PiSettings,
+};
 use pir::session_manager::SessionManager;
 
 /// The command-action queue is process-global: only one test may hold a
@@ -485,4 +489,75 @@ fn prompt_inputs_resolve_files_and_keep_literals() {
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// PIR-BIN-175: switching models must re-resolve the per-model compaction
+/// override from the host settings, so the newly selected model's
+/// `reserveTokens`/`keepRecentTokens` take effect (upstream
+/// `getCompactionSettings(this.model)` at check time).
+#[tokio::test]
+async fn set_model_refreshes_per_model_compaction_override() {
+    let dir = TempDir::new("compaction-model-override");
+    let mut settings = PiSettings::default();
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "p/a".to_string(),
+        CompactionModelOverride {
+            reserve_tokens: Some(111),
+            keep_recent_tokens: Some(222),
+        },
+    );
+    overrides.insert(
+        "p/b".to_string(),
+        CompactionModelOverride {
+            reserve_tokens: Some(333),
+            keep_recent_tokens: Some(444),
+        },
+    );
+    settings.compaction = Some(CompactionSettings {
+        enabled: Some(true),
+        model_overrides: Some(overrides),
+        ..Default::default()
+    });
+
+    let mut model_a = fake_model();
+    model_a.provider = "p".into();
+    model_a.id = "a".into();
+    let storage = SessionManager::in_memory(&dir.0.to_string_lossy(), None).unwrap();
+    let session = AgentSession::new(AgentSessionConfig {
+        performance: Default::default(),
+        provider_registry: Arc::new(ProviderRegistry::default()),
+        model: model_a.clone(),
+        api_key: None,
+        thinking: ThinkingLevel::Off,
+        tools: ToolRegistry::new(),
+        session: Some(storage),
+        compaction: Some(CompactionConfig {
+            enabled: true,
+            reserve_tokens: 111,
+            keep_recent_tokens: 222,
+        }),
+        max_turns: 4,
+        system_prompt: None,
+        cwd: Some(dir.0.clone()),
+        event_stream: None,
+        extensions: None,
+        tool_selection: None,
+        phone_child: None,
+    });
+    session.set_compaction_settings(settings);
+
+    let config_a = session.compaction_config().expect("compaction enabled on A");
+    assert_eq!(config_a.reserve_tokens, 111);
+    assert_eq!(config_a.keep_recent_tokens, 222);
+
+    let mut model_b = model_a.clone();
+    model_b.id = "b".into();
+    session.set_model(model_b).await.expect("set model B");
+    let config_b = session.compaction_config().expect("compaction enabled on B");
+    assert_eq!(
+        config_b.reserve_tokens, 333,
+        "B's override must apply after the model switch: {config_b:?}"
+    );
+    assert_eq!(config_b.keep_recent_tokens, 444);
 }

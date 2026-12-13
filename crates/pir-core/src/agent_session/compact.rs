@@ -22,6 +22,49 @@ impl AgentSession {
         self.compaction_config().is_some()
     }
 
+    /// Install the host settings snapshot used to re-resolve the per-model
+    /// compaction override whenever the selected model changes (PIR-BIN-175,
+    /// upstream `getCompactionSettings(this.model)` at check time). Hosts that
+    /// resolve compaction from settings call this right after construction;
+    /// without it the construction-time config stays frozen.
+    pub fn set_compaction_settings(&self, settings: crate::config::settings::Settings) {
+        *self
+            .compaction_settings_source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(settings);
+    }
+
+    /// Re-resolve the live compaction config for `model` from the installed
+    /// host settings snapshot, preserving the current enabled/disabled state
+    /// and the performance clamp. No-op when no snapshot was installed.
+    pub(super) fn refresh_compaction_config_for_model(&self, model: &crate::ai::types::Model) {
+        let settings_guard = self
+            .compaction_settings_source
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(settings) = settings_guard.as_ref() else {
+            return;
+        };
+        let mut live = self
+            .compaction
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A live `set_auto_compaction_enabled(false)` (or a host that resolved
+        // compaction to None) must stay disabled across a model switch.
+        if live.is_none() {
+            return;
+        }
+        let threshold_model = super::threshold_model_for(self.provider_registry(), model);
+        let mut resolved = super::settings_compaction_config(settings, &threshold_model);
+        if let Some(config) = resolved.as_mut() {
+            if self.performance.profile() == PerformanceProfile::Efficient {
+                config.reserve_tokens = config.reserve_tokens.min(8_192);
+                config.keep_recent_tokens = config.keep_recent_tokens.min(12_000);
+            }
+        }
+        *live = resolved;
+    }
+
     /// Enable or disable automatic compaction (upstream
     /// `setAutoCompactionEnabled`). Enabling keeps the configured thresholds;
     /// disabling removes the run's compaction hook.
@@ -622,8 +665,10 @@ impl AgentSession {
         Ok((result, estimated_tokens_after))
     }
     /// The live automatic-compaction config (cloned), or `None` when the
-    /// session has compaction disabled entirely.
-    pub(super) fn compaction_config(&self) -> Option<CompactionConfig> {
+    /// session has compaction disabled entirely. Public for hosts/tests that
+    /// need to observe the config resolved for the currently selected model
+    /// (PIR-BIN-175: per-model overrides follow a live `/model` switch).
+    pub fn compaction_config(&self) -> Option<CompactionConfig> {
         self.compaction
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
