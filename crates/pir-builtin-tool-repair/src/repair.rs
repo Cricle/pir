@@ -1267,15 +1267,19 @@ pub fn sanitize_schema_anchors(schema: &JsonValue) -> JsonValue {
 /// sanitize JSON-schema `pattern` anchors in a serialized provider request
 /// body, gated on [`has_anchor_bleed_bug`] (the `anchorBleedModels` set).
 ///
-/// Two payload locations, exactly the TS handler's:
-/// - `tools[].function.parameters` — the OpenAI-family tool shape pir's
-///   `convert_tool` emits (`src/ai/api/openai/mod.rs:500-535`). A non-array
-///   `tools` or a tool without `function.parameters` is skipped;
-/// - `response_format.json_schema.schema` — no pir adapter emits it today; the
-///   path is ported for upstream parity and no-ops when absent.
+/// Provider tool-schema locations sanitized (all real shapes for gated models):
+/// - `tools[].function.parameters` — the OpenAI-family shape pir's
+///   `convert_tool` emits (`src/ai/api/openai/mod.rs:500-535`);
+/// - `tools[].input_schema` — Anthropic Messages (`ai/api/anthropic.rs:1503`),
+///   used in pir by the gated MiniMax models (`api: "anthropic-messages"`);
+/// - `tools[].functionDeclarations[].parameters` — Gemini
+///   (`ai/api/google/shared.rs:662`);
+/// - `response_format.json_schema.schema` — upstream parity (no pir adapter
+///   emits it today).
 ///
-/// Returns whether `payload` changed. A non-gated (or not yet pushed) model and
-/// a payload with neither location are no-ops, so `false` is the common case
+/// A non-array `tools`, a tool without any of the schema slots, and absent
+/// response format are no-ops. Returns whether `payload` changed; a non-gated
+/// (or not yet pushed) model is also a no-op, so `false` is the common case
 /// and the host falls back to the original body.
 pub fn sanitize_request_payload(payload: &mut JsonValue, model: Option<&str>) -> bool {
     if !has_anchor_bleed_bug(model) {
@@ -1284,11 +1288,27 @@ pub fn sanitize_request_payload(payload: &mut JsonValue, model: Option<&str>) ->
     let mut changed = false;
     if let Some(tools) = payload.get_mut("tools").and_then(JsonValue::as_array_mut) {
         for tool in tools {
+            // OpenAI-family tools[].function.parameters
             if let Some(parameters) = tool
                 .get_mut("function")
                 .and_then(|function| function.get_mut("parameters"))
             {
                 changed |= sanitize_schema_anchors_in_place(parameters);
+            }
+            // Anthropic tools[].input_schema (MiniMax uses this API).
+            if let Some(input_schema) = tool.get_mut("input_schema") {
+                changed |= sanitize_schema_anchors_in_place(input_schema);
+            }
+            // Gemini tools[].functionDeclarations[].parameters.
+            if let Some(declarations) = tool
+                .get_mut("functionDeclarations")
+                .and_then(JsonValue::as_array_mut)
+            {
+                for declaration in declarations {
+                    if let Some(parameters) = declaration.get_mut("parameters") {
+                        changed |= sanitize_schema_anchors_in_place(parameters);
+                    }
+                }
             }
         }
     }
