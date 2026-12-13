@@ -26,6 +26,8 @@ use pir_core::session_manager::{
 };
 
 // `crate` re-exports used below.
+use crate::dialogs::DialogKey;
+use crate::editor::Editor;
 use crate::truncate_to_width;
 
 /// Sort modes (upstream `SortMode`): threaded (parent-session tree, newest
@@ -527,6 +529,79 @@ pub fn pick_session_with_all_checked_protected(
     Ok(result)
 }
 
+/// Inline rename editor state for both the full-screen picker and the
+/// `/sessions` overlay (upstream `SessionSelectorComponent.mode == "rename"`).
+/// Wraps the dialogs' [`Editor`] so Home/End/arrow/word editing matches the
+/// shared line editor instead of the old append/pop-only buffer.
+pub struct RenameState {
+    path: PathBuf,
+    editor: Editor,
+}
+
+/// Key handling outcome for [`apply_rename_key`](RenameState::apply_rename_key).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameKeyOutcome {
+    None,
+    Submit(String),
+    Cancel,
+}
+
+impl RenameState {
+    /// Begin renaming `path`, prefilled with `initial` (cursor at end). A
+    /// rename is a single line: any newline in the prefill is dropped.
+    pub fn new(path: PathBuf, initial: &str) -> Self {
+        let editor = Editor::new();
+        let single_line = initial.split('\n').next().unwrap_or("").to_owned();
+        editor.set_text(&single_line);
+        Self { path, editor }
+    }
+
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    /// The current buffer text (possibly multi-line after a paste). Callers
+    /// sanitize to a single line before persisting.
+    pub fn text(&self) -> String {
+        self.editor.get_text()
+    }
+
+    #[doc(hidden)]
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
+    /// Apply one dialog key. `Esc` cancels, `Enter` submits the trimmed value,
+    /// everything else is routed through the shared `Editor` keymap (the same
+    /// mapping the dialogs use).
+    #[doc(hidden)]
+    pub fn apply_rename_key(&mut self, key: DialogKey) -> RenameKeyOutcome {
+        match key {
+            DialogKey::Esc => return RenameKeyOutcome::Cancel,
+            DialogKey::Enter => return RenameKeyOutcome::Submit(self.editor.get_text()),
+            DialogKey::Left => self.editor.move_cursor_left(),
+            DialogKey::Right => self.editor.move_cursor_right(),
+            DialogKey::Backspace => self.editor.backspace(),
+            DialogKey::Char(c) => self.editor.insert_text(&c.to_string()),
+            DialogKey::Home => self.editor.move_cursor_home(),
+            DialogKey::End => self.editor.move_cursor_end(),
+            DialogKey::Delete => self.editor.delete_char_forward(),
+            DialogKey::WordLeft => self.editor.move_word_left(),
+            DialogKey::WordRight => self.editor.move_word_right(),
+            DialogKey::DeleteWordBackward => self.editor.delete_word_backward(),
+            DialogKey::DeleteWordForward => self.editor.delete_word_forward(),
+            DialogKey::DeleteToLineStart => self.editor.delete_to_line_start(),
+            DialogKey::DeleteToLineEnd => self.editor.delete_to_line_end(),
+            DialogKey::Undo => self.editor.undo(),
+            DialogKey::Yank => self.editor.yank(),
+            DialogKey::YankPop => self.editor.yank_pop(),
+            _ => {}
+        }
+        RenameKeyOutcome::None
+    }
+}
+
 /// The mutable picker interaction state (upstream `SessionList` +
 /// `SessionSelectorHeader` fields).
 pub struct PickerState {
@@ -547,7 +622,7 @@ pub struct PickerState {
     /// `confirmingDeletePath`).
     pub confirm_delete: Option<PathBuf>,
     /// Active rename input (upstream `mode == "rename"`).
-    pub rename: Option<(PathBuf, String)>,
+    pub rename: Option<RenameState>,
     /// Transient status line + whether it is an error.
     pub status: Option<(String, bool)>,
     /// A live session path that must not be deleted from this picker.
@@ -708,7 +783,7 @@ pub struct PaintKey {
     show_path: bool,
     selected: usize,
     confirm_delete: Option<std::path::PathBuf>,
-    rename: Option<(std::path::PathBuf, String)>,
+    rename: Option<(std::path::PathBuf, String, usize)>,
     status: Option<(String, bool)>,
     /// Active list length, and a checksum of the per-row text + modified
     /// times: the rows are immutable for the picker's lifetime except for
@@ -740,7 +815,14 @@ impl PickerState {
             show_path: self.show_path,
             selected: self.selected,
             confirm_delete: self.confirm_delete.clone(),
-            rename: self.rename.clone(),
+            rename: self.rename.as_ref().map(|state| {
+                let snapshot = state.editor().state_snapshot();
+                (
+                    state.path().clone(),
+                    state.text(),
+                    snapshot.cursor_line * 1_000_000 + snapshot.cursor_col,
+                )
+            }),
             status: self.status.clone(),
             rows_len: rows.len(),
             rows_stamp: hasher.finish(),
@@ -864,41 +946,43 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                     continue;
                 }
                 // Rename input intercepts every key (upstream `mode ==
-                // "rename"`).
+                // "rename"`). Ctrl+C keeps its picker-wide "quit" meaning;
+                // everything else goes through the shared dialog keymap.
                 if state.rename.is_some() {
-                    match key.code {
-                        KeyCode::Enter => {
-                            let (path, buffer) = state.rename.take().unwrap_or_default();
-                            match state.apply_rename(&path, &buffer) {
-                                Ok(()) => {
-                                    state.status = Some(("Session renamed".to_string(), false));
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        clear();
+                        return None;
+                    }
+                    if let Some(dialog_key) =
+                        crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+                    {
+                        let outcome = state
+                            .rename
+                            .as_mut()
+                            .map(|rename| rename.apply_rename_key(dialog_key));
+                        match outcome {
+                            Some(RenameKeyOutcome::Submit(buffer)) => {
+                                let path = state
+                                    .rename
+                                    .take()
+                                    .map(|rename| rename.path().clone())
+                                    .expect("rename state present");
+                                match state.apply_rename(&path, &buffer) {
+                                    Ok(()) => {
+                                        state.status = Some(("Session renamed".to_string(), false));
+                                    }
+                                    Err(error) => {
+                                        state.status =
+                                            Some((format!("Rename failed: {error}"), true));
+                                    }
                                 }
-                                Err(error) => {
-                                    state.status = Some((format!("Rename failed: {error}"), true));
-                                }
+                                status_at = Some(std::time::Instant::now());
                             }
-                            status_at = Some(std::time::Instant::now());
+                            Some(RenameKeyOutcome::Cancel) => state.rename = None,
+                            _ => {}
                         }
-                        KeyCode::Esc => {
-                            state.rename = None;
-                        }
-                        KeyCode::Backspace => {
-                            if let Some((_, buffer)) = state.rename.as_mut() {
-                                buffer.pop();
-                            }
-                        }
-                        KeyCode::Char(character)
-                            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                        {
-                            if let Some((_, buffer)) = state.rename.as_mut() {
-                                buffer.push(character);
-                            }
-                        }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            clear();
-                            return None;
-                        }
-                        _ => {}
                     }
                     continue;
                 }
@@ -942,7 +1026,7 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 .find(|row| row.path == path)
                                 .and_then(|row| row.name.clone())
                                 .unwrap_or_default();
-                            state.rename = Some((path, current));
+                            state.rename = Some(RenameState::new(path, &current));
                         }
                     }
                     // Delete (upstream `app.session.delete`).
@@ -1049,9 +1133,9 @@ fn render(state: &PickerState, display: &[DisplayRow], width: usize) {
                 message,
             ));
         }
-        (_, _, Some((_, buffer))) => {
+        (_, _, Some(rename)) => {
             frame.push(theme(crate::ThemeColor::Accent, "Rename Session"));
-            frame.push(format!("> {buffer}"));
+            frame.push(crate::dialogs::render_input_line(rename.editor(), width));
             frame.push(theme(
                 crate::ThemeColor::Muted,
                 "Enter to save · Esc to cancel",

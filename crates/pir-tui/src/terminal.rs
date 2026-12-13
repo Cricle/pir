@@ -1496,14 +1496,6 @@ impl SessionPickRow {
     }
 }
 
-/// Inline rename input for the `/sessions` selector (upstream
-/// `SessionSelectorComponent.mode == "rename"`).
-#[derive(Debug, Clone)]
-struct SessionRenameState {
-    path: std::path::PathBuf,
-    buffer: String,
-}
-
 /// The `/sessions` selector (bare command): `+ New session` first, then the
 /// open tabs (the active one marked), then the cwd's persisted sessions not
 /// already open. Purely a list over the tab model; Enter switches through the
@@ -1519,7 +1511,7 @@ struct SessionsSelector {
     /// Pending delete confirmation (upstream `confirmingDeletePath`).
     confirm_delete: Option<std::path::PathBuf>,
     /// Active rename input (upstream `mode == "rename"`).
-    rename: Option<SessionRenameState>,
+    rename: Option<crate::session_pick::RenameState>,
     /// Transient in-selector status line + whether it is an error (upstream
     /// `header.setStatusMessage`).
     status: Option<(String, bool)>,
@@ -1651,7 +1643,7 @@ impl SessionsSelector {
     fn begin_rename(&mut self, path: std::path::PathBuf) {
         let buffer = crate::session_pick::stored_session_name(&path).unwrap_or_default();
         self.status = None;
-        self.rename = Some(SessionRenameState { path, buffer });
+        self.rename = Some(crate::session_pick::RenameState::new(path, &buffer));
     }
 
     /// Persist the renamed display name and refresh the matching row(s)
@@ -1759,7 +1751,7 @@ impl Component for SessionsSelector {
                 lines.push(with_theme(|theme| {
                     theme.fg(super::theme::ThemeColor::Accent, "Rename Session")
                 }));
-                lines.push(format!("> {}", rename.buffer));
+                lines.push(crate::dialogs::render_input_line(rename.editor(), width));
                 lines.push(with_theme(|theme| {
                     theme.fg(
                         super::theme::ThemeColor::Muted,
@@ -16324,21 +16316,27 @@ fn handle_sessions_overlay_key(
             }
             (None, false)
         } else if selector.rename.is_some() {
-            // Rename input intercepts every key (upstream `mode == "rename"`).
-            match key.code {
-                KeyCode::Enter => {
-                    if let Some(state) = selector.rename.take() {
-                        if state.buffer.trim().is_empty() {
-                            // Upstream `confirmRename` returns without leaving
-                            // rename mode when the value is blank.
-                            selector.rename = Some(state);
-                        } else {
-                            match selector.apply_rename(&state.path, &state.buffer) {
+            // Rename input intercepts every key (upstream `mode == "rename"`),
+            // routed through the shared dialog/Editor keymap (PIR-BIN-168).
+            if let Some(dialog_key) =
+                crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+            {
+                use crate::session_pick::{RenameKeyOutcome, RenameState};
+                let outcome = selector
+                    .rename
+                    .as_mut()
+                    .map(|rename| rename.apply_rename_key(dialog_key));
+                match outcome {
+                    Some(RenameKeyOutcome::Submit(value)) => {
+                        if !value.trim().is_empty() {
+                            let state: RenameState =
+                                selector.rename.take().expect("rename state present");
+                            match selector.apply_rename(state.path(), &value) {
                                 Ok(()) => {
                                     selector.status = Some(("Session renamed".to_string(), false));
                                     tab_effect = TabEffect::Renamed {
-                                        path: state.path,
-                                        name: state.buffer.trim().to_string(),
+                                        path: state.path().clone(),
+                                        name: value.trim().to_string(),
                                     };
                                 }
                                 Err(error) => {
@@ -16347,22 +16345,11 @@ fn handle_sessions_overlay_key(
                                 }
                             }
                         }
+                        // Blank submit: upstream stays in rename mode.
                     }
+                    Some(RenameKeyOutcome::Cancel) => selector.rename = None,
+                    _ => {}
                 }
-                KeyCode::Esc => selector.rename = None,
-                KeyCode::Backspace => {
-                    if let Some(state) = selector.rename.as_mut() {
-                        state.buffer.pop();
-                    }
-                }
-                KeyCode::Char(character)
-                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                {
-                    if let Some(state) = selector.rename.as_mut() {
-                        state.buffer.push(character);
-                    }
-                }
-                _ => {}
             }
             (None, false)
         } else if let Some(action) = key_action {

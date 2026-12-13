@@ -3,8 +3,10 @@
 //! modules in `src/`). The seams they use are `#[doc(hidden)] pub`.
 
 use pir::coding_agent::session_pick::{
-    build_threaded_order, display_rows, filter_rows, PickerState, SessionRow, SortMode,
+    build_threaded_order, display_rows, filter_rows, PickerState, RenameKeyOutcome, RenameState,
+    SessionRow, SortMode,
 };
+use pir::tui::dialogs::DialogKey;
 use std::path::PathBuf;
 
 fn row(
@@ -173,7 +175,7 @@ fn paint_key_covers_every_rendered_input() {
     let error = state.paint_key(width);
     assert_ne!(error, status, "an error flip re-styles the status line");
 
-    state.rename = Some((PathBuf::from("/tmp/a.jsonl"), "draft".to_string()));
+    state.rename = Some(RenameState::new(PathBuf::from("/tmp/a.jsonl"), "draft"));
     let rename = state.paint_key(width);
     assert_ne!(rename, error, "typing a rename must repaint");
 
@@ -289,5 +291,68 @@ fn threaded_order_is_linear_on_a_caterpillar_tree() {
         work <= (rows.len() as u64) * 4,
         "comparators did {work} latest[] lookups for {} rows; expected O(n), not a subtree walk per comparison",
         rows.len()
+    );
+}
+
+#[test]
+fn paint_key_covers_rename_cursor_movement() {
+    let mut state = PickerState::with_all(rows(), rows());
+    state.rename = Some(RenameState::new(
+        PathBuf::from("/tmp/a.jsonl"),
+        "abcdefghij",
+    ));
+    let at_end = state.paint_key(80);
+    state
+        .rename
+        .as_mut()
+        .unwrap()
+        .apply_rename_key(DialogKey::Home);
+    assert_ne!(
+        state.paint_key(80),
+        at_end,
+        "a caret-only move must repaint"
+    );
+}
+
+#[test]
+fn rename_input_navigation_matches_dialog_editor() {
+    let mut rename = RenameState::new(PathBuf::from("/tmp/a.jsonl"), "abcdefghij");
+    // The ledger's exact reproducer.
+    assert_eq!(
+        rename.apply_rename_key(DialogKey::Home),
+        RenameKeyOutcome::None
+    );
+    rename.apply_rename_key(DialogKey::Char('X'));
+    assert_eq!(rename.text(), "Xabcdefghij");
+    rename.apply_rename_key(DialogKey::End);
+    rename.apply_rename_key(DialogKey::Char('Y'));
+    assert_eq!(rename.text(), "XabcdefghijY");
+    // Word deletion is a real word, not one char.
+    rename.apply_rename_key(DialogKey::Left);
+    rename.apply_rename_key(DialogKey::DeleteWordBackward);
+    assert!(
+        rename.text().len() < "XabcdefghijY".len(),
+        "word deletion must remove more than one char: {:?}",
+        rename.text()
+    );
+    // Grapheme-cluster safety over a ZWJ emoji.
+    let mut emoji = RenameState::new(PathBuf::from("/tmp/b.jsonl"), "ab👩‍💻cd");
+    emoji.apply_rename_key(DialogKey::Home);
+    emoji.apply_rename_key(DialogKey::Right);
+    emoji.apply_rename_key(DialogKey::Right);
+    emoji.apply_rename_key(DialogKey::Backspace);
+    assert_eq!(
+        emoji.text(),
+        "a👩‍💻cd",
+        "backspace must remove 'b', not split the ZWJ cluster"
+    );
+    // Esc cancels, Enter submits.
+    assert_eq!(
+        emoji.apply_rename_key(DialogKey::Esc),
+        RenameKeyOutcome::Cancel
+    );
+    assert_eq!(
+        emoji.apply_rename_key(DialogKey::Enter),
+        RenameKeyOutcome::Submit("a👩‍💻cd".to_string())
     );
 }

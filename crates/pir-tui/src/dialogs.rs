@@ -781,7 +781,7 @@ fn slice_by_column(text: &str, start_col: usize, max_width: usize) -> String {
 /// newlines (the pir paste path can insert them; upstream's input strips
 /// them at paste time, `input.ts:408`) are omitted from the single display
 /// line.
-fn render_input_line(editor: &Editor, width: usize) -> String {
+pub(crate) fn render_input_line(editor: &Editor, width: usize) -> String {
     const PROMPT: &str = "> ";
     let state = editor.state_snapshot();
     let mut text = String::new();
