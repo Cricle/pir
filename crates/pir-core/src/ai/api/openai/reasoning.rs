@@ -19,13 +19,59 @@ fn is_openai_completions_reasoning_field(field: &str) -> bool {
     OPENAI_COMPLETIONS_REASONING_FIELDS.contains(&field)
 }
 
+/// A stored thinking signature decoded into one of upstream's three replay
+/// shapes (`CompletionsThinkingSignature`).
+enum ThinkingSignature {
+    Field(&'static str),
+    Details(Vec<Value>),
+    Opaque {
+        field: Option<&'static str>,
+        opaque: String,
+    },
+}
+
+fn decode_thinking_signature(signature: Option<&str>) -> Option<ThinkingSignature> {
+    let signature = signature?;
+    if is_openai_completions_reasoning_field(signature) {
+        return Some(ThinkingSignature::Field(match signature {
+            "reasoning" => "reasoning",
+            "reasoning_content" => "reasoning_content",
+            _ => "reasoning_text",
+        }));
+    }
+    match signature.as_bytes().first()? {
+        b'[' => parse_openai_reasoning_details(Some(signature)).map(ThinkingSignature::Details),
+        b'{' => {
+            let parsed: Value = serde_json::from_str(signature).ok()?;
+            let object = parsed.as_object()?;
+            let opaque = object.get("reasoning_opaque")?.as_str()?;
+            if opaque.is_empty() {
+                return None;
+            }
+            let field = match object.get("field") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(field)) if is_openai_completions_reasoning_field(field) => {
+                    Some(match field.as_str() {
+                        "reasoning" => "reasoning",
+                        "reasoning_content" => "reasoning_content",
+                        _ => "reasoning_text",
+                    })
+                }
+                _ => return None,
+            };
+            Some(ThinkingSignature::Opaque {
+                field,
+                opaque: opaque.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Replay reasoning metadata on assistant messages (upstream `convertMessages`,
-/// assistant branch): when a thinking block's `thinking_signature` parses as a
-/// valid `OpenAIReasoningDetail[]` it is sent verbatim as `reasoning_details`
-/// and the raw reasoning text field is suppressed; otherwise legacy encrypted
-/// reasoning recorded on tool calls is replayed as `reasoning_details`, and
-/// failing both the thinking text is replayed under the whitelisted field named
-/// by the signature.
+/// assistant branch): first a `reasoning_details` signature (or legacy
+/// encrypted tool-call details), then the latest `reasoning_opaque`, else the
+/// first non-empty thinking block's raw reasoning field.
 pub fn apply_assistant_reasoning(item: &mut Value, message: &AssistantMessage) {
     let thinking_blocks: Vec<&ThinkingContent> = message
         .content
@@ -35,9 +81,12 @@ pub fn apply_assistant_reasoning(item: &mut Value, message: &AssistantMessage) {
             _ => None,
         })
         .collect();
+    let signatures: Vec<Option<ThinkingSignature>> = thinking_blocks
+        .iter()
+        .map(|block| decode_thinking_signature(block.thinking_signature.as_deref()))
+        .collect();
     // Upstream `legacyReasoningDetails`: encrypted reasoning persisted on tool
-    // calls before the dedicated thinking-signature slot existed. Only used
-    // when no thinking block carries the signed details.
+    // calls before the dedicated thinking-signature slot existed.
     let legacy_details: Vec<Value> = message
         .content
         .iter()
@@ -48,36 +97,56 @@ pub fn apply_assistant_reasoning(item: &mut Value, message: &AssistantMessage) {
             _ => None,
         })
         .collect();
-    let preserved_reasoning_details = thinking_blocks
+    let details = signatures
         .iter()
-        .find_map(|block| parse_openai_reasoning_details(block.thinking_signature.as_deref()))
-        .or_else(|| (!legacy_details.is_empty()).then_some(legacy_details));
-    if let Some(details) = preserved_reasoning_details {
+        .find_map(|signature| match signature {
+            Some(ThinkingSignature::Details(details)) => Some(details.clone()),
+            _ => None,
+        })
+        .or_else(|| (!legacy_details.is_empty()).then_some(legacy_details.clone()));
+    if let Some(details) = details {
         item["reasoning_details"] = Value::Array(details);
         return;
     }
-    let non_empty: Vec<&ThinkingContent> = thinking_blocks
-        .into_iter()
-        .filter(|block| !block.thinking.trim().is_empty())
-        .collect();
-    if let Some(first) = non_empty.first() {
-        if let Some(field) = first.thinking_signature.as_deref() {
-            // Upstream renames opencode-go's `reasoning` marker to
-            // `reasoning_content` on replay so the gateway accepts it.
-            let field = if message.provider == "opencode-go" && field == "reasoning" {
-                "reasoning_content"
-            } else {
-                field
-            };
-            if is_openai_completions_reasoning_field(field) {
-                let joined = non_empty
-                    .iter()
-                    .map(|block| block.thinking.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                item[field] = json!(joined);
-            }
+    // Latest opaque wins across thinking blocks (upstream `findLast`).
+    let opaque = signatures
+        .iter()
+        .rev()
+        .find_map(|signature| match signature {
+            Some(ThinkingSignature::Opaque { opaque, .. }) => Some(opaque.clone()),
+            _ => None,
+        });
+    if let Some(opaque) = opaque {
+        item["reasoning_opaque"] = json!(opaque);
+    }
+    // Upstream takes the field from the signature of the FIRST non-empty
+    // thinking block (not from any later block that happens to carry one).
+    let first_non_empty = thinking_blocks
+        .iter()
+        .position(|block| !block.thinking.trim().is_empty());
+    let field =
+        first_non_empty.and_then(
+            |index| match signatures.get(index).and_then(|s| s.as_ref()) {
+                Some(ThinkingSignature::Field(field)) => Some(*field),
+                Some(ThinkingSignature::Opaque { field, .. }) => *field,
+                _ => None,
+            },
+        );
+    let field = field.map(|field| {
+        if message.provider == "opencode-go" && field == "reasoning" {
+            "reasoning_content"
+        } else {
+            field
         }
+    });
+    if let (Some(field), Some(_)) = (field, first_non_empty) {
+        let joined = thinking_blocks
+            .iter()
+            .filter(|block| !block.thinking.trim().is_empty())
+            .map(|block| block.thinking.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        item[field] = json!(joined);
     }
 }
 

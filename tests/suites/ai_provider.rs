@@ -428,6 +428,246 @@ fn assistant_with_thinking(thinking: &str, signature: Option<&str>) -> Message {
 /// Replay: a thinking block whose signature parses as `OpenAIReasoningDetail[]`
 /// is sent verbatim as `reasoning_details` and the raw reasoning text field is
 /// suppressed; otherwise the raw field (whitelisted names only) carries the text.
+fn reasoning_copilot_model() -> pir::ai::types::Model {
+    let mut model = reasoning_model();
+    model.id = "copilot-thinking".into();
+    model.name = "Copilot Thinking".into();
+    model.api = "openai-completions".into();
+    model.provider = "github-copilot".into();
+    model.base_url = "https://api.individual.githubcopilot.com".into();
+    model
+}
+
+fn thinking_of(message: &AssistantMessage) -> &ThinkingContent {
+    message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Thinking(thinking) => Some(thinking),
+            _ => None,
+        })
+        .expect("thinking block")
+}
+
+fn frame(choice: serde_json::Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"id": "chatcmpl-opaque", "choices": [choice]})
+    )
+}
+
+#[test]
+fn reasoning_opaque_stream_writes_opaque_thinking_signature() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": "Read the readme"},
+        "finish_reason": null,
+    }));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": " first."},
+        "finish_reason": null,
+    })));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"reasoning_opaque": "opaque-1"},
+        "finish_reason": null,
+    })));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        "finish_reason": "tool_calls",
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let thinking = thinking_of(done);
+    assert_eq!(thinking.thinking, "Read the readme first.");
+    let signature: serde_json::Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature"))
+            .expect("json signature");
+    assert_eq!(signature["reasoning_opaque"], "opaque-1");
+    assert_eq!(signature["field"], "reasoning_text");
+
+    let context = Context {
+        system_prompt: None,
+        messages: vec![Message::Assistant(done.clone())],
+        tools: None,
+    };
+    let items = convert_messages(&model, &context, &OpenAiCompat::default());
+    assert_eq!(items[0]["reasoning_opaque"], "opaque-1");
+    assert_eq!(items[0]["reasoning_text"], "Read the readme first.");
+    assert!(items[0].get("reasoning_details").is_none());
+}
+
+#[test]
+fn reasoning_opaque_latest_value_wins() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": "one", "reasoning_opaque": "opaque-1"},
+        "finish_reason": null,
+    }));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": " two", "reasoning_opaque": "opaque-2"},
+        "finish_reason": "stop",
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let thinking = thinking_of(done);
+    assert_eq!(thinking.thinking, "one two");
+    let signature: serde_json::Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature"))
+            .expect("json signature");
+    assert_eq!(signature["reasoning_opaque"], "opaque-2");
+}
+
+#[test]
+fn reasoning_opaque_without_reasoning_text_replays_without_field() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {"content": "Checking.", "reasoning_opaque": "opaque-only"},
+        "finish_reason": null,
+    }));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let thinking = thinking_of(done);
+    let signature: serde_json::Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature"))
+            .expect("json signature");
+    assert_eq!(signature["reasoning_opaque"], "opaque-only");
+    assert!(signature.get("field").is_none());
+
+    let context = Context {
+        system_prompt: None,
+        messages: vec![Message::Assistant(done.clone())],
+        tools: None,
+    };
+    let items = convert_messages(&model, &context, &OpenAiCompat::default());
+    assert_eq!(items[0]["reasoning_opaque"], "opaque-only");
+    assert!(items[0].get("reasoning_text").is_none());
+}
+
+#[test]
+fn reasoning_details_take_precedence_over_reasoning_opaque() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {
+            "reasoning_text": "hidden",
+            "reasoning_opaque": "opaque-1",
+            "reasoning_details": [{"type": "reasoning.encrypted", "id": "rs_1", "data": "enc"}],
+        },
+        "finish_reason": "stop",
+    }));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let context = Context {
+        system_prompt: None,
+        messages: vec![Message::Assistant(done.clone())],
+        tools: None,
+    };
+    let items = convert_messages(&model, &context, &OpenAiCompat::default());
+    assert!(items[0].get("reasoning_details").is_some());
+    assert!(items[0].get("reasoning_opaque").is_none());
+    assert!(items[0].get("reasoning_text").is_none());
+}
+
+#[test]
+fn malformed_opaque_signature_is_ignored() {
+    for signature in [
+        r#"{"reasoning_opaque":""}"#,
+        r#"{"reasoning_opaque":"ok","field":"bad"}"#,
+        r#"{"field":"reasoning_text"}"#,
+    ] {
+        let context = Context {
+            system_prompt: None,
+            messages: vec![assistant_with_thinking("text", Some(signature))],
+            tools: None,
+        };
+        let items = convert_messages(&reasoning_model(), &context, &OpenAiCompat::default());
+        for field in [
+            "reasoning_opaque",
+            "reasoning",
+            "reasoning_content",
+            "reasoning_text",
+        ] {
+            assert!(
+                items[0].get(field).is_none(),
+                "signature {signature} must not emit {field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reasoning_opaque_not_replayed_to_another_model() {
+    let signature = r#"{"field":"reasoning_text","reasoning_opaque":"opaque-1"}"#;
+    // The history carries the Copilot model identity; replaying under a
+    // different model must drop the thinking block (and its opaque metadata).
+    let copilot = reasoning_copilot_model();
+    let message = Message::Assistant(AssistantMessage {
+        api: copilot.api.clone(),
+        provider: copilot.provider.clone(),
+        model: copilot.id.clone(),
+        content: vec![ContentBlock::Thinking(ThinkingContent {
+            thinking: "text".into(),
+            thinking_signature: Some(signature.into()),
+            redacted: false,
+        })],
+        ..AssistantMessage::default()
+    });
+    let context = Context {
+        system_prompt: None,
+        messages: vec![message],
+        tools: None,
+    };
+    let other = reasoning_model();
+    let items = convert_messages(&other, &context, &OpenAiCompat::default());
+    // Cross-model thinking is dropped as text, and a thinking-only assistant
+    // message has no visible content to send: the message disappears entirely.
+    assert!(
+        items.is_empty()
+            || (items[0].get("reasoning_opaque").is_none()
+                && items[0].get("reasoning_text").is_none())
+    );
+}
+
 #[test]
 fn reasoning_details_replay_suppresses_raw_reasoning_field() {
     let details = serde_json::json!([

@@ -90,6 +90,11 @@ pub struct OpenAiSseParser {
     // Keep them in memory during streaming and serialize once when the block
     // is finalized (upstream `streamedReasoningDetails`).
     streamed_reasoning_details: Option<Vec<Value>>,
+    /// GitHub Copilot's `reasoning_opaque` replay token (latest wins) and the
+    /// raw reasoning field that carried the text. Both are replay metadata,
+    /// serialized into the thinking signature at block end.
+    streamed_reasoning_opaque: Option<String>,
+    streamed_reasoning_field: Option<String>,
     /// Whether `compat.supports_finish_reason` is set on the model.
     supports_finish_reason: bool,
     finish: StopReason,
@@ -159,6 +164,8 @@ impl OpenAiSseParser {
             tool_index_aliases: HashMap::new(),
             next_synthetic_tool_key: usize::MAX,
             streamed_reasoning_details: None,
+            streamed_reasoning_opaque: None,
+            streamed_reasoning_field: None,
             supports_finish_reason: compat.supports_finish_reason,
             finish: StopReason::Stop,
             has_finish_reason: false,
@@ -413,6 +420,7 @@ impl OpenAiSseParser {
                 field
             };
             self.ensure_thinking_start(signature, out);
+            self.streamed_reasoning_field = Some(signature.to_owned());
             let thinking_index = self.thinking_index;
             if let Some(ContentBlock::Thinking(block)) =
                 self.message_mut().content.get_mut(thinking_index)
@@ -424,6 +432,18 @@ impl OpenAiSseParser {
                 delta: value.into(),
                 partial: self.partial(),
             });
+        }
+        // GitHub Copilot sends one opaque replay token per reasoning segment.
+        // Keep the latest, exactly like upstream; it is metadata, not a
+        // user-visible thinking delta. An opaque-only chunk still opens the
+        // thinking block so the data has somewhere to be stored.
+        if let Some(opaque) = delta
+            .get("reasoning_opaque")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            self.ensure_thinking_start("", out);
+            self.streamed_reasoning_opaque = Some(opaque.to_owned());
         }
         // OpenRouter-style structured reasoning deltas: consecutive
         // text/summary deltas are merged into logical entries, while
@@ -744,11 +764,21 @@ impl OpenAiSseParser {
         // block end).
         if self.thinking_started {
             // Build the serialized signature first: the details borrow must
-            // not overlap the accumulator's mutable borrow below.
-            let signature = self
-                .streamed_reasoning_details
-                .as_ref()
-                .map(|details| serde_json::to_string(details).unwrap_or_default());
+            // not overlap the accumulator's mutable borrow below. Details win
+            // over opaque (upstream `applyStreamedReplayData`); without either
+            // the block keeps the field name it was created with.
+            let signature = if let Some(details) = self.streamed_reasoning_details.as_ref() {
+                Some(serde_json::to_string(details).unwrap_or_default())
+            } else if let Some(opaque) = self.streamed_reasoning_opaque.as_deref() {
+                let mut object = serde_json::Map::new();
+                if let Some(field) = self.streamed_reasoning_field.as_deref() {
+                    object.insert("field".into(), Value::String(field.into()));
+                }
+                object.insert("reasoning_opaque".into(), Value::String(opaque.into()));
+                Some(Value::Object(object).to_string())
+            } else {
+                None
+            };
             if let Some(signature) = signature {
                 let thinking_index = self.thinking_index;
                 if let Some(ContentBlock::Thinking(block)) =
