@@ -91,7 +91,7 @@ fn agent_worker_runtime() -> &'static tokio::runtime::Runtime {
             .max_blocking_threads(crate::env_daemon::tokio_max_blocking_threads())
             .enable_all()
             .build()
-            .expect("sdk agent worker runtime")
+            .unwrap_or_else(|error| panic!("cannot build the SDK agent worker runtime: {error}"))
     })
 }
 

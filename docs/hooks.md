@@ -123,11 +123,12 @@ faces observe `compaction_start → session_before_compact → session_compact �
 | `background_tool_end` | `plugins.emit` | `plugins.emit` | `agent_session/background.rs:784` | wired |
 
 Native-only presentation events (no upstream `on` counterpart; headless projection of `ctx.ui.*`
-notifications): `status`, `extension_ui_request` (`agent_session/notifications.rs:357`, `:365`).
+notifications, plus the phone bridge's terminal response envelope): `status`, `extension_ui_request`
+(`agent_session/notifications.rs:357`, `:365`), `response`.
 
 `pi.on` consults the central registry (`crates/pir-core/src/plugins/coverage.rs::is_known_event`; the
 prelude calls `isKnownEvent`). The accepted set is exactly `WIRED_NATIVE_EVENTS` +
-`NATIVE_ONLY_EVENTS` (`status`, `extension_ui_request`) + `SYNTHETIC_EVENTS` (`entry_appended`,
+`NATIVE_ONLY_EVENTS` (`status`, `extension_ui_request`, `response`) + `SYNTHETIC_EVENTS` (`entry_appended`,
 `thinking_level_changed`, `history_trimmed` (PIR-BIN-075: the store-less ephemeral-history trim
 notice), the three `summarization_retry_*` names, `run_failed`,
 `provider:refreshModels`) + hidden `TEST_ONLY_EVENTS` used by in-tree harnesses. Registration is

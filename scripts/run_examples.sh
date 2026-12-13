@@ -37,14 +37,15 @@ check() {
 
 # One pass over every example whose declared requirements this shape meets
 # (the session example and the per-builtin/runtime examples are checked with
-# their own features below).
-step cargo check --examples --no-default-features --features "sdk"
+# their own features below). Every SDK example now uses `pir::sdk::testing`,
+# so the offline test doubles live behind `sdk-testkit`.
+step cargo check --examples --no-default-features --features "sdk,sdk-testkit"
 
-# Core offline examples: `sdk` alone.
-run quickstart "sdk"
-run streaming "sdk"
-run plugin "sdk"
-run control "sdk"
+# Core offline examples: `sdk` + `sdk-testkit` for the scripted provider.
+run quickstart "sdk,sdk-testkit"
+run streaming "sdk,sdk-testkit"
+run plugin "sdk,sdk-testkit"
+run control "sdk,sdk-testkit"
 
 # Durable runtime (the default-on `durable` feature / `pir-durable` crate):
 # host timer + report + native fallback.
@@ -54,40 +55,40 @@ run dev_durable_timers "durable"
 run dev_durable_reports "durable"
 
 # The only example that persists/attaches transcript files.
-run sessions "sdk,session"
+run sessions "sdk,sdk-testkit,session"
 
 # Real file edit + real shell test suite. The example needs `bash` on PATH;
 # it does not skip when bash is absent, so a broken host fails this step
 # instead of silently passing. That is deliberate — a skipped repair step
 # would make the only end-to-end edit+test example vacuous.
-run mini_coding "sdk,tools"
+run mini_coding "sdk,sdk-testkit,tools"
 
 # Persistent-session extras: compaction evidence, and lifecycle subcommands
 # (start|fork|inspect take args, so this one is compile-checked only).
-run session_compaction "sdk,session"
-check session_lifecycle "sdk,session"
+run session_compaction "sdk,sdk-testkit,session"
+check session_lifecycle "sdk,sdk-testkit,session"
 
 # Builtin matrix: real todo replay, memory autoRecall/isolation, tool-search,
 # tool-repair, subagent.
-run builtins_matrix "sdk,session,tools,todo,memory,tool-search,tool-repair,subagent"
+run builtins_matrix "sdk,sdk-testkit,session,tools,todo,memory,tool-search,tool-repair,subagent"
 
 # Typed SDK error paths (no model/context/tool/concurrency/shutdown).
-run sdk_error_paths "sdk"
+run sdk_error_paths "sdk,sdk-testkit"
 
 # Proxy is network-only at runtime; compile-check it in its minimal shape.
-check proxy "sdk"
+check proxy "sdk,sdk-testkit"
 
 # Built-in coding tools (optional for the `tools` example).
-run tools "sdk,tools"
+run tools "sdk,sdk-testkit,tools"
 
 # Compiled-in builtin.
-run builtin "sdk,subagent"
+run builtin "sdk,sdk-testkit,subagent"
 
 # JS extension runtime.
-run extension "sdk,extensions"
+run extension "sdk,sdk-testkit,extensions"
 
 # Real provider: network-only at runtime and needs a wire adapter then;
 # compile-check the example's declared (adapter-free) shape.
-check real_endpoint "sdk,session,skills"
+check real_endpoint "sdk,sdk-testkit,session,skills"
 
 printf '\nAll offline examples passed; network examples compile.\n'
