@@ -193,6 +193,30 @@ pub struct SearchMatch {
     pub segments: Vec<SearchSegment>,
 }
 
+/// Index match segments by absolute buffer row. The painter used to walk all
+/// matches (up to `SEARCH_MATCH_LIMIT`) for EVERY painted row; with a 60-row
+/// viewport and 5000 matches that is 300k segment visits per frame. One pass
+/// here turns it into O(matches + rows) lookups. The bool marks the selected
+/// match so the painter can pick the current-match ANSI pair.
+#[doc(hidden)]
+pub fn search_ranges_by_row(
+    matches: &[SearchMatch],
+    selected: Option<usize>,
+) -> std::collections::BTreeMap<usize, Vec<(usize, usize, bool)>> {
+    let mut by_row: std::collections::BTreeMap<usize, Vec<(usize, usize, bool)>> =
+        std::collections::BTreeMap::new();
+    for (match_index, matched) in matches.iter().enumerate() {
+        let current = selected == Some(match_index);
+        for segment in &matched.segments {
+            by_row
+                .entry(segment.row)
+                .or_default()
+                .push((segment.start_col, segment.end_col, current));
+        }
+    }
+    by_row
+}
+
 #[derive(Debug)]
 struct CorpusSpan {
     text_start: usize,
@@ -3442,6 +3466,11 @@ pub fn decorate_frame(
     let now = Instant::now();
     state.tick(now);
     let search_visible = state.search.active && !state.search.matches.is_empty();
+    let search_ranges = if search_visible {
+        search_ranges_by_row(&state.search.matches, state.search.selected)
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let selection = state.selection.filter(|selection| !selection.is_empty());
 
     // Transcript rows and the dock under them, and only rows that are
@@ -3499,26 +3528,21 @@ pub fn decorate_frame(
         // Search match paint.
         if search_visible {
             let mut ranges: Vec<(usize, usize, &'static str, &'static str)> = Vec::new();
-            for (match_index, matched) in state.search.matches.iter().enumerate() {
-                for segment in &matched.segments {
-                    if segment.row != absolute_row {
-                        continue;
+            if let Some(segments) = search_ranges.get(&absolute_row) {
+                ranges.reserve(segments.len());
+                for &(start_col, end_col, current) in segments {
+                    if start_col < end_col {
+                        ranges.push((
+                            start_col,
+                            end_col,
+                            if current { CURRENT_MATCH_OPEN } else { MATCH_OPEN },
+                            if current {
+                                CURRENT_MATCH_CLOSE
+                            } else {
+                                MATCH_CLOSE
+                            },
+                        ));
                     }
-                    let current = state.search.selected == Some(match_index);
-                    ranges.push((
-                        segment.start_col,
-                        segment.end_col,
-                        if current {
-                            CURRENT_MATCH_OPEN
-                        } else {
-                            MATCH_OPEN
-                        },
-                        if current {
-                            CURRENT_MATCH_CLOSE
-                        } else {
-                            MATCH_CLOSE
-                        },
-                    ));
                 }
             }
             if !ranges.is_empty() {
