@@ -7,8 +7,8 @@
 use std::sync::{Mutex, MutexGuard};
 
 use pir::tui::ansi::{
-    apply_background_to_line, pad_to_width, strip_ansi, terminal_safe_width, truncate_to_width,
-    visible_width, wrap_text_with_ansi,
+    apply_background_to_line, pad_to_width, strip_ansi, terminal_safe_width,
+    truncate_to_terminal_safe_width, truncate_to_width, visible_width, wrap_text_with_ansi,
 };
 use pir::tui::theme::{
     set_color_mode_override, set_theme, set_theme_from_settings, with_theme, ThemeColor,
@@ -197,6 +197,31 @@ fn pad_to_width_fills_with_spaces() {
 fn strip_ansi_removes_all_sequences() {
     assert_eq!(strip_ansi("\x1b[1;32mx\x1b[0m"), "x");
     assert_eq!(strip_ansi("plain"), "plain");
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-170: terminal-safe truncation for rows that fit the upstream width
+// model but wrap on a ConHost renderer that counts ZWJ code points separately.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncate_to_terminal_safe_width_drops_a_whole_zwj_cluster() {
+    // `👩‍💻` is 2 cells upstream but 5 on ConHost; with a budget of 7 the
+    // whole cluster (5) plus `ab` (2) fits but the final `c` would not — the
+    // cluster must never be split into half a sequence.
+    let out = truncate_to_terminal_safe_width("👩‍💻abc", 7, "");
+    assert_eq!(out, "👩‍💻ab");
+    assert!(terminal_safe_width(&out) <= 7);
+}
+
+#[test]
+fn truncate_to_terminal_safe_width_keeps_ansi_state_closed() {
+    let styled = "\x1b[31m👩‍💻\x1b[0mxy";
+    let out = truncate_to_terminal_safe_width(styled, 4, "");
+    assert!(terminal_safe_width(&out) <= 4, "{out:?}");
+    assert!(out.contains("\x1b[31m"), "leading style must be preserved");
+    // The retained prefix must not leave a color spill into following text.
+    assert!(out.contains("\x1b[0m") || !out.contains('\x1b'), "{out:?}");
 }
 
 // ---------------------------------------------------------------------------

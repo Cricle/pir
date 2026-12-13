@@ -4319,7 +4319,6 @@ impl TuiCore {
         }
         if ansi::visible_width(line.as_str()) > width {
             *line = ansi::truncate_to_width(line, width, "");
-            return true;
         }
         if line.is_ascii() {
             return false;
@@ -4332,6 +4331,14 @@ impl TuiCore {
                 line.truncate(line.len() - drop);
                 return true;
             }
+            // No (or insufficient) trailing padding to sacrifice: the row
+            // still wraps on a ConHost-style renderer and displaces every
+            // later incremental write. Drop whole grapheme clusters until it
+            // fits the terminal-safe measure (PIR-BIN-170). This is the last
+            // resort — it can remove visible content, so it only runs for a
+            // non-ASCII row that is already over the conservative measure.
+            *line = ansi::truncate_to_terminal_safe_width(line, width, "");
+            return true;
         }
         false
     }
