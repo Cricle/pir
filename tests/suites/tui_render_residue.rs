@@ -287,3 +287,50 @@ fn border_overflow_label_never_slices_a_multibyte_predecessor() {
     let plain = embed_status_in_border(&border, 30, "⠋", "⠋ Working");
     assert_eq!(visible_width(&plain), 30, "{plain:?}");
 }
+
+/// A live subagent's header changes every second (state/elapsed/turns/tokens)
+/// while the transcript counts stay fixed. The rebuild guard must notice
+/// that, otherwise the header freezes mid-run until a new message arrives.
+#[test]
+fn subagent_header_metadata_forces_a_rebuild() {
+    use pir::tui::terminal::subagent_view_unchanged;
+
+    let unchanged = subagent_view_unchanged(
+        Some(7),
+        3,
+        1,
+        "● worker · running · 2s · 1 turns / 100 tok",
+        7,
+        3,
+        1,
+        "● worker · running · 2s · 1 turns / 100 tok",
+    );
+    assert!(unchanged, "an identical frame reuses the built arm");
+
+    let changed = subagent_view_unchanged(
+        Some(7),
+        3,
+        1,
+        "● worker · running · 2s · 1 turns / 100 tok",
+        7,
+        3,
+        1,
+        "● worker · running · 3s · 1 turns / 100 tok",
+    );
+    assert!(
+        !changed,
+        "elapsed/state/token changes must refresh the header"
+    );
+
+    let done = subagent_view_unchanged(
+        Some(7),
+        3,
+        1,
+        "● worker · running · 3s · 1 turns / 100 tok",
+        7,
+        3,
+        1,
+        "● worker · done · 3s · 1 turns / 100 tok",
+    );
+    assert!(!done, "a running -> done transition must repaint");
+}

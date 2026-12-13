@@ -3356,41 +3356,9 @@ impl App {
             .get("chat")
             .and_then(serde_json::Value::as_array)
             .map_or(0, Vec::len);
-        // A live run streams new messages; unchanged counts with the same
-        // focused run mean this frame has nothing new to show (a re-render
-        // would rebuild the whole arm for identical bytes). Check the counts
-        // BEFORE cloning: the focused transcript can be thousands of JSON
-        // values, and this runs on every tick of the live overlay.
-        let unchanged = {
-            let view = self
-                .agent_view_subagent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            view.run == Some(id)
-                && view.message_count == messages_len
-                && view.chat_count == chat_len
-        };
-        if unchanged {
-            return;
-        }
-        let messages = row
-            .get("messages")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let chat = row
-            .get("chat")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let parsed: Vec<pir_core::ai::types::Message> = messages
-            .iter()
-            .filter_map(|message| serde_json::from_value(message.clone()).ok())
-            .collect();
-        let entries = transcript_entries_from_messages(parsed);
-        let mut chat_container = ChatContainer::new();
-        chat_container.set_tools_expanded(Arc::clone(&self.tools_expanded));
-        chat_container.set_entries(&entries);
+        // The header is derived entirely from cheap scalars; compute it
+        // BEFORE the unchanged guard so a live run's state/elapsed/turns/token
+        // changes repaint the header even when the transcript counts do not.
         let agent = row
             .get("agent")
             .and_then(serde_json::Value::as_str)
@@ -3416,6 +3384,49 @@ impl App {
             elapsed / 1000,
             pir_core::text::format_tokens(tokens)
         );
+        // A live run streams new messages; unchanged counts with the same
+        // focused run AND the same header mean this frame has nothing new to
+        // show (a re-render would rebuild the whole arm for identical bytes).
+        // Check the counts BEFORE cloning: the focused transcript can be
+        // thousands of JSON values, and this runs on every tick of the live
+        // overlay.
+        let unchanged = {
+            let view = self
+                .agent_view_subagent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subagent_view_unchanged(
+                view.run,
+                view.message_count,
+                view.chat_count,
+                &view.header,
+                id,
+                messages_len,
+                chat_len,
+                &header,
+            )
+        };
+        if unchanged {
+            return;
+        }
+        let messages = row
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let chat = row
+            .get("chat")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let parsed: Vec<pir_core::ai::types::Message> = messages
+            .iter()
+            .filter_map(|message| serde_json::from_value(message.clone()).ok())
+            .collect();
+        let entries = transcript_entries_from_messages(parsed);
+        let mut chat_container = ChatContainer::new();
+        chat_container.set_tools_expanded(Arc::clone(&self.tools_expanded));
+        chat_container.set_entries(&entries);
         let footer = "Esc back · ctrl+shift+s next".to_owned();
         // The coordination thread: a parent instruction (`↦`) and a child
         // report (`↤`) are marked apart from the child's model turns, so a
@@ -9376,6 +9387,27 @@ struct AgentViewComponent {
     /// The subagent view's state, rebuilt by the app when the focused run or
     /// its transcript changes.
     subagent: Arc<Mutex<SubagentChatView>>,
+}
+
+/// Whether a focused subagent view can reuse its last rebuild. The header
+/// carries live run metadata (state, elapsed, turns, tokens), so it must be
+/// part of the fingerprint: a running child changes that header every second
+/// without necessarily adding a transcript row.
+#[doc(hidden)]
+pub fn subagent_view_unchanged(
+    run: Option<u64>,
+    message_count: usize,
+    chat_count: usize,
+    header: &str,
+    id: u64,
+    messages_len: usize,
+    next_chat_len: usize,
+    next_header: &str,
+) -> bool {
+    run == Some(id)
+        && message_count == messages_len
+        && chat_count == next_chat_len
+        && header == next_header
 }
 
 /// The subagent arm's rendered state.
