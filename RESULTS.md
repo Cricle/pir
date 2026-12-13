@@ -1365,3 +1365,7 @@ Threaded session picker: bottom-up subtree-activity pass replaces a per-comparis
 - PIR-BIN-171（tool-repair Phase 0 跳过 Gemini/Anthropic schema）：SUSPECTED，延期。pir 注释明确两处位置"就是 TS handler 的"；第三方 `pi-tool-repair` 源码不在 upstream pi v1.8.0 树中，无法核实应覆盖非 OpenAI provider 形状，不在安全相关路径上做推测改动。
 - PIR-BIN-172（codemode session-call 吞掉 host 错误）：代码层面 VERIFIED，修法延期。JS shim 丢弃 `codemodeSessionCall` 返回的 `{"error":...}`；修它需改 JS 资产并重生成 deflate blob，且尚无真实挂起复现器，先落账不修。
 - 三条 ledger 在 `.play/issues/PIR-BIN-171..173.md`，不提交。三个并发探索代理曾因运行时 OOM 中断，全程只读，核实工作树无改动。
+
+### AI 探索候选（未核实，未修）
+
+只读 Explore 代理另报 3 条 source-traced 候选（compaction 模型覆盖解析、virtual 动态路由回调、models.json compat 合并），未跑测试/复现；light grep 仅确认相关文件/函数存在。按“不扩大范围”只记为 `.play/candidates/ai-provider-explorer-2026-12-13.md`（PIR-BIN-174..176），不修、不提交代码。TUI 探索未启动。
