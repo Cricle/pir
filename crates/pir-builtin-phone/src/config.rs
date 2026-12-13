@@ -31,7 +31,7 @@ pub const MAX_CUSTOM_EVENTS: usize = 32;
 pub const MAX_CUSTOM_EVENT_NAME_BYTES: usize = 128;
 
 /// Host events the bridge maps to phone envelopes.
-pub const PHONE_HOST_EVENT_NAMES: [&str; 15] = [
+pub const PHONE_HOST_EVENT_NAMES: [&str; 16] = [
     "agent_start",
     "agent_end",
     "message_start",
@@ -46,6 +46,7 @@ pub const PHONE_HOST_EVENT_NAMES: [&str; 15] = [
     "auto_retry_start",
     "auto_retry_end",
     "extension_ui_request",
+    "response",
     "status",
 ];
 

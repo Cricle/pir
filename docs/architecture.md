@@ -255,7 +255,7 @@ headers.
 | `sdk-testkit` | offline SDK test doubles (`pir::sdk::testing`); opt-in, not part of `full` |
 | `minimal` | marker only: the minimal profile is `--no-default-features` (it builds `pir-minimal`); naming this feature adds nothing |
 | `telemetry-testing` | test-only telemetry hooks (never a shipping surface); not part of `full` |
-| `full` | all shipping features; excludes `sdk-testkit`, `otel`, `js-jit`, `telemetry-testing`, `mimalloc-alloc` and the inert `minimal` marker |
+| `full` | all shipping features; excludes `sdk-testkit`, `otel`, `js-jit`, `telemetry-testing` and `mimalloc-alloc`; the inert `minimal` marker is included but adds nothing |
 
 **Default tool loadout.** A full build with no `--tools` / `defaultTools`
 declares 12 tools: the core nine (`bg_abort`, `bg_status`, `bash`, `edit`,

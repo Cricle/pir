@@ -63,13 +63,13 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+use crate::config::settings::TransportSetting;
 use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::{
     AbortSignal, AssistantMessage, AssistantMessageEvent, CacheRetention, Context,
     Message as AiMessage, Model, StreamOptions,
 };
-use crate::config::settings::TransportSetting;
 
 use crate::ai::api::openai_responses::shared::{
     clamp_openai_prompt_cache_key, convert_responses_messages, ConvertResponsesMessagesOptions,

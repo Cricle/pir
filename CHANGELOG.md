@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Gemini tool-schema sanitization**: the anchor-bleed sanitizer now also
+  cleans `tools[].functionDeclarations[].parametersJsonSchema`, the full
+  JSON-Schema key pir's Gemini converter actually emits (the legacy
+  `parameters` key is still sanitized for upstream/older shapes). A dual-key
+  regression test pins both.
+- **JS-runtime host seams in tests**: `extensions_runtime` and
+  `sdk_agent_session_errors` now install the front-end host seams before
+  constructing `ExtensionRuntime`, so `pi.exec` / `execAbort` and the session
+  host ops are present under nextest's per-test processes. This matches the
+  production actor path and the other suites that already register the seams.
+- **Phone bridge `response` events**: added `response` back to
+  `PHONE_HOST_EVENT_NAMES`; the event-name centralization had dropped it, so
+  the bridge classified `response` as a terminal but never mapped it and a
+  slow consumer lost it.
+- **SDK background tool calls**: non-streaming `Agent::prompt` now runs on a
+  persistent large-stack runtime instead of a per-prompt throw-away runtime,
+  so detached `background: true` tools survive past the prompt that started
+  them and still deliver `BackgroundToolEnd`.
+
 ### Crate extraction
 
 - **`pir-session`**: the append-only JSONL session tree, its projections and

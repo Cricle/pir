@@ -160,6 +160,11 @@ export default function dynamicToolsExtension(pi: ExtensionAPI) {
 "#;
 
 fn test_config_at(cwd: &Path) -> ExtensionConfig {
+    // `pi.exec` / `execAbort` and the session host ops are agent-side seams:
+    // a front end installs them before the first runtime is built (production
+    // does this in `extensions/handle/actor.rs`). Under nextest each test is
+    // its own process, so register here — idempotent, like `pi_shims.rs`.
+    pir::extensions::host_seams::register();
     ExtensionConfig {
         cwd: cwd.to_path_buf(),
         mode: "headless".to_string(),

@@ -11,12 +11,12 @@ use std::time::Duration;
 use crate::agent::tool_execution::ToolRegistry;
 use crate::agent_session::{AgentSession, AgentSessionConfig};
 use crate::ai::provider::ProviderRegistry;
-use pir_ai_types::{AbortSignal, AssistantMessage, Model, StopReason, ThinkingLevel};
 use crate::coding_agent::tool_selection::ToolSelection;
 use crate::compaction::CompactionConfig;
 use crate::config::settings::PerformanceSettings;
 use crate::extensions::ExtensionHandle;
 use crate::session_manager::{SessionManager, SessionWriterLock};
+use pir_ai_types::{AbortSignal, AssistantMessage, Model, StopReason, ThinkingLevel};
 
 use pir_durable::harness::harness::{Harness, HarnessError, HarnessOptions};
 use pir_durable::harness::scheduler::TaskScheduler;

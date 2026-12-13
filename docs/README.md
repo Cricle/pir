@@ -58,6 +58,7 @@ Use the crate as a library, or build on the durable kernel directly.
 |---|---|
 | [sdk.md](sdk.md) | Rust SDK: builder, events, embedding, packaging |
 | [architecture.md](architecture.md) | Workspace crates, feature graph, test paths |
+| [crate-extraction.md](crate-extraction.md) | Why `pir-session` was extracted, the compaction/session feature limitation |
 | [durable-spec.md](durable-spec.md) | Durable kernel: records, storage, tasks |
 
 ## 6. Take it to your phone

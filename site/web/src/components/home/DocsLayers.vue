@@ -29,7 +29,7 @@ const layers: Layer[] = [
   { key: 'sessions', slugs: ['sessions-and-jobs', 'foreman'] },
   { key: 'configure', slugs: ['settings', 'environment-variables', 'providers'] },
   { key: 'extend', slugs: ['extensions', 'hooks', 'mcp', 'customization', 'builtins'] },
-  { key: 'embed', slugs: ['sdk', 'architecture', 'durable-spec'] },
+  { key: 'embed', slugs: ['sdk', 'architecture', 'crate-extraction', 'durable-spec'] },
   { key: 'phone', slugs: ['phone', 'remote'], accent: 'new' },
   { key: 'evidence', slugs: ['field-verification'] },
 ]

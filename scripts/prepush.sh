@@ -233,7 +233,7 @@ fi
 
 # --- 6. full feature matrix (opt-in) ---------------------------------------
 if [ "$MATRIX" -eq 1 ]; then
-  step "scripts/feature_matrix.sh (131 cargo invocations)"
+  step "scripts/feature_matrix.sh (136 cargo invocations)"
   bash scripts/feature_matrix.sh || fail "feature matrix"
 else
   echo ""

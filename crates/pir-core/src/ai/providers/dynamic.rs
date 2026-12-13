@@ -12,8 +12,8 @@ use serde::Deserialize;
 
 use super::construction::build_provider_from_models;
 use super::models_store::{read_models_store_entry, write_models_store_entry, ModelsStoreEntry};
-use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::provider::{ProviderBox, ProviderRegistry};
+use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::{Model, ModelCost, ModelCostRates, ModelCostTier, ModelKind, OpenAiCompat};
 
 /// Availability-refresh callback for dynamic providers. Returns the up-to-date

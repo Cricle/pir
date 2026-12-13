@@ -28,8 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
-use pir_ai_types::AbortSignal;
 use crate::env_daemon::frame::{self, Frame, CANCEL, ERROR, EVENT, PING, REQUEST, RESULT};
+use pir_ai_types::AbortSignal;
 
 use super::errors::RemoteError;
 

@@ -10,10 +10,10 @@ use crate::ai::api::constrained_sampling::{
     resolve_grammar_constrained_sampling, resolve_json_schema_strict_sampling,
 };
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::*;
 
 mod compat_detect;

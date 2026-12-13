@@ -277,7 +277,11 @@ pub trait ModelsStore: Send + Sync {
     fn read(&self, provider_id: &str) -> pir_ai_types::error::AiResult<Option<ModelsStoreEntry>>;
 
     /// Write (upsert) one provider's entry.
-    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> pir_ai_types::error::AiResult<()>;
+    fn write(
+        &self,
+        provider_id: &str,
+        entry: ModelsStoreEntry,
+    ) -> pir_ai_types::error::AiResult<()>;
 
     /// Delete one provider's entry (no-op when absent).
     fn delete(&self, provider_id: &str) -> pir_ai_types::error::AiResult<()>;
@@ -321,7 +325,11 @@ impl ModelsStore for InMemoryModelsStore {
             .cloned())
     }
 
-    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> pir_ai_types::error::AiResult<()> {
+    fn write(
+        &self,
+        provider_id: &str,
+        entry: ModelsStoreEntry,
+    ) -> pir_ai_types::error::AiResult<()> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -358,7 +366,11 @@ impl ModelsStore for FileModelsStore {
         Ok(read_models_store_entry(&self.agent_dir, provider_id))
     }
 
-    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> pir_ai_types::error::AiResult<()> {
+    fn write(
+        &self,
+        provider_id: &str,
+        entry: ModelsStoreEntry,
+    ) -> pir_ai_types::error::AiResult<()> {
         // A failed catalog write is a storage failure, never an authentication
         // one: callers prefix their own context ("models-store write failed")
         // instead of inheriting a misleading "authentication failure" label.

@@ -13,9 +13,9 @@ use super::resolve::{login_and_store, oauth_flow_for, refresh_stored_oauth_crede
 use super::storage::{FileAuthStorage, StoredCredential};
 use super::{resolve_stored_auth, stored_status, StoredAuthStatus};
 use crate::ai::auth::{env_api_keys, ApiKeyAuth, EnvAuthContext};
-use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::provider::{ModelsRefreshOptions, ProviderRegistry};
 use crate::plugins::services::{native_provider_auth_hooks, ProviderAuthError};
+use pir_ai_types::error::{AiError, AiResult};
 
 /// Interactive stdin/stderr login interaction (upstream's interactive-mode
 /// prompts; pir reads stdin lines).

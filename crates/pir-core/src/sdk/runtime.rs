@@ -51,12 +51,12 @@ use std::sync::Arc;
 use crate::agent::tool_execution::ToolRegistry;
 use crate::agent_session::{AgentSession, AgentSessionConfig};
 use crate::ai::providers::resolution::DEFAULT_THINKING_LEVEL;
-use pir_ai_types::{Model, ThinkingLevel};
 use crate::coding_agent::resources::DiscoveredResources;
 use crate::compaction::CompactionConfig;
 use crate::config::settings::SettingsManager;
 use crate::extensions::resources::ExtensionResourceReload;
 use crate::session_manager::SessionManager;
+use pir_ai_types::{Model, ThinkingLevel};
 
 use super::builder::SystemPromptFiles;
 use super::error::SdkError;

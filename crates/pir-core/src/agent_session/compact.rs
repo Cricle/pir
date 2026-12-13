@@ -2051,6 +2051,4 @@ fn parse_extension_compaction(
 
 // Wire-shape helpers live in their own, dependency-light module. Re-exported
 // here so every historical `super::compact::<helper>` path keeps working.
-pub use super::compact_wire::{
-    compaction_details, compaction_entry_wire, compaction_result_wire,
-};
+pub use super::compact_wire::{compaction_details, compaction_entry_wire, compaction_result_wire};

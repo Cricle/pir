@@ -27,10 +27,10 @@ use crate::ai::api::transform::{
     transform_messages_lazy,
 };
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::*;
 
 /// Placeholder the Anthropic path uses for empty required text
@@ -652,10 +652,7 @@ pub fn convert_bedrock_messages(
     result
 }
 
-fn tool_result_block(
-    result: &pir_ai_types::ToolResultMessage,
-    blocks: &[ContentBlock],
-) -> Value {
+fn tool_result_block(result: &pir_ai_types::ToolResultMessage, blocks: &[ContentBlock]) -> Value {
     let mut content = Vec::new();
     for block in blocks {
         match block {

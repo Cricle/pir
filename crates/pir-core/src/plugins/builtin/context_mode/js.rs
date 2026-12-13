@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
-use pir_ai_types::AbortSignal;
 use crate::extensions::transpile::transpile_script_entry;
 use crate::extensions::{ExtensionConfig, ExtensionLimits, ExtensionRuntime};
+use pir_ai_types::AbortSignal;
 
 /// Public output budget per stream (bytes). Same value the Python era used and
 /// the batch auto-index bound expects.

@@ -43,14 +43,14 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::ai::auth::{ApiKeyAuth, AuthContext};
+use crate::ai::provider::{Provider, ProviderBox, ProviderRegistry};
+use crate::extensions::runtime::HookStreamItem;
+use crate::extensions::ExtensionHandle;
 use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::event_stream::AssistantMessageEventStream;
-use crate::ai::provider::{Provider, ProviderBox, ProviderRegistry};
 use pir_ai_types::{
     AssistantMessageEvent, AuthResult, Context, ErrorReason, Model, ModelAuth, StreamOptions,
 };
-use crate::extensions::runtime::HookStreamItem;
-use crate::extensions::ExtensionHandle;
 
 /// Reserved `call_prepare_loadout` key prefix routing to the streamSimple
 /// dispatcher (`__pir_stream:<providerId>`). Tool names are validated

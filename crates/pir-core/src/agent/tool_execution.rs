@@ -2486,12 +2486,10 @@ fn parse_content_blocks(value: &JsonValue) -> Option<Vec<ToolResultContentBlock>
                 ) else {
                     continue;
                 };
-                parsed.push(ToolResultContentBlock::Image(
-                    pir_ai_types::ImageContent {
-                        data: data.to_owned(),
-                        mime_type: mime_type.to_owned(),
-                    },
-                ));
+                parsed.push(ToolResultContentBlock::Image(pir_ai_types::ImageContent {
+                    data: data.to_owned(),
+                    mime_type: mime_type.to_owned(),
+                }));
             }
             // `text` (and untyped blocks, the legacy wire shape) contribute
             // their `text` field when present.

@@ -967,10 +967,8 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 // The `as_mut()` borrow above ended and Submit
                                 // came from that same state, so the take is
                                 // present; keep the no-op branch infallible.
-                                if let Some(path) = state
-                                    .rename
-                                    .take()
-                                    .map(|rename| rename.path().clone())
+                                if let Some(path) =
+                                    state.rename.take().map(|rename| rename.path().clone())
                                 {
                                     match state.apply_rename(&path, &buffer) {
                                         Ok(()) => {

@@ -40,8 +40,8 @@ use crate::agent::tool_execution::{
     ToolRegistry,
 };
 use crate::agent::tool_scheduler::{ToolScheduler, ToolSchedulerConfig};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::ProviderRegistry;
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::AbortSignal;
 use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, Model, StopReason,

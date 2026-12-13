@@ -211,7 +211,7 @@ export const charts: Chart[] = [
       { label: { en: 'pir, full (default)', zh: 'pir，full（默认）' }, value: 77.48, display: '77.5 MiB' },
     ],
     source:
-      'first three: docs/sdk.md (opt-level "s", fat LTO, one CGU) · last two: default release (opt-level 3, thin LTO, stripped), measured 2026-12-11 by scripts/perf/site_facts.py',
+      'first three: docs/sdk.md (opt-level "s", fat LTO, one CGU) · last two: default release (opt-level 3, thin LTO, stripped), measured 2026-12-11 by scripts/perf/site_facts.py. Consumer profile labels record the measured feature set; the in-repo SDK examples now also enable `sdk-testkit` for their scripted provider.',
     lowerIsBetter: true,
   },
   {

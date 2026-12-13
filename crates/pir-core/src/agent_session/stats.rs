@@ -344,10 +344,7 @@ fn add_stored_message_to_stats(stats: &mut SessionStats, message: &StoredMessage
 }
 
 /// Fold one assistant message's tool calls and usage into the totals.
-fn add_assistant_to_stats(
-    stats: &mut SessionStats,
-    assistant: &pir_ai_types::AssistantMessage,
-) {
+fn add_assistant_to_stats(stats: &mut SessionStats, assistant: &pir_ai_types::AssistantMessage) {
     stats.assistant_messages += 1;
     stats.tool_calls += assistant
         .content
@@ -358,10 +355,7 @@ fn add_assistant_to_stats(
 }
 
 /// Fold one tool-result message's usage into the totals.
-fn add_tool_result_to_stats(
-    stats: &mut SessionStats,
-    result: &pir_ai_types::ToolResultMessage,
-) {
+fn add_tool_result_to_stats(stats: &mut SessionStats, result: &pir_ai_types::ToolResultMessage) {
     stats.tool_results += 1;
     if let Some(usage) = &result.usage {
         add_usage_to_stats(stats, usage);

@@ -14,10 +14,10 @@ use crate::ai::api::constrained_sampling::{
 };
 use crate::ai::api::transform::{split_error_tool_result_images, transform_messages_lazy};
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -348,10 +348,9 @@ fn allowed_fallback_costs(
                 return None;
             }
             let id = fallback.get("model").and_then(Value::as_str)?;
-            let cost = serde_json::from_value::<pir_ai_types::ModelCost>(
-                fallback.get("cost")?.clone(),
-            )
-            .ok()?;
+            let cost =
+                serde_json::from_value::<pir_ai_types::ModelCost>(fallback.get("cost")?.clone())
+                    .ok()?;
             Some((id.to_string(), cost))
         })
         .collect()

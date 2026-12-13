@@ -94,4 +94,3 @@ pub fn background_abort_diagnostic(status: &BackgroundCallStatus, reason: &str) 
         status.tool_name, status.call_id
     )
 }
-

@@ -55,6 +55,7 @@ pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版�
 |---|---|
 | [sdk.md](sdk.md) | Rust SDK：Builder、事件、嵌入、打包 |
 | [architecture.md](architecture.md) | 工作区 crate、feature 图、测试路径 |
+| [crate-extraction.md](crate-extraction.md) | 为何抽取 `pir-session`、压缩/session 的 feature 限制 |
 | [durable-spec.md](durable-spec.md) | 持久化内核：记录、存储、任务 |
 
 ## 6. 带到手机上

@@ -347,6 +347,10 @@ async fn agent_session_prompt_rejects_on_failed_and_aborted_turns() {
             &format!("{:?}", session_dir.to_string_lossy().replace('\\', "/")),
         );
 
+    // Agent-side host seams (`pirSession*`, `exec`) are installed by the front
+    // end before the first runtime is built; register them in this test process
+    // too, matching `pi_shims.rs` and the production `actor.rs` path.
+    pir::extensions::host_seams::register();
     let rt = ExtensionRuntime::new(script_config_at(dir.path()))
         .await
         .expect("runtime construction");

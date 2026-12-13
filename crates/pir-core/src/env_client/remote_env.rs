@@ -64,8 +64,8 @@ use std::sync::Mutex;
 use serde_json::{json, Map, Value};
 use tokio::sync::OnceCell;
 
-use pir_ai_types::AbortSignal;
 use crate::env_daemon::decode::{decode_into, range_decoder, StreamDecoder};
+use pir_ai_types::AbortSignal;
 
 use super::connection::{lock, Connection, EventFn, RemoteInfo, Reply, RequestOptions};
 use super::errors::{

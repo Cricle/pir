@@ -73,8 +73,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::ai::api::provider_env_value;
-use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
+use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::{AbortSignal, ProviderEnv};
 
 /// Scope @google/genai requires for Vertex (`REQUIRED_VERTEX_AI_SCOPE`,

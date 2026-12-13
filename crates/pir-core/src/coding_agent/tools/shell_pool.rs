@@ -106,8 +106,8 @@ use super::bash::{
     shell_heartbeat_payload, ShellCapture, SHELL_HEARTBEAT_INTERVAL, UPDATE_THROTTLE_MS,
 };
 use crate::agent::tool_execution::{ToolSessionEnv, ToolUpdateFn};
-use pir_ai_types::AbortSignal;
 use crate::process_probe::process_is_alive;
+use pir_ai_types::AbortSignal;
 
 // This module is the crate-visible home of the shell-spawn seam: the tool's
 // per-call arm and the out-of-loop bash (`agent_session/bash.rs`) reuse the

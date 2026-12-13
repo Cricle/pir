@@ -851,7 +851,7 @@ matter more than `opt-level` for the `pir` code itself.
 ## Verification
 
 ```bash
-cargo check --examples --no-default-features --features sdk   # the sdk-only examples
+cargo check --examples --no-default-features --features "sdk,sdk-testkit"   # the offline SDK examples
 cargo check --no-default-features --features sdk --test sdk_consumer_embed
 cargo check --no-default-features --features sdk --test sdk_consumer_surface
 cargo check --all-targets --all-features

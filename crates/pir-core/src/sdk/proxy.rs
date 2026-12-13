@@ -48,10 +48,10 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::{
     AbortSignal, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
     ErrorReason, Model, ProviderHeaders, StopReason, StreamOptions, TerminalReason, TextContent,

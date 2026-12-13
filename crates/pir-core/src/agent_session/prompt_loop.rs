@@ -1895,8 +1895,7 @@ impl AgentSession {
         // tool declarations are large never compacts at prompt start (A2-01).
         // The settle loop still builds its own per-iteration loadout; this one
         // exists only for the gate's estimate.
-        let gate_tools: Option<Vec<pir_ai_types::Tool>> = if self.compaction_config().is_some()
-        {
+        let gate_tools: Option<Vec<pir_ai_types::Tool>> = if self.compaction_config().is_some() {
             Some(
                 self.build_tool_loadout(self.plugins.as_deref())
                     .await
