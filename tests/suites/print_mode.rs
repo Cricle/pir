@@ -34,8 +34,8 @@ use pir::ai::provider::{Provider, ProviderRegistry};
 use pir::ai::providers::PiEnvironment;
 use pir::ai::types::{
     AssistantMessage, ContentBlock, Context, Message, Model, ModelCost, ModelCostRates, StopReason,
-    StreamOptions, TerminalReason, TextContent, ThinkingLevel, ToolCall, Usage, UserMessage,
-    UserRole,
+    StreamOptions, TerminalReason, TextContent, ThinkingContent, ThinkingLevel, ToolCall, Usage,
+    UserMessage, UserRole,
 };
 use pir::coding_agent::json::to_session_event_json;
 use pir::coding_agent::print::{
@@ -4800,6 +4800,153 @@ fn settings_compaction_config_model_override_beats_ordinary_setting() {
     let config = settings_compaction_config(&settings, &test_model()).expect("compaction enabled");
     assert_eq!(config.keep_recent_tokens, 900);
     assert_eq!(config.reserve_tokens, 2_000);
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-165: text mode writes stdout only when the final assistant had a
+// text block. A tool-call-only turn must not emit a bare newline.
+// ---------------------------------------------------------------------------
+
+/// Provider that returns one terminal assistant message with the given content.
+struct FinalContentProvider {
+    model: Model,
+    content: Vec<ContentBlock>,
+}
+
+impl Provider for FinalContentProvider {
+    fn id(&self) -> &str {
+        &self.model.provider
+    }
+    fn name(&self) -> &str {
+        "final-content provider"
+    }
+    fn get_models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        Vec::new()
+    }
+    fn stream(
+        &self,
+        _model: &Model,
+        _context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            AssistantMessage {
+                api: self.model.api.clone(),
+                provider: self.model.provider.clone(),
+                model: self.model.id.clone(),
+                content: self.content.clone(),
+                stop_reason: StopReason::Stop,
+                timestamp: 1,
+                ..AssistantMessage::default()
+            },
+        ));
+        stream
+    }
+}
+
+/// Drive one real `run_print_with_environment` prompt, returning whether the
+/// host would write a stdout line and the exact text it would write.
+async fn print_stdout_shape(content: Vec<ContentBlock>) -> (bool, String) {
+    let temp = TempDir::new("print-stdout-shape");
+    let model = test_model();
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(FinalContentProvider {
+        model: model.clone(),
+        content,
+    }));
+    let settings = Settings::default();
+    let session_dir = temp.0.join("sessions");
+    std::fs::create_dir_all(&session_dir).expect("create sessions dir");
+    let config = Config {
+        session_dir: session_dir.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let options = PrintOptions {
+        prompt: "hi".into(),
+        additional_messages: Vec::new(),
+        mode: OutputMode::Text,
+        session: SessionPlan::New { id: None },
+        no_context_files: true,
+        cli_provider: Some("test".into()),
+        cli_model: Some("test-model".into()),
+        cli_thinking: None,
+        api_key_override: Some("test-key".into()),
+        model_patterns: None,
+        session_name: None,
+        system_prompt_override: None,
+        append_system_prompt: Vec::new(),
+        settings_default_tools: None,
+        cli_tools: Vec::new(),
+        cli_exclude_tools: Vec::new(),
+        no_tools: true,
+        no_builtin_tools: true,
+        is_continuing: false,
+        resources: ResourcePathOptions {
+            no_skills: true,
+            no_prompt_templates: true,
+            ..ResourcePathOptions::default()
+        },
+        images: Vec::new(),
+    };
+    let outcome = run_print_with_environment(
+        options,
+        &config,
+        &[],
+        temp.0.clone(),
+        PiEnvironment {
+            registry,
+            models: vec![model],
+            api_keys: BTreeMap::from([("test".into(), "test-key".into())]),
+            settings,
+        },
+    )
+    .await
+    .expect("run_print");
+    (outcome.emit_stdout_line, outcome.text)
+}
+
+#[tokio::test]
+async fn text_print_with_no_text_block_writes_no_stdout_line() {
+    // A thinking-only final assistant: no text block, no tool call to execute,
+    // so the run terminates after one prompt. Upstream writes no stdout line.
+    let thinking = ContentBlock::Thinking(ThinkingContent {
+        thinking: "internal only".into(),
+        thinking_signature: None,
+        redacted: false,
+    });
+    let (emit, text) = print_stdout_shape(vec![thinking]).await;
+    assert!(
+        !emit,
+        "a thinking-only assistant must not write a stdout line"
+    );
+    assert!(text.is_empty());
+}
+
+#[tokio::test]
+async fn text_print_with_an_empty_text_block_writes_one_newline() {
+    let empty = ContentBlock::Text(TextContent {
+        text: String::new(),
+        text_signature: None,
+    });
+    let (emit, text) = print_stdout_shape(vec![empty]).await;
+    assert!(emit, "a real (empty) text block still writes its newline");
+    assert!(text.is_empty());
+}
+
+#[tokio::test]
+async fn text_print_with_visible_text_writes_the_text() {
+    let (emit, text) = print_stdout_shape(vec![ContentBlock::Text(TextContent {
+        text: "hello".into(),
+        text_signature: None,
+    })])
+    .await;
+    assert!(emit);
+    assert_eq!(text, "hello");
 }
 
 // ---------------------------------------------------------------------------

@@ -119,7 +119,7 @@ pub(super) async fn run_print_mode(request: PrintModeRequest<'_>) -> Result<()> 
         extension_paths,
     )
     .await?;
-    if !json_output {
+    if !json_output && outcome.emit_stdout_line {
         // Fallible write: `println!` panics on a closed pipe (`… | head -1`),
         // which would be recorded as a crash. A broken pipe ends the process
         // quietly; any other write error is reported once.

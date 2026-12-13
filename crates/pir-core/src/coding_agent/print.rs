@@ -3509,6 +3509,12 @@ pub struct PrintOutcome {
     /// `backgroundToolResult` frames of every observed completion appended
     /// ([`text_with_background_reports`]).
     pub text: String,
+    /// Whether text mode must write [`Self::text`] as one stdout line. Upstream
+    /// prints only inside the loop over the final assistant's text blocks: a
+    /// run that produced no text block writes NOTHING (not even a bare `\n`),
+    /// while a genuine empty text block still emits its newline. Background
+    /// report frames count as emitted text ([`text_with_background_reports`]).
+    pub emit_stdout_line: bool,
     /// The process exit status of the run. Nonzero when:
     /// - the final result's stop reason is `error` — in BOTH modes
     ///   ([`TERMINAL_ERROR_EXIT_CODE`]; text mode instead returns `Err`, the
@@ -3866,6 +3872,7 @@ pub async fn run_print_with_environment(
                 );
                 return Ok(PrintOutcome {
                     text: String::new(),
+                    emit_stdout_line: false,
                     exit_code: TERMINAL_ERROR_EXIT_CODE,
                     unverified: false,
                 });
@@ -4194,6 +4201,7 @@ pub async fn run_print_with_environment(
                         );
                         return Ok(PrintOutcome {
                             text: String::new(),
+                            emit_stdout_line: false,
                             exit_code: TERMINAL_ERROR_EXIT_CODE,
                             unverified: false,
                         });
@@ -4222,6 +4230,7 @@ pub async fn run_print_with_environment(
             );
             return Ok(PrintOutcome {
                 text: String::new(),
+                emit_stdout_line: false,
                 exit_code: TERMINAL_ERROR_EXIT_CODE,
                 unverified: false,
             });
@@ -4823,6 +4832,10 @@ pub async fn run_print_with_environment(
     // session). PIR-BIN-116.
     let mut ephemeral_history: Vec<crate::ai::types::Message> = Vec::new();
     let mut final_text = String::new();
+    // Whether the final assistant carried at least one text block. Upstream
+    // writes stdout only inside that loop; a tool-call-only turn emits nothing
+    // (PIR-BIN-165). Background report frames append visible text and count too.
+    let mut has_final_text_block = false;
     // Text-mode exit code (upstream print-mode.ts:118-166 reads the LAST
     // assistant message of the session after every prompt ran): a final
     // response cut off at the model's output token limit warns and exits 1.
@@ -5949,6 +5962,11 @@ pub async fn run_print_with_environment(
         }
         // The reported text is the LAST assistant message of the run
         // (upstream reads `state.messages[messages.length - 1]`).
+        has_final_text_block = result
+            .terminal
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text(_)));
         final_text = result
             .terminal
             .content
@@ -6086,6 +6104,7 @@ pub async fn run_print_with_environment(
     // in --mode json. Emitted after every event line, before the outcome.
     finish_run_diagnostics(&run_diagnostics, options.mode);
     Ok(PrintOutcome {
+        emit_stdout_line: has_final_text_block || !background.reports().is_empty(),
         text: final_text,
         exit_code,
         unverified,
