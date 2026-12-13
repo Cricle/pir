@@ -1369,3 +1369,15 @@ Threaded session picker: bottom-up subtree-activity pass replaces a per-comparis
 ### AI 探索候选（未核实，未修）
 
 只读 Explore 代理另报 3 条 source-traced 候选（compaction 模型覆盖解析、virtual 动态路由回调、models.json compat 合并），未跑测试/复现；light grep 仅确认相关文件/函数存在。按“不扩大范围”只记为 `.play/candidates/ai-provider-explorer-2026-12-13.md`（PIR-BIN-174..176），不修、不提交代码。TUI 探索未启动。
+
+## PIR-BIN-171/175/176 修复 + 174 核实延期（2026-12-13 第二轮）
+
+承接上一轮候选，逐个核实后修真实 bug、记录误报/延期：
+- PIR-BIN-176 (`f7516a3`)：`models.json` 的 `modelOverrides.compat` 原样替换内置 compat，丢掉 `supportsStrictTools` 等字段；改用 `OpenAiCompat::merged_with` 实现 upstream `mergeCompat` 语义。测试先失败（supports_strict_tools=None）后通过；AI 784/784。
+- PIR-BIN-171 (`cbc4cfe`)：gated MiniMax 用 `anthropic-messages`（`tools[].input_schema`）、Gemini 用 `functionDeclarations[].parameters`，Phase 0 原只清洗 OpenAI `function.parameters`，锚点泄漏。扩充三种 provider tool 形状；测试先失败后通过；tool_repair 144/144。
+- PIR-BIN-175 (`082d201`)：compaction per-model override 在 session 构造时冻结，`/model` 切换后用旧模型的值。新增 host Settings 快照 + `set_compaction_settings`，在 `set_model_with_source` 里对当前模型重新 resolve（保留 enabled 状态与 perf clamp）；仅 RPC/TUI 走 AgentSession（print/run_mode 自驱动循环不受影响）。测试先失败（禁用修复时停在 A 的 111/222）后通过；AI 784/784、tools 534/534。
+- PIR-BIN-174：两个有界核实代理均判为真实 bug（动态 virtual route 选的物理模型与静态 registration.physical 窗口不同，compaction 在 `prepare_request` 之前跑，阈值/溢出用错模型）。但正确修法是跨 5 文件的协调重构（route-once-then-compact、per-call threshold model、跳过静态预检、overflow 用已解析物理模型）；直接调 `resolve_virtual_request` 会二次触发 sticky route callback（js_stream.rs:413-464），且无 hermetic 复现。记录完整修法于 `.play/issues/PIR-BIN-174.md`，延期不改，避免未验证的核心重构引入回归。
+- PIR-BIN-172：深入追踪后降级为无害（host 返回 error 时 pending oneshot 已由 `finish()` 或交付补齐，`rx.await` 会返回，不会永久挂起），不改 JS 资产。
+- PIR-BIN-173：误报（探索代理算错切片），不改。
+- 最终验收（本轮全部修复后）：binary build 成功（2m44s，无错误）；AI 784/784、tools 534/534（1 leaky）、print 84/84、durable 758/758、TUI g_tui 912/912（2 skipped）；全部 0 failed，hermetic 不联网。
+- 全部 ledger 在 `.play/issues/`，不提交。未合并 master、未改版本号、未 push；并发迁移工作树改动（含 rpc.rs 的 matches! 重构）未触碰，提交只含各自小项文件（rpc.rs 用 add -p 仅暂存本轮 hunk）。
