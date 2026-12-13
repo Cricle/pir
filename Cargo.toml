@@ -492,6 +492,9 @@ missing_const_for_thread_local = "allow"
 # in-memory recorder in a release build. That entry exists solely to turn a
 # feature on for the engine, which is the one legitimate use of this table.
 pir-telemetry = { workspace = true, features = ["testing"] }
+# The projection-parity test names the engine-free crate directly to pin the
+# host's fast-path formatters against the crate's canonical ones.
+pir-builtin-subagent = { workspace = true }
 criterion = "0.5"
 pir-phone-server = { workspace = true }
 dhat = "0.3"
