@@ -1330,3 +1330,30 @@ Codex prompt cache: `off` now rides a configuration_update with effort none whil
 ## PIR-BIN-161 — TUI hot paths (2026-12-13)
 
 Threaded session picker: bottom-up subtree-activity pass replaces a per-comparison recursive walk (3001-row caterpillar: ~4.5M old node visits -> 3000 comparator lookups); harness 4 852/852. Alt-screen search: row-indexed match segments replace a per-row scan of all matches (~300k -> O(matches+rows) per frame); harness 5 913/913. Commits `0537eb9`, `fb5c595`.
+
+## PIR-BIN-162..170 — 2026-12-13 bug/UX/perf 审计收口
+
+本轮在 `refactor/pir-js-runtime` 上完成 6 个聚焦修复 commit，另有 3 项核实后明确不改/延期；全程未合并 master、未改版本号、未 push，未触碰并发 JS-runtime/crate-extraction 迁移工作树（提交只包含各自小项文件）。
+
+已修复：
+- PIR-BIN-162 (`897ebbf`)：OpenRouter `native_finish_reason` 现在保留最后一次非空值，成功 stop 追加 `finish_reason.native_reason` 诊断后缀、error 追加 `(native_finish_reason: X)`；reasoning-only 的 `malformed_response`+stop 归为 retryable。`zz_merged_6 -E g_ai::` 777/777（本项后立即）。
+- PIR-BIN-163 (`2e80ee3`)：Copilot `reasoning_opaque` 流写入 thinking_signature 并可 replay；details 优先、latest opaque wins、跨 model 抑制。`zz_merged_6 -E g_ai::` 783/783（本项后立即）。
+- PIR-BIN-165 (`30a3657`)：text print 仅在 final 有 Text block 或 background reports 时写 stdout；空 Text block 仍输出一个换行。`print_mode` 84/84。
+- PIR-BIN-168 (`49c4203`)：session rename 改用 dialogs::Editor，Home/End/方向/词删除均可用，PaintKey 带 cursor 保证纯光标移动也重绘。`zz_merged_4` 854/854、`zz_merged_5` 913/913。
+- PIR-BIN-169 (`560a925`)：alt-screen search 每 sync 只建一次 RowContentIndex（旧实现 3-4 次），anchor candidates 去重/排序、跳过已扩展 anchor，new counters；300 行 shifted-band 实测 `content_index_builds=1`、candidates=1、compares=298，`altscreen_parity` 66/66。
+- PIR-BIN-170 (`bbb6990`)：full-width ZWJ 行零 padding 时用 terminal-safe grapheme cluster 裁剪，保留 ANSI/OSC8 状态；`tui_frame_reuse` 45/45、TUI ANSI 24/24。
+
+核实不改/延期（见 `.play/issues/`）：
+- PIR-BIN-164：bash 跨 chunk UTF-8 被切分是误报；`ShellCapture` 收 raw bytes、tail 一次性 lossy 解码，多字节会重组。
+- PIR-BIN-166：被截断的 live update 未广告 `fullOutputPath` 属实，但最小修法会在 `update_snapshot` 取写锁并可能 latch spill 失败/误广告不完整文件，需 spill 生命周期重构，延期。
+- PIR-BIN-167：JSONL read-only parity 缺口属实，但生产无 read-only JSONL storage 调用者，改动面与风险不相称，延期。
+
+最终验收（本轮全部修复之后，统一环境 `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu` / mingw GNU / `CARGO_TARGET_DIR=target-shared`）：
+- `cargo build --bin pir --features cli,tui,session,extensions`：成功，4m09s，无错误。
+- AI `zz_merged_6 -E 'test(/g_ai::/)'`：783/783 passed，0 failed。
+- Tools `zz_merged_8 -E 'test(/g_tools::/)'`：533/533 passed（1 leaky: `dropping_the_bash_future_kills_the_process_tree`），0 failed。
+- Print `zz_merged_7 -E 'test(/print_mode/)'`：84/84 passed，0 failed。
+- Durable `cargo test -p pir-durable --test durable`：758/758 passed，0 failed。
+- Alt-screen `zz_merged_2 -E 'test(/altscreen_parity/)'`：66/66 passed。
+- TUI harness `zz_merged_5 -E 'test(/g_tui/)'`：912/912 passed，0 failed；`zz_merged_1 -E 'test(/tui_frame_reuse/)'`：45/45 passed，0 failed。
+- 全部 hermetic，不联网；ledger/evidence 在 `.play/`，不提交。
