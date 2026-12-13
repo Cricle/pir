@@ -26,6 +26,8 @@ use pir_core::session_manager::{
 };
 
 // `crate` re-exports used below.
+use crate::dialogs::DialogKey;
+use crate::editor::Editor;
 use crate::truncate_to_width;
 
 /// Sort modes (upstream `SortMode`): threaded (parent-session tree, newest
@@ -120,6 +122,15 @@ pub struct ThreadedNode {
 /// another listed session become its children; roots and subtrees sort by the
 /// latest activity in the subtree, descending. Pure; unit-tested.
 pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
+    build_threaded_order_with_work(rows).0
+}
+
+/// Same builder, with the number of precomputed `latest[]` lookups made by
+/// sort comparators. Single lookups are a deterministic linearity oracle:
+/// the old recursive comparator walked a subtree on every comparison.
+#[doc(hidden)]
+pub fn build_threaded_order_with_work(rows: &[SessionRow]) -> (Vec<ThreadedNode>, u64) {
+    let work = std::sync::atomic::AtomicU64::new(0);
     // Node index by canonical path text.
     let index_by_path: std::collections::HashMap<String, usize> = rows
         .iter()
@@ -138,19 +149,43 @@ pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
             _ => roots.push(index),
         }
     }
-    // Latest activity per subtree (upstream `updateLatestActivity`).
-    fn subtree_latest(rows: &[SessionRow], children: &[Vec<usize>], index: usize) -> u128 {
-        let mut latest = rows[index].modified_ms;
-        for child in &children[index] {
-            latest = latest.max(subtree_latest(rows, children, *child));
+    // Latest activity per subtree (upstream `updateLatestActivity`). Compute
+    // it ONCE bottom-up: the old comparator called this recursively for every
+    // comparison, making a caterpillar tree (a fork chain with one leaf
+    // sibling per level) quadratic. The postorder is iterative so deep trees
+    // cannot overflow the stack.
+    let mut latest: Vec<u128> = rows.iter().map(|row| row.modified_ms).collect();
+    let mut postorder: Vec<usize> = Vec::with_capacity(rows.len());
+    let mut seen = vec![false; rows.len()];
+    let mut walk = roots.clone();
+    for (index, was_seen) in seen.iter().enumerate() {
+        if !was_seen {
+            walk.push(index);
         }
-        latest
+    }
+    while let Some(index) = walk.pop() {
+        if seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        postorder.push(index);
+        for child in &children[index] {
+            if !seen[*child] {
+                walk.push(*child);
+            }
+        }
+    }
+    for index in postorder.iter().rev() {
+        for child in &children[*index] {
+            latest[*index] = latest[*index].max(latest[*child]);
+        }
     }
     let mut order: Vec<ThreadedNode> = Vec::new();
     // Iterative pre-order so deep trees cannot blow the stack.
     let mut stack: Vec<(usize, usize, bool, Vec<bool>)> = Vec::new();
     roots.sort_by(|a, b| {
-        subtree_latest(rows, &children, *b).cmp(&subtree_latest(rows, &children, *a))
+        work.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        latest[*b].cmp(&latest[*a])
     });
     for (position, root) in roots.iter().enumerate().rev() {
         stack.push((*root, 0, position + 1 == roots.len(), Vec::new()));
@@ -164,7 +199,8 @@ pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
         });
         let mut kids = children[index].clone();
         kids.sort_by(|a, b| {
-            subtree_latest(rows, &children, *b).cmp(&subtree_latest(rows, &children, *a))
+            work.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+            latest[*b].cmp(&latest[*a])
         });
         for (position, child) in kids.iter().enumerate().rev() {
             let child_is_last = position + 1 == kids.len();
@@ -175,7 +211,7 @@ pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
             stack.push((*child, depth + 1, child_is_last, continues));
         }
     }
-    order
+    (order, work.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Filter + order the rows for display (upstream `filterSessions` +
@@ -493,6 +529,79 @@ pub fn pick_session_with_all_checked_protected(
     Ok(result)
 }
 
+/// Inline rename editor state for both the full-screen picker and the
+/// `/sessions` overlay (upstream `SessionSelectorComponent.mode == "rename"`).
+/// Wraps the dialogs' [`Editor`] so Home/End/arrow/word editing matches the
+/// shared line editor instead of the old append/pop-only buffer.
+pub struct RenameState {
+    path: PathBuf,
+    editor: Editor,
+}
+
+/// Key handling outcome for [`apply_rename_key`](RenameState::apply_rename_key).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameKeyOutcome {
+    None,
+    Submit(String),
+    Cancel,
+}
+
+impl RenameState {
+    /// Begin renaming `path`, prefilled with `initial` (cursor at end). A
+    /// rename is a single line: any newline in the prefill is dropped.
+    pub fn new(path: PathBuf, initial: &str) -> Self {
+        let editor = Editor::new();
+        let single_line = initial.split('\n').next().unwrap_or("").to_owned();
+        editor.set_text(&single_line);
+        Self { path, editor }
+    }
+
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    /// The current buffer text (possibly multi-line after a paste). Callers
+    /// sanitize to a single line before persisting.
+    pub fn text(&self) -> String {
+        self.editor.get_text()
+    }
+
+    #[doc(hidden)]
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
+    /// Apply one dialog key. `Esc` cancels, `Enter` submits the trimmed value,
+    /// everything else is routed through the shared `Editor` keymap (the same
+    /// mapping the dialogs use).
+    #[doc(hidden)]
+    pub fn apply_rename_key(&mut self, key: DialogKey) -> RenameKeyOutcome {
+        match key {
+            DialogKey::Esc => return RenameKeyOutcome::Cancel,
+            DialogKey::Enter => return RenameKeyOutcome::Submit(self.editor.get_text()),
+            DialogKey::Left => self.editor.move_cursor_left(),
+            DialogKey::Right => self.editor.move_cursor_right(),
+            DialogKey::Backspace => self.editor.backspace(),
+            DialogKey::Char(c) => self.editor.insert_text(&c.to_string()),
+            DialogKey::Home => self.editor.move_cursor_home(),
+            DialogKey::End => self.editor.move_cursor_end(),
+            DialogKey::Delete => self.editor.delete_char_forward(),
+            DialogKey::WordLeft => self.editor.move_word_left(),
+            DialogKey::WordRight => self.editor.move_word_right(),
+            DialogKey::DeleteWordBackward => self.editor.delete_word_backward(),
+            DialogKey::DeleteWordForward => self.editor.delete_word_forward(),
+            DialogKey::DeleteToLineStart => self.editor.delete_to_line_start(),
+            DialogKey::DeleteToLineEnd => self.editor.delete_to_line_end(),
+            DialogKey::Undo => self.editor.undo(),
+            DialogKey::Yank => self.editor.yank(),
+            DialogKey::YankPop => self.editor.yank_pop(),
+            _ => {}
+        }
+        RenameKeyOutcome::None
+    }
+}
+
 /// The mutable picker interaction state (upstream `SessionList` +
 /// `SessionSelectorHeader` fields).
 pub struct PickerState {
@@ -513,7 +622,7 @@ pub struct PickerState {
     /// `confirmingDeletePath`).
     pub confirm_delete: Option<PathBuf>,
     /// Active rename input (upstream `mode == "rename"`).
-    pub rename: Option<(PathBuf, String)>,
+    pub rename: Option<RenameState>,
     /// Transient status line + whether it is an error.
     pub status: Option<(String, bool)>,
     /// A live session path that must not be deleted from this picker.
@@ -558,6 +667,17 @@ impl PickerState {
             &self.all_rows
         } else {
             &self.rows
+        }
+    }
+
+    /// Call after a search-input key changed `query`. A non-empty changed
+    /// query selects the top (best-match) row; cursor keys leave the query
+    /// unchanged and keep the highlight (upstream
+    /// `session-selector.ts::handleSearchInput`). Clearing the query does
+    /// NOT reset — the user may be backing out of a filter.
+    pub fn note_query_changed(&mut self, previous: &str) {
+        if self.query != previous && !self.query.trim().is_empty() {
+            self.selected = 0;
         }
     }
 
@@ -637,6 +757,80 @@ pub struct DisplayRow {
     pub node: Option<ThreadedNode>,
 }
 
+/// Everything `render` reads, in a cheap comparable form.
+///
+/// The picker loop re-renders after a 100 ms poll that found no input; without
+/// a key the state cannot change, yet the previous shape rebuilt the display
+/// list and cleared + repainted the whole screen every idle tick (at 5000
+/// sessions that was 1.2 ms of `display_rows` plus a full-screen `Clear(All)`
+/// ten times a second, and the clear flashes on terminals that render it
+/// asynchronously). Comparing this key skips that work.
+///
+/// It covers every field `render`/`display_rows` read for the ORDER and the
+/// TEXT of the rows. The wall-clock age column is deliberately excluded: it
+/// changes on a one-second granularity, and repainting for it on every tick is
+/// the cost this cache exists to avoid — the age refreshes on the next key or
+/// status expiry, and `format_session_age` buckets coarsely enough that a
+/// stationary picker's ages stay correct for the (interactive) durations the
+/// picker is on screen.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaintKey {
+    list_all: bool,
+    query: String,
+    sort_mode: SortMode,
+    named_only: bool,
+    show_path: bool,
+    selected: usize,
+    confirm_delete: Option<std::path::PathBuf>,
+    rename: Option<(std::path::PathBuf, String, usize)>,
+    status: Option<(String, bool)>,
+    /// Active list length, and a checksum of the per-row text + modified
+    /// times: the rows are immutable for the picker's lifetime except for
+    /// delete (which moves the length) and rename/reload (which move a
+    /// name's BYTES or a timestamp). Hashing the names rather than their
+    /// lengths keeps an equal-length rename visible; `modified_ms` is mixed
+    /// in because a reload can replace the list with same-shaped rows.
+    rows_len: usize,
+    rows_stamp: u64,
+    width: usize,
+}
+
+impl PickerState {
+    /// The render inputs of the current state (see [`PaintKey`]).
+    #[doc(hidden)]
+    pub fn paint_key(&self, width: usize) -> PaintKey {
+        use std::hash::{Hash as _, Hasher as _};
+        let rows = self.active_rows();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for row in rows {
+            row.name.hash(&mut hasher);
+            row.modified_ms.hash(&mut hasher);
+        }
+        PaintKey {
+            list_all: self.list_all,
+            query: self.query.clone(),
+            sort_mode: self.sort_mode,
+            named_only: self.named_only,
+            show_path: self.show_path,
+            selected: self.selected,
+            confirm_delete: self.confirm_delete.clone(),
+            rename: self.rename.as_ref().map(|state| {
+                let snapshot = state.editor().state_snapshot();
+                (
+                    state.path().clone(),
+                    state.text(),
+                    snapshot.cursor_line * 1_000_000 + snapshot.cursor_col,
+                )
+            }),
+            status: self.status.clone(),
+            rows_len: rows.len(),
+            rows_stamp: hasher.finish(),
+            width,
+        }
+    }
+}
+
 /// The display order for the current query/sort/filter state (upstream
 /// `filterSessions`), built from the active scope list.
 ///
@@ -685,17 +879,35 @@ fn clamp_selection(state: &mut PickerState, display: &[DisplayRow]) {
 /// Input/render loop, split out for clarity; `Ok(path)` = selection.
 fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
     let mut status_at: Option<std::time::Instant> = None;
+    // What the screen currently shows. `None` forces the first paint. The loop
+    // polls on a 100 ms tick even when no key arrived, and rebuilding the
+    // display list plus a `Clear(All)` repaint on every idle tick was pure
+    // waste (1.2 ms at 5000 sessions, ten times a second) — and a visible
+    // flash on terminals that paint the clear asynchronously.
+    let mut painted: Option<PaintKey> = None;
+    // The display order the last paint used. Kept so the key handler can
+    // resolve the highlighted path without rebuilding the list.
+    let mut display: Vec<DisplayRow> = Vec::new();
     loop {
-        let display = display_rows(state);
-        clamp_selection(state, &display);
-        let selected = selected_path(state, &display);
         if let Some(at) = status_at {
             if at.elapsed() > std::time::Duration::from_secs(2) {
                 state.status = None;
                 status_at = None;
             }
         }
-        render(state, &display);
+        let width = crossterm::terminal::size()
+            .map(|(columns, _)| columns as usize)
+            .unwrap_or(FALLBACK_WIDTH);
+        let key = state.paint_key(width);
+        if painted.as_ref() != Some(&key) {
+            display = display_rows(state);
+            clamp_selection(state, &display);
+            render(state, &display, width);
+            // The clamp mutates the selection, so key the next comparison off
+            // the state actually painted.
+            painted = Some(state.paint_key(width));
+        }
+        let selected = selected_path(state, &display);
         if !crossterm::event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
             continue;
         }
@@ -734,41 +946,48 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                     continue;
                 }
                 // Rename input intercepts every key (upstream `mode ==
-                // "rename"`).
+                // "rename"`). Ctrl+C keeps its picker-wide "quit" meaning;
+                // everything else goes through the shared dialog keymap.
                 if state.rename.is_some() {
-                    match key.code {
-                        KeyCode::Enter => {
-                            let (path, buffer) = state.rename.take().unwrap_or_default();
-                            match state.apply_rename(&path, &buffer) {
-                                Ok(()) => {
-                                    state.status = Some(("Session renamed".to_string(), false));
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        clear();
+                        return None;
+                    }
+                    if let Some(dialog_key) =
+                        crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+                    {
+                        let outcome = state
+                            .rename
+                            .as_mut()
+                            .map(|rename| rename.apply_rename_key(dialog_key));
+                        match outcome {
+                            Some(RenameKeyOutcome::Submit(buffer)) => {
+                                // The `as_mut()` borrow above ended and Submit
+                                // came from that same state, so the take is
+                                // present; keep the no-op branch infallible.
+                                if let Some(path) = state
+                                    .rename
+                                    .take()
+                                    .map(|rename| rename.path().clone())
+                                {
+                                    match state.apply_rename(&path, &buffer) {
+                                        Ok(()) => {
+                                            state.status =
+                                                Some(("Session renamed".to_string(), false));
+                                        }
+                                        Err(error) => {
+                                            state.status =
+                                                Some((format!("Rename failed: {error}"), true));
+                                        }
+                                    }
+                                    status_at = Some(std::time::Instant::now());
                                 }
-                                Err(error) => {
-                                    state.status = Some((format!("Rename failed: {error}"), true));
-                                }
                             }
-                            status_at = Some(std::time::Instant::now());
+                            Some(RenameKeyOutcome::Cancel) => state.rename = None,
+                            _ => {}
                         }
-                        KeyCode::Esc => {
-                            state.rename = None;
-                        }
-                        KeyCode::Backspace => {
-                            if let Some((_, buffer)) = state.rename.as_mut() {
-                                buffer.pop();
-                            }
-                        }
-                        KeyCode::Char(character)
-                            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                        {
-                            if let Some((_, buffer)) = state.rename.as_mut() {
-                                buffer.push(character);
-                            }
-                        }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            clear();
-                            return None;
-                        }
-                        _ => {}
                     }
                     continue;
                 }
@@ -812,7 +1031,7 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 .find(|row| row.path == path)
                                 .and_then(|row| row.name.clone())
                                 .unwrap_or_default();
-                            state.rename = Some((path, current));
+                            state.rename = Some(RenameState::new(path, &current));
                         }
                     }
                     // Delete (upstream `app.session.delete`).
@@ -830,7 +1049,9 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 let _ = state.start_delete_confirm(Some(path));
                             }
                         } else {
+                            let previous = state.query.clone();
                             state.query.pop();
+                            state.note_query_changed(&previous);
                         }
                     }
                     KeyCode::Enter => {
@@ -848,10 +1069,14 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                         return None;
                     }
                     KeyCode::Backspace => {
+                        let previous = state.query.clone();
                         state.query.pop();
+                        state.note_query_changed(&previous);
                     }
                     KeyCode::Char(character) => {
+                        let previous = state.query.clone();
                         state.query.push(character);
+                        state.note_query_changed(&previous);
                     }
                     _ => {}
                 }
@@ -872,10 +1097,7 @@ const FALLBACK_WIDTH: usize = 100;
 /// Max visible rows (upstream `SessionList.maxVisible`).
 const MAX_VISIBLE: usize = 10;
 
-fn render(state: &PickerState, display: &[DisplayRow]) {
-    let width = crossterm::terminal::size()
-        .map(|(columns, _)| columns as usize)
-        .unwrap_or(FALLBACK_WIDTH);
+fn render(state: &PickerState, display: &[DisplayRow], width: usize) {
     let theme =
         |color: crate::ThemeColor, text: &str| crate::with_theme(|theme| theme.fg(color, text));
     let mut frame: Vec<String> = Vec::new();
@@ -916,9 +1138,9 @@ fn render(state: &PickerState, display: &[DisplayRow]) {
                 message,
             ));
         }
-        (_, _, Some((_, buffer))) => {
+        (_, _, Some(rename)) => {
             frame.push(theme(crate::ThemeColor::Accent, "Rename Session"));
-            frame.push(format!("> {buffer}"));
+            frame.push(crate::dialogs::render_input_line(rename.editor(), width));
             frame.push(theme(
                 crate::ThemeColor::Muted,
                 "Enter to save · Esc to cancel",

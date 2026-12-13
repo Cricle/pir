@@ -35,7 +35,7 @@
 //! default-enabled).
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::plugin::AgentPlugin;
 use super::source::BUILTIN_PATH_PREFIX;
@@ -78,48 +78,23 @@ impl<'a> BuiltinSessionPaths<'a> {
 /// host knows only this function pointer and never downcasts a concrete plugin.
 pub type BuiltinRewire = fn(Arc<dyn AgentPlugin>, &BuiltinSessionPaths<'_>) -> Arc<dyn AgentPlugin>;
 
-/// Resolves a builtin name to a plugin instance for a catalog that supplies
-/// its implementations from outside `pir-core`.
+/// A catalog of builtin factories: a read-only view over the compiled-in
+/// [`BUILTIN_EXTENSION_FACTORIES`].
 ///
-/// The resolver is consulted before the catalog's static [`entries`]:
-/// an application layer can therefore own the concrete factories (and any
-/// per-process state they need) while core keeps only the protocol and the
-/// host. [`BuiltinCatalog::entries`] still decides which names exist for
-/// discovery/validation.
-pub type BuiltinResolver = dyn Fn(&str) -> Option<Arc<dyn AgentPlugin>> + Send + Sync + 'static;
-
-/// A catalog of builtin factories supplied by an application layer.
-///
-/// `pir-core` keeps the protocol and host, while an aggregate crate owns the
-/// concrete implementations. The legacy in-core table remains the default
-/// catalog during the staged migration: when no catalog is installed
-/// ([`install_builtin_catalog`]), every catalog-aware entry point falls back
-/// to [`BUILTIN_EXTENSION_FACTORIES`].
+/// There is exactly one catalog. It used to be installable by an application
+/// layer through a resolver seam, but nothing ever installed one: every
+/// production path already resolved through the in-core table, and the
+/// `pir-builtin-*` crates are linked directly. Keeping the installable seam
+/// alive meant a second source of truth for "which names exist" with no
+/// second consumer, so it is gone.
 #[derive(Clone, Copy)]
 pub struct BuiltinCatalog {
     pub entries: &'static [BuiltinExtensionDef],
-    /// Optional external factory resolver; `None` for the legacy table.
-    resolver: Option<&'static BuiltinResolver>,
 }
 
 impl BuiltinCatalog {
     pub const fn new(entries: &'static [BuiltinExtensionDef]) -> Self {
-        Self {
-            entries,
-            resolver: None,
-        }
-    }
-
-    /// A catalog whose instances come from `resolver` (consulted first), with
-    /// `entries` still describing the names/defaults the loader may use.
-    pub const fn with_resolver(
-        entries: &'static [BuiltinExtensionDef],
-        resolver: &'static BuiltinResolver,
-    ) -> Self {
-        Self {
-            entries,
-            resolver: Some(resolver),
-        }
+        Self { entries }
     }
 
     pub fn names(&self) -> Vec<&'static str> {
@@ -135,39 +110,16 @@ impl BuiltinCatalog {
         self.get(name).is_some()
     }
 
-    /// Instantiate `name`: the external resolver first, then the entry's
-    /// factory. `None` means this catalog does not provide the builtin.
+    /// Instantiate `name` through its entry's factory. `None` means this
+    /// catalog does not provide the builtin.
     pub fn resolve(&self, name: &str) -> Option<Arc<dyn AgentPlugin>> {
-        if let Some(resolver) = self.resolver {
-            if let Some(plugin) = resolver(name) {
-                return Some(plugin);
-            }
-        }
         self.get(name).map(|def| (def.factory)())
     }
 }
 
-/// The application-installed catalog, if any.
-static INSTALLED_CATALOG: OnceLock<BuiltinCatalog> = OnceLock::new();
-
-/// Install the application-layer builtin catalog.
-///
-/// Returns `Err(existing)` when a catalog was already installed: the first
-/// install wins, so a host cannot be silently re-pointed mid-process. The
-/// legacy in-core table stays in use until this succeeds.
-pub fn install_builtin_catalog(catalog: BuiltinCatalog) -> Result<(), BuiltinCatalog> {
-    INSTALLED_CATALOG.set(catalog)
-}
-
-/// The installed application catalog, if one was installed.
-pub fn installed_builtin_catalog() -> Option<BuiltinCatalog> {
-    INSTALLED_CATALOG.get().copied()
-}
-
-/// The catalog catalog-aware core entry points consult by default: the
-/// installed catalog, else the legacy in-core table.
-pub fn active_builtin_catalog() -> BuiltinCatalog {
-    installed_builtin_catalog().unwrap_or_else(builtin_catalog)
+/// The static builtin catalog every host uses.
+pub const fn builtin_catalog() -> BuiltinCatalog {
+    BuiltinCatalog::new(BUILTIN_EXTENSION_FACTORIES)
 }
 
 /// One entry of the builtin factory list (upstream `InlineExtension` with
@@ -176,22 +128,47 @@ pub struct BuiltinExtensionDef {
     /// The `builtin:<name>` name.
     pub name: &'static str,
     /// Whether a non-replaceable plugin registering the same
-    /// tool/command/flag name replaces (omits) this builtin.
+    /// tool/command/flag name replaces (omits) this builtin. Comes from
+    /// `pir_builtins::KNOWN_BUILTINS` (the one metadata owner).
     pub replaceable: bool,
     /// Factory producing the plugin instance (upstream `factory`).
     pub factory: fn() -> Arc<dyn AgentPlugin>,
     /// Optional extraction hook for session-specific paths and runtime attach.
     pub rewire: Option<BuiltinRewire>,
     /// Whether `default_builtin_paths` puts this builtin on the plan when no
-    /// explicit `builtin:<name>`/settings entry names it. On: the mode family
-    /// and `todo`; off: the rest (`mcp` joins on its own once `mcp.json`
-    /// defines a server; `phone` binds a local port and holds a server task
-    /// until `phone-start`).
+    /// explicit `builtin:<name>`/settings entry names it. Comes from
+    /// `pir_builtins::KNOWN_BUILTINS` (the one metadata owner).
     pub default_enabled: bool,
+}
+
+/// One factory-table row, with its metadata read from [`KNOWN_BUILTINS`].
+///
+/// A name absent from the known table fails at compile time, so a factory can
+/// never carry a default/replaceable flag that disagrees with the catalog.
+#[allow(dead_code)] // Every use is inside a `#[cfg(feature = ...)]` row.
+const fn builtin_def(
+    name: &'static str,
+    factory: fn() -> Arc<dyn AgentPlugin>,
+    rewire: Option<BuiltinRewire>,
+) -> BuiltinExtensionDef {
+    let row = pir_builtins::known_or_panic(name);
+    BuiltinExtensionDef {
+        name,
+        replaceable: row.replaceable,
+        factory,
+        rewire,
+        default_enabled: row.default_enabled,
+    }
 }
 
 /// The builtin factory list, upstream
 /// `extensionFactories = [...builtInExtensions, ...]`.
+///
+/// This table owns the name → factory → rewire mapping only. The order,
+/// `default_enabled` and `replaceable` of every row come from
+/// [`pir_builtins::KNOWN_BUILTINS`], which is the single metadata source; the
+/// order of this array is therefore not semantically meaningful, but it is
+/// kept in registration order for readability.
 ///
 /// >>> ADD NEW RUST BUILTINS HERE <<<
 pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
@@ -202,47 +179,31 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // build without the `subagent` feature, so `builtin:subagent` reports the
     // unknown-builtin error there.
     #[cfg(feature = "subagent")]
-    BuiltinExtensionDef {
-        name: "subagent",
-        replaceable: true,
-        factory: new_subagent_plugin,
-        rewire: Some(rewire_subagent),
-        default_enabled: true,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::SUBAGENT,
+        new_subagent_plugin,
+        Some(rewire_subagent),
+    ),
     // The mode HOST: the active session mode, the approval queue, the foreman
     // journal, the execution contract, the status cells and the mode panel.
     // Every one of those must have exactly one owner, which is why the modes
     // themselves are separate plugins and this one is not a mode.
     #[cfg(feature = "subagent")]
-    BuiltinExtensionDef {
-        name: "mode",
-        replaceable: true,
-        factory: new_mode_plugin,
-        rewire: None,
-        default_enabled: true,
-    },
+    builtin_def(pir_plugin_api::builtin_names::MODE, new_mode_plugin, None),
     // `foreman`: a plugin-defined mode. Read-only router; delegates every
     // mutation through `subagent` and requires an independent reviewer PASS
     // before the run may settle.
     #[cfg(feature = "foreman")]
-    BuiltinExtensionDef {
-        name: "foreman",
-        replaceable: true,
-        factory: new_foreman_plugin,
-        rewire: None,
-        default_enabled: true,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::FOREMAN,
+        new_foreman_plugin,
+        None,
+    ),
     // `plan`: a plugin-defined mode. Read-only investigation that exits through
     // its own `submit_plan` tool; the plan of record is
     // `<session>.plan.json`, with an ordered check-list.
     #[cfg(feature = "plan")]
-    BuiltinExtensionDef {
-        name: "plan",
-        replaceable: true,
-        factory: new_plan_plugin,
-        rewire: None,
-        default_enabled: true,
-    },
+    builtin_def(pir_plugin_api::builtin_names::PLAN, new_plan_plugin, None),
     // The native MCP client integration (upstream
     // packages/coding-agent/src/extensions/mcp): server lifecycle, tool
     // exposure (`mcp__<server>__<tool>`), `mcp_servers_change` events.
@@ -250,13 +211,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // it; `--no-mcp` disables it outright. Absent in a build without the `mcp`
     // feature, so `builtin:mcp` reports the unknown-builtin error there.
     #[cfg(feature = "mcp")]
-    BuiltinExtensionDef {
-        name: "mcp",
-        replaceable: true,
-        factory: new_mcp_plugin,
-        rewire: Some(rewire_mcp),
-        default_enabled: false,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::MCP,
+        new_mcp_plugin,
+        Some(rewire_mcp),
+    ),
     // pi's codemode tool-composition sandbox (upstream
     // packages/coding-agent/src/extensions/codemode), ported natively: a
     // minimal QuickJS runtime per call whose only capability is the
@@ -265,13 +224,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // `extensions` feature (no embedded QuickJS engine), so `builtin:codemode`
     // reports the unknown-builtin error there.
     #[cfg(feature = "extensions")]
-    BuiltinExtensionDef {
-        name: "codemode",
-        replaceable: true,
-        factory: new_codemode_plugin,
-        rewire: None,
-        default_enabled: false,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::CODEMODE,
+        new_codemode_plugin,
+        None,
+    ),
     // The native `context-mode` port: "think in code" execution
     // (`ctx_execute` / `ctx_execute_file`: only stdout enters context) plus an
     // FTS5/BM25 knowledge base (`ctx_index` / `ctx_search` /
@@ -286,13 +243,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // `context-mode` feature, so `builtin:context-mode` reports the
     // unknown-builtin error there.
     #[cfg(feature = "context-mode")]
-    BuiltinExtensionDef {
-        name: "context-mode",
-        replaceable: true,
-        factory: new_context_mode_plugin,
-        rewire: None,
-        default_enabled: false,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::CONTEXT_MODE,
+        new_context_mode_plugin,
+        None,
+    ),
     // The BM25 tool_search builtin (upstream extensions/tool-search):
     // searches the NOT-yet-active codemode/deferred tools and loads the
     // matches (`defaultActive: false`; activated via `--tools` /
@@ -304,13 +259,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // recognizes a `tool_search`-named tool whether or not this builtin is
     // compiled in).
     #[cfg(feature = "tool-search")]
-    BuiltinExtensionDef {
-        name: "tool-search",
-        replaceable: true,
-        factory: new_tool_search_plugin,
-        rewire: None,
-        default_enabled: false,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::TOOL_SEARCH,
+        new_tool_search_plugin,
+        None,
+    ),
     // pi-tool-repair (monotykamary/pi-tool-repair 0.3.6), ported natively:
     // the assistant `message_end` repair pipeline (GLM token-leak strip,
     // anchor-bleed strip, grammar-leak recovery, live-schema repair, phantom
@@ -330,13 +283,11 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // `pi-tool-repair` fallback then stays on the plan — the same shape as a
     // `disabledBuiltinExtensions` omission).
     #[cfg(feature = "tool-repair")]
-    BuiltinExtensionDef {
-        name: "tool-repair",
-        replaceable: true,
-        factory: new_tool_repair_plugin,
-        rewire: None,
-        default_enabled: false,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::TOOL_REPAIR,
+        new_tool_repair_plugin,
+        None,
+    ),
     // The npm `@juicesharp/rpiv-todo` 2.12.0 package ported natively: the
     // model-facing `todo` task list (six actions, the status machine,
     // blockedBy edges, tombstones, the response envelope) plus the `/todos`
@@ -348,13 +299,7 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // unknown-builtin error there. v1 scope (no TUI panel, no i18n, no
     // settings): `docs/todo-builtin.md`.
     #[cfg(feature = "todo")]
-    BuiltinExtensionDef {
-        name: "todo",
-        replaceable: true,
-        factory: new_todo_plugin,
-        rewire: None,
-        default_enabled: true,
-    },
+    builtin_def(pir_plugin_api::builtin_names::TODO, new_todo_plugin, None),
     // The embedded `cm-memory` engine: the model-facing `memory` tool with a
     // CLI-shaped action enum, the `/memory` command, and the input auto-recall
     // hook. The store lives next to the session transcript by default (see
@@ -363,68 +308,61 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // without the `memory` feature, so `builtin:memory` reports the
     // unknown-builtin error there.
     #[cfg(feature = "memory")]
-    BuiltinExtensionDef {
-        name: "memory",
-        replaceable: true,
-        factory: new_memory_plugin,
-        rewire: Some(rewire_memory),
-        default_enabled: false,
-    },
+    builtin_def(
+        pir_plugin_api::builtin_names::MEMORY,
+        new_memory_plugin,
+        Some(rewire_memory),
+    ),
     // pi-phone, ported natively: the phone-first remote UI (local HTTP+WS
     // server, parent-session mirror, parallel RPC sessions, Tailscale).
     // DEFAULT OFF: it binds a local port and holds a server task, so it joins
     // the default plan only when named explicitly (`builtin:phone` in settings
     // or `-e`); the JS `@malinamnam/pi-phone` package is default-disabled too.
     #[cfg(feature = "phone")]
-    BuiltinExtensionDef {
-        name: "phone",
-        replaceable: true,
-        factory: new_phone_plugin,
-        rewire: None,
-        default_enabled: false,
-    },
+    builtin_def(pir_plugin_api::builtin_names::PHONE, new_phone_plugin, None),
 ];
 
-/// Names of every registered builtin.
-pub fn builtin_catalog() -> BuiltinCatalog {
-    BuiltinCatalog::new(BUILTIN_EXTENSION_FACTORIES)
-}
-
 /// The feature-independent builtin metadata table (order, default-enable
-/// flags, host feature per builtin) owned by the `pir-builtins` crate.
+/// flags, replaceable flag, host feature per builtin) owned by the
+/// `pir-builtins` crate.
 ///
-/// Re-exported here because [`BUILTIN_EXTENSION_FACTORIES`] must agree with it
-/// on order and flags; `tests/builtin_catalog_agreement.rs` pins that, so the
-/// two tables cannot drift while both exist.
+/// Re-exported here because [`BUILTIN_EXTENSION_FACTORIES`] reads its flags
+/// from it through [`pir_builtins::known_or_panic`]; the order of
+/// [`builtin_names`] is this table's order.
 pub use pir_builtins::{KnownBuiltin, KNOWN_BUILTINS};
 
+/// Names of every builtin this build compiled in, in registration order.
+///
+/// The order is [`KNOWN_BUILTINS`]'s, not the factory array's: a factory row
+/// whose feature is off is skipped, and the relative order of the compiled-in
+/// names therefore matches the catalog table exactly.
 pub fn builtin_names() -> Vec<&'static str> {
-    active_builtin_catalog().names()
+    KNOWN_BUILTINS
+        .iter()
+        .map(|row| row.name)
+        .filter(|name| builtin_extension_def(name).is_some())
+        .collect()
 }
 
 /// Look up a builtin factory by `builtin:<name>` name.
-///
-/// Consults the installed application catalog first and falls back to the
-/// legacy in-core table when none was installed.
 pub fn builtin_extension_def(name: &str) -> Option<&'static BuiltinExtensionDef> {
-    match installed_builtin_catalog() {
-        Some(catalog) => catalog.entries.iter().find(|entry| entry.name == name),
-        None => BUILTIN_EXTENSION_FACTORIES
-            .iter()
-            .find(|entry| entry.name == name),
-    }
+    BUILTIN_EXTENSION_FACTORIES
+        .iter()
+        .find(|entry| entry.name == name)
 }
 
-/// Catalog-aware twin of [`missing_builtin_message`]: a name absent from
-/// `catalog` is reported as unknown unless the legacy table knows it (a
-/// trimmed legacy build), in which case the missing-feature diagnostic stays.
-pub fn missing_builtin_message_in(name: &str, catalog: &BuiltinCatalog) -> String {
-    if catalog.contains(name) {
-        return format!(
-            "Built-in extension `{BUILTIN_PATH_PREFIX}{name}` is not available in the active catalog"
-        );
-    }
-    missing_builtin_message(name)
+/// The engine identity for one compiled-in builtin, with the factory table's
+/// `replaceable` flag applied.
+///
+/// Every concrete plugin used to repeat `let mut info =
+/// PluginInfo::builtin(...); info.replaceable = builtin_extension_def(...)`,
+/// with a literal name in both places. One helper keeps the name and the flag
+/// in one place; a name with no factory row (possible only for a protocol-only
+/// shell such as `foreman`) falls back to `replaceable: false`.
+pub fn builtin_plugin_info(name: &str) -> super::source::PluginInfo {
+    let mut info = super::source::PluginInfo::builtin(name);
+    info.replaceable = builtin_extension_def(name).is_some_and(|def| def.replaceable);
+    info
 }
 
 /// Diagnostic for a `builtin:<name>` pseudo-path that did not resolve.
@@ -452,7 +390,7 @@ pub fn missing_builtin_message(name: &str) -> String {
 /// unknown name (the caller reports the upstream
 /// `Unknown built-in extension:` error).
 pub fn instantiate_builtin(name: &str) -> Option<Arc<dyn AgentPlugin>> {
-    active_builtin_catalog().resolve(name)
+    builtin_catalog().resolve(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -581,11 +519,12 @@ pub mod context_mode;
 
 /// The registered `tool_search` tool name (upstream `TOOL_SEARCH_TOOL_NAME`).
 ///
-/// Defined here, NOT in the gated `tool_search` module: the MCP reach layer
-/// (`builtin::mcp`'s discovery activation and `agent_session::mcp_reach`)
-/// recognizes a tool registered under this name — the builtin's or a user JS
-/// extension's — in every build, with or without the `tool-search` feature.
-pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
+/// Owned by the engine-free `pir-builtin-tool-search` crate, re-exported here
+/// for the MCP reach layer (`builtin::mcp`'s discovery activation and
+/// `agent_session::mcp_reach`), which recognizes a tool registered under this
+/// name — the builtin's or a user JS extension's — in every build, with or
+/// without the `tool-search` feature.
+pub use pir_builtin_tool_search::TOOL_SEARCH_TOOL_NAME;
 
 #[cfg(feature = "tool-search")]
 pub mod tool_search;

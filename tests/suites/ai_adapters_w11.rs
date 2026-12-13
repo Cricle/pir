@@ -1496,3 +1496,33 @@ fn responses_request_options_override_the_reasoning_summary() {
         json!({"effort": "high", "summary": "detailed"})
     );
 }
+
+/// Upstream fcc33744b: switching thinking level back to off on a
+/// mid-convo-effort model must ride a `configuration_update` item with
+/// effort "none", while the request's reasoning effort stays pinned to
+/// "medium". Filtering off broke the cached prompt prefix.
+#[test]
+fn responses_configuration_update_covers_switching_off() {
+    let mut model = base_model("openai-responses", "openai", "gpt-5.5");
+    model.reasoning = true;
+    let compat = ResponsesCompat::default();
+    let options = StreamOptions {
+        reasoning: Some(ThinkingLevel::Off),
+        ..StreamOptions::default()
+    };
+    let params = build_responses_params(
+        &model,
+        &Context {
+            messages: vec![user_message("hi")],
+            ..Context::default()
+        },
+        &options,
+        &compat,
+        &ResponsesWireOptions::new("gpt-5.5").with_configuration_update_effort(Some("none")),
+    )
+    .expect("params");
+    assert_eq!(params["reasoning"]["effort"], "medium");
+    let input = params["input"].as_array().expect("input");
+    assert_eq!(input.last().unwrap()["type"], "configuration_update");
+    assert_eq!(input.last().unwrap()["reasoning"]["effort"], "none");
+}

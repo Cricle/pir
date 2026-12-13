@@ -401,6 +401,32 @@ fn history_browse_uses_visual_gates() {
     assert_eq!(editor.get_text(), "draft");
 }
 
+/// Undo exits history browsing like any other edit (upstream
+/// `editor.ts::undo` -> `exitHistoryBrowsing`). Without it the editor stays
+/// in browsing mode: a later Down restores a stale captured draft.
+#[test]
+fn undo_exits_history_browsing() {
+    let editor = Editor::new();
+    editor.set_text("old");
+    assert_eq!(editor.submit().as_deref(), Some("old"));
+    editor.set_text("draft");
+    editor.move_cursor_home();
+    editor.history_navigate(-1);
+    assert!(editor.is_browsing_history());
+    assert_eq!(editor.get_text(), "old");
+
+    editor.undo();
+    assert!(
+        !editor.is_browsing_history(),
+        "undo must exit history browsing"
+    );
+    // Down is no longer interpreted as "newer history"; the editor content
+    // stays as restored by undo.
+    let before = editor.get_text();
+    editor.history_navigate(1);
+    assert_eq!(editor.get_text(), before);
+}
+
 // ---------------------------------------------------------------------------
 // Fix 6: backslash-Enter submit gate
 // ---------------------------------------------------------------------------

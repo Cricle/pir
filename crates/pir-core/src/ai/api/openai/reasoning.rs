@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 // live in the core (`crate::ai::api`) and keep compiling when `provider-openai`
 // is off; `openai` re-exports them for external users.
 use crate::ai::api::thinking_budget_for_level;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// Whitelisted raw reasoning field names on assistant messages (upstream
 /// `OPENAI_COMPLETIONS_REASONING_FIELDS`); e.g. llama.cpp + gpt-oss.
@@ -19,13 +19,59 @@ fn is_openai_completions_reasoning_field(field: &str) -> bool {
     OPENAI_COMPLETIONS_REASONING_FIELDS.contains(&field)
 }
 
+/// A stored thinking signature decoded into one of upstream's three replay
+/// shapes (`CompletionsThinkingSignature`).
+enum ThinkingSignature {
+    Field(&'static str),
+    Details(Vec<Value>),
+    Opaque {
+        field: Option<&'static str>,
+        opaque: String,
+    },
+}
+
+fn decode_thinking_signature(signature: Option<&str>) -> Option<ThinkingSignature> {
+    let signature = signature?;
+    if is_openai_completions_reasoning_field(signature) {
+        return Some(ThinkingSignature::Field(match signature {
+            "reasoning" => "reasoning",
+            "reasoning_content" => "reasoning_content",
+            _ => "reasoning_text",
+        }));
+    }
+    match signature.as_bytes().first()? {
+        b'[' => parse_openai_reasoning_details(Some(signature)).map(ThinkingSignature::Details),
+        b'{' => {
+            let parsed: Value = serde_json::from_str(signature).ok()?;
+            let object = parsed.as_object()?;
+            let opaque = object.get("reasoning_opaque")?.as_str()?;
+            if opaque.is_empty() {
+                return None;
+            }
+            let field = match object.get("field") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(field)) if is_openai_completions_reasoning_field(field) => {
+                    Some(match field.as_str() {
+                        "reasoning" => "reasoning",
+                        "reasoning_content" => "reasoning_content",
+                        _ => "reasoning_text",
+                    })
+                }
+                _ => return None,
+            };
+            Some(ThinkingSignature::Opaque {
+                field,
+                opaque: opaque.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Replay reasoning metadata on assistant messages (upstream `convertMessages`,
-/// assistant branch): when a thinking block's `thinking_signature` parses as a
-/// valid `OpenAIReasoningDetail[]` it is sent verbatim as `reasoning_details`
-/// and the raw reasoning text field is suppressed; otherwise legacy encrypted
-/// reasoning recorded on tool calls is replayed as `reasoning_details`, and
-/// failing both the thinking text is replayed under the whitelisted field named
-/// by the signature.
+/// assistant branch): first a `reasoning_details` signature (or legacy
+/// encrypted tool-call details), then the latest `reasoning_opaque`, else the
+/// first non-empty thinking block's raw reasoning field.
 pub fn apply_assistant_reasoning(item: &mut Value, message: &AssistantMessage) {
     let thinking_blocks: Vec<&ThinkingContent> = message
         .content
@@ -35,9 +81,12 @@ pub fn apply_assistant_reasoning(item: &mut Value, message: &AssistantMessage) {
             _ => None,
         })
         .collect();
+    let signatures: Vec<Option<ThinkingSignature>> = thinking_blocks
+        .iter()
+        .map(|block| decode_thinking_signature(block.thinking_signature.as_deref()))
+        .collect();
     // Upstream `legacyReasoningDetails`: encrypted reasoning persisted on tool
-    // calls before the dedicated thinking-signature slot existed. Only used
-    // when no thinking block carries the signed details.
+    // calls before the dedicated thinking-signature slot existed.
     let legacy_details: Vec<Value> = message
         .content
         .iter()
@@ -48,36 +97,56 @@ pub fn apply_assistant_reasoning(item: &mut Value, message: &AssistantMessage) {
             _ => None,
         })
         .collect();
-    let preserved_reasoning_details = thinking_blocks
+    let details = signatures
         .iter()
-        .find_map(|block| parse_openai_reasoning_details(block.thinking_signature.as_deref()))
-        .or_else(|| (!legacy_details.is_empty()).then_some(legacy_details));
-    if let Some(details) = preserved_reasoning_details {
+        .find_map(|signature| match signature {
+            Some(ThinkingSignature::Details(details)) => Some(details.clone()),
+            _ => None,
+        })
+        .or_else(|| (!legacy_details.is_empty()).then_some(legacy_details.clone()));
+    if let Some(details) = details {
         item["reasoning_details"] = Value::Array(details);
         return;
     }
-    let non_empty: Vec<&ThinkingContent> = thinking_blocks
-        .into_iter()
-        .filter(|block| !block.thinking.trim().is_empty())
-        .collect();
-    if let Some(first) = non_empty.first() {
-        if let Some(field) = first.thinking_signature.as_deref() {
-            // Upstream renames opencode-go's `reasoning` marker to
-            // `reasoning_content` on replay so the gateway accepts it.
-            let field = if message.provider == "opencode-go" && field == "reasoning" {
-                "reasoning_content"
-            } else {
-                field
-            };
-            if is_openai_completions_reasoning_field(field) {
-                let joined = non_empty
-                    .iter()
-                    .map(|block| block.thinking.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                item[field] = json!(joined);
-            }
+    // Latest opaque wins across thinking blocks (upstream `findLast`).
+    let opaque = signatures
+        .iter()
+        .rev()
+        .find_map(|signature| match signature {
+            Some(ThinkingSignature::Opaque { opaque, .. }) => Some(opaque.clone()),
+            _ => None,
+        });
+    if let Some(opaque) = opaque {
+        item["reasoning_opaque"] = json!(opaque);
+    }
+    // Upstream takes the field from the signature of the FIRST non-empty
+    // thinking block (not from any later block that happens to carry one).
+    let first_non_empty = thinking_blocks
+        .iter()
+        .position(|block| !block.thinking.trim().is_empty());
+    let field =
+        first_non_empty.and_then(
+            |index| match signatures.get(index).and_then(|s| s.as_ref()) {
+                Some(ThinkingSignature::Field(field)) => Some(*field),
+                Some(ThinkingSignature::Opaque { field, .. }) => *field,
+                _ => None,
+            },
+        );
+    let field = field.map(|field| {
+        if message.provider == "opencode-go" && field == "reasoning" {
+            "reasoning_content"
+        } else {
+            field
         }
+    });
+    if let (Some(field), Some(_)) = (field, first_non_empty) {
+        let joined = thinking_blocks
+            .iter()
+            .filter(|block| !block.thinking.trim().is_empty())
+            .map(|block| block.thinking.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        item[field] = json!(joined);
     }
 }
 
@@ -275,12 +344,7 @@ pub fn is_openai_reasoning_detail(detail: &Value) -> bool {
     let Some(detail_type) = obj.get("type").and_then(Value::as_str) else {
         return false;
     };
-    let common_ok = matches!(
-        obj.get("id"),
-        None | Some(Value::Null) | Some(Value::String(_))
-    ) && matches!(obj.get("format"), None | Some(Value::String(_)))
-        && matches!(obj.get("index"), None | Some(Value::Number(_)));
-    if !common_ok {
+    if !has_valid_common_reasoning_detail_fields(obj) {
         return false;
     }
     match detail_type {
@@ -297,15 +361,66 @@ pub fn is_openai_reasoning_detail(detail: &Value) -> bool {
     }
 }
 
+/// Parse one streamed `choice.delta.reasoning_details` entry (upstream
+/// `parseOpenAIReasoningDetail`): a valid entry passes through unchanged, and
+/// a signature-only `reasoning.text` delta (no `text`, non-empty `signature`)
+/// is normalized to `text: ""` so the signature is retained instead of
+/// dropped. Anything else is ignored.
+pub fn parse_openai_reasoning_detail(detail: &Value) -> Option<Value> {
+    if is_openai_reasoning_detail(detail) {
+        return Some(detail.clone());
+    }
+    let obj = detail.as_object()?;
+    if !has_valid_common_reasoning_detail_fields(obj) {
+        return None;
+    }
+    if obj.get("type").and_then(Value::as_str) != Some("reasoning.text") {
+        return None;
+    }
+    if !matches!(obj.get("text"), None | Some(Value::Null)) {
+        return None;
+    }
+    let signature = obj.get("signature").and_then(Value::as_str)?;
+    if signature.is_empty() {
+        return None;
+    }
+    let mut normalized = obj.clone();
+    normalized.insert("text".into(), json!(""));
+    Some(Value::Object(normalized))
+}
+
+/// The common-field check shared by `is_openai_reasoning_detail` and the
+/// signature-only normalization (upstream `hasValidCommonReasoningDetailFields`).
+fn has_valid_common_reasoning_detail_fields(obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        obj.get("id"),
+        None | Some(Value::Null) | Some(Value::String(_))
+    ) && matches!(obj.get("format"), None | Some(Value::String(_)))
+        && matches!(obj.get("index"), None | Some(Value::Number(_)))
+}
+
 /// Merge one validated detail into the streamed list (upstream
 /// `appendOpenAIReasoningDetail`): consecutive same-type text/summary deltas
-/// concatenate, missing `id`/`format`/`index` are backfilled from the earlier
-/// entry, everything else is pushed as a discrete entry.
+/// with the same `index` concatenate, missing `id`/`format`/`index` are
+/// backfilled from the earlier entry, everything else is pushed as a discrete
+/// entry.
 pub fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
     let detail_type = detail.get("type").and_then(Value::as_str);
     if let Some(last) = details.last_mut() {
         let last_type = last.get("type").and_then(Value::as_str);
-        if detail_type == Some("reasoning.text") && last_type == Some("reasoning.text") {
+        // Entries with distinct `index` values are separate reasoning parts;
+        // merging them would glue two independent segments together
+        // (upstream `sameIndex` guard).
+        let same_index = match (detail.get("index"), last.get("index")) {
+            (Some(Value::Number(detail_index)), Some(Value::Number(last_index))) => {
+                detail_index == last_index
+            }
+            _ => true,
+        };
+        if same_index
+            && detail_type == Some("reasoning.text")
+            && last_type == Some("reasoning.text")
+        {
             concat_string_field(last, "text", detail, "text");
             // `signature ||=`: fill only when the earlier entry has none.
             let last_signature_empty =
@@ -320,7 +435,10 @@ pub fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) 
             fill_missing_common_reasoning_detail_fields(last, detail);
             return;
         }
-        if detail_type == Some("reasoning.summary") && last_type == Some("reasoning.summary") {
+        if same_index
+            && detail_type == Some("reasoning.summary")
+            && last_type == Some("reasoning.summary")
+        {
             concat_string_field(last, "summary", detail, "summary");
             fill_missing_common_reasoning_detail_fields(last, detail);
             return;

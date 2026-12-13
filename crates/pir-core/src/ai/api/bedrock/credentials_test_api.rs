@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use super::{
     AwsCredentials, CredentialCache, CredentialCacheKey, ResolvedBedrockAuth, ResolvedCredential,
 };
-use crate::ai::error::AiResult;
+use pir_ai_types::error::AiResult;
 
 /// A cache with an injected clock, TTL and refresh margin.
 pub struct Cache(CredentialCache);

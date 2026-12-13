@@ -91,8 +91,8 @@ fn reasoning_effort_maps_through_thinking_level_map() {
 use pir::ai::api::openai::{
     append_openai_reasoning_detail, apply_thinking_budget, build_openai_body,
     clamp_thinking_budget_to_answer_room, convert_messages, default_thinking_budget, detect_compat,
-    is_openai_reasoning_detail, openai_request_headers, parse_openai_reasoning_details,
-    parse_openai_sse,
+    is_openai_reasoning_detail, openai_request_headers, parse_openai_reasoning_detail,
+    parse_openai_reasoning_details, parse_openai_sse,
 };
 use pir::ai::types::{
     AssistantMessage, CacheRetention, ContentBlock, Context, Message, ProviderHeaders, StopReason,
@@ -308,6 +308,100 @@ fn reasoning_detail_validation_matches_upstream() {
     assert!(parse_openai_reasoning_details(None).is_none());
 }
 
+/// Signature-only `reasoning.text` deltas (upstream
+/// `parseOpenAIReasoningDetail`: `{...detail, text: ""}`) must be kept so the
+/// thinking signature survives; a payload without any text and a signature is
+/// the shape OpenRouter streams at block end.
+#[test]
+fn reasoning_detail_accepts_a_signature_only_text_delta() {
+    let signature_only = serde_json::json!({
+        "type": "reasoning.text", "signature": "sig-1", "id": "rs_1", "index": 0
+    });
+    assert!(
+        !is_openai_reasoning_detail(&signature_only),
+        "the strict validator still requires text"
+    );
+    let parsed = parse_openai_reasoning_detail(&signature_only).expect("normalized");
+    assert_eq!(parsed["text"], serde_json::json!(""));
+    assert_eq!(parsed["signature"], serde_json::json!("sig-1"));
+
+    // No signature, empty signature, or a non-text type: ignored.
+    assert!(parse_openai_reasoning_detail(&serde_json::json!({
+        "type": "reasoning.text", "text": null
+    }))
+    .is_none());
+    assert!(parse_openai_reasoning_detail(&serde_json::json!({
+        "type": "reasoning.text", "signature": ""
+    }))
+    .is_none());
+    // Malformed common fields still reject the entry.
+    assert!(parse_openai_reasoning_detail(&serde_json::json!({
+        "type": "reasoning.text", "signature": "s", "index": "zero"
+    }))
+    .is_none());
+}
+
+/// A streamed signature-only delta reaches the finalized thinking signature.
+#[test]
+fn streaming_signature_only_reasoning_detail_keeps_the_signature() {
+    let model = reasoning_model();
+    let body = format!(
+        "{}{}{}{}",
+        sse_chunk(serde_json::json!({
+            "reasoning_details": [
+                { "type": "reasoning.text", "index": 0, "text": "thought" }
+            ]
+        })),
+        sse_chunk(serde_json::json!({
+            "reasoning_details": [
+                { "type": "reasoning.text", "index": 0, "signature": "sig-final" }
+            ]
+        })),
+        sse_chunk(serde_json::json!({ "content": "answer" })),
+        sse_chunk_with_finish(serde_json::json!({}), serde_json::json!("stop")),
+    );
+    let events = parse_openai_sse(body.as_bytes(), &model).unwrap();
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done event");
+    let thinking = done
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Thinking(t) => Some(t),
+            _ => None,
+        })
+        .expect("thinking block");
+    let details: Vec<serde_json::Value> =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature")).unwrap();
+    assert_eq!(details.len(), 1, "one merged entry: {details:?}");
+    assert_eq!(details[0]["text"], "thought");
+    assert_eq!(details[0]["signature"], "sig-final");
+}
+
+/// Distinct `index` values are distinct reasoning parts (upstream `sameIndex`
+/// guard): same-type deltas must not merge across indices.
+#[test]
+fn reasoning_detail_merge_respects_the_index_guard() {
+    let mut details: Vec<serde_json::Value> = Vec::new();
+    for detail in [
+        serde_json::json!({ "type": "reasoning.text", "index": 0, "text": "a" }),
+        serde_json::json!({ "type": "reasoning.text", "index": 1, "text": "b" }),
+        serde_json::json!({ "type": "reasoning.text", "index": 1, "text": "c" }),
+        // Missing index never blocks a merge.
+        serde_json::json!({ "type": "reasoning.text", "text": "d" }),
+    ] {
+        append_openai_reasoning_detail(&mut details, &detail);
+    }
+    assert_eq!(details.len(), 2, "indices split the parts: {details:?}");
+    assert_eq!(details[0]["text"], "a");
+    assert_eq!(details[1]["text"], "bcd");
+}
+
 fn assistant_with_thinking(thinking: &str, signature: Option<&str>) -> Message {
     Message::Assistant(AssistantMessage {
         // Same provider/api/model as `reasoning_model()` so transform_messages
@@ -334,6 +428,246 @@ fn assistant_with_thinking(thinking: &str, signature: Option<&str>) -> Message {
 /// Replay: a thinking block whose signature parses as `OpenAIReasoningDetail[]`
 /// is sent verbatim as `reasoning_details` and the raw reasoning text field is
 /// suppressed; otherwise the raw field (whitelisted names only) carries the text.
+fn reasoning_copilot_model() -> pir::ai::types::Model {
+    let mut model = reasoning_model();
+    model.id = "copilot-thinking".into();
+    model.name = "Copilot Thinking".into();
+    model.api = "openai-completions".into();
+    model.provider = "github-copilot".into();
+    model.base_url = "https://api.individual.githubcopilot.com".into();
+    model
+}
+
+fn thinking_of(message: &AssistantMessage) -> &ThinkingContent {
+    message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Thinking(thinking) => Some(thinking),
+            _ => None,
+        })
+        .expect("thinking block")
+}
+
+fn frame(choice: serde_json::Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"id": "chatcmpl-opaque", "choices": [choice]})
+    )
+}
+
+#[test]
+fn reasoning_opaque_stream_writes_opaque_thinking_signature() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": "Read the readme"},
+        "finish_reason": null,
+    }));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": " first."},
+        "finish_reason": null,
+    })));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"reasoning_opaque": "opaque-1"},
+        "finish_reason": null,
+    })));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        "finish_reason": "tool_calls",
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let thinking = thinking_of(done);
+    assert_eq!(thinking.thinking, "Read the readme first.");
+    let signature: serde_json::Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature"))
+            .expect("json signature");
+    assert_eq!(signature["reasoning_opaque"], "opaque-1");
+    assert_eq!(signature["field"], "reasoning_text");
+
+    let context = Context {
+        system_prompt: None,
+        messages: vec![Message::Assistant(done.clone())],
+        tools: None,
+    };
+    let items = convert_messages(&model, &context, &OpenAiCompat::default());
+    assert_eq!(items[0]["reasoning_opaque"], "opaque-1");
+    assert_eq!(items[0]["reasoning_text"], "Read the readme first.");
+    assert!(items[0].get("reasoning_details").is_none());
+}
+
+#[test]
+fn reasoning_opaque_latest_value_wins() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": "one", "reasoning_opaque": "opaque-1"},
+        "finish_reason": null,
+    }));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {"reasoning_text": " two", "reasoning_opaque": "opaque-2"},
+        "finish_reason": "stop",
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let thinking = thinking_of(done);
+    assert_eq!(thinking.thinking, "one two");
+    let signature: serde_json::Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature"))
+            .expect("json signature");
+    assert_eq!(signature["reasoning_opaque"], "opaque-2");
+}
+
+#[test]
+fn reasoning_opaque_without_reasoning_text_replays_without_field() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {"content": "Checking.", "reasoning_opaque": "opaque-only"},
+        "finish_reason": null,
+    }));
+    body.push_str(&frame(json!({
+        "index": 0,
+        "delta": {},
+        "finish_reason": "stop",
+    })));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let thinking = thinking_of(done);
+    let signature: serde_json::Value =
+        serde_json::from_str(thinking.thinking_signature.as_deref().expect("signature"))
+            .expect("json signature");
+    assert_eq!(signature["reasoning_opaque"], "opaque-only");
+    assert!(signature.get("field").is_none());
+
+    let context = Context {
+        system_prompt: None,
+        messages: vec![Message::Assistant(done.clone())],
+        tools: None,
+    };
+    let items = convert_messages(&model, &context, &OpenAiCompat::default());
+    assert_eq!(items[0]["reasoning_opaque"], "opaque-only");
+    assert!(items[0].get("reasoning_text").is_none());
+}
+
+#[test]
+fn reasoning_details_take_precedence_over_reasoning_opaque() {
+    let model = reasoning_copilot_model();
+    let mut body = frame(json!({
+        "index": 0,
+        "delta": {
+            "reasoning_text": "hidden",
+            "reasoning_opaque": "opaque-1",
+            "reasoning_details": [{"type": "reasoning.encrypted", "id": "rs_1", "data": "enc"}],
+        },
+        "finish_reason": "stop",
+    }));
+    body.push_str("data: [DONE]\n\n");
+    let events = parse_openai_sse(body.as_bytes(), &model).expect("parses");
+    let done = events
+        .iter()
+        .find_map(|event| match event {
+            pir::ai::types::AssistantMessageEvent::Done { message, .. } => Some(message),
+            _ => None,
+        })
+        .expect("done");
+    let context = Context {
+        system_prompt: None,
+        messages: vec![Message::Assistant(done.clone())],
+        tools: None,
+    };
+    let items = convert_messages(&model, &context, &OpenAiCompat::default());
+    assert!(items[0].get("reasoning_details").is_some());
+    assert!(items[0].get("reasoning_opaque").is_none());
+    assert!(items[0].get("reasoning_text").is_none());
+}
+
+#[test]
+fn malformed_opaque_signature_is_ignored() {
+    for signature in [
+        r#"{"reasoning_opaque":""}"#,
+        r#"{"reasoning_opaque":"ok","field":"bad"}"#,
+        r#"{"field":"reasoning_text"}"#,
+    ] {
+        let context = Context {
+            system_prompt: None,
+            messages: vec![assistant_with_thinking("text", Some(signature))],
+            tools: None,
+        };
+        let items = convert_messages(&reasoning_model(), &context, &OpenAiCompat::default());
+        for field in [
+            "reasoning_opaque",
+            "reasoning",
+            "reasoning_content",
+            "reasoning_text",
+        ] {
+            assert!(
+                items[0].get(field).is_none(),
+                "signature {signature} must not emit {field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reasoning_opaque_not_replayed_to_another_model() {
+    let signature = r#"{"field":"reasoning_text","reasoning_opaque":"opaque-1"}"#;
+    // The history carries the Copilot model identity; replaying under a
+    // different model must drop the thinking block (and its opaque metadata).
+    let copilot = reasoning_copilot_model();
+    let message = Message::Assistant(AssistantMessage {
+        api: copilot.api.clone(),
+        provider: copilot.provider.clone(),
+        model: copilot.id.clone(),
+        content: vec![ContentBlock::Thinking(ThinkingContent {
+            thinking: "text".into(),
+            thinking_signature: Some(signature.into()),
+            redacted: false,
+        })],
+        ..AssistantMessage::default()
+    });
+    let context = Context {
+        system_prompt: None,
+        messages: vec![message],
+        tools: None,
+    };
+    let other = reasoning_model();
+    let items = convert_messages(&other, &context, &OpenAiCompat::default());
+    // Cross-model thinking is dropped as text, and a thinking-only assistant
+    // message has no visible content to send: the message disappears entirely.
+    assert!(
+        items.is_empty()
+            || (items[0].get("reasoning_opaque").is_none()
+                && items[0].get("reasoning_text").is_none())
+    );
+}
+
 #[test]
 fn reasoning_details_replay_suppresses_raw_reasoning_field() {
     let details = serde_json::json!([
@@ -1935,6 +2269,40 @@ fn models_json_provider_headers_survive_model_overrides() {
             .and_then(|headers| headers.get("X-Provider"))
             .map(String::as_str),
         Some("p")
+    );
+}
+
+/// A `modelOverrides.compat` block merges over the built-in compat instead of
+/// replacing it (upstream `mergeCompat` in provider-composer.ts:125-145). A
+/// one-field override must not drop unrelated catalog flags such as
+/// `supportsStrictTools` (PIR-BIN-176).
+#[test]
+fn models_json_model_override_compat_merges_builtin_flags() {
+    let config = parse_pi_config(
+        r#"{
+            "providers": {
+                "anthropic": {
+                    "modelOverrides": {
+                        "claude-haiku-4-5": {
+                            "compat": { "supportsDeveloperRole": true }
+                        }
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("parse models.json");
+    let models = merge_pi_config(&config).expect("merge");
+    let model = models
+        .iter()
+        .find(|model| model.provider == "anthropic" && model.id == "claude-haiku-4-5")
+        .expect("overridden model");
+    let compat = model.compat.as_ref().expect("compat carried");
+    assert_eq!(compat.supports_developer_role, Some(true));
+    assert_eq!(
+        compat.supports_strict_tools,
+        Some(true),
+        "the built-in compat flag must survive a one-field override: {compat:?}"
     );
 }
 

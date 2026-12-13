@@ -1,40 +1,43 @@
 //! Aggregate catalog for the independent builtin implementation crates.
 //!
-//! This crate owns the builtin ORDER, the default-enable flags and the
-//! host-feature mapping. It depends only on `pir-plugin-api` and the builtin
-//! implementation crates — never on `pir-core` or `pir-sdk`, so the engine can
-//! consume the catalog without any dependency back into the implementations.
+//! This crate owns the builtin ORDER, the default-enable flags, the
+//! replaceable flag and the host-feature mapping. It depends only on
+//! `pir-plugin-api` and the builtin implementation crates — never on
+//! `pir-core` or `pir-sdk`, so the engine can consume the catalog without any
+//! dependency back into the implementations.
 //!
-//! The order matches the historical in-core table: `subagent, mode, mcp,
-//! codemode, context-mode, tool-search, tool-repair, todo, memory, phone`.
+//! The order matches the historical in-core table: `subagent, mode, foreman,
+//! plan, mcp, codemode, context-mode, tool-search, tool-repair, todo, memory,
+//! phone`.
 //!
 //! ## The default plan is deliberately small
 //!
-//! Only `todo`, `subagent` and `mode` are default-on. Everything else —
-//! `mcp`, `codemode`, `context-mode`, `tool-search`, `tool-repair`, `memory`,
-//! `phone` — is default-off and joins a session only when something names it
-//! (`-e builtin:<name>`, `settings.extensions`, `+builtin:<name>`, or the
-//! `--tools` selection for a tool it registers). The reason is a measured one:
-//! the full plan declared 25 tools at 39,530 bytes of `tools[]` schema against
-//! upstream's 4 tools / 2,527 bytes, and 48% of that payload was the twelve
-//! `ctx_*` tools, which produced **zero** calls across six measured runs of a
-//! read-and-edit task. Paying for that much schema on every request to expose
-//! tools the model declines is the cost this default avoids. `phone` was
-//! already default-off for its own reason (it binds a local port and holds a
-//! server task).
+//! Only `subagent`, `mode`, `foreman`, `plan` and `todo` are default-on.
+//! Everything else — `mcp`, `codemode`, `context-mode`, `tool-search`,
+//! `tool-repair`, `memory`, `phone` — is default-off and joins a session only
+//! when something names it (`-e builtin:<name>`, `settings.extensions`,
+//! `+builtin:<name>`, or the `--tools` selection for a tool it registers). The
+//! reason is a measured one: the full plan declared 25 tools at 39,530 bytes
+//! of `tools[]` schema against upstream's 4 tools / 2,527 bytes, and 48% of
+//! that payload was the twelve `ctx_*` tools, which produced **zero** calls
+//! across six measured runs of a read-and-edit task. Paying for that much
+//! schema on every request to expose tools the model declines is the cost this
+//! default avoids. `phone` was already default-off for its own reason (it
+//! binds a local port and holds a server task).
 //!
-//! ## Two projections of one table
+//! ## One table, two projections
 //!
 //! [`KNOWN_BUILTINS`] is the feature-independent table: order, default-enable
-//! flag and the HOST engine's cargo feature for every builtin this workspace
-//! knows about. A host reads it to explain a *missing* builtin ("not compiled
-//! into this build: the `mcp` feature is off"), which by definition needs rows
-//! this build does not have.
+//! flag, replaceable flag and the HOST engine's cargo feature for every
+//! builtin this workspace knows about. A host reads it to explain a *missing*
+//! builtin ("not compiled into this build: the `mcp` feature is off"), which
+//! by definition needs rows this build does not have. `pir-core`'s factory
+//! table reads the same rows through [`known_or_panic`], so the metadata has
+//! exactly one owner.
 //!
 //! [`descriptors`] is the same table projected onto this crate's enabled
-//! features: the subset that is actually instantiable here. The order and the
-//! flags come from [`KNOWN_BUILTINS`], so the two can never drift; a test pins
-//! that (`tests/catalog.rs`).
+//! features: the subset that is actually instantiable here. Every field comes
+//! from [`KNOWN_BUILTINS`]; a test pins that (`tests/catalog.rs`).
 
 #![deny(unsafe_code)]
 
@@ -53,6 +56,9 @@ pub struct KnownBuiltin {
     /// Whether a default extension plan includes this builtin when nothing
     /// names it explicitly.
     pub default_enabled: bool,
+    /// Whether a non-replaceable plugin registering the same tool/command/flag
+    /// name replaces (omits) this builtin (upstream `omitReplacedExtensions`).
+    pub replaceable: bool,
     /// This crate's own feature gate (identical to `name` for every builtin
     /// today, but kept explicit so a rename cannot silently change the gate).
     pub feature: &'static str,
@@ -62,85 +68,135 @@ pub struct KnownBuiltin {
 /// of which features are enabled.
 pub const KNOWN_BUILTINS: [KnownBuiltin; 12] = [
     KnownBuiltin {
-        name: "subagent",
+        name: pir_plugin_api::builtin_names::SUBAGENT,
         host_feature: "subagent",
         default_enabled: true,
+        replaceable: true,
         feature: "subagent",
     },
     KnownBuiltin {
-        name: "mode",
+        name: pir_plugin_api::builtin_names::MODE,
         host_feature: "subagent",
         default_enabled: true,
+        replaceable: true,
         feature: "mode",
     },
     KnownBuiltin {
-        name: "foreman",
+        name: pir_plugin_api::builtin_names::FOREMAN,
         // Its own host feature: enabling it implies `subagent` (both modes
         // delegate or fence delegation), but the name stays one-to-one so a
         // build can drop one mode without dropping the other.
         host_feature: "foreman",
         default_enabled: true,
+        replaceable: true,
         feature: "foreman",
     },
     KnownBuiltin {
-        name: "plan",
+        name: pir_plugin_api::builtin_names::PLAN,
         host_feature: "plan",
         default_enabled: true,
+        replaceable: true,
         feature: "plan",
     },
     KnownBuiltin {
-        name: "mcp",
+        name: pir_plugin_api::builtin_names::MCP,
         host_feature: "mcp",
         default_enabled: false,
+        replaceable: true,
         feature: "mcp",
     },
     KnownBuiltin {
-        name: "codemode",
+        name: pir_plugin_api::builtin_names::CODEMODE,
         host_feature: "extensions",
         default_enabled: false,
+        replaceable: true,
         feature: "codemode",
     },
     KnownBuiltin {
-        name: "context-mode",
+        name: pir_plugin_api::builtin_names::CONTEXT_MODE,
         host_feature: "context-mode",
         default_enabled: false,
+        replaceable: true,
         feature: "context-mode",
     },
     KnownBuiltin {
-        name: "tool-search",
+        name: pir_plugin_api::builtin_names::TOOL_SEARCH,
         host_feature: "tool-search",
         default_enabled: false,
+        replaceable: true,
         feature: "tool-search",
     },
     KnownBuiltin {
-        name: "tool-repair",
+        name: pir_plugin_api::builtin_names::TOOL_REPAIR,
         host_feature: "tool-repair",
         default_enabled: false,
+        replaceable: true,
         feature: "tool-repair",
     },
     KnownBuiltin {
-        name: "todo",
+        name: pir_plugin_api::builtin_names::TODO,
         host_feature: "todo",
         default_enabled: true,
+        replaceable: true,
         feature: "todo",
     },
     KnownBuiltin {
-        name: "memory",
+        name: pir_plugin_api::builtin_names::MEMORY,
         host_feature: "memory",
         default_enabled: false,
+        replaceable: true,
         feature: "memory",
     },
     KnownBuiltin {
-        name: "phone",
+        name: pir_plugin_api::builtin_names::PHONE,
         host_feature: "phone",
         default_enabled: false,
+        replaceable: true,
         feature: "phone",
     },
 ];
 
 /// The known-builtin row for `name`, whether or not this build has it.
-pub fn known(name: &str) -> Option<KnownBuiltin> {
-    KNOWN_BUILTINS.iter().copied().find(|row| row.name == name)
+pub const fn known(name: &str) -> Option<KnownBuiltin> {
+    let mut index = 0;
+    while index < KNOWN_BUILTINS.len() {
+        let row = KNOWN_BUILTINS[index];
+        if str_eq(row.name, name) {
+            return Some(row);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// [`known`] for a name the caller spells as a literal: a missing row is a
+/// compile-time error rather than a `None` a host would have to handle.
+///
+/// This is how `pir-core`'s `BUILTIN_EXTENSION_FACTORIES` takes its
+/// `default_enabled`/`replaceable` flags from this table.
+pub const fn known_or_panic(name: &str) -> KnownBuiltin {
+    match known(name) {
+        Some(row) => row,
+        None => panic!("unknown builtin name"),
+    }
+}
+
+/// `PartialEq` for `&str` in a `const fn` (stable `str` comparison is not
+/// const-callable).
+const fn str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 /// The factory for one builtin, or `None` when this build disabled its
@@ -149,29 +205,29 @@ pub fn known(name: &str) -> Option<KnownBuiltin> {
 fn factory_for(name: &str) -> Option<pir_plugin_api::BuiltinPluginFactory> {
     match name {
         #[cfg(feature = "subagent")]
-        "subagent" => Some(subagent),
+        pir_plugin_api::builtin_names::SUBAGENT => Some(subagent),
         #[cfg(feature = "mode")]
-        "mode" => Some(mode),
+        pir_plugin_api::builtin_names::MODE => Some(mode),
         #[cfg(feature = "foreman")]
-        "foreman" => Some(foreman),
+        pir_plugin_api::builtin_names::FOREMAN => Some(foreman),
         #[cfg(feature = "plan")]
-        "plan" => Some(plan),
+        pir_plugin_api::builtin_names::PLAN => Some(plan),
         #[cfg(feature = "mcp")]
-        "mcp" => Some(mcp),
+        pir_plugin_api::builtin_names::MCP => Some(mcp),
         #[cfg(feature = "codemode")]
-        "codemode" => Some(codemode),
+        pir_plugin_api::builtin_names::CODEMODE => Some(codemode),
         #[cfg(feature = "context-mode")]
-        "context-mode" => Some(context_mode),
+        pir_plugin_api::builtin_names::CONTEXT_MODE => Some(context_mode),
         #[cfg(feature = "tool-search")]
-        "tool-search" => Some(tool_search),
+        pir_plugin_api::builtin_names::TOOL_SEARCH => Some(tool_search),
         #[cfg(feature = "tool-repair")]
-        "tool-repair" => Some(tool_repair),
+        pir_plugin_api::builtin_names::TOOL_REPAIR => Some(tool_repair),
         #[cfg(feature = "todo")]
-        "todo" => Some(todo),
+        pir_plugin_api::builtin_names::TODO => Some(todo),
         #[cfg(feature = "memory")]
-        "memory" => Some(memory),
+        pir_plugin_api::builtin_names::MEMORY => Some(memory),
         #[cfg(feature = "phone")]
-        "phone" => Some(phone),
+        pir_plugin_api::builtin_names::PHONE => Some(phone),
         _ => None,
     }
 }
@@ -190,7 +246,7 @@ pub fn descriptors() -> Vec<BuiltinDescriptor> {
             Some(BuiltinDescriptor {
                 name: row.name,
                 feature: row.host_feature,
-                replaceable: true,
+                replaceable: row.replaceable,
                 default_enabled: row.default_enabled,
                 factory,
             })

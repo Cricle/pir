@@ -85,7 +85,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::agent_loop::AgentEvent;
 use crate::agent::tool_batch::ToolExecutionEvent;
-use crate::ai::types::{AssistantMessageEvent, Usage};
+use pir_ai_types::{AssistantMessageEvent, Usage};
 
 /// One completed run's diagnostics: the per-turn breakdown plus the run
 /// totals and the two convenience extremes.

@@ -617,6 +617,12 @@ fn sandbox_command(args: &[&str], label: &str) -> (std::process::Command, std::p
 /// provider requests fail FAST with a non-retryable auth error.
 fn sandbox_models_json() -> String {
     let base_url = crate::common::sandbox_endpoint();
+    sandbox_models_json_at(base_url)
+}
+
+/// The same fixture pointed at an arbitrary endpoint (the counting sandbox
+/// hands out its own URL per test).
+fn sandbox_models_json_at(base_url: &str) -> String {
     format!(
         r#"{{"providers":{{"bench":{{"name":"rpc test","baseUrl":"{base_url}","apiKey":"x","api":"openai-completions","models":[{{"id":"bench-model","name":"bench","api":"openai-completions","baseUrl":"{base_url}","reasoning":false,"contextWindow":4096,"maxTokens":256,"input":["text"]}}]}}}}}}"#
     )
@@ -1119,5 +1125,197 @@ fn process_file_arguments_with_no_args_is_empty() {
     assert_eq!(
         process_file_arguments(&[], &temp.0).expect("expand"),
         String::new()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The print PROMPT SET (upstream `buildInitialMessage` + `runPrintMode`):
+// which prompts a run actually issues is observable only as provider requests
+// — an empty prompt and a skipped prompt both print an empty answer.
+// ---------------------------------------------------------------------------
+
+/// `pir print ""` must issue NO request. Upstream guards the initial turn with
+/// `if (initialMessage)` (print-mode.ts:137) and `buildInitialMessage` yields
+/// `undefined` for an empty join, so an empty initial prompt runs nothing.
+/// pir inserted the string unconditionally and sent one empty user turn.
+#[test]
+fn an_empty_initial_prompt_issues_no_request() {
+    let sandbox = crate::common::CountingSandbox::start();
+    let (mut command, home) = sandbox_command(&["print", ""], "print-empty");
+    let _ = std::fs::write(
+        home.join("agent").join("models.json"),
+        sandbox_models_json_at(sandbox.url()),
+    );
+    let output = command.output().expect("pir binary should start");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "an empty print pass exits 0: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        sandbox.requests(),
+        0,
+        "pir print \"\" must not send a prompt at all"
+    );
+}
+
+/// `pir "" "say hi"` must still prompt `say hi`. Upstream's follow-up
+/// `messages` loop is unconditional while only the initial turn is guarded,
+/// so the empty FIRST positional is not a prompt, but the second one is.
+/// pir gated the whole run on the initial message and exited 0 with zero
+/// requests — the follow-up never ran.
+#[test]
+fn an_empty_first_positional_keeps_the_following_prompt() {
+    let sandbox = crate::common::CountingSandbox::start();
+    let (mut command, home) = sandbox_command(&["", "say hi"], "print-empty-first");
+    let _ = std::fs::write(
+        home.join("agent").join("models.json"),
+        sandbox_models_json_at(sandbox.url()),
+    );
+    let output = command.output().expect("pir binary should start");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the follow-up request reaches the failing endpoint: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        sandbox.requests(),
+        1,
+        "the follow-up positional must be prompted exactly once"
+    );
+}
+
+/// The opt-in breakpoint continuation: `pir --resume` with NO prompt and
+/// `PIR_RESUME_ON_ERROR=1` must start the synthetic continuation turn, exactly
+/// like `pir print --resume` already did. Without the switch the promptless
+/// resume stays upstream's no-op (no request), which the second half pins.
+#[test]
+fn a_promptless_resume_starts_the_continuation_only_when_opted_in() {
+    // A session whose leaf assistant stopped with an error is the breakpoint
+    // `session_tail_is_error` detects.
+    let sandbox = crate::common::CountingSandbox::start();
+    let (mut command, home) = sandbox_command(&["--resume"], "resume-continuation");
+    let agent_dir = home.join("agent");
+    let cwd = std::env::current_dir()
+        .expect("cwd")
+        .to_string_lossy()
+        .into_owned();
+    // `--resume` scans the resolved session dir itself: the default is
+    // `<agent>/sessions/<encoded-cwd>/` (the layout the real CLI created in
+    // this round's live probes).
+    let sessions = pir::session_manager::default_session_dir_path_in(&agent_dir, &cwd);
+    let _ = std::fs::create_dir_all(&sessions);
+    let mut manager =
+        pir::session_manager::SessionManager::create(&cwd, &sessions).expect("create session");
+    // A resumed run resolves its model from the RECORDED branch first
+    // (`is_continuing` skips the first-scoped-model step), so the fixture has
+    // to name the model the sandbox catalog provides. The change is the ROOT
+    // entry (upstream `createAgentSession`'s startup state), which also keeps
+    // the error assistant the LEAF `session_tail_is_error` inspects.
+    manager
+        .append_model_change("bench", "bench-model")
+        .expect("record model");
+    let user = pir::ai::types::Message::User(pir::ai::types::UserMessage {
+        role: pir::ai::types::UserRole::User,
+        content: vec![pir::ai::types::ContentBlock::Text(
+            pir::ai::types::TextContent {
+                text: "build a thing".to_owned(),
+                text_signature: None,
+            },
+        )],
+        tools_added: None,
+        tools_removed: None,
+        sections: None,
+        timestamp: 0,
+    });
+    manager.append_message(user).expect("append user");
+    manager
+        .append_message(pir::ai::types::Message::Assistant(
+            pir::ai::types::AssistantMessage {
+                // The recorded-model scan reads the LEAF assistant's
+                // provider/model, so the error carries the same model the
+                // model_change named (an all-default assistant would record
+                // the empty "/" pair and shadow the root change).
+                provider: "bench".to_owned(),
+                model: "bench-model".to_owned(),
+                stop_reason: pir::ai::types::StopReason::Error,
+                ..Default::default()
+            },
+        ))
+        .expect("append error leaf");
+    // Release the id claim (`create` holds it until the header is written or
+    // the manager drops), or the child refuses the session as "already in
+    // use by another process".
+    drop(manager);
+    let _ = std::fs::write(
+        agent_dir.join("models.json"),
+        sandbox_models_json_at(sandbox.url()),
+    );
+    command.env("PIR_RESUME_ON_ERROR", "1");
+    let output = command.output().expect("pir binary should start");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the continuation request reaches the failing endpoint: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        sandbox.requests() >= 1,
+        "PIR_RESUME_ON_ERROR=1 must inject the continuation turn (got {} requests; stderr: {})",
+        sandbox.requests(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_promptless_resume_without_the_switch_issues_no_request() {
+    let sandbox = crate::common::CountingSandbox::start();
+    let (mut command, home) = sandbox_command(&["--resume"], "resume-no-switch");
+    let agent_dir = home.join("agent");
+    let cwd = std::env::current_dir()
+        .expect("cwd")
+        .to_string_lossy()
+        .into_owned();
+    let sessions = pir::session_manager::default_session_dir_path_in(&agent_dir, &cwd);
+    let _ = std::fs::create_dir_all(&sessions);
+    let mut manager =
+        pir::session_manager::SessionManager::create(&cwd, &sessions).expect("create session");
+    // Root model change first (the resumed branch records the model it ran
+    // with), then the transcript that becomes the leaf.
+    manager
+        .append_model_change("bench", "bench-model")
+        .expect("record model");
+    manager
+        .append_message(pir::ai::types::Message::User(pir::ai::types::UserMessage {
+            role: pir::ai::types::UserRole::User,
+            content: vec![pir::ai::types::ContentBlock::Text(
+                pir::ai::types::TextContent {
+                    text: "build a thing".to_owned(),
+                    text_signature: None,
+                },
+            )],
+            tools_added: None,
+            tools_removed: None,
+            sections: None,
+            timestamp: 0,
+        }))
+        .expect("append user");
+    drop(manager);
+    let _ = std::fs::write(
+        agent_dir.join("models.json"),
+        sandbox_models_json_at(sandbox.url()),
+    );
+    let output = command.output().expect("pir binary should start");
+    assert_eq!(output.status.code(), Some(0), "got: {output:?}");
+    assert_eq!(
+        sandbox.requests(),
+        0,
+        "without the opt-in switch a promptless resume is a no-op"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no prompt given"),
+        "the upstream no-prompt diagnostic still fires"
     );
 }

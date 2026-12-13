@@ -9,8 +9,8 @@ use futures_util::StreamExt;
 use reqwest::{header::HeaderMap, Method};
 use serde::Serialize;
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{
     AbortSignal, AutoRetryEnd, AutoRetryStart, ProviderStreamHooks, RetryNotice, RetryOutcome,
 };
 
@@ -375,7 +375,7 @@ impl ReqwestTransport {
         Box::pin(async move {
             let response =
                 self.client.execute(request).await.map_err(|error| {
-                    AiError::Http(crate::ai::util::error_with_cause_detail(&error))
+                    AiError::Http(pir_ai_types::util::error_with_cause_detail(&error))
                 })?;
             Ok(into_http_response(response))
         })
@@ -401,7 +401,7 @@ impl HttpTransport for ReqwestTransport {
                 .body(body)
                 .send()
                 .await
-                .map_err(|error| AiError::Http(crate::ai::util::error_with_cause_detail(&error)))?;
+                .map_err(|error| AiError::Http(pir_ai_types::util::error_with_cause_detail(&error)))?;
             Ok(into_http_response(response))
         })
     }
@@ -412,7 +412,7 @@ fn into_http_response(response: reqwest::Response) -> HttpResponse {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = response.bytes_stream().map(|item| {
-        item.map_err(|error| AiError::Http(crate::ai::util::error_with_cause_detail(&error)))
+        item.map_err(|error| AiError::Http(pir_ai_types::util::error_with_cause_detail(&error)))
             .map(HttpBodyChunk::new)
     });
     HttpResponse {

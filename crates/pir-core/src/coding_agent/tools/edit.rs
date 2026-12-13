@@ -13,7 +13,7 @@ use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::BoxFuture;
 #[cfg(feature = "tool-edit")]
 use crate::agent::tool_execution::{AgentTool, ToolContext};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 #[cfg(feature = "tool-edit")]
 use super::confine::read_confined;
@@ -755,9 +755,9 @@ impl AgentTool for EditTool {
     }
     /// Upstream `edit.ts:156`: the edit tool prefers strict JSON-schema
     /// constrained sampling.
-    fn constrained_sampling(&self) -> Option<crate::ai::types::ConstrainedSamplingConfig> {
-        Some(crate::ai::types::ConstrainedSamplingConfig::JsonSchema {
-            strict: crate::ai::types::StrictPreference::Prefer,
+    fn constrained_sampling(&self) -> Option<pir_ai_types::ConstrainedSamplingConfig> {
+        Some(pir_ai_types::ConstrainedSamplingConfig::JsonSchema {
+            strict: pir_ai_types::StrictPreference::Prefer,
         })
     }
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {

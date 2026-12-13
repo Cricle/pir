@@ -35,6 +35,7 @@ fn descriptors_are_a_projection_of_the_known_table() {
         let row = known(entry.name).expect("every descriptor has a known row");
         assert_eq!(entry.feature, row.host_feature, "{}", entry.name);
         assert_eq!(entry.default_enabled, row.default_enabled, "{}", entry.name);
+        assert_eq!(entry.replaceable, row.replaceable, "{}", entry.name);
         assert!(entry.replaceable, "{} must stay replaceable", entry.name);
     }
     // ... and nothing in the table is silently missing from a full build.
@@ -43,6 +44,16 @@ fn descriptors_are_a_projection_of_the_known_table() {
         EXPECTED_ORDER.to_vec(),
         "full build projects every row"
     );
+}
+
+#[test]
+fn known_or_panic_agrees_with_known() {
+    for row in KNOWN_BUILTINS {
+        assert_eq!(known_or_panic(row.name), row);
+        assert_eq!(known(row.name), Some(row));
+    }
+    assert!(known_or_panic("todo").default_enabled);
+    assert!(known_or_panic("phone").replaceable);
 }
 
 #[test]

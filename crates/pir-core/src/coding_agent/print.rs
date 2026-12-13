@@ -31,6 +31,15 @@ macro_rules! eprintln {
     }};
 }
 
+// Text-mode background report shaping is a self-contained slice: it only
+// formats `SessionEvent`s. Re-exported so every `print::<helper>` path keeps
+// resolving unchanged.
+mod background_reports;
+pub use background_reports::{
+    background_abort_diagnostic, background_abort_event, background_frame_of,
+    text_with_background_reports,
+};
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -52,7 +61,7 @@ use crate::agent_session::{
     SESSION_IDLE, SESSION_RUNNING,
 };
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::{
+use pir_ai_types::{
     ContentBlock, Context, Message, MessageSource as _, TextContent, UserMessage, UserRole,
 };
 use crate::coding_agent::overrides::no_model_message;
@@ -86,7 +95,7 @@ pub fn expand_print_prompt_file_args(
     prompt: &str,
     cwd: &std::path::Path,
     auto_resize: bool,
-) -> crate::Result<(String, Vec<crate::ai::types::ImageContent>)> {
+) -> crate::Result<(String, Vec<pir_ai_types::ImageContent>)> {
     if auto_resize {
         expand_prompt_file_args_with_options(prompt, cwd, Some(PRINT_IMAGE_ATTACHMENT_OPTIONS))
     } else {
@@ -134,8 +143,8 @@ type ProjectionSnapshot = (
 /// Public for tests/.
 pub fn extension_transport_hooks(
     runtime: Option<&crate::extensions::ExtensionHandle>,
-) -> crate::ai::types::ProviderStreamHooks {
-    let mut hooks = crate::ai::types::ProviderStreamHooks::default();
+) -> pir_ai_types::ProviderStreamHooks {
+    let mut hooks = pir_ai_types::ProviderStreamHooks::default();
     let Some(runtime) = runtime else {
         return hooks;
     };
@@ -219,11 +228,11 @@ fn print_allows_paged_prompt_context(plugins: Option<&Arc<PluginHost>>) -> bool 
 ///   context (`print_allows_paged_prompt_context`), and no JS `context` /
 ///   `context_with_system` handler may rewrite it.
 fn print_can_stream_widen(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     plugins: Option<&Arc<PluginHost>>,
     extensions: Option<&crate::extensions::ExtensionHandle>,
     compaction_config: Option<&CompactionConfig>,
-    stream_options: &crate::ai::types::StreamOptions,
+    stream_options: &pir_ai_types::StreamOptions,
 ) -> bool {
     model.api == "openai-completions"
         && compaction_config.is_none_or(|config| !config.enabled)
@@ -276,7 +285,7 @@ fn streamed_declared_tool_names(messages: &[Message]) -> std::collections::BTree
 pub fn print_transport_hooks(
     plugins: Option<&Arc<PluginHost>>,
     runtime: Option<&crate::extensions::ExtensionHandle>,
-) -> crate::ai::types::ProviderStreamHooks {
+) -> pir_ai_types::ProviderStreamHooks {
     print_transport_hooks_with_model(plugins, runtime, None)
 }
 
@@ -300,12 +309,12 @@ pub fn print_transport_hooks(
 pub fn print_transport_hooks_with_model(
     plugins: Option<&Arc<PluginHost>>,
     runtime: Option<&crate::extensions::ExtensionHandle>,
-    model: Option<&crate::ai::types::Model>,
-) -> crate::ai::types::ProviderStreamHooks {
+    model: Option<&pir_ai_types::Model>,
+) -> pir_ai_types::ProviderStreamHooks {
     let Some(plugins) = plugins else {
         return extension_transport_hooks(runtime);
     };
-    let mut hooks = crate::ai::types::ProviderStreamHooks::default();
+    let mut hooks = pir_ai_types::ProviderStreamHooks::default();
     if plugins.has_active_handlers_for(
         "before_provider_request",
         model.map(|model| model.id.as_str()),
@@ -355,7 +364,7 @@ pub fn print_transport_hooks_with_model(
     if plugins.has_handlers("before_provider_headers") {
         let plugins = Arc::clone(plugins);
         hooks.before_provider_headers = Some(Arc::new(
-            move |headers: crate::ai::types::ProviderHeaders| {
+            move |headers: pir_ai_types::ProviderHeaders| {
                 let plugins = Arc::clone(&plugins);
                 Box::pin(async move {
                     let original = headers.clone();
@@ -371,10 +380,10 @@ pub fn print_transport_hooks_with_model(
                     else {
                         return original;
                     };
-                    let mut merged = crate::ai::types::ProviderHeaders::new();
+                    let mut merged = pir_ai_types::ProviderHeaders::new();
                     for (name, value) in updated {
                         if let Some(value) = value.as_str() {
-                            crate::ai::types::insert_header(&mut merged, name, value.to_owned());
+                            pir_ai_types::insert_header(&mut merged, name, value.to_owned());
                         }
                     }
                     merged
@@ -410,8 +419,9 @@ pub fn print_transport_hooks_with_model(
 /// extension runtime snapshot. It is recomputed from the print cwd rather than
 /// granting an unconditional trust override to child agents.
 async fn print_session_snapshot(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     session: &SharedSession,
+    ephemeral_history: Option<&[pir_ai_types::Message]>,
 ) -> SessionContextSnapshot {
     let (entries, session_id, session_path, session_dir, cwd, session_persisted) = {
         let guard = session.lock().await;
@@ -447,7 +457,27 @@ async fn print_session_snapshot(
             // Storage-less (`--no-session`): no manager at all — reported as
             // not persisted, so a recorded `ctx.fork(entryId)` is rejected at
             // record time instead of false-succeeding and warning on stderr.
-            None => (serde_json::Value::Null, None, None, None, None, Some(false)),
+            //
+            // Once a positional prompt has run, however, the host DOES hold
+            // the conversation in memory (`ephemeral_history`; PIR-BIN-116).
+            // Publishing `null` after every turn claimed "no history", which
+            // is wrong twice: plugins that replay the transcript (`todo`) lost
+            // state between prompts, and the `mode` gate's
+            // `shell_call_baseline` — "everything already in the transcript
+            // cannot be evidence for the NEXT task" — saw an empty set and let
+            // the previous prompt's successful `--check` satisfy a fresh
+            // contract (PIR-BIN-124). The upstream in-memory `SessionManager`
+            // exposes those messages through `getEntries()` too, so this is the
+            // same contract, not a pir extension.
+            None => {
+                let entries = match ephemeral_history.filter(|messages| !messages.is_empty()) {
+                    Some(messages) => {
+                        serde_json::to_value(messages).unwrap_or(serde_json::Value::Null)
+                    }
+                    None => serde_json::Value::Null,
+                };
+                (entries, None, None, None, None, Some(false))
+            }
         }
     };
     SessionContextSnapshot {
@@ -576,7 +606,7 @@ fn print_interpolate_api_key(value: &str) -> String {
 fn print_provider_models(
     provider_id: &str,
     config: &JsonValue,
-) -> Result<Vec<crate::ai::types::Model>, String> {
+) -> Result<Vec<pir_ai_types::Model>, String> {
     let Some(models) = config.get("models").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
     };
@@ -648,7 +678,7 @@ fn print_provider_models(
                 }
             }
         }
-        let parsed_model: crate::ai::types::Model = serde_json::from_value(value)
+        let parsed_model: pir_ai_types::Model = serde_json::from_value(value)
             .map_err(|error| format!("model `{id}` is invalid: {error}"))?;
         parsed.push(parsed_model);
     }
@@ -906,6 +936,16 @@ pub async fn transform_print_input(
 #[derive(Debug, Default)]
 pub struct PrintBeforeAgentStartOutcome {
     pub system_prompt: Option<String>,
+    /// The structured sections behind [`Self::system_prompt`] when a handler
+    /// mutated `systemPromptOptions` (PIR-BIN-119). The host records these as
+    /// the run's system declaration, so a resume replays what the model saw.
+    pub system_prompt_sections: Option<crate::system_prompt::SystemPromptSections>,
+    /// The active tool names a handler chose for this prompt (PIR-BIN-120):
+    /// an explicit `selectedTools` edit, or `pi.setActiveTools()` during the
+    /// dispatch. The print host writes it into the invocation's active-set
+    /// cell before re-deriving the request, so the wire and the prompt follow
+    /// the same list (upstream `_applyToolLoadout(options.selectedTools)`).
+    pub selected_tools: Option<Vec<String>>,
     pub injected_messages: Vec<String>,
 }
 
@@ -967,6 +1007,8 @@ pub async fn dispatch_print_before_agent_start_with_rules(
     .await;
     PrintBeforeAgentStartOutcome {
         system_prompt: outcome.system_prompt,
+        system_prompt_sections: outcome.system_prompt_sections,
+        selected_tools: outcome.selected_tools,
         injected_messages: outcome.injected_messages,
     }
 }
@@ -1025,7 +1067,7 @@ impl PrintSendMessage {
             tools_added: None,
             tools_removed: None,
             sections: None,
-            timestamp: crate::ai::util::now_ms(),
+            timestamp: pir_ai_types::util::now_ms(),
         })
     }
 }
@@ -1108,7 +1150,8 @@ pub async fn drain_print_extension_notifications(
     runtime: Option<&crate::extensions::ExtensionHandle>,
     session: &SharedSession,
     phase: PrintNotificationPhase,
-    run_signal: Option<&crate::ai::types::AbortSignal>,
+    run_signal: Option<&pir_ai_types::AbortSignal>,
+    session_events: Option<&PrintSessionEventSink>,
 ) -> Vec<Message> {
     let Some(plugins) = plugins else {
         if let Some(runtime) = runtime {
@@ -1157,7 +1200,7 @@ pub async fn drain_print_extension_notifications(
                             tools_added: None,
                             tools_removed: None,
                             sections: None,
-                            timestamp: crate::ai::util::now_ms(),
+                            timestamp: pir_ai_types::util::now_ms(),
                         }));
                     }
                 } else {
@@ -1175,11 +1218,18 @@ pub async fn drain_print_extension_notifications(
                 let data = payload.get("data").cloned().filter(|data| !data.is_null());
                 let mut guard = session.lock().await;
                 match guard.as_mut() {
-                    Some(manager) => {
-                        if let Err(error) = manager.append_custom_entry(custom_type, data) {
-                            crate::ext_diag!("[ext] failed to append custom entry: {error}");
+                    Some(manager) => match manager.append_custom_entry(custom_type, data) {
+                        Ok(entry_id) => {
+                            // Upstream `ctx.appendEntry` emits `entry_appended`
+                            // for the stored entry (agent-session.ts:3625-3633);
+                            // an append from a `session_start` handler must
+                            // reach the JSON sink like any other.
+                            emit_print_entry_appended(session_events, manager.entry(&entry_id));
                         }
-                    }
+                        Err(error) => {
+                            crate::ext_diag!("[ext] failed to append custom entry: {error}")
+                        }
+                    },
                     None => {
                         crate::ext_diag!("[ext] appendEntry ignored: the session is not persisted")
                     }
@@ -1208,9 +1258,15 @@ pub async fn drain_print_extension_notifications(
                 let mut guard = session.lock().await;
                 match guard.as_mut() {
                     Some(manager) => {
-                        if let Err(error) = manager.append_usage(kind, provider, model, usage, note)
-                        {
-                            crate::ext_diag!("[ext] failed to append usage entry: {error}");
+                        match manager.append_usage(kind, provider, model, usage, note) {
+                            Ok(entry_id) => {
+                                // Upstream `pi.appendUsage` emits
+                                // `entry_appended` for the stored usage entry.
+                                emit_print_entry_appended(session_events, manager.entry(&entry_id));
+                            }
+                            Err(error) => {
+                                crate::ext_diag!("[ext] failed to append usage entry: {error}")
+                            }
                         }
                     }
                     None => {
@@ -1272,6 +1328,25 @@ pub async fn drain_print_extension_notifications(
     injected
 }
 
+/// One `entry_appended` frame for a drain-persisted entry (upstream
+/// `ctx.appendEntry`/`pi.appendUsage` emit it for the stored entry,
+/// `agent-session.ts:3625-3638`).
+///
+/// Shared by the actionable drain when it persists an entry outside the
+/// per-message sink, so a `session_start` handler's `pi.appendEntry` reaches
+/// `--mode json` exactly like an entry appended during a run.
+fn emit_print_entry_appended(
+    session_events: Option<&PrintSessionEventSink>,
+    entry: Option<&crate::session_manager::FileEntry>,
+) {
+    let (Some(sink), Some(entry)) = (session_events, entry) else {
+        return;
+    };
+    sink(&SessionEvent::EntryAppended {
+        entry: serde_json::to_value(entry).unwrap_or(JsonValue::Null),
+    });
+}
+
 /// Dispatch the `resources_discover` event for the print host: the shared
 /// AgentSession payload/emit adapter, returning the contributed paths the
 /// caller loads/merges. `None` when no handler exists or nothing was
@@ -1294,7 +1369,7 @@ pub async fn dispatch_print_agent_before_settle(
     plugins: Option<&PluginHost>,
     session: SharedSession,
     context: &Context,
-    terminal: &crate::ai::types::AssistantMessage,
+    terminal: &pir_ai_types::AssistantMessage,
     pending_messages: bool,
     run_session_id: Option<&str>,
 ) -> bool {
@@ -1460,7 +1535,7 @@ pub fn print_loop_deps(
     extensions: Option<crate::extensions::ExtensionHandle>,
     tool_updates: Option<crate::agent::tool_execution::ToolUpdateFn>,
     tool_call_wait: Option<ToolCallWaitFn>,
-    thinking_level: crate::ai::types::ThinkingLevel,
+    thinking_level: pir_ai_types::ThinkingLevel,
 ) -> LoopDeps {
     LoopDeps {
         tools,
@@ -1497,12 +1572,12 @@ pub fn print_loop_deps(
 fn print_registry_event_stream(
     registry: Arc<ProviderRegistry>,
     session_key: crate::ai::provider::ProviderSessionKey,
-    model: crate::ai::types::Model,
-    options: crate::ai::types::StreamOptions,
+    model: pir_ai_types::Model,
+    options: pir_ai_types::StreamOptions,
 ) -> EventStreamFn {
     let base_thinking = options
         .reasoning
-        .unwrap_or(crate::ai::types::ThinkingLevel::Off);
+        .unwrap_or(pir_ai_types::ThinkingLevel::Off);
     Box::new(move |request: ProviderRequest| {
         let model = request.model.unwrap_or_else(|| model.clone());
         let mut options = options.clone();
@@ -1537,7 +1612,7 @@ fn print_registry_event_stream(
 /// Public for tests/ and for embedders that build print-shaped deps themselves.
 pub fn print_retry_policy(
     settings: &crate::config::settings::Settings,
-) -> Option<crate::ai::util::AgentRetryPolicy> {
+) -> Option<pir_ai_types::util::AgentRetryPolicy> {
     let retry = settings.retry.clone().unwrap_or_default();
     crate::config::settings::SettingsManager::retry_policy_from(&retry)
 }
@@ -1569,7 +1644,7 @@ pub fn print_provider_retry_overrides(
 /// without overriding an explicit value the caller already set (upstream
 /// `options.maxRetries ?? providerRetrySettings.maxRetries`).
 pub fn print_apply_provider_retry(
-    options: &mut crate::ai::types::StreamOptions,
+    options: &mut pir_ai_types::StreamOptions,
     overrides: crate::config::settings::ProviderRetryOverrides,
 ) {
     overrides.apply_to(options);
@@ -2000,94 +2075,6 @@ impl BackgroundExit {
     }
 }
 
-/// The completion frame of one delivered `SessionEvent::BackgroundToolEnd`:
-/// the exact bytes [`crate::agent_session::background`]'s
-/// `background_result_frame` stored in the `backgroundToolResult` entry, so
-/// the text surface and the transcript agree verbatim. `None` for any other
-/// event.
-pub fn background_frame_of(event: &SessionEvent) -> Option<String> {
-    match event {
-        SessionEvent::BackgroundToolEnd {
-            call_id,
-            tool_name,
-            is_error,
-            duration_ms,
-            output,
-            ..
-        } => Some(crate::agent_session::background::background_result_frame(
-            call_id,
-            tool_name,
-            *is_error,
-            *duration_ms,
-            output,
-        )),
-        _ => None,
-    }
-}
-
-/// The text-mode stdout payload: the run's final assistant text followed by
-/// one framed block per background completion the host observed (the
-/// `backgroundToolResult` frames, in settle order), separated by one blank
-/// line. The upstream text contract ("the final response only") stays the
-/// FIRST block; the completion frames are appended so an out-of-run result is
-/// visible on stdout instead of silently vanishing — upstream has no
-/// counterpart to mirror here, and stderr would make the result invisible to
-/// the piping consumer that asked for the run's output.
-pub fn text_with_background_reports(text: &str, reports: &[SessionEvent]) -> String {
-    let frames: Vec<String> = reports.iter().filter_map(background_frame_of).collect();
-    if frames.is_empty() {
-        return text.to_owned();
-    }
-    let joined = frames.join("\n\n");
-    if text.trim().is_empty() {
-        joined
-    } else {
-        format!("{text}\n\n{joined}")
-    }
-}
-
-/// The exit-time abort diagnostic for one call, in the same
-/// `BackgroundToolEnd` event shape every completion uses: `isError: true` (no
-/// result was produced), the `reason` in both the output sentence and the
-/// `details.aborted` marker, so a json consumer can tell an aborted call from
-/// a failed one. There is no pir precedent for aborting a background call
-/// mid-flight (the session's abort delivers nothing at all), but print is
-/// EXITING — silence would be the only alternative to this frame.
-pub fn background_abort_event(status: &BackgroundCallStatus, reason: &str) -> SessionEvent {
-    SessionEvent::BackgroundToolEnd {
-        call_id: status.call_id.clone(),
-        tool_name: status.tool_name.clone(),
-        // Keep the adoption-time attribution: an aborted nested detach still
-        // belongs to its requesting call.
-        parent_call_id: status.parent_call_id.clone(),
-        is_error: true,
-        duration_ms: None,
-        output: format!(
-            "Background tool call '{}' was aborted at print exit ({reason}); its result was not delivered.",
-            status.tool_name
-        ),
-        // No result was produced, so there are no image/structured surfaces.
-        images: Vec::new(),
-        details: Some(serde_json::json!({
-            "aborted": true,
-            "reason": reason,
-        })),
-        structured_content: None,
-        // No result was produced, so there is no handler-reported usage.
-        usage: None,
-    }
-}
-
-/// The stderr line for one call the print host aborted at exit (written in
-/// both output modes: text mode has no frame stream, and json consumers
-/// still deserve the human-readable trace).
-pub fn background_abort_diagnostic(status: &BackgroundCallStatus, reason: &str) -> String {
-    format!(
-        "pir: background tool call '{}' ({}) aborted: {reason}",
-        status.tool_name, status.call_id
-    )
-}
-
 /// Provider tool definitions for a bare print declared set (no
 /// `prepareLoadout` context): the shared session builder
 /// ([`crate::agent::tool_execution::declared_tool_definitions`]), so every
@@ -2097,7 +2084,7 @@ pub fn background_abort_diagnostic(status: &BackgroundCallStatus, reason: &str) 
 /// [`PrintToolLoadout::definitions`] — this builder plus the hook results —
 /// because the bare [`crate::coding_agent::tools::tool_definitions`] declared
 /// no `background` argument at all.
-pub fn print_tool_definitions(registry: &ToolRegistry) -> Vec<crate::ai::types::Tool> {
+pub fn print_tool_definitions(registry: &ToolRegistry) -> Vec<pir_ai_types::Tool> {
     let declared: Vec<Arc<dyn crate::agent::tool_execution::AgentTool>> =
         registry.iter().cloned().collect();
     crate::agent::tool_execution::declared_tool_definitions(
@@ -2124,7 +2111,7 @@ impl PrintToolLoadout {
     /// prompt and the wire disagreed (PIR-BIN-064). The registry stays
     /// deterministic for the UNORDERED paths ([`ToolRegistry::names`] /
     /// [`ToolRegistry::iter`]).
-    pub fn definitions(&self) -> Vec<crate::ai::types::Tool> {
+    pub fn definitions(&self) -> Vec<pir_ai_types::Tool> {
         let declared = crate::agent::tool_execution::declared_tools(&self.registry, &self.declared);
         crate::agent::tool_execution::declared_tool_definitions(
             &declared,
@@ -2169,7 +2156,7 @@ impl PrintToolLoadout {
 /// `toolsRemoved`), the input of [`restore_recorded_active_tools`]. Public
 /// for tests; `None` when the transcript declares nothing (a fresh run).
 pub fn recorded_active_tools(
-    messages: &[crate::ai::types::Message],
+    messages: &[pir_ai_types::Message],
 ) -> Option<std::collections::BTreeSet<String>> {
     crate::agent::agent_loop::declared_tool_names(messages)
 }
@@ -2193,55 +2180,171 @@ pub fn restore_recorded_active_tools(
     }
 }
 
-/// Seed a NEW transcript with pi's initial system declaration row.
+/// Build the run's leading system declaration row for `print`.
 ///
-/// Upstream stores the initial system message when the transcript does not
-/// start with one (`agent.ts:86`) and merges the tool declaration into it
-/// (`declareToolChanges`), so a pi session opens
-/// `model_change → thinking_level_change → system(content, sections,
-/// toolsAdded) → user …`. Print carries the prompt outside the transcript
-/// (`Context::system_prompt`) and the loop's own declaration is emitted at
-/// the first request — AFTER the host already appended the starting user
-/// message. Appending this row first reproduces pi's order, and recording
-/// the declared tool set makes the loop's `declareToolChanges` a no-op for
-/// the run, so no duplicate declaration row is written.
+/// Upstream's `_prepareRun` returns `[updateMessage, ...prompts]` when
+/// `_preparePromptAndToolLoadout` diffs a section patch against the
+/// transcript's replayed sections (`agent-session.ts:1858-1870, 2036-2083`),
+/// and `runAgentLoop` keeps that message ahead of the prompts. Print carries
+/// the prompt outside the transcript (`Context::system_prompt`) and drives the
+/// loop directly, so the host appends this row itself before the starting user
+/// message:
 ///
-/// Returns `None` (nothing appended) when the manager already records a
-/// system message, when it is paged (a paged session always has history), or
-/// when there is neither a tool loadout nor a prompt to declare. On success
-/// the appended entry's id and its in-memory twin are returned: the host
-/// emits the entry's `entry_appended` frame and announces it through the
-/// message lifecycle (the loop's own `declareToolChanges` is a no-op once the
-/// row exists, so this keeps the frames upstream emits for its initial system
-/// message).
+/// - a NEW transcript gets the full render (`sections` + `toolsAdded`), the
+///   `model_change → thinking_level_change → system → user …` open;
+/// - a RESUMED transcript gets only the diff against its replayed sections
+///   (a `--append-system-prompt`/`--system-prompt`/MCP change included) and
+///   the tool delta against its recorded declarations, exactly like the
+///   AgentSession path (PIR-BIN-114);
+/// - recording the run's tool set makes the loop's `declareToolChanges` a
+///   no-op for the run, so no second declaration row appears after the user
+///   message.
+///
+/// Returns `None` when nothing changed (and for a paged session, whose skipped
+/// prefix is never re-parsed here). On success the appended entry's id and its
+/// in-memory twin are returned: the host emits the entry's `entry_appended`
+/// frame and announces it through the message lifecycle.
 pub fn print_append_initial_system_declaration(
     session: &mut crate::session_manager::SessionManager,
-    tools: &[crate::ai::types::Tool],
+    tools: &[pir_ai_types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
-) -> crate::Result<Option<(String, crate::ai::types::Message)>> {
-    if session.is_paged() || session.has_system_message() {
+) -> crate::Result<Option<(String, pir_ai_types::Message)>> {
+    if session.is_paged() {
         return Ok(None);
     }
-    let tools_added = (!tools.is_empty()).then(|| {
-        serde_json::to_value(tools).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
-    });
-    let sections_json =
-        (!sections.is_empty()).then(|| crate::system_prompt::sections_to_json(sections));
-    if tools_added.is_none() && sections_json.is_none() {
+    let transcript = session.build_session_messages();
+    let DeclarationParts {
+        tools_added,
+        tools_removed,
+        sections: sections_json,
+    } = print_system_declaration_delta(&transcript, tools, sections);
+    if tools_added.is_none() && tools_removed.is_none() && sections_json.is_none() {
         return Ok(None);
     }
-    let timestamp = crate::ai::util::now_ms();
+    let timestamp = pir_ai_types::util::now_ms();
     let entry_id = session.append_system_declaration(
         "",
         sections_json.clone(),
         tools_added.clone(),
-        None,
+        tools_removed.clone(),
         timestamp,
     )?;
-    // The in-memory twin of the stored row: exactly what the projection
-    // rebuilds (`StoredSystemMessage::to_message`), so equal to the context
-    // entry a handler's `message_end` replacement would rewrite.
-    let sections_map = sections_json.as_ref().and_then(|value| {
+    Ok(Some((
+        entry_id,
+        print_system_declaration_message(
+            tools_added.as_ref(),
+            tools_removed.as_ref(),
+            sections_json.as_ref(),
+            timestamp,
+        ),
+    )))
+}
+
+/// The three declaration halves for one print run.
+struct DeclarationParts {
+    tools_added: Option<serde_json::Value>,
+    tools_removed: Option<serde_json::Value>,
+    sections: Option<serde_json::Value>,
+}
+
+/// The section patch this run adds on top of the transcript's replayed
+/// sections, plus the tool delta against the transcript's recorded
+/// declarations. Mirrors `AgentSession::initial_system_declaration_facts`
+/// (PIR-BIN-114) for the print host; the first run sees the whole render
+/// because the transcript replays to an empty section set.
+///
+/// One transcript pass (`build_session_messages`) produces all three parts:
+/// the branch is already materialized for the request itself, and a second
+/// full build here doubled that cost on every prompt.
+fn print_system_declaration_delta(
+    transcript: &[pir_ai_types::Message],
+    tools: &[pir_ai_types::Tool],
+    sections: &crate::system_prompt::SystemPromptSections,
+) -> DeclarationParts {
+    let mut previous = crate::system_prompt::SystemPromptSections::default();
+    let mut recorded: Vec<pir_ai_types::Tool> = Vec::new();
+    for message in transcript {
+        let pir_ai_types::Message::System(system) = message else {
+            continue;
+        };
+        if let Some(patch) = &system.sections {
+            crate::system_prompt::replay_sections_patch(&mut previous, patch);
+        }
+        for reference in system.tools_removed.iter().flatten() {
+            recorded.retain(|tool| tool.name != reference.name);
+        }
+        for tool in system.tools_added.iter().flatten() {
+            match recorded
+                .iter_mut()
+                .find(|existing| existing.name == tool.name)
+            {
+                Some(existing) => *existing = tool.clone(),
+                None => recorded.push(tool.clone()),
+            }
+        }
+    }
+    let changes = crate::system_prompt::diff_sections(&previous, sections);
+    let mut patch = std::collections::BTreeMap::new();
+    for (section, text) in &changes.changed {
+        patch.insert(section.tag(), Some(text.clone()));
+    }
+    for section in &changes.removed {
+        patch.insert(section.tag(), None);
+    }
+    let sections_json = (!patch.is_empty()).then(|| {
+        serde_json::Value::Object(
+            patch
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name,
+                        value.map_or(serde_json::Value::Null, serde_json::Value::String),
+                    )
+                })
+                .collect(),
+        )
+    });
+    let tools_added: Vec<pir_ai_types::Tool> = tools
+        .iter()
+        .filter(
+            |tool| match recorded.iter().find(|existing| existing.name == tool.name) {
+                None => true,
+                Some(existing) => {
+                    existing.description != tool.description
+                        || existing.parameters != tool.parameters
+                        || existing.constrained_sampling != tool.constrained_sampling
+                }
+            },
+        )
+        .cloned()
+        .collect();
+    let tools_json =
+        (!tools_added.is_empty()).then(|| serde_json::to_value(&tools_added).unwrap_or_default());
+    let removed: Vec<pir_ai_types::ToolReference> = recorded
+        .into_iter()
+        .filter(|tool| !tools.iter().any(|current| current.name == tool.name))
+        .map(|tool| pir_ai_types::ToolReference { name: tool.name })
+        .collect();
+    let removed_json =
+        (!removed.is_empty()).then(|| serde_json::to_value(&removed).unwrap_or_default());
+    DeclarationParts {
+        tools_added: tools_json,
+        tools_removed: removed_json,
+        sections: sections_json,
+    }
+}
+
+/// In-memory twin of the initial system declaration (`createInitialSystemMessage`
+/// merged with `declareToolChanges`): exactly what the stored row projects to,
+/// and what a store-less print run (`--no-session`) announces as its leading
+/// `message_start`/`message_end` pair.
+fn print_system_declaration_message(
+    tools_added: Option<&serde_json::Value>,
+    tools_removed: Option<&serde_json::Value>,
+    sections_json: Option<&serde_json::Value>,
+    timestamp: u64,
+) -> pir_ai_types::Message {
+    let sections_map = sections_json.and_then(|value| {
         value.as_object().map(|object| {
             object
                 .iter()
@@ -2249,24 +2352,48 @@ pub fn print_append_initial_system_declaration(
                 .collect()
         })
     });
-    Ok(Some((
-        entry_id,
-        crate::ai::types::Message::System(crate::ai::types::UserMessage {
-            role: crate::ai::types::UserRole::System,
-            content: vec![crate::ai::types::ContentBlock::Text(
-                crate::ai::types::TextContent {
-                    text: String::new(),
-                    text_signature: None,
-                },
-            )],
-            tools_added: tools_added
-                .as_ref()
-                .and_then(|value| serde_json::from_value(value.clone()).ok()),
-            tools_removed: None,
-            sections: sections_map,
-            timestamp,
-        }),
-    )))
+    pir_ai_types::Message::System(pir_ai_types::UserMessage {
+        role: pir_ai_types::UserRole::System,
+        content: vec![pir_ai_types::ContentBlock::Text(
+            pir_ai_types::TextContent {
+                text: String::new(),
+                text_signature: None,
+            },
+        )],
+        tools_added: tools_added.and_then(|value| serde_json::from_value(value.clone()).ok()),
+        tools_removed: tools_removed.and_then(|value| serde_json::from_value(value.clone()).ok()),
+        sections: sections_map,
+        timestamp,
+    })
+}
+
+/// The initial system declaration for a host with NO session storage:
+/// upstream `_prepareRun` builds the leading system message as part of the
+/// prompt itself (`_preparePromptAndToolLoadout` → `messages.unshift`), not as
+/// a storage side effect, so `--no-session` still announces it before the
+/// starting user message. The diff is taken against the invocation's
+/// in-memory transcript, so only the first positional prompt emits the full
+/// declaration; a later prompt emits nothing (or the `tool_search` delta the
+/// loop records itself). `None` when nothing changed.
+pub fn print_initial_system_declaration(
+    transcript: &[pir_ai_types::Message],
+    tools: &[pir_ai_types::Tool],
+    sections: &crate::system_prompt::SystemPromptSections,
+) -> Option<pir_ai_types::Message> {
+    let DeclarationParts {
+        tools_added,
+        tools_removed,
+        sections: sections_json,
+    } = print_system_declaration_delta(transcript, tools, sections);
+    if tools_added.is_none() && tools_removed.is_none() && sections_json.is_none() {
+        return None;
+    }
+    Some(print_system_declaration_message(
+        tools_added.as_ref(),
+        tools_removed.as_ref(),
+        sections_json.as_ref(),
+        pir_ai_types::util::now_ms(),
+    ))
 }
 
 /// Re-derive the declared provider definitions for an active set captured
@@ -2284,12 +2411,21 @@ pub fn print_append_initial_system_declaration(
 pub fn print_active_definitions(
     registry: &ToolRegistry,
     active: &[String],
-) -> Vec<crate::ai::types::Tool> {
+    plugin_hidden: &[String],
+) -> Vec<pir_ai_types::Tool> {
     // `declared_tools` returns the tools in `active` order, so the request
     // array here follows the same order the prompt's `<tools>` section does
     // (PIR-BIN-064; see `PrintToolLoadout::definitions`).
     let declared = crate::agent::tool_execution::declared_tools(registry, active);
-    let (descriptions, hidden_declarations) = loadout_hook_changes(registry, active);
+    let (descriptions, mut hidden_declarations) = loadout_hook_changes(registry, active);
+    // A stateful plugin's declaration filter (`mode`'s lane/mode narrowing)
+    // composes with the per-tool `prepareLoadout` hides exactly like the
+    // session host's `build_tool_loadout`: the tool stays active and callable,
+    // only its declaration leaves the request. This set is resolved per
+    // prompt because the `mode` builtin chooses the task lane in
+    // `before_agent_start`, AFTER the invocation-level loadout was frozen
+    // (PIR-BIN-117).
+    hidden_declarations.extend(plugin_hidden.iter().cloned());
     crate::agent::tool_execution::declared_tool_definitions(
         &declared,
         &descriptions,
@@ -2316,8 +2452,8 @@ pub fn print_active_definitions(
 /// other print behavior. Public for tests/.
 pub fn print_tool_session_env(
     provider_registry: Arc<ProviderRegistry>,
-    model: &crate::ai::types::Model,
-    thinking: crate::ai::types::ThinkingLevel,
+    model: &pir_ai_types::Model,
+    thinking: pir_ai_types::ThinkingLevel,
     registry: Arc<ToolRegistry>,
     resolved_active: Arc<std::sync::RwLock<Option<Vec<String>>>>,
     background: Option<Arc<dyn crate::agent::tool_execution::BackgroundControl>>,
@@ -2346,8 +2482,8 @@ pub fn print_tool_session_env(
 /// the same bundle with the run's `PI_SESSION_ID` / `PI_SESSION_FILE` values.
 pub struct ToolSessionEnvInputs<'a> {
     pub provider_registry: Arc<ProviderRegistry>,
-    pub model: &'a crate::ai::types::Model,
-    pub thinking: crate::ai::types::ThinkingLevel,
+    pub model: &'a pir_ai_types::Model,
+    pub thinking: pir_ai_types::ThinkingLevel,
     pub registry: Arc<ToolRegistry>,
     pub resolved_active: Arc<std::sync::RwLock<Option<Vec<String>>>>,
     pub background: Option<Arc<dyn crate::agent::tool_execution::BackgroundControl>>,
@@ -2435,14 +2571,24 @@ pub fn print_tool_session_env_with_session(
 /// unchanged cell never re-derives. Public for tests/.
 pub fn print_request_definitions(
     registry: &ToolRegistry,
-    first_build: &[crate::ai::types::Tool],
+    first_build: &[pir_ai_types::Tool],
     active: &[String],
     cell: Option<&[String]>,
-) -> Vec<crate::ai::types::Tool> {
-    match cell {
-        Some(names) if names != active => print_active_definitions(registry, names),
+    plugin_hidden: &[String],
+) -> Vec<pir_ai_types::Tool> {
+    let mut definitions = match cell {
+        Some(names) if names != active => print_active_definitions(registry, names, plugin_hidden),
         _ => first_build.to_vec(),
+    };
+    // A stateful plugin's declaration filter resolved AFTER this invocation's
+    // loadout was frozen (the `mode` builtin chooses the task lane in
+    // `before_agent_start`, PIR-BIN-117): drop those names from the wire while
+    // leaving the tools active and callable, exactly like a session's
+    // per-iteration `build_tool_loadout` does.
+    if !plugin_hidden.is_empty() {
+        definitions.retain(|tool| !plugin_hidden.iter().any(|name| name == &tool.name));
     }
+    definitions
 }
 
 /// Run the Rust `prepareLoadout` fan-out for `active` (upstream
@@ -2486,7 +2632,11 @@ fn loadout_hook_changes(
 /// (already-active tools whose declarations requests omit). This is the same
 /// pair `print_tool_loadout` builds, so a rebuild renders the same surface a
 /// loadout resolved that way would have declared up front.
-fn print_prompt_state(registry: &ToolRegistry, active: &[String]) -> (Vec<String>, Vec<String>) {
+fn print_prompt_state(
+    registry: &ToolRegistry,
+    active: &[String],
+    plugin_hidden: &[String],
+) -> (Vec<String>, Vec<String>) {
     let declared: Vec<String> = crate::agent::tool_execution::declared_tools(registry, active)
         .iter()
         .map(|tool| tool.name().to_owned())
@@ -2505,6 +2655,16 @@ fn print_prompt_state(registry: &ToolRegistry, active: &[String]) -> (Vec<String
         .cloned()
         .collect();
     hidden.extend(not_already_hidden);
+    // Plugin-level declaration filters resolved for THIS prompt (the `mode`
+    // builtin's lane/mode narrowing, PIR-BIN-117). They join the prompt's
+    // `hiddenTools` input so the `<tools>`/`<rules>` sections describe exactly
+    // what the request declares, exactly like a session's
+    // `build_tool_loadout` → `sync_context_prompt` pair.
+    for name in plugin_hidden {
+        if !hidden.iter().any(|existing| existing == name) {
+            hidden.push(name.clone());
+        }
+    }
     (declared, hidden)
 }
 
@@ -2518,6 +2678,11 @@ struct PrintedPrompt {
     /// The prompt's `hiddenTools` input: every registered name the declared
     /// set leaves out, plus the `prepareLoadout` hidden declarations.
     hidden: Vec<String>,
+    /// The plugin-level declaration filter the render applied (`mode`'s
+    /// lane/mode narrowing, resolved per prompt by the caller). Part of the
+    /// cache key because the same active set under a different lane renders
+    /// different `<tools>`/`<rules>` sections.
+    plugin_hidden: Vec<String>,
     /// The `mcp_servers` section the prompt was rendered with (`None` = no
     /// such section). Re-read per prompt; a change re-renders.
     mcp_servers: Option<String>,
@@ -2664,6 +2829,7 @@ impl PrintPromptCache {
         registry: &ToolRegistry,
         active: &[String],
         cell: Option<&[String]>,
+        plugin_hidden: &[String],
     ) -> JsonValue {
         use crate::extensions::system_prompt_options::{
             ContextFileOption, SkillOption, SystemPromptOptions,
@@ -2673,7 +2839,7 @@ impl PrintPromptCache {
             Some(names) if names != active => names,
             _ => active,
         };
-        let (_, hidden) = print_prompt_state(registry, effective);
+        let (_, hidden) = print_prompt_state(registry, effective, plugin_hidden);
         let mut tool_snippets = std::collections::BTreeMap::new();
         let mut tool_guidelines = std::collections::BTreeMap::new();
         for tool in registry.iter() {
@@ -2738,26 +2904,31 @@ impl PrintPromptCache {
         registry: &ToolRegistry,
         active: &[String],
         cell: Option<&[String]>,
+        plugin_hidden: &[String],
     ) -> String {
         let effective: &[String] = match cell {
             Some(names) if names != active => names,
             _ => active,
         };
         if let Some(rendered) = &self.rendered {
-            if rendered.active == effective && rendered.mcp_servers == self.mcp_servers {
+            if rendered.active == effective
+                && rendered.plugin_hidden == plugin_hidden
+                && rendered.mcp_servers == self.mcp_servers
+            {
                 // Steady state: the registry and the hooks are fixed for the
-                // invocation, so the same active set and the same MCP section
-                // cannot render differently.
+                // invocation, so the same active set, plugin declaration filter
+                // and MCP section cannot render differently.
                 return rendered.prompt.clone();
             }
         }
-        let (declared, hidden) = print_prompt_state(registry, effective);
+        let (declared, hidden) = print_prompt_state(registry, effective, plugin_hidden);
         // The cache key is the DECLARED surface (declared names + hidden
         // declarations): an active-set change that only adds a name the
         // registry does not declare leaves the prompt identical, so reuse it.
         if self.rendered.as_ref().is_some_and(|rendered| {
             rendered.declared == declared
                 && rendered.hidden == hidden
+                && rendered.plugin_hidden == plugin_hidden
                 && rendered.mcp_servers == self.mcp_servers
         }) {
             if let Some(rendered) = self.rendered.as_mut() {
@@ -2793,6 +2964,7 @@ impl PrintPromptCache {
             active: effective.to_vec(),
             declared,
             hidden,
+            plugin_hidden: plugin_hidden.to_vec(),
             mcp_servers: self.mcp_servers.clone(),
             prompt: prompt.clone(),
             sections,
@@ -3196,8 +3368,8 @@ pub const TRUNCATION_WARNING: &str =
 /// print-mode.ts:155-166): a `length` stop reason still prints the partial
 /// text, warns on stderr, and produces a nonzero exit code; every other
 /// non-`error`/`aborted` reason exits 0.
-pub fn truncation_notice(stop_reason: crate::ai::types::StopReason) -> Option<&'static str> {
-    (stop_reason == crate::ai::types::StopReason::Length).then_some(TRUNCATION_WARNING)
+pub fn truncation_notice(stop_reason: pir_ai_types::StopReason) -> Option<&'static str> {
+    (stop_reason == pir_ai_types::StopReason::Length).then_some(TRUNCATION_WARNING)
 }
 
 /// Whether a resumed session's leaf ends at a failed assistant request
@@ -3217,7 +3389,7 @@ pub fn session_tail_is_error(session: &crate::session_manager::SessionManager) -
         .find_map(|entry| match entry {
             FileEntry::Message(m) => match &m.message {
                 StoredMessage::Assistant(a) => {
-                    Some(a.stop_reason == crate::ai::types::StopReason::Error)
+                    Some(a.stop_reason == pir_ai_types::StopReason::Error)
                 }
                 // Skip non-assistant message entries while scanning back, but
                 // do not let an assistant buried under a later user turn count.
@@ -3258,6 +3430,12 @@ pub struct PrintOutcome {
     /// `backgroundToolResult` frames of every observed completion appended
     /// ([`text_with_background_reports`]).
     pub text: String,
+    /// Whether text mode must write [`Self::text`] as one stdout line. Upstream
+    /// prints only inside the loop over the final assistant's text blocks: a
+    /// run that produced no text block writes NOTHING (not even a bare `\n`),
+    /// while a genuine empty text block still emits its newline. Background
+    /// report frames count as emitted text ([`text_with_background_reports`]).
+    pub emit_stdout_line: bool,
     /// The process exit status of the run. Nonzero when:
     /// - the final result's stop reason is `error` — in BOTH modes
     ///   ([`TERMINAL_ERROR_EXIT_CODE`]; text mode instead returns `Err`, the
@@ -3328,7 +3506,7 @@ pub struct PrintOptions {
     /// `--model <pattern[:thinking]>`.
     pub cli_model: Option<String>,
     /// `--thinking` (overrides the model-pattern suffix and settings).
-    pub cli_thinking: Option<crate::ai::types::ThinkingLevel>,
+    pub cli_thinking: Option<pir_ai_types::ThinkingLevel>,
     /// `--api-key` (overrides every other credential source for the run).
     pub api_key_override: Option<String>,
     /// `--models` patterns: `None` when the flag was absent (the settings
@@ -3361,7 +3539,7 @@ pub struct PrintOptions {
     /// .initialImages`, forwarded into `session.prompt(initialMessage,
     /// { images })` as image content blocks; text + images share the one user
     /// message). Later prompts are text-only, like upstream.
-    pub images: Vec<crate::ai::types::ImageContent>,
+    pub images: Vec<pir_ai_types::ImageContent>,
 }
 
 /// Run a single prompt in print mode through the configured provider.
@@ -3427,7 +3605,7 @@ pub async fn run_print_with_environment(
     // has no live run yet. Like AgentSession's pre-start run-abort request, it
     // applies to the first prompt that actually starts a run; later prompts
     // get a fresh signal after `clear_abort`.
-    let mut startup_abort = Some(crate::ai::types::AbortSignal::new());
+    let mut startup_abort = Some(pir_ai_types::AbortSignal::new());
 
     // Session storage per the resolved plan (JSONL only), opened BEFORE model
     // resolution so a resumed branch's recorded model/thinking can participate
@@ -3615,6 +3793,7 @@ pub async fn run_print_with_environment(
                 );
                 return Ok(PrintOutcome {
                     text: String::new(),
+                    emit_stdout_line: false,
                     exit_code: TERMINAL_ERROR_EXIT_CODE,
                     unverified: false,
                 });
@@ -3766,6 +3945,19 @@ pub async fn run_print_with_environment(
     // dispatched once, at its list position). It sources the MCP reach wait
     // hook below and owns the builtin plugin lifecycle for the run.
     let plugins = print_plugin_host(extensions.as_ref());
+    // The session-event sinks exist before `session_start`: an extension that
+    // appends an entry from its handler must produce the same `entry_appended`
+    // frame as one appended later. Upstream `print-mode.ts:82-85` subscribes
+    // before `bindExtensions` for exactly this reason; constructing the sink
+    // after the dispatch below (as print did) dropped those frames from
+    // `--mode json`.
+    let print_session_events = print_session_event_sink(options.mode, plugins.as_ref());
+    // The JSON stdout writer alone, without the plugin bridge: the settle
+    // frame below must reach stdout but NOT the plugin faces a second time
+    // (`dispatch_print_agent_settled` is print's direct settle dispatch; the
+    // bridge forwards `agent_settled` too when it is handed the event, which
+    // would run an extension's handler twice per run).
+    let print_json_events = (options.mode == OutputMode::Json).then(json_session_event_sink);
     // Bind the durable session identity before `session_start`: native
     // builtins (the `mode` plugin) persist sidecars next to the session file
     // and read the path through `ctx.session()`. Without this bind a headless
@@ -3827,11 +4019,30 @@ pub async fn run_print_with_environment(
             &session,
             PrintNotificationPhase::RunStart,
             startup_abort.as_ref(),
+            print_session_events.as_ref(),
         )
         .await;
         // `input` runs per positional prompt inside the prompt loop (every
         // prompt must pass through the transform, not only the first).
         crate::agent::tool_execution::merge_extension_tools(&mut registry, runtime);
+    }
+    // PIR-BIN-122: the `mode` builtin is the only owner of the `--check`
+    // verification floor — it consumes the CLI's `PIR_CHECK` handoff and arms
+    // the contract at the next prompt boundary. If the env var is still set
+    // after `session_start`, no mode plugin ran (the plan excluded it, a
+    // non-replaceable extension replaced it, or this build has no plugin at
+    // all), so the declared check would be silently ignored and this host
+    // would report success. Fail loudly instead: a caller must never read
+    // "claimed done" as "verified done". The CLI refuses the common flag
+    // combinations earlier with the same message; this is the host-level
+    // backstop for every other composition.
+    if std::env::var("PIR_CHECK").is_ok_and(|value| !value.trim().is_empty()) {
+        return Err(anyhow::anyhow!(
+            "--check requires the `mode` builtin, which owns the verification floor, but this \
+             run's plugin host did not load it: the declared check could never run and the run \
+             would report success. Load it explicitly with `-e builtin:mode`, or drop \
+             `--no-extensions` / remove `mode` from `disabledBuiltinExtensions`."
+        ));
     }
     // P2-06: apply `pi.registerProvider`/`pi.registerVirtualModel` definitions
     // to the print host's provider registry, then re-resolve the model against
@@ -3911,6 +4122,7 @@ pub async fn run_print_with_environment(
                         );
                         return Ok(PrintOutcome {
                             text: String::new(),
+                            emit_stdout_line: false,
                             exit_code: TERMINAL_ERROR_EXIT_CODE,
                             unverified: false,
                         });
@@ -3939,6 +4151,7 @@ pub async fn run_print_with_environment(
             );
             return Ok(PrintOutcome {
                 text: String::new(),
+                emit_stdout_line: false,
                 exit_code: TERMINAL_ERROR_EXIT_CODE,
                 unverified: false,
             });
@@ -4224,7 +4437,7 @@ pub async fn run_print_with_environment(
         performance.profile() != crate::config::settings::PerformanceProfile::Efficient,
     );
     let prompt_build_started = crate::config::timings::start_phase();
-    prompt_cache.sync(&registry, &active, None);
+    prompt_cache.sync(&registry, &active, None, &[]);
     crate::config::timings::log_phase_once_opt(
         "prompt.system_prompt_build",
         "prompt.system_prompt_build",
@@ -4279,7 +4492,24 @@ pub async fn run_print_with_environment(
 
     // One prompt per entry (upstream `runPrintMode`): the initial message
     // first, then each remaining positional message in its own turn.
-    let mut prompts: Vec<String> = vec![prompt_text];
+    //
+    // Upstream guards the initial prompt with `if (initialMessage)`
+    // (print-mode.ts:137) while iterating `messages` unconditionally
+    // (:141), and `buildInitialMessage` yields `undefined` for an empty
+    // join — so an EMPTY initial message runs nothing at all, but the
+    // follow-up messages still run. Inserting the initial string
+    // unconditionally sent one empty user turn
+    // (`pir print ""` ⇒ one chat request with `""`), and the CLI's
+    // "no prompt given" gate on `initial_message.is_none()` then dropped
+    // the follow-ups (`pir "" "say hi"` ⇒ zero requests where upstream
+    // prompts `say hi`). `prompt_text` is only non-empty here for a real
+    // prompt: the resume-continuation path above substitutes a non-empty
+    // synthetic turn, and the CLI gate keeps the truly-empty invocation out.
+    let initial_prompt_sent = !prompt_text.is_empty();
+    let mut prompts: Vec<String> = Vec::with_capacity(1 + options.additional_messages.len());
+    if initial_prompt_sent {
+        prompts.push(prompt_text);
+    }
     prompts.extend(options.additional_messages.iter().cloned());
 
     let registry = Arc::new(registry);
@@ -4319,7 +4549,7 @@ pub async fn run_print_with_environment(
     // Print resolves ONE model for the whole run, so the model part needs no
     // later refresh; the entries are refreshed after every prompt run below.
     if let Some(plugins) = &plugins {
-        let snapshot = print_session_snapshot(&model, &session).await;
+        let snapshot = print_session_snapshot(&model, &session, None).await;
         if let Some(service) = &print_session_service {
             service.set_entries(Arc::clone(&snapshot.entries));
         }
@@ -4329,13 +4559,9 @@ pub async fn run_print_with_environment(
     // The print host's out-of-loop session-event channel: JSON mode writes
     // the stdout frames, and a plugin host receives the same events through an
     // ordered bridge (text mode with no plugin host stays silent).
-    let print_session_events = print_session_event_sink(options.mode, plugins.as_ref());
-    // The JSON stdout writer alone, without the plugin bridge: the settle
-    // frame below must reach stdout but NOT the plugin faces a second time
-    // (`dispatch_print_agent_settled` is print's direct settle dispatch; the
-    // bridge forwards `agent_settled` too when it is handed the event, which
-    // would run an extension's handler twice per run).
-    let print_json_events = (options.mode == OutputMode::Json).then(json_session_event_sink);
+    //
+    // `print_session_events`/`print_json_events` are built next to the plugin
+    // host above (before `session_start`); nothing to redo here.
 
     // Per-request transport hooks shared by EVERY provider request this host
     // sends (loop stream, event stream, compaction/navigate summaries) —
@@ -4362,7 +4588,7 @@ pub async fn run_print_with_environment(
     if let Some(sink) = &print_session_events {
         let start_sink = Arc::clone(sink);
         transport_hooks.on_retry_start =
-            Some(Arc::new(move |start: &crate::ai::types::AutoRetryStart| {
+            Some(Arc::new(move |start: &pir_ai_types::AutoRetryStart| {
                 start_sink(&crate::agent_session::SessionEvent::AutoRetryStart {
                     attempt: start.attempt,
                     max_attempts: start.max_attempts,
@@ -4372,7 +4598,7 @@ pub async fn run_print_with_environment(
             }));
         let end_sink = Arc::clone(sink);
         transport_hooks.on_retry_end =
-            Some(Arc::new(move |end: &crate::ai::types::AutoRetryEnd| {
+            Some(Arc::new(move |end: &pir_ai_types::AutoRetryEnd| {
                 end_sink(&crate::agent_session::SessionEvent::AutoRetryEnd {
                     success: end.success,
                     attempt: end.attempt,
@@ -4390,33 +4616,20 @@ pub async fn run_print_with_environment(
     // (`agent_session::extension_tool_update_channel`: same payload
     // projection — `{toolCallId, toolName, args, partialResult,
     // parentToolCallId?}` — and the same bounded fire-and-forget dispatch),
-    // handed to the loop through `LoopDeps::tool_updates`. JSON mode also
-    // writes each frame to stdout: upstream's print sink subscribes to every
-    // session event, so SDK consumers see the partials even without any
-    // extension installed.
-    let extension_updates =
-        crate::agent_session::extension_tool_update_channel(extensions.as_ref());
-    let tool_updates: Option<crate::agent::tool_execution::ToolUpdateFn> =
-        if options.mode == OutputMode::Json {
-            Some(std::sync::Arc::new(move |partial: serde_json::Value| {
-                if let Some(dispatch) = extension_updates.as_ref() {
-                    // Two consumers: the JSON line and the extension channel
-                    // both need an owned value, so one copy is unavoidable.
-                    crate::coding_agent::json::print_tool_update(
-                        &crate::agent::tool_execution::tool_update_payload(&partial),
-                    );
-                    dispatch(partial);
-                } else {
-                    // JSON line is the only consumer: move the snapshot into
-                    // the wire payload instead of deep-copying it.
-                    crate::coding_agent::json::print_tool_update(
-                        &crate::agent::tool_execution::tool_update_payload_owned(partial),
-                    );
-                }
-            }))
-        } else {
-            extension_updates
-        };
+    // handed to the loop through `LoopDeps::tool_updates`.
+    //
+    // The JSON stdout frame is NOT written here. The loop already emits every
+    // live snapshot as `AgentEvent::ToolExecutionUpdate` on `options.events`
+    // (agent_loop.rs's single update seam; `print_event` serializes it), so
+    // writing a second line from this channel produced TWO
+    // `tool_execution_update` frames per snapshot — one with the clean
+    // `partialResult` (the loop's `tool_update_parts` projection) and one
+    // carrying the scheduler identity stamps inside `partialResult`
+    // (`tool_update_payload`). Upstream has exactly one producer
+    // (`emitToolExecutionUpdate` → the single `emit` sink), and its
+    // `partialResult` is the tool's raw snapshot. The channel therefore only
+    // feeds the extension runtime.
+    let tool_updates = crate::agent_session::extension_tool_update_channel(extensions.as_ref());
 
     let tool_call_wait = print_tool_call_wait(plugins.as_ref());
     // `settings.retry.provider.*` for this invocation (upstream sdk.ts:341-352
@@ -4449,7 +4662,7 @@ pub async fn run_print_with_environment(
             // owns a scope for the run; this is the SAME key the prompt's
             // main-loop stream below resolves through.
             let complete_key = print_provider_session.key().clone();
-            let complete_options = crate::ai::types::StreamOptions {
+            let complete_options = pir_ai_types::StreamOptions {
                 api_key: api_key.clone(),
                 reasoning: Some(thinking_level),
                 hooks: transport_hooks.clone(),
@@ -4533,7 +4746,17 @@ pub async fn run_print_with_environment(
         }
     });
 
+    // `--no-session` has no `SessionManager` to rebuild the transcript from,
+    // so the host keeps the invocation's in-memory conversation here: each
+    // positional prompt continues the previous one, exactly like upstream's
+    // in-memory manager (`runPrintMode` loops `session.prompt()` on ONE
+    // session). PIR-BIN-116.
+    let mut ephemeral_history: Vec<pir_ai_types::Message> = Vec::new();
     let mut final_text = String::new();
+    // Whether the final assistant carried at least one text block. Upstream
+    // writes stdout only inside that loop; a tool-call-only turn emits nothing
+    // (PIR-BIN-165). Background report frames append visible text and count too.
+    let mut has_final_text_block = false;
     // Text-mode exit code (upstream print-mode.ts:118-166 reads the LAST
     // assistant message of the session after every prompt ran): a final
     // response cut off at the model's output token limit warns and exits 1.
@@ -4572,7 +4795,7 @@ pub async fn run_print_with_environment(
         // model call. `initialImages` ride the FIRST prompt only; a transform
         // may replace both text and images, and a `handled` outcome consumes
         // the prompt without starting a turn.
-        let input_images: Vec<ContentBlock> = if turn_index == 0 {
+        let input_images: Vec<ContentBlock> = if turn_index == 0 && initial_prompt_sent {
             options
                 .images
                 .iter()
@@ -4667,7 +4890,7 @@ pub async fn run_print_with_environment(
             tools_added: None,
             tools_removed: None,
             sections: None,
-            timestamp: crate::ai::util::now_ms(),
+            timestamp: pir_ai_types::util::now_ms(),
         });
         let mut messages: Vec<Message> = Vec::new();
         // This prompt's starting user message, announced by the loop right
@@ -4708,7 +4931,7 @@ pub async fn run_print_with_environment(
             None;
         let mut streamed_declared_tools: Option<std::collections::BTreeSet<String>> = None;
         let stream_support_options = {
-            let mut options = crate::ai::types::StreamOptions {
+            let mut options = pir_ai_types::StreamOptions {
                 api_key: api_key.clone(),
                 reasoning: Some(thinking_level),
                 hooks: transport_hooks.clone(),
@@ -4729,11 +4952,16 @@ pub async fn run_print_with_environment(
         // fixed). [`PrintPromptCache::sync`] reuses the first prompt
         // byte-identically while the declared set is unchanged.
         //
-        // Resolved HERE (before the session lock below) so the run's own
-        // loadout and its structured sections are available to the initial
-        // system declaration the host appends before the user message
-        // ([`print_append_initial_system_declaration`]).
-        let (prompt_tools, mut run_system_prompt, prompt_options, prompt_sections) = {
+        // `before_agent_start` runs HERE, before the declaration and the
+        // session lock: the `mode` builtin chooses the task lane in that
+        // dispatch, and the lane narrows the DECLARED surface. Resolving the
+        // prompt/definitions first froze the full pre-lane set into the first
+        // request of every fresh print run (PIR-BIN-117). The dispatch payload
+        // carries the pre-dispatch prompt/options, exactly like upstream's
+        // `_prepareRun` handing `_baseSystemPromptOptions` to the handlers;
+        // the request is re-derived from the post-dispatch plugin filter.
+        let mut before_agent_injected: Vec<Message> = Vec::new();
+        let (prompt_tools, run_system_prompt, run_plugin_hidden, prompt_sections) = {
             let current = resolved_active
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4745,28 +4973,114 @@ pub async fn run_print_with_environment(
             prompt_cache.set_mcp_servers(crate::coding_agent::context::mcp_servers_prompt_section(
                 plugins.as_deref(),
             ));
-            let run_system_prompt = prompt_cache.sync(&registry, &active, current.as_deref());
-            let prompt_sections = prompt_cache.sections().cloned().unwrap_or_default();
-            (
-                print_request_definitions(&registry, &tools, &active, current.as_deref()),
-                run_system_prompt,
-                // `systemPromptOptions` is only readable by a JS runtime
-                // (`ctx.getSystemPromptOptions()`) or a `before_agent_start`
-                // handler (the event payload), exactly like AgentSession's
-                // snapshot gate. Building it unconditionally walked the
-                // registry and copied context files/skills for every prompt of
-                // an extension-free run.
-                if extensions
+            // The plugin-level declaration filter (`mode`'s lane/mode
+            // narrowing), pre-dispatch: it seeds the handler payload only.
+            let plugin_hidden = plugins
+                .as_deref()
+                .map(crate::plugins::PluginHost::hidden_tool_declarations)
+                .unwrap_or_default();
+            let run_system_prompt =
+                prompt_cache.sync(&registry, &active, current.as_deref(), &plugin_hidden);
+            let prompt_options = if extensions
+                .as_ref()
+                .is_some_and(|extensions| extensions.has_js_runtime())
+                || plugins
                     .as_ref()
-                    .is_some_and(|extensions| extensions.has_js_runtime())
-                    || plugins
-                        .as_ref()
-                        .is_some_and(|plugins| plugins.has_handlers("before_agent_start"))
-                {
-                    prompt_cache.system_prompt_options(&registry, &active, current.as_deref())
-                } else {
-                    JsonValue::Null
-                },
+                    .is_some_and(|plugins| plugins.has_handlers("before_agent_start"))
+            {
+                prompt_cache.system_prompt_options(
+                    &registry,
+                    &active,
+                    current.as_deref(),
+                    &plugin_hidden,
+                )
+            } else {
+                JsonValue::Null
+            };
+            // `before_agent_start` (per prompt, after `input`): handlers may
+            // replace the system prompt, mutate the structured options, or
+            // inject custom messages ahead of the turn. The injected messages
+            // are user messages appended after the starting prompt, the print
+            // projection of AgentSession's steering enqueue.
+            let mut handler_prompt: Option<String> = None;
+            let mut handler_sections: Option<crate::system_prompt::SystemPromptSections> = None;
+            if let Some(host) = plugins.as_deref() {
+                let before = dispatch_print_before_agent_start_with_rules(
+                    Some(host),
+                    &prompt,
+                    &input_images,
+                    run_system_prompt.clone(),
+                    prompt_options.clone(),
+                    performance.profile() != crate::config::settings::PerformanceProfile::Efficient,
+                )
+                .await;
+                handler_prompt = before.system_prompt;
+                handler_sections = before.system_prompt_sections;
+                // PIR-BIN-120: a handler that edited `selectedTools` (or called
+                // `pi.setActiveTools()` during this dispatch) chooses this
+                // prompt's active set. Upstream applies the result through
+                // `_applyToolLoadout(options.selectedTools)` before rendering;
+                // print's twin is its active-set cell, which
+                // `print_request_definitions` / `PrintPromptCache::sync` both
+                // read, so the wire and prompt follow the same list.
+                if let Some(names) = before.selected_tools {
+                    *resolved_active
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(names);
+                }
+                for text in before.injected_messages {
+                    before_agent_injected.push(Message::User(UserMessage {
+                        role: UserRole::User,
+                        content: vec![ContentBlock::Text(TextContent {
+                            text,
+                            text_signature: None,
+                        })],
+                        tools_added: None,
+                        tools_removed: None,
+                        sections: None,
+                        timestamp: pir_ai_types::util::now_ms(),
+                    }));
+                }
+            }
+            // The lane is chosen now: re-resolve the plugin declaration filter
+            // and re-derive the prompt (and its structured sections) from it.
+            // A handler-returned replacement prompt still wins as the run's
+            // prompt TEXT, but the recorded sections follow the post-dispatch
+            // tool surface, exactly like upstream's
+            // `_preparePromptAndToolLoadout` rebuilding `hiddenTools` before
+            // diffing the sections.
+            let plugin_hidden = plugins
+                .as_deref()
+                .map(crate::plugins::PluginHost::hidden_tool_declarations)
+                .unwrap_or_default();
+            // Re-read the active-set cell: the dispatch above may have written
+            // a handler-chosen `selectedTools` into it (PIR-BIN-120), so the
+            // prompt and the request definitions must use the post-dispatch
+            // selection, not the pre-dispatch snapshot read at the top.
+            let current = resolved_active
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let rebuilt_prompt =
+                prompt_cache.sync(&registry, &active, current.as_deref(), &plugin_hidden);
+            // PIR-BIN-119: a handler that mutated `systemPromptOptions` produced
+            // its own structured sections; record THOSE as the run's
+            // declaration. Only a run whose prompt is still the cache's render
+            // uses the cache's sections.
+            let prompt_sections = match &handler_sections {
+                Some(sections) => sections.clone(),
+                None => prompt_cache.sections().cloned().unwrap_or_default(),
+            };
+            (
+                print_request_definitions(
+                    &registry,
+                    &tools,
+                    &active,
+                    current.as_deref(),
+                    &plugin_hidden,
+                ),
+                handler_prompt.unwrap_or(rebuilt_prompt),
+                plugin_hidden,
                 prompt_sections,
             )
         };
@@ -4774,9 +5088,12 @@ pub async fn run_print_with_environment(
         // block below): its entry id and in-memory twin, used to emit the
         // `entry_appended` frame and announce it through the run's preamble
         // so the declaration keeps its upstream `message_start`/`message_end`
-        // pair, in the pre-existing position (after the starting/injected
-        // messages).
-        let mut initial_declaration: Option<(String, crate::ai::types::Message)> = None;
+        // pair, ahead of the starting/injected messages.
+        let mut initial_declaration: Option<(String, pir_ai_types::Message)> = None;
+        // `--no-session`: there is no storage row, so the leading system
+        // declaration is announced from memory instead (upstream builds it as
+        // part of the prompt, independent of persistence).
+        let session_is_absent = session.lock().await.as_ref().is_none();
         let projected: Option<ProjectionSnapshot> = {
             let mut guard = session.lock().await;
             match guard.as_mut() {
@@ -4793,13 +5110,18 @@ pub async fn run_print_with_environment(
                                 .read()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .clone();
-                            let widening_prompt =
-                                prompt_cache.sync(&registry, &active, current.as_deref());
+                            let widening_prompt = prompt_cache.sync(
+                                &registry,
+                                &active,
+                                current.as_deref(),
+                                &run_plugin_hidden,
+                            );
                             let widening_tools = print_request_definitions(
                                 &registry,
                                 &tools,
                                 &active,
                                 current.as_deref(),
+                                &run_plugin_hidden,
                             );
                             compaction::paged_requires_widening(
                                 session,
@@ -4896,7 +5218,12 @@ pub async fn run_print_with_environment(
                 None => None,
             }
         };
-        if messages.is_empty() && streamed_prompt_source.is_none() {
+        if session_is_absent {
+            // PIR-BIN-116: continue the in-memory conversation instead of
+            // sending this prompt alone (`--no-session` has no projection).
+            ephemeral_history.push(user.clone());
+            messages = ephemeral_history.clone();
+        } else if messages.is_empty() && streamed_prompt_source.is_none() {
             messages.push(user);
         }
 
@@ -4957,7 +5284,7 @@ pub async fn run_print_with_environment(
                 thinking_level,
             )
             .with_provider_unchecked(Arc::clone(&provider_registry), model.clone(), {
-                let mut options = crate::ai::types::StreamOptions {
+                let mut options = pir_ai_types::StreamOptions {
                     api_key: api_key.clone(),
                     reasoning: Some(thinking_level),
                     hooks: transport_hooks.clone(),
@@ -4976,7 +5303,7 @@ pub async fn run_print_with_environment(
                     session_id: Some(provider_session_id.clone()),
                     message_source: streamed_prompt_source
                         .clone()
-                        .map(|source| source as Arc<dyn crate::ai::types::MessageSource>),
+                        .map(|source| source as Arc<dyn pir_ai_types::MessageSource>),
                     ..Default::default()
                 };
                 // `settings.retry.provider.*` for the prompt request
@@ -5076,48 +5403,15 @@ pub async fn run_print_with_environment(
         }
 
         // This prompt's request declarations AND system prompt were resolved
-        // above, before the session lock (see the comment there).
-        // `before_agent_start` (per prompt, after `input`): handlers may
-        // replace the system prompt, mutate the structured options, or inject
-        // custom messages ahead of the turn. The injected messages are user
-        // messages appended after the starting prompt, the print projection
-        // of AgentSession's steering enqueue. They travel through
-        // `LoopOptions::preamble` (`append: true`) so the loop drives their
-        // full `message_start`/`message_end` lifecycle, applies a handler
-        // replacement, and persists the FINAL message — the same contract the
-        // AgentSession steering queue provides.
-        let mut before_agent_injected: Vec<Message> = Vec::new();
-        if let Some(host) = plugins.as_deref() {
-            let before = dispatch_print_before_agent_start_with_rules(
-                Some(host),
-                &prompt,
-                &input_images,
-                run_system_prompt.clone(),
-                prompt_options,
-                performance.profile() != crate::config::settings::PerformanceProfile::Efficient,
-            )
-            .await;
-            if let Some(prompt) = before.system_prompt {
-                run_system_prompt = prompt;
-            }
-            for text in before.injected_messages {
-                before_agent_injected.push(Message::User(UserMessage {
-                    role: UserRole::User,
-                    content: vec![ContentBlock::Text(TextContent {
-                        text,
-                        text_signature: None,
-                    })],
-                    tools_added: None,
-                    tools_removed: None,
-                    sections: None,
-                    timestamp: crate::ai::util::now_ms(),
-                }));
-            }
-            // Actionable side effects queued by the handler (`pi.sendMessage`
-            // steers into this run; appendEntry/setSessionName persist). This
-            // is the print analogue of AgentSession's drain while the run is
-            // starting (it counts as busy, so sendMessage joins the first
-            // request instead of starting a second run).
+        // above, including its `before_agent_start` dispatch (which the `mode`
+        // builtin uses to choose the task lane, PIR-BIN-117). Only the
+        // notification drain remains here: actionable side effects queued by
+        // those handlers (`pi.sendMessage` steers into this run;
+        // appendEntry/setSessionName persist). This is the print analogue of
+        // AgentSession's drain while the run is starting (it counts as busy, so
+        // sendMessage joins the first request instead of starting a second
+        // run). The injected handler messages were collected by the dispatch.
+        if plugins.is_some() {
             before_agent_injected.extend(
                 drain_print_extension_notifications(
                     plugins.as_ref(),
@@ -5125,6 +5419,7 @@ pub async fn run_print_with_environment(
                     &session,
                     PrintNotificationPhase::RunStart,
                     Some(&prompt_abort),
+                    print_session_events.as_ref(),
                 )
                 .await,
             );
@@ -5138,7 +5433,7 @@ pub async fn run_print_with_environment(
         // drained at the settle boundary) wake the same token through the
         // watcher.
         let run_signal =
-            crate::ai::types::AbortSignal::any([termination.signal.clone(), prompt_abort.clone()]);
+            pir_ai_types::AbortSignal::any([termination.signal.clone(), prompt_abort.clone()]);
 
         // The threshold compaction hook is built ONCE for this prompt and
         // re-wrapped per settle iteration (the hook itself is a boxed
@@ -5170,6 +5465,19 @@ pub async fn run_print_with_environment(
         // Esc/ctrl+c path, instead of exiting with the child still running.
         run_active.store(true, Ordering::SeqCst);
         background.begin_run();
+        // `--no-session`: there is no storage row, so the leading system
+        // declaration is announced from memory instead (upstream builds it as
+        // part of the prompt, independent of persistence). Built before
+        // `prompt_tools` moves into the run context below.
+        let memory_declaration = session_is_absent
+            .then(|| {
+                print_initial_system_declaration(
+                    &ephemeral_history,
+                    &prompt_tools,
+                    &prompt_sections,
+                )
+            })
+            .flatten();
         let mut run_context = Context {
             system_prompt: Some(run_system_prompt),
             messages,
@@ -5180,7 +5488,39 @@ pub async fn run_print_with_environment(
         // message (already in `messages`/storage) plus every injected message.
         // Only the FIRST settle iteration announces them; later iterations
         // rebuild from the session projection, which already contains them.
-        let mut run_preamble: Vec<PreambleMessage> = vec![starting_preamble];
+        //
+        // The initial system declaration comes FIRST. Upstream `runAgentLoop`
+        // builds `initialMessages = declareToolChanges(...)`, which inserts the
+        // tool-declaration system message BEFORE the prompts
+        // (agent-loop.ts:119-122, :342-372), and announces `initialMessages`
+        // in that order. Emitting it after the starting user message (the old
+        // ordering) put `message_start(user)` ahead of `message_start(system)`
+        // in `--mode json` and in every extension's event stream, while the
+        // persisted transcript already had `system → user` (PIR-BIN-035's file
+        // half).
+        //
+        // Two sources: a persisted transcript got its row written by
+        // `print_append_initial_system_declaration` (announce-only here — no
+        // second row), and a store-less run (`--no-session`) has no row, so
+        // its preamble carries the in-memory declaration as `append: true`
+        // (upstream builds that message as part of the prompt itself).
+        let mut run_preamble: Vec<PreambleMessage> = Vec::new();
+        if let Some((_, declaration)) = initial_declaration.take() {
+            run_preamble.push(PreambleMessage {
+                message: declaration,
+                wire: None,
+                append: false,
+                persist: None,
+            });
+        } else if let Some(declaration) = memory_declaration {
+            run_preamble.push(PreambleMessage {
+                message: declaration,
+                wire: None,
+                append: true,
+                persist: None,
+            });
+        }
+        run_preamble.push(starting_preamble);
         run_preamble.extend(
             prompt_startup_messages
                 .into_iter()
@@ -5201,20 +5541,6 @@ pub async fn run_print_with_environment(
                     persist: None,
                 }),
         );
-        // The host-appended initial system declaration is announce-only (its
-        // row is already persisted, in pi's position): the loop drives its
-        // `message_start`/`message_end` pair at the same point the loop's own
-        // `declareToolChanges` declaration used to be emitted, so the
-        // extension/host event stream keeps the declaration frame without a
-        // second row.
-        if let Some((_, declaration)) = initial_declaration.take() {
-            run_preamble.push(PreambleMessage {
-                message: declaration,
-                wire: None,
-                append: false,
-                persist: None,
-            });
-        }
         // The settle loop: an `agent_before_settle` continuation re-runs the
         // loop over the freshly projected session context (upstream runner
         // boundary semantics), capped at AgentSession's 8 iterations
@@ -5263,7 +5589,7 @@ pub async fn run_print_with_environment(
                         print_provider_session.key().clone(),
                         model.clone(),
                         {
-                            let mut options = crate::ai::types::StreamOptions {
+                            let mut options = pir_ai_types::StreamOptions {
                                 api_key: api_key.clone(),
                                 reasoning: Some(thinking_level),
                                 hooks: transport_hooks.clone(),
@@ -5425,6 +5751,11 @@ pub async fn run_print_with_environment(
             }
             break result;
         };
+        if session_is_absent {
+            // The run's final context is the in-memory transcript: the
+            // starting/injected messages plus everything the loop produced.
+            ephemeral_history = result.context.messages.clone();
+        }
         // The run settled (the aborted tool call has already killed its process
         // tree and persisted its result). Release the signal handler's grace.
         run_active.store(false, Ordering::SeqCst);
@@ -5455,6 +5786,7 @@ pub async fn run_print_with_environment(
                 &session,
                 PrintNotificationPhase::Settled,
                 Some(&prompt_abort),
+                print_session_events.as_ref(),
             )
             .await;
         }
@@ -5465,7 +5797,7 @@ pub async fn run_print_with_environment(
         // the settle drain just persisted) before the NEXT positional prompt
         // in this same print invocation.
         if let Some(plugins) = &plugins {
-            let snapshot = print_session_snapshot(&model, &session).await;
+            let snapshot = print_session_snapshot(&model, &session, Some(&ephemeral_history)).await;
             if let Some(service) = &print_session_service {
                 service.set_entries(Arc::clone(&snapshot.entries));
             }
@@ -5510,7 +5842,7 @@ pub async fn run_print_with_environment(
         // the same final result (see [`TERMINAL_ERROR_EXIT_CODE`]).
         if matches!(
             result.terminal.stop_reason,
-            crate::ai::types::StopReason::Error | crate::ai::types::StopReason::Aborted
+            pir_ai_types::StopReason::Error | pir_ai_types::StopReason::Aborted
         ) {
             if result.aborted {
                 // A non-termination abort can only come from an extension's
@@ -5551,6 +5883,11 @@ pub async fn run_print_with_environment(
         }
         // The reported text is the LAST assistant message of the run
         // (upstream reads `state.messages[messages.length - 1]`).
+        has_final_text_block = result
+            .terminal
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text(_)));
         final_text = result
             .terminal
             .content
@@ -5585,7 +5922,7 @@ pub async fn run_print_with_environment(
             // abort settles as a normal (0) run, which the `aborted` arm above
             // already treats as a continuation, not a failure.
             exit_code = match result.terminal.stop_reason {
-                crate::ai::types::StopReason::Error => TERMINAL_ERROR_EXIT_CODE,
+                pir_ai_types::StopReason::Error => TERMINAL_ERROR_EXIT_CODE,
                 _ => 0,
             };
         }
@@ -5688,6 +6025,7 @@ pub async fn run_print_with_environment(
     // in --mode json. Emitted after every event line, before the outcome.
     finish_run_diagnostics(&run_diagnostics, options.mode);
     Ok(PrintOutcome {
+        emit_stdout_line: has_final_text_block || !background.reports().is_empty(),
         text: final_text,
         exit_code,
         unverified,
@@ -5697,9 +6035,9 @@ pub async fn run_print_with_environment(
 /// A terminal assistant message carrying `message` as the error stop reason
 /// (mirrors `crate::ai::provider::error_message` for the no-model case, where
 /// no `Model` exists yet).
-fn terminal_error_message(message: &str) -> crate::ai::types::AssistantMessage {
-    crate::ai::types::AssistantMessage {
-        role: crate::ai::types::AssistantRole::Assistant,
+fn terminal_error_message(message: &str) -> pir_ai_types::AssistantMessage {
+    pir_ai_types::AssistantMessage {
+        role: pir_ai_types::AssistantRole::Assistant,
         content: Vec::new(),
         api: String::new(),
         provider: String::new(),
@@ -5708,7 +6046,7 @@ fn terminal_error_message(message: &str) -> crate::ai::types::AssistantMessage {
         response_id: None,
         diagnostics: Vec::new(),
         usage: Default::default(),
-        stop_reason: crate::ai::types::StopReason::Error,
+        stop_reason: pir_ai_types::StopReason::Error,
         deferred: None,
         error_message: Some(message.to_owned()),
         raw_stop_reason: None,
@@ -5716,7 +6054,7 @@ fn terminal_error_message(message: &str) -> crate::ai::types::AssistantMessage {
         provider_thinking_level: None,
         thinking_level: None,
         duration_ms: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     }
 }
 
@@ -5746,7 +6084,7 @@ fn print_ephemeral_header(cwd: &str) {
     let header = crate::session_manager::SessionHeader::new(
         crate::session_manager::new_session_id(),
         cwd,
-        crate::session_manager::iso_from_ms(crate::ai::util::now_ms()),
+        crate::session_manager::iso_from_ms(pir_ai_types::util::now_ms()),
     );
     crate::coding_agent::json::print_session_header(&header);
 }
@@ -5807,7 +6145,7 @@ const SIGNAL_ABORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2
 /// continue with the next positional prompt instead of exiting the process.
 #[derive(Debug)]
 struct PrintTermination {
-    signal: crate::ai::types::AbortSignal,
+    signal: pir_ai_types::AbortSignal,
     requested: AtomicBool,
     exit_code: AtomicI32,
 }
@@ -5815,7 +6153,7 @@ struct PrintTermination {
 impl PrintTermination {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            signal: crate::ai::types::AbortSignal::new(),
+            signal: pir_ai_types::AbortSignal::new(),
             requested: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
         })
@@ -6302,12 +6640,12 @@ pub fn should_replay_background(
 /// lives in [`crate::compaction`] because every `AgentSession` host needs it
 /// (rpc / TUI / server as well as print); re-exported here so the historical
 /// `coding_agent::print::threshold_model_for` path keeps working.
-pub use crate::compaction::threshold_model_for;
+pub use crate::agent_session::threshold_model_for;
 
 /// The session hosts' compaction config from the settings `compaction` block.
 /// Re-exported from [`crate::compaction`] for the same reason: it is not
 /// print-specific, and an `rpc`-only build has no `print` module at all.
-pub use crate::compaction::settings_compaction_config;
+pub use crate::agent_session::settings_compaction_config;
 
 /// The print host's out-of-loop session-event sink: every compaction
 /// lifecycle frame (`compaction_start` / `compaction_end`) is written through
@@ -6565,8 +6903,8 @@ fn print_compaction_threshold_met(
     branch: &[compaction::PathEntryMeta],
     messages: &[Message],
     system_prompt: Option<&str>,
-    tools: Option<&[crate::ai::types::Tool]>,
-    model: &crate::ai::types::Model,
+    tools: Option<&[pir_ai_types::Tool]>,
+    model: &pir_ai_types::Model,
     config: &CompactionConfig,
 ) -> bool {
     let plain_estimate = branch.is_empty() && refs.iter().all(|entry| !entry.is_compaction());
@@ -6623,8 +6961,8 @@ fn print_compaction_threshold_met(
 /// the session is not paged (the caller then has a complete resident context).
 async fn widen_paged_context(
     session: &SharedSession,
-    context: &crate::ai::types::Context,
-) -> Option<Arc<crate::ai::types::Context>> {
+    context: &pir_ai_types::Context,
+) -> Option<Arc<pir_ai_types::Context>> {
     let projection = {
         let mut guard = session.lock().await;
         let session = guard.as_mut()?;
@@ -6638,7 +6976,7 @@ async fn widen_paged_context(
         session.build_session_projection().ok()
     };
     let projection = projection?;
-    Some(Arc::new(crate::ai::types::Context {
+    Some(Arc::new(pir_ai_types::Context {
         system_prompt: context.system_prompt.clone(),
         messages: projection.messages,
         tools: context.tools.clone(),
@@ -6747,11 +7085,11 @@ async fn dispatch_print_before_compact(
 /// The run-scoped inputs shared by every [`print_compaction_hook`] variant.
 pub struct PrintCompactionInputs {
     pub config: CompactionConfig,
-    pub model: crate::ai::types::Model,
+    pub model: pir_ai_types::Model,
     pub registry: Arc<ProviderRegistry>,
     pub api_key: Option<String>,
-    pub thinking_level: crate::ai::types::ThinkingLevel,
-    pub hooks: crate::ai::types::ProviderStreamHooks,
+    pub thinking_level: pir_ai_types::ThinkingLevel,
+    pub hooks: pir_ai_types::ProviderStreamHooks,
     pub session: SharedSession,
     pub projected: Option<ProjectionSnapshot>,
     pub plugins: Option<Arc<PluginHost>>,
@@ -6774,7 +7112,7 @@ pub fn print_compaction_hook(inputs: PrintCompactionInputs) -> CompactionFn {
 /// wrapper keeps `false` for host-less callers/tests).
 pub fn print_compaction_hook_with_signal(
     inputs: PrintCompactionInputs,
-    aborted: crate::ai::types::AbortSignal,
+    aborted: pir_ai_types::AbortSignal,
 ) -> CompactionFn {
     print_compaction_hook_impl(inputs, Some(aborted))
 }
@@ -6794,7 +7132,7 @@ fn print_compaction_hook_impl(
         session_events,
         provider_retry,
     }: PrintCompactionInputs,
-    aborted: Option<crate::ai::types::AbortSignal>,
+    aborted: Option<pir_ai_types::AbortSignal>,
 ) -> CompactionFn {
     // The summarizer completes against the same (routed) model the threshold
     // was checked against (agent_session `complete_fn_for`), with the same
@@ -6812,7 +7150,7 @@ fn print_compaction_hook_impl(
         let registry = Arc::clone(&registry);
         let key = complete_session.key().clone();
         let model = complete_model.clone();
-        let mut options = crate::ai::types::StreamOptions {
+        let mut options = pir_ai_types::StreamOptions {
             api_key: api_key.clone(),
             reasoning: Some(thinking_level),
             hooks: hooks.clone(),
@@ -6836,7 +7174,7 @@ fn print_compaction_hook_impl(
     // of the SAME print run rebuild the cut basis from the live session
     // instead of re-slicing the pre-compaction snapshot.
     let snapshot_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    Box::new(move |context: Arc<crate::ai::types::Context>| {
+    Box::new(move |context: Arc<pir_ai_types::Context>| {
         let config = config.clone();
         let model = model.clone();
         let complete = Arc::clone(&complete);
@@ -7177,8 +7515,7 @@ fn print_compaction_hook_impl(
                         // SILENT, exactly like the resident path below.
                         let metas =
                             compaction::ProjectionEntryMeta::from_projection(&projection.entries);
-                        let refs =
-                            compaction::ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+                        let refs = compaction::projection_cut_refs(&metas, &projection.messages);
                         if !print_compaction_threshold_met(
                             &refs,
                             &branch,
@@ -7332,7 +7669,7 @@ fn print_compaction_hook_impl(
                     .map(compaction::CutEntryRef::from_message)
                     .collect()
             } else {
-                compaction::ProjectionEntryMeta::cut_refs(metas, &context.messages)
+                compaction::projection_cut_refs(metas, &context.messages)
             };
             // Upstream reads the last assistant usage from the live context:
             // an O(1) check when the caller is already over the window

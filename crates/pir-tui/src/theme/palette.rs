@@ -47,6 +47,19 @@ pub(super) fn detect_color_mode() -> ColorMode {
         COLOR_MODE_256 => return ColorMode::Color256,
         _ => {}
     }
+    // screen drops 24-bit color unless its own `truecolor` option is on,
+    // which an inherited COLORTERM cannot tell (upstream #10618 /
+    // d87e3273f). Only a `-direct` terminfo entry or an explicit
+    // `PI_TRUE_COLOR` / settings override opts back in; the override is
+    // checked above.
+    let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+    if term.starts_with("screen") {
+        return if term.ends_with("-direct") {
+            ColorMode::TrueColor
+        } else {
+            ColorMode::Color256
+        };
+    }
     let colorterm = std::env::var("COLORTERM")
         .unwrap_or_default()
         .to_lowercase();

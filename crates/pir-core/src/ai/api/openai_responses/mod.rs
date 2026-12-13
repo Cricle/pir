@@ -47,15 +47,15 @@ use serde_json::Value;
 #[cfg(feature = "provider-openai")]
 use crate::ai::auth::ApiKeyAuth;
 #[cfg(feature = "provider-openai")]
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 #[cfg(feature = "provider-openai")]
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 #[cfg(feature = "provider-openai")]
 use crate::ai::provider::Provider;
 #[cfg(feature = "provider-openai")]
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
 #[cfg(feature = "provider-openai")]
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 // ---------------------------------------------------------------------------
 // Shared streaming plumbing
@@ -414,17 +414,19 @@ impl Provider for OpenAiResponsesProvider {
                     // Sign in with ChatGPT access tokens reject these fields.
                     let omit = shared::is_chatgpt_sign_in(&model, Some(&api_key));
                     // Cache-preserving thinking level changes (upstream
-                    // `getConfigurationUpdateEffort`): only when the model opts in,
-                    // the caller requested a non-off level, and the credential is
-                    // not Sign in with ChatGPT (which rejects the items).
-                    let requested_level = options
-                        .reasoning
-                        .filter(|level| !matches!(level, ThinkingLevel::Off));
+                    // `getConfigurationUpdateEffort`): only when the model opts in
+                    // and the credential is not Sign in with ChatGPT (which
+                    // rejects the items). An `off` request maps to effort
+                    // `"none"` (or the model's `off` entry) instead of being
+                    // filtered out — switching back to off also keeps the
+                    // cached prefix.
+                    let requested_level = options.reasoning;
                     let configuration_update_effort = if compat.supports_mid_convo_effort
                         && !shared::is_chatgpt_sign_in(&model, options.api_key.as_deref())
                     {
-                        requested_level
-                            .map(|level| shared::responses_effort_for_level(&model, level))
+                        requested_level.map(|level| {
+                            shared::responses_effort_for_configuration_update(&model, level)
+                        })
                     } else {
                         None
                     };
@@ -669,7 +671,7 @@ impl Provider for OpenAiCodexResponsesProvider {
                 // Upstream `parseErrorResponse` (openai-codex-responses.ts:440):
                 // a failed codex HTTP response (429 usage limits included) is
                 // parsed into the friendly ChatGPT message before it surfaces.
-                result.map_err(|error| codex::enhance_codex_error(error, crate::ai::util::now_ms()))
+                result.map_err(|error| codex::enhance_codex_error(error, pir_ai_types::util::now_ms()))
             })
         });
         output

@@ -31,7 +31,7 @@
 use std::time::Duration;
 
 use crate::ai::provider::{ProviderRegistry, ProviderSessionKey};
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, AssistantMessage, Context, Model, StopReason, StreamOptions, ThinkingLevel,
 };
 
@@ -157,7 +157,7 @@ pub async fn warm_once_owned(
         context,
         api_key,
         signal,
-        crate::ai::types::ProviderStreamHooks::default(),
+        pir_ai_types::ProviderStreamHooks::default(),
     )
     .await
 }
@@ -177,7 +177,7 @@ pub async fn warm_once_with_hooks(
     context: &Context,
     api_key: Option<&str>,
     signal: Option<AbortSignal>,
-    hooks: crate::ai::types::ProviderStreamHooks,
+    hooks: pir_ai_types::ProviderStreamHooks,
 ) -> Option<AssistantMessage> {
     warm_once_with_hooks_owned(registry, model, context.clone(), api_key, signal, hooks).await
 }
@@ -195,7 +195,7 @@ pub async fn warm_once_with_hooks_owned(
     context: Context,
     api_key: Option<&str>,
     signal: Option<AbortSignal>,
-    hooks: crate::ai::types::ProviderStreamHooks,
+    hooks: pir_ai_types::ProviderStreamHooks,
 ) -> Option<AssistantMessage> {
     warm_once_with_hooks_owned_for_session(registry, None, model, context, api_key, signal, hooks)
         .await
@@ -218,7 +218,7 @@ pub async fn warm_once_with_hooks_owned_for_session(
     context: Context,
     api_key: Option<&str>,
     signal: Option<AbortSignal>,
-    hooks: crate::ai::types::ProviderStreamHooks,
+    hooks: pir_ai_types::ProviderStreamHooks,
 ) -> Option<AssistantMessage> {
     if signal.as_ref().is_some_and(|signal| signal.is_aborted()) {
         return None;

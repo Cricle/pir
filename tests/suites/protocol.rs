@@ -2376,3 +2376,108 @@ fn state_update_stream_map_is_bounded_and_evicts_the_least_recently_used() {
         "expected the base-replay path error, got {error:?}"
     );
 }
+
+/// PIR-BIN-141: the v8 envelope only gets structural validation, so the
+/// `thinkingLevel` literal set that `validate.rs` declares for the legacy v1
+/// shape never runs on the live path. Both members that accept a level must
+/// reject an undeclared one instead of storing it (and running `medium`).
+#[tokio::test]
+async fn create_and_set_thinking_reject_an_undeclared_level() {
+    let (server, address) = bind_server().await;
+    let accepting = {
+        let server = server.clone();
+        tokio::spawn(async move { server.accept_once().await })
+    };
+    let mut conn = Conn::connect(address).await;
+    let server_id = conn.handshake().await;
+    let server_target = serde_json::json!({"serverId": server_id});
+
+    // `create` with a bogus level is refused before a session exists.
+    conn.send(&request_envelope(
+        "b1",
+        server_target.clone(),
+        session_call("create", serde_json::json!([{"thinkingLevel": "hi"}])),
+    ))
+    .await;
+    let response = conn.read().await;
+    assert_eq!(
+        response["ok"], false,
+        "create must not accept \"hi\": {response}"
+    );
+    assert_eq!(response["error"]["code"], "invalid_request");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("thinkingLevel") && message.contains("\"hi\"")),
+        "the diagnostic must name the member, the field and the value: {response}"
+    );
+
+    // Each declared level is accepted and round-trips through the snapshot.
+    for (index, level) in ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .enumerate()
+    {
+        conn.send(&request_envelope(
+            &format!("v{index}"),
+            server_target.clone(),
+            session_call("create", serde_json::json!([{"thinkingLevel": level}])),
+        ))
+        .await;
+        let response = conn.read().await;
+        assert_eq!(response["ok"], true, "{level} rejected: {response}");
+        assert_eq!(
+            response["result"]["session"]["thinkingLevel"], level,
+            "the created session must report the level it was given: {response}"
+        );
+    }
+
+    // The same rule on the attached-session mutation.
+    let (session_id, leased) = create_and_attach(&mut conn, &server_id).await;
+    let session_target = serde_json::json!({
+        "serverId": server_id,
+        "sessionId": session_id,
+        "attachmentId": leased,
+    });
+    conn.send(&request_envelope(
+        "b2",
+        session_target.clone(),
+        session_call(
+            "set_thinking",
+            serde_json::json!([{"thinkingLevel": "high "}]),
+        ),
+    ))
+    .await;
+    let response = conn.read().await;
+    assert_eq!(
+        response["ok"], false,
+        "set_thinking must not accept \"high \": {response}"
+    );
+    assert_eq!(response["error"]["code"], "invalid_request");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("set_thinking") && message.contains("high ")),
+        "the diagnostic must name set_thinking and the trimmed value: {response}"
+    );
+
+    // The rejected call left the session's level untouched, and a declared
+    // level still applies.
+    conn.send(&request_envelope(
+        "b3",
+        session_target.clone(),
+        session_call(
+            "set_thinking",
+            serde_json::json!([{"thinkingLevel": "max"}]),
+        ),
+    ))
+    .await;
+    let response = conn.read().await;
+    assert_eq!(response["ok"], true, "max must be accepted: {response}");
+    assert_eq!(response["result"]["session"]["thinkingLevel"], "max");
+
+    drop(conn);
+    accepting
+        .await
+        .expect("accept task join")
+        .expect("serve client");
+}

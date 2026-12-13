@@ -74,7 +74,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent_session::phone_child::{self, InlinePromptAction, InlinePromptImage};
 use crate::agent_session::{AgentSession, CustomRunMessage};
-use crate::ai::types::{ContentBlock, ImageContent, Message};
+use pir_ai_types::{ContentBlock, ImageContent, Message};
 use crate::config::Config;
 use crate::extensions::Notification;
 use crate::session_manager::SessionManager;
@@ -128,6 +128,23 @@ const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// snaps it back to the base. 500 ms keeps a dialog's latency invisible while
 /// an idle session wakes twice a second instead of twenty times.
 const UI_POLL_MAX_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Idle cadence for the extension shutdown watcher (see `serve`): with no
+/// command arriving and no run settling, nothing else re-checks the latch, so
+/// an idle `ctx.shutdown()` (upstream issue #11599 / fix #11746) needs a tick.
+/// The check is one mutex plus a short vector scan, and it only runs while the
+/// host is idle.
+const SHUTDOWN_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// Upper bound on how long the shutdown-signal arm waits for an in-flight run
+/// to settle before tearing down anyway. The `agent_settled` observer fires
+/// its notification in the same event dispatch where the run's claims clear,
+/// so the wait is normally sub-tick; the cap only guards a wedged run.
+const SHUTDOWN_IDLE_WAIT_MS: u32 = 5_000;
+/// How long the exit path waits for a healthy writer flush (PIR-BIN-150). A
+/// writer blocked on `write_all` (a client that never drains stdout) is killed
+/// with the process anyway, so only a short grace is useful; the old 5 s wait
+/// ran full on every post-prompt exit.
+const WRITER_DRAIN_FLUSH: Duration = Duration::from_millis(200);
 
 /// The next extension-UI poll interval: `found` (the last poll drained at
 /// least one notification) resets to the 50 ms base; an empty poll doubles the
@@ -524,9 +541,24 @@ fn session_event_wire(event: &crate::agent_session::SessionEvent) -> OutWire {
 /// The wire object of one response line (`type: "response"` + correlation id
 /// + success/data or error).
 fn response_value(id: Option<&str>, command: &str, result: CommandOutcome) -> Value {
+    response_value_with(id, Some(json!(command)), result)
+}
+
+/// [`response_value`] with the `command` field already shaped for the wire.
+///
+/// The unknown-command path needs this: upstream echoes the client's raw
+/// `type` value (`rpc-mode.ts:722-724`), so a non-string `type` must reach the
+/// response as that value rather than as the empty string the dispatch used
+/// for matching.
+fn response_value_with(id: Option<&str>, command: Option<Value>, result: CommandOutcome) -> Value {
     let mut object = Map::new();
     object.insert("type".into(), json!("response"));
-    object.insert("command".into(), json!(command));
+    // Omitted when the client sent no `type` at all: upstream's response is
+    // typed by its `command` field, so it has none to send
+    // (`rpc-mode.ts:722-724` answers a bare `{"id":"b"}` with no `command`).
+    if let Some(command) = command {
+        object.insert("command".into(), command);
+    }
     if let Some(id) = id {
         object.insert("id".into(), json!(id));
     }
@@ -547,6 +579,37 @@ fn response_value(id: Option<&str>, command: &str, result: CommandOutcome) -> Va
 
 /// Result of dispatching one command.
 type CommandOutcome = Result<Option<Value>, String>;
+
+/// The `command` field for an unknown-command response, shaped the way
+/// upstream's response is (`rpc-mode.ts:722-724`):
+///
+/// * a present `type` is passed through with its own JSON type and text — a
+///   string stays `"bogus"`, a number stays `123`, `null` stays `null`;
+/// * a MISSING `type` yields `None`, i.e. no `command` field at all, which is
+///   what upstream sends for a bare `{"id":"b"}` (its template literal still
+///   renders `undefined`, but only in the error message).
+///
+/// The dispatch's match arm already knows the string form (`""` for anything
+/// else), so `fallback` is only the `command` value for the `Err` message.
+fn unknown_command_wire(raw_type: Option<&Value>, fallback: &str) -> Option<Value> {
+    match raw_type {
+        Some(value) => Some(value.clone()),
+        None if fallback.is_empty() => None,
+        None => Some(Value::String(fallback.to_owned())),
+    }
+}
+
+/// The model-facing message for a command this RPC surface does not know.
+/// Upstream builds it from the same raw value (`Unknown command: ${type}`), so
+/// a non-string or missing `type` names what was actually sent
+/// (`Unknown command: 123`, `Unknown command: undefined`).
+fn unknown_command_message(echoed: Option<&Value>) -> String {
+    match echoed {
+        Some(Value::String(text)) => format!("Unknown command: {text}"),
+        Some(other) => format!("Unknown command: {other}"),
+        None => "Unknown command: undefined".to_owned(),
+    }
+}
 
 /// Serialize a session tree WITHOUT recursing over its nesting depth.
 ///
@@ -912,6 +975,68 @@ impl RpcServerState {
             .take();
     }
 
+    /// Emit one upstream `extension_error` frame per handler failure
+    /// (PIR-BIN-138; upstream `rpc-mode.ts:370-372`:
+    /// `{type:"extension_error", extensionPath, event, error}`).
+    ///
+    /// `extensionPath` is upstream's display path for the extension that
+    /// threw. pir identifies an extension by the sanitized identity the
+    /// runtime records at load (`extension_identity`: the part that names the
+    /// extension, never the user's home directory), so that identity is what
+    /// the frame carries; an id with no identity (a dispatch-level failure
+    /// recorded with id 0) falls back to the raw id.
+    ///
+    /// The frames ride the session-event bridge (`line_tx`) so they stay
+    /// ordered behind the events already emitted on the same request; without
+    /// a bridge (no attached session) they are dropped, exactly like a
+    /// session event.
+    async fn emit_extension_errors(&self, errors: &[crate::extensions::EventError]) {
+        if errors.is_empty() {
+            return;
+        }
+        let Some(line_tx) = self
+            .session_event_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let identities: Vec<Option<String>> = errors
+            .iter()
+            .map(|error| {
+                self.session
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|session| session.extensions_handle())
+                    .and_then(|extensions| extensions.extension_identity(error.ext_id))
+            })
+            .collect();
+        let frames: Vec<Value> = errors
+            .iter()
+            .zip(identities)
+            .map(|(error, identity)| {
+                json!({
+                    "type": "extension_error",
+                    "extensionPath": identity
+                        .unwrap_or_else(|| format!("extension#{}", error.ext_id)),
+                    "event": error.event,
+                    "error": error.error,
+                })
+            })
+            .collect();
+        let queued = tokio::task::spawn_blocking(move || {
+            for frame in frames {
+                if line_tx.send(OutWire::Value(frame)).is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        let _ = queued;
+    }
+
     /// Bind `get_commands`' discovery context to a session's cwd and the agent
     /// dir in effect when that session was built.
     fn bind_resource_env(&self, cwd: impl Into<PathBuf>) {
@@ -952,8 +1077,16 @@ impl RpcServerState {
     /// reading further commands into a closed channel.
     async fn dispatch(&self, value: Value, out: &Out) -> Result<(), String> {
         let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
-        let command = value
-            .get("type")
+        // The wire value of `type` is kept alongside the string form the
+        // dispatch matches on. Upstream echoes `command.type` as-is in the
+        // unknown-command response (`rpc-mode.ts:722-724`: a JSON `123` answers
+        // `command: 123`, a missing field answers `command: undefined`), so a
+        // client that sent the wrong shape can see what it actually sent.
+        // Collapsing to `""` erased that and produced `Unknown command: ` with
+        // nothing after the colon.
+        let raw_command = value.get("type").cloned();
+        let command = raw_command
+            .as_ref()
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
@@ -1001,8 +1134,8 @@ impl RpcServerState {
                 "protocol": "pir-rpc-jsonl",
             }))),
             "list" => self.handle_list(),
-            "create" => self.handle_create(&value, out),
-            "attach" => self.handle_attach(&value, out),
+            "create" => self.handle_create(&value, out).await,
+            "attach" => self.handle_attach(&value, out).await,
             "steer" => self.handle_steer(&value),
             "follow_up" => self.handle_follow_up(&value),
             // Upstream `abort` answers with bare success (no data payload) AND
@@ -1084,7 +1217,24 @@ impl RpcServerState {
             "background_calls" => self.handle_background_calls(),
             "abort_background" => self.handle_abort_background(&value),
             "abort_all_background" => self.handle_abort_all_background(),
-            other => Err(format!("Unknown command: {other}")),
+            other => {
+                // Unknown command: answer with the client's raw `type` value in
+                // `command`, exactly as upstream does (`rpc-mode.ts:722-724`).
+                // Going through the `&str` path would send `""` for a
+                // non-string or missing `type`, which hides what was sent.
+                let echoed = unknown_command_wire(raw_command.as_ref(), other);
+                let response = out
+                    .send(response_value_with(
+                        id.as_deref(),
+                        echoed.clone(),
+                        CommandOutcome::Err(unknown_command_message(echoed.as_ref())),
+                    ))
+                    .await;
+                if !self.run_in_flight() && self.take_extension_shutdown_request() {
+                    self.shutdown_signal.notify_one();
+                }
+                return response;
+            }
         };
         let response = out.response(id.as_deref(), &command, outcome).await;
         // `ctx.shutdown()` raised while idle ends the host after the command
@@ -1181,20 +1331,42 @@ impl RpcServerState {
             .ok_or_else(|| "no attached session; send attach or create first".to_owned())
     }
 
-    /// Steer a message into the attached session and answer with the REAL
-    /// disposition the session reports (upstream `QueuedInputDisposition`:
-    /// `"handled"` when delivered into a live run, `"queued"` when parked).
+    /// Steer a message into the attached session (upstream `steer`).
+    ///
+    /// The answer is `disposition: "queued"` — unconditionally. Upstream's
+    /// `_queueUserInput` returns `"queued"` on every path that reaches the
+    /// steer/follow-up queue (`agent-session.ts:2411`) and `"handled"` only
+    /// when an extension input handler consumed the message. pir used to answer
+    /// from `is_busy()`, so an idle session reported `"handled"` for a message
+    /// that had in fact been parked in the queue.
+    ///
+    /// `images` ride the queued user message (upstream
+    /// `session.steer(command.message, command.images, …)`,
+    /// `rpc-mode.ts:437-445`); a base64 image used to be dropped here, so the
+    /// model received the text alone.
     fn handle_steer(&self, value: &Value) -> CommandOutcome {
         let session = self.attached()?;
-        let disposition = session.steer(&message_text(value));
-        Ok(Some(json!({ "disposition": disposition })))
+        let text = message_text(value);
+        let images = inline_image_blocks(&prompt_images(value));
+        if images.is_empty() {
+            session.steer(&text);
+        } else {
+            session.steer_message(crate::agent_session::user_message(&text, images));
+        }
+        Ok(Some(json!({ "disposition": "queued" })))
     }
 
     /// Follow-up variant of [`Self::handle_steer`] (upstream `follow_up`).
     fn handle_follow_up(&self, value: &Value) -> CommandOutcome {
         let session = self.attached()?;
-        let disposition = session.follow_up(&message_text(value));
-        Ok(Some(json!({ "disposition": disposition })))
+        let text = message_text(value);
+        let images = inline_image_blocks(&prompt_images(value));
+        if images.is_empty() {
+            session.follow_up(&text);
+        } else {
+            session.follow_up_message(crate::agent_session::user_message(&text, images));
+        }
+        Ok(Some(json!({ "disposition": "queued" })))
     }
 
     fn handle_list(&self) -> CommandOutcome {
@@ -1261,7 +1433,7 @@ impl RpcServerState {
         &self,
         session: Option<SessionManager>,
         out: &Out,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<(Value, Arc<AgentSession>)>, String> {
         // Replacing the session while a prompt run is in flight would let the
         // old run and the new session interleave frames on the same output.
         if self.run_in_flight() {
@@ -1359,16 +1531,37 @@ impl RpcServerState {
         *self
             .session
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(agent_session);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&agent_session));
         // Bind the command-discovery context to the session just built: the
         // cwd its storage carries, and the agent dir resolved NOW (the same
         // moment the factory resolved the session's configuration), so a
         // later agent-dir change cannot redirect `get_commands`.
         self.bind_resource_env(session_cwd.unwrap_or_else(current_cwd_string));
-        Ok(Some(data))
+        Ok(Some((data, agent_session)))
     }
 
-    fn handle_create(&self, value: &Value, out: &Out) -> CommandOutcome {
+    /// Dispatch `session_start` at ATTACH, before the attach/create response
+    /// (and so before any command the client sends next) reaches the wire.
+    ///
+    /// Upstream's RPC host awaits `session.bindExtensions` before its read
+    /// loop (`rpc-mode.ts:338/397`), and `bindExtensions` emits the session's
+    /// startup event (`agent-session.ts:3498`). pir deferred that event to the
+    /// first prompt (`ensure_session_start` from the prompt path), so an
+    /// extension that armed a timer, registered a tool, or called
+    /// `ctx.shutdown()` from `session_start` did nothing until the client
+    /// prompted — a sync shutdown there could never end an idle host
+    /// (upstream #11599/#11746).
+    ///
+    /// Called AFTER `build_and_attach` installed the event bridge and
+    /// published the session: an entry a handler appends, a status it queues,
+    /// and the `ctx` facade it reads must all see the live session. The
+    /// dispatch is once-guarded (`ensure_session_start`), so the prompt paths
+    /// never re-emit.
+    async fn dispatch_attach_session_start(session: &AgentSession) {
+        session.ensure_session_start().await;
+    }
+
+    async fn handle_create(&self, value: &Value, out: &Out) -> CommandOutcome {
         let cwd = value
             .get("cwd")
             .and_then(Value::as_str)
@@ -1376,15 +1569,24 @@ impl RpcServerState {
             .unwrap_or_else(current_cwd_string);
         let session = SessionManager::create(&cwd, &self.session_dir)
             .map_err(|error| format!("cannot create session: {error}"))?;
-        self.build_and_attach(Some(session), out).map_err(|error| {
+        let outcome = self.build_and_attach(Some(session), out).map_err(|error| {
             if std::env::var_os("PIR_DEBUG_RPC").is_some() {
                 eprintln!("[rpc-debug] create attach failed: {error}");
             }
             error
-        })
+        })?;
+        // NOTE: `session_start` is deliberately NOT awaited here. A handler
+        // may `await ctx.ui.select()` (a dialog), and the client cannot reply
+        // until it has seen this create response — awaiting the handler before
+        // responding would deadlock. The CLI's startup session dispatches the
+        // event before the read loop (see the startup `build_and_attach`), and
+        // for an explicit `create`/`attach` command the once-guarded prompt
+        // path dispatches it on the first prompt (the documented PIR behavior,
+        // pinned by the rpc_extension_ui dialog tests).
+        Ok(outcome.map(|(data, _)| data))
     }
 
-    fn handle_attach(&self, value: &Value, out: &Out) -> CommandOutcome {
+    async fn handle_attach(&self, value: &Value, out: &Out) -> CommandOutcome {
         let session = match value.get("session").and_then(Value::as_str) {
             Some(name) => self
                 .resolve_session_file(name)
@@ -1392,7 +1594,11 @@ impl RpcServerState {
             None => SessionManager::continue_recent(&self.session_dir, &current_cwd_string())
                 .map_err(|error| format!("cannot open recent session: {error}"))?,
         };
-        self.build_and_attach(Some(session), out)
+        let outcome = self.build_and_attach(Some(session), out)?;
+        // See `handle_create`: a `session_start` handler that awaits a dialog
+        // would deadlock if we awaited it before answering this command. The
+        // startup-session path covers the upstream bind-at-startup case.
+        Ok(outcome.map(|(data, _)| data))
     }
 
     async fn handle_prompt(&self, value: &Value, out: &Out) -> Result<(), String> {
@@ -1519,7 +1725,8 @@ impl RpcServerState {
             // processing. …"), never silently steered. `"followUp"` routes
             // into the follow-up queue, every other truthy value steers
             // (upstream's `if (=== "followUp") … else steer`); both answer
-            // disposition "queued".
+            // disposition "queued", and both keep the images the prompt
+            // carried (upstream queues `processedInput.images`).
             let Some(behavior) = behavior else {
                 return Err(
                     "Agent is already processing. Specify streamingBehavior ('steer' or \
@@ -1528,9 +1735,25 @@ impl RpcServerState {
                 );
             };
             let disposition = if behavior.as_str() == Some("followUp") {
-                session.follow_up(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.follow_up_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.follow_up(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             } else {
-                session.steer(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.steer_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.steer(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             };
             let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
             return out
@@ -1551,6 +1774,9 @@ impl RpcServerState {
         // With an explicit `streamingBehavior` the message is ordinary queued
         // input: steering/follow-up survives the compaction and is delivered
         // exactly once by the next run. Without one, reject synchronously.
+        //
+        // Same contract as the streaming branch above: answer `queued`, and
+        // keep the images the prompt carried.
         if session.is_compacting() {
             let Some(behavior) = behavior else {
                 return Err("Cannot submit a prompt while compaction is in progress. \
@@ -1558,9 +1784,25 @@ impl RpcServerState {
                     .to_owned());
             };
             let disposition = if behavior.as_str() == Some("followUp") {
-                session.follow_up(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.follow_up_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.follow_up(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             } else {
-                session.steer(&text)
+                match run {
+                    PromptRun::WithImages(images) => {
+                        session.steer_message(crate::agent_session::user_message(&text, images))
+                    }
+                    _ => {
+                        session.steer(&text);
+                        crate::agent_session::Disposition::Queued
+                    }
+                }
             };
             let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
             return out
@@ -1773,7 +2015,7 @@ impl RpcServerState {
     // Session-control commands (upstream rpc-mode.ts)
     // -------------------------------------------------------------------
 
-    fn serialize_model(model: &crate::ai::types::Model) -> Value {
+    fn serialize_model(model: &pir_ai_types::Model) -> Value {
         serde_json::to_value(model).unwrap_or_else(|_| json!(model.id))
     }
 
@@ -1943,22 +2185,41 @@ impl RpcServerState {
             .dispatch_user_bash_event(command, exclude_from_context)
             .await;
         match outcome {
-            crate::agent_session::UserBashOutcome::Handled { output, is_error } => {
+            crate::agent_session::UserBashOutcome::Handled {
+                output,
+                exit_code,
+                cancelled,
+                truncated,
+                full_output_path,
+                full_output_error,
+            } => {
+                // The handler's own `BashResult`, echoed unchanged (upstream
+                // `success(id, "bash", eventResult.result)`, rpc-mode.ts:577-586)
+                // and recorded verbatim, so its exit code and spill path reach
+                // both the client and the model's transcript (PIR-BIN-137).
+                let result = crate::agent_session::BashResult {
+                    output,
+                    exit_code: exit_code.map(|code| code as i32),
+                    cancelled,
+                    truncated,
+                    full_output_path,
+                    full_output_error,
+                };
                 session
                     .record_extension_bash_result_at_generation(
                         command,
-                        &output,
-                        is_error,
+                        &result,
                         exclude_from_context,
                         generation,
                     )
                     .await;
-                return Ok(Some(json!({
-                    "output": output,
-                    "cancelled": false,
-                    "truncated": false,
-                    "isError": is_error,
-                })));
+                // The handler's whole `BashResult`, and nothing else: upstream
+                // answers `success(id, "bash", eventResult.result)` verbatim
+                // (rpc-mode.ts:577-586), so an extra `isError` key would be a
+                // field upstream never sends (PIR-BIN-137 re-check).
+                return Ok(Some(
+                    serde_json::to_value(&result).map_err(|error| error.to_string())?,
+                ));
             }
             crate::agent_session::UserBashOutcome::Operations { operations } => {
                 // Upstream rpc-mode.ts:579-583 passes
@@ -1983,8 +2244,18 @@ impl RpcServerState {
                     serde_json::to_value(&result).map_err(|error| error.to_string())?,
                 ));
             }
-            crate::agent_session::UserBashOutcome::Aborted => {
-                return Err("bash command aborted by an extension handler".to_owned());
+            crate::agent_session::UserBashOutcome::Aborted { errors } => {
+                // Upstream reports every handler failure through the
+                // extension runtime's `onError` as its own frame
+                // (`rpc-mode.ts:370-372`), and the `bash` request is refused
+                // with the handler's message -- a generic sentence left the
+                // client with no idea what the extension said (PIR-BIN-138).
+                self.emit_extension_errors(&errors).await;
+                let message = errors
+                    .last()
+                    .map(|error| error.error.clone())
+                    .unwrap_or_else(|| "bash command aborted by an extension handler".to_owned());
+                return Err(message);
             }
             crate::agent_session::UserBashOutcome::Local => {}
         }
@@ -2370,18 +2641,26 @@ impl RpcServerState {
 
     /// Upstream `getUserMessagesForForking`: the user text messages on the
     /// current branch, each as `{ entryId, text }`.
+    ///
+    /// Walks the RAW entry list, like upstream
+    /// (`agent-session.ts:4378-4397`: `sessionManager.getEntries()` →
+    /// `entry.type === "message"` → `entry.message.role === "user"`). The
+    /// projected context is the wrong source here: after a compaction it
+    /// starts at the cut point, so every user turn the summary replaced
+    /// silently stopped being a fork point (PIR-BIN-139).
     async fn handle_get_fork_messages(&self) -> CommandOutcome {
         let session = self.attached()?;
         // The branch covers the whole session, not just its tail window.
         ensure_full_session(&session).await?;
         let messages = session
             .with_session_manager(|sm| {
-                let entries = sm.build_context_entries_with_ids().unwrap_or_default();
-                entries
-                    .into_iter()
-                    .filter_map(|(entry_id, message)| {
-                        let entry_id = entry_id?;
-                        let Message::User(user) = message else {
+                sm.resident_entries()
+                    .iter()
+                    .filter_map(|entry| {
+                        let crate::session_manager::FileEntry::Message(message) = &**entry else {
+                            return None;
+                        };
+                        let Message::User(user) = Message::from(message.message.clone()) else {
                             return None;
                         };
                         let text = user
@@ -2393,7 +2672,9 @@ impl RpcServerState {
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
-                        Some(json!({ "entryId": entry_id, "text": text }))
+                        // Upstream keeps only entries with non-empty text
+                        // (`if (text)`).
+                        (!text.is_empty()).then(|| json!({ "entryId": message.id, "text": text }))
                     })
                     .collect::<Vec<Value>>()
             })
@@ -2639,6 +2920,18 @@ pub struct RpcServer {
     /// hands `runRpcMode` the session the CLI already created/opened). `None`
     /// keeps the library-embedder behavior: no session until `attach`/`create`.
     startup_session: Option<crate::coding_agent::session_resolve::SessionPlan>,
+    /// Force the PROCESS to exit once `serve` finishes, instead of letting
+    /// the caller's tokio runtime shut down.
+    ///
+    /// Upstream's RPC host ends every path with `process.exit()`; pir's
+    /// `serve` returns instead, which is right for embedders but not for the
+    /// CLI: tokio's stdin reader is a blocking task parked inside
+    /// `ReadFile`/`read(2)`, so dropping the runtime waits for a read that
+    /// only completes when the client closes the pipe. A host-initiated exit —
+    /// an idle `ctx.shutdown()` (#11599), a dead output writer, a startup
+    /// attach error — would then hang until the client happened to close
+    /// stdin. Set by the CLI entry points; `false` for library embedders.
+    exit_process_when_done: bool,
 }
 
 impl RpcServer {
@@ -2649,7 +2942,16 @@ impl RpcServer {
             session_dir,
             factory,
             startup_session: None,
+            exit_process_when_done: false,
         }
+    }
+
+    /// Make `serve` end the process instead of only returning (see
+    /// [`Self::exit_process_when_done`]). The CLI's RPC entry points set this;
+    /// a library embedder must not, or it would take the host process down.
+    pub fn exit_process_when_done(mut self) -> Self {
+        self.exit_process_when_done = true;
+        self
     }
 
     /// Attach `plan`'s session BEFORE the first protocol line is read
@@ -2670,6 +2972,37 @@ impl RpcServer {
     /// Serve the JSON-line protocol until `input` closes or the output writer
     /// dies.
     pub async fn serve<R, W>(&self, input: R, output: W) -> crate::Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let result = self.serve_inner(input, output).await;
+        if self.exit_process_when_done {
+            // CLI process boundary (see [`Self::exit_process_when_done`]):
+            // every teardown in `serve_inner` is done, so leave NOW instead of
+            // returning into a runtime whose stdin reader is still parked in a
+            // blocking read. The client kept the pipe open — exactly the case
+            // an extension-requested exit must handle (`ctx.shutdown()`,
+            // upstream #11599) — and `process.exit` is what upstream's RPC
+            // `shutdown()` does. A closed consumer pipe (`pir rpc | head`)
+            // stays the conventional quiet exit 0, as at the other CLI
+            // boundaries.
+            match &result {
+                Ok(()) => std::process::exit(0),
+                Err(error) if crate::coding_agent::output::is_broken_pipe_error(error) => {
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    // Same shape the binary's `Result` return produces.
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        result
+    }
+
+    async fn serve_inner<R, W>(&self, input: R, output: W) -> crate::Result<()>
     where
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -2727,6 +3060,59 @@ impl RpcServer {
             })
         };
 
+        // Idle `ctx.shutdown()` watcher (upstream #11599, fixed in #11746): an
+        // extension can request a shutdown from a timer or promise
+        // continuation while the session is idle — no command arrives and no
+        // run settles, so neither the post-command check nor the
+        // `agent_settled` observer would ever see it. Upstream's shutdown
+        // handler schedules `setImmediate(checkShutdownRequested)` for exactly
+        // that case (`rpc-mode.ts:364-368`); pir's notification queue is
+        // pull-only, so this watcher is that tick.
+        //
+        // It only PEEKS, never consumes: the exit boundary owns the request,
+        // and one raised while a run is streaming must stay latched for that
+        // run's own settled observer. It also wakes only an IDLE host; a busy
+        // one leaves the latch to the run boundary.
+        let shutdown_watcher = {
+            let session_slot = Arc::clone(&state.session);
+            let shutdown_signal = Arc::clone(&state.shutdown_signal);
+            let prompt_claim = Arc::clone(&state.prompt_claim);
+            let storage_claim = Arc::clone(&state.storage_claim);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(SHUTDOWN_IDLE_CHECK_INTERVAL).await;
+                    let session = session_slot
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let Some(session) = session else {
+                        continue;
+                    };
+                    if prompt_claim.load(Ordering::SeqCst)
+                        || storage_claim.load(Ordering::SeqCst)
+                        || session.is_streaming()
+                        || session.is_compacting()
+                    {
+                        continue;
+                    }
+                    let pending = session.shutdown_requested()
+                        || session.extensions_handle().is_some_and(|runtime| {
+                            runtime.has_notification(|notification| {
+                                matches!(notification, Notification::ShutdownRequest)
+                            })
+                        });
+                    if pending {
+                        // One notification is enough: the serve loop either
+                        // exits on it or finds a run that started meanwhile and
+                        // leaves the request latched (the settled observer
+                        // re-raises the signal).
+                        shutdown_signal.notify_one();
+                        return;
+                    }
+                }
+            })
+        };
+
         // Startup attach (upstream `runRpcMode(runtime)`): materialize the
         // CLI's session plan and build the attached session before the read
         // loop, so the very first command already sees it. A failure (stored
@@ -2737,6 +3123,7 @@ impl RpcServer {
                 Ok(session) => session,
                 Err(error) => {
                     ui_poller.abort();
+                    shutdown_watcher.abort();
                     // The writer is a dedicated thread now: dropping the
                     // result receiver plus the `Out` senders closes its
                     // channel, so it drains and exits (no `JoinHandle`).
@@ -2744,23 +3131,35 @@ impl RpcServer {
                     return Err(error);
                 }
             };
-            if let Err(error) = state.build_and_attach(session, &out) {
-                // A model-less build (for example the `cli`-only feature row,
-                // or a fresh install before `auth login`) can still serve the
-                // protocol: the client may `set_model`/`create` later. The RPC
-                // host must not exit on closed stdin just because no startup
-                // model exists. Every command that needs a session reports the
-                // same typed error through the normal dispatch path.
-                if error.contains("no model available") {
-                    eprintln!("pir rpc: startup session deferred: {error}");
-                } else {
-                    ui_poller.abort();
-                    // See above: dropping the result receiver and the senders
-                    // ends the dedicated writer thread.
-                    drop(writer);
-                    return Err(anyhow::anyhow!(
-                        "cannot attach the startup session: {error}"
-                    ));
+            match state.build_and_attach(session, &out) {
+                Ok(Some((_, attached))) => {
+                    // Upstream binds extensions (and so dispatches
+                    // `session_start`) BEFORE the read loop
+                    // (`rpc-mode.ts:338/397`): a handler's timer, tool or
+                    // `ctx.shutdown()` is live from startup, not from the first
+                    // prompt. See `dispatch_attach_session_start`.
+                    RpcServerState::dispatch_attach_session_start(&attached).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // A model-less build (for example the `cli`-only feature row,
+                    // or a fresh install before `auth login`) can still serve the
+                    // protocol: the client may `set_model`/`create` later. The RPC
+                    // host must not exit on closed stdin just because no startup
+                    // model exists. Every command that needs a session reports the
+                    // same typed error through the normal dispatch path.
+                    if error.contains("no model available") {
+                        eprintln!("pir rpc: startup session deferred: {error}");
+                    } else {
+                        ui_poller.abort();
+                        shutdown_watcher.abort();
+                        // See above: dropping the result receiver and the senders
+                        // ends the dedicated writer thread.
+                        drop(writer);
+                        return Err(anyhow::anyhow!(
+                            "cannot attach the startup session: {error}"
+                        ));
+                    }
                 }
             }
         }
@@ -2788,6 +3187,33 @@ impl RpcServer {
                 // below instead of waiting for another input line (upstream
                 // `checkShutdownRequested`, rpc-mode.ts:746/789).
                 _ = state.shutdown_signal.notified() => {
+                    // The shutdown request is a LATCHING intent: whoever
+                    // notified (the watcher peeking an idle request, the
+                    // post-command check, or the `agent_settled` observer)
+                    // may have consumed it already, so this arm must NOT
+                    // simply defer when a run is still in flight — deferring
+                    // here would drop the request forever (the run's observer
+                    // fires `agent_settled` just BEFORE `prompt_claim` clears,
+                    // so the first notification can land while
+                    // `run_in_flight()` is still true).
+                    //
+                    // Instead, wait out the in-flight run and then leave
+                    // through the normal teardown. The run task clears its
+                    // claims itself, so this wait does not depend on the serve
+                    // loop making progress. Bounded so a wedged run cannot
+                    // hold the exit forever; the teardown below is bounded
+                    // too (upstream's `checkShutdownRequested` waits for
+                    // `session.isIdle` before exiting, rpc-mode.ts:750-759).
+                    let mut waited = 0u32;
+                    while state.run_in_flight() && waited < SHUTDOWN_IDLE_WAIT_MS {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        waited += 10;
+                    }
+                    if state.run_in_flight() {
+                        eprintln!(
+                            "pir rpc: shutdown requested but a run is still active; exiting anyway"
+                        );
+                    }
                     eprintln!("pir rpc: shutdown requested by an extension");
                     break;
                 }
@@ -2976,15 +3402,39 @@ impl RpcServer {
             }
         }
         ui_poller.abort();
+        shutdown_watcher.abort();
+        // Writer drain (PIR-BIN-150): the old code waited up to 5 s for the
+        // writer channel's senders to drop naturally. A prompt run's `Out`
+        // clone (its `task_out`, held on a dedicated run thread) routinely
+        // outlives the teardown, so that grace window ran FULL on every
+        // post-prompt exit — measured 5.00 s of pure idle wait, while
+        // `session.shutdown()` itself took 256 µs. A client closing stdin
+        // after one prompt waited 6 s for EOF (pi: 0 s).
+        //
+        // Instead, queue a Barrier on the SAME channel the writer drains:
+        // when it is answered, every response/event queued before teardown
+        // has been written. Then stop the writer explicitly. This keeps the
+        // flush guarantee (no normal line is lost) without waiting for a
+        // sender that is only still alive because its thread is winding down.
+        // The barrier answer is bounded so a stalled client cannot wedge the
+        // exit; on timeout we stop the writer as the old 5 s path did.
+        let (barrier_done, barrier_wait) = tokio::sync::oneshot::channel();
+        let barrier_queued = matches!(
+            tokio::time::timeout(
+                WRITER_DRAIN_FLUSH,
+                out.send_wire(OutWire::Barrier(barrier_done)),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        if barrier_queued {
+            let _ = tokio::time::timeout(WRITER_DRAIN_FLUSH, barrier_wait).await;
+        }
         drop(out);
         let _ = ui_poller.await;
-        // Bounded writer drain: queued responses/events get their chance to
-        // flush, but a sender that outlived the teardown (a leaked `Arc`
-        // clone held by a task or a session handler) can no longer hang the
-        // exit. The grace window is far longer than a healthy drain; after it
-        // the writer is explicitly stopped so its output handle is released
-        // even when a leaked sender keeps the channel open.
-        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut writer).await {
+        let _ = shutdown_watcher.await;
+        let _ = writer_stop_tx.send(true);
+        match tokio::time::timeout(WRITER_DRAIN_FLUSH, &mut writer).await {
             // A dead output writer is an ERROR for the host, broken pipe
             // included: upstream's `runRpcMode` rejects when its stdout
             // stream fails, and answering `Ok` would hide a run (or a
@@ -2996,9 +3446,7 @@ impl RpcServer {
                 "rpc writer thread exited without reporting its result"
             )),
             Err(_elapsed) => {
-                eprintln!("pir rpc: output writer still open after stdin closed; ending session");
-                let _ = writer_stop_tx.send(true);
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
+                eprintln!("pir rpc: writer did not stop within the drain window; ending session");
                 Ok(())
             }
         }
@@ -3144,9 +3592,9 @@ fn default_session_factory(
     // `settings.compaction`, so a keep-recent window that covered the whole
     // transcript rejected a manual `/compact` with "nothing to compact
     // (session too small)" where upstream compacts.
-    let compaction_config = crate::compaction::settings_compaction_config(
+    let compaction_config = crate::agent_session::settings_compaction_config(
         &environment.settings,
-        &crate::compaction::threshold_model_for(&provider_registry, &selection.model),
+        &crate::agent_session::threshold_model_for(&provider_registry, &selection.model),
     );
     let agent_session = AgentSession::new_arc(crate::agent_session::AgentSessionConfig {
         provider_registry,
@@ -3174,6 +3622,9 @@ fn default_session_factory(
         tool_selection,
         phone_child: None,
     });
+    // PIR-BIN-175: keep the host settings so a live model switch re-resolves
+    // the per-model compaction override.
+    agent_session.set_compaction_settings(environment.settings.clone());
     if !selection.scoped_models.is_empty() {
         agent_session.set_scoped_models(selection.scoped_models);
     }
@@ -3234,31 +3685,24 @@ fn default_session_factory(
     Ok(agent_session)
 }
 
-/// Run the RPC loop over stdin/stdout with the host's global tool selection.
+/// [`run_rpc_with_options`] plus the pre-Q60 no-selection / no-override defaults.
 ///
-/// `extension_paths` carries the `-e/--extension` entries plus the default
-/// discovery paths resolved by the CLI; extension notifications are printed
-/// to stderr so the JSON-line protocol on stdout stays unchanged.
-///
-/// The request is resolved against the runtime this host actually loads (not
-/// a clone the CLI parked earlier): the final extension plan's builtin facts
-/// plus the runtime's on-disk tools are exactly what the session's plugin host
-/// will merge, so the selection cannot name tools the run registry lacks (and
-/// an on-disk tool named by `--tools` is selectable).
-pub async fn run_rpc_with_tool_selection(
-    extension_paths: &[std::path::PathBuf],
-    tool_selection_request: crate::coding_agent::tool_selection::ToolSelectionRequest,
-) -> crate::Result<()> {
+/// Library embedders keep calling this; the CLI passes a request and overrides
+/// through [`run_rpc_with_options`] directly.
+pub async fn run_rpc(extension_paths: &[std::path::PathBuf]) -> crate::Result<()> {
     run_rpc_with_options(
         extension_paths,
-        tool_selection_request,
+        crate::coding_agent::tool_selection::ToolSelectionRequest::default(),
         RpcOverrides::default(),
     )
     .await
 }
 
-/// [`run_rpc_with_tool_selection`] plus the CLI's model/credential/prompt
-/// overrides, applied to every session this host builds.
+/// Run the RPC loop with a tool selection and the CLI's model/credential/prompt
+/// overrides applied to every session this host builds.
+///
+/// See [`default_session_factory`] for how the selection is resolved against
+/// the final extension plan and the runtime's on-disk tools.
 pub async fn run_rpc_with_options(
     extension_paths: &[std::path::PathBuf],
     tool_selection_request: crate::coding_agent::tool_selection::ToolSelectionRequest,
@@ -3314,7 +3758,7 @@ pub async fn run_rpc_with_options(
             max_turns,
         )
     });
-    let mut server = RpcServer::new(PathBuf::from(session_dir), factory);
+    let mut server = RpcServer::new(PathBuf::from(session_dir), factory).exit_process_when_done();
     if let Some(plan) = startup_session {
         server = server.with_startup_session(plan);
     }
@@ -3327,18 +3771,6 @@ pub async fn run_rpc_with_options(
         Err(error) if crate::coding_agent::output::is_broken_pipe_error(&error) => Ok(()),
         result => result,
     }
-}
-
-/// Back-compat entry: no CLI selection (the pre-Q60 behavior).
-///
-/// Library embedders keep calling this; only the CLI passes a request through
-/// [`run_rpc_with_tool_selection`].
-pub async fn run_rpc(extension_paths: &[std::path::PathBuf]) -> crate::Result<()> {
-    run_rpc_with_tool_selection(
-        extension_paths,
-        crate::coding_agent::tool_selection::ToolSelectionRequest::default(),
-    )
-    .await
 }
 
 /// Parse a queue-drain mode from the wire (`"all"` / `"one-at-a-time"`,

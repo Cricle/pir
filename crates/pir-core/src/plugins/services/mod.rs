@@ -117,7 +117,7 @@ pub use crate::extensions::{CommandDef as CommandInfo, ToolDef as ToolInfo};
 use crate::agent::nested_tool_calls::NestedToolOutcome;
 use crate::ai::auth::{AuthInteraction, LoginOptions, OAuthCredential, StoredCredential};
 use crate::ai::provider::ProviderBox;
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, AssistantMessage, Context as ModelContext, Model, ThinkingLevel,
 };
 use crate::extensions::{FlagValue, RendererCallOutcome, RendererOutcome, SessionContextSnapshot};

@@ -937,8 +937,7 @@ impl McpPlugin {
     /// [`AgentPlugin::on_reload`], which moves both together.
     pub fn with_cwd(agent_dir: &std::path::Path, cwd: &std::path::Path) -> Self {
         let manager = McpManager::new(agent_dir, cwd);
-        let mut info = PluginInfo::builtin("mcp");
-        info.replaceable = super::builtin_extension_def("mcp").is_some_and(|def| def.replaceable);
+        let info = super::builtin_plugin_info(pir_builtin_mcp::PLUGIN_NAME);
         Self {
             info,
             manager,
@@ -4560,7 +4559,7 @@ fn is_image_mime_type(mime_type: Option<&str>) -> bool {
 ///
 /// MCP carries images as `{type:"image", data, mimeType}` blocks and also as
 /// `embedded resource` blobs; both reach the model as real
-/// [`crate::ai::types::ImageContent`] (non-vision adapters downgrade them to a
+/// [`pir_ai_types::ImageContent`] (non-vision adapters downgrade them to a
 /// placeholder themselves — that mechanism already exists).
 fn image_payload(block: &crate::mcp::protocol::ContentBlock) -> Option<(String, String)> {
     match block.kind.as_str() {
@@ -4727,7 +4726,7 @@ fn truncate_middle(text: &str) -> String {
 pub fn convert_mcp_result(server: &str, tool: &str, result: CallToolResult) -> ToolResult {
     let mut text = String::new();
     let mut text_truncated = false;
-    let mut images: Vec<crate::ai::types::ImageContent> = Vec::new();
+    let mut images: Vec<pir_ai_types::ImageContent> = Vec::new();
     // Path of the spill file backing `details.fullOutputPath`: either a
     // truncated model-facing text (the whole text is written) or a non-image
     // embedded resource blob.
@@ -4737,7 +4736,7 @@ pub fn convert_mcp_result(server: &str, tool: &str, result: CallToolResult) -> T
         // (the adapter downgrades them for non-vision models).
         if let Some((data, mime_type)) = image_payload(block) {
             let block_text = format!("[image: {mime_type}]");
-            images.push(crate::ai::types::ImageContent {
+            images.push(pir_ai_types::ImageContent {
                 data,
                 mime_type: mime_type.clone(),
             });

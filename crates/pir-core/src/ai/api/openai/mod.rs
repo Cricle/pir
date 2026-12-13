@@ -10,11 +10,11 @@ use crate::ai::api::constrained_sampling::{
     resolve_grammar_constrained_sampling, resolve_json_schema_strict_sampling,
 };
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 mod compat_detect;
 mod reasoning;
@@ -34,7 +34,8 @@ use reasoning::apply_assistant_reasoning;
 pub use reasoning::{
     append_openai_reasoning_detail, apply_reasoning_effort, apply_thinking_budget,
     clamp_thinking_budget_to_answer_room, is_openai_reasoning_detail,
-    parse_openai_reasoning_details, resolve_sampling_params, MIN_ANSWER_TOKENS,
+    parse_openai_reasoning_detail, parse_openai_reasoning_details, resolve_sampling_params,
+    MIN_ANSWER_TOKENS,
 };
 // The thinking-budget and cache-retention resolvers are shared with other
 // adapters (bedrock, the Responses codec), so they live in the core
@@ -1288,7 +1289,7 @@ impl<'a> ConverterPlan<'a> {
 /// The text one instruction message contributes to the folded leading system
 /// prompt, given the host's live rendering (`None` when it contributes none).
 ///
-/// [`crate::ai::types::leading_system_fragment`] applies upstream's section
+/// [`pir_ai_types::leading_system_fragment`] applies upstream's section
 /// PATCH semantics: when the live prompt already carries a stored snapshot's
 /// named sections, the snapshot is not appended a second time (PIR-BIN-053: a
 /// resumed session replays the system row a previous run wrote, and the fold
@@ -1296,7 +1297,7 @@ impl<'a> ConverterPlan<'a> {
 fn instruction_text(message: &Message, live_prompt: Option<&str>) -> Option<String> {
     match message {
         Message::System(system) | Message::Developer(system) => {
-            let text = crate::ai::types::leading_system_fragment(system, live_prompt);
+            let text = pir_ai_types::leading_system_fragment(system, live_prompt);
             (!text.trim().is_empty()).then_some(text)
         }
         _ => None,

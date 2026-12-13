@@ -31,7 +31,7 @@ use super::{
 };
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 /// Execution languages the sandbox supports. Upstream context-mode also
 /// spawns `python`, `shell` and `powershell` runtimes; this port deliberately
@@ -799,35 +799,17 @@ fn parse_batch_request(args: &serde_json::Value) -> Result<BatchRequest, String>
 
     // Same bounds and shape as `ctx_search`: trimmed non-empty strings, at
     // most 32 queries, each at most 512 bytes.
-    let queries: Vec<String> = args
-        .get("queries")
-        .and_then(serde_json::Value::as_array)
-        .map(|queries| {
-            queries
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|query| !query.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    if queries.len() > MAX_SEARCH_QUERIES {
-        return Err(format!(
-            "ctx_batch_execute: at most {MAX_SEARCH_QUERIES} queries are allowed per call (got {})",
-            queries.len()
-        ));
-    }
-    if let Some((index, query)) = queries
-        .iter()
-        .enumerate()
-        .find(|(_, query)| query.len() > MAX_QUERY_BYTES)
-    {
-        return Err(format!(
-            "ctx_batch_execute: query #{} is {} bytes; each query is limited to {MAX_QUERY_BYTES} bytes",
-            index + 1,
-            query.len()
-        ));
+    let queries: Vec<String> = pir_builtin_context_mode::query_list(args, false);
+    if let Err(error) = pir_builtin_context_mode::check_query_limits(&queries) {
+        return Err(match error {
+            pir_builtin_context_mode::QueryLimitError::TooMany { got } => format!(
+                "ctx_batch_execute: at most {MAX_SEARCH_QUERIES} queries are allowed per call (got {got})"
+            ),
+            pir_builtin_context_mode::QueryLimitError::TooLong { index, bytes } => format!(
+                "ctx_batch_execute: query #{} is {bytes} bytes; each query is limited to {MAX_QUERY_BYTES} bytes",
+                index + 1
+            ),
+        });
     }
 
     let source = args
@@ -851,25 +833,7 @@ fn parse_batch_request(args: &serde_json::Value) -> Result<BatchRequest, String>
 /// so re-running the same batch writes to the same source instead of piling
 /// up new labels.
 fn default_batch_source(cwd: &str, first_code: &str) -> String {
-    let cwd = if cfg!(windows) {
-        cwd.to_ascii_lowercase()
-    } else {
-        cwd.to_owned()
-    };
-    let mut key = String::with_capacity(cwd.len() + first_code.len() + 1);
-    key.push_str(&cwd);
-    key.push('\0');
-    key.push_str(first_code);
-    format!("batch:{}", fnv1a_hex(key.as_bytes()))
-}
-
-fn fnv1a_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    pir_builtin_context_mode::source_label("batch", cwd, &[first_code.to_owned()])
 }
 
 /// One-line failure preview: the first informative line of the error stack

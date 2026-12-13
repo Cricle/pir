@@ -30,8 +30,8 @@ pub use delegation::{
     REVIEWER_CHILD_TOOLS, SMALL_LANE_TOOLS, SUBMIT_PLAN_TOOL,
 };
 pub use journal::{
-    call_id_hash, decide_approval_for_session, journal_path, read_state, write_atomic_json,
-    ExecutionContract, ForemanJournal, JournalEvent, JournalState, Verification,
+    call_id_hash, collect_shell_call_hashes, decide_approval_for_session, journal_path, read_state,
+    write_atomic_json, ExecutionContract, ForemanJournal, JournalEvent, JournalState, Verification,
 };
 pub use mode::{ModeId, Phase, NORMAL_LABEL};
 pub use panel::{
@@ -42,30 +42,9 @@ pub use plan_file::{plan_path, PlanFile, PlanTask, PlanTaskStatus, PLAN_SUFFIX, 
 pub use settings::{ApprovalMode, ModeSettings, RouterMode};
 pub use size::{size_task, PromptShape, TaskInputs, TaskSize};
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
-/// Minimal protocol-facing shell for the mode builtin.
-pub struct ModePlugin {
-    info: PluginInfo,
-}
-
-impl ModePlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin(PLUGIN_NAME),
-        }
-    }
-}
-
-impl BuiltinPlugin for ModePlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = ModePlugin,
-    name = "mode",
+    name = pir_plugin_api::builtin_names::MODE,
     factory = new_mode_plugin,
 }
 
@@ -78,32 +57,32 @@ pir_plugin_api::builtin_plugin_shell! {
 /// ask every builtin for a `BuiltinPlugin` and must get the right
 /// `builtin:<name>` path rather than reusing `builtin:mode` for all three.
 pub struct ModeShell {
-    info: PluginInfo,
+    info: pir_plugin_api::PluginInfo,
 }
 
 impl ModeShell {
     /// A shell answering to `builtin:<name>`.
     pub fn new(name: &str) -> Self {
         Self {
-            info: PluginInfo::builtin(name),
+            info: pir_plugin_api::PluginInfo::builtin_replaceable(name),
         }
     }
 }
 
-impl BuiltinPlugin for ModeShell {
-    fn info(&self) -> &PluginInfo {
+impl pir_plugin_api::BuiltinPlugin for ModeShell {
+    fn info(&self) -> &pir_plugin_api::PluginInfo {
         &self.info
     }
 }
 
 /// The `builtin:foreman` protocol shell.
-pub fn new_foreman_plugin() -> std::sync::Arc<dyn BuiltinPlugin> {
-    const FOREMAN_BUILTIN: &str = "foreman";
+pub fn new_foreman_plugin() -> std::sync::Arc<dyn pir_plugin_api::BuiltinPlugin> {
+    const FOREMAN_BUILTIN: &str = pir_plugin_api::builtin_names::FOREMAN;
     std::sync::Arc::new(ModeShell::new(FOREMAN_BUILTIN))
 }
 
 /// The `builtin:plan` protocol shell.
-pub fn new_plan_plugin() -> std::sync::Arc<dyn BuiltinPlugin> {
-    const PLAN_BUILTIN: &str = "plan";
+pub fn new_plan_plugin() -> std::sync::Arc<dyn pir_plugin_api::BuiltinPlugin> {
+    const PLAN_BUILTIN: &str = pir_plugin_api::builtin_names::PLAN;
     std::sync::Arc::new(ModeShell::new(PLAN_BUILTIN))
 }

@@ -113,8 +113,8 @@ pub type ResolveModelScopeResult = (Vec<ScopedModel>, Vec<ModelScopeDiagnostic>)
 
 /// Upstream `ResolveCliModelResult`: `(model, thinking_level, warning)`.
 pub type ResolveCliModelResult = (
-    Option<crate::ai::types::Model>,
-    Option<crate::ai::types::ThinkingLevel>,
+    Option<pir_ai_types::Model>,
+    Option<pir_ai_types::ThinkingLevel>,
     Option<String>,
 );
 

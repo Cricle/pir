@@ -198,7 +198,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -1953,18 +1953,17 @@ pub fn map_host_event(event: &Value, config: &BridgeConfig) -> Option<MappedEven
             event,
             tool_payload(event, config.tool_text_cap_chars.max(1)),
         )),
-        "response"
-        | "message_start"
-        | "message_end"
-        | "extension_ui_request"
-        | "queue_update"
-        | "agent_start"
-        | "agent_end"
-        | "compaction_start"
-        | "compaction_end"
-        | "auto_retry_start"
-        | "auto_retry_end" => Some(rpc_envelope(event, event.clone())),
-        name if name.starts_with("phone.custom.") => Some(rpc_envelope(event, event.clone())),
+        // The remaining pass-through host events are owned by the engine-free
+        // crate's one list (`status`, `message_update` and the three
+        // `tool_execution_*` names were already handled above with their own
+        // shaping). Reading the list instead of restating it keeps a new host
+        // event from being silently dropped here.
+        name if pir_builtin_phone::PHONE_HOST_EVENT_NAMES.contains(&name) => {
+            Some(rpc_envelope(event, event.clone()))
+        }
+        name if name.starts_with(pir_builtin_phone::PHONE_CUSTOM_EVENT_PREFIX) => {
+            Some(rpc_envelope(event, event.clone()))
+        }
         _ => None,
     }?;
     Some(MappedEvent::Line(mapped))
@@ -3305,10 +3304,7 @@ fn short_id(value: &str) -> String {
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
+    pir_ai_types::util::now_ms() as i64
 }
 
 struct PoolInner {

@@ -810,6 +810,109 @@ fn clip_run_to_width(run: &str, width: usize) -> String {
     out
 }
 
+/// Truncate `text` to `max_width` terminal-safe cells, appending `ellipsis`
+/// when clipped. This is the conservative ConHost measure
+/// ([`terminal_safe_width`]): a ZWJ/modifier sequence that upstream counts as
+/// one cluster counts several cells on a renderer that does not join it. It is
+/// the last-resort half of `clamp_row_width` — only called when trimming
+/// trailing padding cannot bring the row inside the terminal width.
+///
+/// Clipping stays at grapheme-cluster boundaries and copies ANSI sequences
+/// before the cut verbatim, matching [`truncate_to_width`]. When the clipped
+/// prefix leaves an OSC 8 hyperlink open, the ellipsis is emitted outside the
+/// link exactly like the upstream-model helper.
+pub fn truncate_to_terminal_safe_width(text: &str, max_width: usize, ellipsis: &str) -> String {
+    if max_width == 0 || text.is_empty() {
+        return String::new();
+    }
+    let ellipsis_width = terminal_safe_width(ellipsis);
+    if ellipsis_width >= max_width {
+        if terminal_safe_width(text) <= max_width {
+            return text.to_string();
+        }
+        return clip_to_terminal_safe_width(ellipsis, max_width);
+    }
+    if terminal_safe_width(text) <= max_width {
+        return text.to_string();
+    }
+    let budget = max_width - ellipsis_width;
+    let mut clipped = clip_to_terminal_safe_width(text, budget);
+    if let Some(close) = active_osc8_close(&clipped) {
+        clipped.push_str(&close);
+        clipped.push_str(RESET);
+        if !ellipsis.is_empty() {
+            clipped.push_str(ellipsis);
+            clipped.push_str(RESET);
+        }
+    } else {
+        clipped.push_str(ellipsis);
+    }
+    clipped
+}
+
+/// Hard-clip to `width` terminal-safe cells, preserving ANSI sequences before
+/// the cut. Clusters are indivisible (a ZWJ sequence is dropped whole).
+fn clip_to_terminal_safe_width(text: &str, width: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut used = 0usize;
+    let mut chars = text.chars().peekable();
+    let mut run = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            let clipped = clip_run_to_terminal_safe_width(&run, width.saturating_sub(used));
+            used += terminal_safe_width(&clipped);
+            out.push_str(&clipped);
+            run.clear();
+            out.push(c);
+            if chars.peek() == Some(&'[') {
+                out.push(chars.next().unwrap());
+                for c in chars.by_ref() {
+                    out.push(c);
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else if chars.peek() == Some(&']') || chars.peek() == Some(&'_') {
+                out.push(chars.next().unwrap());
+                let mut prev = '\0';
+                for c in chars.by_ref() {
+                    out.push(c);
+                    if c == '\x07' || (prev == '\x1b' && c == '\\') {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            continue;
+        }
+        run.push(c);
+    }
+    let clipped = clip_run_to_terminal_safe_width(&run, width.saturating_sub(used));
+    out.push_str(&clipped);
+    out
+}
+
+/// Clip one ANSI-free run to `width` terminal-safe cells at cluster granularity.
+fn clip_run_to_terminal_safe_width(run: &str, width: usize) -> String {
+    if run.is_empty() {
+        return String::new();
+    }
+    if terminal_safe_width(run) <= width {
+        return run.to_string();
+    }
+    let mut out = String::with_capacity(run.len());
+    let mut used = 0usize;
+    for cluster in UnicodeSegmentation::graphemes(run, true) {
+        let cw = terminal_safe_width(cluster);
+        if used + cw > width {
+            break;
+        }
+        used += cw;
+        out.push_str(cluster);
+    }
+    out
+}
+
 /// Word-wrap `text` to `width` visible cells, preserving ANSI state across
 /// lines (a style opened on line 1 continues on line 2). Long tokens break
 /// at the cell boundary (upstream `wrapTextWithAnsi`).

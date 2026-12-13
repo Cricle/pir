@@ -6,7 +6,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 
 /// A PKCE verifier/challenge pair.
 #[derive(Debug, Clone, PartialEq, Eq)]

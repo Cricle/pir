@@ -3,11 +3,14 @@
 # bin profiles must run.
 #
 # Rows (count is asserted below so this comment cannot drift):
-#   core   66 library rows: the boundary cases `docs/architecture.md#features` promises first
+#   core   67 library rows: the boundary cases `docs/architecture.md#features` promises first
 #          (bare minimal core, minimal + CLI, tui/extensions/...), then each
 #          non-provider feature alone — every selectable root-package feature in
-#          Cargo.toml except `default`/`full`/`js-jit`/`telemetry-testing` has
-#          its own row (including the seven per-tool leaves
+#          Cargo.toml except `default`/`full`/`js-jit`/`telemetry-testing`/
+#          `sdk-testkit` has its own row (`sdk-testkit` is an opt-in test-double
+#          add-on, not a shipping surface; `minimal` is inert; `mimalloc-alloc`
+#          is a binary-only switch with a `bin(cli,mimalloc-alloc)` row),
+#          including the seven per-tool leaves
 #          `tool-read`/`tool-bash`/`tool-powershell`/`tool-edit`/`tool-write`/
 #          `tool-ls`/`tool-background`, their `tool-leaves` union, the `tools`
 #          meta-feature, `grep-find`, `print`, `rpc`, `export-html`, `env`,
@@ -87,7 +90,7 @@
 #          loadout the diagnostics come from.
 #          `smoke(cli,tool-read)` pins the partial build: `read` is available
 #          while every other leaf reports its own missing feature.
-#   TOTAL 131 cargo invocations (95 root-package rows + 36 support-crate rows).
+#   TOTAL 136 cargo invocations (96 root-package rows + 40 support-crate rows).
 #
 # It runs in the cargo target dir the caller selects (`CARGO_TARGET_DIR`,
 # default `target-alt`); lanes run it in their own `target-lane-*` dir so an
@@ -181,6 +184,7 @@ CONFIGS=(
   "rpc|--features rpc"
   "export-html|--features export-html"
   "session|--features session"
+  "compaction|--features compaction"
   "skills|--features skills"
   "jobs|--features jobs"
   "checkpoint-cli|--features checkpoint-cli"
@@ -254,7 +258,7 @@ SMOKE_CONFIGS=(
 # a row added without updating the header (or a stale header) fails the gate
 # before it spends any time compiling. The consumer count is asserted in the
 # consumer phase below (its glob is only known there).
-EXPECTED_LIB_ROWS=66
+EXPECTED_LIB_ROWS=67
 EXPECTED_BIN_ROWS=19
 EXPECTED_CONSUMER_ROWS=2
 EXPECTED_SMOKE_ROWS=8
@@ -488,6 +492,7 @@ SUPPORT_CRATES=(
   pir-protocol
   pir-telemetry
   pir-ai-types
+  pir-session
   pir-durable
   pir-builtins
   pir-builtin-subagent
@@ -500,10 +505,11 @@ SUPPORT_CRATES=(
   pir-builtin-todo
   pir-builtin-memory
   pir-builtin-phone
+  pir-js-runtime
   pir-core
   pir-tui
 )
-EXPECTED_SUPPORT_ROWS=36
+EXPECTED_SUPPORT_ROWS=40
 SUPPORT_ROWS=0
 for crate in "${SUPPORT_CRATES[@]}"; do
   queue_or_split "crate:$crate" check -p "$crate" --no-default-features --lib

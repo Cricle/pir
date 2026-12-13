@@ -130,6 +130,14 @@ fn source_roots() -> Vec<(PathBuf, &'static str)> {
             "crates/pir-ai-types/src/",
         ),
         (
+            manifest_dir().join("crates/pir-js-runtime/src"),
+            "crates/pir-js-runtime/src/",
+        ),
+        (
+            manifest_dir().join("crates/pir-session/src"),
+            "crates/pir-session/src/",
+        ),
+        (
             manifest_dir().join("crates/pir-durable/src"),
             "crates/pir-durable/src/",
         ),

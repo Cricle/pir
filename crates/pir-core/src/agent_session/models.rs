@@ -44,6 +44,10 @@ impl AgentSession {
                 let _ = session.append_model_change(&model.provider, &model.id);
             }
         }
+        // PIR-BIN-175: the per-model compaction override follows the live
+        // selection (upstream `getCompactionSettings(this.model)`). No-op when
+        // no host settings snapshot was installed or compaction is disabled.
+        self.refresh_compaction_config_for_model(&model);
         // Upstream `_emitModelSelect` returns early when the previous and next
         // models are equal (`modelsAreEqual`): no event for a no-op switch.
         if previous.provider == model.provider && previous.id == model.id {
@@ -78,10 +82,31 @@ impl AgentSession {
         self.set_model_with_source(model, "restore").await
     }
 
-    /// Every model the registry can serve (upstream
-    /// `modelRuntime.getAvailableSnapshot()`).
+    /// Models this session can actually serve (upstream
+    /// `modelRuntime.getAvailableSnapshot()`), i.e. the registry catalog
+    /// filtered to providers this session holds a credential for.
+    ///
+    /// PIR-BIN-140: without the filter the whole built-in catalog (1600+
+    /// models over every provider the build knows) is reported as available —
+    /// every selector, model-cycle step and phone model page offered rows whose
+    /// provider cannot be used.
+    ///
+    /// The provider predicate is evaluated once per DISTINCT provider id,
+    /// because the catalog is grouped by provider and the check touches
+    /// `models.json`/`auth.json`/the environment.
     pub fn available_models(&self) -> Vec<Model> {
-        self.registry.get_models()
+        let mut models = self.registry.get_models();
+        // Owned keys: the memo outlives the closure, and a borrowed
+        // `&str` key would escape the filter body that produced it.
+        let mut configured: std::collections::BTreeMap<String, bool> =
+            std::collections::BTreeMap::new();
+        models.retain(|model| {
+            let provider = model.provider.as_str();
+            *configured
+                .entry(model.provider.clone())
+                .or_insert_with(|| self.provider_is_configured(provider))
+        });
+        models
     }
 
     /// Look up one available model by provider + id.
@@ -405,7 +430,7 @@ pub fn resolve_starting_thinking_level(
 /// through the SAME clamp a later shift+tab uses keeps the footer's level and
 /// the wire's effort from disagreeing.
 pub fn clamp_starting_thinking_level_for_model(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     level: ThinkingLevel,
 ) -> ThinkingLevel {
     let available = supported_thinking_levels(model);
@@ -422,7 +447,7 @@ pub fn clamp_starting_thinking_level_for_model(
 /// resolution site should call; the unclamped sibling stays for callers that
 /// clamp later at build (the SDK builder's `set_thinking_level` at build).
 pub fn resolve_starting_thinking_level_for_model(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     explicit: Option<ThinkingLevel>,
     per_model: Option<ThinkingLevel>,
     default_thinking_level: Option<ThinkingLevel>,

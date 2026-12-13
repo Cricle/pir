@@ -2063,7 +2063,10 @@ fn task_creates_a_fresh_task_despite_a_stale_store_pointer() {
 fn task_resume_refuses_a_transcript_recorded_for_another_task() {
     // A per-task pointer that names a transcript whose own `task_host` entry
     // belongs to a different task must be refused: resuming would append one
-    // task's phases to another task's history.
+    // task's phases to another task's history. A per-task pointer is supposed
+    // to be exact, so this also means the store was edited by hand
+    // (PIR-BIN-127 keeps this wording distinct from the "task does not exist"
+    // case, which is what the store-wide legacy fallback usually means).
     let root = crate::common::unique_temp_path("task-cli-wrong-transcript");
     let store = root.join("durable");
     std::fs::create_dir_all(&store).expect("create task store");
@@ -2121,9 +2124,16 @@ fn task_resume_refuses_a_transcript_recorded_for_another_task() {
         .expect("pir task should start");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // A PER-TASK pointer naming another task's transcript is store corruption,
+    // not a caller mistake: the message must say both (PIR-BIN-127). Resuming
+    // is still refused either way.
     assert!(
-        stderr.contains("belongs to task 3, not task 7"),
-        "resuming the wrong transcript must be refused: {stderr}"
+        stderr.contains("its own per-task pointer names") && stderr.contains("records task 3"),
+        "resuming the wrong transcript must be refused and must name both tasks: {stderr}"
+    );
+    assert!(
+        stderr.contains("should never name another task"),
+        "a per-task pointer mismatch must warn that the store needs looking at: {stderr}"
     );
     let _ = std::fs::remove_dir_all(root);
 }

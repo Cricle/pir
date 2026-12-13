@@ -26,9 +26,9 @@ use crate::ai::api::openai_responses::{
     AzureOpenAiResponsesProvider, OpenAiCodexResponsesProvider, OpenAiResponsesProvider,
 };
 use crate::ai::auth::{env_api_keys, ApiKeyAuth};
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::provider::ProviderBox;
-use crate::ai::types::{Model, ModelCost, ModelCostRates, ModelKind};
+use pir_ai_types::{Model, ModelCost, ModelCostRates, ModelKind};
 
 /// Inputs for [`model`]: one catalog/endpoint model description.
 pub struct ModelSpec<'a> {
@@ -517,9 +517,9 @@ impl crate::ai::provider::Provider for CatalogProviderEntry {
     fn stream(
         &self,
         model: &Model,
-        context: crate::ai::types::Context,
-        options: crate::ai::types::StreamOptions,
-    ) -> crate::ai::event_stream::AssistantMessageEventStream {
+        context: pir_ai_types::Context,
+        options: pir_ai_types::StreamOptions,
+    ) -> pir_ai_types::event_stream::AssistantMessageEventStream {
         match self.adapters.get(model.api.as_str()) {
             Some(Some(adapter)) => adapter.stream(model, context, options),
             Some(None) => {
@@ -543,9 +543,9 @@ impl crate::ai::provider::Provider for CatalogProviderEntry {
     fn stream_shared(
         &self,
         model: &Model,
-        context: Arc<crate::ai::types::Context>,
-        options: crate::ai::types::StreamOptions,
-    ) -> crate::ai::event_stream::AssistantMessageEventStream {
+        context: Arc<pir_ai_types::Context>,
+        options: pir_ai_types::StreamOptions,
+    ) -> pir_ai_types::event_stream::AssistantMessageEventStream {
         match self.adapters.get(model.api.as_str()) {
             Some(Some(adapter)) => adapter.stream_shared(model, context, options),
             Some(None) => {
@@ -567,12 +567,12 @@ impl crate::ai::provider::Provider for CatalogProviderEntry {
 fn catalog_stream_error(
     model: &Model,
     message_text: String,
-) -> crate::ai::event_stream::AssistantMessageEventStream {
-    let output = crate::ai::event_stream::AssistantMessageEventStream::new();
+) -> pir_ai_types::event_stream::AssistantMessageEventStream {
+    let output = pir_ai_types::event_stream::AssistantMessageEventStream::new();
     let message = crate::ai::provider::error_message(model, &message_text);
     output.push(
-        crate::ai::event_stream::AssistantMessageEventStream::error_event(
-            crate::ai::types::ErrorReason::Error,
+        pir_ai_types::event_stream::AssistantMessageEventStream::error_event(
+            pir_ai_types::ErrorReason::Error,
             message.clone(),
         ),
     );

@@ -370,7 +370,7 @@ pub fn record_crash(
     path: &Path,
 ) -> Option<CrashRecord> {
     let record = CrashRecord {
-        timestamp: iso_from_ms(crate::ai::util::now_ms()),
+        timestamp: iso_from_ms(pir_ai_types::util::now_ms()),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         kind,
         message: message.to_owned(),

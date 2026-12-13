@@ -21,10 +21,10 @@ use crate::ai::auth::{
     resolve_provider_auth, AuthContext, AuthInteraction, CredentialStore, LoginOptions,
     StoredCredential,
 };
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::providers::models_store::{InMemoryModelsStore, ModelsStore, ModelsStoreEntry};
-use crate::ai::types::{
+use pir_ai_types::{
     calculate_cost, AssistantMessage, AssistantMessageEvent, AuthCheck, AuthType, ClientIdentity,
     Context, Credential, DeferredHandle, ErrorReason, Model, ProviderHeaders, StopReason,
     StreamOptions,
@@ -79,7 +79,7 @@ pub struct RefreshModelsContext {
     /// Bypass provider freshness checks when network access is allowed.
     pub force: bool,
     /// Always present: aborted when the refresh is cancelled or superseded.
-    pub signal: crate::ai::types::AbortSignal,
+    pub signal: pir_ai_types::AbortSignal,
     /// Registered provider base URL (including configuration overrides).
     pub base_url: Option<String>,
 }
@@ -115,7 +115,7 @@ pub struct ModelsRefreshOptions {
     /// Bypass provider freshness checks.
     pub force: bool,
     /// Cancels the refresh; also encoded in the context signals.
-    pub signal: Option<crate::ai::types::AbortSignal>,
+    pub signal: Option<pir_ai_types::AbortSignal>,
 }
 
 impl Default for ModelsRefreshOptions {
@@ -148,7 +148,7 @@ pub struct ModelsRefreshResult {
 /// [`Model`] whose `provider` matches [`Self::id`], answer each request from
 /// [`Self::stream`] by pushing [`AssistantMessageEvent`]s and terminating
 /// with
-/// [`AssistantMessageEventStream::done_event`](crate::ai::event_stream::AssistantMessageEventStream::done_event),
+/// [`AssistantMessageEventStream::done_event`](pir_ai_types::event_stream::AssistantMessageEventStream::done_event),
 /// and return an empty [`Self::api_key_auth`] list when no credential is
 /// needed. `docs/sdk.md` has a complete scripted-mock quickstart; the same
 /// idiom is exercised by `tests/sdk_consumer_embed.rs` and
@@ -522,7 +522,7 @@ fn retain_live_session_dynamic_owners(owners: &mut BTreeMap<String, SessionDynam
 #[derive(Clone)]
 struct RefreshState {
     generation: u64,
-    controller: crate::ai::types::AbortSignal,
+    controller: pir_ai_types::AbortSignal,
 }
 
 /// Inputs for one [`ProviderRegistry::refresh_context`] phase.
@@ -534,7 +534,7 @@ struct RefreshContextInput<'a> {
     allow_network: bool,
     force: Option<bool>,
     generation: u64,
-    signal: &'a crate::ai::types::AbortSignal,
+    signal: &'a pir_ai_types::AbortSignal,
 }
 
 impl ProviderRegistry {
@@ -643,7 +643,7 @@ impl ProviderRegistry {
     /// session (SNAP8 P2-1). Entries that belong to no session (static,
     /// registry-wide dynamic, or programmatic plugin registrations) keep their
     /// usual visibility.
-    fn provider_box(&self, id: &str) -> Option<ProviderBox> {
+    pub(crate) fn provider_box(&self, id: &str) -> Option<ProviderBox> {
         self.provider_box_for(None, id)
     }
 
@@ -1305,7 +1305,7 @@ impl ProviderRegistry {
     ///
     /// Resolves to `Err` when the provider is unknown, or to `Ok(None)` when
     /// the provider is unconfigured.
-    pub async fn get_auth(&self, model: &Model) -> AiResult<Option<crate::ai::types::AuthResult>> {
+    pub async fn get_auth(&self, model: &Model) -> AiResult<Option<pir_ai_types::AuthResult>> {
         self.resolve_auth(model, None).await
     }
 
@@ -1317,7 +1317,7 @@ impl ProviderRegistry {
         &self,
         session: &ProviderSessionKey,
         model: &Model,
-    ) -> AiResult<Option<crate::ai::types::AuthResult>> {
+    ) -> AiResult<Option<pir_ai_types::AuthResult>> {
         self.resolve_auth_for(Some(session), model, None).await
     }
 
@@ -1330,7 +1330,7 @@ impl ProviderRegistry {
         &self,
         model: &Model,
         api_key_override: Option<&str>,
-    ) -> AiResult<Option<crate::ai::types::AuthResult>> {
+    ) -> AiResult<Option<pir_ai_types::AuthResult>> {
         self.resolve_auth_for(None, model, api_key_override).await
     }
 
@@ -1341,16 +1341,16 @@ impl ProviderRegistry {
         session: Option<&ProviderSessionKey>,
         model: &Model,
         api_key_override: Option<&str>,
-    ) -> AiResult<Option<crate::ai::types::AuthResult>> {
+    ) -> AiResult<Option<pir_ai_types::AuthResult>> {
         let Some(provider) = self.provider_box_for(session, &model.provider) else {
             return Err(AiError::UnknownProvider(model.provider.clone()));
         };
         if let Some(key) = api_key_override.filter(|key| !key.trim().is_empty()) {
             if !provider.api_key_auth().is_empty() {
-                let credential = crate::ai::types::ApiKeyCredential::new(Some(key.to_string()));
+                let credential = pir_ai_types::ApiKeyCredential::new(Some(key.to_string()));
                 return resolve_provider_auth(
                     provider.as_ref(),
-                    Some(&crate::ai::types::Credential::ApiKey(credential)),
+                    Some(&pir_ai_types::Credential::ApiKey(credential)),
                     self.auth_context.as_ref(),
                 )
                 .await;
@@ -1385,7 +1385,7 @@ impl ProviderRegistry {
                         model.provider
                     ))
                 })?;
-                Ok(Some(crate::ai::types::AuthResult {
+                Ok(Some(pir_ai_types::AuthResult {
                     auth,
                     env: None,
                     source: Some("OAuth".to_string()),
@@ -1394,7 +1394,7 @@ impl ProviderRegistry {
             Some(crate::ai::auth::StoredCredential::ApiKey(credential)) => {
                 resolve_provider_auth(
                     provider.as_ref(),
-                    Some(&crate::ai::types::Credential::ApiKey(credential)),
+                    Some(&pir_ai_types::Credential::ApiKey(credential)),
                     self.auth_context.as_ref(),
                 )
                 .await
@@ -1870,7 +1870,7 @@ impl ProviderRegistry {
         // drop a resolved `Authorization` header from ambient bearer env vars
         // (`ANTHROPIC_AUTH_TOKEN`): the explicit key must be the credential
         // that wins, not a second header the provider may honor first.
-        let crate::ai::types::ModelAuth {
+        let pir_ai_types::ModelAuth {
             api_key: auth_api_key,
             headers: auth_headers,
             base_url: auth_base_url,
@@ -1954,7 +1954,7 @@ impl ProviderRegistry {
         if let Some(identity) = identity.as_ref() {
             extend_headers(
                 &mut layers,
-                &crate::ai::types::identity_headers(
+                &pir_ai_types::identity_headers(
                     &model.provider,
                     &model.base_url,
                     Some(identity),
@@ -2087,6 +2087,43 @@ impl ProviderRegistry {
         let credential = self.stored_credential(provider_id)?;
         self.check_provider_auth(provider.as_ref(), credential.as_ref())
             .await
+    }
+
+    /// The synchronous form of [`Self::check_auth`] for list-building callers
+    /// (PIR-BIN-140: `get_available_models` and the model selectors).
+    ///
+    /// Uses the same provider and credential resolution as `check_auth` but
+    /// answers from what can be decided without awaiting: a stored
+    /// `auth.json` credential, or a resolved api-key/bearer environment
+    /// variable. `None` means the registry does not know the provider; an
+    /// unreadable credential store reports `Some(true)`, because hiding a
+    /// provider on a transient read error would be worse than listing it (the
+    /// request path reports the real error).
+    pub fn check_auth_sync(&self, provider_id: &str) -> Option<bool> {
+        let provider = self.provider_box(provider_id)?;
+        let credential = match self.stored_credential(provider_id) {
+            Ok(credential) => credential,
+            Err(_) => return Some(true),
+        };
+        if credential.is_some() {
+            // Stored api-key or OAuth: configured, with the request path
+            // responsible for any refresh.
+            return Some(true);
+        }
+        let ctx = self.auth_context.as_ref();
+        Some(provider.api_key_auth().iter().any(|auth| {
+            auth.resolve(ctx, None)
+                .map(|resolved| resolved.is_some())
+                .unwrap_or(true)
+        }))
+    }
+
+    /// Whether a provider declares NO api-key credential source (PIR-BIN-140:
+    /// the list-filter caller treats such a provider as usable, because
+    /// keyless local endpoints have no credential to configure). `None` for
+    /// an unknown provider.
+    pub fn provider_api_key_auth_is_empty(&self, provider_id: &str) -> Option<bool> {
+        Some(self.provider_box(provider_id)?.api_key_auth().is_empty())
     }
 
     /// Chat models whose providers have complete auth configuration (upstream
@@ -2225,7 +2262,7 @@ impl ProviderRegistry {
                         "no API key was entered".to_string(),
                     ));
                 }
-                let credential = StoredCredential::ApiKey(crate::ai::types::ApiKeyCredential::new(
+                let credential = StoredCredential::ApiKey(pir_ai_types::ApiKeyCredential::new(
                     Some(key.clone()),
                 ));
                 match &self.auth_storage {
@@ -2233,7 +2270,7 @@ impl ProviderRegistry {
                     None => {
                         self.credentials.modify(provider_id, &mut |_| {
                             Ok(Some(Credential::ApiKey(
-                                crate::ai::types::ApiKeyCredential::new(Some(key.clone())),
+                                pir_ai_types::ApiKeyCredential::new(Some(key.clone())),
                             )))
                         })?;
                     }
@@ -2340,13 +2377,13 @@ impl ProviderRegistry {
     async fn refresh_provider(
         &self,
         provider: ProviderBox,
-        caller_signal: &crate::ai::types::AbortSignal,
+        caller_signal: &pir_ai_types::AbortSignal,
         allow_network: bool,
         force: bool,
     ) -> (String, Result<(), String>) {
         let id = provider.id().to_string();
         let (generation, controller) = self.begin_refresh(&id);
-        let signal = crate::ai::types::AbortSignal::any([caller_signal.clone(), controller]);
+        let signal = pir_ai_types::AbortSignal::any([caller_signal.clone(), controller]);
         let outcome = async {
             let stored = self
                 .models_store
@@ -2406,12 +2443,12 @@ impl ProviderRegistry {
         &self,
         provider: &dyn Provider,
         stored: Option<StoredCredential>,
-        signal: &crate::ai::types::AbortSignal,
+        signal: &pir_ai_types::AbortSignal,
     ) -> Option<StoredCredential> {
         match stored {
             Some(StoredCredential::OAuth(credential)) => {
                 let flow = provider.oauth_flow()?;
-                let now = crate::ai::util::now_ms() as i64;
+                let now = pir_ai_types::util::now_ms() as i64;
                 if now < credential.expires {
                     return Some(StoredCredential::OAuth(credential));
                 }
@@ -2449,8 +2486,8 @@ impl ProviderRegistry {
                 .ok()??;
                 let key = resolved.auth.api_key?;
                 Some(StoredCredential::ApiKey(
-                    crate::ai::types::ApiKeyCredential {
-                        credential_type: crate::ai::types::CredentialType::ApiKey,
+                    pir_ai_types::ApiKeyCredential {
+                        credential_type: pir_ai_types::CredentialType::ApiKey,
                         key: Some(key),
                         env: resolved.env,
                     },
@@ -2521,8 +2558,8 @@ impl ProviderRegistry {
     }
 
     /// Start a refresh: bump the generation and abort the previous controller.
-    fn begin_refresh(&self, provider_id: &str) -> (u64, crate::ai::types::AbortSignal) {
-        let controller = crate::ai::types::AbortSignal::new();
+    fn begin_refresh(&self, provider_id: &str) -> (u64, pir_ai_types::AbortSignal) {
+        let controller = pir_ai_types::AbortSignal::new();
         let mut state = self
             .refresh_state
             .lock()
@@ -2577,7 +2614,7 @@ impl ProviderRegistry {
             provider_id.to_string(),
             RefreshState {
                 generation,
-                controller: crate::ai::types::AbortSignal::new(),
+                controller: pir_ai_types::AbortSignal::new(),
             },
         );
     }
@@ -2802,10 +2839,10 @@ impl Default for ProviderRegistry {
 /// telemetry is enabled (upstream `getClientIdentity`).
 pub fn pi_client_identity(telemetry_enabled: bool) -> ClientIdentity {
     ClientIdentity {
-        user_agent: Some(crate::ai::types::UserAgentMode::Detailed),
+        user_agent: Some(pir_ai_types::UserAgentMode::Detailed),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
         attribution: Some(if telemetry_enabled {
-            Some(crate::ai::types::pi_attribution())
+            Some(pir_ai_types::pi_attribution())
         } else {
             None
         }),
@@ -2823,9 +2860,9 @@ pub fn pi_client_identity(telemetry_enabled: bool) -> ClientIdentity {
 fn merge_resolved_auth(
     model: Model,
     options: StreamOptions,
-    auth: crate::ai::types::AuthResult,
+    auth: pir_ai_types::AuthResult,
 ) -> (Model, StreamOptions) {
-    let crate::ai::types::ModelAuth {
+    let pir_ai_types::ModelAuth {
         api_key: auth_api_key,
         headers: auth_headers,
         base_url: auth_base_url,
@@ -2878,7 +2915,7 @@ fn merge_resolved_auth(
 
 fn extend_headers(base: &mut ProviderHeaders, overlay: &ProviderHeaders) {
     for (name, value) in overlay {
-        crate::ai::types::insert_header(base, name, value.clone());
+        pir_ai_types::insert_header(base, name, value.clone());
     }
 }
 
@@ -2888,7 +2925,7 @@ fn explicit_headers(
     explicit: Option<&ProviderHeaders>,
     resolved: Option<&ProviderHeaders>,
 ) -> Option<ProviderHeaders> {
-    crate::ai::types::merge_headers(resolved, explicit)
+    pir_ai_types::merge_headers(resolved, explicit)
 }
 
 /// Apply the models.json `authHeader` flag (upstream
@@ -3458,7 +3495,7 @@ fn count_attr(value: u64) -> AttributeValue {
 enum StreamedBlock {
     Text(String),
     Thinking(String),
-    ToolCall(crate::ai::types::ToolCall),
+    ToolCall(pir_ai_types::ToolCall),
 }
 
 /// Carries the accumulated streamed content into the terminal message of a
@@ -3571,8 +3608,8 @@ impl StreamedContent {
 
     /// The accumulated blocks in content order; empty text/thinking blocks
     /// (started but never streamed) are omitted.
-    fn content(&self) -> Vec<crate::ai::types::ContentBlock> {
-        use crate::ai::types::{ContentBlock, TextContent, ThinkingContent};
+    fn content(&self) -> Vec<pir_ai_types::ContentBlock> {
+        use pir_ai_types::{ContentBlock, TextContent, ThinkingContent};
         self.blocks
             .values()
             .filter_map(|block| match block {
@@ -3632,7 +3669,7 @@ impl StreamedContent {
 /// the same [`StreamOptions::thinking_budgets`] this helper leaves untouched.
 pub fn simple_stream_options(model: &Model, mut options: StreamOptions) -> StreamOptions {
     if let Some(level) = options.reasoning {
-        options.reasoning = Some(crate::ai::types::clamp_thinking_level(model, level));
+        options.reasoning = Some(pir_ai_types::clamp_thinking_level(model, level));
     }
     options
 }
@@ -3668,7 +3705,7 @@ pub fn clamp_max_tokens_to_context(model: &Model, context: &Context, max_tokens:
     if model.context_window == 0 {
         return max_tokens.max(MIN_MAX_TOKENS);
     }
-    let input = crate::compaction::estimate_request_context_tokens(context).tokens;
+    let input = pir_ai_types::tokens::estimate_request_context_tokens(context).tokens;
     let ratio_margin = (input as f64 * CONTEXT_SAFETY_RATIO).ceil() as u64;
     let margin = CONTEXT_SAFETY_TOKENS.max(ratio_margin);
     let mut room = model
@@ -3735,7 +3772,7 @@ fn apply_model_cost(model: &Model, event: AssistantMessageEvent) -> AssistantMes
 /// Build an error `AssistantMessage` for the given model.
 pub fn error_message(model: &Model, message: &str) -> AssistantMessage {
     AssistantMessage {
-        role: crate::ai::types::AssistantRole::Assistant,
+        role: pir_ai_types::AssistantRole::Assistant,
         content: Vec::new(),
         api: model.api.clone(),
         provider: model.provider.clone(),
@@ -3752,6 +3789,6 @@ pub fn error_message(model: &Model, message: &str) -> AssistantMessage {
         provider_thinking_level: None,
         thinking_level: None,
         duration_ms: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     }
 }

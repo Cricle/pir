@@ -3185,6 +3185,84 @@ fn last_assistant_text_matches_the_projection_without_building_it() {
     );
 }
 
+/// Upstream `getLastAssistantText` (`agent-session.ts:4564-4587`) reports the
+/// last assistant message that either ENDED NORMALLY (`stopReason: "stop"`)
+/// or carries text. A tool-call-only turn (`toolUse`, no text) and a failed
+/// turn are skipped — the search continues to the previous reply. The RPC
+/// `get_last_assistant_text` command reads this.
+#[test]
+fn last_assistant_text_skips_a_text_less_tool_turn_and_keeps_searching() {
+    let mut session = SessionManager::in_memory("C:/repo", None).unwrap();
+    session.append_message(user_message("q1")).unwrap();
+    session
+        .append_message(assistant_message("first answer", StopReason::Stop))
+        .unwrap();
+    session.append_message(user_message("q2")).unwrap();
+    // Tool-call-only turn: no text block, stopReason `toolUse`.
+    let tool_turn = Message::Assistant(AssistantMessage {
+        content: vec![ContentBlock::ToolCall(ToolCall {
+            id: "call-1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: [("command".to_owned(), serde_json::json!("true"))]
+                .into_iter()
+                .collect(),
+            thought_signature: None,
+            namespace: None,
+            arguments_error: None,
+        })],
+        stop_reason: StopReason::ToolUse,
+        timestamp: pir::ai::util::now_ms(),
+        ..Default::default()
+    });
+    session.append_message(tool_turn).unwrap();
+    assert_eq!(
+        session.last_assistant_text().as_deref(),
+        Some("first answer"),
+        "a text-less tool turn must not erase the previous reply"
+    );
+
+    // A failed turn is skipped the same way.
+    let mut failed = SessionManager::in_memory("C:/repo", None).unwrap();
+    failed.append_message(user_message("q1")).unwrap();
+    failed
+        .append_message(assistant_message("good answer", StopReason::Stop))
+        .unwrap();
+    failed
+        .append_message(Message::Assistant(AssistantMessage {
+            content: Vec::new(),
+            stop_reason: StopReason::Error,
+            timestamp: pir::ai::util::now_ms(),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(
+        failed.last_assistant_text().as_deref(),
+        Some("good answer"),
+        "a failed text-less turn must fall back to the previous reply"
+    );
+
+    // A NORMAL stop without text stays the last reply (upstream's explicit
+    // rule): the search must not step past it.
+    let mut normal_empty = SessionManager::in_memory("C:/repo", None).unwrap();
+    normal_empty.append_message(user_message("q1")).unwrap();
+    normal_empty
+        .append_message(assistant_message("older answer", StopReason::Stop))
+        .unwrap();
+    normal_empty
+        .append_message(Message::Assistant(AssistantMessage {
+            content: Vec::new(),
+            stop_reason: StopReason::Stop,
+            timestamp: pir::ai::util::now_ms(),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(
+        normal_empty.last_assistant_text(),
+        None,
+        "a normally-stopped empty reply is still the last reply"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Linear paged prompt context (print's widen-free full transcript)
 // ---------------------------------------------------------------------------

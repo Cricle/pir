@@ -9,7 +9,8 @@ the engine — while embedders keep depending on exactly one crate.
 | Crate | Directory | What it owns |
 |---|---|---|
 | `pir-sdk` (lib `pir`, bins `pir`/`pir-minimal`) | `src/` | The facade re-exporting the engine at the historical `pir::...` paths, the `pir` binary + CLI/pre-flight code, and the `pir-minimal` profile. |
-| `pir-core` (lib `pir_core`) | `crates/pir-core/src/` | UI-agnostic engine: agent loop, providers, sessions, tools, config, plugins, extension runtime, protocol. No terminal or clipboard dependency. Re-exports `pir-ai-types`, `pir-telemetry` and (behind the default-on `durable` feature) `pir-durable` at their historical paths. |
+| `pir-core` (lib `pir_core`) | `crates/pir-core/src/` | UI-agnostic engine: agent loop, providers, tools, config, plugins, extension runtime, protocol. No terminal or clipboard dependency. Re-exports `pir-ai-types`, `pir-telemetry`, `pir-js-runtime` (as `pir_node`) and — behind the `durable` feature — `pir-durable` at their historical paths, and always re-exports `pir-session` as `session_manager`/`compaction`. |
+| `pir-session` | `crates/pir-session/src/` | Conversation storage: the append-only JSONL session tree, its projections, branch/session search, retention, the `memmap2` tail-page reader, and the compaction algorithms built on them. Depends only on `pir-ai-types`; the `session` feature drops the persistence plane (an in-memory manager remains). See `docs/crate-extraction.md`. |
 | `pir-tui` (lib `pir_tui`) | `crates/pir-tui/src/` | The terminal front end: crossterm event loop, renderers, editor, themes, clipboard. Depends on `pir-core`; the engine never depends on it. |
 | `pir-phone-server` | `crates/pi-phone-server/` | Standalone multi-user relay for pi-phone sessions. Does not depend on the agent engine. |
 | `pir-plugin-api` | `crates/pir-plugin-api/` | Engine-free builtin/plugin protocol: identity, lifecycle DTOs, catalog descriptors and runtime-neutral result types. It depends on no workspace crate. |
@@ -30,16 +31,21 @@ pir-sdk ──▶ pir-core ──adapts──▶ pir-plugin-api
    │            │        ▲            │
    │            ├──▶ pir-ai-types ────┤   (text, session types, partial mirror)
    │            │        ▲            │
+   │            ├──▶ pir-session ─────┤   (JSONL tree + compaction)
+   │            │        ▲            │
    │            ├──▶ pir-durable ─────┤   (the whole durable runtime)
    │            ├──▶ pir-protocol     │
    │            └──▶ pir-builtins ──▶ pir-builtin-*
    └──▶ pir-tui ──▶ pir-core
 ```
 
-The `pir-telemetry → pir-ai-types → pir-durable` chain is strictly one-way
-(each builds only on the ones above it); `pir-protocol` is a leaf with no
-workspace dependency. `pir-core` re-exports all four at their historical
-paths, so no consumer sees the split.
+The `pir-telemetry → pir-ai-types → {pir-session, pir-durable}` chain is
+strictly one-way (each builds only on the ones above it); `pir-protocol` is a
+leaf with no workspace dependency. `pir-core` re-exports each crate at its
+historical paths, so no consumer sees the split. `pir-session`'s own
+`session` feature drops only the JSONL persistence plane; the in-memory
+session manager remains, so a `--no-default-features` build is still a
+runnable agent.
 
 No extracted crate depends on the engine: the direction is always
 `extracted ──▶ third party (+ pir-plugin-api)`, never `extracted ──▶ pir-core`.
@@ -66,9 +72,13 @@ embedder had to change.
 The seam between the two layers is `crates/pir-core/src/plugins/builtin_bridge.rs`
 (`BuiltinPluginAdapter`): it presents an engine-free
 `pir_plugin_api::BuiltinPlugin` as an engine `AgentPlugin`, translating
-identity, the session snapshot and the event outcome. An application layer can
-therefore install its own catalog (`install_builtin_catalog`) and the host needs
-no knowledge of any concrete builtin type. The remaining host↔builtin needs
+identity, the session snapshot and the event outcome, so the host needs no
+knowledge of any concrete builtin type. There is one builtin catalog:
+`pir_builtins::KNOWN_BUILTINS` owns every metadata fact (order, default-enable,
+replaceable, host feature) and `pir-core`'s `BUILTIN_EXTENSION_FACTORIES`
+supplies only the factory and rewire hooks for the compiled-in rows. Both read
+their names from `pir_plugin_api::builtin_names`, so a rename is a single edit
+rather than a set of coordinated string changes. The remaining host↔builtin needs
 (`mcp`'s manager handle, `phone`'s session bridge, `tool-repair`'s config) are
 expressed as capability traits in `plugins/capabilities.rs`, reached through
 defaulted `AgentPlugin` accessors — never a concrete downcast.
@@ -217,7 +227,7 @@ headers.
 |---|---|
 | `cli` | clap argv; the binary minimum; implies `print`/`rpc`/`export-html`, not `tools` |
 | `tui` | terminal UI: loop, editor, renderers, clipboard, themes |
-| `session` | JSONL persistence, tail-page reader, discovery |
+| `session` | `pir-session`'s JSONL persistence, tail-page reader, discovery; off, the in-memory session manager remains. `compaction` is an alias of this switch — see `docs/crate-extraction.md` |
 | `skills` | skill discovery/loading |
 | `extensions` | QuickJS, JS/TS + SWC, `node:*`, codemode, hooks/widgets |
 | `context-mode` | `ctx_*` Code Mode + FTS5/BM25 (implies `extensions`) |
@@ -242,9 +252,10 @@ headers.
 | `mimalloc-alloc` | swap the process allocator to mimalloc (the perf harness's A/B) |
 | `durable` | the `pir-durable` conversation/task/document runtime re-exported at `crate::durable`; default-on, and a slim embed can leave it off |
 | `sdk` | `pir::sdk` facade |
+| `sdk-testkit` | offline SDK test doubles (`pir::sdk::testing`); opt-in, not part of `full` |
 | `minimal` | marker only: the minimal profile is `--no-default-features` (it builds `pir-minimal`); naming this feature adds nothing |
-| `telemetry-testing` | test-only telemetry hooks (never a shipping surface) |
-| `full` | all of the above |
+| `telemetry-testing` | test-only telemetry hooks (never a shipping surface); not part of `full` |
+| `full` | all shipping features; excludes `sdk-testkit`, `otel`, `js-jit`, `telemetry-testing`, `mimalloc-alloc` and the inert `minimal` marker |
 
 **Default tool loadout.** A full build with no `--tools` / `defaultTools`
 declares 12 tools: the core nine (`bg_abort`, `bg_status`, `bash`, `edit`,
@@ -264,15 +275,16 @@ opt-in path to the upstream four; an explicit `--tools` wins.
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | bare + the needed `provider-*` / `sdk` |
 
-**Verification.** `bash scripts/feature_matrix.sh` asserts 131 cargo
-invocations: 95 root-package rows (66 library, 19 binary, 2 SDK-consumer,
-8 runtime-smoke) and 36 support-crate rows. Every selectable root-package
+**Verification.** `bash scripts/feature_matrix.sh` asserts 136 cargo
+invocations: 96 root-package rows (67 library, 19 binary, 2 SDK-consumer,
+8 runtime-smoke) and 40 support-crate rows. Every selectable root-package
 feature except `default`/`full` has its own
 `cargo check --lib --no-default-features --features <f>` row, apart from
 `js-jit` (covered by the `all-features` row), the test-only
-`telemetry-testing`, and the inert `minimal` marker (the bare `minimal` row
-is that profile); `mimalloc-alloc`'s switch lives in `src/main.rs`, so its
-row is `bin(cli,mimalloc-alloc)`.
+`telemetry-testing`, the opt-in test-double add-on `sdk-testkit`, and the
+inert `minimal` marker (the bare `minimal` row is that profile);
+`mimalloc-alloc`'s switch lives in `src/main.rs`, so its row is
+`bin(cli,mimalloc-alloc)`.
 
 The rows run across `MATRIX_JOBS` parallel shards (default 4), each with its
 own target dir; the row set, flags and assertions are identical to a serial
@@ -312,10 +324,12 @@ site build would otherwise be the only thing to check.
 
 The gates that used to walk `src/` know the new roots:
 
-- `tests/unsafe_gate.rs` scans the facade, engine, TUI, phone-server and
-  native-shell source roots using full workspace-relative keys.
-- `tests/suites/source_hygiene.rs` covers the facade, engine and TUI roots;
-  phone-server/native-shell are protected by crate-level `deny(unsafe_code)`.
+- `tests/unsafe_gate.rs` walks every workspace source root (facade, engine,
+  TUI, the extracted crates, the builtins, and the unpublished relay/shell),
+  using full workspace-relative allowlist keys. `pir-js-runtime/src` is
+  registered here too — its QuickJS FFI is reviewed block by block.
+- `tests/suites/source_hygiene.rs` applies the same no-inline-tests and
+  file-kind rules to all of those roots, including the extracted crates.
 - Source-reading tests use `crates/pir-core/src/...` / `crates/pir-tui/src/...`
   explicitly.
 - Compiled-in assets stay with the engine at `crates/pir-core/assets/`; the

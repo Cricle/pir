@@ -299,6 +299,11 @@ stderr 打印一行说明闸门。`1` 保持原义：请求本身失败。在能
 没有 `settings.json` 键。它不门控 `foreman` 或 `plan`：foreman 有自己的独立
 reviewer，plan 在审批时安装已批准计划的契约。
 
+验证底线的所有者是 `mode` builtin，因此该 builtin 必须在扩展计划里：如果一次运行
+排除了 `builtin:mode`（`--no-extensions`、`disabledBuiltinExtensions: ["mode"]`，
+或某个扩展替换了 `mode` 命令），启动时就会报错并提示用 `-e builtin:mode`，而不是
+带着被静默丢弃的检查继续运行。
+
 ## 已知限制
 
 - **审批等待会阻塞该轮。** 审批闸门返回

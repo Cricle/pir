@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 
 use pir::agent::tool_batch::ToolResult;
 use pir::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use pir::ai::types::ThinkingLevel;
 use pir::plugins::{AgentPlugin, InputAction, PluginEventOutcome, PluginInfo, RegistrationContext};
 use pir::sdk::{AgentBuilder, SdkError};
 
@@ -105,9 +104,7 @@ async fn run() -> Result<(), SdkError> {
                 images: None,
             }
         })
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 

@@ -188,17 +188,7 @@ pub fn build_tool_result(
     state: &TodoState,
     op: &TodoOp,
 ) -> ToolResult {
-    let response = build_response(action.as_str(), params, state, op);
-    ToolResult {
-        content: response.content,
-        images: Vec::new(),
-        details: Some(response.details),
-        structured_content: None,
-        // An in-band rejection is still a successful tool call: the model reads
-        // the error text and retries (upstream `isError: false`).
-        is_error: false,
-        terminate: false,
-    }
+    engine_result(build_response(action.as_str(), params, state, op))
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +586,38 @@ pub fn widget_lines_for_tests(store: &Arc<TodoStore>, collapsed: bool) -> Vec<St
 // Interactive `/todos` overlay
 // ---------------------------------------------------------------------------
 
+/// Change-detection fingerprint of a session's todo state: the task list
+/// (ids, statuses, subjects, owners, metadata) plus the next id.
+///
+/// Used only to decide whether the OPEN overlay must repaint; never persisted
+/// and never compared across processes, so `DefaultHasher`'s unspecified
+/// stability is fine. Two equal states always hash equal within one process.
+fn todo_state_fingerprint(state: &TodoState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.next_id.hash(&mut hasher);
+    state.tasks.len().hash(&mut hasher);
+    for task in &state.tasks {
+        task.id.hash(&mut hasher);
+        task.subject.hash(&mut hasher);
+        task.status.as_str().hash(&mut hasher);
+        task.description.hash(&mut hasher);
+        task.active_form.hash(&mut hasher);
+        task.blocked_by.hash(&mut hasher);
+        task.owner.hash(&mut hasher);
+        if let Some(metadata) = &task.metadata {
+            // A JsonMap ordering is not part of the value; hash sorted pairs.
+            let mut pairs: Vec<(&String, &serde_json::Value)> = metadata.iter().collect();
+            pairs.sort_by_key(|(key, _)| key.as_str());
+            for (key, value) in pairs {
+                key.hash(&mut hasher);
+                value.to_string().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
 /// Arrow keys move the selection; `space` advances the status machine, `d`
 /// tombstones the selected task, `enter` expands its details.
 struct TodoOverlayFactory {
@@ -610,6 +632,7 @@ impl OverlayComponentFactory for TodoOverlayFactory {
             repaint: Arc::clone(&self.repaint),
             selected: AtomicU64::new(0),
             expanded: AtomicBool::new(false),
+            last_fingerprint: std::sync::Mutex::new(None),
             done,
         }))
     }
@@ -621,6 +644,12 @@ struct TodoOverlay {
     /// Selected task id (`0` = first visible task).
     selected: AtomicU64,
     expanded: AtomicBool,
+    /// State fingerprint at the last frame. A background change (a tool call
+    /// or a transcript replay from the model's side) must repaint the open
+    /// overlay; without a `live_refresh` the TUI only redraws it on a
+    /// keypress, so the list showed a stale snapshot until the user pressed a
+    /// key.
+    last_fingerprint: std::sync::Mutex<Option<u64>>,
     done: OverlayDone,
 }
 
@@ -632,19 +661,23 @@ impl TodoOverlay {
     fn selected_state(&self) -> (String, TodoState, Option<Task>) {
         let session = self.store.active_session();
         let state = self.store.state(&session);
-        let tasks = visible_tasks(&state);
+        let tasks: Vec<&Task> = state.visible_tasks().collect();
         let selected = self.selected.load(Ordering::Relaxed);
+        // A stored id that no longer exists must NOT fall back to the first
+        // task: `d` would delete an entry the user never selected. The
+        // overlay render pins the id on every frame, so a stale id here means
+        // the selection is genuinely gone — report no task and let
+        // `move_selection` re-pin it.
         let task = tasks
             .iter()
             .find(|task| task.id == selected)
-            .or_else(|| tasks.first())
             .map(|task| (*task).clone());
         (session, state, task)
     }
 
     fn move_selection(&self, delta: isize) {
         let (_, state, _) = self.selected_state();
-        let tasks = visible_tasks(&state);
+        let tasks: Vec<&Task> = state.visible_tasks().collect();
         if tasks.is_empty() {
             return;
         }
@@ -703,62 +736,17 @@ impl TodoOverlay {
     }
 }
 
-fn visible_tasks(state: &TodoState) -> Vec<&Task> {
-    state
-        .tasks
-        .iter()
-        .filter(|task| task.status != TaskStatus::Deleted)
-        .collect()
-}
-
-fn todo_glyph(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Pending => "○",
-        TaskStatus::InProgress => "◐",
-        TaskStatus::Completed => "✓",
-        TaskStatus::Deleted => "×",
-    }
-}
-
 fn clip_line(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let mut clipped: String = text.chars().take(width.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
+    // Display width, not char count: a CJK/emoji task is twice as wide as it
+    // is long, and the char-count clip let the overlay row overflow into
+    // `clamp_row_width`'s hard cut (content lost, ellipsis unpaid).
+    pir_builtin_mode::panel::clip(text, width)
 }
 
 fn wrap_line(text: &str, width: usize, max_lines: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let mut current = String::new();
-        for word in raw.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.chars().count() + 1 + word.chars().count() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current);
-                current = word.to_owned();
-            }
-            if lines.len() >= max_lines {
-                break;
-            }
-        }
-        if !current.is_empty() && lines.len() < max_lines {
-            lines.push(current);
-        }
-        if lines.len() >= max_lines {
-            break;
-        }
-    }
-    lines
+    // Display-width wrap with hard-splitting of over-wide tokens: CJK text
+    // has no spaces, so a single "word" routinely exceeds the pane.
+    pir_builtin_mode::panel::wrap_display(text, width, max_lines)
 }
 
 /// Test seam: build the interactive list without a UI service.
@@ -772,6 +760,7 @@ pub fn todo_overlay_component_for_tests(
         repaint: Arc::new(|| {}),
         selected: AtomicU64::new(0),
         expanded: AtomicBool::new(false),
+        last_fingerprint: std::sync::Mutex::new(None),
         done,
     })
 }
@@ -780,7 +769,14 @@ impl OverlayComponent for TodoOverlay {
     fn render(&self, context: &FactoryRenderContext<'_>) -> Vec<String> {
         let width = context.width.max(24);
         let (_, state, _) = self.selected_state();
-        let tasks = visible_tasks(&state);
+        // Pin the state this frame painted: `live_refresh` compares against
+        // it to decide whether a background mutation needs a redraw.
+        *self
+            .last_fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(todo_state_fingerprint(&state));
+        let tasks: Vec<&Task> = state.visible_tasks().collect();
         let header = format_todos_command(&state)
             .and_then(|text| text.lines().next().map(str::to_owned))
             .unwrap_or_else(|| MSG_NO_TODOS.to_owned());
@@ -799,7 +795,7 @@ impl OverlayComponent for TodoOverlay {
         self.selected.store(selected_id, Ordering::Relaxed);
         for task in &tasks {
             let marker = if task.id == selected_id { "▶" } else { " " };
-            let row = format_command_task_line(task, todo_glyph(task.status));
+            let row = format_command_task_line(task, task.status.glyph());
             lines.push(clip_line(&format!("{marker} {}", row.trim_start()), width));
         }
         if self.expanded.load(Ordering::Relaxed) {
@@ -878,6 +874,27 @@ impl OverlayComponent for TodoOverlay {
             _ => {}
         }
     }
+
+    /// A model-side or background mutation (a `todo` tool call from the
+    /// running agent, a transcript replay) must repaint the open overlay: it
+    /// is a live list, not a static snapshot. Compared by state fingerprint,
+    /// so an idle tick costs one `TodoState` clone and a hash, never a
+    /// redraw.
+    fn live_refresh(&self) -> bool {
+        let session = self.store.active_session();
+        let fingerprint = todo_state_fingerprint(&self.store.state(&session));
+        let mut last = self
+            .last_fingerprint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *last {
+            Some(pinned) if pinned == fingerprint => false,
+            _ => {
+                *last = Some(fingerprint);
+                true
+            }
+        }
+    }
 }
 
 impl TodoUi {
@@ -934,10 +951,9 @@ impl Default for TodoPlugin {
 
 impl TodoPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin("todo");
         // Replaceable: a user extension registering a `todo` tool or `todos`
         // command omits this builtin (upstream `replaceable` factory flag).
-        info.replaceable = super::builtin_extension_def("todo").is_some_and(|def| def.replaceable);
+        let info = super::builtin_plugin_info(TOOL_NAME);
         let has_ui = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
             info,
@@ -1172,8 +1188,19 @@ impl AgentPlugin for TodoPlugin {
     /// Bind the UI service and install the overlay factory. The context is
     /// rebound after every `/reload`/session replacement, so the latest
     /// service wins.
+    ///
+    /// `has_ui` is also derived here, not only from the JS runtime's config:
+    /// a native-only session (no extension runtime, e.g. `pir --tools` with
+    /// plugins but no JS) has a UI service but `on_runtime_attached` never
+    /// sees a `has_ui` handle, so the dock stayed frozen at its first frame
+    /// after every task mutation.
     fn on_context(&self, ctx: &PluginContext) {
-        self.ui.bind(ctx.ui_arc());
+        let service = ctx.ui_arc();
+        self.has_ui.store(
+            self.has_ui.load(Ordering::Relaxed) || service.is_some(),
+            Ordering::Relaxed,
+        );
+        self.ui.bind(service);
         self.ui.repaint(&self.store);
     }
 

@@ -75,11 +75,10 @@ pub const FETCH_CACHE_MAX_ROWS: usize = 256;
 pub const FETCH_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Upper bound on the number of queries in one `ctx_search` call.
-pub const MAX_SEARCH_QUERIES: usize = 32;
-
-/// Upper bound on one query's length (bytes), so a call cannot force the
-/// FTS expression builder / SQL statement to process arbitrary payloads.
-pub const MAX_QUERY_BYTES: usize = 512;
+///
+/// Owned by the engine-free crate (it also validates `ctx_batch`); re-exported
+/// so both tool paths and the crate cannot drift.
+pub use pir_builtin_context_mode::{MAX_QUERY_BYTES, MAX_SEARCH_QUERIES};
 
 /// Files larger than this are skipped by the directory walk.
 const MAX_INDEX_FILE_BYTES: u64 = MAX_FILE_BYTES;
@@ -939,7 +938,7 @@ impl IndexStore {
                     event.exit_code,
                     event.bytes as i64,
                     event.body,
-                    crate::ai::util::now_ms() as i64,
+                    pir_ai_types::util::now_ms() as i64,
                 ],
             )?;
             let seq = transaction.last_insert_rowid();
@@ -1298,7 +1297,7 @@ impl IndexStore {
             let Some((body, content_type, fetched_at)) = row else {
                 return Ok(None);
             };
-            let age_ms = crate::ai::util::now_ms().saturating_sub(fetched_at.max(0) as u64);
+            let age_ms = pir_ai_types::util::now_ms().saturating_sub(fetched_at.max(0) as u64);
             if age_ms > max_age.as_millis() as u64 {
                 return Ok(None);
             }
@@ -1326,7 +1325,7 @@ impl IndexStore {
                 params![
                     url,
                     source,
-                    crate::ai::util::now_ms() as i64,
+                    pir_ai_types::util::now_ms() as i64,
                     content_type,
                     body
                 ],
@@ -1791,7 +1790,7 @@ fn replace_source(
         "DELETE FROM chunks WHERE source = ?1 AND session_id = ?2",
         params![doc.source, session],
     )?;
-    let indexed_at = crate::ai::util::now_ms() as i64;
+    let indexed_at = pir_ai_types::util::now_ms() as i64;
     let mut insert_chunk = transaction.prepare_cached(
         "INSERT INTO chunks \
          (source, content_type, title, content, line_start, line_end, indexed_at, \
@@ -1860,7 +1859,7 @@ fn trim_session_journal(
     session: &str,
     limits: &RetentionLimits,
 ) -> rusqlite::Result<usize> {
-    let now = crate::ai::util::now_ms() as i64;
+    let now = pir_ai_types::util::now_ms() as i64;
     let oldest = now - (limits.journal_ttl_secs as i64) * 1_000;
     let mut removed = connection.execute(
         "DELETE FROM events WHERE session_id = ?1 AND created_at < ?2",
@@ -2015,7 +2014,7 @@ fn read_retention(
         )
         .optional()?
         .flatten();
-    let now = crate::ai::util::now_ms() as i64;
+    let now = pir_ai_types::util::now_ms() as i64;
     let journal_oldest_secs = oldest_created
         .map(|created| (now.saturating_sub(created).max(0) / 1_000) as u64)
         .unwrap_or(0);
@@ -2989,29 +2988,7 @@ BM25-ranked sections with line hints"
 
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
         let state = Arc::clone(&self.state);
-        let mut queries: Vec<String> = args
-            .get("queries")
-            .and_then(serde_json::Value::as_array)
-            .map(|queries| {
-                queries
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|query| !query.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if queries.is_empty() {
-            if let Some(query) = args
-                .get("query")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|query| !query.is_empty())
-            {
-                queries.push(query.to_owned());
-            }
-        }
+        let mut queries = pir_builtin_context_mode::query_list(args, true);
         let source = args
             .get("source")
             .and_then(serde_json::Value::as_str)
@@ -3059,23 +3036,16 @@ BM25-ranked sections with line hints"
                     "ctx_search: provide `queries` (an array of strings) or `query` (a single string)",
                 );
             }
-            if queries.len() > MAX_SEARCH_QUERIES {
-                return ToolResult::error(format!(
-                    "ctx_search: at most {MAX_SEARCH_QUERIES} queries are allowed per call (got {})",
-                    queries.len()
-                ));
-            }
-            if let Some((index, query)) = queries
-                .iter()
-                .enumerate()
-                .filter(|(_, query)| !query.is_empty())
-                .find(|(_, query)| query.len() > MAX_QUERY_BYTES)
-            {
-                return ToolResult::error(format!(
-                    "ctx_search: query #{} is {} bytes; each query is limited to {MAX_QUERY_BYTES} bytes",
-                    index + 1,
-                    query.len()
-                ));
+            if let Err(error) = pir_builtin_context_mode::check_query_limits(&queries) {
+                return ToolResult::error(match error {
+                    pir_builtin_context_mode::QueryLimitError::TooMany { got } => format!(
+                        "ctx_search: at most {MAX_SEARCH_QUERIES} queries are allowed per call (got {got})"
+                    ),
+                    pir_builtin_context_mode::QueryLimitError::TooLong { index, bytes } => format!(
+                        "ctx_search: query #{} is {bytes} bytes; each query is limited to {MAX_QUERY_BYTES} bytes",
+                        index + 1
+                    ),
+                });
             }
             match state
                 .index

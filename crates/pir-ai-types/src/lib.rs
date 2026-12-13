@@ -15,8 +15,10 @@ mod image;
 mod message_source;
 mod messages;
 mod model;
+pub mod paths;
 pub mod seam;
 mod stream;
+pub mod tokens;
 mod transcript;
 
 pub mod error;
@@ -29,7 +31,8 @@ pub mod util;
 pub use error::{is_retryable, AiError, AiResult, ProviderHttpError, TurnRetryClass};
 pub use seam::{
     apply_after_provider_response, AfterProviderResponseHook, BeforeProviderRequestHook, ChunkSink,
-    HttpBodyChunk, HttpBodyStream, HttpRequest, HttpResponse, HttpTransport,
+    CompactionFn, CompleteFn, HttpBodyChunk, HttpBodyStream, HttpRequest, HttpResponse,
+    HttpTransport,
 };
 
 /// A boxed `Send` future, the return type of every async seam in this crate.
@@ -87,10 +90,33 @@ pub use stream::{
     SimpleStreamOptions, StopReason, StreamHook, StreamHookMut, StreamOptions, TerminalReason,
     TextVerbosity, ThinkingBudgets, ThinkingDisplay, ToolChoice, Usage,
 };
+pub use tokens::{
+    calculate_context_tokens, char_token_units, estimate_context_tokens,
+    estimate_context_tokens_conservative, estimate_message_tokens,
+    estimate_message_tokens_conservative, estimate_prompt_tokens,
+    estimate_prompt_tokens_conservative, estimate_request_context_tokens,
+    estimate_request_context_tokens_conservative, estimate_request_messages_tokens,
+    estimate_request_messages_tokens_floor, estimate_text_tokens,
+    estimate_text_tokens_conservative, should_compact, should_compact_tokens, text_token_units,
+    CompactionConfig, CompactionResult, ContextUsageEstimate, MessageSequence, CHARS_PER_TOKEN,
+    CONSERVATIVE_CHARS_PER_TOKEN, ESTIMATED_IMAGE_CHARS,
+};
 pub use transcript::{
     collapse_system_messages, content_text, create_initial_system_message,
     get_current_system_message, get_current_system_prompt, get_current_tools,
     get_initial_system_message, is_prompt_snapshot, is_system_message, leading_system_fragment,
     live_prompt_carries_section, normalize_context, resolve_transcript, system_message_text,
     without_initial_system_message, TranscriptContext,
+};
+// Estimator internals shared with the compaction crate (its projected-context
+// estimator composes the same per-message weights so the two can never
+// diverge). `#[doc(hidden)]` on each item keeps them off the documented
+// surface; the re-export is deliberately not hidden so the engine's
+// `crate::ai::types::{…}` path resolves.
+#[doc(hidden)]
+pub use tokens::{
+    add_request_prompt_prefix, assistant_usage, ceil_units, ceil_units_conservative,
+    content_token_units, estimate_context_tokens_over, estimate_message_units, message_timestamp,
+    prompt_token_units, request_floor_prompt_units, request_floor_prompt_units_precomputed,
+    system_describes_prompt, tool_declaration_units, undeclared_tool_units,
 };

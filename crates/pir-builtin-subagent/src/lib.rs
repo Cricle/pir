@@ -21,8 +21,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as JsonValue;
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
 /// Project config directory name (`.pi`).
 pub const CONFIG_DIR_NAME: &str = ".pi";
 
@@ -448,7 +446,7 @@ fn cap_json_strings(value: &mut JsonValue, max_chars: usize) {
     match value {
         JsonValue::String(text) => {
             if text.chars().count() > max_chars {
-                *text = truncate_chars_with_marker(text, max_chars);
+                *text = truncate_chars_with_ellipsis(text, max_chars);
             }
         }
         JsonValue::Array(items) => {
@@ -465,8 +463,13 @@ fn cap_json_strings(value: &mut JsonValue, max_chars: usize) {
     }
 }
 
-/// Truncate to at most `max` characters, appending a marker when cut.
-pub fn truncate_chars_with_marker(text: &str, max: usize) -> String {
+/// Truncate to at most `max` characters, appending an ellipsis when cut.
+///
+/// Named `..._with_ellipsis` to keep it distinct from the engine's
+/// `crate::text::truncate_chars_with_marker` (which appends the
+/// `[... N more characters truncated]` marker, not `…`): the budget behaviour
+/// is the same, the marker contract is not.
+pub fn truncate_chars_with_ellipsis(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((byte_index, _)) => format!("{}…", text[..byte_index].trim_end()),
         None => text.to_owned(),
@@ -501,7 +504,7 @@ pub fn bounded_messages_json(messages: &[JsonValue]) -> (JsonValue, usize) {
                     }
                     Some("text") if !keep_full_text => {
                         if let Some(text) = block.get("text").and_then(JsonValue::as_str) {
-                            block["text"] = JsonValue::String(truncate_chars_with_marker(
+                            block["text"] = JsonValue::String(truncate_chars_with_ellipsis(
                                 text,
                                 RETAINED_TRANSCRIPT_TEXT_CHARS,
                             ));
@@ -637,6 +640,59 @@ pub fn apply_previous(task: &str, previous: &str) -> String {
     task.replace("{previous}", previous)
 }
 
+/// Lightweight view of one parallel result: the formatter reads only the
+/// agent, terminal state and output, so the host can build these rows without
+/// projecting an entire child transcript into JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LightResult<'a> {
+    pub agent: &'a str,
+    pub pending: bool,
+    pub failed: bool,
+    /// Failure stop reason (`None` for a successful result or "stop").
+    pub stop_reason: Option<&'a str>,
+    pub output: &'a str,
+}
+
+/// Format one parallel block from a lightweight row.
+fn light_block(result: &LightResult<'_>) -> String {
+    let status = if result.pending {
+        "running".to_owned()
+    } else if result.failed {
+        let reason = result
+            .stop_reason
+            .filter(|reason| *reason != "stop")
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        format!("failed{reason}")
+    } else {
+        "completed".to_owned()
+    };
+    format!(
+        "### [{}] {}\n\n{}",
+        result.agent,
+        status,
+        truncate_parallel_output(result.output)
+    )
+}
+
+/// Aggregate parallel result text from lightweight rows.
+///
+/// Byte-for-byte identical to [`aggregate_parallel_text`] for the same values;
+/// it exists so the engine does not pay a full transcript JSON projection just
+/// to format the final summary.
+pub fn aggregate_parallel_text_light(results: &[LightResult<'_>]) -> String {
+    let success = results
+        .iter()
+        .filter(|result| !result.pending && !result.failed)
+        .count();
+    let blocks: Vec<String> = results.iter().map(light_block).collect();
+    format!(
+        "Parallel: {success}/{} succeeded\n\n{}",
+        results.len(),
+        blocks.join("\n\n---\n\n")
+    )
+}
+
 /// The aggregate parallel result text.
 pub fn aggregate_parallel_text(results: &[SingleResult]) -> String {
     let success = results
@@ -646,25 +702,15 @@ pub fn aggregate_parallel_text(results: &[SingleResult]) -> String {
     let blocks: Vec<String> = results
         .iter()
         .map(|result| {
-            let status = if result.pending {
-                "running".to_owned()
-            } else if is_failed(result) {
-                let reason = result
-                    .stop_reason
-                    .as_deref()
-                    .filter(|reason| *reason != "stop")
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default();
-                format!("failed{reason}")
-            } else {
-                "completed".to_owned()
-            };
-            format!(
-                "### [{}] {}\n\n{}",
-                result.agent,
-                status,
-                truncate_parallel_output(&result_output(result))
-            )
+            let failed = is_failed(result);
+            let output = result_output(result);
+            light_block(&LightResult {
+                agent: &result.agent,
+                pending: result.pending,
+                failed,
+                stop_reason: result.stop_reason.as_deref(),
+                output: &output,
+            })
         })
         .collect();
     format!(
@@ -683,27 +729,8 @@ pub fn results_by_agent(results: &[SingleResult]) -> BTreeMap<String, usize> {
     counts
 }
 
-/// Minimal protocol-facing shell for the subagent builtin.
-pub struct SubagentPlugin {
-    info: PluginInfo,
-}
-
-impl SubagentPlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin(PLUGIN_NAME),
-        }
-    }
-}
-
-impl BuiltinPlugin for SubagentPlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = SubagentPlugin,
-    name = "subagent",
+    name = pir_plugin_api::builtin_names::SUBAGENT,
     factory = new_subagent_plugin,
 }

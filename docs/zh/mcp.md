@@ -31,6 +31,13 @@ pir 以 builtin 插件的形式运行 MCP servers（rmcp 3.5 客户端）。在 
   `-32020`/`-32021`/`-32022` 是"改用无状态版本"的明确信号，其他相关的拒绝走同一条路径）。
   是拒绝，不是超时：忽略 `initialize` 的 server 保持握手版本，第二次拒绝即终止尝试。
   拒绝后即退出的 stdio server 会用 `2026-07-28` 再启动一次，因为该版本的 rmcp server 确实会退出。
+  `initialize` 请求本身始终请求 `2025-11-25`（上游 `LATEST_PROTOCOL_VERSION`），绝不要无状态版本：
+  `2026-07-28` 没有 `initialize` 握手，请求它会让遵守请求的 server 回一个本客户端拒绝的版本。
+  `server/discover` 握手则接受无状态版本作为协商结果（上游只在 `initialize()` 中检查
+  `SUPPORTED_PROTOCOL_VERSIONS`）。回退的依赖限制：链接的 `rmcp` 把 `server/discover` 结果反序列化为
+  `DiscoverResult`，要求 `resultType`、`ttlMs`、`cacheScope`；上游 pi 容忍只带 `supportedVersions` 与
+  `capabilities` 的结果。省略这些基础字段的无状态 server 因此重启后仍会失败；符合规范的 2026-07-28
+  server（带这些字段）可以连接。
 - `"2026-07-28"`——只使用无状态版本：每个请求在 `_meta` 中携带协议版本与客户端信息/能力，
   没有 `initialize`，也没有 session。用于没有握手流程的 server。
 
@@ -44,7 +51,7 @@ pir 以 builtin 插件的形式运行 MCP servers（rmcp 3.5 客户端）。在 
 ## CLI
 
 - `pir mcp list [--json]` / `pir mcp check [<server>] [--json]` —— 列出已配置的 servers 及其作用域、exposure、
-  连接状态和错误（list 在连接失败或配置无效时以非零码退出），并执行一次有界的
+  连接状态和错误（list 与 check 都在连接失败或配置无效时以非零码退出），并执行一次有界的
   测试连接，可选择只针对一个 server。直接运行 `pir mcp` 会打印该帮助（同 `pi mcp`）；`check` 是
   pir 的 extension。
 - `pir mcp login <server>` / `pir mcp logout <server>` —— 远程 server 的 OAuth（支持动态客户端注册）。

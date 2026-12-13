@@ -1059,10 +1059,10 @@ async fn ctx_navigate_tree_moves_the_leaf_to_the_targets_parent() {
             "navigateTree(B) moved the leaf onto B's parent A"
         );
     }
-    // Navigating to the leaf's CURRENT location is the upstream no-op
-    // (agent-session.ts:3979-3982: `targetId === oldLeafId` →
-    // `{cancelled: false}`): after the first navigation the leaf already
-    // sits on ids[0], so this navigation changes nothing.
+    // Upstream #12576 (12a7ca7ee): selecting a user message that IS the
+    // current leaf is no longer a no-op — the leaf moves to its parent and
+    // the text returns to the editor. ids[0] is a user message at the root,
+    // so its parent is the root (None).
     let payload = json!({ "targetId": ids[0] }).to_string();
     assert!(
         dispatch(
@@ -1077,8 +1077,8 @@ async fn ctx_navigate_tree_moves_the_leaf_to_the_targets_parent() {
         let guard = storage.lock().await;
         assert_eq!(
             guard.as_ref().expect("storage").leaf_id(),
-            Some(ids[0].as_str()),
-            "navigating to the current leaf is the upstream no-op"
+            None,
+            "selecting the current user leaf moves to its parent (upstream #12576)"
         );
     }
     // Navigating to an unknown entry is an application error.

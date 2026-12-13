@@ -7,8 +7,8 @@
 use std::sync::{Mutex, MutexGuard};
 
 use pir::tui::ansi::{
-    apply_background_to_line, pad_to_width, strip_ansi, truncate_to_width, visible_width,
-    wrap_text_with_ansi,
+    apply_background_to_line, pad_to_width, strip_ansi, terminal_safe_width,
+    truncate_to_terminal_safe_width, truncate_to_width, visible_width, wrap_text_with_ansi,
 };
 use pir::tui::theme::{
     set_color_mode_override, set_theme, set_theme_from_settings, with_theme, ThemeColor,
@@ -58,6 +58,42 @@ fn visible_width_wide_chars_count_two() {
     assert_eq!(visible_width("a你b"), 4);
     // Combining marks are zero-width.
     assert_eq!(visible_width("e\u{0301}"), 1);
+}
+
+/// The write-path guard's fast path rests on this: an ASCII row's
+/// terminal-safe width never exceeds its model width, so the guard's
+/// padding-trim branch can never fire after the model width already fit.
+/// Covers the shapes a transcript row actually takes — plain text, SGR
+/// styling, and the escape families `strip_ansi` removes beyond what
+/// `visible_width` skips (DCS, charset designators, two-byte escapes), which
+/// are the only places the two measures could disagree on ASCII input.
+#[test]
+fn ascii_rows_never_measure_wider_at_the_terminal() {
+    let rows = [
+        "plain ascii row",
+        "",
+        "trailing padding   ",
+        "tabs\tinside\ta\trow",
+        "\x1b[38;5;244mstyled\x1b[39m\x1b[0m row",
+        "\x1b[1m\x1b[2mbold+dim\x1b[0m tail",
+        "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 after",
+        // DCS payload: `strip_ansi` swallows it, the width walk treats the
+        // payload bytes as printable text, so the safe measure is smaller.
+        "\x1bPq#0;2;0;0;0\x1b\\ after sixel",
+        "\x1b(Bcharset \x1b)0switch",
+        "\x1b7save\x1b8restore",
+        "\x1b=keypad\x1b>",
+        "control\rlite",
+    ];
+    for row in rows {
+        assert!(row.is_ascii(), "fixture {row:?} must stay ASCII");
+        let visible = visible_width(row);
+        let safe = terminal_safe_width(row);
+        assert!(
+            safe <= visible,
+            "ASCII row {row:?}: safe width {safe} must not exceed model width {visible}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +197,31 @@ fn pad_to_width_fills_with_spaces() {
 fn strip_ansi_removes_all_sequences() {
     assert_eq!(strip_ansi("\x1b[1;32mx\x1b[0m"), "x");
     assert_eq!(strip_ansi("plain"), "plain");
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-170: terminal-safe truncation for rows that fit the upstream width
+// model but wrap on a ConHost renderer that counts ZWJ code points separately.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncate_to_terminal_safe_width_drops_a_whole_zwj_cluster() {
+    // `👩‍💻` is 2 cells upstream but 5 on ConHost; with a budget of 7 the
+    // whole cluster (5) plus `ab` (2) fits but the final `c` would not — the
+    // cluster must never be split into half a sequence.
+    let out = truncate_to_terminal_safe_width("👩‍💻abc", 7, "");
+    assert_eq!(out, "👩‍💻ab");
+    assert!(terminal_safe_width(&out) <= 7);
+}
+
+#[test]
+fn truncate_to_terminal_safe_width_keeps_ansi_state_closed() {
+    let styled = "\x1b[31m👩‍💻\x1b[0mxy";
+    let out = truncate_to_terminal_safe_width(styled, 4, "");
+    assert!(terminal_safe_width(&out) <= 4, "{out:?}");
+    assert!(out.contains("\x1b[31m"), "leading style must be preserved");
+    // The retained prefix must not leave a color spill into following text.
+    assert!(out.contains("\x1b[0m") || !out.contains('\x1b'), "{out:?}");
 }
 
 // ---------------------------------------------------------------------------

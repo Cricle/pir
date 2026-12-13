@@ -48,11 +48,13 @@
 //!   frontmatter validation, the prompt XML. The `SkillInfo` type
 //!   and the pure frontmatter helpers stay core (the prompt
 //!   renderer needs them).
-//! - **compaction** — core today, *not* a cargo feature: the compaction engine
-//!   (cut-point selection, chunked summarization, paged prefix
-//!   streaming, branch summaries) compiles unconditionally. There
-//!   is no `compaction` feature to turn off; a future stub feature
-//!   would need the settings/result data types to stay core.
+//! - **compaction** — now owned by `pir-session` (re-exported here at the
+//!   historical path) and compiled alongside session storage. The
+//!   `compaction` cargo feature is a marker alias of `session`: the engine's
+//!   `agent_session::compact` glue drives the algorithms directly and is too
+//!   entangled with the prompt loop to stub independently, so the two share
+//!   one switch. The settings/result data types live in `pir-ai-types` and
+//!   remain available in every build. See `docs/crate-extraction.md`.
 //! - **telemetry** — core today, *not* a cargo feature: the portable
 //!   span/metric/propagation module compiles unconditionally. The
 //!   no-op path is reached through `Telemetry::noop()`, not
@@ -126,7 +128,25 @@ pub mod checkpoints;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod coding_agent;
-pub mod compaction;
+// The context-compaction algorithms: the trigger predicate, projected cut
+// points, the summarizers and paged/branch compaction.
+//
+// Own crate since this round (`pir-session`, together with
+// `session_manager`): the two are one subsystem — compaction calls seven
+// `SessionManager` methods and imports eight projection helpers, and the
+// reverse edge is three small metadata types. Splitting them into separate
+// crates would have recreated the cycle at the crate level.
+//
+// Behind the `compaction` feature, which implies `session`. Re-exported at the
+// historical path, so every `crate::compaction::…` use resolves unchanged; a
+// build without the feature gets a stub module holding the data types
+// (`CompactionConfig`, `CompactionResult`, `CompleteFn`) so an
+// `AgentSessionConfig` literal still compiles.
+// The compaction algorithms are always compiled (the engine's
+// `agent_session::compact` glue names the whole API and is not a separate
+// package boundary). `pir-core`'s `compaction` feature is a marker alias of
+// `session` for feature-name parity; it does not strip this module.
+pub use pir_session::compaction;
 pub mod config;
 // Per-run timing breakdown (provider wait / stream / tools / tokens), fed from
 // the existing agent-loop event stream by the hosts that already consume it.
@@ -162,24 +182,32 @@ pub mod env_client;
 // OS-level file identity (Unix `dev`/`ino`, Win32 volume serial + file index):
 // the one question `std` cannot answer portably, shared by the session append
 // cache's staleness check and the spill-file exception in the coding agent.
-pub mod file_identity;
+//
+// Owned by `pir-session` since this round (it travels with the session
+// manager); re-exported at the historical path so the spill exception and the
+// tool layer keep resolving. Always compiled — the spill exception needs it
+// even when session persistence is off.
+pub use pir_session::file_identity;
 // Cross-platform process identity probes (start token + liveness). Shared by
 // the session lock and the `jobs` supervisor, so it stays in the always-on
 // core: a recycled pid must never be signalled, and the session lock needs
 // that guarantee even when the `jobs` feature is off.
-pub mod process_probe;
+//
+// Owned by `pir-session` since this round (the session lock's retention sweep
+// and the jobs supervisor both call it); re-exported at the historical path.
+pub use pir_session::process_probe;
 // Persistent cross-process background jobs (P0-2): a detached supervisor
 // records command/status/pid/exit-code under `<agent-dir>/jobs/<job-id>/`.
 // Feature-gated: `pir jobs` and the supervisor half go away without it, while
 // the shared start-token probe above keeps the session lock intact.
 #[cfg(feature = "jobs")]
 pub mod jobs;
-// The structured Node/npm runtime surface (C-ABI bridge host ops). It used to
-// be a separate `pir-node` workspace crate, but an unpublished path dependency
-// blocks `cargo package`; the source now lives here as a private-in-package
-// module and is enabled with the JS engine under `extensions`.
+// The structured Node/npm runtime surface (C-ABI bridge host ops). It lives in
+// the standalone `pir-js-runtime` crate (a workspace member that depends on no
+// other member), and is re-exported here so `crate::pir_node::…` keeps
+// resolving at its historical path.
 #[cfg(feature = "extensions")]
-pub mod pir_node;
+pub use pir_js_runtime::pir_node;
 // Extension *data* types ([`extensions::types`]) are always compiled; the JS
 // engine inside is behind the `extensions` feature.
 pub mod extensions;
@@ -219,7 +247,20 @@ pub use pir_protocol as protocol;
 pub mod sdk;
 #[cfg(feature = "server")]
 pub mod server;
-pub mod session_manager;
+// Conversation storage: the append-only JSONL session tree, its projection,
+// discovery/search/retention, and the `memmap2` tail-page reader.
+//
+// Own crate since this round (`pir-session`), behind the `session` feature.
+// Re-exported at the historical path, so every `crate::session_manager::…` use
+// and every `pir::session_manager::…` consumer resolves unchanged. With the
+// feature off the module is a stub: `SessionManager` still exists as a working
+// in-memory session, so no `AgentSessionConfig` literal and no call site
+// changes shape — only the file-backed constructors report
+// `SESSION_PERSISTENCE_DISABLED`.
+// Always re-exported. `pir-session` has its own `session`-off stubs (the
+// in-memory data plane still works; only file-backed constructors report
+// `SESSION_PERSISTENCE_DISABLED`), so there is no engine-side stub module.
+pub use pir_session::session_manager;
 // Embedded bash-compatible shell for the bash tool (`pir __brush`), behind
 // the `brush` feature; without it the tool spawns the external shell.
 #[cfg(feature = "brush")]

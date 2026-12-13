@@ -11,15 +11,13 @@ use crate::config::settings::Settings;
 /// Agent dir, the single source of truth for every module: `$PIR_AGENT_DIR`
 /// (pir), `$PIR_CODING_AGENT_DIR` (pir alias), `$PI_CODING_AGENT_DIR` (pi
 /// compatibility), else `~/.pi/agent`.
+///
+/// The resolution itself lives in `pir-ai-types::paths` (the session layout and
+/// the standalone JS runtime both need it); this wrapper keeps the historical
+/// `crate::ai::providers::agent_dir` path and delegates, so the precedence and
+/// the empty-value rule have exactly one implementation.
 pub fn agent_dir() -> PathBuf {
-    resolve_agent_dir_at(
-        [
-            std::env::var_os("PIR_AGENT_DIR"),
-            std::env::var_os("PIR_CODING_AGENT_DIR"),
-            std::env::var_os("PI_CODING_AGENT_DIR"),
-        ],
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
-    )
+    pir_ai_types::paths::agent_dir()
 }
 
 /// The resolution [`agent_dir`] performs, against explicitly supplied variable
@@ -34,15 +32,7 @@ pub fn resolve_agent_dir_at(
     candidates: [Option<std::ffi::OsString>; 3],
     home: Option<std::ffi::OsString>,
 ) -> PathBuf {
-    for dir in candidates.into_iter().flatten() {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    let home = home
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new("~").to_path_buf());
-    home.join(".pi").join("agent")
+    pir_ai_types::paths::resolve_agent_dir_at(candidates, home)
 }
 
 /// Project config dir: `<cwd>/.pi`.

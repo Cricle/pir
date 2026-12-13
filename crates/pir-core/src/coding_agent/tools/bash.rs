@@ -41,7 +41,7 @@ pub struct BashExecOptions {
     /// Streamed output chunks, stdout and stderr interleaved.
     pub on_data: BashDataCallback,
     /// Abort signal: the backend should terminate the command when it fires.
-    pub signal: Option<crate::ai::types::AbortSignal>,
+    pub signal: Option<pir_ai_types::AbortSignal>,
     /// Per-call timeout in seconds (upstream passes the raw value through).
     pub timeout: Option<f64>,
     /// PI_* session environment overrides (see [`super::bash::session_env_overrides`]).
@@ -1870,7 +1870,7 @@ pub(super) async fn drive_shell_to_exit(
     on_update: Option<&crate::agent::tool_execution::ToolUpdateFn>,
     started_at: std::time::Instant,
     timeout_secs: Option<f64>,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
     emit_initial: bool,
 ) -> ShellExit {
     let deadline = timeout_secs
@@ -2320,9 +2320,9 @@ impl AgentTool for BashTool {
     }
     /// Upstream `bash.ts:260`: the bash tool prefers strict JSON-schema
     /// constrained sampling.
-    fn constrained_sampling(&self) -> Option<crate::ai::types::ConstrainedSamplingConfig> {
-        Some(crate::ai::types::ConstrainedSamplingConfig::JsonSchema {
-            strict: crate::ai::types::StrictPreference::Prefer,
+    fn constrained_sampling(&self) -> Option<pir_ai_types::ConstrainedSamplingConfig> {
+        Some(pir_ai_types::ConstrainedSamplingConfig::JsonSchema {
+            strict: pir_ai_types::StrictPreference::Prefer,
         })
     }
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
@@ -2659,7 +2659,7 @@ async fn run_remote_bash(
     timeout_from_setting: bool,
     session_env: Option<&crate::agent::tool_execution::ToolSessionEnv>,
     on_update: Option<crate::agent::tool_execution::ToolUpdateFn>,
-    signal: Option<crate::ai::types::AbortSignal>,
+    signal: Option<pir_ai_types::AbortSignal>,
 ) -> ToolResult {
     let started_at = std::time::Instant::now();
     let cwd = match environment.root().await {
@@ -2829,7 +2829,7 @@ pub struct BashRun<'a> {
     pub timeout_from_setting: bool,
     pub session_env: Option<std::sync::Arc<crate::agent::tool_execution::ToolSessionEnv>>,
     pub on_update: Option<crate::agent::tool_execution::ToolUpdateFn>,
-    pub signal: Option<crate::ai::types::AbortSignal>,
+    pub signal: Option<pir_ai_types::AbortSignal>,
 }
 
 /// The pluggable-backend arm of the bash tool: the command runs through an

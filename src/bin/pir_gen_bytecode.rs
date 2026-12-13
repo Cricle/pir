@@ -16,16 +16,14 @@ const MAGIC: &[u8; 8] = b"PIRQCJS\0";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 52;
 
-/// Where the codegen assets live. The bytecode registry itself is
-/// `crates/pir-core/src/extensions/api/bytecode.rs`, and it embeds the blobs
-/// with `include_bytes!("../../../assets/bytecode/…")` — i.e. relative to
-/// `crates/pir-core`. Writing to the repository root instead would leave the
-/// crate embedding the previous blobs, so the generator and the
-/// `include_bytes!` paths must name the same directory.
+/// Where the codegen assets live. The bytecode registry is
+/// `crates/pir-js-runtime/src/api/bytecode.rs`, which embeds the blobs
+/// relative to `crates/pir-js-runtime`; the generator and the `include_bytes!`
+/// paths must name the same directory.
 fn bytecode_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("crates")
-        .join("pir-core")
+        .join("pir-js-runtime")
         .join("assets")
         .join("bytecode")
 }

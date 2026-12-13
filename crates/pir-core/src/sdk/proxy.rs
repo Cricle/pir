@@ -48,11 +48,11 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
     ErrorReason, Model, ProviderHeaders, StopReason, StreamOptions, TerminalReason, TextContent,
     ThinkingBudgets, ThinkingContent, ThinkingLevel, ToolCall, Usage,
@@ -404,7 +404,7 @@ struct ProxyDecoder {
     /// `true` once a terminal `done`/`error` was applied.
     terminated: bool,
     /// Trailing bytes of an SSE line not yet newline-terminated.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
 }
 
 impl ProxyDecoder {
@@ -415,7 +415,7 @@ impl ProxyDecoder {
             tool_json: BTreeMap::new(),
             tool_mirror: BTreeMap::new(),
             terminated: false,
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
         }
     }
 

@@ -2192,3 +2192,180 @@ fn todo_overlay_shows_details_and_closes_on_escape() {
         1
     );
 }
+
+/// A selection whose task disappeared must not silently become task #1:
+/// `d` used to delete an entry the user never selected. The overlay render
+/// re-pins the id every frame, so `selected_state` reports no task for a
+/// stale id and `d` is a no-op.
+#[test]
+fn todo_overlay_stale_selection_never_deletes_the_first_task() {
+    // A THIRD task so the overlay can select it, after which it is removed
+    // out from under the overlay (the model deletes it between frames).
+    let store = Arc::new(TodoStore::new());
+    store.set_active_session("s");
+    let mut state = TodoState::empty();
+    for subject in ["one", "two", "three"] {
+        apply_mutation(
+            &mut state,
+            TaskAction::Create,
+            &TodoParams {
+                subject: Some(subject.to_owned()),
+                ..TodoParams::default()
+            },
+        );
+    }
+    store.replace_state("s", state);
+
+    let overlay = todo_overlay_component_for_tests(Arc::clone(&store), Arc::new(|_| {}));
+    // Render pins #1, then select #3.
+    let _ = overlay.render(&overlay_context());
+    overlay.handle_input("\u{1b}[B");
+    overlay.handle_input("\u{1b}[B");
+    assert!(overlay
+        .render(&overlay_context())
+        .iter()
+        .any(|line| line.contains("▶") && line.contains("#3 three")));
+
+    // The model deletes #3 behind the overlay's back.
+    let mut state = store.state("s");
+    apply_mutation(
+        &mut state,
+        TaskAction::Delete,
+        &TodoParams {
+            id: Some(3),
+            ..TodoParams::default()
+        },
+    );
+    store.replace_state("s", state);
+
+    // `d` without a render in between: the stored id is gone, so nothing is
+    // deleted. (Task #1 must survive.)
+    overlay.handle_input("d");
+    let state = store.state("s");
+    assert_eq!(
+        state.tasks[0].status,
+        TaskStatus::Pending,
+        "a stale selection must not delete task #1: {:?}",
+        state.tasks
+    );
+    assert!(!state
+        .tasks
+        .iter()
+        .any(|task| task.subject == "one" && task.status == TaskStatus::Deleted));
+}
+
+/// E3 — the overlay must measure rows in DISPLAY columns, not char count.
+///
+/// A CJK subject is two columns per char: the old char-count clip produced
+/// lines up to twice the pane width, which the frame then hard-cut (content
+/// lost, no ellipsis). Every rendered row now fits the width budget and a
+/// clipped row ends with `…`.
+#[test]
+fn todo_overlay_clips_cjk_rows_by_display_width() {
+    use pir::tui::ansi::visible_width;
+
+    let store = Arc::new(TodoStore::new());
+    store.set_active_session("s");
+    let mut state = TodoState::empty();
+    apply_mutation(
+        &mut state,
+        TaskAction::Create,
+        &TodoParams {
+            subject: Some("修复打印模式的会话恢复边界".repeat(4)),
+            description: Some("详细说明".repeat(20)),
+            ..TodoParams::default()
+        },
+    );
+    store.replace_state("s", state);
+
+    let overlay = todo_overlay_component_for_tests(store, Arc::new(|_| {}));
+    let context = FactoryRenderContext {
+        width: 40,
+        theme: None,
+        footer_data: None,
+        request_render: None,
+    };
+    // Expand so the description wraps too (the `wrap_line` path).
+    overlay.handle_input("\r");
+    let lines = overlay.render(&context);
+    let mut saw_ellipsis = false;
+    for line in &lines {
+        assert!(
+            visible_width(line) <= 40,
+            "a row overflows the pane: width {} in {line:?}",
+            visible_width(line)
+        );
+        if line.contains('…') {
+            saw_ellipsis = true;
+        }
+    }
+    assert!(
+        saw_ellipsis,
+        "a clipped CJK row must end with an ellipsis, not a hard cut: {lines:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// E9 — native-only dock refresh + live overlay repaint
+// ---------------------------------------------------------------------------
+
+/// A minimal UI service: the todo builtin only needs `has_ui` to be true and
+/// a `set_widget` sink it can ignore.
+struct NullUi;
+
+impl pir::plugins::services::UiService for NullUi {}
+
+/// E9a: a host with a UI service but NO JS runtime must still report
+/// `has_ui`. `on_context` now derives the flag from the bound service; it
+/// used to be set only by `on_runtime_attached`, so a native-only session
+/// kept the dock frozen at its first frame after every task mutation.
+#[test]
+fn todo_reports_ui_from_the_bound_service_without_a_js_runtime() {
+    use pir::plugins::services::PluginServices;
+
+    let plugin = plugin();
+    assert!(!plugin.has_ui(), "no context bound yet");
+
+    let host = host_with(Arc::clone(&plugin));
+    let copy = Arc::clone(&plugin);
+    let services = PluginServices::new().with_ui(Arc::new(NullUi)).build();
+    host.bind_context(services);
+    assert!(
+        copy.has_ui(),
+        "a bound UI service means the dock can paint, JS runtime or not"
+    );
+}
+
+/// E9b: the open overlay is a LIVE list. A mutation from the running agent
+/// (the `todo` tool path, which never touches the overlay component) must
+/// make `live_refresh` say "repaint me"; an unchanged state must not.
+#[test]
+fn open_todo_overlay_repaints_when_the_state_changes_behind_it() {
+    let store = overlay_store();
+    let overlay = todo_overlay_component_for_tests(Arc::clone(&store), Arc::new(|_| {}));
+    let _ = overlay.render(&overlay_context());
+    assert!(
+        !overlay.live_refresh(),
+        "an idle frame must not ask for a redraw"
+    );
+
+    // The model completes the first task through the store (the tool path).
+    let mut state = store.state("s");
+    apply_mutation(
+        &mut state,
+        TaskAction::Update,
+        &TodoParams {
+            id: Some(1),
+            status: Some(TaskStatus::Completed),
+            ..TodoParams::default()
+        },
+    );
+    store.replace_state("s", state);
+    assert!(
+        overlay.live_refresh(),
+        "a state change behind the open overlay must repaint it"
+    );
+    // `live_refresh` pins the new state, so the next tick is idle again
+    // (the TUI asks on every tick; a permanent true would defeat its cache).
+    assert!(!overlay.live_refresh());
+}

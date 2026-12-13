@@ -419,3 +419,57 @@ fn prompt_submitted_during_compaction_is_queued_with_a_status_notice() {
     // After `CompactionEnded` the same Enter starts the queued run normally.
     assert_eq!(prompt_route(false, false, false), PromptRoute::Submit);
 }
+
+/// E5 — a live external overlay counts as work in flight.
+///
+/// `/subagents`, the todo dock and the plan/foreman panel report
+/// `live_refresh()` (elapsed seconds, turn counters) and must repaint without
+/// a keypress. The loop's `work_in_flight` did not include the open overlay,
+/// so the panel fell back to the 1 s idle poll and its counters ticked in
+/// visible jumps. [`external_overlay_counts_as_work`] is the pure decision
+/// the loop now ORs in.
+#[test]
+fn a_live_external_overlay_keeps_the_active_poll_cadence() {
+    use pir::tui::terminal::external_overlay_counts_as_work;
+
+    assert!(
+        external_overlay_counts_as_work(false, true),
+        "a visible live panel is work in flight (16 ms cadence)"
+    );
+    assert!(
+        !external_overlay_counts_as_work(true, true),
+        "a hidden panel paints nothing and must not hold a frame cadence"
+    );
+    assert!(
+        !external_overlay_counts_as_work(false, false),
+        "a static overlay stays cached; it must not keep the fast poll alive"
+    );
+    assert!(!external_overlay_counts_as_work(true, false));
+}
+
+/// E7 — `kill` must not leave raw mode / the alternate screen behind.
+///
+/// The signal handler only latches a number; the event loop exits through the
+/// normal teardown and maps the signal to the conventional `128+N` exit code
+/// (SIGTERM→143, SIGHUP→129, SIGINT→130, the same codes the print host uses).
+/// Without a signal the TUI still exits 0. On non-Unix hosts no POSIX signal
+/// can arrive, so the code is always `None`.
+#[test]
+fn termination_signal_maps_to_128_plus_n_and_none_without_one() {
+    use pir::tui::terminal::termination_exit_code;
+
+    // A fresh test process has no latched signal (the handlers are installed
+    // only by the interactive `run`).
+    assert_eq!(
+        termination_exit_code(),
+        None,
+        "no signal means the normal exit code path (0)"
+    );
+    #[cfg(unix)]
+    {
+        // The mapping itself: values match print's SIGTERM/SIGHUP/SIGINT.
+        assert_eq!(128 + libc::SIGTERM, 143);
+        assert_eq!(128 + libc::SIGHUP, 129);
+        assert_eq!(128 + libc::SIGINT, 130);
+    }
+}

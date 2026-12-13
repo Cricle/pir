@@ -274,13 +274,13 @@ pub fn models_store_cache_stats(agent_dir: &Path) -> ModelsStoreCacheStats {
 /// implementation stay in memory.
 pub trait ModelsStore: Send + Sync {
     /// Read one provider's entry, `None` when nothing is stored.
-    fn read(&self, provider_id: &str) -> crate::ai::error::AiResult<Option<ModelsStoreEntry>>;
+    fn read(&self, provider_id: &str) -> pir_ai_types::error::AiResult<Option<ModelsStoreEntry>>;
 
     /// Write (upsert) one provider's entry.
-    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> crate::ai::error::AiResult<()>;
+    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> pir_ai_types::error::AiResult<()>;
 
     /// Delete one provider's entry (no-op when absent).
-    fn delete(&self, provider_id: &str) -> crate::ai::error::AiResult<()>;
+    fn delete(&self, provider_id: &str) -> pir_ai_types::error::AiResult<()>;
 
     /// Whether this store already persists to the agent dir's
     /// `models-store.json`. A session host that mirrors extension publications
@@ -312,7 +312,7 @@ impl InMemoryModelsStore {
 }
 
 impl ModelsStore for InMemoryModelsStore {
-    fn read(&self, provider_id: &str) -> crate::ai::error::AiResult<Option<ModelsStoreEntry>> {
+    fn read(&self, provider_id: &str) -> pir_ai_types::error::AiResult<Option<ModelsStoreEntry>> {
         Ok(self
             .entries
             .lock()
@@ -321,7 +321,7 @@ impl ModelsStore for InMemoryModelsStore {
             .cloned())
     }
 
-    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> crate::ai::error::AiResult<()> {
+    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> pir_ai_types::error::AiResult<()> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -329,7 +329,7 @@ impl ModelsStore for InMemoryModelsStore {
         Ok(())
     }
 
-    fn delete(&self, provider_id: &str) -> crate::ai::error::AiResult<()> {
+    fn delete(&self, provider_id: &str) -> pir_ai_types::error::AiResult<()> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -354,21 +354,21 @@ impl FileModelsStore {
 }
 
 impl ModelsStore for FileModelsStore {
-    fn read(&self, provider_id: &str) -> crate::ai::error::AiResult<Option<ModelsStoreEntry>> {
+    fn read(&self, provider_id: &str) -> pir_ai_types::error::AiResult<Option<ModelsStoreEntry>> {
         Ok(read_models_store_entry(&self.agent_dir, provider_id))
     }
 
-    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> crate::ai::error::AiResult<()> {
+    fn write(&self, provider_id: &str, entry: ModelsStoreEntry) -> pir_ai_types::error::AiResult<()> {
         // A failed catalog write is a storage failure, never an authentication
         // one: callers prefix their own context ("models-store write failed")
         // instead of inheriting a misleading "authentication failure" label.
         write_models_store_entry(&self.agent_dir, provider_id, entry)
-            .map_err(crate::ai::error::AiError::ModelsStore)
+            .map_err(pir_ai_types::error::AiError::ModelsStore)
     }
 
-    fn delete(&self, provider_id: &str) -> crate::ai::error::AiResult<()> {
+    fn delete(&self, provider_id: &str) -> pir_ai_types::error::AiResult<()> {
         delete_models_store_entry(&self.agent_dir, provider_id)
-            .map_err(crate::ai::error::AiError::ModelsStore)
+            .map_err(pir_ai_types::error::AiError::ModelsStore)
     }
 
     fn is_file_backed(&self) -> bool {

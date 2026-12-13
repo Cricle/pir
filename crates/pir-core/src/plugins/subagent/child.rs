@@ -928,7 +928,7 @@ async fn prompt_with_budget(
     handler: EventHandler,
     budget: SubagentBudget,
     run_started: std::time::Instant,
-) -> (crate::Result<crate::ai::types::AssistantMessage>, bool) {
+) -> (crate::Result<pir_ai_types::AssistantMessage>, bool) {
     let Some(limit) = budget.wall_clock else {
         return (child.prompt(task, handler).await, false);
     };

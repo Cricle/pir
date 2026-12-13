@@ -17,7 +17,6 @@ use std::process::Command;
 
 use serde_json::json;
 
-use pir::ai::types::ThinkingLevel;
 use pir::sdk::{AgentBuilder, SdkError};
 
 const BROKEN: &str = r#"add() {
@@ -60,8 +59,17 @@ fn run_tests(dir: &Path) -> (bool, String) {
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Mirror the bash tool's three transports. On Windows Git Bash the command
+    // travels in `PI_BASH_COMMAND` (the `-c` runner evals it); only the legacy
+    // WSL launcher reads stdin; everything else takes it as the next argv
+    // element.
     if shell.stdin_transport() {
         command.stdin(Stdio::piped());
+    } else if shell.env_transport() {
+        command.env(
+            pir::coding_agent::tools::PI_BASH_COMMAND,
+            "bash test_calc.sh",
+        );
     } else {
         command.arg("bash test_calc.sh");
     }
@@ -145,9 +153,7 @@ async fn run() -> Result<(), SdkError> {
         .system_prompt("You are a careful coding assistant. Read before you edit.")
         .cwd(dir.clone())
         .core_tools(true)
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 

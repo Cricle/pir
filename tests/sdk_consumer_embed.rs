@@ -251,6 +251,12 @@ async fn consumer_builds_runs_one_turn_and_lands_upstream_session_entries() {
         labels,
         vec![
             "turn_start",
+            // The run's leading system declaration (upstream
+            // `initialMessages = declareToolChanges(context, prompts)`).
+            "transcript_message_start",
+            "transcript_message_end",
+            "entry_appended",
+            // The starting user message.
             "transcript_message_start",
             "transcript_message_end",
             "entry_appended",
@@ -264,18 +270,21 @@ async fn consumer_builds_runs_one_turn_and_lands_upstream_session_entries() {
             "settled"
         ],
         "the consumer-visible contract of a tool-less single turn: the turn \
-         starts before the starting user message's transcript lifecycle (H4b: \
-         agent_start -> turn_start -> message_start/message_end), the user \
-         entry is appended after its transcript pair, the assistant stream \
-         ends with message_done/message_end, the assistant entry is appended \
-         before turn_end, and the low-level run closes with agent_end before \
-         the session settles (upstream `entry_appended`/`message_*`/`agent_end`)"
+         starts before the run's initial messages' transcript lifecycles (H4b: \
+         agent_start -> turn_start -> message_start/message_end); the leading \
+         system declaration then the starting user message each land an entry \
+         after their transcript pair, the assistant stream ends with \
+         message_done/message_end, the assistant entry is appended before \
+         turn_end, and the low-level run closes with agent_end before the \
+         session settles (upstream `entry_appended`/`message_*`/`agent_end`)"
     );
 
     let user_start = events
         .iter()
         .find_map(|event| match event {
-            SdkEvent::TranscriptMessageStart { message, .. } => Some(message),
+            SdkEvent::TranscriptMessageStart { message, .. } if message.role() == "user" => {
+                Some(message)
+            }
             _ => None,
         })
         .expect("the starting user message lifecycle is visible");
@@ -298,7 +307,9 @@ async fn consumer_builds_runs_one_turn_and_lands_upstream_session_entries() {
     let user_end = events
         .iter()
         .find_map(|event| match event {
-            SdkEvent::TranscriptMessageEnd { message, .. } => Some(message),
+            SdkEvent::TranscriptMessageEnd { message, .. } if message.role() == "user" => {
+                Some(message)
+            }
             _ => None,
         })
         .expect("the starting user message lifecycle is closed");
@@ -351,9 +362,15 @@ async fn consumer_builds_runs_one_turn_and_lands_upstream_session_entries() {
         !will_retry,
         "a successful one-turn run has no retry pending"
     );
-    assert_eq!(agent_end_messages.len(), 2, "{agent_end_messages:?}");
+    // Upstream `newMessages` = the leading system declaration + the starting
+    // prompt + produced messages.
+    assert_eq!(agent_end_messages.len(), 3, "{agent_end_messages:?}");
     assert!(matches!(
         agent_end_messages.first(),
+        Some(Message::System(_))
+    ));
+    assert!(matches!(
+        agent_end_messages.get(1),
         Some(Message::User(message)) if message
             .content
             .iter()

@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
 
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::transport::{ProviderRequestClient, ProviderRequestConfig};
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantImages, ImageApi, ImageModel, ImagesContent, ImagesContext, ImagesOptions,
     ImagesRequestOptions, ImagesStopReason, OutputModality, ProviderEnv, Usage,
 };
@@ -33,7 +33,7 @@ pub async fn generate_images(
     model: &ImageModel,
     context: &ImagesContext,
     options: &ImagesOptions,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> AssistantImages {
     let mut extended = ImagesRequestOptions::from(options);
     extended.signal = signal.cloned();
@@ -150,7 +150,7 @@ pub fn request_client(
 /// Classifier-request variant of [`resolve_api_key`] (same env map).
 pub fn resolve_api_key_for_classifier(
     provider: &str,
-    options: &crate::ai::types::ClassifierOptions,
+    options: &pir_ai_types::ClassifierOptions,
 ) -> Option<String> {
     resolve_api_key_with_env(provider, options.api_key.as_deref(), None)
 }
@@ -548,7 +548,7 @@ async fn generate_openrouter_images(
     model: &ImageModel,
     context: &ImagesContext,
     options: &ImagesRequestOptions,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> AssistantImages {
     let mut result = AssistantImages {
         api: model.api,
@@ -603,7 +603,7 @@ async fn generate_openrouter_images(
         Ok(())
     };
     // Utility HTTP (not an AI provider request): no transport hooks.
-    let no_hooks = crate::ai::types::ProviderStreamHooks::default();
+    let no_hooks = pir_ai_types::ProviderStreamHooks::default();
     let send = client.post_json_streaming(&url, &headers, &body, signal, &no_hooks, &mut on_chunk);
     match send.await {
         Ok((status, _headers)) => {
@@ -661,7 +661,7 @@ pub fn price_usage(usage: &mut Usage, input_rate: f64, output_rate: f64) {
     usage.cost.total_from_provider = Some(false);
 }
 
-fn options_aborted(signal: Option<&crate::ai::types::AbortSignal>) -> bool {
+fn options_aborted(signal: Option<&pir_ai_types::AbortSignal>) -> bool {
     signal.is_some_and(|signal| signal.is_aborted())
 }
 
@@ -692,7 +692,7 @@ async fn generate_openrouter_images_endpoint(
     model: &ImageModel,
     context: &ImagesContext,
     options: &ImagesRequestOptions,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> AssistantImages {
     let mut result = AssistantImages {
         api: model.api,
@@ -744,7 +744,7 @@ async fn generate_openrouter_images_endpoint(
         received.extend_from_slice(chunk);
         Ok(())
     };
-    let no_hooks = crate::ai::types::ProviderStreamHooks::default();
+    let no_hooks = pir_ai_types::ProviderStreamHooks::default();
     let send = client.post_json_streaming(&url, &headers, &body, signal, &no_hooks, &mut on_chunk);
     match send.await {
         Ok((status, _headers)) => {

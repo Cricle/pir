@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::shared::{is_thinking_part, map_stop_reason, retain_thought_signature};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::*;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::*;
 
 /// Parse a full SSE response body into assistant message events.
 /// Public for tests/ and non-streaming callers; feeds the same
@@ -38,7 +38,7 @@ pub fn parse_google_sse(body: &[u8], model: &Model) -> Result<Vec<AssistantMessa
 /// event block and emits the block end / done events. Public for tests/.
 pub struct GoogleSseParser {
     /// Body bytes received but not yet forming a complete line.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     /// `data:` field lines accumulated for the current event block.
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
@@ -55,7 +55,7 @@ pub struct GoogleSseParser {
     tool_call_counter: u64,
     /// Attached upstream `onProviderStreamEvent` observer (each parsed
     /// `GenerateContentResponse` before pir normalization; read-only).
-    provider_event_hook: Option<crate::ai::types::StreamHook>,
+    provider_event_hook: Option<pir_ai_types::StreamHook>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +78,7 @@ struct CurrentBlock {
 impl GoogleSseParser {
     pub fn new(model: &Model) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(base_message(model)),
             current: None,
@@ -91,7 +91,7 @@ impl GoogleSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider chunk before pir normalization). Public for tests/.
-    pub fn with_provider_event_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_provider_event_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.provider_event_hook = hook;
         self
     }
@@ -319,7 +319,7 @@ impl GoogleSseParser {
                 _ => format!(
                     "{}_{}_{}",
                     name,
-                    crate::ai::util::now_ms(),
+                    pir_ai_types::util::now_ms(),
                     self.tool_call_counter
                 ),
             };

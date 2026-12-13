@@ -138,7 +138,7 @@ pub struct ProviderRetrySettings {
 }
 
 /// The transport-level knobs `settings.retry.provider.*` resolves to, ready to
-/// install on a request's [`crate::ai::types::StreamOptions`] (upstream
+/// install on a request's [`pir_ai_types::StreamOptions`] (upstream
 /// `ProviderRetrySettings` as `sdk.ts:341-352` maps it onto every request).
 ///
 /// `max_retries` mirrors the upstream `maxRetries ?? 0` resolution
@@ -193,7 +193,7 @@ impl ProviderRetryOverrides {
     /// `options.maxRetries ?? providerRetrySettings.maxRetries`): the
     /// caller-supplied option always wins, including the SDK embedder's
     /// `set_retry` / `retry()`.
-    pub fn apply_to(self, options: &mut crate::ai::types::StreamOptions) {
+    pub fn apply_to(self, options: &mut pir_ai_types::StreamOptions) {
         if options.max_retries.is_none() {
             options.max_retries = self.max_retries;
         }
@@ -560,36 +560,11 @@ pub struct MemorySettings {
     pub allow_external_commands: Option<bool>,
 }
 
-/// QuickJS resource limits of the extension runtime (pir-only
-/// `extensionLimits`). Every field is optional; unset fields keep the engine
-/// defaults (16 MiB stack, 30 s call timeout, 30 min hook timeout, no heap
-/// cap). Read from the GLOBAL settings scope only — project settings must not
-/// be able to loosen the host's engine limits (see the schema description).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ExtensionLimitsSettings {
-    /// QuickJS heap cap in MiB; `0` = no cap.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_mb: Option<u64>,
-    /// JS stack in MiB; `0` keeps the default, values above 16 are clamped to
-    /// 16 (rquickjs treats larger stacks as "no stack check").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack_mb: Option<u64>,
-    /// GC threshold in MiB; `0` = no threshold.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gc_threshold_mb: Option<u64>,
-    /// Per-call dispatch/tool timeout in milliseconds; `0` keeps the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub call_timeout_ms: Option<u64>,
-    /// Reserved-prefix hook timeout in milliseconds; `0` keeps the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hook_timeout_ms: Option<u64>,
-    /// Budget for the `before_agent_start` lifecycle dispatch in milliseconds;
-    /// `0` keeps the default (10 s). When it elapses the host stops waiting,
-    /// the run proceeds, and the late handler's completion is discarded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before_agent_start_timeout_ms: Option<u64>,
-}
+// `ExtensionLimitsSettings` (pir-only `extensionLimits`) is owned by the
+// standalone runtime crate: the engine resolves its own resource limits, and
+// the settings schema must not drift from the shape it reads. Re-exported here
+// so `crate::config::settings::ExtensionLimitsSettings` keeps resolving.
+pub use pir_js_runtime::limits_settings::ExtensionLimitsSettings;
 
 /// Per-tool execution settings (pir-only `tools` object; upstream has no such
 /// key and ignores it — the top-level schema allows additional properties).

@@ -549,11 +549,17 @@ async fn startup_append_runs_off_thread_and_keeps_message_order() {
     let terminal = prompt_task.await.expect("prompt task").expect("prompt");
     assert_eq!(terminal.stop_reason, StopReason::Stop);
 
-    // The projection built after the append fed the first request, with the
-    // starting message first.
+    // The projection built after the append fed the first request. The
+    // leading system declaration precedes the starting user message
+    // (upstream `_prepareRun` unshifts it ahead of the prompts).
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1, "one provider request");
-    match requests[0].messages.first() {
+    let request_messages: Vec<&Message> = requests[0]
+        .messages
+        .iter()
+        .filter(|message| !matches!(message, Message::System(_)))
+        .collect();
+    match request_messages.first().copied() {
         Some(Message::User(user)) => assert!(
             matches!(
                 user.content.first(),
@@ -565,19 +571,19 @@ async fn startup_append_runs_off_thread_and_keeps_message_order() {
         other => panic!("the starting user message is the first request message: {other:?}"),
     }
 
-    // Storage order is unchanged: the starting user message, then the
-    // produced assistant message.
+    // Storage order: the leading system declaration, the starting user
+    // message, then the produced assistant message.
     let reopened = SessionManager::open(&path).expect("reopen session");
     let messages = reopened.build_context_entries().expect("context entries");
     let roles: Vec<&str> = messages.iter().map(Message::role).collect();
     assert_eq!(
         roles,
-        vec!["user", "assistant"],
+        vec!["system", "user", "assistant"],
         "the startup append still precedes the run's produced messages"
     );
-    assert_eq!(text_of_message(&messages[0]).as_deref(), Some("hi"));
+    assert_eq!(text_of_message(&messages[1]).as_deref(), Some("hi"));
     assert_eq!(
-        text_of_message(&messages[1]).as_deref(),
+        text_of_message(&messages[2]).as_deref(),
         Some("Hello!"),
         "the run's assistant message follows the starting one"
     );
@@ -1297,7 +1303,9 @@ async fn rpc_prompt_streams_events_and_reports_state() {
         .wait_for(|value| value["command"] == "get_state")
         .await;
     assert_eq!(state["success"], serde_json::json!(true));
-    assert_eq!(state["data"]["messageCount"], serde_json::json!(2));
+    // The transcript holds the leading system declaration, the user prompt and
+    // the assistant reply (upstream `_prepareRun` records the declaration).
+    assert_eq!(state["data"]["messageCount"], serde_json::json!(3));
     assert_eq!(
         state["data"]["model"]["id"],
         serde_json::json!("fake-model")
@@ -1425,8 +1433,10 @@ async fn multi_turn_run_persists_intermediate_assistant_messages() {
         .expect("prompt");
 
     // Reopen the session and verify the transcript stored the complete
-    // 2-turn sequence: user -> declaration (declareToolChanges) ->
-    // assistant(toolCall) -> toolResult -> assistant.
+    // 2-turn sequence: leading declaration -> user -> assistant(toolCall) ->
+    // toolResult -> assistant. The declaration carries the tool loadout too
+    // (upstream merges `declareToolChanges` into the pending system message),
+    // so there is exactly one leading system row.
     let reopened = SessionManager::open(&path).expect("reopen session");
     let entries = reopened.build_context_entries().expect("context entries");
     let shapes: Vec<&str> = entries
@@ -1451,8 +1461,8 @@ async fn multi_turn_run_persists_intermediate_assistant_messages() {
     assert_eq!(
         shapes,
         vec![
-            "user",
             "system",
+            "user",
             "assistant(toolCall)",
             "toolResult",
             "assistant"
@@ -2199,20 +2209,22 @@ async fn rpc_prompt_steer_and_follow_up_report_dispositions() {
     // the idle steer.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    // steer while idle is "handled" (delivered immediately at the next poll);
-    // while a run streams it reports "queued" (pinned upstream contract).
+    // steer reports "queued" on EVERY path, idle included (PIR-BIN-136):
+    // upstream `_queueUserInput` returns "queued" whenever it reaches the
+    // queue, and the idle steer is delivered at the next poll from that same
+    // queue (agent-session.ts:2411).
     client.send(serde_json::json!({ "type": "steer", "text": "redirect" }));
     let steered = client.wait_for(|value| value["command"] == "steer").await;
     assert_eq!(steered["success"], serde_json::json!(true), "{steered}");
-    assert_eq!(steered["data"]["disposition"], "handled", "{steered}");
+    assert_eq!(steered["data"]["disposition"], "queued", "{steered}");
 
-    // follow_up is a passthrough command with the same shape.
+    // follow_up is a passthrough command with the same shape and vocabulary.
     client.send(serde_json::json!({ "type": "follow_up", "text": "afterwards" }));
     let followed = client
         .wait_for(|value| value["command"] == "follow_up")
         .await;
     assert_eq!(followed["success"], serde_json::json!(true), "{followed}");
-    assert_eq!(followed["data"]["disposition"], "handled", "{followed}");
+    assert_eq!(followed["data"]["disposition"], "queued", "{followed}");
 
     // The queued follow-up reaches the session's pending queue.
     let state = {
@@ -3007,26 +3019,30 @@ async fn ephemeral_history_reads_observe_the_same_transcript() {
         .await
         .expect("prompt");
 
-    // Every read path agrees on the replaced snapshot.
-    assert_eq!(agent.message_count().await, 4);
+    // Every read path agrees on the replaced snapshot. A store-less run opens
+    // with its leading system declaration (upstream `_prepareRun` builds it as
+    // part of the prompt), which the in-memory transcript keeps.
+    assert_eq!(agent.message_count().await, 5);
     let transcript = agent.transcript().await;
-    assert_eq!(transcript.len(), 4);
-    assert!(matches!(transcript[0], Message::User(_)));
-    assert!(matches!(transcript[1], Message::Assistant(_)));
-    assert_eq!(text_of_message(&transcript[0]).as_deref(), Some("hi"));
-    assert_eq!(text_of_message(&transcript[3]).as_deref(), Some("reply"));
+    assert_eq!(transcript.len(), 5);
+    assert!(matches!(transcript[0], Message::System(_)));
+    assert!(matches!(transcript[1], Message::User(_)));
+    assert!(matches!(transcript[2], Message::Assistant(_)));
+    assert_eq!(text_of_message(&transcript[1]).as_deref(), Some("hi"));
+    assert_eq!(text_of_message(&transcript[4]).as_deref(), Some("reply"));
     let ephemeral = agent.ephemeral_transcript().await;
     assert_eq!(ephemeral.len(), transcript.len());
     let json = agent.transcript_json().await;
-    assert_eq!(json.len(), 4);
-    assert_eq!(json[0]["role"], serde_json::json!("user"));
-    assert_eq!(json[1]["role"], serde_json::json!("assistant"));
+    assert_eq!(json.len(), 5);
+    assert_eq!(json[0]["role"], serde_json::json!("system"));
+    assert_eq!(json[1]["role"], serde_json::json!("user"));
+    assert_eq!(json[2]["role"], serde_json::json!("assistant"));
 
     // The stats path reads the snapshot without mutating it.
     let stats = agent.session_stats().await;
     assert_eq!(stats.user_messages, 2);
     assert_eq!(stats.assistant_messages, 2);
-    assert_eq!(agent.message_count().await, 4);
+    assert_eq!(agent.message_count().await, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -3119,12 +3135,24 @@ async fn user_message_events_carry_the_message_json() {
             )
         })
         .collect();
-    // The user-message phase emits message_start / message_end /
+    // The FIRST message phase of a run is the leading system declaration
+    // (upstream `_prepareRun` unshifts it ahead of the prompts), then the
+    // user message. The user-message phase emits message_start / message_end /
     // entry_appended: the extension `message_end` dispatch happens before the
     // session persists the message (upstream `_handleAgentEvent`), so the
     // stored entry follows it. The assistant turn appends its own
     // entry_appended afterwards, which is outside this contract.
-    let message_events: Vec<_> = message_events.into_iter().take(3).collect();
+    let message_events: Vec<_> = message_events
+        .into_iter()
+        .filter(|(name, payload)| {
+            let message = match name.as_str() {
+                "entry_appended" => &payload["entry"]["message"],
+                _ => &payload["message"],
+            };
+            message["role"] != serde_json::json!("system")
+        })
+        .take(3)
+        .collect();
     let kinds: Vec<&str> = message_events
         .iter()
         .map(|(name, _)| name.as_str())
@@ -4994,15 +5022,20 @@ async fn starting_user_message_end_replacement_enters_the_request_and_storage() 
         .await
         .expect("probe");
     let order: Vec<String> = serde_json::from_value(probe["order"].clone()).expect("order");
+    // The run opens with the leading system declaration (upstream
+    // `_prepareRun` unshifts it ahead of the prompts), then the starting user
+    // message.
     assert_eq!(
-        order.iter().take(4).cloned().collect::<Vec<_>>(),
+        order.iter().take(6).cloned().collect::<Vec<_>>(),
         vec![
             "agent_start".to_owned(),
             "turn_start".to_owned(),
+            "message_start:system".to_owned(),
+            "message_end:system".to_owned(),
             "message_start:user".to_owned(),
             "message_end:user".to_owned(),
         ],
-        "agent_start → turn_start → message_start → message_end: {order:?}"
+        "agent_start → turn_start → system pair → user pair: {order:?}"
     );
     let appended: Vec<String> =
         serde_json::from_value(probe["appended"].clone()).expect("appended");
@@ -5023,33 +5056,40 @@ async fn starting_user_message_end_replacement_enters_the_request_and_storage() 
     );
 
     // The host face keeps the upstream pair: `message_start` announces the
-    // original, `message_end` carries the finalized (replaced) message.
+    // original, `message_end` carries the finalized (replaced) message. The
+    // leading system declaration has its own pair first, so locate the USER
+    // pair by role instead of by absolute index.
     let entries = log.lock().unwrap();
     let types = entries
         .iter()
         .map(|(kind, _)| kind.as_str())
         .collect::<Vec<_>>();
+    assert_eq!(&types[..2], ["agent_start", "turn_start"], "{types:?}");
+    let user_pairs: Vec<&(String, serde_json::Value)> = entries
+        .iter()
+        .filter(|(kind, payload)| {
+            matches!(kind.as_str(), "message_start" | "message_end")
+                && payload["message"]["role"] == serde_json::json!("user")
+        })
+        .collect();
+    assert_eq!(user_pairs.len(), 2, "{types:?}");
     assert_eq!(
-        &types[..4],
-        ["agent_start", "turn_start", "message_start", "message_end"],
-        "{types:?}"
-    );
-    assert_eq!(
-        entries[2].1["message"]["content"][0]["text"],
+        user_pairs[0].1["message"]["content"][0]["text"],
         serde_json::json!("original")
     );
     assert_eq!(
-        entries[3].1["message"]["content"][0]["text"],
+        user_pairs[1].1["message"]["content"][0]["text"],
         serde_json::json!("replaced")
     );
 
-    // The durable transcript stores the replacement, not the original.
+    // The durable transcript stores the declaration and the replacement, not
+    // the original prompt.
     let reopened = SessionManager::open(&path).expect("reopen session");
     let messages = reopened.build_context_entries().expect("context entries");
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    assert_eq!(messages[0].role(), "user");
-    assert_eq!(text_of_message(&messages[0]).as_deref(), Some("replaced"));
-    assert_eq!(text_of_message(&messages[1]).as_deref(), Some("ok"));
+    let roles: Vec<&str> = messages.iter().map(Message::role).collect();
+    assert_eq!(roles, vec!["system", "user", "assistant"], "{messages:?}");
+    assert_eq!(text_of_message(&messages[1]).as_deref(), Some("replaced"));
+    assert_eq!(text_of_message(&messages[2]).as_deref(), Some("ok"));
     let raw = std::fs::read_to_string(&path).expect("read session file");
     assert!(
         !raw.contains("\"original\""),
@@ -9070,7 +9110,8 @@ async fn fork_entry_swaps_in_a_new_parent_linked_session_file() {
 
     // The source's rows before the fork: header + the 2 startup-state rows
     // (PIR-BIN-091: a new session records pi's `model_change` +
-    // `thinking_level_change` before the first message) + u1 a1 u2 a2 u3 a3.
+    // `thinking_level_change` before the first message) + the leading system
+    // declaration + u1 a1 u2 a2 u3 a3.
     let source_before = SessionManager::open(&source_path).expect("reopen source");
     let source_rows: Vec<(String, Option<String>)> = source_before
         .entries()
@@ -9082,12 +9123,17 @@ async fn fork_entry_swaps_in_a_new_parent_linked_session_file() {
             )
         })
         .collect();
-    assert_eq!(source_rows.len(), 8, "startup rows + u1 a1 u2 a2 u3 a3");
+    assert_eq!(
+        source_rows.len(),
+        9,
+        "startup rows + declaration + 3 turn pairs"
+    );
     let model_change_id = source_rows[0].0.clone();
     let thinking_id = source_rows[1].0.clone();
-    let u1_id = source_rows[2].0.clone();
-    let a1_id = source_rows[3].0.clone();
-    let u2_id = source_rows[4].0.clone();
+    let declaration_id = source_rows[2].0.clone();
+    let u1_id = source_rows[3].0.clone();
+    let a1_id = source_rows[4].0.clone();
+    let u2_id = source_rows[5].0.clone();
     let source_bytes = std::fs::read(&source_path).expect("read source");
 
     let old_state = agent.state();
@@ -9139,7 +9185,8 @@ async fn fork_entry_swaps_in_a_new_parent_linked_session_file() {
         "parentSession points at the source file"
     );
 
-    // (d) the rows are the root→target path (u1, a1) with their source ids.
+    // (d) the rows are the root→target path (declaration, u1, a1) with their
+    // source ids.
     let branch_rows: Vec<(String, Option<String>)> = branch
         .entries()
         .iter()
@@ -9155,10 +9202,11 @@ async fn fork_entry_swaps_in_a_new_parent_linked_session_file() {
         vec![
             (model_change_id.clone(), None),
             (thinking_id.clone(), Some(model_change_id.clone())),
-            (u1_id.clone(), Some(thinking_id.clone())),
+            (declaration_id.clone(), Some(thinking_id.clone())),
+            (u1_id.clone(), Some(declaration_id.clone())),
             (a1_id.clone(), Some(u1_id.clone())),
         ],
-        "the branched file holds exactly the source prefix (startup rows + u1 a1)"
+        "the branched file holds exactly the source prefix          (startup rows + declaration + u1 a1)"
     );
 
     // The source is never appended to again: a prompt in the fork lands in

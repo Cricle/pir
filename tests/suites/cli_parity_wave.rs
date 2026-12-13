@@ -1028,6 +1028,7 @@ fn prompt_of(argv: &[&str]) -> (Option<String>, Vec<String>) {
         Command::Install { .. } => "install".to_string(),
         Command::Grep { .. } => "grep".to_string(),
         Command::Print { .. } => "print".to_string(),
+        Command::Task { .. } => "task".to_string(),
         Command::Interactive => "interactive".to_string(),
         Command::Rpc => "rpc".to_string(),
         other => format!("{other:?}"),
@@ -1129,6 +1130,66 @@ fn mode_json_alone_selects_the_print_surface() {
         let (command, messages) = prompt_of(&argv);
         assert_eq!(command, None, "`{argv:?}` must not resolve a subcommand");
         assert!(!messages.is_empty(), "`{argv:?}` must carry the prompt");
+    }
+}
+
+/// PIR-BIN-125: a leading subcommand keeps `--mode` for itself.
+///
+/// `pir task "do it" --mode text` sends the task host its own `--mode` (an
+/// output-format choice), exactly as upstream resolves `args[0]` before
+/// `parseArgs`. The regression: the print-surface gate read `--mode text` as a
+/// print selector and re-parsed argv with the subcommand name as a PROMPT, so
+/// the durable task never started and the model was asked to do the word
+/// "task".
+#[test]
+fn a_leading_subcommand_owns_its_own_mode_flag() {
+    for argv in [
+        vec!["task", "do it", "--mode", "text"],
+        vec!["task", "do it", "--mode", "json"],
+        vec!["task", "--mode=json", "do it"],
+        vec!["version", "--mode", "json"],
+        vec!["config", "--mode", "json"],
+        vec!["list", "--mode", "text"],
+    ] {
+        let cli = parse_pir(&argv).expect("argv should parse");
+        assert!(
+            cli.command.is_some(),
+            "`pir {argv:?}` must keep its subcommand, got plan {:?}",
+            cli.entry_plan(true, true)
+        );
+        assert!(
+            cli.messages.is_empty(),
+            "`pir {argv:?}` must not turn the subcommand name into a prompt: {:?}",
+            cli.messages
+        );
+        assert!(
+            cli.print.is_empty(),
+            "`pir {argv:?}` must not select the print flag: {:?}",
+            cli.print
+        );
+    }
+
+    // The discriminator is the FIRST TOKEN, like the documented
+    // `pir print <prompt>` spelling: flags first leaves the subcommand word a
+    // prompt, which is what upstream does too (`handleConfigCommand` tests
+    // `args[0]`, so `pi --mode json config` never reaches it).
+    for (argv, expected) in [
+        (
+            vec!["--mode", "json", "task", "do it"],
+            vec!["task", "do it"],
+        ),
+        (vec!["--mode", "json", "config"], vec!["config"]),
+        (vec!["--print", "task", "do it"], vec!["task", "do it"]),
+    ] {
+        let (command, messages) = prompt_of(&argv);
+        assert_eq!(
+            command, None,
+            "`pir {argv:?}` must stay a model prompt, not a subcommand"
+        );
+        assert_eq!(
+            messages, expected,
+            "`pir {argv:?}` must carry the subcommand word as a prompt"
+        );
     }
 }
 
@@ -1658,6 +1719,151 @@ fn binary_bare_management_commands_still_dispatch() {
     assert!(
         mock.requests().is_empty(),
         "management commands must not call the model"
+    );
+}
+
+/// PIR-BIN-125 end-to-end: `pir task "<objective>" --mode text` runs the
+/// DURABLE TASK host, not a print run whose prompt happens to start with the
+/// word "task".
+///
+/// Measured before the fix: rc 0, TWO requests, and the first user message was
+/// literally `task` — the durable task never started, so the objective was
+/// never executed and the only thing the model saw was the subcommand name.
+/// After: one request carrying the objective, and the task's own settle report
+/// on stdout. The settle line is the task host's signature (a print run cannot
+/// emit it), so the assertion cannot be satisfied by a model reply.
+#[test]
+fn binary_task_command_keeps_its_mode_flag_and_runs_the_task_host() {
+    let mock = PrintMock::start();
+    let sandbox = PrintSandbox::new("task-mode", &mock);
+    let before = mock.requests().len();
+    let output = sandbox.run(&[
+        "task",
+        "do it",
+        "--mode",
+        "text",
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--provider",
+        "mock",
+        "--model",
+        "mock-model",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "`pir task \"do it\" --mode text` must succeed; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(" settled: status="),
+        "the task host must report its settle line (a print run cannot emit one), got:\n{stdout}"
+    );
+    let requests = mock.wait_for_requests(before + 1);
+    assert_eq!(
+        requests.len(),
+        before + 1,
+        "the task must issue exactly one model request, got {}",
+        requests.len() - before
+    );
+    let request = requests.last().expect("the recorded request");
+    let users: Vec<String> = request["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .map(|message| message["content"].to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        users.iter().any(|text| text.contains("do it")),
+        "the request must carry the real objective, got: {users:?}"
+    );
+    assert!(
+        !users
+            .iter()
+            .any(|text| text == "\"task\"" || text == "task"),
+        "the subcommand word must never reach the model as the prompt, got: {users:?}"
+    );
+}
+
+/// PIR-BIN-127: `--task-id` for a task that never existed must say so.
+///
+/// A store-wide `.task-session-path` pointer is what a resume falls back to
+/// when the requested id has no per-task pointer. That pointer names whichever
+/// task wrote it last, so resuming a nonexistent id read the OTHER task's
+/// transcript and refused with "belongs to task N, not task M; refusing to
+/// resume the wrong transcript" — which blames the caller for resuming a
+/// transcript they never named and offers no way out. The real fact is that the
+/// requested task does not exist, and that is what the message must say.
+///
+/// The refusal itself is correct and must not change: silently appending a new
+/// task's phases to another task's transcript is far worse than an error.
+#[test]
+fn binary_resuming_an_unknown_task_id_explains_it_does_not_exist() {
+    let mock = PrintMock::start();
+    let sandbox = PrintSandbox::new("task-unknown-id", &mock);
+    let flags = [
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--provider",
+        "mock",
+        "--model",
+        "mock-model",
+    ];
+    let mut first = vec!["task", "first objective"];
+    first.extend(flags);
+    let first_output = sandbox.run(&first);
+    assert!(
+        first_output.status.success(),
+        "the first task must settle; stderr:\n{}",
+        String::from_utf8_lossy(&first_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&first_output.stdout);
+    let real_id = stdout
+        .split_whitespace()
+        .skip_while(|word| *word != "task")
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        !real_id.is_empty(),
+        "the settle line must name the task id, got:\n{stdout}"
+    );
+
+    // An id that was never allocated. It is far above any the sandbox's fresh
+    // store will have handed out.
+    let mut resume = vec!["task", "--task-id", "999999"];
+    resume.extend(flags);
+    let output = sandbox.run(&resume);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "resuming an unknown task must fail, not silently continue: {stderr}"
+    );
+    assert!(
+        stderr.contains("999999"),
+        "the error must name the id the caller asked for: {stderr}"
+    );
+    assert!(
+        stderr.contains("does not exist") || stderr.contains("no transcript"),
+        "an unknown id must be reported as missing, not as the caller's mistake: {stderr}"
+    );
+    assert!(
+        stderr.contains("records task"),
+        "the error must say which task the fallback transcript belongs to: {stderr}"
+    );
+    assert!(
+        stderr.contains("store-wide"),
+        "the error must explain WHY the fallback pointer was consulted: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("--task-id {real_id}")),
+        "the error must name the id that does exist ({real_id}) as the way forward: {stderr}"
     );
 }
 

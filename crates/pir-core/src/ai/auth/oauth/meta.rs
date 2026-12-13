@@ -15,8 +15,8 @@ use super::super::device_code::{poll_device_code_flow, DevicePoll};
 use super::super::http::post_form;
 use super::super::interaction::{AuthEvent, AuthInteraction};
 use super::{now_ms, LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 /// Muse Code CLI client id.
 pub const CLIENT_ID: &str = "1031625952748946";

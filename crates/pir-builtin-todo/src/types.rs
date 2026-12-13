@@ -47,6 +47,18 @@ impl TaskStatus {
             _ => None,
         }
     }
+
+    /// The display glyph: `○` pending, `◐` in progress, `✓` completed, `×`
+    /// deleted. One definition for the `/todos` transcript rendering and the
+    /// interactive overlay.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "○",
+            TaskStatus::InProgress => "◐",
+            TaskStatus::Completed => "✓",
+            TaskStatus::Deleted => "×",
+        }
+    }
 }
 
 impl std::fmt::Display for TaskStatus {

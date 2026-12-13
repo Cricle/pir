@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::agent::read_ledger::ReadLedger;
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 use crate::coding_agent::truncate::{
     format_size, tool_output_limits, TruncatedBy, TruncationResult,
 };
@@ -299,9 +299,9 @@ impl AgentTool for ReadTool {
     }
     /// Upstream `read.ts:101`: the read tool prefers strict JSON-schema
     /// constrained sampling.
-    fn constrained_sampling(&self) -> Option<crate::ai::types::ConstrainedSamplingConfig> {
-        Some(crate::ai::types::ConstrainedSamplingConfig::JsonSchema {
-            strict: crate::ai::types::StrictPreference::Prefer,
+    fn constrained_sampling(&self) -> Option<pir_ai_types::ConstrainedSamplingConfig> {
+        Some(pir_ai_types::ConstrainedSamplingConfig::JsonSchema {
+            strict: pir_ai_types::StrictPreference::Prefer,
         })
     }
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
@@ -960,7 +960,7 @@ fn remote_read_error(
 /// not define fall back to the upstream defaults. Only the crate-backed image
 /// branch consumes this, so it is gated with it.
 #[cfg(feature = "image-tools")]
-fn image_resize_limits(model: Option<&crate::ai::types::Model>) -> (u32, u32, usize, u8) {
+fn image_resize_limits(model: Option<&pir_ai_types::Model>) -> (u32, u32, usize, u8) {
     let input_limits = model.and_then(|model| {
         model
             .compat
@@ -1035,7 +1035,7 @@ async fn read_image(
                 note.push('\n');
                 note.push_str(hint);
             }
-            Some(crate::ai::types::ImageContent {
+            Some(pir_ai_types::ImageContent {
                 data: processed.data_base64.clone(),
                 mime_type: processed.mime_type.clone(),
             })

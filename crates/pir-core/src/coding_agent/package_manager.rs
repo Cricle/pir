@@ -2423,10 +2423,10 @@ const MODEL_CATALOG_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::
 /// [`AiError`] variant prefixes are stripped so the aggregate reads
 /// `provider: Model catalog request failed for …` exactly like upstream
 /// `error.message` (package-manager-cli.ts:625-627).
-fn strict_refresh_error_text(error: &crate::ai::error::AiError) -> String {
+fn strict_refresh_error_text(error: &pir_ai_types::error::AiError) -> String {
     match error {
-        crate::ai::error::AiError::NonRetryable(message)
-        | crate::ai::error::AiError::Http(message) => message.clone(),
+        pir_ai_types::error::AiError::NonRetryable(message)
+        | pir_ai_types::error::AiError::Http(message) => message.clone(),
         _ => error.to_string(),
     }
 }

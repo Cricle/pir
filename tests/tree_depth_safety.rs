@@ -673,6 +673,7 @@ async fn extension_session_handle_snapshot_covers_a_deep_session() {
     let deep_path = write_linear_session(temp.path(), DEEP_ENTRIES);
     let shallow_path = write_branched_session(temp.path());
 
+    pir::extensions::host_seams::register();
     let rt = pir::extensions::ExtensionRuntime::new(script_config_at(temp.path()))
         .await
         .expect("runtime construction");

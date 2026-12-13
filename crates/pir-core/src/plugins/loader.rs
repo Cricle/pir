@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 use super::builtin::BuiltinCatalog;
 use super::source::{builtin_name, is_builtin_path, BUILTIN_PATH_PREFIX};
+use pir_plugin_api::builtin_names;
 
 /// Native-first precedence pairs: `(builtin name, JS package path component)`.
 /// When the native builtin is on the effective plan the matching JS package
@@ -56,19 +57,19 @@ use super::source::{builtin_name, is_builtin_path, BUILTIN_PATH_PREFIX};
 /// implementation for a scripted one. `PIR_PREFER_NATIVE=0` (also
 /// `false`/`off`) restores upstream's first-wins behavior for them.
 pub const NATIVE_PRECEDENCE: &[(&str, &str)] = &[
-    ("tool-repair", "pi-tool-repair"),
-    ("phone", "@malinamnam/pi-phone"),
-    ("subagent", "pi-subagents"),
-    ("mcp", "pi-mcp"),
-    ("codemode", "pi-codemode"),
-    ("tool-search", "pi-tool-search"),
-    ("todo", "rpiv-todo"),
+    (builtin_names::TOOL_REPAIR, "pi-tool-repair"),
+    (builtin_names::PHONE, "@malinamnam/pi-phone"),
+    (builtin_names::SUBAGENT, "pi-subagents"),
+    (builtin_names::MCP, "pi-mcp"),
+    (builtin_names::CODEMODE, "pi-codemode"),
+    (builtin_names::TOOL_SEARCH, "pi-tool-search"),
+    (builtin_names::TODO, "rpiv-todo"),
     // The native plan mode replaces the third-party `pi-plan` extension
     // (`/plan`, `Ctrl+Alt+P`, a plan of record). Both on one path plan would
     // offer two plan tools and two plan files, so the native face wins.
-    ("plan", "pi-plan"),
-    ("plan", "@zx06/pi-plan"),
-    ("context-mode", "context-mode"),
+    (builtin_names::PLAN, "pi-plan"),
+    (builtin_names::PLAN, "@zx06/pi-plan"),
+    (builtin_names::CONTEXT_MODE, "context-mode"),
 ];
 
 /// Whether the native-first set (beyond the always-on determinism rules) is
@@ -129,7 +130,7 @@ fn apply_native_precedence(paths: &mut Vec<PathBuf>) {
             .iter()
             .any(|path| builtin_name(&path.to_string_lossy()) == Some(*builtin));
         if builtin_on_plan {
-            if *builtin == "phone" {
+            if *builtin == builtin_names::PHONE {
                 // The phone package resolves through `package.json` names and
                 // the `npm:` install shape, not just path components (see
                 // `default_disabled_package_name`). Keep that resolution.
@@ -448,8 +449,21 @@ pub fn disabled_from_flags(no_mcp: bool) -> Vec<String> {
     }
 }
 
-/// Synthetic `builtin:<name>` paths for every registered factory builtin
-/// (default-enabled, like upstream builtin resources) in `catalog`.
+/// Synthetic `builtin:<name>` paths for every default-enabled builtin, in
+/// [`KNOWN_BUILTINS`] order.
+///
+/// The metadata comes from the catalog table, so a factory row can never put
+/// a builtin on the default plan that the catalog marks off.
+pub fn default_builtin_paths() -> Vec<PathBuf> {
+    pir_builtins::KNOWN_BUILTINS
+        .iter()
+        .filter(|row| row.default_enabled)
+        .filter(|row| super::builtin::builtin_extension_def(row.name).is_some())
+        .map(|row| PathBuf::from(format!("{BUILTIN_PATH_PREFIX}{}", row.name)))
+        .collect()
+}
+
+/// [`default_builtin_paths`] against an explicit catalog (test seam).
 pub fn default_builtin_paths_for(catalog: &BuiltinCatalog) -> Vec<PathBuf> {
     catalog
         .entries
@@ -502,17 +516,9 @@ pub fn extension_plan_mode(no_extensions: bool, only_builtin: bool) -> Extension
 /// `-e builtin:<name>` (including a default-off builtin such as `phone`)
 /// still loads its Rust factory; an explicit on-disk `-e <file>` does not.
 pub fn only_builtin_paths(cli_paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    only_builtin_paths_with_catalog(cli_paths, &super::builtin::active_builtin_catalog())
-}
-
-/// [`only_builtin_paths`] against an explicit builtin catalog.
-pub fn only_builtin_paths_with_catalog(
-    cli_paths: &[PathBuf],
-    catalog: &BuiltinCatalog,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let (mut ordered, ignored) = filter_builtin_paths(cli_paths);
     let mut seen: BTreeSet<String> = ordered.iter().map(|path| canonical_key(path)).collect();
-    for path in default_builtin_paths_for(catalog) {
+    for path in default_builtin_paths() {
         if seen.insert(canonical_key(&path)) {
             ordered.push(path);
         }
@@ -557,21 +563,6 @@ pub fn order_extension_paths(
     default_paths: &[PathBuf],
     no_extensions: bool,
 ) -> Vec<PathBuf> {
-    order_extension_paths_with_catalog(
-        cli_paths,
-        default_paths,
-        no_extensions,
-        &super::builtin::active_builtin_catalog(),
-    )
-}
-
-/// [`order_extension_paths`] against an explicit builtin catalog.
-pub fn order_extension_paths_with_catalog(
-    cli_paths: &[PathBuf],
-    default_paths: &[PathBuf],
-    no_extensions: bool,
-    catalog: &BuiltinCatalog,
-) -> Vec<PathBuf> {
     let mut ordered: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let push = |path: PathBuf, seen: &mut BTreeSet<String>, ordered: &mut Vec<PathBuf>| {
@@ -594,7 +585,7 @@ pub fn order_extension_paths_with_catalog(
     }
     // Builtins last: a file extension wins every first-wins conflict
     // (upstream package-manager.ts:986-1001).
-    for path in default_builtin_paths_for(catalog) {
+    for path in default_builtin_paths() {
         push(path, &mut seen, &mut ordered);
     }
     ordered
@@ -628,25 +619,12 @@ pub fn unknown_builtin_errors(
     builtin_names: &[String],
     diagnostics: &mut Vec<super::registry::PluginDiagnostic>,
 ) {
-    unknown_builtin_errors_with_catalog(
-        builtin_names,
-        diagnostics,
-        &super::builtin::active_builtin_catalog(),
-    );
-}
-
-/// [`unknown_builtin_errors`] against an explicit builtin catalog.
-pub fn unknown_builtin_errors_with_catalog(
-    builtin_names: &[String],
-    diagnostics: &mut Vec<super::registry::PluginDiagnostic>,
-    catalog: &BuiltinCatalog,
-) {
     for name in builtin_names {
-        if !catalog.contains(name) {
+        if super::builtin::builtin_extension_def(name).is_none() {
             diagnostics.push(super::registry::PluginDiagnostic {
                 kind: super::registry::DiagnosticKind::Error,
                 path: format!("{BUILTIN_PATH_PREFIX}{name}"),
-                message: super::builtin::missing_builtin_message_in(name, catalog),
+                message: super::builtin::missing_builtin_message(name),
             });
         }
     }

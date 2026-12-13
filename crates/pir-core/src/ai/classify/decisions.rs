@@ -136,7 +136,7 @@ pub(super) async fn classify_openai_decisions(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> ClassifierResult {
     let mut result = empty_result(model);
     let Some(api_key) = crate::ai::images::resolve_api_key_for_classifier(&model.provider, options)

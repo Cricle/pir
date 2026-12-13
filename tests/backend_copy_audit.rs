@@ -1501,6 +1501,29 @@ fn text_line_buffer_advances_a_cursor_instead_of_copying_per_line() {
     );
 }
 
+/// One unterminated line spanning many chunks must be searched once per byte,
+/// not once per accumulated prefix. A 16 MiB line in 64 KiB chunks used to
+/// cost ~2 GiB of byte comparisons (no line cap in this reader).
+#[test]
+fn text_line_buffer_scans_an_unterminated_line_linearly() {
+    use pir::env_client::remote_env::TextLineBuffer;
+
+    let chunk = "x".repeat(64 * 1024);
+    let mut buffer = TextLineBuffer::new();
+    for _ in 0..256 {
+        buffer.push_str(&chunk);
+        assert!(buffer.next_line().is_none(), "no newline yet");
+        buffer.mark_scanned();
+    }
+    assert_eq!(
+        buffer.scanned_bytes(),
+        16 * 1024 * 1024,
+        "16 MiB line searched once; pre-fix this was ~2 GiB"
+    );
+    let rest = buffer.take_rest().expect("the unterminated tail");
+    assert_eq!(rest.len(), 16 * 1024 * 1024);
+}
+
 /// `StreamParser` consumes frames with a cursor: 5000 small frames move at
 /// most one live buffer's worth of bytes through compaction, not the
 /// remaining-buffer copy per frame that made a burst of small frames

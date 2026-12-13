@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::reasoning::{append_openai_reasoning_detail, is_openai_reasoning_detail};
+use super::reasoning::{append_openai_reasoning_detail, parse_openai_reasoning_detail};
 use crate::ai::api::partial_mirror::{apply_json_changes, JsonChange, StreamingJsonMirror};
 use crate::ai::api::tool_args::FinalToolArguments;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::*;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::*;
 
 /// Maximum bytes retained for one not-yet-terminated SSE line (1 MiB, matching
 /// the MCP protocol-frame cap); the shared `sse_feed_lines` framing enforces it
@@ -43,7 +43,7 @@ pub fn parse_openai_sse(body: &[u8], model: &Model) -> Result<Vec<AssistantMessa
 /// and emits the block end / done events. Public for tests/.
 pub struct OpenAiSseParser {
     /// Body bytes received but not yet forming a complete line.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     /// `data:` field lines accumulated for the current event block.
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
@@ -62,6 +62,9 @@ pub struct OpenAiSseParser {
     /// `isOpenRouterModel`); OpenRouter's usage chunks carry billed cost
     /// accounting.
     openrouter: bool,
+    /// Last non-empty OpenRouter `native_finish_reason` seen on a choice, kept
+    /// across repeated finish chunks (upstream `nativeFinishReason`).
+    openrouter_native_finish_reason: Option<String>,
     text_started: bool,
     thinking_started: bool,
     // Content indices of the (single) text/thinking blocks inside
@@ -87,6 +90,11 @@ pub struct OpenAiSseParser {
     // Keep them in memory during streaming and serialize once when the block
     // is finalized (upstream `streamedReasoningDetails`).
     streamed_reasoning_details: Option<Vec<Value>>,
+    /// GitHub Copilot's `reasoning_opaque` replay token (latest wins) and the
+    /// raw reasoning field that carried the text. Both are replay metadata,
+    /// serialized into the thinking signature at block end.
+    streamed_reasoning_opaque: Option<String>,
+    streamed_reasoning_field: Option<String>,
     /// Whether `compat.supports_finish_reason` is set on the model.
     supports_finish_reason: bool,
     finish: StopReason,
@@ -105,7 +113,7 @@ pub struct OpenAiSseParser {
     close_delimited_eof: bool,
     /// Upstream `options.onProviderStreamEvent`: each parsed provider chunk
     /// before pir normalization.
-    stream_event_hook: Option<crate::ai::types::StreamHook>,
+    stream_event_hook: Option<pir_ai_types::StreamHook>,
     /// How many times a mutation had to copy the accumulator because a
     /// snapshot (or a `Weak`) was outstanding. One per block start is the
     /// healthy shape; one per delta means a consumer is holding the partial.
@@ -140,12 +148,13 @@ impl OpenAiSseParser {
     pub fn new(model: &Model) -> Self {
         let compat = super::compat_detect::resolve_compat(model);
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(base_message(model)),
             model_provider: model.provider.clone(),
             model_cost: model.cost.clone(),
-            openrouter: crate::ai::util::is_openrouter_model(model),
+            openrouter: pir_ai_types::util::is_openrouter_model(model),
+            openrouter_native_finish_reason: None,
             text_started: false,
             thinking_started: false,
             text_index: 0,
@@ -155,6 +164,8 @@ impl OpenAiSseParser {
             tool_index_aliases: HashMap::new(),
             next_synthetic_tool_key: usize::MAX,
             streamed_reasoning_details: None,
+            streamed_reasoning_opaque: None,
+            streamed_reasoning_field: None,
             supports_finish_reason: compat.supports_finish_reason,
             finish: StopReason::Stop,
             has_finish_reason: false,
@@ -167,7 +178,7 @@ impl OpenAiSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider chunk before pir normalization).
-    pub fn with_stream_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_stream_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.stream_event_hook = hook;
         self
     }
@@ -344,6 +355,18 @@ impl OpenAiSseParser {
                 self.message_mut().usage = usage;
             }
         }
+        // OpenRouter reports the upstream provider's own finish reason next to
+        // the normalized OpenAI-style one. Keep the last NON-EMPTY value: a
+        // trailing keep-alive/duplicate finish chunk may omit it entirely.
+        if self.openrouter {
+            if let Some(native) = choice
+                .get("native_finish_reason")
+                .and_then(Value::as_str)
+                .filter(|native| !native.is_empty())
+            {
+                self.openrouter_native_finish_reason = Some(native.to_owned());
+            }
+        }
         // Upstream `if (choice.finish_reason)` (openai-completions.ts:581):
         // an empty finish_reason is not a terminal signal, so it must not map
         // to an error stop (some providers send `""` on keep-alive chunks).
@@ -358,6 +381,11 @@ impl OpenAiSseParser {
             if self.finish == StopReason::Error {
                 self.message_mut().error_message =
                     Some(format!("Provider finish_reason: {reason}"));
+            }
+            let native = self.openrouter_native_finish_reason.clone();
+            if let Some(native) = native {
+                let stop = self.finish;
+                apply_openrouter_native_finish_reason(self.message_mut(), reason, &native, stop);
             }
         }
         let Some(delta) = choice.get("delta") else {
@@ -392,6 +420,7 @@ impl OpenAiSseParser {
                 field
             };
             self.ensure_thinking_start(signature, out);
+            self.streamed_reasoning_field = Some(signature.to_owned());
             let thinking_index = self.thinking_index;
             if let Some(ContentBlock::Thinking(block)) =
                 self.message_mut().content.get_mut(thinking_index)
@@ -404,19 +433,31 @@ impl OpenAiSseParser {
                 partial: self.partial(),
             });
         }
+        // GitHub Copilot sends one opaque replay token per reasoning segment.
+        // Keep the latest, exactly like upstream; it is metadata, not a
+        // user-visible thinking delta. An opaque-only chunk still opens the
+        // thinking block so the data has somewhere to be stored.
+        if let Some(opaque) = delta
+            .get("reasoning_opaque")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            self.ensure_thinking_start("", out);
+            self.streamed_reasoning_opaque = Some(opaque.to_owned());
+        }
         // OpenRouter-style structured reasoning deltas: consecutive
         // text/summary deltas are merged into logical entries, while
         // encrypted entries remain opaque and discrete.
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
-            for detail in details {
-                if !is_openai_reasoning_detail(detail) {
+            for raw_detail in details {
+                let Some(detail) = parse_openai_reasoning_detail(raw_detail) else {
                     continue;
-                }
+                };
                 // Upstream `ensureThinkingBlock("")` for reasoning_details.
                 self.ensure_thinking_start("", out);
                 append_openai_reasoning_detail(
                     self.streamed_reasoning_details.get_or_insert_with(Vec::new),
-                    detail,
+                    &detail,
                 );
             }
         }
@@ -723,11 +764,21 @@ impl OpenAiSseParser {
         // block end).
         if self.thinking_started {
             // Build the serialized signature first: the details borrow must
-            // not overlap the accumulator's mutable borrow below.
-            let signature = self
-                .streamed_reasoning_details
-                .as_ref()
-                .map(|details| serde_json::to_string(details).unwrap_or_default());
+            // not overlap the accumulator's mutable borrow below. Details win
+            // over opaque (upstream `applyStreamedReplayData`); without either
+            // the block keeps the field name it was created with.
+            let signature = if let Some(details) = self.streamed_reasoning_details.as_ref() {
+                Some(serde_json::to_string(details).unwrap_or_default())
+            } else if let Some(opaque) = self.streamed_reasoning_opaque.as_deref() {
+                let mut object = serde_json::Map::new();
+                if let Some(field) = self.streamed_reasoning_field.as_deref() {
+                    object.insert("field".into(), Value::String(field.into()));
+                }
+                object.insert("reasoning_opaque".into(), Value::String(opaque.into()));
+                Some(Value::Object(object).to_string())
+            } else {
+                None
+            };
             if let Some(signature) = signature {
                 let thinking_index = self.thinking_index;
                 if let Some(ContentBlock::Thinking(block)) =
@@ -825,6 +876,18 @@ impl OpenAiSseParser {
                 StopReason::Stop
             };
         }
+        // OpenRouter's `native_finish_reason: malformed_response` turns a
+        // "stop" with no visible output (thinking-only is not output) into a
+        // retryable empty response (upstream openai-completions.ts:616-618).
+        if self.openrouter && self.finish == StopReason::Stop {
+            if let Some(native) = self.openrouter_native_finish_reason.as_deref() {
+                if flag_openrouter_empty_stop(&self.message, native) {
+                    return Err(AiError::Retryable(format!(
+                        "OpenRouter returned an empty response (native_finish_reason: {native})"
+                    )));
+                }
+            }
+        }
         if self.finish == StopReason::Error {
             return Err(AiError::NonRetryable(
                 self.message_mut()
@@ -896,6 +959,48 @@ fn openai_error_frame_text(error: &Value) -> String {
     }
     text
 }
+/// Fold OpenRouter's upstream-native finish reason into the provider-facing
+/// fields (upstream `openai-completions.ts:485-500`). The normalized reason
+/// still decides the stop class; the native reason is only diagnostic suffix
+/// data and must never duplicate an equal normalized reason.
+fn apply_openrouter_native_finish_reason(
+    message: &mut AssistantMessage,
+    finish_reason: &str,
+    native: &str,
+    stop: StopReason,
+) {
+    if native.is_empty() || native == finish_reason {
+        return;
+    }
+    message.raw_stop_reason = Some(format!("{finish_reason}.{native}"));
+    if stop == StopReason::Error {
+        let suffix = format!(" (native_finish_reason: {native})");
+        match message.error_message.as_mut() {
+            Some(error) if !error.ends_with(&suffix) => error.push_str(&suffix),
+            Some(_) => {}
+            None => {
+                message.error_message =
+                    Some(format!("Provider finish_reason: {finish_reason}{suffix}"))
+            }
+        }
+    }
+}
+
+/// Whether OpenRouter reported `malformed_response` for a stop with no visible
+/// text and no tool call. Thinking-only responses count as empty (upstream
+/// `openai-completions.ts:616-618`): the agent must retry rather than accept a
+/// silent result.
+fn flag_openrouter_empty_stop(message: &AssistantMessage, native: &str) -> bool {
+    if !native.eq_ignore_ascii_case("malformed_response") {
+        return false;
+    }
+    !message.content.iter().any(|block| match block {
+        ContentBlock::Text(text) => !text.text.trim().is_empty(),
+        ContentBlock::ToolCall(_) => true,
+        _ => false,
+    })
+}
+
 fn map_stop(reason: &str) -> StopReason {
     match reason {
         "stop" | "end" => StopReason::Stop,
@@ -965,9 +1070,9 @@ fn parse_chunk_usage(value: &Value, model_cost: &ModelCost, openrouter: bool) ->
             .saturating_add(cache_write),
         ..Usage::default()
     };
-    crate::ai::types::calculate_cost_with(model_cost, &mut usage);
+    pir_ai_types::calculate_cost_with(model_cost, &mut usage);
     if openrouter {
-        crate::ai::util::apply_openrouter_reported_cost(&mut usage, value);
+        pir_ai_types::util::apply_openrouter_reported_cost(&mut usage, value);
     }
     usage
 }

@@ -433,3 +433,29 @@ fn reload_guard_lifecycle() {
     guard.finish();
     assert!(!guard.is_active());
 }
+
+/// Search painting used to scan all matches for every painted row: 5000
+/// matches × 60 rows = 300k segment visits per frame. The row index is built
+/// in one pass, so a repaint only reads the rows it paints.
+#[test]
+fn search_ranges_are_indexed_by_row() {
+    use pir::tui::altscreen_search::{search_ranges_by_row, SearchMatch, SearchSegment};
+
+    let matches: Vec<SearchMatch> = (0..5000)
+        .map(|index| SearchMatch {
+            segments: vec![SearchSegment {
+                row: index % 60,
+                start_col: 1,
+                end_col: 5,
+            }],
+        })
+        .collect();
+    let indexed = search_ranges_by_row(&matches, Some(4321));
+    assert_eq!(indexed.len(), 60);
+    assert_eq!(indexed[&1].len(), 84); // 5000 matches over 60 rows: 83 full cycles + remainder
+    assert!(
+        indexed[&1].iter().any(|&(_, _, current)| current),
+        "the selected match keeps its current-match marker"
+    );
+    assert_eq!(indexed[&1][0], (1, 5, false));
+}

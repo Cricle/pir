@@ -152,9 +152,14 @@ pub(super) async fn run(
     // deleted transcript aborted a brand-new task.
     let mut resumed_session = match resume_id {
         Some(id) => {
-            let path = resolve_resume_transcript(&store, &store_root, id)?;
-            let manager = SessionManager::open(&path)?;
-            verify_transcript_task_association(&manager, id, &path)?;
+            let resume = resolve_resume_transcript(&store, &store_root, id)?;
+            let manager = SessionManager::open(&resume.path)?;
+            verify_transcript_task_association(
+                &manager,
+                id,
+                &resume.path,
+                resume.from_per_task_pointer,
+            )?;
             let mut manager = manager;
             manager.ensure_exclusive_writer()?;
             Some(manager)
@@ -625,13 +630,13 @@ fn resolve_resume_transcript(
     store: &Path,
     store_root: &Path,
     id: DurableTaskId,
-) -> pir::Result<PathBuf> {
+) -> pir::Result<ResumeTranscript> {
     let per_task = per_task_pointer(store, id);
     let legacy = store.join(LEGACY_TRANSCRIPT_POINTER);
-    let pointer = if per_task.is_file() {
-        per_task
+    let (pointer, exact) = if per_task.is_file() {
+        (per_task, true)
     } else if legacy.is_file() {
-        legacy
+        (legacy, false)
     } else {
         return Err(anyhow::anyhow!(
             "task {} has no transcript in store {}: neither {} nor {} exists",
@@ -673,7 +678,21 @@ fn resolve_resume_transcript(
             store_root.display()
         ));
     }
-    Ok(canonical)
+    Ok(ResumeTranscript {
+        path: canonical,
+        from_per_task_pointer: exact,
+    })
+}
+
+/// A transcript a `--task-id` resume may open, plus which pointer named it.
+///
+/// `from_per_task_pointer` is not decoration: `verify_transcript_task_association`
+/// has to explain a mismatch, and a per-task pointer that names another task
+/// means the store was tampered with, while the store-wide legacy pointer
+/// naming another task only means it belongs to whichever task wrote it last.
+struct ResumeTranscript {
+    path: PathBuf,
+    from_per_task_pointer: bool,
 }
 
 /// The task id a transcript records, if any. Transcripts written before the
@@ -695,17 +714,50 @@ fn transcript_task_id(manager: &SessionManager) -> Option<i64> {
 
 /// Refuse to resume a transcript that records a DIFFERENT task id: opening it
 /// would append one task's phases to another task's history.
+///
+/// `from_per_task_pointer` selects between the two very different ways a caller
+/// arrives here; see the match arms for which message each gets (PIR-BIN-127:
+/// an unknown `--task-id` used to be reported as "refusing to resume the wrong
+/// transcript", which blamed the caller and hid that the task never existed).
 fn verify_transcript_task_association(
     manager: &SessionManager,
     id: DurableTaskId,
     path: &Path,
+    from_per_task_pointer: bool,
 ) -> pir::Result<()> {
     match transcript_task_id(manager) {
-        Some(recorded) if recorded != id.as_i64() => Err(anyhow::anyhow!(
-            "task transcript {} belongs to task {recorded}, not task {id}; \
-             refusing to resume the wrong transcript",
-            path.display()
-        )),
+        Some(recorded) if recorded != id.as_i64() => {
+            // Two very different situations reach the same refusal, and the
+            // recovery differs, so they get different messages:
+            //
+            // - A per-task pointer that names another task means the store was
+            //   edited by hand (or a bug wrote the wrong pointer). Nothing may
+            //   be appended; the operator has to look at the store.
+            // - The store-wide legacy pointer is the normal fallback for an id
+            //   with no per-task pointer, and it always names whichever task
+            //   wrote it last. So reaching it with a DIFFERENT id almost always
+            //   means the requested task never existed (a typo, or a mistyped
+            //   `--task-id`), which the message must say plainly.
+            let message = if from_per_task_pointer {
+                format!(
+                    "task {id} cannot be resumed: its own per-task pointer names {}, a \
+                     transcript that records task {recorded}. A per-task pointer should never \
+                     name another task, so this store needs looking at. Resume task {recorded} \
+                     with `--task-id {recorded}`, or re-create task {id}'s pointer",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "task {id} does not exist in this task store: no per-task pointer was ever \
+                     written for it. The store-wide legacy pointer (which names whichever task \
+                     wrote it last) points at {}, and that transcript records task {recorded}. \
+                     Resume task {recorded} with `--task-id {recorded}`, or start task {id} by \
+                     running `pir task \"<objective>\"`",
+                    path.display()
+                )
+            };
+            Err(anyhow::anyhow!(message))
+        }
         Some(_) => Ok(()),
         None => {
             // Legacy transcript (or one whose run never settled): no id was

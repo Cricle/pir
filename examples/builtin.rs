@@ -19,7 +19,6 @@ mod common;
 
 use std::path::PathBuf;
 
-use pir::ai::types::ThinkingLevel;
 use pir::sdk::{AgentBuilder, SdkError};
 
 fn main() -> std::process::ExitCode {
@@ -51,9 +50,7 @@ async fn run() -> Result<(), SdkError> {
         // Resolve a compiled-in builtin by name. `builtin:subagent` is the
         // equivalent prefixed form.
         .builtin("subagent")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 

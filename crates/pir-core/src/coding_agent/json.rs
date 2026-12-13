@@ -18,7 +18,7 @@
 
 use crate::agent::agent_loop::AgentEvent;
 use crate::agent_session::{agent_event_to_json, session_event_to_json, SessionEvent};
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Message, ToolResultMessage,
 };
 
@@ -533,7 +533,7 @@ fn stack_value_len(stack: &mut Vec<&serde_json::Value>) -> usize {
 }
 
 /// Serialized length upper bound of one tool-call content block.
-fn tool_call_len(call: &crate::ai::types::ToolCall) -> usize {
+fn tool_call_len(call: &pir_ai_types::ToolCall) -> usize {
     let mut len = 64 + json_string_len(&call.id) + json_string_len(&call.name);
     // The arguments map serializes as one JSON object; walk its values
     // directly (never clone them into a `Value` just to size them).
@@ -811,26 +811,6 @@ fn write_json_line(line: &str) {
     if let Err(error) = crate::coding_agent::output::write_stdout_line(line) {
         crate::coding_agent::output::exit_stdout_error(error);
     }
-}
-
-/// Emit one live `tool_execution_update` line on stdout (upstream
-/// `print-mode.ts` subscribes every session event and writes it verbatim, so
-/// the tool partial-result stream reaches JSON/SDK consumers too — not just
-/// extension handlers). The caller supplies the projected payload
-/// (`{type, toolCallId, toolName, args, partialResult}`); a closed stdout pipe
-/// exits quietly, other write failures are reported on stderr, like
-/// [`print_event`].
-pub fn print_tool_update(payload: &serde_json::Value) {
-    let line = match serde_json::to_string(payload) {
-        Ok(line) => line,
-        Err(error) => {
-            let _ = crate::coding_agent::output::write_stderr_line(&format!(
-                "pir json: cannot serialize tool update: {error}"
-            ));
-            return;
-        }
-    };
-    write_json_line(&line);
 }
 
 /// Emit one JSON event line on stdout (upstream `writeRawStdout`). A closed

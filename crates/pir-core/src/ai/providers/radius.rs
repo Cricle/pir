@@ -16,12 +16,12 @@ use super::catalog::BuiltinProvider;
 use super::construction::CatalogProviderEntry;
 use super::models_store::ModelsStoreEntry;
 use crate::ai::auth::{ApiKeyAuth, StoredCredential};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::{
     ModelsPublication, Provider, ProviderBox, ProviderFuture, RefreshModelsContext,
 };
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, Context, Model, ModelCost, ModelKind, ProviderStreamHooks, StreamOptions,
 };
 
@@ -248,7 +248,7 @@ impl RadiusCore {
                         persist: Some(Some(ModelsStoreEntry {
                             models: values,
                             last_modified: None,
-                            checked_at: Some(crate::ai::util::now_ms()),
+                            checked_at: Some(pir_ai_types::util::now_ms()),
                             etag: None,
                         })),
                         update: Some(update),
@@ -284,7 +284,7 @@ impl RadiusCore {
                 persist: Some(Some(ModelsStoreEntry {
                     models: values,
                     last_modified: None,
-                    checked_at: Some(crate::ai::util::now_ms()),
+                    checked_at: Some(pir_ai_types::util::now_ms()),
                     etag: None,
                 })),
                 update: Some(update),

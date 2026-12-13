@@ -1171,6 +1171,21 @@ impl AgentSession {
             .clone()
     }
 
+    /// The structured sections the live context-derived prompt was rendered
+    /// from (upstream `getCurrentSystemMessage(...).sections` on the prompt
+    /// the transcript's leading system message carries). `None` for a session
+    /// whose host supplied an explicit prompt (that string is opaque and has
+    /// no section split).
+    pub(super) fn prompt_sections_snapshot(
+        &self,
+    ) -> Option<crate::system_prompt::SystemPromptSections> {
+        self.prompt_context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|cache| cache.sections.clone())
+    }
+
     /// The normalized `BuildSystemPromptOptions` the current system prompt was
     /// derived from (upstream `_baseSystemPromptOptions`,
     /// `agent-session.ts:1735-1750`), in the mutable event shape
@@ -3218,7 +3233,7 @@ fn without_retry_class_carrier(complete: Arc<CompleteFn>) -> Arc<CompleteFn> {
         let complete = Arc::clone(&complete);
         Box::pin(async move {
             let mut message = complete(context).await?;
-            crate::ai::error::strip_turn_retry_class(&mut message);
+            pir_ai_types::error::strip_turn_retry_class(&mut message);
             Ok(message)
         })
     }))

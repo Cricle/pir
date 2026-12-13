@@ -277,6 +277,7 @@ async fn session_manager_host_backed_surface() {
         .replace("__PIR_M1__", &format!("{m1:?}"))
         .replace("__PIR_M3__", &format!("{m3:?}"));
 
+    pir::extensions::host_seams::register();
     let rt = ExtensionRuntime::new(script_config_at(dir.path()))
         .await
         .expect("runtime construction");
@@ -363,6 +364,7 @@ async fn session_fence_accepts_runtime_cwd_and_agent_dir_paths() {
     let cwd = dir.path().to_string_lossy().replace('\\', "/");
     let default_dir = pir::session_manager::default_session_dir_path(&cwd);
     let default_dir = default_dir.to_string_lossy().replace('\\', "/");
+    pir::extensions::host_seams::register();
     let rt = ExtensionRuntime::new(script_config_at(dir.path()))
         .await
         .expect("runtime construction");
@@ -565,6 +567,7 @@ async fn create_agent_session_child_round_trip() {
             &format!("{:?}", session_dir.to_string_lossy().replace('\\', "/")),
         );
 
+    pir::extensions::host_seams::register();
     let rt = ExtensionRuntime::new(script_config_at(dir.path()))
         .await
         .expect("runtime construction");

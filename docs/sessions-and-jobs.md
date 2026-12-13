@@ -76,7 +76,10 @@ pir jobs clean [--older-than-days D | --all]  # prune job dirs (default 7 days, 
 Each job is `<agent-dir>/jobs/<job-id>/` with `meta.json` and an `output.log`
 capped at 256 MiB, written by a detached supervisor. `start` takes `--cwd <dir>`
 and `--shell <path>` (a `-c` shell is required) and must receive the command
-after `--`.
+after `--`. A job's terminal state is the **shell's** exit: a background process
+the command started (e.g. `(sleep 3600; …) & exit 0`) does not keep the job
+`running` — the supervisor drains output for a bounded quiet window (0.5 s, at
+most 5 s while output keeps arriving) and then records the exit.
 
 ## Durable tasks
 

@@ -673,7 +673,7 @@ impl ToolScheduler {
         tool: Arc<dyn crate::agent::tool_execution::AgentTool>,
         context: &ToolContext,
     ) -> DetachedToolCall {
-        let signal = crate::ai::types::AbortSignal::new();
+        let signal = pir_ai_types::AbortSignal::new();
         let mut call_context = context.clone();
         call_context.signal = Some(signal.clone());
         // The tool must know it is detached: the shell tools skip the

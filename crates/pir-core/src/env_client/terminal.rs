@@ -37,7 +37,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 use super::connection::{Connection, RequestOptions};
 use super::errors::RemoteError;

@@ -11,7 +11,7 @@
 //! the upstream model resolution order, and `construction` holds the
 //! protocol-adapter selection shared by both.
 
-use crate::ai::error::AiResult;
+use pir_ai_types::error::AiResult;
 
 pub mod catalog;
 pub mod config_value;
@@ -44,12 +44,12 @@ pub use models_store::{
 pub use pi_config::{
     has_configured_auth, has_configured_auth_in, load_pi_config, load_pi_config_with,
     load_pi_config_with_in, load_pi_config_with_in_and_override, load_pi_config_with_settings,
-    load_pi_environment, load_pi_environment_in, load_pi_environment_in_with,
-    load_pi_environment_with_settings, merge_pi_config, merge_pi_config_in, models_json_load_error,
-    models_json_load_failures, parse_models_json_layer_at, parse_pi_config,
-    record_models_json_load_error, strip_jsonc, take_models_json_load_error,
-    take_models_json_load_warning, PiConfiguredModel, PiCostRates, PiEnvironment, PiModelConfig,
-    PiModelsConfig, PiModelsJsonError, PiProviderConfig,
+    load_pi_environment, load_pi_environment_in, load_pi_environment_in_hermetic,
+    load_pi_environment_in_with, load_pi_environment_with_settings, merge_pi_config,
+    merge_pi_config_in, models_json_load_error, models_json_load_failures,
+    parse_models_json_layer_at, parse_pi_config, record_models_json_load_error, strip_jsonc,
+    take_models_json_load_error, take_models_json_load_warning, PiConfiguredModel, PiCostRates,
+    PiEnvironment, PiModelConfig, PiModelsConfig, PiModelsJsonError, PiProviderConfig,
 };
 pub use radius::RadiusProvider;
 pub use resolution::{

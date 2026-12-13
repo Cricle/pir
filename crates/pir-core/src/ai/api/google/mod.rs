@@ -24,11 +24,11 @@ pub mod shared;
 pub mod sse;
 
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// Default Google Generative API base URL (upstream `providers/google.ts`).
 pub const GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";

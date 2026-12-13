@@ -1,0 +1,73 @@
+[package]
+name = "pir-session"
+# Version, edition, MSRV, license and repository all come from the workspace
+# anchor, exactly like every other member.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "pir's conversation storage: the append-only JSONL session tree, its projections, branch/session search, retention, and the context-compaction algorithms built on them"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+# `include` (not `exclude`): with an include list cargo never consults the VCS,
+# so local build trees and editor droppings can never leak into the .crate.
+include = ["/Cargo.toml", "/README.md", "/src/**"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "warn"
+disallowed_types = "warn"
+wildcard_dependencies = "warn"
+negative_feature_names = "warn"
+missing_const_for_thread_local = "allow"
+
+[dependencies]
+# The value types both halves speak: `Message`, `Usage`, the `Context` a
+# compaction summarizes, the on-disk record set (`session::types`) and the
+# Unicode-aware token estimators. This crate depends on NO other workspace
+# member, which is what keeps it extractable.
+pir-ai-types = { workspace = true }
+anyhow = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+# Session ids (`SessionManager::new_session_id`) and record ids.
+uuid = { version = "1", features = ["v4"] }
+# The JSONL line scanner: every entry boundary is one `\n` search.
+memchr = "2"
+# Session search scoring (fuzzy match + BM25-ish ranking over transcript text).
+regex = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"
+# The tail-page reader maps an append-only file instead of reading it whole.
+memmap2 = { version = "0.9", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# `file_identity` (FILE_ID_INFO) and `process_probe` (OpenProcess/GetProcessTimes/
+# WaitForSingleObject). Same pinned line as the engine, so the tree keeps one
+# windows-sys version.
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[features]
+# The crate's own complete profile (the engine's `full` enables both).
+default = ["session", "compaction"]
+# The PERSISTENCE plane: the JSONL reader/writer, session discovery, the
+# tail-page (memmap2) reader and the page cache. Off, `SessionManager` is still
+# a working in-memory session — see the module docs — but nothing is written to
+# disk and every file-backed constructor returns
+# `SESSION_PERSISTENCE_DISABLED`.
+session = ["dep:memmap2"]
+# Marker only: kept for feature-name parity with the facade. The algorithms
+# are always compiled (see lib.rs); only `session` strips code. Enabling this
+# alongside `session` is what the facade's `compaction` feature does.
+compaction = []

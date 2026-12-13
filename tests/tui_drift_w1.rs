@@ -609,6 +609,30 @@ fn d21_protocol_detection_table() {
     assert_eq!(caps.images, Some(ImageProtocol::Kitty));
 }
 
+/// #10618: an inherited COLORTERM under GNU screen must not enable
+/// truecolor — screen drops the RGB codes unless its own truecolor option is
+/// on, which the outer environment cannot tell. A `-direct` terminfo entry
+/// is the positive signal, and PI_TRUE_COLOR still overrides both.
+#[test]
+fn d21_screen_ignores_inherited_colorterm() {
+    let plain = caps_of(&[
+        ("TERM", "screen.xterm-256color"),
+        ("COLORTERM", "truecolor"),
+    ]);
+    assert!(
+        !plain.true_color,
+        "inherited COLORTERM must not opt into RGB under screen"
+    );
+    let direct = caps_of(&[("TERM", "screen-direct")]);
+    assert!(direct.true_color, "screen-direct terminfo opts into RGB");
+    let forced = caps_of(&[
+        ("TERM", "screen.xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("PI_TRUE_COLOR", "1"),
+    ]);
+    assert!(forced.true_color, "PI_TRUE_COLOR overrides the screen rule");
+}
+
 /// The `PI_*` environment overrides (upstream terminal-image.test.ts):
 /// `PI_IMAGE_PROTOCOL` forces or disables the protocol, `PI_TRUE_COLOR`
 /// forces the color flag, and `"auto"` keeps the detected value.

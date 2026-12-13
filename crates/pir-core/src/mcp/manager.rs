@@ -1489,7 +1489,7 @@ impl McpManager {
         server: &str,
         tool: &str,
         arguments: &JsonValue,
-        signal: Option<&crate::ai::types::AbortSignal>,
+        signal: Option<&pir_ai_types::AbortSignal>,
     ) -> Result<CallToolResult, McpError> {
         let connection = self.connection(server).await?;
         let result = connection.call_tool(tool, arguments, signal).await;
@@ -2642,7 +2642,7 @@ impl ServerConnection {
     async fn step_up_oauth_token(
         &self,
         challenge: &crate::mcp::oauth::OAuthChallenge,
-        signal: Option<&crate::ai::types::AbortSignal>,
+        signal: Option<&pir_ai_types::AbortSignal>,
     ) -> bool {
         let entry = self.entry.read().await.clone();
         let McpServerConfig::Http(config) = &entry.config else {
@@ -2716,7 +2716,7 @@ impl ServerConnection {
         &self,
         tool: &str,
         arguments: &JsonValue,
-        signal: Option<&crate::ai::types::AbortSignal>,
+        signal: Option<&pir_ai_types::AbortSignal>,
     ) -> Result<CallToolResult, McpError> {
         for attempt in 0..2 {
             // Check before every dispatch (upstream `StreamableHttpTransport`
@@ -2724,13 +2724,13 @@ impl ServerConnection {
             // attempt, #10598): a call that was cancelled or timed out while
             // waiting here — for example on the shared OAuth refresh below —
             // must not be dispatched once that wait returns.
-            if signal.is_some_and(crate::ai::types::AbortSignal::is_aborted) {
+            if signal.is_some_and(pir_ai_types::AbortSignal::is_aborted) {
                 return Err(McpError::Aborted);
             }
             let client = self.get_client().await?;
             // Re-check right before the request itself: connecting may have
             // taken as long as the explicit wait this gate exists for.
-            if signal.is_some_and(crate::ai::types::AbortSignal::is_aborted) {
+            if signal.is_some_and(pir_ai_types::AbortSignal::is_aborted) {
                 return Err(McpError::Aborted);
             }
             match client.call_tool_with_signal(tool, arguments, signal).await {

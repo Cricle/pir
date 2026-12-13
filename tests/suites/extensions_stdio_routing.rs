@@ -131,6 +131,10 @@ fn config_at(cwd: &Path, mode: &str, has_ui: bool) -> ExtensionConfig {
 /// the stdio writes. Same harness shape as `tests/console_shim.rs`.
 async fn run_stdio_fixture(test_name: &str, source: &str, mode: &str, has_ui: bool) {
     let dir = fixture_dir(test_name);
+    // The routed-diagnostic destination is a host seam: this suite asserts the
+    // host's `tracing` subscriber receives the bytes, so the seam must be
+    // installed before the first runtime is built.
+    pir::extensions::host_seams::register();
     let runtime = ExtensionRuntime::new(config_at(&dir, mode, has_ui))
         .await
         .expect("runtime construction");

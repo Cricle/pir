@@ -528,3 +528,114 @@ fn pi_messages_out_of_order_wire_indices_project_in_ascending_key_order() {
     assert_eq!(parser.copy_count(), 0);
     assert_eq!(parser.projection_work(), 2, "two block starts");
 }
+
+// ---------------------------------------------------------------------------
+// Additive protocol growth
+// ---------------------------------------------------------------------------
+
+/// A gateway that adds an event kind must not break clients that predate it:
+/// upstream `convertEvent` spreads an unrecognized `type` through and keeps
+/// streaming (pi-messages.ts:196-330), ending only at `done`/`error`. Hard-
+/// failing the stream turned every additive release into a total outage.
+#[test]
+fn unknown_event_types_are_ignored_instead_of_failing_the_stream() {
+    let model = sample_model();
+    let mut parser = PiMessagesParser::new(&model);
+
+    let events = feed_chunk(
+        &mut parser,
+        json!({"type": "text_start", "contentIndex": 0}),
+    );
+    assert_eq!(events.len(), 1);
+
+    // Unknown kinds — with and without payloads — are skipped.
+    for unknown in [
+        json!({"type": "usage_note", "note": "future"}),
+        json!({"type": "text_delta_v2", "contentIndex": 0, "delta": "x"}),
+        json!({"somethingElse": true}),
+    ] {
+        let events = feed_chunk(&mut parser, unknown);
+        assert!(
+            events.is_empty(),
+            "an unknown event produces no output event"
+        );
+    }
+
+    let events = feed_chunk(
+        &mut parser,
+        json!({"type": "text_delta", "contentIndex": 0, "delta": "kept"}),
+    );
+    assert_eq!(events.len(), 1, "the known delta still applies");
+
+    let events = feed_chunk(
+        &mut parser,
+        json!({
+            "type": "done",
+            "reason": "stop",
+            "usage": usage_json(),
+        }),
+    );
+    let message = done_message(&events);
+    assert_eq!(text_of(&message), "kept");
+}
+
+/// A long unterminated block fed in fixed chunks must be searched once per
+/// byte, not once per accumulated prefix. Pre-fix, every 64 KiB chunk copied
+/// and reverse-scanned the whole retained block (the same quadratic shape as
+/// the shared SSE framer, with a larger constant factor).
+#[test]
+fn pi_messages_block_buffer_scans_linearly() {
+    let model = sample_model();
+    let mut parser = PiMessagesParser::new(&model);
+    let mut out = Vec::new();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..16 {
+        parser
+            .feed(&chunk, &mut out)
+            .expect("a partial block is buffered");
+    }
+    assert!(
+        parser.scanned_bytes() <= (chunk.len() + 1) as u64 * 16,
+        "one separator search per byte (plus a 1-byte boundary overlap): {}",
+        parser.scanned_bytes()
+    );
+}
+
+/// Complete blocks separated across chunk boundaries are still dispatched.
+#[test]
+fn pi_messages_block_split_across_chunks_still_parses() {
+    let model = sample_model();
+    let mut parser = PiMessagesParser::new(&model);
+    let body = format!(
+        "{}{}",
+        sse(json!({"type": "text_start", "contentIndex": 0})),
+        sse(json!({"type": "text_delta", "contentIndex": 0, "delta": "hi"}))
+    )
+    .into_bytes();
+    let mut out = Vec::new();
+    for chunk in body.chunks(3) {
+        parser
+            .feed(chunk, &mut out)
+            .expect("split SSE block parses");
+    }
+    assert!(out.iter().any(|event| matches!(
+        event,
+        AssistantMessageEvent::TextDelta { delta, .. } if delta == "hi"
+    )));
+}
+
+/// A KNOWN event type with a malformed payload still fails: that is a broken
+/// gateway, not additive growth.
+#[test]
+fn known_event_types_with_bad_payloads_still_fail() {
+    let model = sample_model();
+    let mut parser = PiMessagesParser::new(&model);
+    let mut out = Vec::new();
+    let error = parser
+        .feed(
+            sse(json!({"type": "text_delta", "contentIndex": "zero", "delta": "x"})).as_bytes(),
+            &mut out,
+        )
+        .expect_err("a bad contentIndex must fail");
+    assert!(matches!(error, AiError::NonRetryable(_)));
+}

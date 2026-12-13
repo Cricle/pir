@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Process-wide monotonic counter mixed into every scratch path name.
@@ -368,6 +368,53 @@ pub fn sandbox_endpoint() -> &'static str {
         });
         format!("http://127.0.0.1:{port}/v1")
     })
+}
+
+/// `sandbox_endpoint` plus a live counter of how many provider requests the
+/// run actually ISSUED.
+///
+/// A run that must not prompt is indistinguishable from one that prompted
+/// only by its output — an empty prompt produces an empty answer either way.
+/// The request count is the observable: the endpoint answers every request
+/// with the same immediate 401, and increments a process-wide counter first.
+/// Each test gets its OWN server (unlike the shared [`sandbox_endpoint`]) so
+/// the count is not polluted by a sibling test's requests.
+pub struct CountingSandbox {
+    url: String,
+    requests: Arc<AtomicU64>,
+}
+
+impl CountingSandbox {
+    pub fn start() -> Self {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind counting sandbox listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                if read_request_head(&mut stream) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"error\":{\"message\":\"sandbox auth rejected\"}}",
+                );
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            requests,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::SeqCst)
+    }
 }
 
 /// Read one HTTP request head off `stream` (through the blank line), so a mock

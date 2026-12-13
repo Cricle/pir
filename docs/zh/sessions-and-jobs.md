@@ -67,6 +67,9 @@ pir jobs clean [--older-than-days D | --all]  # 清理任务目录（默认 7 �
 每个任务位于 `<agent-dir>/jobs/<job-id>/`，含 `meta.json` 与上限 256 MiB 的
 `output.log`，由脱离的 supervisor 写入。`start` 支持 `--cwd <dir>` 与
 `--shell <path>`（必须是支持 `-c` 的 shell），命令必须放在 `--` 之后。
+任务的终态取自 **shell 本身**的退出：命令启动的后台进程（例如
+`(sleep 3600; …) & exit 0`）不会让任务继续显示 `running`——supervisor 只在
+有界静默窗内排空输出（0.5 秒；若输出持续到达最多 5 秒），随后记录退出。
 
 ## 持久任务
 

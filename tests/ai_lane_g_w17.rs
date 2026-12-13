@@ -730,6 +730,73 @@ async fn get_available_requires_auth() {
     assert!(registry.get_available(None).await.unwrap().is_empty());
 }
 
+/// PIR-BIN-140: the model LIST callers are synchronous, so the registry needs
+/// a synchronous form of `check_auth` that answers the same question from the
+/// same sources — stored credential, declared api-key env vars (through the
+/// registry's own auth context, not the process environment), and `None` for
+/// an unknown id.
+#[tokio::test]
+async fn check_auth_sync_agrees_with_check_auth() {
+    fn auth_with(env: &[(&str, &str)]) -> Arc<pir::ai::auth::MapAuthContext> {
+        Arc::new(pir::ai::auth::MapAuthContext::new(
+            env.iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        ))
+    }
+
+    // Keyless provider (empty api_key_auth): `check_auth` reports it
+    // unconfigured — this function is an exact mirror of `check_auth`, so the
+    // "a keyless endpoint is still usable" policy belongs to the caller that
+    // builds a model list, not here.
+    let mut keyless =
+        ProviderRegistry::new(Arc::new(InMemoryCredentialStore::new()), auth_with(&[]));
+    keyless.set_provider(boxed_provider(MockProvider {
+        models: Arc::new(RwLock::new(vec![model("m")])),
+        api_key_auth: Vec::new(),
+        ..MockProvider::new("keyless", vec![])
+    }));
+    assert_eq!(keyless.check_auth_sync("keyless"), Some(false));
+    assert!(keyless.check_auth("keyless").await.unwrap().is_none());
+
+    // Unknown id: `None`, so a caller can tell "no box" from "not configured".
+    assert_eq!(keyless.check_auth_sync("no-such-provider"), None);
+
+    // Declared env var absent: unconfigured, and `check_auth` agrees.
+    let mut unset = ProviderRegistry::new(Arc::new(InMemoryCredentialStore::new()), auth_with(&[]));
+    unset.set_provider(boxed_provider(MockProvider {
+        models: Arc::new(RwLock::new(vec![model("m")])),
+        api_key_auth: vec![ApiKeyAuth::new("Mock key", vec!["PIR_G17_SYNC_KEY".into()])],
+        ..MockProvider::new("mock", vec![])
+    }));
+    assert_eq!(unset.check_auth_sync("mock"), Some(false));
+    assert!(unset.check_auth("mock").await.unwrap().is_none());
+
+    // Same provider with the env var set in the REGISTRY's context: both
+    // forms answer configured, without touching the process environment.
+    let mut set = ProviderRegistry::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        auth_with(&[("PIR_G17_SYNC_KEY", "secret")]),
+    );
+    set.set_provider(boxed_provider(MockProvider {
+        models: Arc::new(RwLock::new(vec![model("m")])),
+        api_key_auth: vec![ApiKeyAuth::new("Mock key", vec!["PIR_G17_SYNC_KEY".into()])],
+        ..MockProvider::new("mock", vec![])
+    }));
+    assert_eq!(set.check_auth_sync("mock"), Some(true));
+    assert!(set.check_auth("mock").await.unwrap().is_some());
+
+    // Stored credential alone is enough for both.
+    let mut stored = ProviderRegistry::new(store_with_key("mock", "secret"), auth_with(&[]));
+    stored.set_provider(boxed_provider(MockProvider {
+        models: Arc::new(RwLock::new(vec![model("m")])),
+        api_key_auth: key_auth(),
+        ..MockProvider::new("mock", vec![])
+    }));
+    assert_eq!(stored.check_auth_sync("mock"), Some(true));
+    assert!(stored.check_auth("mock").await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn logout_removes_stored_credential() {
     let store = store_with_key("mock", "secret");
@@ -1777,4 +1844,120 @@ async fn remote_catalog_overlay_restores_the_persisted_catalog_at_install() {
         "the restored catalog is registered before any network refresh"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PIR-BIN-140: `AgentSession::available_models` feeds every selector, the
+/// RPC `get_available_models` answer, model cycling and the phone model page.
+/// It used to return the whole built-in catalog; a provider the session holds
+/// no credential for must not be listed, while the provider the session DOES
+/// hold a key for (and the current model's own provider) stays visible.
+#[tokio::test(flavor = "current_thread")]
+async fn available_models_lists_only_providers_the_session_can_reach() {
+    use pir::agent::tool_execution::ToolRegistry;
+    use pir::agent_session::{AgentSession, AgentSessionConfig};
+    use pir::ai::types::ThinkingLevel;
+
+    fn provider(provider_id: &str, env: &str, ids: &[&str]) -> Arc<dyn Provider> {
+        boxed_provider(MockProvider {
+            models: Arc::new(RwLock::new(
+                ids.iter()
+                    .map(|id| Model {
+                        provider: provider_id.to_owned(),
+                        ..model(id)
+                    })
+                    .collect(),
+            )),
+            api_key_auth: vec![ApiKeyAuth::new("Mock key", vec![env.to_owned()])],
+            ..MockProvider::new(provider_id, vec![])
+        })
+    }
+
+    // The registry's own auth context carries the key for ONE of the two
+    // providers, so the filter has to consult the context rather than the
+    // process environment.
+    let mut registry = ProviderRegistry::new(
+        Arc::new(InMemoryCredentialStore::new()),
+        Arc::new(pir::ai::auth::MapAuthContext::new(
+            [("PIR_G17_SESSION_KEY".to_owned(), "secret".to_owned())]
+                .into_iter()
+                .collect(),
+        )),
+    );
+    registry.set_provider(provider(
+        "configured",
+        "PIR_G17_SESSION_KEY",
+        &["configured-model"],
+    ));
+    registry.set_provider(provider(
+        "unconfigured",
+        "PIR_G17_ABSENT_KEY",
+        &["unconfigured-model", "unconfigured-model-2"],
+    ));
+
+    let temp = std::env::temp_dir().join(format!(
+        "pir-g17-available-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let agent_dir = temp.join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let session = AgentSession::new_with_agent_dir(
+        AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: Arc::new(registry),
+            model: Model {
+                provider: "configured".to_owned(),
+                ..model("configured-model")
+            },
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: ToolRegistry::new(),
+            session: None,
+            compaction: None,
+            max_turns: 1,
+            system_prompt: None,
+            cwd: Some(temp.clone()),
+            event_stream: None,
+            extensions: None,
+            tool_selection: None,
+            phone_child: None,
+        },
+        agent_dir.clone(),
+    );
+
+    let available: Vec<(String, String)> = session
+        .available_models()
+        .into_iter()
+        .map(|model| (model.provider, model.id))
+        .collect();
+    assert!(
+        available.contains(&("configured".to_owned(), "configured-model".to_owned())),
+        "the provider with a live env credential must stay listed: {available:?}"
+    );
+    assert!(
+        available
+            .iter()
+            .all(|(provider, _)| provider != "unconfigured"),
+        "no model of an unconfigured provider may be listed: {available:?}"
+    );
+    // The unfiltered catalog still holds both providers: the filter is the
+    // session's, not a registry-wide deletion.
+    assert!(
+        session
+            .provider_registry()
+            .get_models()
+            .iter()
+            .any(|model| model.provider == "unconfigured"),
+        "the registry catalog itself must keep the unconfigured provider"
+    );
+    // Cycle walks only the available set: with one configured provider the
+    // walk has nothing else to select.
+    assert!(
+        session.cycle_model().await.expect("cycle").is_none(),
+        "cycling must not step onto an unconfigured provider's model"
+    );
+    let _ = std::fs::remove_dir_all(&temp);
 }

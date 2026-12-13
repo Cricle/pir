@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use crate::agent::agent_loop::BoxFuture;
 use crate::extensions::{EmitOutcome, ExtensionHandle, SessionContextSnapshot, ToolResult};
 
-use super::builtin::active_builtin_catalog;
+use super::builtin::builtin_catalog;
 // Used by the native emit paths in EVERY feature shape, not only `mcp`.
 use super::merge::MergedEmit;
 
@@ -775,7 +775,7 @@ pub struct ToolCallOutcome {
     /// Image blocks the tool produced, mirrored out of `result.content` (a JS
     /// tool's images exist only there; a native tool carries them as the
     /// structured `ToolResult.images`).
-    pub images: Vec<crate::ai::types::ImageContent>,
+    pub images: Vec<pir_ai_types::ImageContent>,
 }
 
 /// The committed JS-definition snapshot: the fingerprints the host last
@@ -1193,7 +1193,7 @@ impl PluginHost {
         // the handle for its `has_ui` config, but the host has no JS face.
         let js_live = js.as_ref().is_some_and(ExtensionHandle::has_js_runtime);
 
-        let catalog = active_builtin_catalog();
+        let catalog = builtin_catalog();
         let mut plugins: Vec<Arc<dyn AgentPlugin>> = Vec::new();
         let mut js_inserted = false;
         if let Some(handle) = &js {
@@ -1254,8 +1254,7 @@ impl PluginHost {
                         None => {
                             // The message reads `name`, which borrows `text`: build it
                             // before the owned path takes the string.
-                            let message =
-                                super::builtin::missing_builtin_message_in(name, &catalog);
+                            let message = super::builtin::missing_builtin_message(name);
                             let path = text.into_owned();
                             diagnostics.push(PluginDiagnostic {
                                 kind: super::registry::DiagnosticKind::Error,
@@ -3130,7 +3129,7 @@ impl PluginHost {
                     .iter()
                     .filter(|item| item.kind == "image")
                     .filter_map(|item| {
-                        Some(crate::ai::types::ImageContent {
+                        Some(pir_ai_types::ImageContent {
                             data: item.data.clone()?,
                             mime_type: item
                                 .mime_type

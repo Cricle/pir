@@ -11,8 +11,8 @@
 //! ## Getting started
 //!
 //! An agent needs a model, optionally tools, and optionally session
-//! storage. The quickest path is an explicit endpoint (it needs the matching
-//! `provider-*` cargo feature):
+//! storage. The shortest hermetic form takes an explicit endpoint (it needs
+//! the matching `provider-*` cargo feature) and [`AgentBuilder::hermetic`]:
 //!
 //! ```no_run
 //! use pir_core::agent::tool_batch::ToolResult;
@@ -26,6 +26,7 @@
 //!         "llama3",
 //!     ))
 //!     .system_prompt("You are a helpful coding assistant.")
+//!     .hermetic()
 //!     .tool(
 //!         "list_files",
 //!         "List the files of a directory",
@@ -43,15 +44,19 @@
 //!     .build()
 //!     .await?;
 //!
-//! let outcome = agent.prompt("What files are in this project?").await?;
-//! println!("{}", outcome.message_text().unwrap_or_default());
+//! let answer = agent.ask("What files are in this project?").await?;
+//! println!("{answer}");
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Without [`AgentBuilder::endpoint`], the builder resolves a model the
-//! same way the pi CLI does: `~/.pi/agent/models.json`, the built-in
-//! provider catalog, and configured credentials (env vars or
+//! [`AgentBuilder::provider`] is the same thing for a [`Provider`] you already
+//! have: it builds the private registry and picks the provider's first model,
+//! so a custom backend needs neither `models.json` nor a `provider-*` feature.
+//!
+//! Without [`AgentBuilder::endpoint`] / [`AgentBuilder::provider`], the
+//! builder resolves a model the same way the pi CLI does: `~/.pi/agent/models.json`,
+//! the built-in provider catalog, and configured credentials (env vars or
 //! [`pir auth`](crate::ai::auth)) — see [`AgentBuilder::model`].
 //!
 //! For a self-contained example that works in a minimal build — a scripted
@@ -60,19 +65,25 @@
 //! [`Agent::prompt_stream`] — see `docs/sdk.md` and the runnable examples
 //! under `examples/` (`quickstart`, `streaming`, `tools`, `sessions`,
 //! `plugin`, `control`, `builtin`, `extension`, `proxy`, `real_endpoint`).
+//! Test doubles for your own tests live in [`testing`] (feature
+//! `sdk-testkit`).
 //!
 //! ## Streaming
 //!
 //! [`Agent::prompt_stream`] yields typed [`SdkEvent`]s through a bounded
-//! channel. Intermediate events are best-effort under consumer lag (a full
-//! channel drops the event instead of stalling the agent loop); the terminal
+//! channel and returns an [`EventStream`] — a concrete `Unpin` stream with an
+//! inherent `recv()`, so no `futures_util` dependency is required.
+//! Intermediate events are best-effort under consumer lag (a full channel
+//! drops the event instead of stalling the agent loop); the terminal
 //! [`SdkEvent::AgentSettled`] is delivered after the whole prompt run settles
 //! and is never dropped for a live receiver. The stream always ends with it.
 //!
+//! `SdkEvent::kind()` names an event without matching on it, `text_delta()`
+//! returns a streaming delta, and `is_terminal()` reports the closing event.
+//!
 //! ```no_run
 //! # async fn example() -> Result<(), pir_core::sdk::SdkError> {
-//! use futures_util::StreamExt;
-//! use pir_core::sdk::{AgentBuilder, ApiKind, Endpoint, SdkEvent};
+//! use pir_core::sdk::{AgentBuilder, ApiKind, Endpoint};
 //!
 //! let agent = AgentBuilder::new()
 //!     .endpoint(Endpoint::new(
@@ -85,11 +96,12 @@
 //!     .build()
 //!     .await?;
 //! let mut events = agent.prompt_stream("Explain this module.");
-//! while let Some(event) = events.next().await {
-//!     match event {
-//!         SdkEvent::MessageUpdate { delta, .. } => print!("{delta}"),
-//!         SdkEvent::AgentSettled { .. } => break,
-//!         _ => {}
+//! while let Some(event) = events.recv().await {
+//!     if let Some(delta) = event.text_delta() {
+//!         print!("{delta}");
+//!     }
+//!     if event.is_terminal() {
+//!         break;
 //!     }
 //! }
 //! # Ok(())
@@ -196,7 +208,7 @@
 //!
 //! [`Agent::prompt`] / [`Agent::prompt_stream`] run text prompts;
 //! [`Agent::prompt_with_images`] / [`Agent::prompt_stream_with_images`] attach
-//! typed [`ImageContent`](crate::ai::types::ImageContent) blocks to the
+//! typed [`ImageContent`](pir_ai_types::ImageContent) blocks to the
 //! starting user message. [`Agent::is_idle`] /
 //! [`Agent::pending_message_count`] expose run state,
 //! [`Agent::tools`] snapshots the merged tool registry, and
@@ -265,7 +277,10 @@
 //! Every fallible SDK entry point returns [`SdkError`] — a typed,
 //! `#[non_exhaustive]` surface over the internal error paths. Teardown is
 //! explicit: [`Agent::shutdown`] aborts in-flight runs and fires plugin
-//! shutdown hooks; dropping the handle performs no async work.
+//! shutdown hooks; dropping the handle performs no async work. Both
+//! [`Agent::prompt`] and [`Agent::prompt_stream`] run the session on the SDK's
+//! own 16 MiB worker thread, so embedding code never needs a large caller
+//! stack.
 
 pub mod agent;
 pub mod builder;
@@ -279,6 +294,8 @@ pub mod proxy;
 pub mod registry;
 pub mod resources;
 pub mod runtime;
+#[cfg(feature = "sdk-testkit")]
+pub mod testing;
 pub mod tools;
 
 // The session facade and its event surface (upstream `AgentSession`,
@@ -293,7 +310,9 @@ pub use crate::extensions::{CommandOutcome, Notification};
 pub use crate::session_manager::{PagedWindow, SessionManager};
 // SDK-specific session-level surface (upstream `createAgentSession*`,
 // `AgentSessionRuntime`, `ResourceLoader`, package/model managers).
-pub use agent::{Agent, ModelRef, ToolInfo, UsageSnapshot, SDK_AGENT_TASK_STACK_BYTES};
+pub use agent::{
+    Agent, EventStream, ModelRef, ToolInfo, UsageSnapshot, SDK_AGENT_TASK_STACK_BYTES,
+};
 pub use builder::{AgentBuilder, ApiKind, Endpoint, SessionMode, SystemPromptFiles};
 pub use error::SdkError;
 pub use event::SdkEvent;
@@ -308,6 +327,11 @@ pub use event::{
 pub use event_bus::{create_event_bus, EventBus, EventBusSubscription};
 pub use outcome::AgentOutcome;
 pub use packages::DefaultPackageManager;
+// Model construction: `Model` has ~30 fields and no `Default`, so embedders
+// that bring their own provider would otherwise hand-write the literal (the
+// shape `examples/common/mod.rs` used to teach). One constructor, shared with
+// the catalog and `pir-minimal`.
+pub use crate::ai::providers::construction::{model, ModelSpec};
 // Upstream `index.ts` parity surface (see `parity`). The core items are gated
 // by the `sdk` feature alone; each optional item below keeps the cargo feature
 // of the implementation it wraps.

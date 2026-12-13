@@ -26,10 +26,10 @@ use crate::agent::agent_loop::{
 };
 use crate::agent::tool_execution::ToolRegistry;
 use crate::agent::tool_scheduler::{ToolScheduler, ToolSchedulerConfig};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::ProviderRegistry;
 use crate::ai::providers::{DynamicProviderConfig, RegisterDynamicProviderShared};
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, AssistantMessage, ContentBlock, Context, Message, Model, StopReason,
     StreamOptions, TextContent, ThinkingLevel, UserMessage, UserRole,
 };
@@ -51,7 +51,21 @@ pub mod background;
 pub(crate) mod bash;
 mod build;
 mod cache_warm;
+// The compaction glue (`compact.rs`, 2k lines of `impl AgentSession`). It is
+// not a package boundary — it names the whole `AgentSession` struct — so it
+// stays in the engine while the algorithms it drives live in `pir-session`.
+// Both are always compiled: `compaction` shares the `session` switch, because
+// the glue is too entangled with the prompt loop to stub independently (see
+// docs/crate-extraction.md for the measured 44-site coupling).
 mod compact;
+// Compaction JSON wire shapes: pure serializers split out of the `impl
+// AgentSession` module so that module owns only session behaviour.
+mod compact_wire;
+// The two settings adapters every host resolves (`threshold_model_for`,
+// `settings_compaction_config`) name engine-only types, so they live here
+// rather than in `pir-session`.
+mod compaction_settings;
+pub use compaction_settings::{settings_compaction_config, threshold_model_for};
 mod diagnostics;
 mod events;
 #[cfg(feature = "extensions")]
@@ -96,7 +110,9 @@ mod transcript;
 
 // Crate-visible print-host seams: the sole consumer is `coding_agent/print.rs`
 // (print mode drives the agent loop without an `AgentSession`). Gated on the
-// `print` feature so a minimal SDK embed does not import them as dead code.
+// `print` feature so a minimal SDK embed does not import them as dead code, and
+// — for the compaction pair — on `compaction` as well: the print host's
+// compaction loop is itself behind that feature.
 #[cfg(feature = "print")]
 pub(crate) use compact::{dispatch_before_compact, BeforeCompactDecision, BeforeCompactDispatch};
 #[cfg(feature = "print")]
@@ -316,7 +332,7 @@ pub type SharedEventStreamFn = Arc<
 /// Projection snapshot handed to the compaction hook: the prompt-start
 /// per-entry METADATA (source entry + contributed message count) and the leaf
 /// path metadata. It carries no messages: the hook slices the live context it
-/// is handed ([`compaction::ProjectionEntryMeta::cut_refs`]), so the snapshot
+/// is handed ([`compaction::projection_cut_refs`]), so the snapshot
 /// costs a handful of bytes per entry instead of a copy of the conversation.
 ///
 /// The path side is [`compaction::PathEntryShared`] (PIR-BIN-096): the hook
@@ -537,13 +553,13 @@ pub struct TreeNavigation {
 pub enum RetryEvent {
     /// A retry was scheduled (upstream `auto_retry_start` /
     /// `summarization_retry_scheduled`): show the countdown for `delay_ms`.
-    Scheduled(crate::ai::types::RetryNotice),
+    Scheduled(pir_ai_types::RetryNotice),
     /// The wait finished and the request proceeds (upstream
     /// `auto_retry_end { success: true }` / `summarization_retry_attempt_start`).
     Settled,
     /// The wait was cancelled by the user (upstream `abortRetry()` →
     /// `auto_retry_end { success: false, finalError: "Retry cancelled" }`).
-    Cancelled(crate::ai::types::RetryNotice),
+    Cancelled(pir_ai_types::RetryNotice),
 }
 
 /// Host sink for [`RetryEvent`]s (the TUI's countdown): installed by the
@@ -562,7 +578,7 @@ pub type RetryNoticeSink = Arc<dyn Fn(RetryEvent) + Send + Sync>;
 /// cancel from a settled operation can never cancel a later one.
 #[derive(Clone, Default)]
 pub struct CancelLatch {
-    inner: Arc<std::sync::Mutex<Option<crate::ai::types::AbortSignal>>>,
+    inner: Arc<std::sync::Mutex<Option<pir_ai_types::AbortSignal>>>,
 }
 
 /// The `/tree` branch-summarization latch (upstream
@@ -572,8 +588,8 @@ pub type BranchSummaryAbort = CancelLatch;
 impl CancelLatch {
     /// Arm a fresh signal for one summarization and return it (the signal
     /// clones share the token, so [`Self::cancel`] aborts it).
-    pub fn arm(&self) -> crate::ai::types::AbortSignal {
-        let signal = crate::ai::types::AbortSignal::new();
+    pub fn arm(&self) -> pir_ai_types::AbortSignal {
+        let signal = pir_ai_types::AbortSignal::new();
         *self
             .inner
             .lock()
@@ -609,14 +625,14 @@ impl CancelLatch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(crate::ai::types::AbortSignal::is_aborted)
+            .is_some_and(pir_ai_types::AbortSignal::is_aborted)
     }
 }
 
 /// The agent loop's backoff arms each wait through this handle, so the session's
 /// `abort_retry()` reaches it exactly like the transport latch (PIR-BIN-100).
 impl crate::agent::agent_loop::RetryWaitAbort for CancelLatch {
-    fn arm(&self) -> crate::ai::types::AbortSignal {
+    fn arm(&self) -> pir_ai_types::AbortSignal {
         CancelLatch::arm(self)
     }
 }
@@ -721,6 +737,10 @@ pub struct AgentSession {
     /// `set_auto_compaction` can flip it at any time (upstream
     /// `setAutoCompactionEnabled`).
     compaction: Arc<RwLock<Option<CompactionConfig>>>,
+    /// Host settings snapshot used to re-resolve the per-model compaction
+    /// override when the selected model changes (PIR-BIN-175). `None` means the
+    /// host never supplied one, so the construction-time config stays frozen.
+    compaction_settings_source: std::sync::RwLock<Option<crate::config::settings::Settings>>,
     max_turns: usize,
     performance: PerformanceSettings,
     cwd: PathBuf,
@@ -1213,7 +1233,7 @@ fn extract_custom_message_text(result: &serde_json::Value) -> Option<String> {
         Some(text)
     }
 }
-fn user_message(text: &str, images: Vec<ContentBlock>) -> Message {
+pub(crate) fn user_message(text: &str, images: Vec<ContentBlock>) -> Message {
     let mut content = vec![ContentBlock::Text(TextContent {
         text: text.to_owned(),
         text_signature: None,
@@ -1225,7 +1245,7 @@ fn user_message(text: &str, images: Vec<ContentBlock>) -> Message {
         tools_added: None,
         tools_removed: None,
         sections: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     })
 }
 
@@ -1277,7 +1297,7 @@ impl CustomRunMessage {
             "customType": self.custom_type,
             "content": self.content,
             "display": self.display,
-            "timestamp": crate::ai::util::now_ms(),
+            "timestamp": pir_ai_types::util::now_ms(),
         });
         if let Some(details) = &self.details {
             value["details"] = details.clone();
@@ -1308,7 +1328,7 @@ fn custom_run_user_message(message: &CustomRunMessage) -> Message {
         tools_added: None,
         tools_removed: None,
         sections: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     })
 }
 

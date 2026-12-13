@@ -654,6 +654,72 @@ async fn find_uses_fd_and_reports_relative_paths() {
     tokio::fs::remove_dir_all(&root).await.expect("remove root");
 }
 
+/// A relative path pattern is anchored at the search path (upstream
+/// find.ts:214-218): `src/*.rs` finds `src/a.rs` but not `pkg/src/b.rs`.
+/// An implicit `**/` prefix used to match every depth, which upstream does
+/// not do; `**/src/*.rs` is the explicit opt-in.
+#[tokio::test]
+async fn find_anchors_relative_path_patterns_at_the_search_path() {
+    let root = temp_workspace();
+    tokio::fs::create_dir_all(root.join("src"))
+        .await
+        .expect("create src");
+    tokio::fs::create_dir_all(root.join("pkg").join("src"))
+        .await
+        .expect("create nested src");
+    tokio::fs::write(root.join("src").join("a.rs"), "x")
+        .await
+        .expect("write fixture");
+    tokio::fs::write(root.join("pkg").join("src").join("b.rs"), "x")
+        .await
+        .expect("write fixture");
+    let context = ToolContext::new(&root);
+    let mut registry = ToolRegistry::new();
+    register_core_tools(&mut registry);
+
+    let (result, is_error) = run_tool_checked(
+        &registry,
+        "find",
+        serde_json::json!({"pattern": "src/*.rs", "path": "."}),
+        &context,
+    )
+    .await;
+    assert!(!is_error, "unexpected error: {result}");
+    assert!(result.contains("src/a.rs"), "root match present: {result}");
+    assert!(
+        !result.contains("pkg/src/b.rs"),
+        "a relative pattern must not match a nested copy: {result}"
+    );
+
+    // The explicit any-depth form still matches both.
+    let (result, is_error) = run_tool_checked(
+        &registry,
+        "find",
+        serde_json::json!({"pattern": "**/src/*.rs", "path": "."}),
+        &context,
+    )
+    .await;
+    assert!(!is_error, "unexpected error: {result}");
+    assert!(result.contains("src/a.rs"), "root match present: {result}");
+    assert!(
+        result.contains("pkg/src/b.rs"),
+        "`**/` opts into any depth: {result}"
+    );
+
+    // A leading `./` is dropped before matching (upstream find.ts:208-213).
+    let (result, is_error) = run_tool_checked(
+        &registry,
+        "find",
+        serde_json::json!({"pattern": "./src/*.rs", "path": "."}),
+        &context,
+    )
+    .await;
+    assert!(!is_error, "unexpected error: {result}");
+    assert!(result.contains("src/a.rs"), "`./` is dropped: {result}");
+
+    tokio::fs::remove_dir_all(&root).await.expect("remove root");
+}
+
 #[tokio::test]
 async fn ls_sorts_case_insensitive_and_suffixes_directories() {
     let root = temp_workspace();
@@ -1574,4 +1640,48 @@ async fn file_tools_accept_dotdot_inside_the_workspace() {
         "a refused write must not create anything outside the root"
     );
     tokio::fs::remove_dir_all(&base).await.expect("remove root");
+}
+
+/// Regression probe for the grep context/limit audit: three adjacent
+/// matching lines with context=2 and limit=2 must not duplicate a line that
+/// was already emitted as context when searcher reports it again as a match.
+#[test]
+fn grep_limit_does_not_duplicate_a_context_line() {
+    use std::sync::atomic::AtomicBool;
+
+    use pir::coding_agent::tools::grep_engine::{search_sync, SearchRequest};
+
+    let root = temp_workspace();
+    std::fs::create_dir_all(&root).expect("workspace");
+    let file = root.join("hits.txt");
+    std::fs::write(&file, "x\nx\nx\n").expect("fixture");
+    let abort = AtomicBool::new(false);
+    let (matches, limit_reached, _) = search_sync(SearchRequest {
+        root: &root,
+        is_directory: true,
+        pattern: "x",
+        ignore_case: false,
+        literal: true,
+        word: false,
+        globs: &[],
+        excludes: &[],
+        respect_ignore: false,
+        limit: 2,
+        context: 2,
+        abort: &abort,
+    })
+    .expect("grep search");
+    let lines: Vec<(u64, bool)> = matches
+        .iter()
+        .map(|m| (m.line_number, m.is_context))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![(1, false), (2, false), (3, true)],
+        "each line appears once: line 3 is context within the last match's window"
+    );
+    assert!(
+        limit_reached,
+        "an additional match still proves the limit was reached"
+    );
 }

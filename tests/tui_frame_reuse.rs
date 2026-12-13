@@ -92,8 +92,8 @@ use pir::ai::types::{
     ThinkingContent,
 };
 use pir::tui::ansi::{
-    pad_to_width, terminal_safe_width, truncate_to_width, visible_width, wrap_text_with_ansi,
-    BG_RESET, FG_RESET,
+    pad_to_width, strip_ansi, terminal_safe_width, truncate_to_width, visible_width,
+    wrap_text_with_ansi, BG_RESET, FG_RESET,
 };
 use pir::tui::app::{
     format_cwd_for_footer, format_tokens, header_line_styled_for, render_footer,
@@ -5057,6 +5057,92 @@ fn terminal_safe_width_counts_the_terminal_cells_of_ambiguous_clusters() {
 /// (PIR-TUI-036: stale rule + duplicated footer). The write path must trim
 /// only the trailing PADDING of such a row so its terminal width stays inside
 /// `width` — never content.
+/// A row padded to exactly the upstream width has no trailing spaces to
+/// sacrifice. When a ZWJ cluster makes its terminal-safe width exceed the
+/// width, the write path must drop whole grapheme clusters rather than let the
+/// terminal wrap (PIR-BIN-170).
+#[test]
+fn write_path_truncates_zero_padding_terminal_wide_zwj_row() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    use pir::tui::core::{Component, TerminalSink};
+    use pir::tui::stdin_buffer::WriteLog;
+
+    #[derive(Clone)]
+    struct RecordingSink(Arc<Mutex<Vec<u8>>>);
+    impl Write for RecordingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    struct OneRow(String);
+    impl Component for OneRow {
+        fn render(&self, _width: usize) -> Vec<String> {
+            vec![self.0.clone()]
+        }
+        fn render_into(&self, _width: usize, out: &mut Rows<'_>) {
+            out.push(&self.0);
+        }
+    }
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let sink = RecordingSink(Arc::clone(&bytes));
+    let terminal = Terminal::with_sink_factory(
+        move || Box::new(sink.clone()) as Box<dyn TerminalSink>,
+        WriteLog::disabled(),
+    );
+    terminal.set_size(20, 12);
+    let mut core = TuiCore::new(terminal);
+    // Content + ZWJ cluster padded to exactly upstream width 20, then the
+    // padding is removed: upstream width 20, ConHost width 25, zero padding.
+    // 17 ASCII cells + a 2-cell ZWJ cluster = 19 upstream; pad 1 space to
+    // width 20 before trimming. Terminal-safe: 17 + 5 = 22 > 20.
+    let row = "0123456789abcdefg\u{1F469}\u{200D}\u{1F4BB}";
+    let padded = pad_to_width(row, 20);
+    assert_eq!(visible_width(&padded), 20);
+    let zero_padding = padded.trim_end().to_string();
+    assert_eq!(zero_padding, row);
+    assert_eq!(visible_width(&zero_padding), 19);
+    assert!(terminal_safe_width(&zero_padding) > 20);
+    core.push_content(Box::new(OneRow(zero_padding.clone())));
+    core.render();
+    assert!(core.terminal().flush_bounded(Duration::from_millis(5000)));
+
+    let written = String::from_utf8(
+        bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("utf-8 frame");
+    let written_row = written
+        .lines()
+        .find(|line| line.contains("0123456"))
+        .expect("the row must be written");
+    let stripped = strip_ansi(written_row);
+    assert!(
+        terminal_safe_width(&stripped) <= 20,
+        "row still wraps: {stripped:?} width {}",
+        terminal_safe_width(&stripped),
+    );
+    assert!(
+        stripped.starts_with("0123456789abcdefg"),
+        "stable prefix lost: {stripped:?}"
+    );
+    assert!(
+        !stripped.contains('\u{200D}'),
+        "ZWJ cluster was split or left intact when it should be clipped: {stripped:?}"
+    );
+}
+
 #[test]
 fn write_path_trims_terminal_wide_padding_of_a_zwj_row() {
     use std::io::Write;

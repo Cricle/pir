@@ -6,9 +6,10 @@ use std::time::{Duration, SystemTime};
 
 use pir::ai::types::*;
 use pir::session_manager::retention::{
-    plan_session_prune, prune_session_dir, prune_sessions_root, resolve_all_prune_root, same_path,
-    scan_session_files, scan_session_files_with_notices, session_sidecar_paths,
-    task_pointer_target, PruneReason, SessionFileInfo, SessionRetentionPolicy,
+    plan_session_prune, plan_session_prune_report, prune_session_dir, prune_sessions_root,
+    resolve_all_prune_root, same_path, scan_session_files, scan_session_files_with_notices,
+    session_sidecar_paths, task_pointer_target, PruneReason, SessionFileInfo,
+    SessionRetentionPolicy,
 };
 use pir::session_manager::SessionManager;
 
@@ -772,6 +773,148 @@ fn fresh_files_are_skipped_by_the_safety_window() {
     assert!(path.exists(), "a just-written file must survive");
     assert_eq!(report.skipped_active, 1, "report: {report:?}");
     assert!(report.removed.is_empty(), "report: {report:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PIR-BIN-126: `--dry-run` must predict the REAL pass, so it has to apply the
+/// same active-write protection.
+///
+/// Before the fix the dry-run planner ran only the pure retention arithmetic,
+/// so a directory of just-written sessions past `maxSessions` reported
+/// `pruned 2` while the executing pass reported `pruned 0, skipped 2 active`
+/// and deleted nothing — the operator had no way to tell the run apart from a
+/// real deletion that would do work.
+#[test]
+fn dry_run_plans_exactly_what_the_real_pass_does_for_fresh_files() {
+    let dir = temp_dir("dry-run-safety-window");
+    for text in ["first", "second", "third"] {
+        create_session(&dir, text);
+    }
+    let policy = SessionRetentionPolicy {
+        enabled: true,
+        max_age_days: None,
+        max_sessions: Some(1),
+        max_bytes: None,
+    };
+
+    let planned = plan_session_prune_report(&dir, &policy, None);
+    assert!(
+        planned.removed.is_empty(),
+        "the safety window must keep every just-written session in the plan: {planned:?}"
+    );
+    assert_eq!(planned.skipped_active, 2, "planned: {planned:?}");
+    assert_eq!(planned.kept, 3, "planned: {planned:?}");
+
+    let executed = prune_session_dir(&dir, &policy, None);
+    assert!(
+        executed.removed.is_empty(),
+        "the real pass must agree with the dry run: {executed:?}"
+    );
+    assert_eq!(
+        executed.skipped_active, planned.skipped_active,
+        "dry run {planned:?} and real pass {executed:?} must skip the same files"
+    );
+    assert_eq!(executed.kept, planned.kept);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same agreement for a file a live writer holds: a dry run that ignored
+/// the lock would promise a deletion the real pass refuses.
+#[test]
+fn dry_run_reports_a_live_writers_session_as_skipped() {
+    let dir = temp_dir("dry-run-live-lock");
+    let path = create_session(&dir, "held by a writer");
+    let lock = lock_path(&path);
+    // A live process on this host owns the lock (same fixture as
+    // `a_foreign_live_process_with_an_old_lock_blocks_pruning`).
+    let mut child = if cfg!(windows) {
+        std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    } else {
+        std::process::Command::new("sleep").arg("30").spawn()
+    }
+    .expect("spawn long-lived child");
+    std::fs::write(
+        &lock,
+        format!("pid={}\ntoken=live-child\nstarted=1\n", child.id()),
+    )
+    .expect("foreign lock");
+    set_mtime(&lock, SystemTime::now() - Duration::from_secs(5 * 60 * 60));
+    set_mtime(&path, SystemTime::now() - Duration::from_secs(40 * 86_400));
+    let policy = SessionRetentionPolicy {
+        enabled: true,
+        max_age_days: Some(30),
+        max_sessions: None,
+        max_bytes: None,
+    };
+
+    let planned = plan_session_prune_report(&dir, &policy, None);
+    assert!(
+        planned.removed.is_empty(),
+        "a live writer must keep the session out of the plan: {planned:?}"
+    );
+    assert_eq!(planned.skipped_active, 1, "planned: {planned:?}");
+
+    let executed = prune_session_dir(&dir, &policy, None);
+    assert!(
+        path.exists(),
+        "a live process on this host must protect the session: {executed:?}"
+    );
+    assert_eq!(
+        planned.skipped_active, executed.skipped_active,
+        "dry run {planned:?} must match the real pass {executed:?}"
+    );
+    assert_eq!(planned.kept, executed.kept);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PIR-BIN-126 (second half): a dry run that lists candidates must report the
+/// bytes it is predicting, not zero. The real pass already summed them; the
+/// dry run left `bytes_freed` at its default.
+#[test]
+fn dry_run_reports_the_bytes_it_expects_to_free() {
+    let dir = temp_dir("dry-run-bytes");
+    let mut expected = 0u64;
+    for text in ["first", "second", "third"] {
+        let path = create_session(&dir, text);
+        // Age past the active-write window so the pass really plans them.
+        set_mtime(&path, SystemTime::now() - Duration::from_secs(2 * 60 * 60));
+        expected += std::fs::metadata(&path).expect("stat").len();
+    }
+    let policy = SessionRetentionPolicy {
+        enabled: true,
+        max_age_days: None,
+        max_sessions: Some(1),
+        max_bytes: None,
+    };
+
+    let planned = plan_session_prune_report(&dir, &policy, None);
+    assert_eq!(planned.removed.len(), 2, "planned: {planned:?}");
+    assert_eq!(
+        planned.bytes_freed,
+        planned.removed.iter().map(|entry| entry.bytes).sum::<u64>(),
+        "the dry run must sum the planned sizes: {planned:?}"
+    );
+    assert!(
+        planned.bytes_freed > 0,
+        "two non-empty sessions must not report 0 freed bytes: {planned:?}"
+    );
+
+    let executed = prune_session_dir(&dir, &policy, None);
+    assert_eq!(
+        executed.bytes_freed, planned.bytes_freed,
+        "dry run must predict the real pass's byte total: {planned:?} vs {executed:?}"
+    );
+    assert!(
+        expected >= executed.bytes_freed,
+        "the freed total cannot exceed the on-disk sizes"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

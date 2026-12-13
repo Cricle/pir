@@ -2267,10 +2267,18 @@ async fn jsonl_recovery_truncates_an_unconfirmed_sidecar_tail() {
     remove_dir(&dir).await;
 }
 
-/// A torn trailing sidecar line (no newline) is truncated before parsing, just
-/// like a torn main marker.
+/// A torn trailing sidecar line (no newline) is IGNORED by the read-only
+/// replay — and NOT truncated, because a reader must not write.
+///
+/// Before `ac3a7a4` the sidecar replay opened with `repair_tail = true` and
+/// truncated the torn tail as a side effect. That is a read that mutates the
+/// file, so a concurrent writer's already-written but not-yet-newline-
+/// terminated bytes could be cut mid-record. The reader's `next_line` already
+/// drops a newline-less tail (`read_until` returns the partial bytes and the
+/// parser rejects the incomplete line), so the replay sees the same records
+/// either way; only the file on disk keeps the torn bytes.
 #[tokio::test]
-async fn jsonl_recovery_truncates_a_torn_sidecar_tail() {
+async fn jsonl_recovery_ignores_a_torn_sidecar_tail_without_writing() {
     let dir = temp_dir("torn-sidecar");
     {
         let storage = JsonlStorage::open(&dir).await.expect("open");
@@ -2291,9 +2299,10 @@ async fn jsonl_recovery_truncates_a_torn_sidecar_tail() {
     let sidecar = dir.join("task-20.jsonl");
     let mut raw = std::fs::read_to_string(&sidecar).expect("read sidecar");
     raw.push_str("{\"format\":1,\"type\":\"record\",\"seq\":2,\"ordinal\":0,\"pay");
-    std::fs::write(&sidecar, raw).expect("append torn line");
+    std::fs::write(&sidecar, raw.clone()).expect("append torn line");
 
     let storage = JsonlStorage::open(&dir).await.expect("reopen");
+    // The confirmed record still replays: the torn tail does not hide it.
     assert!(storage
         .task(TaskId::from_raw(20))
         .await
@@ -2301,9 +2310,16 @@ async fn jsonl_recovery_truncates_a_torn_sidecar_tail() {
         .is_some());
     storage.close().await.expect("close");
 
-    let raw = std::fs::read_to_string(&sidecar).expect("read truncated sidecar");
-    assert_eq!(raw.lines().count(), 1, "the torn tail is truncated: {raw}");
-    assert!(raw.ends_with('\n'));
+    // Read-only: the file is byte-for-byte what the writer left.
+    let after = std::fs::read_to_string(&sidecar).expect("read sidecar");
+    assert_eq!(
+        after, raw,
+        "a read-only reopen must not truncate a torn tail"
+    );
+    assert!(
+        !after.ends_with('\n'),
+        "the fixture's torn tail has no newline: {after}"
+    );
     remove_dir(&dir).await;
 }
 

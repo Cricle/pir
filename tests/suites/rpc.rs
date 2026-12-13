@@ -692,3 +692,97 @@ fn rpc_closed_stdout_exits_zero_without_crash_record() {
         "a closed pipe must never be recorded as a crash"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The leading system declaration of a run (upstream `_prepareRun`):
+// `message_start(system)` precedes the starting user message, the system row
+// carries `sections`, and the persisted transcript opens `system → user`.
+// ---------------------------------------------------------------------------
+
+/// Collect `message_start` frames whose message role is `system`/`user` (in
+/// arrival order) plus the first system message's payload.
+fn system_and_user_starts(
+    events: &[serde_json::Value],
+) -> (Vec<String>, Option<serde_json::Value>) {
+    let mut roles = Vec::new();
+    let mut system = None;
+    for event in events {
+        if event["type"] != "message_start" {
+            continue;
+        }
+        let message = &event["message"];
+        let Some(role) = message["role"].as_str() else {
+            continue;
+        };
+        if role == "system" || role == "user" {
+            roles.push(role.to_owned());
+            if role == "system" && system.is_none() {
+                system = Some(message.clone());
+            }
+        }
+    }
+    (roles, system)
+}
+
+/// Read events until `agent_settled`, keeping every line seen.
+fn read_until_settled(reader: &mut BufReader<std::process::ChildStdout>) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let mut events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let line = read_line(reader);
+        let settled = line["type"] == "agent_settled";
+        events.push(line);
+        if settled {
+            return events;
+        }
+    }
+    panic!("the prompt never settled: {events:#?}")
+}
+
+/// `rpc` prompts start with the system declaration, not the user message.
+///
+/// Upstream `_prepareRun` inserts the tool-loadout system message before the
+/// prompts (`messages.unshift(updateMessage)`) and `runAgentLoop` announces
+/// `initialMessages = declareToolChanges(context, prompts)` in that order
+/// (agent-session.ts:2036-2083, agent-loop.ts:119-131). The session host used
+/// to push the starting user message first, so every RPC/tui/SDK event stream
+/// opened `message_start(user) → message_start(system)` even though the
+/// persisted transcript said the opposite.
+#[test]
+fn rpc_message_start_announces_the_system_declaration_first() {
+    let home = spawn_home();
+    let (mut child, mut reader, mut stdin) = spawn_rpc_with(&[], &home);
+
+    send(&mut stdin, r#"{"type":"prompt","id":"p1","text":"say hi"}"#);
+    // The prompt starts a run; the sandbox provider rejects it immediately, so
+    // a terminal assistant message still closes the stream with `agent_settled`.
+    let events = read_until_settled(&mut reader);
+    let (roles, system) = system_and_user_starts(&events);
+    assert_eq!(
+        roles,
+        vec!["system".to_owned(), "user".to_owned()],
+        "the run must announce exactly one leading system declaration, then the \
+         starting user message: {roles:?}\nevents: {events:#?}"
+    );
+    let system = system.expect("a system message_start must be present");
+    let sections = system["sections"]
+        .as_object()
+        .unwrap_or_else(|| panic!("the declaration must carry its sections: {system}"));
+    assert!(
+        sections.contains_key("preamble"),
+        "the sections map must replay the prompt (a `preamble` entry at least): {sections:?}"
+    );
+    // The RPC wire keeps the block form (`content: []`); the empty content is
+    // the contract, and the sections carry the prompt (upstream
+    // `_preparePromptAndToolLoadout` returns `{content: "", sections}`).
+    let content = &system["content"];
+    let content_empty = content.as_array().is_some_and(|blocks| blocks.is_empty())
+        || content.as_str().is_some_and(str::is_empty);
+    assert!(
+        content_empty,
+        "the leading declaration keeps its prompt in `sections`, not in `content`: {system}"
+    );
+
+    drop(stdin);
+    wait_or_kill(&mut child);
+}

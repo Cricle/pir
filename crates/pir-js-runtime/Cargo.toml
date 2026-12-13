@@ -1,0 +1,207 @@
+[package]
+name = "pir-js-runtime"
+# The standalone QuickJS + Node-compat runtime carved out of `pir-core`.
+#
+# This crate is deliberately free of every agent/plugin/session type in
+# `pir-core`: it owns the Node builtin surface (`pir_node`), the embedded JS
+# shims, the module loader/transpiler and the QuickJS host, and it runs a
+# script with `JsRuntime::run_script` exactly as `pir js` does. `pir-core`
+# depends on THIS crate and re-exports the parts it used to own, so a consumer
+# that only wants an embedded Node surface never links the agent.
+#
+# Two dependencies are deliberately indirect:
+#  * `rquickjs` is the `quickjs-jit` distribution (same lib name), whose C
+#    sources carry the versioned JIT ABI. A build without `js-jit` is the plain
+#    interpreter; behaviour is unchanged.
+#  * `quickjs-jit-runtime` (the Cranelift tiered backend) is optional and
+#    reached only through `js-jit`. Both are pinned to the vendored forks via
+#    `[patch.crates-io]` in the workspace root manifest.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Embedded QuickJS + Node-compatible JS runtime (Node builtins, embedded shims, module loader)"
+readme = "README.md"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# The embedded JS shim sources under `assets/` are compile-time
+# `include_bytes!`/`include_str!` inputs; the crate cannot build without them.
+# `include` (not `exclude`) keeps `cargo package` from consulting VCS, so
+# build trees and scratch artifacts can never leak into the .crate.
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/src/**",
+    "/assets/**",
+]
+
+[lib]
+name = "pir_js_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+# Provider-neutral AI value types: `StreamHook`/`StreamHookMut`/`ProviderId`
+# appear in `types::StreamHookBridge` and the stream hook prefixes. Pure value
+# types with no agent dependency, so the runtime carries them without pulling
+# the agent in.
+pir-ai-types = { workspace = true }
+# `BUILTIN_PATH_PREFIX` for `types::synthetic_path_source`: the plugin protocol
+# marker an extension path may carry. Engine-free.
+pir-plugin-api = { workspace = true }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+regex = "1.13.1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-std",
+    "io-util",
+    "sync",
+    "time",
+    "fs",
+    "process",
+    "signal",
+] }
+tokio-util = "0.7"
+futures-util = "0.3"
+derive_more = { version = "2", features = ["display", "from"] }
+globset = "0.4"
+semver = "1"
+memchr = "2"
+encoding_rs = "0.8"
+uuid = { version = "1", features = ["v4"] }
+getrandom = "0.3"
+base64 = "0.23"
+# Node crypto surface: digests, MACs, ciphers, KDFs, RSA.
+aes = "0.8"
+hmac = "0.12"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+sha3 = "0.10"
+pbkdf2 = "0.12"
+scrypt = "0.11"
+rsa = { version = "0.9", features = ["sha2"] }
+# node:zlib and the shim-deflate inflation in `api::embedded`. The `zlib-rs`
+# backend is pure Rust like miniz_oxide but roughly 2x faster (a port of
+# zlib's C, including the longest-match deflate path); it also provides the
+# `any_zlib` API surface (`new_with_window_bits`, `set_dictionary`) the
+# node:zlib stream implementation needs, which the default miniz_oxide backend
+# does not expose.
+flate2 = { version = "1.1", default-features = false, features = [
+    "zlib-rs",
+    "runtime_detection",
+] }
+brotli = "9"
+zstd = "0.13"
+# node:sqlite (`DatabaseSync`) over a bundled SQLite; the authorization hook
+# enforces the runtime's read/write fences.
+rusqlite = { version = "0.31", features = ["bundled", "hooks"] }
+# node:fs.watch (`fs_watch` module).
+notify = "8.2"
+# WHATWG URL parsing behind the `url` virtual module and `fs`'s `URL` paths.
+url = "2.5"
+# node:http's `fetch` and the client surface (`http` module). Native TLS is
+# the same choice `pir-core` made: this host has no vendored OpenSSL.
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "form",
+    "native-tls",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Diagnostics",
+    "Win32_System_Diagnostics_Debug",
+] }
+
+[features]
+# Every surface this crate ships today: the module loader/transpiler stack
+# (SWC), the embedded shims, the QuickJS host and the C-ABI bridge. The split
+# exists so a future pure-`pir-node` embedder can take the builtin ops alone.
+default = ["js-engine"]
+js-engine = [
+    "dep:rquickjs",
+    "dep:swc_ecma_parser",
+    "dep:swc_ecma_codegen",
+    "dep:swc_ecma_ast",
+    "dep:swc_ecma_transforms_base",
+    "dep:swc_ecma_transforms_typescript",
+    "dep:swc_common",
+]
+# Tiered JIT backend: `BaselineOnly` Cranelift, one compile worker, opt-in at
+# runtime with `PIR_EXT_JIT=1`. Not part of `default`: the measured policy
+# (docs/extensions.md) is a win on arithmetic loops and a small loss on the
+# call-dense shape extension modules are made of.
+js-jit = ["dep:rquickjs", "dep:quickjs-jit-runtime"]
+
+[dependencies.rquickjs]
+package = "quickjs-jit"
+version = "=0.14.2"
+features = ["futures", "loader", "parallel", "disable-assertions"]
+optional = true
+
+[dependencies.quickjs-jit-runtime]
+version = "=0.14.2"
+features = ["compiler", "parallel"]
+optional = true
+
+# TypeScript stripping and the ESM→CJS transform behind `require(esm)`.
+[dependencies.swc_ecma_parser]
+version = "46.0.0"
+optional = true
+
+[dependencies.swc_ecma_codegen]
+version = "32.0.3"
+optional = true
+
+[dependencies.swc_ecma_ast]
+version = "29.0.2"
+optional = true
+
+[dependencies.swc_ecma_transforms_base]
+version = "50.0.0"
+optional = true
+
+[dependencies.swc_ecma_transforms_typescript]
+version = "56.0.0"
+optional = true
+
+[dependencies.swc_common]
+version = "26.0.0"
+optional = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "warn"
+disallowed_types = "warn"
+wildcard_dependencies = "warn"
+negative_feature_names = "warn"
+missing_const_for_thread_local = "allow"
+
+# A minimal `node`-like CLI over this crate alone: the proof that the runtime
+# embeds without `pir` (and the shape an external consumer copies).
+[[example]]
+name = "node_like"
+required-features = ["js-engine"]

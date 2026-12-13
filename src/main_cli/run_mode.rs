@@ -259,7 +259,43 @@ pub(super) async fn run() -> Result<()> {
         // Same process-local handoff as `--perf-profile`: the mode plugin
         // reads it when it arms the verification floor. Newline-joined so a
         // command containing spaces survives the trip without a second
-        // encoding; commands cannot contain a newline.
+        // encoding.
+        //
+        // PIR-BIN-123: validate the values here, BEFORE the encoding turns
+        // them into something else. `PIR_CHECK` separates commands with `\n`
+        // and the mode plugin drops blank lines, so an empty value would be
+        // filtered out and the flag would silently become a no-op while the
+        // run still reports success; a value containing a newline would
+        // round-trip as several commands, and a model running only one of
+        // them could satisfy the gate. Both are silent reinterpretations of
+        // a user-declared correctness gate, so refuse them with the fix in
+        // the message. (`pir task` is exempt: its checks travel through
+        // `CheckSpec` and are executed as one script each.)
+        if let Some(index) = cli
+            .check
+            .iter()
+            .position(|command| command.trim().is_empty())
+        {
+            eprintln!(
+                "Error: --check value #{} is empty; a declared check must be a command that can \
+                 run and exit 0 (omit the flag if you do not want a check)",
+                index + 1
+            );
+            std::process::exit(1);
+        }
+        if let Some(index) = cli
+            .check
+            .iter()
+            .position(|command| command.contains('\n') || command.contains('\r'))
+        {
+            eprintln!(
+                "Error: --check value #{} contains a newline, which the check handoff uses as \
+                 its command separator; pass each command as its own --check, or join them with \
+                 `&&` / a script file so one value stays one command",
+                index + 1
+            );
+            std::process::exit(1);
+        }
         std::env::set_var("PIR_CHECK", cli.check.join("\n"));
     }
 
@@ -659,6 +695,41 @@ pub(super) async fn run() -> Result<()> {
         }
         builtins
     };
+
+    // PIR-BIN-122: `--check` has no owner outside the `mode` builtin. The CLI
+    // hands the declared commands over through `PIR_CHECK`, and only the mode
+    // plugin's `session_start` consumes it (`take_declared_checks_from_env`)
+    // before arming the verification floor at the next prompt boundary. A
+    // plan that excludes `builtin:mode` — `--no-extensions` drops every
+    // builtin, `disabledBuiltinExtensions: ["mode"]` removes this one, and a
+    // build without the `subagent` feature has no mode plugin at all — would
+    // otherwise run, ignore the flag and exit 0: a caller reading the exit
+    // status would record "claimed done" for a check that never ran. Refuse
+    // the combination before any host starts and name both ways to make the
+    // gate available. `pir task` is exempt: its checks travel through the
+    // durable `CheckSpec`, not this floor (see `task_owns_checks` above).
+    // Metadata commands (`--list-models` / `--help-extensions`) never run a
+    // prompt or claim work is verified, so a stray `--check` there is not a
+    // gate that could be lost; they keep their output path.
+    if host_loads_extensions
+        && !task_owns_checks
+        && !cli.is_metadata_command()
+        && !cli.check.is_empty()
+    {
+        let has_mode_builtin = extension_paths
+            .iter()
+            .any(|path| pir::plugins::builtin_name(&path.to_string_lossy()) == Some("mode"));
+        if !has_mode_builtin {
+            eprintln!(
+                "Error: --check requires the `mode` builtin, which owns the verification \
+                 floor, but this run's extension plan does not include it: the declared check \
+                 could never run and the run would report success. Load it explicitly with \
+                 `-e builtin:mode`, or drop `--no-extensions` / remove `mode` from \
+                 `disabledBuiltinExtensions`."
+            );
+            std::process::exit(1);
+        }
+    }
 
     // Upstream `loadExtensionPaths` failure semantics: an extension that
     // fails to load is a hard error with a `-ne` hint, before any mode starts.
@@ -1530,7 +1601,29 @@ pub(super) async fn run() -> Result<()> {
                         &file_text,
                         &entry.messages,
                     );
-                    if prompts.initial_message.is_none() {
+                    // Upstream `runPrintMode` runs an empty pass only when
+                    // NOTHING is promptable: `if (initialMessage)` guards the
+                    // initial turn, but the follow-up `messages` loop is
+                    // unconditional — so `pi "" "say hi"` (which
+                    // `buildInitialMessage` turns into no initial message plus
+                    // one follow-up) still prompts `say hi`. Gating on the
+                    // initial message alone dropped those follow-ups and exited
+                    // 0 without a single request.
+                    //
+                    // The opt-in breakpoint continuation is the one promptless
+                    // run that must still start: `pir print --resume` already
+                    // relaxes its own prompt requirement on the same
+                    // `(is_continuing && resume_on_error_enabled())`
+                    // condition; the bare entry shape had no counterpart here,
+                    // so `pir --resume` exited "no prompt given" while
+                    // `pir print --resume` continued the run. `run_print`
+                    // then substitutes the non-empty synthetic turn.
+                    let resume_continuation = (cli.continue_session || cli.resume)
+                        && pir::coding_agent::print::resume_on_error_enabled();
+                    if prompts.initial_message.is_none()
+                        && prompts.additional_messages.is_empty()
+                        && !resume_continuation
+                    {
                         if app_mode == AppMode::Json {
                             // Upstream print-mode.ts:122-127 still creates the
                             // session and writes its header when no prompt is
@@ -1880,7 +1973,7 @@ fn run_checkpoint_command(
 #[cfg(feature = "jobs")]
 fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> {
     use pir::coding_agent::cli::JobsCommand;
-    use pir::jobs::{JobSpec, JobStore, DEFAULT_CLEAN_AGE_DAYS};
+    use pir::jobs::{JobSpec, JobStore};
 
     let store = JobStore::with_root(pir::coding_agent::context::agent_dir().join("jobs"));
     match command {
@@ -1957,7 +2050,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
                         job.exit_code
                             .map(|code| code.to_string())
                             .unwrap_or_else(|| "-".to_owned()),
-                        job.spec.command
+                        job.spec.display_command()
                     );
                 }
             }
@@ -1975,7 +2068,7 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
             } else {
                 println!("id: {}", meta.id);
                 println!("status: {}", meta.status_line());
-                println!("command: {}", meta.spec.command);
+                println!("command: {}", meta.spec.display_command());
                 println!("cwd: {}", meta.spec.cwd.display());
                 println!(
                     "pid: {}  supervisor: {}",
@@ -2084,12 +2177,9 @@ fn run_jobs_command(command: pir::coding_agent::cli::JobsCommand) -> Result<()> 
             all,
             json,
         } => {
-            let days = if older_than_days == 0 {
-                DEFAULT_CLEAN_AGE_DAYS
-            } else {
-                older_than_days
-            };
-            let report = store.clean(std::time::Duration::from_secs(days * 86_400), all);
+            let seconds =
+                pir::jobs::clean_age(older_than_days).map_err(|error| anyhow::anyhow!(error))?;
+            let report = store.clean(seconds, all);
             let had_errors = !report.errors.is_empty();
             if json {
                 println!(
@@ -2195,13 +2285,14 @@ fn dry_run_report(
     policy: &pir::session_manager::SessionRetentionPolicy,
 ) -> pir::session_manager::PruneReport {
     use pir::session_manager::{
-        is_durable_task_store_root, plan_session_prune, scan_session_files_with_notices,
-        PruneReport, SessionRetentionPolicy,
+        is_durable_task_store_root, plan_session_prune_report, PruneReport, SessionRetentionPolicy,
     };
 
-    /// Plan one directory WITHOUT deleting: the dry run must mirror the real
-    /// pass's decisions (including the durable-store refusal) without its
-    /// mutations.
+    /// Plan one directory WITHOUT deleting. The per-file decisions (the live
+    /// writer lock, the 1h active-write safety window, the header re-read)
+    /// live in `plan_session_prune_report`, so this loop only has to walk and
+    /// merge — the dry run and the real pass cannot disagree about what is
+    /// deletable right now (PIR-BIN-126).
     fn plan_dir(dir: &std::path::Path, policy: &SessionRetentionPolicy, report: &mut PruneReport) {
         if is_durable_task_store_root(dir) {
             report.notices.push(format!(
@@ -2210,13 +2301,7 @@ fn dry_run_report(
             ));
             return;
         }
-        let (files, notices) = scan_session_files_with_notices(dir);
-        let plan = plan_session_prune(files, policy, std::time::SystemTime::now(), None);
-        report.kept += plan.kept;
-        report.removed.extend(plan.remove);
-        // Ignored files are informational, not failures (they were never
-        // eligible for deletion).
-        report.notices.extend(notices);
+        report.merge(plan_session_prune_report(dir, policy, None));
     }
 
     fn visit(

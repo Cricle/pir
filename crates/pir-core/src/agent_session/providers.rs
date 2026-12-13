@@ -350,12 +350,12 @@ impl AgentSession {
 pub(super) fn session_registry_event_stream(
     registry: Arc<ProviderRegistry>,
     session_key: crate::ai::provider::ProviderSessionKey,
-    model: crate::ai::types::Model,
-    options: crate::ai::types::StreamOptions,
+    model: pir_ai_types::Model,
+    options: pir_ai_types::StreamOptions,
 ) -> EventStreamFn {
     let base_thinking = options
         .reasoning
-        .unwrap_or(crate::ai::types::ThinkingLevel::Off);
+        .unwrap_or(pir_ai_types::ThinkingLevel::Off);
     Box::new(move |request: ProviderRequest| {
         let model = request.model.unwrap_or_else(|| model.clone());
         let mut options = options.clone();
@@ -1340,10 +1340,10 @@ impl AgentSession {
     pub async fn login_provider(
         &self,
         provider_id: &str,
-        auth_type: crate::ai::types::AuthType,
+        auth_type: pir_ai_types::AuthType,
         interaction: &dyn crate::ai::auth::AuthInteraction,
         options: &crate::ai::auth::LoginOptions,
-    ) -> crate::ai::error::AiResult<crate::plugins::services::ProviderAuth> {
+    ) -> pir_ai_types::error::AiResult<crate::plugins::services::ProviderAuth> {
         self.registry
             .login_for_session(
                 &self.provider_session_key(),
@@ -1389,7 +1389,7 @@ impl AgentSession {
     pub async fn get_auth_for_provider(
         &self,
         provider_id: &str,
-    ) -> crate::ai::error::AiResult<Option<crate::ai::types::AuthResult>> {
+    ) -> pir_ai_types::error::AiResult<Option<pir_ai_types::AuthResult>> {
         let session = self.provider_session_key();
         let model = self
             .registry
@@ -1399,7 +1399,7 @@ impl AgentSession {
             .or_else(|| {
                 (self.current_model().provider == provider_id).then(|| self.current_model())
             })
-            .ok_or_else(|| crate::ai::error::AiError::UnknownProvider(provider_id.to_string()))?;
+            .ok_or_else(|| pir_ai_types::error::AiError::UnknownProvider(provider_id.to_string()))?;
         self.registry.get_auth_for_session(&session, &model).await
     }
 
@@ -1772,7 +1772,7 @@ impl AgentSession {
                     applied_all = false;
                     continue;
                 }
-                let overridden: Vec<crate::ai::types::Model> = existing
+                let overridden: Vec<pir_ai_types::Model> = existing
                     .into_iter()
                     .map(|mut model| {
                         model.base_url = base_url.to_string();
@@ -2299,7 +2299,7 @@ fn route_virtual_model(
 pub async fn resolve_virtual_request(
     registry: &ProviderRegistry,
     model: &Model,
-    context: &mut Arc<crate::ai::types::Context>,
+    context: &mut Arc<pir_ai_types::Context>,
     thinking_level: Option<&str>,
 ) -> Result<Option<(crate::ai::virtual_::VirtualModelRegistration, Model)>, String> {
     if !crate::ai::virtual_::is_virtual_model(model) {
@@ -2550,9 +2550,9 @@ fn parse_provider_models(config: &serde_json::Value) -> Result<Vec<Model>, Strin
         // which catalog operations (stream / generateImages / classify) can
         // reach the model.
         let model_type = match model.get("type").and_then(serde_json::Value::as_str) {
-            Some("image") => crate::ai::types::ModelKind::Image,
-            Some("classifier") => crate::ai::types::ModelKind::Classifier,
-            _ => crate::ai::types::ModelKind::Chat,
+            Some("image") => pir_ai_types::ModelKind::Image,
+            Some("classifier") => pir_ai_types::ModelKind::Classifier,
+            _ => pir_ai_types::ModelKind::Chat,
         };
         parsed.push(Model {
             id: id.to_string(),
@@ -2685,8 +2685,8 @@ fn parse_thinking_level_map(
 
 /// Per-model `cost` (upstream `{input, output, cacheRead, cacheWrite}` plus
 /// optional request-wide `tiers`).
-fn parse_model_cost(model: &serde_json::Value) -> crate::ai::types::ModelCost {
-    let rates = |value: Option<&serde_json::Value>| crate::ai::types::ModelCostRates {
+fn parse_model_cost(model: &serde_json::Value) -> pir_ai_types::ModelCost {
+    let rates = |value: Option<&serde_json::Value>| pir_ai_types::ModelCostRates {
         input: value
             .and_then(|cost| cost.get("input"))
             .and_then(JsonValue::as_f64)
@@ -2705,7 +2705,7 @@ fn parse_model_cost(model: &serde_json::Value) -> crate::ai::types::ModelCost {
             .unwrap_or(0.0),
     };
     let cost = model.get("cost");
-    crate::ai::types::ModelCost {
+    pir_ai_types::ModelCost {
         rates: rates(cost),
         tiers: cost
             .and_then(|cost| cost.get("tiers"))
@@ -2713,7 +2713,7 @@ fn parse_model_cost(model: &serde_json::Value) -> crate::ai::types::ModelCost {
             .map(|tiers| {
                 tiers
                     .iter()
-                    .map(|tier| crate::ai::types::ModelCostTier {
+                    .map(|tier| pir_ai_types::ModelCostTier {
                         input_tokens_above: tier
                             .get("inputTokensAbove")
                             .and_then(JsonValue::as_u64)
@@ -3082,6 +3082,71 @@ fn models_json_api_keys(agent_dir: &Path) -> std::collections::BTreeMap<String, 
 }
 
 impl AgentSession {
+    /// Mirror of [`Self::request_api_key_for`] as a yes/no question:
+    /// "could this session actually send a request to `provider_id`?"
+    ///
+    /// Mirrors the sources [`Self::request_api_key_for`] resolves for a
+    /// request, so the "available models" list and the request path agree:
+    ///
+    /// 1. the explicit key the session was built with, but only for the
+    ///    provider it was resolved for ([`AgentSessionConfig::api_key`]);
+    /// 2. a key an extension registered for this provider
+    ///    (`pi.registerProvider({apiKey})`);
+    /// 3. the provider's `models.json` `apiKey`
+    ///    ([`Self::request_api_key_for`] resolves it through the same
+    ///    stamp-cached map; the cached read is what keeps this a cheap,
+    ///    synchronous check);
+    /// 4. a stored `auth.json` credential (api-key or OAuth) or a set
+    ///    api-key/bearer environment variable, decided by
+    ///    [`ProviderRegistry::check_auth_sync`] against this registry's own
+    ///    auth context (so a test's map context is honoured, not the process
+    ///    environment).
+    ///
+    /// Upstream's `ModelRuntime.getAvailableSnapshot()` filters to
+    /// `configuredProviders`; without it every built-in catalog row is
+    /// reported as available even when its provider cannot be used.
+    ///
+    /// A provider with NO declared credential source is treated as configured:
+    /// keyless local endpoints (a `models.json` provider with a bare
+    /// `baseUrl`) are deliberately usable, and upstream's "every provider has
+    /// auth semantics" rule means an empty `api_key_auth` here is a build with
+    /// no env-var knowledge, not a permanent lockout.
+    pub(super) fn provider_is_configured(&self, provider_id: &str) -> bool {
+        if let Some(api_key) = &self.api_key {
+            if api_key.provider == provider_id {
+                return true;
+            }
+        }
+        if self
+            .extension_api_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(provider_id)
+        {
+            return true;
+        }
+        if models_json_api_keys(&self.agent_dir).contains_key(provider_id) {
+            return true;
+        }
+        // The provider's own declared source plus any stored `auth.json`
+        // credential. `check_auth_sync` is an exact mirror of `check_auth`,
+        // so its `Some(false)` also covers a provider that declares NO
+        // credential source at all; those are the keyless local endpoints
+        // (a `models.json` provider with a bare `baseUrl`) that upstream
+        // deliberately keeps usable, so an empty declaration means
+        // "configured". An unknown provider (a virtual model whose physical id
+        // has no box) stays visible too: dropping the row would hide a model
+        // the session can still route.
+        match self.registry.check_auth_sync(provider_id) {
+            None => true,
+            Some(true) => true,
+            Some(false) => self
+                .registry
+                .provider_api_key_auth_is_empty(provider_id)
+                .unwrap_or(true),
+        }
+    }
+
     /// The API key to send with a request that runs under `model`.
     ///
     /// Provider-scoped by construction, in precedence order:

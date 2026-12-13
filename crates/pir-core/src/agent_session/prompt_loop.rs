@@ -64,6 +64,25 @@ pub struct BeforeAgentStartDispatch<'a> {
 pub struct BeforeAgentStartOutcome {
     /// A handler-replaced or options-rendered system prompt for this run.
     pub system_prompt: Option<String>,
+    /// The structured sections behind [`Self::system_prompt`] when the prompt
+    /// came from a handler-mutated `systemPromptOptions` (PIR-BIN-119). The
+    /// host records THIS shape as the run's system declaration so a later
+    /// resume replays what the model actually saw, not the pre-dispatch
+    /// snapshot. `None` when no handler changed the options (the host keeps
+    /// its own cached sections) or when a handler returned opaque forced text
+    /// (upstream records no sections for a forced prompt).
+    pub system_prompt_sections: Option<crate::system_prompt::SystemPromptSections>,
+    /// The active tool names a handler explicitly chose for this run
+    /// (PIR-BIN-120). Upstream `_prepareRun` compares the post-dispatch
+    /// `systemPromptOptions.selectedTools` with the pre-dispatch snapshot; an
+    /// explicit edit wins over the live loadout, and
+    /// `_preparePromptAndToolLoadout` then applies it via `_applyToolLoadout`,
+    /// so the request's declarations follow the same list. `Some` also when a
+    /// handler called `pi.setActiveTools()` during the dispatch (the live
+    /// override store changed): upstream then uses `getActiveToolNames()`,
+    /// which is that store. The host writes the list into its active-set cell
+    /// before deriving this run's loadout.
+    pub selected_tools: Option<Vec<String>>,
     /// Custom messages handlers injected ahead of the turn. The caller
     /// delivers them through its own queue/preamble (AgentSession enqueues
     /// steering; print appends them to the starting context).
@@ -107,6 +126,21 @@ pub async fn dispatch_before_agent_start_with_rules(
         payload["images"] =
             serde_json::to_value(request.images).unwrap_or(JsonValue::Array(Vec::new()));
     }
+    // The plugin-level declaration filter BEFORE the handlers run. The `mode`
+    // builtin chooses the task lane during this same emit, so its hidden set
+    // grows here; a handler that also mutates `systemPromptOptions` would
+    // otherwise re-render the prompt from the pre-dispatch `hiddenTools` and
+    // advertise tools the lane just hid (PIR-BIN-118). Upstream corrects
+    // `options.hiddenTools = [..._hiddenDeclarations]` AFTER the handlers
+    // (`_preparePromptAndToolLoadout`), then renders.
+    let plugin_hidden_before = plugins.hidden_tool_declarations();
+    // PIR-BIN-120: `pi.setActiveTools()` called from a handler writes the
+    // runtime's override store (never the options object). Upstream treats
+    // that store as the run's loadout when the handler did not edit
+    // `selectedTools` explicitly (`result.systemPromptOptions.selectedTools =
+    // this.getActiveToolNames()`). Capture it before the emit to tell a call
+    // made by this dispatch from an earlier session-level one.
+    let plugin_tools_before = plugins.active_tools_override();
     let outcome = match plugins.emit("before_agent_start", &mut payload).await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -125,6 +159,32 @@ pub async fn dispatch_before_agent_start_with_rules(
         .get("systemPrompt")
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
+    let mut system_prompt_sections: Option<crate::system_prompt::SystemPromptSections> = None;
+    // PIR-BIN-120: an explicit handler edit of `selectedTools` is the run's
+    // active set (upstream `_prepareRun` compares against the pre-dispatch
+    // snapshot and `_preparePromptAndToolLoadout` applies the result through
+    // `_applyToolLoadout`). Detect it from the final options object before the
+    // plugin-hidden correction below; the host turns it into its active-set
+    // cell so the request declarations follow the same names the prompt does.
+    let mut selected_tools: Option<Vec<String>> = None;
+    if let Some(options) = payload.get("systemPromptOptions") {
+        if options != &request.system_prompt_options && request.system_prompt_options.is_object() {
+            let before_selected =
+                SystemPromptOptions::from_json(&request.system_prompt_options).selected_tools;
+            let after_selected = SystemPromptOptions::from_json(options).selected_tools;
+            if after_selected != before_selected {
+                selected_tools = Some(after_selected);
+            }
+        }
+    }
+    if selected_tools.is_none() {
+        let plugin_tools_after = plugins.active_tools_override();
+        if plugin_tools_after != plugin_tools_before {
+            if let Some(names) = plugin_tools_after {
+                selected_tools = Some(names);
+            }
+        }
+    }
     // The mutable options object is shared across handlers and rides the
     // payload home (in-place edits and full replacements alike). When it
     // changed, this run renders its prompt from the final object with the
@@ -132,9 +192,64 @@ pub async fn dispatch_before_agent_start_with_rules(
     // systemPromptOptions)`).
     if let Some(options) = payload.get("systemPromptOptions") {
         if options != &request.system_prompt_options {
-            let rendered =
-                SystemPromptOptions::from_json(options).render_with_rules(package_dir, self_check);
-            system_prompt = Some(rendered);
+            // PIR-BIN-118: the render must use the POST-dispatch declaration
+            // filter. Replace only the plugin-level contribution: names the
+            // pre-dispatch snapshot already carried leave, the current set
+            // joins; any other hidden entry (registry-non-declared,
+            // `prepareLoadout` hides) the host put there is preserved.
+            let mut options = options.clone();
+            let plugin_hidden_after = plugins.hidden_tool_declarations();
+            if let Some(object) = options.as_object_mut() {
+                let mut hidden: Vec<String> = object
+                    .get("hiddenTools")
+                    .and_then(JsonValue::as_array)
+                    .map(|names| {
+                        names
+                            .iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                hidden.retain(|name| !plugin_hidden_before.contains(name));
+                for name in plugin_hidden_after {
+                    if !hidden.iter().any(|existing| existing == &name) {
+                        hidden.push(name);
+                    }
+                }
+                object.insert(
+                    "hiddenTools".to_owned(),
+                    JsonValue::Array(hidden.into_iter().map(JsonValue::String).collect()),
+                );
+            }
+            let mut parsed = SystemPromptOptions::from_json(&options);
+            // PIR-BIN-120: when the handler chose a new selection, the
+            // snapshot's `hiddenTools` still describes the OLD active set — a
+            // tool the handler switched ON is listed there only because it
+            // was inactive before, and would be filtered out of the prompt
+            // even though the request now declares it. Upstream rewrites
+            // `hiddenTools = [..._hiddenDeclarations]` from the applied
+            // loadout BEFORE rendering. Drop the newly-selected names, minus
+            // the ones the plugin-level declaration filter still hides (the
+            // `mode` lane's narrowing stays authoritative: a selected name
+            // outside the lane is declared nowhere, so the prompt must not
+            // advertise it either).
+            if let Some(selected) = selected_tools.as_deref() {
+                let plugin_hidden_after = plugins.hidden_tool_declarations();
+                parsed.hidden_tools.retain(|name| {
+                    !selected.iter().any(|selected| selected == name)
+                        || plugin_hidden_after.iter().any(|hidden| hidden == name)
+                });
+            }
+            // PIR-BIN-119: record the sections this render produces, so the
+            // host's system declaration stores the prompt the model actually
+            // sees (a `memory_brief` section added by a handler included),
+            // not the pre-dispatch cache snapshot. A forced prompt is opaque
+            // and records no sections, like upstream `buildSystemPromptState`.
+            if parsed.forced_prompt().is_none() {
+                system_prompt_sections = Some(parsed.sections_with_rules(package_dir, self_check));
+            }
+            system_prompt = Some(parsed.render_with_rules(package_dir, self_check));
         }
     }
     // Handlers may inject custom messages ahead of the turn. Upstream
@@ -155,6 +270,8 @@ pub async fn dispatch_before_agent_start_with_rules(
     }
     BeforeAgentStartOutcome {
         system_prompt,
+        system_prompt_sections,
+        selected_tools,
         injected_messages,
     }
 }
@@ -218,7 +335,7 @@ pub fn trim_ephemeral_history(
     let mut reason: Option<&'static str> = None;
     for (index, message) in messages.iter().enumerate().rev() {
         let next_tokens =
-            kept_tokens.saturating_add(crate::compaction::estimate_message_tokens(message));
+            kept_tokens.saturating_add(pir_ai_types::tokens::estimate_message_tokens(message));
         let next_count = messages.len() - index;
         if next_count > max_messages {
             reason = Some("messages");
@@ -244,6 +361,14 @@ pub fn trim_ephemeral_history(
         .position(|message| matches!(message, Message::User(_)))
     {
         keep_from += user_offset;
+        // Keep the leading system declaration that governs this turn's
+        // request: the retained window must still declare the prompt/tool
+        // state (upstream's in-memory manager projects the declaration ahead
+        // of every retained user turn). Walk back over the contiguous system
+        // messages directly before the window start.
+        while keep_from > 0 && matches!(messages[keep_from - 1], Message::System(_)) {
+            keep_from -= 1;
+        }
     }
     if keep_from > 0 {
         let dropped = keep_from;
@@ -612,7 +737,7 @@ impl AgentSession {
         }
         let context = std::mem::replace(
             &mut result.context,
-            Arc::new(crate::ai::types::Context::default()),
+            Arc::new(pir_ai_types::Context::default()),
         );
         let Ok(context) = Arc::try_unwrap(context) else {
             // A host event still holds the run result; do not deep-clone the
@@ -806,6 +931,44 @@ struct PreambleAppend {
     /// Wire shape for `entry_appended` (a custom entry keeps its
     /// `role: "custom"` shape; a regular entry uses the finalized message).
     wire: JsonValue,
+}
+
+/// The three payload parts of a run's leading system declaration (upstream
+/// `_prepareRun`'s `SystemMessage`: `content: ""` plus whichever of these are
+/// present).
+struct InitialSystemDeclaration {
+    /// The section patch the transcript does not carry yet (`None` when every
+    /// rendered section is already replayed).
+    sections: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// Tool definitions this request adds (new or redefined).
+    tools_added: Option<Vec<pir_ai_types::Tool>>,
+    /// Declared tools that stop being available.
+    tools_removed: Option<Vec<pir_ai_types::ToolReference>>,
+}
+
+/// [`InitialSystemDeclaration::sections`]'s plain map from a section diff.
+fn section_patch_map(
+    changes: &crate::system_prompt::SectionChanges,
+) -> std::collections::BTreeMap<String, Option<String>> {
+    let mut patch = std::collections::BTreeMap::new();
+    for (section, text) in &changes.changed {
+        patch.insert(section.tag(), Some(text.clone()));
+    }
+    for section in &changes.removed {
+        patch.insert(section.tag(), None);
+    }
+    patch
+}
+
+/// Whether two tool definitions declare the same interface to the model
+/// (upstream `declarationsEqual`, transcript.ts:140-142): name, description,
+/// parameters and the constrained-sampling hint. A redefinition must be
+/// re-sent, so every field participates.
+fn declarations_equal(left: &pir_ai_types::Tool, right: &pir_ai_types::Tool) -> bool {
+    left.name == right.name
+        && left.description == right.description
+        && left.parameters == right.parameters
+        && left.constrained_sampling == right.constrained_sampling
 }
 
 impl AgentSession {
@@ -1191,6 +1354,148 @@ impl AgentSession {
     /// session; the append helper checks it under the storage lock and the
     /// run is failed before its first provider request (continuing would have
     /// to send a request whose starting message will never be persisted).
+    ///
+    /// The leading system declaration of a run (upstream `_prepareRun`:
+    /// `_preparePromptAndToolLoadout(...)` → `messages.unshift(updateMessage)`,
+    /// agent-session.ts:2036-2083).
+    ///
+    /// The message is `content: ""` plus the `sections` PATCH the transcript
+    /// does not carry yet: the desired set is the live prompt's rendered
+    /// sections and the previous set is the transcript's replayed patches, so
+    /// the FIRST prompt of a session declares the whole prompt and a later one
+    /// declares only what changed — exactly upstream's
+    /// `diffSystemPromptSections(getCurrentSystemMessage(messages)?.sections,
+    /// buildSystemPromptSections(options))`.
+    ///
+    /// The tool fields are left to the loop's `declareToolChanges`, which
+    /// MERGES its delta into this pending message (upstream
+    /// `withToolChanges`); a host that pre-filled them would double the
+    /// record. `None` when the prompt has no structured sections (an opaque
+    /// host-supplied prompt) — upstream's `_preparePromptAndToolLoadout`
+    /// returns `undefined` there as well.
+    ///
+    /// Persistence: a stored transcript gets the row appended HERE, before the
+    /// starting user message, so the file opens `system → user` (upstream
+    /// `_prepareRun` unshifts the message into the prompts, and
+    /// `_handleAgentEvent` persists it at its `message_end` — i.e. before the
+    /// user message the same run appended). The returned entry is
+    /// ANNOUNCE-ONLY: the loop emits the lifecycle pair but must not append or
+    /// persist a second copy. A store-less session keeps an in-memory twin in
+    /// `LoopResult::preamble` (no row), so the loop appends and the caller
+    /// extends its in-memory transcript.
+    ///
+    /// The row append runs on the blocking pool: this is an async function
+    /// because the storage lock is an async mutex, and the append itself is a
+    /// synchronous write (see `SessionManager::append_message_off_thread`).
+    async fn prepare_initial_system_declaration(
+        &self,
+        transcript: &[Message],
+        definitions: &[pir_ai_types::Tool],
+        rendered_sections: Option<&crate::system_prompt::SystemPromptSections>,
+    ) -> Option<agent_loop::PreambleMessage> {
+        let facts = self
+            .initial_system_declaration_facts(transcript, definitions, rendered_sections)
+            .ok()
+            .flatten()?;
+        let timestamp = pir_ai_types::util::now_ms();
+        let message = Message::System(pir_ai_types::UserMessage {
+            role: pir_ai_types::UserRole::System,
+            content: Vec::new(),
+            tools_added: facts.tools_added,
+            tools_removed: facts.tools_removed,
+            sections: facts.sections,
+            timestamp,
+        });
+        // The loop appends and persists it BEFORE the starting user message, so
+        // the transcript's row order is `system → user`. The caller attaches
+        // `preamble_persist_fn` (the preamble sink does NOT claim a produced-
+        // message ledger ordinal: the declaration is a starting message, not
+        // one the post-run batch re-appends).
+        Some(agent_loop::PreambleMessage {
+            message,
+            wire: None,
+            append: true,
+            persist: None,
+        })
+    }
+
+    /// The leading system declaration's three payload parts, or `None` when
+    /// the transcript already carries everything the run would declare.
+    fn initial_system_declaration_facts(
+        &self,
+        transcript: &[Message],
+        definitions: &[pir_ai_types::Tool],
+        rendered_sections: Option<&crate::system_prompt::SystemPromptSections>,
+    ) -> crate::Result<Option<InitialSystemDeclaration>> {
+        let sections = match rendered_sections {
+            Some(sections) => Some(sections.clone()),
+            None => self.prompt_sections_snapshot(),
+        };
+        let Some(sections) = sections else {
+            return Ok(None);
+        };
+        let mut previous = crate::system_prompt::SystemPromptSections::default();
+        for message in transcript {
+            let Message::System(system) = message else {
+                continue;
+            };
+            if let Some(patch) = &system.sections {
+                crate::system_prompt::replay_sections_patch(&mut previous, patch);
+            }
+        }
+        let changes = crate::system_prompt::diff_sections(&previous, &sections);
+        let patch = section_patch_map(&changes);
+        // Tool delta: the request's executable declarations vs the names the
+        // transcript already declares (upstream `getToolStateChanges`). A
+        // redefinition counts as a removal + addition (a changed schema must
+        // be re-sent), which `declarations_equal` encodes.
+        let tools = definitions;
+        let mut recorded: Vec<pir_ai_types::Tool> = Vec::new();
+        for message in transcript {
+            let Message::System(system) = message else {
+                continue;
+            };
+            for reference in system.tools_removed.iter().flatten() {
+                recorded.retain(|tool| tool.name != reference.name);
+            }
+            for tool in system.tools_added.iter().flatten() {
+                match recorded
+                    .iter_mut()
+                    .find(|existing| existing.name == tool.name)
+                {
+                    Some(existing) => *existing = tool.clone(),
+                    None => recorded.push(tool.clone()),
+                }
+            }
+        }
+        let mut tools_added: Vec<pir_ai_types::Tool> = Vec::new();
+        let mut tools_removed: Vec<pir_ai_types::ToolReference> = Vec::new();
+        for tool in tools {
+            match recorded.iter().find(|existing| existing.name == tool.name) {
+                None => tools_added.push(tool.clone()),
+                Some(existing) if !declarations_equal(existing, tool) => {
+                    tools_added.push(tool.clone())
+                }
+                Some(_) => {}
+            }
+        }
+        for tool in &recorded {
+            if !tools.iter().any(|current| current.name == tool.name) {
+                tools_removed.push(pir_ai_types::ToolReference {
+                    name: tool.name.clone(),
+                });
+            }
+        }
+        if patch.is_empty() && tools_added.is_empty() && tools_removed.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(InitialSystemDeclaration {
+            sections: (!patch.is_empty()).then_some(patch),
+            tools_added: (!tools_added.is_empty()).then_some(tools_added),
+            tools_removed: (!tools_removed.is_empty()).then_some(tools_removed),
+        }))
+    }
+
     fn preamble_persist_fn(
         &self,
         append: PreambleAppend,
@@ -1590,7 +1895,7 @@ impl AgentSession {
         // tool declarations are large never compacts at prompt start (A2-01).
         // The settle loop still builds its own per-iteration loadout; this one
         // exists only for the gate's estimate.
-        let gate_tools: Option<Vec<crate::ai::types::Tool>> = if self.compaction_config().is_some()
+        let gate_tools: Option<Vec<pir_ai_types::Tool>> = if self.compaction_config().is_some()
         {
             Some(
                 self.build_tool_loadout(self.plugins.as_deref())
@@ -1735,6 +2040,13 @@ impl AgentSession {
         // run carries `prompt`/`images`, a custom run carries the starting
         // `message` and no `prompt`.
         let mut run_system_prompt = self.system_prompt_snapshot();
+        // PIR-BIN-119: when a handler mutated `systemPromptOptions`, the
+        // dispatch rendered the prompt and returns its structured sections;
+        // the run's declaration records THOSE, so the transcript replays what
+        // the model saw (a `memory_brief` section included) rather than the
+        // pre-dispatch cache snapshot.
+        let mut run_system_prompt_sections: Option<crate::system_prompt::SystemPromptSections> =
+            None;
         // A `before_agent_start` handler may replace the prompt for this run;
         // that decision is fixed, so the per-iteration refresh below must not
         // overwrite it (D6).
@@ -1788,9 +2100,22 @@ impl AgentSession {
                         != crate::config::settings::PerformanceProfile::Efficient,
                 )
                 .await;
+                run_system_prompt_sections = before.system_prompt_sections;
                 if let Some(prompt) = before.system_prompt {
                     run_system_prompt = Some(prompt);
                     run_system_prompt_overridden = true;
+                }
+                // PIR-BIN-120: a handler that edited `selectedTools` (or called
+                // `setActiveTools` during this dispatch) chooses this run's
+                // active set. Write it into the session's override cell before
+                // the settle loop builds the loadout, exactly like upstream
+                // `_prepareRun` applying `_applyToolLoadout(options.selectedTools)`
+                // before `_preparePromptAndToolLoadout`. The loadout's
+                // `active_names_after` normalizes order and drops unknown names.
+                if let Some(names) = before.selected_tools {
+                    if let Ok(mut override_names) = self.active_tools_override.write() {
+                        *override_names = Some(names);
+                    }
                 }
                 for message in before.injected_messages {
                     self.enqueue_steering(agent_loop::PromptMessage::text(message));
@@ -2096,6 +2421,46 @@ impl AgentSession {
             // contents, so this is only the naming.
             let tools = Arc::clone(&loadout.registry);
             let current_model = self.current_model();
+
+            // The leading system declaration (upstream `_prepareRun`:
+            // `_preparePromptAndToolLoadout(result.systemPromptOptions)` then
+            // `messages.unshift(updateMessage)` — agent-session.ts:2036-2083).
+            // It is built from the SAME sections the live prompt renders
+            // (`prompt_sections_snapshot`) and the SAME definitions this
+            // iteration requests (`loadout.definitions`), diffed against what
+            // the transcript already replays — upstream's
+            // `diffSystemPromptSections` + `getToolStateChanges`.
+            //
+            // Order: the loop's `runAgentLoop` announces
+            // `initialMessages = declareToolChanges(context, prompts)` BEFORE
+            // the prompts (agent-loop.ts:119-131, :342-372). Handing the
+            // declaration to the loop as the FIRST preamble entry reproduces
+            // that; the loop's own per-request `declareToolChanges` then finds
+            // the transcript already declares this set and stays silent.
+            if let Some(mut declaration) = self
+                .prepare_initial_system_declaration(
+                    &messages,
+                    &loadout.definitions,
+                    run_system_prompt_sections.as_ref(),
+                )
+                .await
+            {
+                // The preamble sink (not the produced-message sink): a
+                // starting message must not claim a ledger ordinal, or the
+                // post-run batch would mistake the ordinal that follows for
+                // already-persisted and skip the run's aborted terminal
+                // (`rpc_new_session_mid_stream_aborts_and_preserves_the_outgoing_turn`).
+                declaration.persist = self.preamble_persist_fn(
+                    PreambleAppend {
+                        custom: None,
+                        wire: serde_json::to_value(&declaration.message)
+                            .unwrap_or(serde_json::Value::Null),
+                    },
+                    Arc::clone(&preamble_failure),
+                    persist_ledger.run_session_id(),
+                );
+                preamble.insert(0, declaration);
+            }
 
             // Session environment for tools that spawn their own agent runs (the
             // `subagent` builtin): the dispatch defaults (model/thinking) mirror
@@ -2450,7 +2815,7 @@ impl AgentSession {
                     provider: current_model.provider.clone(),
                     model: current_model.id.clone(),
                     stop_reason: StopReason::Aborted,
-                    timestamp: crate::ai::util::now_ms(),
+                    timestamp: pir_ai_types::util::now_ms(),
                     ..AssistantMessage::default()
                 };
                 result.terminal = aborted.clone();
@@ -2477,11 +2842,11 @@ impl AgentSession {
                 // 3044), so a mid-run `set_model` is reflected here too
                 // (PIR-SDK-010).
                 let threshold_model = self.threshold_model_for(&self.current_model());
-                let terminal_overflow = crate::ai::util::is_context_overflow(
+                let terminal_overflow = pir_ai_types::util::is_context_overflow(
                     &result.terminal,
                     Some(threshold_model.context_window),
                 );
-                let recoverable_length = crate::ai::util::is_recoverable_length(
+                let recoverable_length = pir_ai_types::util::is_recoverable_length(
                     &result.terminal,
                     threshold_model.max_tokens,
                 );
@@ -2950,8 +3315,7 @@ impl AgentSession {
                     let compacted = {
                         let metas =
                             compaction::ProjectionEntryMeta::from_projection(&projection.entries);
-                        let refs =
-                            compaction::ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+                        let refs = compaction::projection_cut_refs(&metas, &projection.messages);
                         match compaction::prepare_compaction_refs(&refs, &branch, &config) {
                             Some(preparation) => {
                                 // `session_before_compact` (overflow): a

@@ -8,8 +8,8 @@
 use pir::ai::api::google::{
     build_google_body, clamp_google_thinking_level, convert_google_contents,
     google_thinking_budget, map_stop_reason, parse_google_sse, requires_tool_call_id,
-    resolve_google_thinking_level, uses_google_thinking_level, GoogleGenerativeAiProvider,
-    GOOGLE_API_ID, GOOGLE_BASE_URL,
+    resolve_google_thinking_level, resolve_thought_signature, uses_google_thinking_level,
+    GoogleGenerativeAiProvider, GOOGLE_API_ID, GOOGLE_BASE_URL,
 };
 use pir::ai::provider::Provider;
 use pir::ai::providers::{DynamicProviderConfig, RegisterDynamicProvider};
@@ -146,6 +146,36 @@ fn tool_result(tool_call_id: &str, tool_name: &str, text: &str, is_error: bool) 
 // ---------------------------------------------------------------------------
 // Golden request-body serialization
 // ---------------------------------------------------------------------------
+
+/// The proto3 JSON mapping accepts URL-safe base64 signatures, and Gemini-
+/// compatible hosts return them (upstream `google-shared.ts:199-205`:
+/// `/^[A-Za-z0-9+/_-]+={0,2}$/`). A standard-only charset dropped the
+/// signature and lost the thought context on replay.
+#[test]
+fn thought_signatures_accept_the_url_safe_base64_alphabet() {
+    // `+`/`/` (standard) and `-`/`_` (URL-safe) are both valid. Proto3
+    // base64 is an unpadded-or-padded multiple of 4, so the sample is 8 chars.
+    assert_eq!(
+        resolve_thought_signature(true, Some(VALID_SIGNATURE)).as_deref(),
+        Some(VALID_SIGNATURE)
+    );
+    assert_eq!(
+        resolve_thought_signature(true, Some("abc-_A0=")).as_deref(),
+        Some("abc-_A0=")
+    );
+    assert_eq!(
+        resolve_thought_signature(true, Some("a-b_c+d/")).as_deref(),
+        Some("a-b_c+d/"),
+        "mixed alphabets decode the same bytes"
+    );
+    // Non-base64 characters, wrong padding and a bad length still reject.
+    assert!(resolve_thought_signature(true, Some("***=")).is_none());
+    assert!(resolve_thought_signature(true, Some("a===")).is_none());
+    assert!(resolve_thought_signature(true, Some("ab")).is_none());
+    assert!(resolve_thought_signature(true, Some("=abc")).is_none());
+    // Cross-provider/model signatures are still dropped.
+    assert!(resolve_thought_signature(false, Some(VALID_SIGNATURE)).is_none());
+}
 
 #[test]
 fn golden_request_body_matches_upstream_shapes() {

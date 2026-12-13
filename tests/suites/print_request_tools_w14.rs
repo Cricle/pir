@@ -637,7 +637,17 @@ fn assert_plugin_tools_declared(names: &[String]) {
 /// exactly the nine default-active core tools.
 #[test]
 fn default_print_declares_core_and_builtin_plugin_tools() {
-    let case = run_case("default", 0, json!({}), &[]);
+    // `builtin:mode` (and its `plan` companion) is off so the first-prompt
+    // lane sizing does not narrow the declared surface: this test pins what `merge_plugin_tools` makes
+    // available to a default plan. The lane narrowing itself is pinned by
+    // `print_mode::first_print_request_honours_the_lane_declaration`
+    // (PIR-BIN-117).
+    let case = run_case(
+        "default",
+        0,
+        json!({ "disabledBuiltinExtensions": ["mode", "plan"] }),
+        &[],
+    );
     assert_success(&case);
     let names = declared_tools(&case);
     assert_core_declared(&names);
@@ -700,7 +710,12 @@ fn tools_allowlist_declares_exactly_the_named_tool() {
 /// left nothing.
 #[test]
 fn no_builtin_tools_keeps_plugin_tools_and_drops_core() {
-    let case = run_case("no-builtin", 0, json!({}), &["--no-builtin-tools"]);
+    let case = run_case(
+        "no-builtin",
+        0,
+        json!({ "disabledBuiltinExtensions": ["mode", "plan"] }),
+        &["--no-builtin-tools"],
+    );
     assert_success(&case);
     let names = declared_tools(&case);
 
@@ -753,7 +768,16 @@ fn no_builtin_tools_keeps_plugin_tools_and_drops_core() {
 /// carries a real todo tool result.
 #[test]
 fn exclude_tools_bash_keeps_plugin_tools_registered() {
-    let case = run_case("exclude", 1, json!({}), &["--exclude-tools", "bash"]);
+    // The lane hides `todo` from the declaration on a small default task; the
+    // callability probe below needs the plugin tool declared so `declared_tools`
+    // can show it, and the registry half is lane-independent. Turn the lane
+    // host off to isolate the merge-registry contract.
+    let case = run_case(
+        "exclude",
+        1,
+        json!({ "disabledBuiltinExtensions": ["mode", "plan"] }),
+        &["--exclude-tools", "bash"],
+    );
     assert_success(&case);
     let names = declared_tools(&case);
 
@@ -850,7 +874,7 @@ fn disabled_builtin_extension_context_mode_declares_no_ctx_tools() {
     let case = run_case(
         "disabled-context-mode",
         0,
-        json!({ "disabledBuiltinExtensions": ["context-mode"] }),
+        json!({ "disabledBuiltinExtensions": ["context-mode", "mode", "plan"] }),
         &[],
     );
     assert_success(&case);

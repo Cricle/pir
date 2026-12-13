@@ -612,6 +612,50 @@ fn details_truncation_keeps_the_tail_for_offline_readers() {
     );
 }
 
+/// Upstream `truncate.ts:201-218`: when the byte limit rejects the next line
+/// but everything kept after it is BLANK, the oversized line's tail is kept
+/// as a partial first line — otherwise the output is nothing but whitespace,
+/// which hides the error the user asked to see.
+#[test]
+fn truncate_tail_keeps_the_oversized_line_above_trailing_blank_lines() {
+    let long = "E".repeat(200);
+    let content = format!("{long}\n\n\n");
+    // 8 bytes fit; the long line needs 200. Its partial tail plus the blank
+    // lines is the only useful view.
+    let truncated = truncate_tail(&content, 10, 8);
+    assert!(truncated.truncated);
+    assert!(
+        truncated.last_line_partial,
+        "the retained line is a partial"
+    );
+    assert!(
+        !truncated.content.trim().is_empty(),
+        "the output must not be blank lines only: {:?}",
+        truncated.content
+    );
+    assert_eq!(
+        truncated.output_bytes, 8,
+        "the retained view stays inside the byte budget: {:?}",
+        truncated.content
+    );
+    assert!(
+        truncated.content.starts_with("EEE"),
+        "the oversized line's tail is the first retained line: {:?}",
+        truncated.content
+    );
+
+    // A NON-blank retained line keeps the old rule: blank lines after it do
+    // not resurrect an earlier oversized line.
+    let content = format!("{long}\nkept\n\n");
+    let truncated = truncate_tail(&content, 10, 8);
+    assert!(truncated.truncated);
+    assert!(
+        truncated.content.contains("kept"),
+        "the real line is retained: {:?}",
+        truncated.content
+    );
+}
+
 /// A small (untruncated) shell result stores no details at all, so the fix
 /// changes nothing for the common case.
 #[test]

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 
-use pir::ai::types::{Context, ThinkingLevel};
+use pir::ai::types::Context;
 use pir::sdk::{AgentBuilder, SdkError, SdkEvent};
 
 /// Print the user-message text of every request recorded from `from` onward.
@@ -60,9 +60,7 @@ async fn run() -> Result<(), SdkError> {
     let agent = AgentBuilder::new()
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 
@@ -120,9 +118,7 @@ async fn run() -> Result<(), SdkError> {
     let abort_agent = AgentBuilder::new()
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 

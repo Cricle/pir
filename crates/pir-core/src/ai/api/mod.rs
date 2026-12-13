@@ -115,10 +115,10 @@ use serde_json::Value;
 ))]
 use std::sync::Arc;
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, AssistantMessage, CacheRetention, ContentBlock, ErrorReason, Model, StopReason,
     StreamOptions, ThinkingBudgets, ThinkingLevel,
 };
@@ -130,9 +130,9 @@ use crate::ai::types::{
     feature = "provider-mistral",
     feature = "provider-openai"
 ))]
-use crate::ai::types::Context;
+use pir_ai_types::Context;
 
-use crate::ai::types::ProviderEnv;
+use pir_ai_types::ProviderEnv;
 
 /// Read a provider-scoped env value: the request env first, then the process
 /// environment (upstream `getProviderEnvValue`).
@@ -162,16 +162,54 @@ pub fn provider_env_value(name: &str, env: Option<&ProviderEnv>) -> Option<Strin
 /// never allocates a decoded copy.
 pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
+/// Accumulation buffer for [`sse_feed_lines`] with the newline search cursor
+/// kept beside the bytes.
+///
+/// A provider stream can deliver one logical line across many body chunks.
+/// Searching the whole retained prefix on every chunk made an unterminated
+/// line quadratic in its own length (the cap below bounds the damage, but a
+/// 1 MiB line split into 64 KiB chunks still rescans ~9 MiB). `scanned` is the
+/// first byte that has not yet been searched for `\n`, so each byte is
+/// examined at most once across all `feed` calls. `scanned_bytes` counts the
+/// bytes handed to the search, giving the regression tests a deterministic
+/// linearity oracle instead of a wall-clock assertion.
+#[derive(Default)]
+pub struct SseLineBuffer {
+    bytes: Vec<u8>,
+    scanned: usize,
+    scanned_bytes: u64,
+}
+
+impl SseLineBuffer {
+    /// Bytes searched for line breaks since construction (test seam).
+    pub fn scanned_bytes(&self) -> u64 {
+        self.scanned_bytes
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.scanned = 0;
+    }
+}
+
+impl std::ops::Deref for SseLineBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Feed one raw SSE body chunk through the shared framing: complete lines
 /// (newline and trailing CR stripped) are handed to `on_line` in order, and a
 /// trailing partial line — including multi-byte UTF-8 split across chunks —
 /// is buffered in `buffer` until the next call.
 pub fn sse_feed_lines(
     chunk: &[u8],
-    buffer: &mut Vec<u8>,
+    buffer: &mut SseLineBuffer,
     mut on_line: impl FnMut(&str) -> AiResult<()>,
 ) -> AiResult<()> {
-    buffer.extend_from_slice(chunk);
+    buffer.bytes.extend_from_slice(chunk);
     // INVARIANT (in-place line decode): each complete line is decoded straight
     // out of the accumulation buffer and the consumed prefix is drained ONCE
     // after the loop (or when a line fails), so a body chunk costs zero
@@ -189,8 +227,21 @@ pub fn sse_feed_lines(
     // the same discipline for any future callback.
     let mut consumed = 0usize;
     let mut outcome = Ok(());
-    while let Some(relative) = buffer[consumed..].iter().position(|&byte| byte == b'\n') {
-        let end = consumed + relative;
+    loop {
+        let search_from = consumed.max(buffer.scanned);
+        let Some(relative) = buffer.bytes[search_from..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        else {
+            // No newline in the newly arrived bytes: everything is a partial
+            // line, so remember that this prefix was already searched.
+            buffer.scanned = buffer.bytes.len();
+            buffer.scanned_bytes += (buffer.bytes.len() - search_from) as u64;
+            break;
+        };
+        let end = search_from + relative;
+        buffer.scanned_bytes += (end + 1 - search_from) as u64;
+        buffer.scanned = buffer.scanned.max(end + 1);
         // Cap BEFORE the UTF-8 decode: a hostile/broken provider that sends
         // one enormous complete line must not make the parser allocate a
         // decoded `String` proportional to it. The newline-terminated line is
@@ -203,7 +254,7 @@ pub fn sse_feed_lines(
             )));
             break;
         }
-        let line = String::from_utf8_lossy(&buffer[consumed..end]);
+        let line = String::from_utf8_lossy(&buffer.bytes[consumed..end]);
         if let Err(error) = on_line(line.trim_end_matches('\r')) {
             consumed = end + 1;
             outcome = Err(error);
@@ -211,9 +262,10 @@ pub fn sse_feed_lines(
         }
         consumed = end + 1;
     }
-    buffer.drain(..consumed);
-    if outcome.is_ok() && buffer.len() > MAX_SSE_LINE_BYTES {
-        let buffered = buffer.len();
+    buffer.bytes.drain(..consumed);
+    buffer.scanned = buffer.scanned.saturating_sub(consumed);
+    if outcome.is_ok() && buffer.bytes.len() > MAX_SSE_LINE_BYTES {
+        let buffered = buffer.bytes.len();
         // Drop the oversized partial line: the stream is unusable, and the
         // caller may keep the parser around while reporting the error.
         buffer.clear();
@@ -467,7 +519,7 @@ pub fn base_message(model: &Model) -> AssistantMessage {
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
         ..AssistantMessage::default()
     }
 }
@@ -559,7 +611,7 @@ pub fn terminal_error_classification(
 /// upstream's `formatProviderError` shape instead, see
 /// [`upstream_http_error_text`]), the terminal `stop_reason`
 /// classification, and the structural retry class the agent loop uses for its
-/// turn-retry decision (see [`crate::ai::error::TurnRetryClass`]). Public so
+/// turn-retry decision (see [`pir_ai_types::error::TurnRetryClass`]). Public so
 /// hosts/embedders and tests that surface an `AiError` directly terminate with
 /// the same classified message the real adapters emit.
 pub fn terminal_error_message(
@@ -589,11 +641,11 @@ pub fn prefixed_terminal_error_message(
         // Upstream appends the usage hint AFTER `formatProviderError`
         // (openai-responses.ts:253-259); keep that order for the rebuilt
         // upstream-shaped text too.
-        crate::ai::util::append_chatgpt_usage_hint(&text)
+        pir_ai_types::util::append_chatgpt_usage_hint(&text)
     } else {
         format!(
             "{prefix}{}",
-            crate::ai::util::append_chatgpt_usage_hint(&error.user_message())
+            pir_ai_types::util::append_chatgpt_usage_hint(&error.user_message())
         )
     };
     terminal_error_message_with_text(model, error, text, signal)
@@ -646,7 +698,7 @@ fn terminal_error_message_with_text(
     // Structural retry verdict for the agent-level turn retry. The loop takes
     // (and removes) this internal diagnostic before the message is emitted,
     // stored, or persisted, so it never changes the transcript.
-    crate::ai::error::attach_turn_retry_class(&mut message, error);
+    pir_ai_types::error::attach_turn_retry_class(&mut message, error);
     message
 }
 
@@ -770,7 +822,7 @@ where
 pub struct EventChunkSink<'a, F> {
     feed: F,
     sink: &'a AssistantMessageEventStream,
-    ready: Vec<crate::ai::types::AssistantMessageEvent>,
+    ready: Vec<pir_ai_types::AssistantMessageEvent>,
     mode: FeedMode,
 }
 
@@ -784,7 +836,7 @@ enum FeedMode {
 
 impl<'a, F> EventChunkSink<'a, F>
 where
-    F: FnMut(&[u8], &mut Vec<crate::ai::types::AssistantMessageEvent>) -> AiResult<()> + Send,
+    F: FnMut(&[u8], &mut Vec<pir_ai_types::AssistantMessageEvent>) -> AiResult<()> + Send,
 {
     /// Slice size for oversized body chunks (see the type docs).
     pub const FEED_SLICE_BYTES: usize = 4096;
@@ -859,7 +911,7 @@ where
 
 impl<F> crate::ai::transport::ChunkSink for EventChunkSink<'_, F>
 where
-    F: FnMut(&[u8], &mut Vec<crate::ai::types::AssistantMessageEvent>) -> AiResult<()> + Send,
+    F: FnMut(&[u8], &mut Vec<pir_ai_types::AssistantMessageEvent>) -> AiResult<()> + Send,
 {
     fn send<'a>(
         &'a mut self,

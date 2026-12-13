@@ -30,6 +30,10 @@ pir-plugin-api = { workspace = true }
 # event stream. Re-exported at the historical `crate::ai::{types,error,
 # transport,util,event_stream}` paths so no call site changes.
 pir-ai-types = { workspace = true }
+# Conversation storage (the session tree + compaction algorithms). The
+# `session` / `compaction` features decide which planes are built; this line
+# only records the edge.
+pir-session = { workspace = true }
 # Durable conversation/task/document runtime. Optional: re-exported at the
 # historical `crate::durable` path by the `durable` feature (default-on via
 # `full`), so a slim embed skips its 56k lines.
@@ -43,22 +47,30 @@ pir-telemetry = { workspace = true }
 # Pure serde/ciborium; no engine types. Re-exported at the historical
 # `crate::protocol` path so no call site changes.
 pir-protocol = { workspace = true }
+# The standalone QuickJS + Node-compat runtime (shims, loader, transpiler,
+# QuickJS host, Node builtins). It depends on no member of this workspace, so
+# the agent can be swapped out without it; this crate re-exports its modules at
+# the historical `crate::pir_node` / `crate::extensions::…` paths.
+pir-js-runtime = { workspace = true }
 # Builtin implementation crates. The pure logic lives there; `pir-core` keeps
 # the runtime halves (QuickJS, SQLite, rmcp transports, AgentSession) and the
 # host. Each edge is optional and bound to the feature with the same name, so
 # `--no-default-features` builds none of them.
 #
-# `pir-builtin-mode` is the exception: its types are the plugin-facing mode
-# channel (`ModeDefinition`, `ModeSettings`, `Phase`) that
-# `plugins::mode_registry` re-exports unconditionally, and the registry is
-# always part of `PluginHost`/`PluginContext` (the service is an `Option`, not
-# a feature). Only the *host* (`plugins::builtin::mode`) follows `subagent`.
+# `pir-builtin-mode`, `pir-builtin-mcp`, `pir-builtin-codemode` and
+# `pir-builtin-tool-search` are the exceptions: their types/constants are part
+# of the plugin-facing surface that exists in every build (`ModeDefinition`,
+# the MCP naming rules, `CODEMODE_TOOL_NAME`, `TOOL_SEARCH_TOOL_NAME`), the
+# crates are dependency-light (no rmcp transport, no QuickJS — those stay
+# host-side), and the registry is always part of `PluginHost`/`PluginContext`.
+# Only the *host* (`plugins::builtin::mcp`, `plugins::codemode`,
+# `plugins::builtin::tool_search`) follows the corresponding feature.
 pir-builtin-subagent = { workspace = true, optional = true }
 pir-builtin-mode = { workspace = true }
-pir-builtin-mcp = { workspace = true, optional = true }
-pir-builtin-codemode = { workspace = true, optional = true }
+pir-builtin-mcp = { workspace = true }
+pir-builtin-codemode = { workspace = true }
 pir-builtin-context-mode = { workspace = true, optional = true }
-pir-builtin-tool-search = { workspace = true, optional = true }
+pir-builtin-tool-search = { workspace = true }
 pir-builtin-tool-repair = { workspace = true, optional = true }
 pir-builtin-todo = { workspace = true, optional = true }
 pir-builtin-memory = { workspace = true, optional = true }
@@ -78,7 +90,6 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 futures-util = "0.3"
 tracing = "0.1"
 regex = "1.13.1"
-memmap2 = { version = "0.9", optional = true }
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 sha2 = "0.10"
@@ -132,25 +143,10 @@ rquickjs = { package = "quickjs-jit", version = "=0.14.2", features = [
     "parallel",
     "disable-assertions",
 ], optional = true }
-# The tiered JIT backend for the engine above: Cranelift compiler tiers, the
-# code cache, and the feedback collectors. Optional, and reached only through
-# `js-jit`.
-#
-# It is pinned to the vendored fork (`vendor/quickjs-jit-runtime`, wired via
-# `[patch.crates-io]` in the workspace manifest) because the registry build has
-# three defects measured on this host: an abort-capable teardown, a compiler
-# panic that burns the retry budget, and a leaf-gating rule that exists only in
-# the Tier 2 scan. All three are fixed there and recorded in that manifest's
-# patch comment.
-#
-# `Jit::attach` needs the synchronous `rquickjs::Runtime`; the API that reaches
-# it from an `AsyncRuntime` (`AsyncRuntime::attach_jit_backend`) is part of the
-# core fork. Without that call site this dependency would only compile
-# Cranelift into every release lane and let the linker drop all of it.
-quickjs-jit-runtime = { version = "=0.14.2", features = [
-    "compiler",
-    "parallel",
-], optional = true }
+# The tiered JIT backend (Cranelift) moved to the standalone runtime crate with
+# the JIT attach that uses it: `pir-js-runtime`'s `js-jit` feature carries the
+# dependency, and this crate's `js-jit` forwards to it. Pinned to the vendored
+# fork by `[patch.crates-io]` in the workspace manifest, unchanged.
 swc_ecma_parser = { version = "46.0.0", optional = true }
 swc_ecma_codegen = { version = "32.0.3", optional = true }
 swc_ecma_ast = { version = "29.0.2", optional = true }
@@ -236,6 +232,7 @@ full = [
     "mcp-sd",
     "brush",
     "session",
+    "compaction",
     "skills",
     "sdk",
     "client",
@@ -244,13 +241,27 @@ full = [
 # The durable runtime, re-exported at `crate::durable`. Part of `full`, so the
 # shipped binary is unchanged; a slim embed leaves it off.
 durable = ["dep:pir-durable"]
-session = ["dep:memmap2"]
+# Conversation storage: the whole `session_manager` module, owned by
+# `pir-session` since this round. Off, `crate::session_manager` is an in-memory
+# stub (`SessionManager` still exists so no config literal changes shape; every
+# file-backed constructor reports `SESSION_PERSISTENCE_DISABLED`).
+session = ["pir-session/session"]
+# Alias of `session`: the compaction algorithms in `pir-session` are driven by
+# the engine's `agent_session::compact` glue, which is not a separate package
+# boundary. They therefore share ONE switch with session storage — there is no
+# supported "session on, compaction off" build (see docs/crate-extraction.md).
+compaction = ["session"]
 skills = []
 # The SDK facade resolves models from the builtin catalog before applying
 # `models.json`, so its profile carries the resources. `full` names it too,
 # which is the CLI/TUI path; only an explicit
 # `--no-default-features --features sdk`-less build drops them.
 sdk = ["catalog"]
+# Offline test doubles for SDK embedders
+# (`pir::sdk::testing::{ScriptedProvider, AbortableProvider, text_message, ...}`).
+# Pulls in nothing beyond `sdk`; it used to exist only as a copy-paste block in
+# `examples/common/mod.rs`.
+sdk-testkit = ["sdk"]
 minimal = []
 provider-openai = ["dep:tokio-tungstenite"]
 provider-anthropic = []
@@ -307,6 +318,7 @@ grep-find = [
     "pir-builtin-tool-repair?/grep-find",
 ]
 extensions = [
+    "pir-js-runtime/js-engine",
     "dep:rquickjs",
     "dep:notify",
     "dep:flate2",
@@ -328,20 +340,18 @@ extensions = [
     "dep:swc_ecma_transforms_base",
     "dep:swc_ecma_transforms_typescript",
     "dep:swc_common",
-    "dep:pir-builtin-codemode",
     "pir-builtins/codemode",
 ]
-js-jit = [
-    "extensions",
-    "dep:rquickjs",
-    "dep:quickjs-jit-runtime",
-]
+# The Cranelift backend now belongs to the standalone runtime crate (the JIT
+# attach lives in its `runtime::jit`); this forwards so `pir-core/js-jit`
+# remains the one switch the facade and the binary name.
+js-jit = ["extensions", "pir-js-runtime/js-jit"]
 brush = ["dep:brush-core", "dep:brush-builtins"]
 # UI support: the edit-preview engine (`compute_edits_diff`) + confinement
 # helpers a front end renders without registering the edit tool itself.
 ui-support = ["dep:similar", "dep:unicode-normalization"]
 context-mode = ["extensions", "dep:rusqlite", "dep:pir-builtin-context-mode", "pir-builtins/context-mode"]
-mcp = ["dep:rmcp", "extensions", "dep:pir-builtin-mcp", "pir-builtins/mcp"]
+mcp = ["dep:rmcp", "extensions", "pir-builtins/mcp"]
 mcp-sd = ["mcp", "dep:ignore"]
 env = ["dep:notify", "dep:ignore"]
 env-daemon = ["env"]
@@ -365,7 +375,7 @@ mode = ["foreman", "plan"]
 foreman = ["subagent"]
 plan = ["subagent"]
 tool-repair = ["dep:pir-builtin-tool-repair", "pir-builtins/tool-repair"]
-tool-search = ["dep:pir-builtin-tool-search", "pir-builtins/tool-search"]
+tool-search = ["pir-builtins/tool-search"]
 todo = ["dep:pir-builtin-todo", "pir-builtins/todo"]
 memory = ["dep:cm-memory", "dep:pir-builtin-memory", "pir-builtins/memory"]
 phone = ["dep:tokio-tungstenite", "dep:pir-builtin-phone", "pir-builtins/phone"]

@@ -254,7 +254,7 @@ fn provider_ids(files: &serde_json::Map<String, serde_json::Value>) -> Vec<Strin
 #[test]
 fn providers_all_shim_metadata_matches_the_rust_catalog() {
     let shim =
-        include_str!("../../crates/pir-core/src/extensions/api/js/pi_ai_providers_all_shim.js.txt");
+        include_str!("../../crates/pir-js-runtime/assets/js/pi_ai_providers_all_shim.js.txt");
     let manifest = builtin_catalog_manifest().expect("embedded catalog manifest");
 
     let shim_manifest = providers_all_pinned_manifest(shim);

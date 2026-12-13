@@ -44,6 +44,20 @@ pub const MAX_LOG_LINES: usize = 4096;
 /// Terminal jobs older than this are removed by `jobs clean` by default.
 pub const DEFAULT_CLEAN_AGE_DAYS: u64 = 7;
 
+/// Age threshold for `jobs clean --older-than-days DAYS`.
+///
+/// `0` means "every terminal job is old enough": the CLI's default is
+/// already 7 days (clap `default_value_t`), so coercing an explicit `0` back
+/// to 7 silently ignored what the user asked for. The multiply must be
+/// checked: `2^63 * 86_400` wraps to ZERO in release builds and would delete
+/// every terminal job regardless of age.
+pub fn clean_age(days: u64) -> Result<Duration, String> {
+    let seconds = days
+        .checked_mul(86_400)
+        .ok_or_else(|| format!("--older-than-days {days} is too large"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
 /// How long `kill` waits for the job tree to exit after SIGTERM before
 /// escalating to SIGKILL.
 #[cfg(unix)]
@@ -51,14 +65,20 @@ const KILL_TERM_GRACE: Duration = Duration::from_secs(2);
 /// How long `kill` waits after SIGKILL before reporting failure.
 const KILL_FINAL_GRACE: Duration = Duration::from_secs(5);
 
+/// Post-exit log drain: keep reading while output arrives, and stop after this
+/// quiet window. The shell's own exit is the job's outcome — a background
+/// descendant that inherited the pipe must not hold the record `running` for
+/// its whole lifetime. Same discipline as the bash tool's `EXIT_STDIO_GRACE`.
+const LOG_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Absolute bound on the post-exit drain, however chatty the descendant is
+/// (the bash tool's `EXIT_STDIO_ABSOLUTE_CAP`).
+const LOG_DRAIN_ABSOLUTE_CAP: Duration = Duration::from_secs(5);
+
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    pir_ai_types::util::now_ms()
 }
 
 fn now_secs() -> u64 {
@@ -245,6 +265,28 @@ pub struct JobSpec {
     /// Additional environment variables for the child (the supervisor also
     /// inherits the parent environment).
     pub env: Vec<(String, String)>,
+}
+
+impl JobSpec {
+    /// The command as a human should read it.
+    ///
+    /// A shell on the `env` transport (Git Bash on Windows) carries the command
+    /// in [`crate::coding_agent::tools::PI_BASH_COMMAND`] and leaves
+    /// [`JobSpec::command`] empty on purpose, so the Win32 command line stays
+    /// short. Displaying `command` alone then prints nothing at all, which
+    /// hides what the job runs; the env value is the same command.
+    pub fn display_command(&self) -> &str {
+        if !self.command.trim().is_empty() {
+            return &self.command;
+        }
+        self.env
+            .iter()
+            .find(|(key, value)| {
+                key == crate::coding_agent::tools::PI_BASH_COMMAND && !value.trim().is_empty()
+            })
+            .map(|(_, value)| value.as_str())
+            .unwrap_or(&self.command)
+    }
 }
 
 /// Build the `-c` command string for a caller-supplied argv vector without
@@ -492,30 +534,45 @@ impl JobStore {
         supervisor_args.push("--command".into());
         supervisor_args.push(spec.command.as_str().into());
 
-        #[cfg(windows)]
-        let supervisor_pid = spawn_supervisor_detached(&supervisor, &supervisor_args, &spec.cwd)
-            .map_err(|error| format!("spawn job supervisor: {error}"))?;
-        #[cfg(not(windows))]
-        let supervisor_pid = {
-            let mut command = std::process::Command::new(&supervisor);
-            command
-                .args(&supervisor_args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .current_dir(&spec.cwd);
-            #[cfg(unix)]
+        let spawn_result: Result<u32, String> = {
+            #[cfg(windows)]
             {
-                use std::os::unix::process::CommandExt;
-                // Put the supervisor in its own process group so terminal
-                // signals (Ctrl-C/SIGHUP) do not reach it and `kill` can
-                // target the whole job tree with one negative-pid signal.
-                command.process_group(0);
+                spawn_supervisor_detached(&supervisor, &supervisor_args, &spec.cwd)
+                    .map_err(|error| format!("spawn job supervisor: {error}"))
             }
-            let child = command
-                .spawn()
-                .map_err(|error| format!("spawn job supervisor: {error}"))?;
-            child.id()
+            #[cfg(not(windows))]
+            {
+                let mut command = std::process::Command::new(&supervisor);
+                command
+                    .args(&supervisor_args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .current_dir(&spec.cwd);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // Put the supervisor in its own process group so terminal
+                    // signals (Ctrl-C/SIGHUP) do not reach it and `kill` can
+                    // target the whole job tree with one negative-pid signal.
+                    command.process_group(0);
+                }
+                command
+                    .spawn()
+                    .map(|child| child.id())
+                    .map_err(|error| format!("spawn job supervisor: {error}"))
+            }
+        };
+        let supervisor_pid = match spawn_result {
+            Ok(pid) => pid,
+            Err(error) => {
+                // The record is committed before spawning so the detached
+                // supervisor can find its own directory. If the spawn never
+                // happened, leaving that record behind shows a phantom job
+                // (`starting` -> `lost`) in `jobs list` forever. Undo it.
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(error);
+            }
         };
         // The re-read in `record_supervisor_start` keeps a fast supervisor's
         // child-pid/terminal record instead of overwriting it with `Starting`.
@@ -623,13 +680,16 @@ impl JobStore {
 
     /// Wait for a terminal state, polling the persisted record.
     pub fn wait(&self, id: &str, timeout: Duration) -> Option<JobMeta> {
-        let deadline = std::time::Instant::now() + timeout;
+        // A caller-supplied timeout can exceed `Instant`'s range (`pir jobs
+        // wait --timeout u64::MAX`), and `Instant + Duration` panics on
+        // overflow. No deadline means "wait as long as the job runs".
+        let deadline = std::time::Instant::now().checked_add(timeout);
         loop {
             let meta = self.status(id)?;
             if meta.status.is_terminal() {
                 return Some(meta);
             }
-            if std::time::Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return Some(meta);
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -706,7 +766,14 @@ impl JobStore {
                 "job {id} still has a live child process; wait for it before reaping"
             ));
         }
-        let log = self.read_log(id, max_bytes, max_lines).unwrap_or_default();
+        // A missing or unreadable `output.log` is a failure to collect, not an
+        // empty output. Returning it as `""` and marking the job reaped told
+        // the caller the output was collected (exit 0, `logBytes: 0`) while
+        // `jobs log` on the same id reported the log missing, and reaping is
+        // the last chance to read it.
+        let log = self
+            .read_log(id, max_bytes, max_lines)
+            .ok_or_else(|| format!("job {id} has no readable output.log to reap"))?;
         meta.reaped_at_ms = Some(now_ms());
         write_meta(&dir, &meta)?;
         Ok(JobReap { meta, log })
@@ -751,7 +818,11 @@ impl JobStore {
             }
             let ended = meta.ended_at_ms.unwrap_or(meta.created_at_ms);
             let age_ms = now.saturating_sub(ended);
-            if !all && age_ms < older_than.as_millis() as u64 {
+            // `as_millis` is u128: a huge `--older-than-days` (still within
+            // u64 seconds) wraps when truncated to u64 and used to look like
+            // a few-hour age — deleting old-terminal jobs the caller asked to
+            // keep. Compare in u128 so an unreachable age removes nothing.
+            if !all && u128::from(age_ms) < older_than.as_millis() {
                 continue;
             }
             match std::fs::remove_dir_all(&dir) {
@@ -896,7 +967,8 @@ fn validate_recorded_pid(pid: Option<u32>, role: &str) -> Result<(), String> {
 
 #[cfg(unix)]
 fn wait_for_processes_exit(meta: &JobMeta, descendants: &[u32], timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
+    // No deadline on an overflowing timeout: wait until the processes exit.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     loop {
         let alive = recorded_process_is_alive(meta.supervisor_pid, meta.supervisor_start_token)
             || recorded_process_is_alive(meta.pid, meta.child_start_token)
@@ -904,7 +976,7 @@ fn wait_for_processes_exit(meta: &JobMeta, descendants: &[u32], timeout: Duratio
         if !alive {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1151,15 +1223,41 @@ fn job_processes_gone(meta: &JobMeta) -> bool {
 
 #[cfg(windows)]
 fn wait_for_job_processes_exit(meta: &JobMeta, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
+    // No deadline on an overflowing timeout: wait until the processes exit.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     loop {
         if job_processes_gone(meta) {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Persist a job record and report a failure on stderr.
+///
+/// The supervisor's own state transitions used to discard the result
+/// (`let _ = write_meta(..)`): a failed write left `meta.json` at an old
+/// status while `pir jobs status` kept reporting it, so a script could see a
+/// running job forever. The child's exit code must not be masked by a
+/// bookkeeping failure, hence the return value is discarded here but the
+/// failure is never silent.
+///
+/// Only the `__jobs-supervise` entry path (the `pir` binary) calls this; the
+/// library build keeps it for that caller, which links against this crate.
+#[allow(dead_code)]
+fn report_meta_write(dir: &Path, meta: &JobMeta) -> bool {
+    match write_meta(dir, meta) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "__jobs-supervise: cannot persist job meta in {}: {error}",
+                dir.display()
+            );
+            false
+        }
     }
 }
 
@@ -1351,7 +1449,7 @@ pub fn run_supervisor(args: &[String]) -> i32 {
     meta.supervisor_pid = Some(supervisor_pid);
     meta.supervisor_start_token = process_start_token(supervisor_pid);
     meta.started_at_ms = Some(now_ms());
-    let _ = write_meta(&dir, &meta);
+    report_meta_write(&dir, &meta);
 
     let log_path = dir.join("output.log");
     let log = match std::fs::OpenOptions::new()
@@ -1390,21 +1488,45 @@ pub fn run_supervisor(args: &[String]) -> i32 {
     };
     meta.pid = Some(child.id());
     meta.child_start_token = process_start_token(child.id());
-    let _ = write_meta(&dir, &meta);
+    report_meta_write(&dir, &meta);
 
     let mut readers = Vec::new();
+    // Tracks pipe readers still blocked on an inherited write end. A normal
+    // command closes the pipes at exit, both threads see EOF and this reaches
+    // zero immediately; only a background descendant keeps it above zero.
+    let readers_alive = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     if let Some(stdout) = child.stdout.take() {
         let sink = std::sync::Arc::clone(&sink);
-        readers.push(std::thread::spawn(move || copy_pipe(stdout, sink)));
+        readers_alive.fetch_add(1, Ordering::SeqCst);
+        let readers_alive = std::sync::Arc::clone(&readers_alive);
+        readers.push(std::thread::spawn(move || {
+            copy_pipe(stdout, sink);
+            readers_alive.fetch_sub(1, Ordering::SeqCst);
+        }));
     }
     if let Some(stderr) = child.stderr.take() {
         let sink = std::sync::Arc::clone(&sink);
-        readers.push(std::thread::spawn(move || copy_pipe(stderr, sink)));
+        readers_alive.fetch_add(1, Ordering::SeqCst);
+        let readers_alive = std::sync::Arc::clone(&readers_alive);
+        readers.push(std::thread::spawn(move || {
+            copy_pipe(stderr, sink);
+            readers_alive.fetch_sub(1, Ordering::SeqCst);
+        }));
     }
     let status = child.wait();
-    for reader in readers {
-        let _ = reader.join();
+    // The shell's exit is the job's outcome: drain the pipes for a bounded
+    // quiet window instead of joining unconditionally. A background descendant
+    // that inherited stdout/stderr would otherwise hold the record `running`
+    // for its whole lifetime even though the command finished; the readers are
+    // left to die with the supervisor process after the cap.
+    let drain_started = std::time::Instant::now();
+    while readers_alive.load(Ordering::SeqCst) > 0 && sink.drain_should_continue(drain_started) {
+        std::thread::sleep(Duration::from_millis(10));
     }
+    // Detach: do not join, the readers may still be blocked on the inherited
+    // pipe. They write through the shared sink; `finish` below flushes what was
+    // collected so far.
+    drop(readers);
     let (log_bytes, truncated) = sink.finish();
     meta.log_bytes = log_bytes;
     meta.log_truncated = truncated;
@@ -1423,7 +1545,13 @@ pub fn run_supervisor(args: &[String]) -> i32 {
             meta.error = Some(format!("wait failed: {error}"));
         }
     }
-    let _ = write_meta(&dir, &meta);
+    // The terminal record is the one write a reader truly depends on: without
+    // it `pir jobs status` reports Running forever. Retry once before giving
+    // up on a transient sharing violation, and report the failure when both
+    // attempts lose.
+    if !report_meta_write(&dir, &meta) {
+        report_meta_write(&dir, &meta);
+    }
     0
 }
 
@@ -1431,7 +1559,9 @@ fn finish_spawn_error(dir: &Path, meta: &mut JobMeta, error: String) -> i32 {
     meta.status = JobStatus::Failed;
     meta.error = Some(error);
     meta.ended_at_ms = Some(now_ms());
-    let _ = write_meta(dir, meta);
+    if !report_meta_write(dir, meta) {
+        report_meta_write(dir, meta);
+    }
     1
 }
 
@@ -1439,6 +1569,8 @@ struct LogSink {
     file: std::sync::Mutex<std::fs::File>,
     written: AtomicU64,
     truncated: std::sync::atomic::AtomicBool,
+    /// Monotonic instant of the last byte written (the drain's re-arm clock).
+    last_write: std::sync::Mutex<std::time::Instant>,
 }
 
 impl LogSink {
@@ -1447,6 +1579,7 @@ impl LogSink {
             file: std::sync::Mutex::new(file),
             written: AtomicU64::new(0),
             truncated: std::sync::atomic::AtomicBool::new(false),
+            last_write: std::sync::Mutex::new(std::time::Instant::now()),
         }
     }
 
@@ -1464,9 +1597,28 @@ impl LogSink {
         if take < bytes.len() {
             self.truncated.store(true, Ordering::Relaxed);
         }
+        if let Ok(mut last) = self.last_write.lock() {
+            *last = std::time::Instant::now();
+        }
         if file.write_all(&bytes[..take]).is_ok() {
             self.written.fetch_add(take as u64, Ordering::Relaxed);
         }
+    }
+
+    /// Whether the drain window is still open: output arrived within
+    /// [`LOG_DRAIN_GRACE`] of now, and the absolute cap has not elapsed since
+    /// the shell exited.
+    fn drain_should_continue(&self, drain_started: std::time::Instant) -> bool {
+        let now = std::time::Instant::now();
+        if now.duration_since(drain_started) >= LOG_DRAIN_ABSOLUTE_CAP {
+            return false;
+        }
+        let last_write = self
+            .last_write
+            .lock()
+            .map(|last| *last)
+            .unwrap_or(drain_started);
+        now.duration_since(last_write) < LOG_DRAIN_GRACE
     }
 
     fn finish(&self) -> (u64, bool) {

@@ -111,7 +111,7 @@ use crate::agent::tool_execution::{
     AgentTool, BoxFuture, ToolContext, ToolRegistry, ToolSessionEnv, ToolUpdateFn,
 };
 use crate::agent_session::{AgentSession, AgentSessionConfig, ModelCatalog};
-use crate::ai::types::{AbortSignal, Message, Model, StopReason};
+use pir_ai_types::{AbortSignal, Message, Model, StopReason};
 use crate::coding_agent::ToolSelection;
 use crate::config::settings::PerformanceSettings;
 use crate::extensions::{CommandOutcome, ExtensionHandle};
@@ -725,11 +725,9 @@ pub struct SubagentPlugin {
 
 impl SubagentPlugin {
     fn new() -> Self {
-        let mut info = PluginInfo::builtin("subagent");
         // Replaceable: a user JS extension registering a `subagent` tool
         // omits this builtin (upstream `replaceable` factory flag).
-        info.replaceable =
-            super::builtin_extension_def("subagent").is_some_and(|def| def.replaceable);
+        let info = super::builtin::builtin_plugin_info(pir_builtin_subagent::PLUGIN_NAME);
         Self {
             info,
             js: RwLock::new(None),

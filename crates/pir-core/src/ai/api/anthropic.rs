@@ -14,11 +14,11 @@ use crate::ai::api::constrained_sampling::{
 };
 use crate::ai::api::transform::{split_error_tool_result_images, transform_messages_lazy};
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::*;
+use pir_ai_types::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -274,7 +274,7 @@ struct AnthropicCompat {
     has_fallback_models: bool,
     supports_long_cache_retention: bool,
     send_session_affinity_headers: bool,
-    session_affinity_format: Option<crate::ai::types::SessionAffinityFormat>,
+    session_affinity_format: Option<pir_ai_types::SessionAffinityFormat>,
 }
 
 fn anthropic_compat(model: &Model) -> AnthropicCompat {
@@ -308,7 +308,7 @@ fn anthropic_compat(model: &Model) -> AnthropicCompat {
             || compat.is_some_and(|c| c.send_session_affinity_headers),
         session_affinity_format: compat.and_then(|c| c.session_affinity_format).or(
             if is_openrouter(model) {
-                Some(crate::ai::types::SessionAffinityFormat::Openrouter)
+                Some(pir_ai_types::SessionAffinityFormat::Openrouter)
             } else {
                 None
             },
@@ -332,7 +332,7 @@ fn is_openrouter(model: &Model) -> bool {
 /// ignored so a catalog typo never fails a stream.
 fn allowed_fallback_costs(
     model: &Model,
-) -> std::collections::BTreeMap<String, crate::ai::types::ModelCost> {
+) -> std::collections::BTreeMap<String, pir_ai_types::ModelCost> {
     let Some(fallbacks) = model
         .compat
         .as_ref()
@@ -348,7 +348,7 @@ fn allowed_fallback_costs(
                 return None;
             }
             let id = fallback.get("model").and_then(Value::as_str)?;
-            let cost = serde_json::from_value::<crate::ai::types::ModelCost>(
+            let cost = serde_json::from_value::<pir_ai_types::ModelCost>(
                 fallback.get("cost")?.clone(),
             )
             .ok()?;
@@ -697,7 +697,7 @@ fn strict_tools_fallback_diagnostic(error: &AiError) -> DiagnosticInfo {
     );
     DiagnosticInfo {
         diag_type: "anthropic_strict_tools_fallback".to_string(),
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
         error_message: Some(error.to_string()),
         error_name: None,
         error_stack: None,
@@ -1105,7 +1105,7 @@ fn request_headers(input: AnthropicHeaderInput<'_>) -> BTreeMap<String, String> 
             if let Some(session_id) = options.session_id.as_deref() {
                 if compat.send_session_affinity_headers {
                     let header = match compat.session_affinity_format {
-                        Some(crate::ai::types::SessionAffinityFormat::Openrouter) => "x-session-id",
+                        Some(pir_ai_types::SessionAffinityFormat::Openrouter) => "x-session-id",
                         _ => "x-session-affinity",
                     };
                     headers.insert(header.to_string(), session_id.to_string());
@@ -1698,7 +1698,7 @@ fn convert_messages(
         match transformed[index].as_ref() {
             Message::System(system) | Message::Developer(system) => {
                 let mut blocks: Vec<Value> = Vec::new();
-                let fragment = crate::ai::types::leading_system_fragment(system, live_prompt);
+                let fragment = pir_ai_types::leading_system_fragment(system, live_prompt);
                 if !fragment.trim().is_empty() {
                     blocks.push(json!({"type": "text", "text": fragment}));
                 }
@@ -1888,7 +1888,7 @@ impl StreamBlock {
 /// and emits the block end / done events. Public for tests/.
 pub struct AnthropicSseParser {
     /// Body bytes received but not yet forming a complete line.
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     /// `event:` field of the current SSE block, if any.
     event_field: Option<String>,
     /// `data:` field lines accumulated for the current event block
@@ -1913,24 +1913,24 @@ pub struct AnthropicSseParser {
     /// The rates used to price usage as it arrives (upstream `usageModel`).
     /// Replaced by a fallback model's rates when the server reports that it
     /// fell back (`compat.allowedFallbackModels`).
-    model_cost: crate::ai::types::ModelCost,
+    model_cost: pir_ai_types::ModelCost,
     /// Catalog costs of the same-provider fallback models the server may
     /// transparently switch to, keyed by model id (upstream
     /// `allowedFallbackModels.find(...).cost`).
-    fallback_costs: std::collections::BTreeMap<String, crate::ai::types::ModelCost>,
+    fallback_costs: std::collections::BTreeMap<String, pir_ai_types::ModelCost>,
     /// Whether the model routes through OpenRouter (upstream
     /// `isOpenRouterModel`): OpenRouter adds billed cost accounting to
     /// streamed usage.
     openrouter: bool,
     /// Attached upstream `onProviderStreamEvent` observer (each parsed SSE
     /// event before pir normalization; read-only).
-    provider_event_hook: Option<crate::ai::types::StreamHook>,
+    provider_event_hook: Option<pir_ai_types::StreamHook>,
 }
 
 impl AnthropicSseParser {
     pub fn new(model: &Model) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             event_field: None,
             data_lines: Vec::new(),
             message: Arc::new(base(model)),
@@ -1958,7 +1958,7 @@ impl AnthropicSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider event before pir normalization). Public for tests/.
-    pub fn with_provider_event_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_provider_event_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.provider_event_hook = hook;
         self
     }
@@ -2078,7 +2078,7 @@ impl AnthropicSseParser {
                     let model_cost = &self.model_cost;
                     let message = Arc::make_mut(&mut self.message);
                     merge_anthropic_usage(&mut message.usage, u);
-                    crate::ai::types::calculate_cost_with(model_cost, &mut message.usage);
+                    pir_ai_types::calculate_cost_with(model_cost, &mut message.usage);
                 }
             }
             "content_block_start" => {
@@ -2405,12 +2405,12 @@ impl AnthropicSseParser {
                     let openrouter = self.openrouter;
                     let message = Arc::make_mut(&mut self.message);
                     merge_anthropic_usage(&mut message.usage, u);
-                    crate::ai::types::calculate_cost_with(model_cost, &mut message.usage);
+                    pir_ai_types::calculate_cost_with(model_cost, &mut message.usage);
                     // OpenRouter adds billing fields to the streamed
                     // `message_delta` usage at runtime (upstream applies the
                     // reported cost right after `calculateCost`).
                     if openrouter && !u.is_null() {
-                        crate::ai::util::apply_openrouter_reported_cost(&mut message.usage, u);
+                        pir_ai_types::util::apply_openrouter_reported_cost(&mut message.usage, u);
                     }
                 }
             }

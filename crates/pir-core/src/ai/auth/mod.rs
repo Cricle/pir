@@ -32,8 +32,8 @@ pub use storage::{
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::ai::error::AiResult;
-use crate::ai::types::{
+use pir_ai_types::error::AiResult;
+use pir_ai_types::{
     ApiKeyCredential, AuthCheck, AuthResult, AuthType, Credential, CredentialType, ModelAuth,
     ProviderEnv, ProviderHeaders,
 };

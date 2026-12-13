@@ -64,9 +64,12 @@ fetch/chunk 助手、MCP 命名规则、agent 发现和结果
 两层之间的接缝是 `crates/pir-core/src/plugins/builtin_bridge.rs`
 （`BuiltinPluginAdapter`）：它把无引擎的
 `pir_plugin_api::BuiltinPlugin` 呈现为引擎的 `AgentPlugin`，转换
-身份、session 快照和事件结果。因此应用层可以
-安装自己的 catalog（`install_builtin_catalog`），而宿主无需
-了解任何具体的 builtin 类型。其余的 host↔builtin 需求
+身份、session 快照和事件结果，因此宿主无需了解任何具体的 builtin 类型。
+内置 catalog 只有一份：`pir_builtins::KNOWN_BUILTINS` 拥有全部元数据
+（顺序、默认启用、replaceable、宿主 feature），`pir-core` 的
+`BUILTIN_EXTENSION_FACTORIES` 只为已编译的行提供 factory 与 rewire 钩子。
+两者都从 `pir_plugin_api::builtin_names` 读取名称，因此重命名只需改一处，
+而不是同步修改一组字符串。其余的 host↔builtin 需求
 （`mcp` 的 manager 句柄、`phone` 的 session 桥接、`tool-repair` 的配置）
 在 `plugins/capabilities.rs` 中以 capability trait 表达，通过
 默认的 `AgentPlugin` 访问器触达——绝不使用具体类型的向下转型。

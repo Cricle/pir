@@ -88,7 +88,10 @@ use pir_plugin_api::{BuiltinPlugin, PluginInfo, SessionContextSnapshot};
 use serde_json::Value as JsonValue;
 
 /// The builtin's name (`builtin:tool-repair`).
-pub const TOOL_REPAIR_PLUGIN_NAME: &str = "tool-repair";
+///
+/// Kept as a compatibility alias; the value comes from the shared protocol
+/// name table so it cannot drift from the catalog.
+pub const TOOL_REPAIR_PLUGIN_NAME: &str = pir_plugin_api::builtin_names::TOOL_REPAIR;
 
 /// The one event the host-facing Phase 0 face consumes.
 pub const BEFORE_PROVIDER_REQUEST_EVENT: &str = "before_provider_request";
@@ -109,11 +112,8 @@ pub struct ToolRepairPlugin {
 
 impl ToolRepairPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin(TOOL_REPAIR_PLUGIN_NAME);
-        // Mirrors the `pir-builtins` descriptor (`replaceable: true`).
-        info.replaceable = true;
         Self {
-            info,
+            info: PluginInfo::builtin_replaceable(TOOL_REPAIR_PLUGIN_NAME),
             model_id: RwLock::new(None),
         }
     }
@@ -177,7 +177,7 @@ impl BuiltinPlugin for ToolRepairPlugin {
 
 pir_plugin_api::builtin_plugin_shell! {
     plugin = ToolRepairPlugin,
-    name = "tool-repair",
+    name = TOOL_REPAIR_PLUGIN_NAME,
     factory = new_tool_repair_plugin,
 }
 

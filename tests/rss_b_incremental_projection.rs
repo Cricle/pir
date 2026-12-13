@@ -207,8 +207,13 @@ fn message_text(message: &Message) -> String {
 }
 
 fn request_texts(requests: &RequestLog, index: usize) -> Vec<String> {
+    // Every request opens with the run's system declaration (text-empty
+    // sections/tool-delta record, upstream `declareToolChanges`); it is not a
+    // conversation message, so the projection assertions see only the
+    // user/assistant/tool rows.
     requests.lock().unwrap()[index]
         .iter()
+        .filter(|message| !matches!(message, Message::System(_)))
         .map(message_text)
         .collect()
 }

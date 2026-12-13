@@ -19,8 +19,9 @@ pub mod fetch;
 pub mod journal;
 
 pub use batch::{
-    batch_source, cap_reply, BatchRequest, DEFAULT_TIMEOUT_SECS, HITS_PER_QUERY, MAX_COMMANDS,
-    MAX_QUERY_BYTES, MAX_SEARCH_QUERIES, MAX_TIMEOUT_SECS, OUTPUT_CAP,
+    batch_source, cap_reply, check_query_limits, query_list, source_label, BatchRequest,
+    QueryLimitError, DEFAULT_TIMEOUT_SECS, HITS_PER_QUERY, MAX_COMMANDS, MAX_QUERY_BYTES,
+    MAX_SEARCH_QUERIES, MAX_TIMEOUT_SECS, OUTPUT_CAP, TRUNCATION_MARKER,
 };
 pub use chunk::{chunk_document, IndexDoc, ParsedChunk};
 pub use fetch::{
@@ -31,13 +32,19 @@ pub use journal::{
     JournalInput, SESSION_JOURNAL_MAX_BYTES, SESSION_JOURNAL_MAX_ROWS, SESSION_JOURNAL_TTL_SECS,
 };
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-use std::sync::Arc;
-
 /// Tool names owned by the context-mode builtin (the host registers the tool
 /// implementations; the names stay stable here).
-pub const CTX_BATCH_TOOL_NAME: &str = "ctx_batch";
-pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = "ctx_fetch_and_index";
+pub const CTX_BATCH_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[3];
+pub const CTX_FETCH_AND_INDEX_TOOL_NAME: &str = pir_plugin_api::CTX_TOOL_NAMES[7];
+
+/// Every user-selectable tool name the context-mode builtin registers, in
+/// registration order.
+///
+/// The host's tool-selection tables and compile-out diagnostics iterate this
+/// array instead of restating the eleven `ctx_*` rows (a new tool is then one
+/// entry here). `ctx_execute_tool` is the nested proxy name, not a
+/// user-selectable row, so it is absent.
+pub const TOOL_NAMES: [&str; 11] = pir_plugin_api::CTX_TOOL_NAMES;
 
 /// Truncate `text` on a UTF-8 boundary (the index and tool results store valid
 /// text; a byte-index cut inside a multi-byte char would panic).
@@ -53,38 +60,15 @@ pub fn truncate_utf8(text: &str, max: usize) -> &str {
 }
 
 /// Truncate to at most `max` characters, trimming trailing whitespace.
-pub fn truncate_chars(text: &str, max: usize) -> String {
+pub fn truncate_chars_trimmed(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((byte_index, _)) => text[..byte_index].trim_end().to_owned(),
         None => text.to_owned(),
     }
 }
 
-/// Minimal protocol-facing shell for the context-mode builtin.
-pub struct ContextModePlugin {
-    info: PluginInfo,
-}
-
-impl ContextModePlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin("context-mode"),
-        }
-    }
-}
-
-impl Default for ContextModePlugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BuiltinPlugin for ContextModePlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pub fn new_context_mode_plugin() -> Arc<dyn BuiltinPlugin> {
-    Arc::new(ContextModePlugin::new())
+pir_plugin_api::builtin_plugin! {
+    plugin = ContextModePlugin,
+    name = pir_plugin_api::builtin_names::CONTEXT_MODE,
+    factory = new_context_mode_plugin,
 }

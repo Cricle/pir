@@ -256,7 +256,7 @@ fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
 }
 
 /// The one model surface [`image_resize_limits_for_model`] reads. Implemented
-/// for `crate::ai::types::Model` by the prompt-input caller (not here: this
+/// for `pir_ai_types::Model` by the prompt-input caller (not here: this
 /// module is also pulled in verbatim by `tests/image_pipeline_fix.rs`, which
 /// has no crate-internal paths).
 pub trait ImageResizeLimitsSource {

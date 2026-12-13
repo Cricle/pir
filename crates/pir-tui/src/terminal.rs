@@ -1496,14 +1496,6 @@ impl SessionPickRow {
     }
 }
 
-/// Inline rename input for the `/sessions` selector (upstream
-/// `SessionSelectorComponent.mode == "rename"`).
-#[derive(Debug, Clone)]
-struct SessionRenameState {
-    path: std::path::PathBuf,
-    buffer: String,
-}
-
 /// The `/sessions` selector (bare command): `+ New session` first, then the
 /// open tabs (the active one marked), then the cwd's persisted sessions not
 /// already open. Purely a list over the tab model; Enter switches through the
@@ -1519,7 +1511,7 @@ struct SessionsSelector {
     /// Pending delete confirmation (upstream `confirmingDeletePath`).
     confirm_delete: Option<std::path::PathBuf>,
     /// Active rename input (upstream `mode == "rename"`).
-    rename: Option<SessionRenameState>,
+    rename: Option<crate::session_pick::RenameState>,
     /// Transient in-selector status line + whether it is an error (upstream
     /// `header.setStatusMessage`).
     status: Option<(String, bool)>,
@@ -1651,7 +1643,7 @@ impl SessionsSelector {
     fn begin_rename(&mut self, path: std::path::PathBuf) {
         let buffer = crate::session_pick::stored_session_name(&path).unwrap_or_default();
         self.status = None;
-        self.rename = Some(SessionRenameState { path, buffer });
+        self.rename = Some(crate::session_pick::RenameState::new(path, &buffer));
     }
 
     /// Persist the renamed display name and refresh the matching row(s)
@@ -1759,7 +1751,7 @@ impl Component for SessionsSelector {
                 lines.push(with_theme(|theme| {
                     theme.fg(super::theme::ThemeColor::Accent, "Rename Session")
                 }));
-                lines.push(format!("> {}", rename.buffer));
+                lines.push(crate::dialogs::render_input_line(rename.editor(), width));
                 lines.push(with_theme(|theme| {
                     theme.fg(
                         super::theme::ThemeColor::Muted,
@@ -3348,39 +3340,17 @@ impl App {
             self.request_ui_refresh();
             return;
         };
-        let messages = row
+        let messages_len = row
             .get("messages")
             .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let chat = row
+            .map_or(0, Vec::len);
+        let chat_len = row
             .get("chat")
             .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        // A live run streams new messages; unchanged counts with the same
-        // focused run mean this frame has nothing new to show (a re-render
-        // would rebuild the whole arm for identical bytes).
-        let unchanged = {
-            let view = self
-                .agent_view_subagent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            view.run == Some(id)
-                && view.message_count == messages.len()
-                && view.chat_count == chat.len()
-        };
-        if unchanged {
-            return;
-        }
-        let parsed: Vec<pir_core::ai::types::Message> = messages
-            .iter()
-            .filter_map(|message| serde_json::from_value(message.clone()).ok())
-            .collect();
-        let entries = transcript_entries_from_messages(parsed);
-        let mut chat_container = ChatContainer::new();
-        chat_container.set_tools_expanded(Arc::clone(&self.tools_expanded));
-        chat_container.set_entries(&entries);
+            .map_or(0, Vec::len);
+        // The header is derived entirely from cheap scalars; compute it
+        // BEFORE the unchanged guard so a live run's state/elapsed/turns/token
+        // changes repaint the header even when the transcript counts do not.
         let agent = row
             .get("agent")
             .and_then(serde_json::Value::as_str)
@@ -3406,6 +3376,49 @@ impl App {
             elapsed / 1000,
             pir_core::text::format_tokens(tokens)
         );
+        // A live run streams new messages; unchanged counts with the same
+        // focused run AND the same header mean this frame has nothing new to
+        // show (a re-render would rebuild the whole arm for identical bytes).
+        // Check the counts BEFORE cloning: the focused transcript can be
+        // thousands of JSON values, and this runs on every tick of the live
+        // overlay.
+        let unchanged = {
+            let view = self
+                .agent_view_subagent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subagent_view_unchanged(
+                view.run,
+                view.message_count,
+                view.chat_count,
+                &view.header,
+                id,
+                messages_len,
+                chat_len,
+                &header,
+            )
+        };
+        if unchanged {
+            return;
+        }
+        let messages = row
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let chat = row
+            .get("chat")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let parsed: Vec<pir_core::ai::types::Message> = messages
+            .iter()
+            .filter_map(|message| serde_json::from_value(message.clone()).ok())
+            .collect();
+        let entries = transcript_entries_from_messages(parsed);
+        let mut chat_container = ChatContainer::new();
+        chat_container.set_tools_expanded(Arc::clone(&self.tools_expanded));
+        chat_container.set_entries(&entries);
         let footer = "Esc back · ctrl+shift+s next".to_owned();
         // The coordination thread: a parent instruction (`↦`) and a child
         // report (`↤`) are marked apart from the child's model turns, so a
@@ -6300,7 +6313,15 @@ fn border_overflow_label(raw: &str) -> Option<&str> {
     let arrow = raw.find('↑')?;
     let rest = &raw[arrow..];
     let more = rest.find(" more ")?;
-    let start = arrow.saturating_sub(1); // the label's leading space
+    // The label is built as `" ↑ N more "` (editor.rs `scroll_border`), so the
+    // byte before the arrow is always the label's leading space. Guard the
+    // boundary anyway: a non-space predecessor would make `arrow - 1` slice
+    // inside a multi-byte character.
+    let start = if arrow >= 1 && raw.as_bytes()[arrow - 1] == b' ' {
+        arrow - 1
+    } else {
+        arrow
+    };
     Some(&raw[start..arrow + more + " more ".len()])
 }
 
@@ -9360,6 +9381,28 @@ struct AgentViewComponent {
     subagent: Arc<Mutex<SubagentChatView>>,
 }
 
+/// Whether a focused subagent view can reuse its last rebuild. The header
+/// carries live run metadata (state, elapsed, turns, tokens), so it must be
+/// part of the fingerprint: a running child changes that header every second
+/// without necessarily adding a transcript row.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn subagent_view_unchanged(
+    run: Option<u64>,
+    message_count: usize,
+    chat_count: usize,
+    header: &str,
+    id: u64,
+    messages_len: usize,
+    next_chat_len: usize,
+    next_header: &str,
+) -> bool {
+    run == Some(id)
+        && message_count == messages_len
+        && chat_count == next_chat_len
+        && header == next_header
+}
+
 /// The subagent arm's rendered state.
 #[derive(Default)]
 struct SubagentChatView {
@@ -10359,6 +10402,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     let _terminal_restore = TerminalRestoreGuard::new();
     mark_tui_thread_owns_terminal();
     install_panic_hook();
+    // E7: a SIGTERM/SIGHUP/SIGINT used to kill the process with raw mode and
+    // the alternate screen still active (only panics were covered). The
+    // handlers latch the signal; the loop below exits through the normal
+    // teardown and the process then exits with the conventional 128+N code.
+    clear_termination_signal();
+    install_termination_signal_handlers();
 
     // Async session runs on a dedicated current-thread runtime thread; the
     // UI loop stays synchronous on the main thread. The event queue is
@@ -12765,7 +12814,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             // A deferred raw-input hook decision is polled on the loop tick,
             // not the worker channel: the active cadence picks the answer up
             // within a frame while rendering continues.
-            || deferred_terminal_input.is_some();
+            || deferred_terminal_input.is_some()
+            // A live external overlay (subagent counters, todo/plan panels)
+            // moves without a key or host event. It must keep the active
+            // cadence: without this the open panel repainted only on the 1 s
+            // idle tick.
+            || external_overlay_live(&app);
         let gate_remaining = input_gate
             .pending_deadline()
             .map(|deadline| deadline.saturating_duration_since(now));
@@ -13994,6 +14048,13 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         if app.shutdown_requested && !worker.is_streaming() {
             break;
         }
+        // A termination signal (SIGTERM/SIGHUP/SIGINT) ends the loop through
+        // the same teardown as a quit: restoring the terminal here is what
+        // makes `kill` leave a usable shell behind. Checked once per tick; the
+        // handler only stores the number.
+        if termination_requested() {
+            break;
+        }
     }
 
     // The session stretch (first frame → quit) is not a startup phase: reset
@@ -14019,6 +14080,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     worker.wait_done(std::time::Duration::from_secs(3).saturating_sub(shutdown_started.elapsed()));
     timings.time("tui.workerShutdown");
     timings.print_to_stderr_titled("Startup Timings: tui");
+    // E7: a termination signal exits with 128+signal AFTER the normal
+    // teardown ran, so the terminal is restored and the worker is joined
+    // before the process reports the kill. A clean quit stays code 0.
+    if let Some(code) = termination_exit_code() {
+        std::process::exit(code);
+    }
     Ok(())
 }
 
@@ -16250,45 +16317,43 @@ fn handle_sessions_overlay_key(
             }
             (None, false)
         } else if selector.rename.is_some() {
-            // Rename input intercepts every key (upstream `mode == "rename"`).
-            match key.code {
-                KeyCode::Enter => {
-                    if let Some(state) = selector.rename.take() {
-                        if state.buffer.trim().is_empty() {
-                            // Upstream `confirmRename` returns without leaving
-                            // rename mode when the value is blank.
-                            selector.rename = Some(state);
-                        } else {
-                            match selector.apply_rename(&state.path, &state.buffer) {
-                                Ok(()) => {
-                                    selector.status = Some(("Session renamed".to_string(), false));
-                                    tab_effect = TabEffect::Renamed {
-                                        path: state.path,
-                                        name: state.buffer.trim().to_string(),
-                                    };
-                                }
-                                Err(error) => {
-                                    selector.status =
-                                        Some((format!("Rename failed: {error}"), true));
+            // Rename input intercepts every key (upstream `mode == "rename"`),
+            // routed through the shared dialog/Editor keymap (PIR-BIN-168).
+            if let Some(dialog_key) =
+                crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+            {
+                use crate::session_pick::RenameKeyOutcome;
+                let outcome = selector
+                    .rename
+                    .as_mut()
+                    .map(|rename| rename.apply_rename_key(dialog_key));
+                match outcome {
+                    Some(RenameKeyOutcome::Submit(value)) => {
+                        if !value.trim().is_empty() {
+                            // Submit came from the same `rename` state borrowed
+                            // above, so this take is present; keep it infallible.
+                            if let Some(state) = selector.rename.take() {
+                                match selector.apply_rename(state.path(), &value) {
+                                    Ok(()) => {
+                                        selector.status =
+                                            Some(("Session renamed".to_string(), false));
+                                        tab_effect = TabEffect::Renamed {
+                                            path: state.path().clone(),
+                                            name: value.trim().to_string(),
+                                        };
+                                    }
+                                    Err(error) => {
+                                        selector.status =
+                                            Some((format!("Rename failed: {error}"), true));
+                                    }
                                 }
                             }
                         }
+                        // Blank submit: upstream stays in rename mode.
                     }
+                    Some(RenameKeyOutcome::Cancel) => selector.rename = None,
+                    _ => {}
                 }
-                KeyCode::Esc => selector.rename = None,
-                KeyCode::Backspace => {
-                    if let Some(state) = selector.rename.as_mut() {
-                        state.buffer.pop();
-                    }
-                }
-                KeyCode::Char(character)
-                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                {
-                    if let Some(state) = selector.rename.as_mut() {
-                        state.buffer.push(character);
-                    }
-                }
-                _ => {}
             }
             (None, false)
         } else if let Some(action) = key_action {
@@ -18792,6 +18857,39 @@ fn pump_factory_render_scheduler(app: &App) {
     collect_factory_widget_requests(app);
     collect_factory_bar_requests(app);
     dispatch_render_jobs(app);
+}
+
+/// Whether the visible external overlay asks for the active frame cadence
+/// (`live_refresh`): a panel whose counters/elapsed clock move without a key
+/// or host event, like `/subagents`, the todo dock or the plan/foreman panel.
+///
+/// Split from [`refresh_external_overlay`] and called by the loop's
+/// `work_in_flight`, so a live panel keeps the 16 ms poll while it is open
+/// instead of falling back to the 1 s idle tick. Hidden overlays do not count:
+/// they paint nothing.
+fn external_overlay_live(app: &App) -> bool {
+    let (hidden, live) = {
+        let slot = app
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(overlay) = slot.external.visible().cloned() else {
+            return false;
+        };
+        let live = overlay
+            .component()
+            .is_some_and(|component| component.live_refresh());
+        (overlay.is_hidden(), live)
+    };
+    external_overlay_counts_as_work(hidden, live)
+}
+
+/// Whether a visible external overlay should hold the active poll cadence.
+/// A hidden overlay paints nothing; only a `live_refresh` component needs
+/// frames without input. Pure so the loop's decision is testable without a
+/// terminal-bound `App`.
+pub fn external_overlay_counts_as_work(hidden: bool, live: bool) -> bool {
+    !hidden && live
 }
 
 /// Per-tick refresh of the visible external overlay's cached frame. Returns
@@ -21979,12 +22077,35 @@ pub fn clear_session_view_fields(
     *last_routed = None;
 }
 
+/// Return the transcript to the main agent and drop the cached subagent arm.
+///
+/// Split out of [`reset_session_view_state`] (fronting the private
+/// `SubagentChatView`) so the rebind contract is testable without a
+/// terminal-bound [`App`]: every session switch must leave
+/// `agent_view == Main`, the shared cell the renderer reads at `Some(Main)`,
+/// and the cached arm defaulted — otherwise the outgoing session's subagent
+/// header/chat stays painted over the new transcript (`sync_agent_view`
+/// returns early when the new board has no such run id).
+pub fn reset_agent_view_state<V: Default>(
+    agent_view: &mut super::app::AgentView,
+    cell: &std::sync::RwLock<Option<super::app::AgentView>>,
+    subagent: &Mutex<V>,
+) {
+    *agent_view = super::app::AgentView::Main;
+    *cell
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(super::app::AgentView::Main);
+    *subagent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = V::default();
+}
+
 /// Forget the outgoing session's per-session view state: the footer's usage
 /// totals / context percentage / session name, the cache-hit and routed-model
-/// markers, the background/bash counters and the queued steering/follow-up
-/// lines. Every session rebind runs this (via [`reset_session_transcript`]):
-/// `/clear`, `/new`, `/resume`, `/fork`, `/clone`, `/import`, `/tree`
-/// navigation and the `/sessions` tab switches.
+/// markers, the background/bash counters, the queued steering/follow-up
+/// lines and the focused subagent view. Every session rebind runs this (via
+/// [`reset_session_transcript`]): `/clear`, `/new`, `/resume`, `/fork`,
+/// `/clone`, `/import`, `/tree` navigation and the `/sessions` tab switches.
 ///
 /// The program-level status is separate ([`App::program_status_session_reset`],
 /// OSC 7501): that reports the run/name to the terminal integration, this
@@ -22005,6 +22126,16 @@ fn reset_session_view_state(app: &mut App) {
     // Every in-flight `!` bash belongs to the outgoing transcript: its
     // completion must not touch the new one's block or Esc state.
     app.active_bash_request = None;
+    // The subagent focus belongs to the outgoing session's run board: the new
+    // board has different run ids (or none), so `sync_agent_view` would find
+    // no row and return early, leaving the OLD header/chat painted over the
+    // new session. Return to the main view and drop the cached arm — the same
+    // state Esc leaves behind, without waiting for a keypress.
+    reset_agent_view_state(
+        &mut app.agent_view,
+        &app.agent_view_cell,
+        &app.agent_view_subagent,
+    );
     app.pending_steering
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -23844,6 +23975,93 @@ pub fn write_transcript_dump(out: &mut dyn Write, lines: &[String]) -> std::io::
     }
     buffer.push_str("\r\n");
     out.write_all(buffer.as_bytes())
+}
+
+/// Pending termination signal raised while the TUI owns the terminal.
+///
+/// A `kill`/`SIGHUP` used to leave raw mode and the alternate screen behind:
+/// only the panic hook restored the surface, and a signal is not a panic. The
+/// handler stores the signal number here (async-signal-safe: one atomic
+/// store) and the event loop exits through its NORMAL teardown — restoring the
+/// terminal, disarming the guard and joining the worker — instead of running
+/// cleanup from inside the handler.
+#[cfg(unix)]
+static TERMINATION_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The signal number a handler recorded, or `0` when none arrived.
+#[cfg(unix)]
+fn termination_signal() -> i32 {
+    TERMINATION_SIGNAL.load(Ordering::SeqCst)
+}
+
+/// Reset the latch. Called when the TUI takes the surface, so a signal that
+/// arrived while a previous mode ran cannot end this one.
+#[cfg(unix)]
+fn clear_termination_signal() {
+    TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
+}
+
+#[cfg(not(unix))]
+fn clear_termination_signal() {}
+
+/// Install SIGTERM/SIGHUP/SIGINT handlers that record the signal and return
+/// control to the event loop.
+///
+/// A no-op on a non-Unix host: Windows delivers no POSIX signals, and the
+/// console-close/ctrl-break path lives in the print host's handler.
+#[cfg(unix)]
+fn install_termination_signal_handlers() {
+    extern "C" fn record(signal: libc::c_int) {
+        // Async-signal-safe by construction: a relaxed atomic store.
+        TERMINATION_SIGNAL.store(i32::from(signal as i16), Ordering::SeqCst);
+    }
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: `sigaction` with a handler that only stores into a static
+        // atomic. `sa_sigaction` is not set (`SA_SIGINFO` off), the mask is
+        // empty, and flags stay 0 — a plain handler with no alternate stack.
+        #[expect(
+            unsafe_code,
+            reason = "sigaction installs the async-signal-safe termination latch"
+        )]
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = record as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn install_termination_signal_handlers() {}
+
+/// Whether the loop must exit because a termination signal arrived.
+fn termination_requested() -> bool {
+    #[cfg(unix)]
+    {
+        termination_signal() != 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The exit code a termination signal maps to (128 + signal), or `None`.
+///
+/// Matches the print host's convention (SIGTERM→143, SIGHUP→129, SIGINT→130);
+/// applied only when the normal TUI teardown finished.
+pub fn termination_exit_code() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let signal = termination_signal();
+        (signal != 0).then_some(128 + signal)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Restore terminal state after a panic unwind too. `DisableMouseCapture`
@@ -25875,6 +26093,9 @@ fn build_agent_session(
         true,
         true,
     );
+    // PIR-BIN-175: keep the host settings so a live /model switch re-resolves
+    // the per-model compaction override.
+    agent_session.set_compaction_settings(configured.settings.clone());
     if let Some(scoped_models) = scoped_models {
         agent_session.set_scoped_models(scoped_models);
     }
@@ -30770,25 +30991,37 @@ async fn run_user_bash(
         state: std::sync::Mutex::new(LiveBashTail::new()),
     });
     let (output, exit_code, cancelled) = match outcome {
-        pir_core::agent_session::UserBashOutcome::Handled { output, is_error } => {
-            // Upstream records the extension-supplied result like a local one;
-            // the error suffix is display-only. `record_extension_bash_result`
-            // maps `isError` to the upstream exit code (1/0).
+        pir_core::agent_session::UserBashOutcome::Handled {
+            output,
+            exit_code,
+            cancelled,
+            truncated,
+            full_output_path,
+            full_output_error,
+        } => {
+            // Upstream records the extension-supplied `BashResult` like a
+            // local one (`recordBashResult`), so the transcript keeps the
+            // handler's own exit code and spill path (PIR-BIN-137). The old
+            // `[extension reported an error]` suffix existed only because the
+            // two-field `{output, isError}` reduction had thrown the code
+            // away; a non-zero `exitCode` now renders from the record itself.
+            let result = pir_core::agent_session::BashResult {
+                output: output.clone(),
+                exit_code: exit_code.map(|code| code as i32),
+                cancelled,
+                truncated,
+                full_output_path,
+                full_output_error,
+            };
             session
                 .record_extension_bash_result_at_generation(
                     command,
-                    &output,
-                    is_error,
+                    &result,
                     exclude_from_context,
                     generation,
                 )
                 .await;
-            let output = if is_error {
-                format!("{output}\n[extension reported an error]")
-            } else {
-                output
-            };
-            (output, None, false)
+            (output, exit_code.map(|code| code as i32), cancelled)
         }
         pir_core::agent_session::UserBashOutcome::Operations { operations } => {
             // The extension supplied custom `BashOperations`. Upstream
@@ -30812,8 +31045,15 @@ async fn run_user_bash(
         // Upstream interactive-mode does not fall back to local execution when
         // a user_bash handler failed (P1-1); the failed attempt is still a
         // transcript fact, recorded as cancelled.
-        pir_core::agent_session::UserBashOutcome::Aborted => {
-            let output = "bash command not run: a user_bash extension handler failed".to_string();
+        pir_core::agent_session::UserBashOutcome::Aborted { errors } => {
+            // The extension's own failure message is what the user needs to
+            // see (upstream reports every handler error through the runtime's
+            // `onError`); the generic sentence is the fallback for an abort with
+            // no recorded error.
+            let output = match errors.last() {
+                Some(error) => format!("bash command not run: {}", error.error),
+                None => "bash command not run: a user_bash extension handler failed".to_string(),
+            };
             let result = pir_core::agent_session::BashResult {
                 output: output.clone(),
                 exit_code: None,

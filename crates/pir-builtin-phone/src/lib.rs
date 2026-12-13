@@ -42,29 +42,8 @@ pub use quota::{
 };
 pub use url::{is_server_url, normalize_url};
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
-/// Minimal protocol-facing shell for the phone builtin.
-pub struct PhonePlugin {
-    info: PluginInfo,
-}
-
-impl PhonePlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin(PLUGIN_NAME),
-        }
-    }
-}
-
-impl BuiltinPlugin for PhonePlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = PhonePlugin,
-    name = "phone",
+    name = pir_plugin_api::builtin_names::PHONE,
     factory = new_phone_plugin,
 }

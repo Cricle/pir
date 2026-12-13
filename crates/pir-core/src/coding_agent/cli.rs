@@ -14,7 +14,7 @@
 #[cfg(feature = "cli")]
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(any(feature = "cli", feature = "mcp"))]
+#[cfg(feature = "cli")]
 use std::path::Path;
 
 /// Output/run mode (upstream `Mode = "text" | "json" | "rpc"`).
@@ -81,7 +81,10 @@ pub fn parse_min_expiry(value: &str) -> Result<u64, String> {
         .unwrap_or(trimmed.len());
     let (digits, unit) = trimmed.split_at(split);
     let amount: u64 = digits.parse().map_err(|_| invalid())?;
-    let unit_ms: u128 = match unit {
+    // Upstream's regex is case-insensitive; normalize before matching so
+    // `30M` / `1H` / `500MS` behave like their lowercase spellings.
+    let unit = unit.to_ascii_lowercase();
+    let unit_ms: u128 = match unit.as_str() {
         "" | "s" => 1_000,
         "ms" => 1,
         "m" => 60_000,
@@ -90,7 +93,14 @@ pub fn parse_min_expiry(value: &str) -> Result<u64, String> {
     };
     let ms = u128::from(amount) * unit_ms;
     let seconds = ms.div_ceil(1_000);
-    u64::try_from(seconds).map_err(|_| invalid())
+    // The consumer converts this to `i64` milliseconds. A value above
+    // `i64::MAX / 1000` would become NEGATIVE there, making an expired token
+    // look fresh; reject it instead (upstream caps at JS number precision).
+    let seconds = u64::try_from(seconds).map_err(|_| invalid())?;
+    if seconds > (i64::MAX as u64) / 1_000 {
+        return Err(invalid());
+    }
+    Ok(seconds)
 }
 
 /// Normalize the `--mode` value. An invalid value is a hard error (upstream
@@ -172,11 +182,132 @@ pub fn resolve_app_mode(
 /// - `--` ends option recognition: what follows is trailing positional data in
 ///   clap's own grammar, which [`parse_cli`] leaves to the normal parse.
 ///
+/// **A subcommand in argv[0] owns its own `--mode`.** `pir task "do it"
+/// --mode json` must run the durable task host, whose `--mode` option selects
+/// its output format; treating the flag as a print selector re-parsed argv as
+/// `pir --mode json` with prompts `["task", "do it"]`, so the task never ran
+/// and the model was asked to "do" the literal word `task` (PIR-BIN-125).
+///
+/// The exception preserves PIR-BIN-030: an explicit `--print`/`-p` ANYWHERE
+/// still demotes a leading subcommand word to a prompt (`version --print`),
+/// because upstream parses flags by name regardless of order. So a leading
+/// subcommand suppresses the print surface only when the selection rests on
+/// `--mode json|text` alone — i.e. the subcommand's own option.
+///
 /// The input must be the argv [`preprocess_args`] produced (bundled shorts
 /// already normalized, unknown extension flags removed), which is exactly what
 /// clap sees.
 #[cfg(feature = "cli")]
 fn print_surface_selected(raw_args: &[String]) -> bool {
+    let selected = print_surface_flags(raw_args);
+    if !selected {
+        return false;
+    }
+    selected && !(leading_subcommand(raw_args).is_some() && !print_flag_present(raw_args))
+}
+
+/// The subcommand named by argv[0], if any.
+///
+/// Only the first token is considered, because that is the ONLY place upstream
+/// looks: `handlePackageCommand`/`handleConfigCommand`/`runAuthCommand` all test
+/// `args[0]` and return `false` for anything else, before `parseArgs` runs. So
+/// upstream's own rule is "a subcommand at argv[0] owns the whole argv,
+/// including `--mode`", and `pi --mode json config` is a model prompt rather
+/// than the config command. Both spellings keep that split here:
+///
+/// - `pir task "do it" --mode json` → the task host (PIR-BIN-125);
+/// - `pir --mode json task "do it"` → a prompt, like upstream (a caller that
+///   wants the task puts it first, as the help spells it).
+///
+/// A flags-first spelling stays a prompt even though clap would happily
+/// normalize it into a subcommand: silently running a durable task because a
+/// global flag happened to come first would be a bigger surprise than keeping
+/// upstream's exact rule, and PIR-BIN-030 already established that a positional
+/// in a print run is a prompt.
+#[cfg(feature = "cli")]
+fn leading_subcommand(raw_args: &[String]) -> Option<&str> {
+    let first = raw_args.first()?;
+    if first.starts_with('-') {
+        return None;
+    }
+    let command = <Cli as clap::CommandFactory>::command();
+    command.find_subcommand(first).map(|_| first.as_str())
+}
+
+/// Whether argv asks for the print host with `--print`/`-p` explicitly.
+///
+/// Mirrors the short-cluster walk in [`print_surface_flags`]: an attached value
+/// (`-e/path`) is never read as `p`, and a value-taking short consumes the rest
+/// of the cluster or the next token.
+#[cfg(feature = "cli")]
+fn print_flag_present(raw_args: &[String]) -> bool {
+    let command = <Cli as clap::CommandFactory>::command();
+    let mut index = 0;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, attached) = match rest.split_once('=') {
+                Some((name, attached)) => (name, Some(attached)),
+                None => (rest, None),
+            };
+            if name == "print" {
+                return true;
+            }
+            if attached.is_none() {
+                if let Some(option) = command.get_arguments().find(|candidate| {
+                    candidate.get_long() == Some(name)
+                        || candidate
+                            .get_visible_aliases()
+                            .into_iter()
+                            .flatten()
+                            .any(|alias| alias == name)
+                }) {
+                    if option_consumes_detached_value(option) {
+                        index += 1;
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            for (offset, short) in rest.char_indices() {
+                let Some(option) = command
+                    .get_arguments()
+                    .find(|candidate| candidate.get_short().is_some_and(|c| c == short))
+                else {
+                    break;
+                };
+                if short != 'p'
+                    && (option_consumes_detached_value(option)
+                        || option
+                            .get_num_args()
+                            .is_some_and(|range| range.max_values() > 0))
+                {
+                    if offset + short.len_utf8() >= rest.len() {
+                        index += 1;
+                    }
+                    break;
+                }
+                if short == 'p' {
+                    return true;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The flag half of [`print_surface_selected`], split out so the subcommand
+/// guard above runs first.
+#[cfg(feature = "cli")]
+fn print_surface_flags(raw_args: &[String]) -> bool {
     let command = <Cli as clap::CommandFactory>::command();
     let mut mode: Option<String> = None;
     let mut print_flag = false;
@@ -1950,7 +2081,7 @@ impl Cli {
 
     /// The parsed `--thinking` level (upstream: an invalid value warns and is
     /// ignored).
-    pub fn thinking_level(&self) -> Option<crate::ai::types::ThinkingLevel> {
+    pub fn thinking_level(&self) -> Option<pir_ai_types::ThinkingLevel> {
         let value = self.thinking.as_deref()?;
         match super::super::ai::providers::resolution::parse_thinking_level(value.trim()) {
             Some(level) => Some(level),
@@ -2276,10 +2407,18 @@ pub async fn run_mcp_command_code_in(
         // without the `mcp` feature they are not built; the catch-all reports
         // that honestly instead of dropping the subcommand silently.
         #[cfg(feature = "mcp")]
-        McpCommand::Check { server, json } => {
-            run_mcp_check(server.as_deref(), json, project_trusted, agent_dir).await?;
-            Ok(0)
-        }
+        McpCommand::Check { server, json } => Ok(if run_mcp_check(
+            server.as_deref(),
+            json,
+            project_trusted,
+            agent_dir,
+        )
+        .await?
+        {
+            0
+        } else {
+            1
+        }),
         #[cfg(feature = "mcp")]
         McpCommand::List { json } => Ok(if run_mcp_list(json, project_trusted, agent_dir).await? {
             0
@@ -3091,13 +3230,19 @@ async fn run_mcp_logout(
 }
 
 /// `pir mcp check [server] [--json]`.
+///
+/// Answers whether every checked server connected: `Ok(true)` when they all
+/// did, `Ok(false)` when any is `failed` — the same contract `pir mcp list`
+/// already had (`run_mcp_list`), so `pir mcp check && use-the-servers` cannot
+/// run on a store whose only server just failed. A disabled server is not a
+/// failure (it is not expected to connect).
 #[cfg(all(feature = "mcp", feature = "cli"))]
 async fn run_mcp_check(
     only: Option<&str>,
     json: bool,
     project_trusted: bool,
     agent_dir: &Path,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let manager = crate::mcp::manager::McpManager::new(agent_dir, &cwd);
     manager.load_config_files(agent_dir, project_trusted);
@@ -3127,7 +3272,7 @@ async fn run_mcp_check(
                 crate::config::mcp::global_mcp_path(agent_dir).display()
             );
         }
-        return Ok(());
+        return Ok(true);
     }
 
     let mut entries: Vec<McpCheckEntry> = Vec::new();
@@ -3184,12 +3329,15 @@ async fn run_mcp_check(
     // Shut down any connections the check opened.
     manager.shutdown().await;
 
+    // A `failed` server is the verdict the exit code carries (a `disabled` one
+    // is not: it was never expected to connect).
+    let all_connected = !entries.iter().any(|entry| entry.status == "failed");
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_owned())
         );
-        return Ok(());
+        return Ok(all_connected);
     }
     for entry in &entries {
         match entry.status.as_str() {
@@ -3222,7 +3370,7 @@ async fn run_mcp_check(
             }
         }
     }
-    Ok(())
+    Ok(all_connected)
 }
 
 /// One server row of `pir mcp list` (upstream `ServerReport`,

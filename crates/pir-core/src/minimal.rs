@@ -39,7 +39,7 @@ use crate::agent_session::{AgentSession, AgentSessionConfig};
 use crate::ai::api::openai::OpenAiCompatibleProvider;
 use crate::ai::auth::{EnvAuthContext, InMemoryCredentialStore};
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::{AssistantMessage, ContentBlock, Model, ThinkingLevel};
+use pir_ai_types::{AssistantMessage, ContentBlock, Model, ThinkingLevel};
 use crate::config::defaults::DEFAULT_AGENT_MAX_TURNS;
 
 /// Default endpoint: OpenAI's public API. Any OpenAI-compatible server works.

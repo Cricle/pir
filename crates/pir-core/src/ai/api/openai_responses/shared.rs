@@ -24,8 +24,8 @@ use crate::ai::api::openai::resolve_sampling_params;
 use crate::ai::api::transform::{
     normalize_id_part, short_hash, transform_messages_lazy, transform_messages_lazy_refs,
 };
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::*;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::*;
 
 /// Providers whose tool-call ids may keep their OpenAI Responses shape
 /// (upstream `OPENAI_TOOL_CALL_PROVIDERS`).
@@ -152,7 +152,7 @@ fn message_declares_tools(message: &Message) -> bool {
 }
 
 fn system_text(system: &UserMessage) -> String {
-    crate::ai::types::content_text(system)
+    pir_ai_types::content_text(system)
 }
 
 /// Render a later system message for APIs that accept them mid-conversation:
@@ -477,6 +477,24 @@ pub fn responses_effort_for_level(model: &Model, level: ThinkingLevel) -> String
         .unwrap_or_else(|| key.to_string())
 }
 
+/// Effort carried by a `configuration_update` item. Upstream maps an `off`
+/// request to `"none"` (or the model's `off` map entry) instead of filtering
+/// it out: switching back to off must preserve the cached prefix too.
+#[cfg(feature = "provider-openai")]
+pub fn responses_effort_for_configuration_update(model: &Model, level: ThinkingLevel) -> String {
+    if level == ThinkingLevel::Off {
+        model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get("off"))
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| "none".to_owned())
+    } else {
+        responses_effort_for_level(model, level)
+    }
+}
+
 /// Append one `configuration_update` input item (upstream
 /// `pushConfigurationUpdate`): it changes the reasoning effort from that point
 /// on without changing the cached prompt prefix.
@@ -778,7 +796,7 @@ pub fn convert_responses_messages(
         for message in &context.messages {
             match message {
                 Message::System(system) => {
-                    let text = crate::ai::types::leading_system_fragment(system, live_prompt);
+                    let text = pir_ai_types::leading_system_fragment(system, live_prompt);
                     if !text.trim().is_empty() {
                         let mut owned = leading.into_owned();
                         if !owned.is_empty() {
@@ -822,7 +840,7 @@ pub fn convert_responses_messages(
             system_index += 1;
             let mut parts: Vec<String> = Vec::new();
             let base = match head {
-                Message::System(system) => crate::ai::types::system_message_text(system),
+                Message::System(system) => pir_ai_types::system_message_text(system),
                 _ => String::new(),
             };
             if !base.is_empty() {
@@ -861,7 +879,7 @@ pub fn convert_responses_messages(
                 system_index += 1;
                 let mut parts: Vec<String> = Vec::new();
                 let base = if is_leading {
-                    crate::ai::types::system_message_text(system)
+                    pir_ai_types::system_message_text(system)
                 } else {
                     render_system_message_update(system)
                 };
@@ -1198,7 +1216,7 @@ pub fn build_responses_params(
     // `promptCacheKeyMode: "disabled"` never sends the field, for compatible
     // proxies that reject it (upstream openai-responses.ts:361-374).
     let send_prompt_cache_key = compat.prompt_cache_key_mode
-        != crate::ai::types::PromptCacheKeyMode::Disabled
+        != pir_ai_types::PromptCacheKeyMode::Disabled
         && (wire.prompt_cache_key_ignores_retention || cache_retention != CacheRetention::None);
     if send_prompt_cache_key {
         if let Some(key) = clamp_openai_prompt_cache_key(options.session_id.as_deref()) {
@@ -1281,9 +1299,13 @@ pub fn build_responses_params(
         if model.provider == "xai" {
             params["include"] = json!(["reasoning.encrypted_content"]);
         }
-        let requested = options
-            .reasoning
-            .filter(|level| !matches!(level, ThinkingLevel::Off));
+        // Keep an `off` request when a configuration_update carries the
+        // level: upstream pins request effort to `"medium"` in that case so
+        // switching back to off does not change the cached prefix. Filtering
+        // it here would fall through to the direct `"none"` request effort.
+        let requested = options.reasoning.filter(|level| {
+            !matches!(level, ThinkingLevel::Off) || configuration_update_effort.is_some()
+        });
         if let Some(level) = requested {
             // With configuration_update items the request effort stays fixed
             // so the cached prefix does not change; the level rides in the
@@ -1403,7 +1425,7 @@ enum SlotKind {
 /// ([`parse_responses_sse`]) and the streaming path drive the same state
 /// machine. Public for tests/.
 pub struct ResponsesSseParser {
-    buffer: Vec<u8>,
+    buffer: crate::ai::api::SseLineBuffer,
     data_lines: Vec<String>,
     /// Accumulated message behind an `Arc`, mutated copy-on-write
     /// (`Arc::make_mut(&mut self.message)`) so partial snapshots are O(1)
@@ -1430,13 +1452,13 @@ pub struct ResponsesSseParser {
     requested_service_tier: Option<String>,
     /// Attached upstream `onProviderStreamEvent` observer (each parsed
     /// provider SSE event before pir normalization; read-only).
-    provider_event_hook: Option<crate::ai::types::StreamHook>,
+    provider_event_hook: Option<pir_ai_types::StreamHook>,
 }
 
 impl ResponsesSseParser {
     pub fn new(model: &Model) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: crate::ai::api::SseLineBuffer::default(),
             data_lines: Vec::new(),
             message: Arc::new(base_message(model)),
             slots: HashMap::new(),
@@ -1467,7 +1489,7 @@ impl ResponsesSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider SSE event before pir normalization). Public for tests/.
-    pub fn with_provider_event_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_provider_event_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.provider_event_hook = hook;
         self
     }

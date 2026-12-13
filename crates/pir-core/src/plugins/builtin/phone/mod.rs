@@ -551,7 +551,7 @@ struct PhoneShared {
 pub use pir_builtin_phone::parse_custom_events;
 
 fn configured_custom_events() -> Vec<String> {
-    std::env::var("PI_PHONE_CUSTOM_EVENTS")
+    std::env::var(pir_builtin_phone::ENV_CUSTOM_EVENTS)
         .ok()
         .map(|value| parse_custom_events(&value))
         .unwrap_or_default()
@@ -567,12 +567,10 @@ pub struct PhonePlugin {
 impl PhonePlugin {
     /// Build the remote-only phone plugin.
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin("phone");
         // Mirror the builtin table's `replaceable` flag: a user extension
         // registering a phone command must omit this builtin (upstream
         // `omitReplacedExtensions`) instead of producing `phone-start:2`.
-        info.replaceable = crate::plugins::builtin::builtin_extension_def("phone")
-            .is_some_and(|def| def.replaceable);
+        let info = crate::plugins::builtin::builtin_plugin_info(pir_builtin_phone::PLUGIN_NAME);
         Self {
             info,
             state: Arc::new(PhoneState::from_env()),

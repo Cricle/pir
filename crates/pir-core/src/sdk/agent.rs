@@ -10,12 +10,12 @@ use futures_util::Stream;
 
 use crate::agent::agent_loop::{AgentEvent, EventHandler};
 use crate::agent_session::{AgentSession, ClearedQueue, ContextUsage, SessionEvent, SessionStats};
-use crate::ai::types::{ContentBlock, ImageContent, Usage};
+use pir_ai_types::{ContentBlock, ImageContent, Usage};
 use crate::config::settings::{FollowUpMode, SteeringMode};
 use crate::session_manager::{FileEntry, SessionManager, StoredMessage};
 
 use super::error::SdkError;
-use super::event::{LoopOutcome, SdkEvent, SharedSink};
+use super::event::{SdkEvent, SharedSink};
 use super::outcome::AgentOutcome;
 
 /// Default capacity of the single bounded event channel behind a streaming
@@ -57,6 +57,53 @@ fn spawn_agent_task(future: impl Future<Output = ()> + Send + 'static) {
     if let Err(error) = spawned {
         tracing::error!(%error, "sdk agent thread failed");
     }
+}
+
+/// Run one NON-streaming prompt future on the same dedicated 16 MiB-stack
+/// thread [`spawn_agent_task`] uses, returning its result to the caller.
+///
+/// [`Agent::prompt`] used to poll the session state machine on the CALLER's
+/// stack. The future is boxed, so *constructing* it is cheap, but polling it
+/// in an unoptimized build still nests the whole loop provider
+/// request/tool path — which exceeds the 2 MiB Windows main-thread stack and
+/// forced every embedder (and every example, through `run_big_stack`) to
+/// provide a large stack themselves. Running it here makes the API safe on any
+/// caller stack, exactly like the streaming path already was.
+///
+/// The thread is spawned on FIRST POLL, so merely constructing (and dropping)
+/// a prompt future costs nothing.
+async fn run_on_agent_worker<T>(
+    future: impl Future<Output = T> + Send + 'static,
+) -> Result<T, SdkError>
+where
+    T: Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("pir-sdk-agent".to_owned())
+        .stack_size(SDK_AGENT_TASK_STACK_BYTES)
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(crate::env_daemon::tokio_max_blocking_threads())
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(future),
+                Err(error) => {
+                    tracing::error!(%error, "sdk agent runtime failed");
+                    return;
+                }
+            };
+            let _ = sender.send(result);
+        });
+    if let Err(error) = spawned {
+        return Err(SdkError::Other(format!(
+            "could not spawn the SDK agent worker thread: {error}"
+        )));
+    }
+    receiver.await.map_err(|_| {
+        SdkError::Other("the SDK agent worker exited without producing a result".to_owned())
+    })
 }
 
 /// Push one SDK event onto the run's stream, if one is attached.
@@ -276,15 +323,80 @@ impl Drop for StreamRunGuard {
     }
 }
 
-/// Adapt a receiver into the boxed, `Unpin` SDK stream shape shared by every
-/// `prompt_stream*` return path (including the up-front rejected stream).
-fn sdk_event_stream(
+/// The typed event stream returned by every [`Agent::prompt_stream`] variant.
+///
+/// It implements [`futures_util::Stream`], so `.next()` (via `StreamExt`)
+/// works exactly as before — but it also carries its own
+/// [`recv`](EventStream::recv), so a consumer that only wants the events does
+/// not need `futures_util` at all:
+///
+/// ```no_run
+/// # async fn example(agent: pir_core::sdk::Agent) {
+/// let mut events = agent.prompt_stream("hello");
+/// while let Some(event) = events.recv().await {
+///     println!("{}", event.kind());
+///     if event.is_terminal() {
+///         break;
+///     }
+/// }
+/// # }
+/// ```
+///
+/// The stream is `Unpin`, so holding it across `.await` points needs no
+/// pinning.
+pub struct EventStream {
     receiver: tokio::sync::mpsc::Receiver<SdkEvent>,
-) -> Pin<Box<dyn Stream<Item = SdkEvent> + Send>> {
-    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|event| (event, receiver))
-    });
-    Box::pin(stream)
+}
+
+impl EventStream {
+    pub(crate) fn new(receiver: tokio::sync::mpsc::Receiver<SdkEvent>) -> Self {
+        Self { receiver }
+    }
+
+    /// Await the next event; `None` once the run finished and the channel
+    /// closed (the last delivered event is [`SdkEvent::AgentSettled`]).
+    ///
+    /// This is the inherent form of [`futures_util::StreamExt::next`], for
+    /// consumers that do not depend on `futures_util`.
+    pub async fn recv(&mut self) -> Option<SdkEvent> {
+        self.receiver.recv().await
+    }
+
+    /// Try to take an already-queued event without waiting.
+    pub fn try_recv(&mut self) -> Option<SdkEvent> {
+        self.receiver.try_recv().ok()
+    }
+
+    /// Whether the producer end has closed (no more events will arrive).
+    pub fn is_closed(&self) -> bool {
+        self.receiver.is_closed()
+    }
+}
+
+impl Stream for EventStream {
+    type Item = SdkEvent;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.receiver.poll_recv(cx)
+    }
+}
+
+impl std::fmt::Debug for EventStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventStream")
+            .field("closed", &self.receiver.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Adapt a receiver into the typed [`EventStream`] shared by every
+/// `prompt_stream*` return path (including the up-front rejected stream).
+fn sdk_event_stream(receiver: tokio::sync::mpsc::Receiver<SdkEvent>) -> EventStream {
+    EventStream::new(receiver)
 }
 
 /// A stream that never starts a run: it delivers the documented terminal
@@ -295,7 +407,7 @@ fn rejected_event_stream(
     sender: tokio::sync::mpsc::Sender<SdkEvent>,
     receiver: tokio::sync::mpsc::Receiver<SdkEvent>,
     message: impl Into<String> + Send + 'static,
-) -> Pin<Box<dyn Stream<Item = SdkEvent> + Send>> {
+) -> EventStream {
     let message = message.into();
     tokio::spawn(async move {
         let _ = sender.send(SdkEvent::PromptRejected { message }).await;
@@ -385,9 +497,10 @@ impl Agent {
     /// partial outcome with [`AgentOutcome::aborted`] set; an abort before
     /// any assistant text was produced yields [`SdkError::Aborted`].
     ///
-    /// The returned future is heap-allocated (see [`Agent::prompt_boxed`]):
-    /// the direct run future is large in unoptimized builds and used to
-    /// exceed the default Windows main-thread stack in debug builds.
+    /// The run executes on the SDK's dedicated large-stack worker (the same
+    /// one [`Agent::prompt_stream`] uses), so the caller's own stack size is
+    /// irrelevant — no `run_big_stack`-style wrapper is needed, even in
+    /// unoptimized Windows builds.
     ///
     /// # Examples
     ///
@@ -402,7 +515,7 @@ impl Agent {
     ///         "my-model",
     ///     ))
     ///     .api_key("sk-...")
-    ///     .no_session()
+    ///     .hermetic()
     ///     .build()
     ///     .await?;
     /// let outcome = agent.prompt("Summarize this repository.").await?;
@@ -419,15 +532,36 @@ impl Agent {
 
     /// [`Agent::prompt`] with an explicitly boxed future.
     ///
-    /// The prompt run's generated future is large in debug builds; boxing it
-    /// keeps the caller's stack frame small even on platforms with a 1 MiB
-    /// main-thread stack (Windows). [`Agent::prompt`] already takes this path;
-    /// this method exists for callers that want the box in the signature.
+    /// The returned value is a boxed future holding a few pointers: constructing
+    /// it is cheap on any stack, and the run itself happens on the SDK's
+    /// dedicated worker (see [`Agent::prompt`]).
     pub fn prompt_boxed(
         &self,
         text: impl Into<String>,
     ) -> Pin<Box<dyn Future<Output = Result<AgentOutcome, SdkError>> + Send + '_>> {
         self.run_prompt(text.into(), Vec::new())
+    }
+
+    /// One user prompt, one text answer: [`Agent::prompt`] plus the terminal
+    /// message's text.
+    ///
+    /// Returns an empty string when the terminal message carries no text
+    /// (tool-only or error stops) — inspect [`Agent::prompt`]'s outcome when
+    /// that distinction matters.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), pir_core::sdk::SdkError> {
+    /// # let agent: pir_core::sdk::Agent = unimplemented!();
+    /// let answer = agent.ask("What is 2 + 2?").await?;
+    /// println!("{answer}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn ask(&self, text: impl Into<String>) -> Result<String, SdkError> {
+        let outcome = self.prompt(text).await?;
+        Ok(outcome.message_text().unwrap_or_default())
     }
 
     /// Like [`Agent::prompt`], with image attachments: the images become
@@ -469,56 +603,67 @@ impl Agent {
     /// Shared prompt path: one user message (text + optional images) through
     /// the session, with the SDK event handler capturing the run outcome.
     ///
-    /// Returns an ALREADY-BOXED future: the session prompt state machines are
-    /// themselves boxed at each `.await`, so constructing this future does not
-    /// build a deep inline state machine on the caller's stack.
+    /// Returns an ALREADY-BOXED future. The box is a few pointers — cheap to
+    /// construct on any stack — and the run itself is polled on the SDK's
+    /// dedicated large-stack worker (see [`run_on_agent_worker`]), so a caller
+    /// never needs its own big-stack wrapper.
     fn run_prompt(
         &self,
         text: String,
         images: Vec<ImageContent>,
     ) -> Pin<Box<dyn Future<Output = Result<AgentOutcome, SdkError>> + Send + '_>> {
+        let agent = self.clone();
         Box::pin(async move {
-            if self.inner.shut_down.load(Ordering::SeqCst) {
-                return Err(SdkError::Other("agent has been shut down".to_owned()));
-            }
-            let outcome_slot: Arc<Mutex<Option<LoopOutcome>>> = Arc::new(Mutex::new(None));
-            let settled_aborted = Arc::new(AtomicBool::new(false));
-            let handler = self.event_handler(
-                Arc::clone(&outcome_slot),
-                settled_aborted,
-                None,
-                Arc::clone(&*ACCEPT_ALL_EVENTS),
-                true,
-            );
-            let terminal = if images.is_empty() {
-                Box::pin(self.inner.session.prompt(text.as_str(), handler))
-                    .await
-                    .map_err(SdkError::from_session_boundary)?
-            } else {
-                let images = images.into_iter().map(ContentBlock::Image).collect();
-                Box::pin(
-                    self.inner
-                        .session
-                        .prompt_with_images(text.as_str(), images, handler),
-                )
+            run_on_agent_worker(async move { agent.run_prompt_inner(text, images).await }).await?
+        })
+    }
+
+    /// The actual run, executed on the SDK worker thread.
+    async fn run_prompt_inner(
+        self,
+        text: String,
+        images: Vec<ImageContent>,
+    ) -> Result<AgentOutcome, SdkError> {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return Err(SdkError::Other("agent has been shut down".to_owned()));
+        }
+        let outcome_slot: Arc<Mutex<Option<AgentOutcome>>> = Arc::new(Mutex::new(None));
+        let settled_aborted = Arc::new(AtomicBool::new(false));
+        let handler = self.event_handler(
+            Arc::clone(&outcome_slot),
+            settled_aborted,
+            None,
+            Arc::clone(&*ACCEPT_ALL_EVENTS),
+            true,
+        );
+        let terminal = if images.is_empty() {
+            Box::pin(self.inner.session.prompt(text.as_str(), handler))
                 .await
                 .map_err(SdkError::from_session_boundary)?
-            };
-            let captured = outcome_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            let outcome = match captured {
-                Some(outcome) => AgentOutcome::from_parts(outcome),
-                // Defensive: a run that returned a terminal message without an
-                // `AgentEnd` event (should not happen; kept total).
-                None => AgentOutcome::from_terminal(terminal),
-            };
-            if outcome.aborted && outcome.message_text().is_none() {
-                return Err(SdkError::Aborted);
-            }
-            Ok(outcome)
-        })
+        } else {
+            let images = images.into_iter().map(ContentBlock::Image).collect();
+            Box::pin(
+                self.inner
+                    .session
+                    .prompt_with_images(text.as_str(), images, handler),
+            )
+            .await
+            .map_err(SdkError::from_session_boundary)?
+        };
+        let captured = outcome_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let outcome = match captured {
+            Some(outcome) => outcome,
+            // Defensive: a run that returned a terminal message without an
+            // `AgentEnd` event (should not happen; kept total).
+            None => AgentOutcome::from_terminal(terminal),
+        };
+        if outcome.aborted && outcome.message_text().is_none() {
+            return Err(SdkError::Aborted);
+        }
+        Ok(outcome)
     }
 
     /// Run one user prompt, streaming typed [`SdkEvent`]s as the run
@@ -582,7 +727,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt_stream(&self, text: impl Into<String>) -> impl Stream<Item = SdkEvent> {
+    pub fn prompt_stream(&self, text: impl Into<String>) -> EventStream {
         self.prompt_stream_with(text, |_| true)
     }
 
@@ -633,11 +778,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt_stream_with<F>(
-        &self,
-        text: impl Into<String>,
-        filter: F,
-    ) -> impl Stream<Item = SdkEvent>
+    pub fn prompt_stream_with<F>(&self, text: impl Into<String>, filter: F) -> EventStream
     where
         F: Fn(&SdkEvent) -> bool + Send + Sync + 'static,
     {
@@ -671,10 +812,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt_stream_with_outcome(
-        &self,
-        text: impl Into<String>,
-    ) -> impl Stream<Item = SdkEvent> {
+    pub fn prompt_stream_with_outcome(&self, text: impl Into<String>) -> EventStream {
         self.prompt_stream_with_content(text.into(), Vec::new(), |_| true, true)
     }
 
@@ -711,7 +849,7 @@ impl Agent {
         &self,
         text: impl Into<String>,
         images: Vec<ImageContent>,
-    ) -> impl Stream<Item = SdkEvent> {
+    ) -> EventStream {
         self.prompt_stream_with_content(text.into(), images, |_| true, false)
     }
 
@@ -725,7 +863,7 @@ impl Agent {
         images: Vec<ImageContent>,
         filter: F,
         capture_outcome: bool,
-    ) -> impl Stream<Item = SdkEvent>
+    ) -> EventStream
     where
         F: Fn(&SdkEvent) -> bool + Send + Sync + 'static,
     {
@@ -811,7 +949,7 @@ impl Agent {
         // the shutdown and reject on the stream instead of starting a run on a
         // torn-down plugin surface.
         let agent = Arc::clone(&self.inner);
-        let outcome_slot: Arc<Mutex<Option<LoopOutcome>>> = Arc::new(Mutex::new(None));
+        let outcome_slot: Arc<Mutex<Option<AgentOutcome>>> = Arc::new(Mutex::new(None));
         // The loop's `AgentEnd` is per low-level run, not per prompt run: a
         // session may issue further requests (`agent_before_settle`
         // continuation, overflow recovery) after it. This flag carries the
@@ -891,7 +1029,7 @@ impl Agent {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .take();
                             let outcome = match outcome {
-                                Some(outcome) => AgentOutcome::from_parts(outcome),
+                                Some(outcome) => outcome,
                                 // Defensive: a run that returned a terminal
                                 // message without an `AgentEnd` capture.
                                 None => AgentOutcome::from_terminal(terminal),
@@ -922,8 +1060,8 @@ impl Agent {
             }
         });
 
-        // Boxed so the returned stream is `Unpin` (`.next()` works without
-        // explicit pinning) while staying a single `impl Stream` type.
+        // A concrete `Unpin` stream: `.recv()` needs no pinning, and
+        // `StreamExt::next()` still works through the `Stream` impl.
         sdk_event_stream(stream_rx)
     }
 
@@ -986,7 +1124,7 @@ impl Agent {
     /// feed a stream owned by a different run.
     fn event_handler(
         &self,
-        outcome_slot: Arc<Mutex<Option<LoopOutcome>>>,
+        outcome_slot: Arc<Mutex<Option<AgentOutcome>>>,
         settled_aborted: Arc<AtomicBool>,
         event_tx: Option<tokio::sync::mpsc::Sender<SdkEvent>>,
         filter: EventFilter,
@@ -1316,17 +1454,17 @@ impl Agent {
     }
 
     /// Full current model metadata for UI/catalog hosts.
-    pub fn model_info(&self) -> crate::ai::types::Model {
+    pub fn model_info(&self) -> pir_ai_types::Model {
         self.inner.session.current_model()
     }
 
     /// Models the current session registry can serve.
-    pub fn available_models(&self) -> Vec<crate::ai::types::Model> {
+    pub fn available_models(&self) -> Vec<pir_ai_types::Model> {
         self.inner.session.available_models()
     }
 
     /// Thinking ladder supported by the current model.
-    pub fn available_thinking_levels(&self) -> Vec<crate::ai::types::ThinkingLevel> {
+    pub fn available_thinking_levels(&self) -> Vec<pir_ai_types::ThinkingLevel> {
         self.inner.session.available_thinking_levels()
     }
 
@@ -1742,7 +1880,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn thinking_level(&self) -> crate::ai::types::ThinkingLevel {
+    pub fn thinking_level(&self) -> pir_ai_types::ThinkingLevel {
         // `session.thinking_level()` reads just the level cell; `state()`
         // would clone the whole model snapshot for one `Copy` field.
         self.inner.session.thinking_level()
@@ -1785,7 +1923,7 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn set_model(&self, model: crate::ai::types::Model) -> Result<(), SdkError> {
+    pub async fn set_model(&self, model: pir_ai_types::Model) -> Result<(), SdkError> {
         self.inner
             .session
             .set_model(model)
@@ -1825,8 +1963,8 @@ impl Agent {
     /// ```
     pub async fn set_thinking_level(
         &self,
-        level: crate::ai::types::ThinkingLevel,
-    ) -> Result<crate::ai::types::ThinkingLevel, SdkError> {
+        level: pir_ai_types::ThinkingLevel,
+    ) -> Result<pir_ai_types::ThinkingLevel, SdkError> {
         let effective = self.inner.session.set_thinking_level(level).await;
         // An explicit runtime switch is a pin: a later attach must not
         // replace it with the attached session's recorded level.
@@ -1886,7 +2024,7 @@ impl Agent {
     /// needs the newest messages should walk the prefix with
     /// [`Agent::transcript_cursor`] / [`Agent::older_transcript_messages`],
     /// which stream one bounded page at a time and leave the session paged.
-    pub async fn transcript(&self) -> Vec<crate::ai::types::Message> {
+    pub async fn transcript(&self) -> Vec<pir_ai_types::Message> {
         self.inner.session.transcript().await
     }
 
@@ -1935,7 +2073,7 @@ impl Agent {
         cursor: u64,
         max_bytes: usize,
         max_entries: usize,
-    ) -> Result<Option<(Vec<crate::ai::types::Message>, u64)>, SdkError> {
+    ) -> Result<Option<(Vec<pir_ai_types::Message>, u64)>, SdkError> {
         self.inner
             .session
             .older_transcript_messages(cursor, max_bytes, max_entries)
@@ -1970,7 +2108,7 @@ impl Agent {
     pub async fn next_older_page(
         &self,
         cursor: u64,
-    ) -> Result<Option<(Vec<crate::ai::types::Message>, u64)>, SdkError> {
+    ) -> Result<Option<(Vec<pir_ai_types::Message>, u64)>, SdkError> {
         self.older_transcript_messages(
             cursor,
             crate::session_manager::DEFAULT_TAIL_PAGE_BYTES,
@@ -2023,7 +2161,7 @@ impl Agent {
     /// every user, assistant, and tool-result message appended so far, in run
     /// order. Returns an empty vector for a persisted session — read
     /// [`Agent::transcript`] there.
-    pub async fn ephemeral_transcript(&self) -> Vec<crate::ai::types::Message> {
+    pub async fn ephemeral_transcript(&self) -> Vec<pir_ai_types::Message> {
         self.inner.session.ephemeral_transcript().await
     }
 
@@ -2232,7 +2370,7 @@ fn fold_entry_stats(stats: &mut SessionStats, entry: &FileEntry) {
             stats.total_messages += 1;
             match &message_entry.message {
                 StoredMessage::User(user) => {
-                    if matches!(user.role, crate::ai::types::UserRole::User) {
+                    if matches!(user.role, pir_ai_types::UserRole::User) {
                         stats.user_messages += 1;
                     }
                 }
@@ -2248,7 +2386,7 @@ fn fold_entry_stats(stats: &mut SessionStats, entry: &FileEntry) {
                         .content
                         .iter()
                         .filter(|block| {
-                            matches!(block, crate::ai::types::ContentBlock::ToolCall(_))
+                            matches!(block, pir_ai_types::ContentBlock::ToolCall(_))
                         })
                         .count();
                     add_usage(stats, &assistant.usage);

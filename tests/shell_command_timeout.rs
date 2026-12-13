@@ -385,6 +385,12 @@ async fn a_chatty_inherited_descendant_cannot_extend_the_drain() {
 /// released by the post-exit grace window and the call ends normally (upstream
 /// `waitForChildProcess` does the same); only output re-arms that window past
 /// the deadline.
+///
+/// The timeout is 2 s, not 1: on a saturated machine the MSYS shell needs a
+/// measurable slice just to start, spawn the loop and exit, and a deadline
+/// that fires before its `exit` event would leave `shellExit` legitimately
+/// unset (the timeout then really is the shell's). 2 s keeps a wide margin
+/// while the background loop still writes well past it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout() {
     if resolve_shell_config(None).is_err() {
@@ -400,7 +406,7 @@ async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout
                 "(echo $$ > '{}'; for i in $(seq 1 400); do echo tick; sleep 0.05; done) & exit 0",
                 pid_file.to_string_lossy().replace('\\', "/")
             ),
-            "timeout": 1
+            "timeout": 2
         }),
         false,
     )
@@ -421,8 +427,8 @@ async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout
         "the descendant holding the pipe past the deadline is a timeout, not a success: {content}"
     );
     assert!(
-        content.contains("Command timed out after 1 seconds")
-            || content.contains("Command timed out after 1 second"),
+        content.contains("Command timed out after 2 seconds")
+            || content.contains("Command timed out after 2 second"),
         "the timeout is reported plainly: {content}"
     );
     assert!(

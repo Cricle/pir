@@ -1593,6 +1593,7 @@ impl RpcClient {
     }
 
     /// [`Self::close`] under the upstream method name (`stop`).
+    #[deprecated(note = "use `RpcClient::close` instead")]
     pub async fn stop(&self) -> Result<(), RpcClientError> {
         self.close().await
     }

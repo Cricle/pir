@@ -807,3 +807,256 @@ async fn resources_discover_paths_reach_skill_expansion_and_events_stream() {
         .iter()
         .any(|event| matches!(event, SdkEvent::AgentSettled { .. })));
 }
+
+// ---------------------------------------------------------------------------
+// Convenience surface: hermetic(), provider()/provider_model(), ask(),
+// SdkEvent helpers, and EventStream.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hermetic_sets_the_three_offline_defaults() {
+    // Accessors are `#[doc(hidden)]` on the builder; this pins the documented
+    // equivalence of `hermetic()` with the three explicit calls.
+    let builder = AgentBuilder::new().hermetic();
+    assert!(
+        !builder.compaction_enabled(),
+        "hermetic must disable compaction"
+    );
+    assert!(
+        matches!(builder.session_mode(), SessionMode::None),
+        "hermetic must select SessionMode::None"
+    );
+    assert_eq!(
+        builder.requested_thinking_level(),
+        Some(ThinkingLevel::Off),
+        "hermetic must request thinking off"
+    );
+    // A later setter still wins over the preset.
+    let reopened = AgentBuilder::new()
+        .hermetic()
+        .no_compaction()
+        .thinking_level(ThinkingLevel::High);
+    assert_eq!(
+        reopened.requested_thinking_level(),
+        Some(ThinkingLevel::High)
+    );
+}
+
+#[tokio::test]
+async fn provider_selects_the_first_declared_model() {
+    let mut provider: Arc<dyn Provider> = Arc::new(IdleProvider);
+    provider = Arc::new(MultiModelProvider::new(provider));
+    // `MultiModelProvider` advertises two models; `.provider(..)` must take the
+    // first one, not resolve anything from the environment.
+    let agent = AgentBuilder::new()
+        .provider(Arc::clone(&provider))
+        .hermetic()
+        .build()
+        .await
+        .expect("build");
+    assert_eq!(agent.model().id, "first-model");
+    agent.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn provider_model_selects_by_id_and_reports_an_unknown_id() {
+    let provider: Arc<dyn Provider> = Arc::new(MultiModelProvider::new(Arc::new(IdleProvider)));
+    let agent = AgentBuilder::new()
+        .provider_model(Arc::clone(&provider), "second-model")
+        .hermetic()
+        .build()
+        .await
+        .expect("build");
+    assert_eq!(agent.model().id, "second-model");
+    agent.shutdown().await.expect("shutdown");
+
+    let error = AgentBuilder::new()
+        .provider_model(provider, "absent-model")
+        .hermetic()
+        .build()
+        .await
+        .expect_err("an unknown model id must fail the build");
+    let text = error.to_string();
+    assert!(text.contains("absent-model"), "{text}");
+    assert!(
+        text.contains("first-model") && text.contains("second-model"),
+        "the diagnostic must list the declared ids: {text}"
+    );
+}
+
+#[tokio::test]
+async fn ask_returns_the_assistant_text() {
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(TextProvider::new("the answer")));
+    let agent = AgentBuilder::new()
+        .with_registry(Arc::new(registry), test_model())
+        .hermetic()
+        .build()
+        .await
+        .expect("build");
+    assert_eq!(agent.ask("question").await.expect("ask"), "the answer");
+    agent.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn sdk_event_helpers_name_and_classify_events() {
+    // A representative event per helper; `kind()` must be stable snake_case.
+    use pir::sdk::SdkEvent;
+    assert_eq!(SdkEvent::TurnStart { turn_index: 1 }.kind(), "turn_start");
+    assert_eq!(
+        SdkEvent::AgentSettled { aborted: false }.kind(),
+        "agent_settled"
+    );
+    assert!(SdkEvent::AgentSettled { aborted: false }.is_terminal());
+    assert!(!SdkEvent::TurnStart { turn_index: 1 }.is_terminal());
+
+    let update = SdkEvent::MessageUpdate {
+        delta: "hi".to_owned(),
+        thinking: false,
+    };
+    assert_eq!(update.text_delta(), Some("hi"));
+    assert!(!update.is_thinking());
+    assert_eq!(update.kind(), "message_update");
+    let thinking = SdkEvent::MessageUpdate {
+        delta: "hmm".to_owned(),
+        thinking: true,
+    };
+    assert!(thinking.is_thinking());
+    assert_eq!(
+        SdkEvent::TurnEnd {
+            turn_index: 1,
+            message: AssistantMessage::default(),
+            tool_results: Vec::new(),
+        }
+        .text_delta(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn event_stream_recv_closes_after_agent_settled() {
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(TextProvider::new("streamed")));
+    let agent = AgentBuilder::new()
+        .with_registry(Arc::new(registry), test_model())
+        .hermetic()
+        .build()
+        .await
+        .expect("build");
+
+    let mut events = agent.prompt_stream("go");
+    let mut saw_settled = false;
+    while let Some(event) = events.recv().await {
+        if event.is_terminal() {
+            saw_settled = true;
+            break;
+        }
+    }
+    assert!(saw_settled, "the stream must end with AgentSettled");
+    // The producer closes after the terminal event.
+    assert!(events.recv().await.is_none());
+    agent.shutdown().await.expect("shutdown");
+}
+
+/// A provider advertising two models, to pin `provider`/`provider_model` id
+/// selection without touching the environment.
+struct MultiModelProvider {
+    inner: Arc<dyn Provider>,
+    models: Vec<Model>,
+}
+
+impl MultiModelProvider {
+    fn new(inner: Arc<dyn Provider>) -> Self {
+        let mut first = test_model();
+        first.id = "first-model".to_owned();
+        let mut second = test_model();
+        second.id = "second-model".to_owned();
+        Self {
+            inner,
+            models: vec![first, second],
+        }
+    }
+}
+
+impl Provider for MultiModelProvider {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        self.models.clone()
+    }
+
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        Vec::new()
+    }
+
+    fn stream(
+        &self,
+        model: &Model,
+        context: Context,
+        options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        self.inner.stream(model, context, options)
+    }
+}
+
+/// A provider that answers every request with one text message, so the
+/// convenience surface (`ask`, `EventStream::recv`) has text to report.
+struct TextProvider {
+    text: String,
+}
+
+impl TextProvider {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+        }
+    }
+}
+
+impl Provider for TextProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    fn name(&self) -> &str {
+        "text fake provider"
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        vec![test_model()]
+    }
+
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        Vec::new()
+    }
+
+    fn stream(
+        &self,
+        model: &Model,
+        _context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            AssistantMessage {
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                content: vec![ContentBlock::Text(TextContent {
+                    text: self.text.clone(),
+                    text_signature: None,
+                })],
+                stop_reason: StopReason::Stop,
+                ..Default::default()
+            },
+        ));
+        stream
+    }
+}

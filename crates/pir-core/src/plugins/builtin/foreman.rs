@@ -17,9 +17,10 @@ use crate::plugins::mode_registry::ModeDefinition;
 use crate::plugins::plugin::AgentPlugin;
 use crate::plugins::source::PluginInfo;
 use crate::plugins::RegistrationContext;
+use pir_plugin_api::builtin_names;
 
 /// `builtin:foreman` name (the `builtin:` prefix is added by [`PluginInfo`]).
-pub const PLUGIN_NAME: &str = "foreman";
+pub const PLUGIN_NAME: &str = builtin_names::FOREMAN;
 /// Prompt section this mode writes its contract into.
 pub const FOREMAN_SECTION: &str = "foreman_mode";
 
@@ -106,10 +107,9 @@ pub struct ForemanPlugin {
 
 impl ForemanPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin(PLUGIN_NAME);
-        info.replaceable = super::builtin_extension_def(PLUGIN_NAME)
-            .is_some_and(|definition| definition.replaceable);
-        Self { info }
+        Self {
+            info: super::builtin_plugin_info(PLUGIN_NAME),
+        }
     }
 }
 

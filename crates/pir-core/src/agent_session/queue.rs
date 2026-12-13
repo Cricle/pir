@@ -16,13 +16,13 @@ fn normalize_queued_images(
     auto_resize: bool,
     limits: Option<(u32, u32, usize, u8)>,
 ) -> crate::agent::agent_loop::PromptMessage {
-    use crate::ai::types::{ContentBlock, ImageContent, TextContent, UserMessage};
+    use pir_ai_types::{ContentBlock, ImageContent, TextContent, UserMessage};
 
     if !auto_resize {
         return prompt;
     }
     let (message, wire, persist) = (prompt.message, prompt.wire, prompt.persist);
-    let crate::ai::types::Message::User(UserMessage { content, .. }) = &message else {
+    let pir_ai_types::Message::User(UserMessage { content, .. }) = &message else {
         return crate::agent::agent_loop::PromptMessage {
             message,
             wire,
@@ -48,7 +48,7 @@ fn normalize_queued_images(
     }
     let (max_width, max_height, max_bytes, jpeg_quality) = limits.unwrap_or_else(|| {
         crate::coding_agent::tools::image::image_resize_limits_for_model(
-            Option::<&crate::ai::types::Model>::None,
+            Option::<&pir_ai_types::Model>::None,
         )
     });
     let mut normalized = Vec::new();
@@ -99,10 +99,10 @@ fn normalize_queued_images(
     })];
     content.extend(normalized);
     crate::agent::agent_loop::PromptMessage {
-        message: crate::ai::types::Message::User(UserMessage {
+        message: pir_ai_types::Message::User(UserMessage {
             content,
             ..match message {
-                crate::ai::types::Message::User(user) => user,
+                pir_ai_types::Message::User(user) => user,
                 _ => unreachable!("filtered above"),
             }
         }),
@@ -125,7 +125,7 @@ fn normalize_queued_images(
 /// The resize limits of `model` for queued-image normalization (upstream
 /// `_limitsModel()?.inputLimits?.images?.resize`), or `None` when the resize
 /// half is not compiled in.
-fn queued_image_limits(model: &crate::ai::types::Model) -> Option<(u32, u32, usize, u8)> {
+fn queued_image_limits(model: &pir_ai_types::Model) -> Option<(u32, u32, usize, u8)> {
     #[cfg(feature = "image-resize")]
     {
         Some(crate::coding_agent::tools::image::image_resize_limits_for_model(Some(model)))
@@ -145,11 +145,11 @@ fn queued_image_limits(model: &crate::ai::types::Model) -> Option<(u32, u32, usi
 #[derive(Clone)]
 pub struct QueuedImageDelivery {
     auto_resize: bool,
-    model: Arc<RwLock<crate::ai::types::Model>>,
+    model: Arc<RwLock<pir_ai_types::Model>>,
 }
 
 impl QueuedImageDelivery {
-    pub(super) fn new(auto_resize: bool, model: Arc<RwLock<crate::ai::types::Model>>) -> Self {
+    pub(super) fn new(auto_resize: bool, model: Arc<RwLock<pir_ai_types::Model>>) -> Self {
         Self { auto_resize, model }
     }
 

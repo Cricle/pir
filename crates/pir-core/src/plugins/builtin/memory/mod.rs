@@ -57,10 +57,10 @@ impl MemoryPlugin {
     }
 
     pub fn with_service(service: Arc<MemoryService>) -> Self {
-        let mut info = PluginInfo::builtin(PLUGIN_NAME);
-        info.replaceable =
-            super::builtin_extension_def(PLUGIN_NAME).is_some_and(|def| def.replaceable);
-        Self { info, service }
+        Self {
+            info: super::builtin_plugin_info(PLUGIN_NAME),
+            service,
+        }
     }
 
     pub fn new_plugin() -> Arc<dyn AgentPlugin> {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value as JsonValue;
 
 use super::results::{is_failed, SingleResult, UsageTotals};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 use crate::plugins::services::{
     DialogOptions, FactoryRenderContext, NotifyLevel, OverlayComponent, OverlayComponentFactory,
     OverlayDone, UiService, WidgetFactory, WidgetPlacement,
@@ -29,7 +29,7 @@ const WIDGET_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 /// result; the activity board only needs a readable preview, and 64 runs must
 /// not pin 64 full model outputs in memory.
 const MAX_TASK_CHARS: usize = 512;
-const MAX_OUTPUT_CHARS: usize = 8 * 1024;
+const MAX_OUTPUT_CHARS: usize = pir_builtin_subagent::RETAINED_TRANSCRIPT_TEXT_CHARS;
 const MAX_ERROR_CHARS: usize = 4 * 1024;
 const MAX_LAST_CHARS: usize = 240;
 /// Widget key (the TUI factory registry slot).
@@ -483,10 +483,16 @@ impl SubagentActivity {
         };
         run.usage = result.usage;
         run.model = result.model.clone();
-        // The full-view switch reads the child conversation, so keep the
-        // bounded projection here. `bounded_messages` applies the same
-        // 50 KB / per-result budget the parent tool result already carries.
-        run.messages = Arc::from(result.bounded_messages());
+        // Settled updates build the full bounded transcript; running partials
+        // keep only the latest assistant turn. The agent view can be opened
+        // while a child is running, so a partial is a preview, not the final
+        // full-view contract — `finish()` writes the complete bounded rows.
+        let settled = !result.pending;
+        run.messages = Arc::from(if settled {
+            result.bounded_messages()
+        } else {
+            result.bounded_messages_live()
+        });
         let output = cap_text(
             super::get_final_output(&result.messages).unwrap_or_default(),
             MAX_OUTPUT_CHARS,
@@ -565,7 +571,7 @@ impl SubagentActivity {
                 "Subagent {agent} {} in {} · {turns} turns · {} tokens",
                 state.label(),
                 format_duration(elapsed),
-                format_tokens(tokens)
+                crate::text::format_tokens(tokens)
             ),
         );
     }
@@ -730,61 +736,17 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-fn format_tokens(tokens: u64) -> String {
-    if tokens < 1_000 {
-        tokens.to_string()
-    } else if tokens < 1_000_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        format!("{:.2}M", tokens as f64 / 1_000_000.0)
-    }
-}
-
 fn clip(text: &str, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let mut clipped: String = text.chars().take(width.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
+    // Display width, not char count: a CJK agent/task label is twice as wide
+    // as it is long, and the char-count clip overflowed the overlay row into
+    // the frame's hard width cut.
+    pir_builtin_mode::panel::clip(text, width)
 }
 
 fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let mut current = String::new();
-        for word in raw.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.chars().count() + 1 + word.chars().count() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current);
-                current = word.to_owned();
-            }
-            if lines.len() >= max_lines {
-                break;
-            }
-        }
-        if !current.is_empty() && lines.len() < max_lines {
-            lines.push(current);
-        }
-        if lines.len() >= max_lines {
-            break;
-        }
-    }
-    if lines.len() == max_lines && text.chars().count() > width * max_lines {
-        if let Some(last) = lines.last_mut() {
-            *last = clip(last, width.saturating_sub(1));
-            last.push('…');
-        }
-    }
-    lines
+    // Display-width wrap with hard-splitting of over-wide tokens (CJK task
+    // text has no spaces); the row cap appends `…` when it truncates.
+    pir_builtin_mode::panel::wrap_display(text, width, max_lines)
 }
 
 struct SubagentWidget {
@@ -853,6 +815,7 @@ pub fn overlay_component_for_tests(
     Arc::new(SubagentOverlay {
         activity,
         selected: AtomicUsize::new(0),
+        selected_id: Mutex::new(None),
         expanded: AtomicBool::new(false),
         last_live_refresh: Mutex::new(None),
         done,
@@ -868,6 +831,7 @@ impl OverlayComponentFactory for SubagentOverlayFactory {
         Some(Arc::new(SubagentOverlay {
             activity: Arc::clone(&self.activity),
             selected: AtomicUsize::new(0),
+            selected_id: Mutex::new(None),
             expanded: AtomicBool::new(false),
             last_live_refresh: Mutex::new(None),
             done,
@@ -878,6 +842,11 @@ impl OverlayComponentFactory for SubagentOverlayFactory {
 struct SubagentOverlay {
     activity: Arc<SubagentActivity>,
     selected: AtomicUsize,
+    /// Run id painted under the cursor by the last render. `snapshots()`
+    /// re-sorts by id and `begin()` prunes finished runs once the board is
+    /// full, so `selected` alone can slide onto a different child between the
+    /// frame the user saw and the `x` that follows it.
+    selected_id: Mutex<Option<u64>>,
     expanded: AtomicBool,
     /// Throttles the live repaint to a few frames per second: the TUI asks
     /// `live_refresh()` every tick, but an elapsed-time list does not need a
@@ -889,6 +858,39 @@ struct SubagentOverlay {
 impl SubagentOverlay {
     fn close(&self) {
         (self.done)(JsonValue::Null);
+    }
+
+    /// Resolve the cursor against the CURRENT board. The run id painted last
+    /// wins while it still exists — pruning shifts every index — and the
+    /// stored index (clamped like the renderer) is the fallback. Returns the
+    /// index into `snapshots`; callers guard emptiness.
+    fn resolve_selected(&self, snapshots: &[RunSnapshot]) -> usize {
+        let Some(last) = snapshots.len().checked_sub(1) else {
+            return 0;
+        };
+        let clamped = self.selected.load(Ordering::Relaxed).min(last);
+        let painted = *self
+            .selected_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match painted {
+            Some(id) => snapshots
+                .iter()
+                .position(|snapshot| snapshot.id == id)
+                .unwrap_or(clamped),
+            None => clamped,
+        }
+    }
+
+    /// Store an index and the run id it points at, so the next keypress (and
+    /// the renderer) agree on which child the user actually sees selected.
+    fn set_selected(&self, snapshots: &[RunSnapshot], index: usize) {
+        self.selected.store(index, Ordering::Relaxed);
+        *self
+            .selected_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            snapshots.get(index).map(|snapshot| snapshot.id);
     }
 }
 
@@ -912,10 +914,10 @@ impl OverlayComponent for SubagentOverlay {
             lines.push("Esc closes.".to_owned());
             return lines;
         }
-        let selected = self
-            .selected
-            .load(Ordering::Relaxed)
-            .min(snapshots.len() - 1);
+        let selected = self.resolve_selected(&snapshots);
+        // Pin the index AND the id this frame painted: the next keypress must
+        // act on this child even if the board re-sorts or prunes meanwhile.
+        self.set_selected(&snapshots, selected);
         for (index, snapshot) in snapshots.iter().enumerate() {
             let marker = if index == selected { "▶" } else { " " };
             let step = snapshot
@@ -930,7 +932,7 @@ impl OverlayComponent for SubagentOverlay {
                 step,
                 snapshot.state.label(),
                 format_duration(snapshot.elapsed),
-                format_tokens(snapshot.tokens)
+                crate::text::format_tokens(snapshot.tokens)
             );
             lines.push(clip(&row, width));
         }
@@ -953,7 +955,7 @@ impl OverlayComponent for SubagentOverlay {
                     &format!(
                         "usage: {} turns · {} tokens{last}",
                         snapshot.turns,
-                        format_tokens(snapshot.tokens)
+                        crate::text::format_tokens(snapshot.tokens)
                     ),
                     width,
                 ));
@@ -986,19 +988,17 @@ impl OverlayComponent for SubagentOverlay {
     fn handle_input(&self, data: &str) {
         match data {
             "\u{1b}[A" | "\u{1b}OA" => {
-                let len = self.activity.snapshots().len();
-                if len > 0 {
-                    let current = self.selected.load(Ordering::Relaxed);
-                    self.selected
-                        .store(current.saturating_sub(1), Ordering::Relaxed);
+                let snapshots = self.activity.snapshots();
+                if !snapshots.is_empty() {
+                    let current = self.resolve_selected(&snapshots);
+                    self.set_selected(&snapshots, current.saturating_sub(1));
                 }
             }
             "\u{1b}[B" | "\u{1b}OB" => {
-                let len = self.activity.snapshots().len();
-                if len > 0 {
-                    let current = self.selected.load(Ordering::Relaxed);
-                    self.selected
-                        .store((current + 1).min(len - 1), Ordering::Relaxed);
+                let snapshots = self.activity.snapshots();
+                if !snapshots.is_empty() {
+                    let current = self.resolve_selected(&snapshots);
+                    self.set_selected(&snapshots, (current + 1).min(snapshots.len() - 1));
                 }
             }
             "\r" | "\n" => {
@@ -1007,9 +1007,19 @@ impl OverlayComponent for SubagentOverlay {
             }
             "x" | "X" => {
                 let snapshots = self.activity.snapshots();
-                if let Some(snapshot) = snapshots.get(self.selected.load(Ordering::Relaxed)) {
-                    self.activity.abort(snapshot.id);
+                if snapshots.is_empty() {
+                    return;
                 }
+                let selected = self.resolve_selected(&snapshots);
+                let Some(snapshot) = snapshots.get(selected) else {
+                    return;
+                };
+                // The resolved index is the child the user last SAW selected
+                // (`selected_id`), not merely a clamped offset: `snapshots()`
+                // re-sorts by id, and `begin()` prunes finished runs once the
+                // board is full — either one slides a bare index onto a
+                // different child between paint and keypress.
+                self.activity.abort(snapshot.id);
             }
             "\u{1b}" | "q" | "Q" => self.close(),
             _ => {}

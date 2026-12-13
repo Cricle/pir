@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 
 use pir::agent::tool_batch::ToolResult;
 use pir::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use pir::ai::types::ThinkingLevel;
 use pir::sdk::{AgentBuilder, SdkError};
 
 /// A typed tool: full control over the schema, the async body, and progress
@@ -133,9 +132,7 @@ async fn run() -> Result<(), SdkError> {
                 ToolResult::ok(text.to_uppercase())
             },
         )
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 

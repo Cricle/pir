@@ -3287,6 +3287,58 @@ fn osc8_hyperlink_click_opens_and_a_drag_does_not() {
 }
 
 #[test]
+fn tail_anchor_reuses_shifted_band_with_one_shared_index() {
+    // A band of 300 rows, with duplicate blank/rule rows, shifted down by one
+    // with a changed bottom status row. The aligned suffix collapses to 0,
+    // but find_tail_anchor recovers the whole shifted band. The content index
+    // must be built ONCE for the sync (not once per parse call + anchor).
+    let base: Vec<String> = (0..300)
+        .map(|i| match i % 10 {
+            0 => "──── rule ────".to_string(),
+            1 => String::new(),
+            _ => format!("needle-{} data row {i}", i % 4),
+        })
+        .collect();
+    let mut state = AltScreenState::default();
+    state.search.active = true;
+    state.search.query = "needle".to_string();
+    assert!(refresh_search(&mut state, &base, 0, 1));
+    let index_before = state.search.cache.content_index_builds();
+
+    // Slide the band down by one head row and change the bottom status row.
+    let mut shifted: Vec<String> = vec!["new head".to_string()];
+    shifted.extend(base.iter().take(299).cloned());
+    shifted[299] = "status: tick".to_string();
+    assert_eq!(shifted.len(), 300);
+    assert!(refresh_search(&mut state, &shifted, 0, 2));
+    assert_eq!(
+        state.search.matches,
+        find_search_matches(&shifted, "needle"),
+        "incremental matches must stay identical to a one-shot scan"
+    );
+
+    // One shared build for the sync; the old code built 3-4 HashMaps.
+    let delta = state.search.cache.content_index_builds() - index_before;
+    assert_eq!(
+        delta, 1,
+        "content index must be built once per sync, got {delta}"
+    );
+    assert!(
+        state.search.cache.anchor_candidates_tried() <= 40,
+        "at most ~40 anchor candidates: {}",
+        state.search.cache.anchor_candidates_tried()
+    );
+    // Each candidate compares at most 300 rows in each direction; with
+    // dedup/pruning the total must stay well below a full O(candidates * rows)
+    // rescan of the old code's overlapping tail candidates.
+    let compares = state.search.cache.anchor_compares();
+    assert!(
+        compares <= 300 * 40,
+        "anchor work must stay bounded, got {compares} compares"
+    );
+}
+
+#[test]
 fn incremental_corpus_matches_one_shot_across_band_slides() {
     // A band that first appears as a tail window, then grows at the head
     // (search walk page prepend), then releases its head (window slide), and

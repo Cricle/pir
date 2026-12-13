@@ -18,7 +18,7 @@ use super::index::{IndexDoc, ScopedSearch, SearchScope, SearchSort};
 use super::{ContextModeState, MAX_OUTPUT_CHARS};
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 // The pure request validation, the stable source label and the reply cap live
 // in the engine-free `pir-builtin-context-mode` crate. The two schema bounds are
 // re-exported from it too, so the declared `maxItems` cannot drift from the

@@ -7,4 +7,4 @@ pending_drift=v1.8.0 (867444aa64f6, 2026-12-03): breaking + user-visible items p
 
 # Version map: upstream pi -> pir. pir has its own semver.
 upstream_pi_version=1.8.0
-pir_version=0.3.5
+pir_version=0.3.5-rc.1

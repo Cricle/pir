@@ -8,8 +8,8 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{ConstrainedSamplingConfig, StrictPreference, Tool};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{ConstrainedSamplingConfig, StrictPreference, Tool};
 
 /// Schema keys strict mode rejects outright (upstream
 /// `UNSUPPORTED_STRICT_SCHEMA_KEYS`).

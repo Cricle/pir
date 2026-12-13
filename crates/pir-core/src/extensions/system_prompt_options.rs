@@ -23,7 +23,8 @@ use serde_json::Value as JsonValue;
 
 use crate::skills::SkillInfo;
 use crate::system_prompt::{
-    build_system_prompt_with_rules, PromptRuleOptions, SystemPromptInput, ToolInfo,
+    build_system_prompt_sections_with_rules, render_sections, PromptRuleOptions, SystemPromptInput,
+    ToolInfo,
 };
 
 /// Upstream `normalizeBuildSystemPromptOptions`'s default `selectedTools`
@@ -194,6 +195,22 @@ impl SystemPromptOptions {
         if let Some(forced) = self.forced_prompt() {
             return forced.to_owned();
         }
+        render_sections(&self.sections_with_rules(package_dir, self_check))
+    }
+
+    /// The structured sections [`Self::render_with_rules`] joins, so a host
+    /// that has to record the prompt it actually rendered (a handler edited
+    /// `systemPromptOptions`, PIR-BIN-119) stores the same shape the model
+    /// saw instead of a pre-dispatch snapshot. A forced prompt is opaque: the
+    /// sections mirror upstream `buildSystemPromptState` (empty, no tags).
+    pub fn sections_with_rules(
+        &self,
+        package_dir: Option<&Path>,
+        self_check: bool,
+    ) -> crate::system_prompt::SystemPromptSections {
+        if self.forced_prompt().is_some() {
+            return crate::system_prompt::SystemPromptSections::default();
+        }
         // `selectedTools` order is the reference order for the tools and
         // rules sections. Snippet/guideline maps are keyed by name; a tool
         // without a snippet is not listed in `<tools>` but still contributes
@@ -241,7 +258,7 @@ impl SystemPromptOptions {
                     .filter(|(_, text)| !text.is_empty())
             })
             .collect();
-        build_system_prompt_with_rules(
+        build_system_prompt_sections_with_rules(
             &SystemPromptInput {
                 preamble_override: self.custom_prompt.clone(),
                 append: if self.append_system_prompt.is_empty() {

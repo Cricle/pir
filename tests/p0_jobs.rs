@@ -26,6 +26,40 @@ fn job_store(root: &Path) -> JobStore {
     JobStore::with_root(root.join("jobs")).with_supervisor(env!("CARGO_BIN_EXE_pir"))
 }
 
+/// An explicit `--older-than-days 0` means "no age filter"; it must not be
+/// silently replaced by the 7-day default (the CLI default is already applied
+/// by clap). Huge values stay rejected rather than wrapping to zero.
+#[test]
+fn clean_age_zero_means_no_filter_and_huge_values_are_rejected() {
+    assert_eq!(pir::jobs::clean_age(0), Ok(Duration::ZERO));
+    assert_eq!(pir::jobs::clean_age(7), Ok(Duration::from_secs(7 * 86_400)));
+    assert!(pir::jobs::clean_age(u64::MAX).is_err());
+}
+
+/// A failed supervisor spawn must not leave the pre-committed record behind:
+/// before the cleanup, `jobs list` showed a phantom `starting` -> `lost` job
+/// for a start that had exited 1.
+#[test]
+fn failed_supervisor_spawn_removes_the_job_record() {
+    let root = temp_root("spawn-failure");
+    let store =
+        JobStore::with_root(root.join("jobs")).with_supervisor(root.join("no-such-supervisor.exe"));
+    let mut spec = shell_spec("echo never");
+    spec.cwd = root.clone();
+    assert!(store.spawn(&spec).is_err(), "the missing supervisor fails");
+    assert!(
+        store.list().is_empty(),
+        "a job that never started has no persisted record"
+    );
+    assert!(
+        std::fs::read_dir(root.join("jobs"))
+            .expect("job root")
+            .next()
+            .is_none(),
+        "the job directory was removed too"
+    );
+}
+
 fn shell_spec(command: &str) -> JobSpec {
     let config = pir::coding_agent::tools::resolve_shell_config(None).expect("shell");
     assert!(!config.stdin_transport(), "test shell must support -c");
@@ -187,6 +221,52 @@ fn manual_meta(root: &Path, id: &str, status: JobStatus) -> JobMeta {
         log_truncated: false,
         reaped_at_ms: None,
     }
+}
+
+#[test]
+fn a_job_spec_reports_the_command_an_env_transport_carries() {
+    // Git Bash on Windows hands the command over in `PI_BASH_COMMAND` and
+    // leaves `command` empty (a long command would overflow the Win32 command
+    // line). `pir jobs list` / `pir jobs status` printed that empty field, so
+    // the operator could not see what a job ran.
+    let env_spec = JobSpec {
+        command: String::new(),
+        cwd: std::env::current_dir().expect("cwd"),
+        program: "bash".to_owned(),
+        args: vec!["-c".to_owned(), "eval -- \"$PI_BASH_COMMAND\"".to_owned()],
+        env: vec![(
+            pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+            "echo from-env".to_owned(),
+        )],
+    };
+    assert_eq!(
+        env_spec.display_command(),
+        "echo from-env",
+        "the env-transport command is the command: {env_spec:?}"
+    );
+
+    // An argv-transport spec keeps its own `command`, and an empty env value
+    // never becomes the display text.
+    let argv_spec = JobSpec {
+        command: "echo from-argv".to_owned(),
+        env: Vec::new(),
+        ..env_spec.clone()
+    };
+    assert_eq!(argv_spec.display_command(), "echo from-argv");
+
+    let blank_env = JobSpec {
+        command: String::new(),
+        env: vec![(
+            pir::coding_agent::tools::PI_BASH_COMMAND.to_owned(),
+            "   ".to_owned(),
+        )],
+        ..env_spec
+    };
+    assert_eq!(
+        blank_env.display_command(),
+        "",
+        "a blank env value is not a command to display"
+    );
 }
 
 #[test]
@@ -687,6 +767,90 @@ fn read_log_returns_a_bounded_tail() {
 }
 
 #[test]
+fn reap_refuses_a_job_whose_output_log_is_gone() {
+    // `reap` is the last chance to collect a job's output. A deleted
+    // `output.log` used to answer rc 0 with `"output": ""` while marking the
+    // job reaped, so the collector could not tell "no output" from "output
+    // lost" — and `jobs log` on the same id reported the log missing.
+    let root = temp_root("reap-no-log");
+    let jobs_root = root.join("jobs");
+    let dir = jobs_root.join("job-nolog");
+    std::fs::create_dir_all(&dir).expect("job dir");
+    let meta = manual_meta(&root, "job-nolog", JobStatus::Exited);
+    pir::jobs::__test_write_meta(&dir, &meta).expect("meta");
+    let store = JobStore::with_root(&jobs_root);
+
+    let error = store
+        .reap("job-nolog", 64 * 1024, MAX_LOG_LINES)
+        .expect_err("a missing log must fail the reap");
+    assert!(
+        error.contains("no readable output.log"),
+        "the error must say why: {error}"
+    );
+    // The record is untouched: a later reap (after log recovery) still works,
+    // and nothing claims the output was collected.
+    let after = store.status("job-nolog").expect("status");
+    assert_eq!(
+        after.reaped_at_ms, None,
+        "a failed reap must not mark: {after:?}"
+    );
+
+    // With a log present the same record reaps cleanly.
+    std::fs::write(dir.join("output.log"), "recovered output\n").expect("log");
+    let reaped = store
+        .reap("job-nolog", 64 * 1024, MAX_LOG_LINES)
+        .expect("reap with a log");
+    assert!(reaped.log.text.contains("recovered output"));
+    assert!(reaped.meta.reaped_at_ms.is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clean_rejects_an_older_than_span_that_does_not_fit_a_duration() {
+    // `pir jobs clean --older-than-days N` multiplies the raw u64 by 86_400.
+    // A debug build panicked on overflow (rc 101) and a release build wrapped
+    // `2^63` days to a ZERO duration — deleting every terminal job regardless
+    // of age. The CLI now refuses the span instead.
+    let root = temp_root("clean-overflow");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args(["jobs", "clean", "--older-than-days", "9223372036854775808"])
+        .env("PIR_AGENT_DIR", &root)
+        .env("PIR_NO_CONTEXT_FILES", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run pir jobs clean");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an overflowing span must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("too large"),
+        "the error must explain the overflow: {stderr}"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an ordinary error, not a panic: {stderr}"
+    );
+
+    // A legal span still cleans (and the store root was created/read fine).
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
+        .args(["jobs", "clean", "--older-than-days", "1"])
+        .env("PIR_AGENT_DIR", &root)
+        .env("PIR_NO_CONTEXT_FILES", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run pir jobs clean within range");
+    assert!(
+        output.status.success(),
+        "a legal span must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn job_survives_the_process_that_started_it() {
     let root = temp_root("survive");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_pir"))
@@ -1029,6 +1193,82 @@ fn clean_removes_terminal_jobs_only_when_allowed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A huge `--older-than-days` value must mean "delete nothing", not "delete
+/// everything": `Duration::as_millis()` is u128 and the comparison used to
+/// cast it to u64, wrapping values past 2^64 ms to a small number. A caller
+/// asking for an age no job can reach then had every terminal job removed.
+#[test]
+fn clean_with_an_unreachable_age_removes_nothing() {
+    let root = temp_root("clean-huge-age");
+    let store = job_store(&root);
+    let jobs_root = root.join("jobs");
+    let dir = jobs_root.join("job-old");
+    std::fs::create_dir_all(&dir).expect("job dir");
+    // A terminal record that ended long ago: with the wrapped age (≈9.5 h)
+    // it looks old enough to remove; with the requested age it must survive.
+    let mut meta = manual_meta(&root, "job-old", JobStatus::Exited);
+    meta.ended_at_ms = Some(2);
+    pir::jobs::__test_write_meta(&dir, &meta).expect("write meta");
+
+    // The first whole-day value whose millisecond count wraps to a small u64
+    // (~34.4M ms ≈ 9.5 h) when cast.
+    let older_than = Duration::from_secs(213_503_982_335u64 * 86_400);
+    assert!(older_than.as_millis() > u64::MAX as u128);
+    let report = store.clean(older_than, false);
+    assert!(
+        report.removed.is_empty(),
+        "an unreachable age must not remove old-terminal records: {report:?}"
+    );
+    assert!(store.status("job-old").is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A job whose shell exits while a background descendant it started still
+/// holds stdout must reach a terminal record promptly: the shell's exit is the
+/// job's outcome, and the descendant is not part of it. Joining the pipe
+/// readers unconditionally kept the record `running` for the descendant's
+/// whole lifetime (`(sleep 60; …) & exit 0` → one minute; `sleep 1h &` → an
+/// hour), so `jobs wait`/`reap`/`clean` all blocked on a job that had already
+/// finished.
+///
+/// The drain is bounded the same way the bash tool's is (upstream
+/// `waitForChildProcess`): keep reading while output arrives, stop after a
+/// quiet window, and never block on the descendant indefinitely.
+#[test]
+fn a_shell_whose_background_descendant_holds_the_pipe_still_finishes_promptly() {
+    let root = temp_root("descendant-pipe");
+    let store = job_store(&root);
+    // 60 s of descendant lifetime is far beyond the assertion budget, so a
+    // regression (unconditional join) fails the test instead of waiting it out.
+    let meta = store
+        .spawn(&shell_spec(
+            "(sleep 60; echo GRANDCHILD-DONE) & echo SHELL-EXITING; exit 0",
+        ))
+        .expect("spawn");
+    let started = std::time::Instant::now();
+    let done = store.wait(&meta.id, Duration::from_secs(15)).expect("wait");
+    assert!(
+        done.status.is_terminal(),
+        "the shell exited, so the job must be terminal: {done:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the record must not wait for the background descendant: {done:?}"
+    );
+    assert_eq!(done.exit_code, Some(0), "meta: {done:?}");
+    let log = store
+        .read_log(&meta.id, 64 * 1024, MAX_LOG_LINES)
+        .expect("log");
+    assert!(
+        log.text.contains("SHELL-EXITING"),
+        "the shell's own output is collected: {:?}",
+        log.text
+    );
+    // Do not leave a minute-long `sleep` behind.
+    let _ = store.kill(&meta.id);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn spawn_argv_runs_without_a_shell_command_string() {
     let root = temp_root("argv");
@@ -1121,4 +1361,27 @@ fn cli_wait_exits_nonzero_when_the_deadline_expires_on_a_running_job() {
 
     let _ = store.kill(&meta.id);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A caller-supplied timeout beyond `Instant`'s range must not panic.
+/// `pir jobs wait --timeout u64::MAX` (a bare `u64` CLI argument) used to
+/// overflow `Instant::now() + timeout`; the wait now treats an unrepresentable
+/// deadline as "no deadline" and only a terminal record ends it.
+#[test]
+fn wait_tolerates_an_unrepresentable_timeout() {
+    let root = temp_root("wait-overflow");
+    let store = job_store(&root);
+    let meta = store
+        .spawn(&shell_spec("echo overflow-probe"))
+        .expect("spawn job");
+
+    // The extreme value the CLI can pass straight through.
+    let done = store
+        .wait(&meta.id, Duration::from_secs(u64::MAX))
+        .expect("wait must not panic on an overflowing deadline");
+    assert!(
+        done.status.is_terminal(),
+        "the command finishes long before any deadline: {:?}",
+        done.status
+    );
 }

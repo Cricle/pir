@@ -36,9 +36,9 @@ use super::*;
 /// path.
 #[cfg(feature = "tool-repair")]
 fn run_repair_pass<F>(
-    message: &mut crate::ai::types::AssistantMessage,
+    message: &mut pir_ai_types::AssistantMessage,
     run: F,
-) -> Option<crate::ai::types::AssistantMessage>
+) -> Option<pir_ai_types::AssistantMessage>
 where
     F: FnOnce(&mut pir_builtin_tool_repair::types::AssistantMessage) -> bool,
 {
@@ -51,7 +51,7 @@ where
         return None;
     }
     let value = repaired.to_json_value();
-    let mut restored: crate::ai::types::AssistantMessage = serde_json::from_value(value).ok()?;
+    let mut restored: pir_ai_types::AssistantMessage = serde_json::from_value(value).ok()?;
     // `Deferred` handles are engine-side only (the DTO preserves them as an
     // opaque extra field, but a repair never touches them); keep the original
     // so an in-flight deferred reply stays usable.

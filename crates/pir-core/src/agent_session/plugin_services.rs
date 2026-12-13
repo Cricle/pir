@@ -249,7 +249,7 @@ use crate::agent_session::{
 };
 use crate::ai::provider::{ProviderBox, ProviderRegistry};
 use crate::ai::providers::RegisterDynamicProviderShared as _;
-use crate::ai::types::{AbortSignal, Model, StreamOptions, ThinkingLevel};
+use pir_ai_types::{AbortSignal, Model, StreamOptions, ThinkingLevel};
 use crate::ai::virtual_::VirtualModelRegistration;
 use crate::extensions::{
     ExtensionHandle, FlagValue, NativeOverlayHandle, NativeOverlayOptions, Notification,
@@ -3249,9 +3249,9 @@ impl ProviderService for LiveProviderService {
     fn complete(
         &self,
         model: &Model,
-        context: Arc<crate::ai::types::Context>,
+        context: Arc<pir_ai_types::Context>,
         options: crate::plugins::plugin::services::CompleteOptions,
-    ) -> ServiceFuture<'static, ServiceResult<crate::ai::types::AssistantMessage>> {
+    ) -> ServiceFuture<'static, ServiceResult<pir_ai_types::AssistantMessage>> {
         let registry = Arc::clone(&self.state.registry);
         let session = self.state.session();
         let session_key = self.session_key.clone();

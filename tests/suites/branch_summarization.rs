@@ -16,8 +16,8 @@ use pir::ai::event_stream::AssistantMessageEventStream;
 use pir::ai::provider::{Provider, ProviderRegistry};
 use pir::ai::types::*;
 use pir::compaction::branch_summarization::{
-    branch_summary_max_tokens, collect_entries_for_branch_summary, generate_branch_summary,
-    prepare_branch_entries, BRANCH_SUMMARY_PROMPT,
+    branch_summary_max_tokens, collect_entries_for_branch_summary, collect_entries_for_new_leaf,
+    generate_branch_summary, prepare_branch_entries, BRANCH_SUMMARY_PROMPT,
 };
 use pir::compaction::prompts::SUMMARIZATION_SYSTEM_PROMPT;
 use pir::compaction::{compute_file_lists, CompleteFn};
@@ -268,6 +268,44 @@ fn collect_walks_the_abandoned_branch_to_the_common_ancestor() {
     // No old position: nothing to summarize.
     let result = collect_entries_for_branch_summary(&session, None, &u1);
     assert!(result.entries.is_empty());
+    assert!(result.common_ancestor_id.is_none());
+}
+
+/// Upstream #12576: selecting a user message moves the leaf to its parent,
+/// but the selected prompt leaves the context and MUST be in the summary.
+/// Before the fix the collector was given the selected prompt as the target,
+/// so the walk stopped at the prompt's own parent and dropped it.
+#[test]
+fn collect_includes_the_selected_prompt_when_the_leaf_moves_to_its_parent() {
+    let (session, ids) = branched_session();
+    let [u1, _a1, u2, u3] = [
+        ids[0].clone(),
+        ids[1].clone(),
+        ids[2].clone(),
+        ids[3].clone(),
+    ];
+
+    // Selecting u2 from the branch leaf u3: new leaf is u1, so u2 (the
+    // abandoned prompt) is part of the summary.
+    let result = collect_entries_for_new_leaf(&session, Some(&u3), Some(&u1));
+    let collected: Vec<&str> = result
+        .entries
+        .iter()
+        .map(|entry| entry.id().unwrap_or_default())
+        .collect();
+    assert_eq!(collected, vec![u2.as_str(), u3.as_str()]);
+    assert_eq!(result.common_ancestor_id.as_deref(), Some(u1.as_str()));
+
+    // Selecting the FIRST prompt leaves the leaf at the root (None). The
+    // collector must still include u1 — `branch_entries(None)` would walk
+    // the current branch and wrongly drop it.
+    let result = collect_entries_for_new_leaf(&session, Some(&u3), None);
+    let collected: Vec<&str> = result
+        .entries
+        .iter()
+        .map(|entry| entry.id().unwrap_or_default())
+        .collect();
+    assert_eq!(collected, vec![u1.as_str(), u2.as_str(), u3.as_str()]);
     assert!(result.common_ancestor_id.is_none());
 }
 
@@ -1059,8 +1097,14 @@ async fn prompt_records_the_live_thinking_level_on_the_current_branch() {
         recorded_index + 1,
         "the live level is recorded BEFORE the prompt's user message"
     );
+    // The prompt's own rows follow: the leading system declaration (upstream
+    // `_prepareRun` unshifts it ahead of the prompts), then the user message.
     assert!(matches!(
         entries.get(live_change_index + 1),
+        Some(FileEntry::Message(MessageEntry { message, .. })) if message.role() == "system"
+    ));
+    assert!(matches!(
+        entries.get(live_change_index + 2),
         Some(FileEntry::Message(MessageEntry { message, .. })) if message.role() == "user"
     ));
 
@@ -1178,6 +1222,41 @@ async fn navigate_tree_without_summary_branches_plainly() {
         .expect("session manager");
     assert_eq!(leaf, None);
     assert_eq!(summary_count, 0);
+}
+
+/// Upstream's companion fix in 12a7ca7ee: selecting a user message that IS
+/// the current leaf is no longer a no-op — the leaf moves to its parent and
+/// the message text returns to the editor. The old early return skipped both.
+#[tokio::test]
+async fn navigate_tree_to_the_current_user_leaf_moves_to_its_parent() {
+    let temp = TempDir::new("navigate-current-user-leaf");
+    let (session, ids) = branched_session();
+    let [_u1, _a1, u2, u3] = [
+        ids[0].clone(),
+        ids[1].clone(),
+        ids[2].clone(),
+        ids[3].clone(),
+    ];
+    let agent = agent_with_session(
+        session,
+        fake_registry_for(Arc::new(|_index, _context| {
+            panic!("no summarizer call is expected without summarize")
+        })),
+        &temp.0,
+    );
+
+    // u3 is the leaf; selecting it must move to its parent u2, not stay.
+    let navigation = agent
+        .navigate_tree(&u3, false, None, false, 16_384)
+        .await
+        .expect("storage configured")
+        .expect("navigation");
+    assert_eq!(navigation.editor_text.as_deref(), Some("third"));
+    let leaf = agent
+        .with_session_manager(|manager| manager.leaf_id().map(str::to_owned))
+        .await
+        .expect("session manager");
+    assert_eq!(leaf.as_deref(), Some(u2.as_str()));
 }
 
 #[tokio::test]

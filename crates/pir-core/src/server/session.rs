@@ -22,7 +22,7 @@ use tokio::sync::{broadcast, oneshot, RwLock};
 use uuid::Uuid;
 
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::{AbortSignal, Context, StopReason, ThinkingLevel};
+use pir_ai_types::{AbortSignal, Context, StopReason, ThinkingLevel};
 
 use crate::protocol::{
     session_progress_update_in, session_snapshot_update_in, ModelRef, ServerSnapshot,
@@ -271,7 +271,7 @@ impl SessionRecord {
                             text: text.clone(),
                         },
                     )],
-                    timestamp: crate::ai::util::now_ms() as i64,
+                    timestamp: pir_ai_types::util::now_ms() as i64,
                 })
                 .collect(),
             queued_steer_count,
@@ -856,7 +856,7 @@ impl ServerState {
         if !self.security.allows_cwd(&prepared.cwd) {
             return Err(SessionCommandError::Policy);
         }
-        let mut record = SessionRecord::new(id, prepared.cwd, crate::ai::util::now_ms());
+        let mut record = SessionRecord::new(id, prepared.cwd, pir_ai_types::util::now_ms());
         record.state.metadata.name = prepared.name;
         record.tool_names = self.resolved_tool_names();
         if let Some((provider, model_id)) = prepared.model {
@@ -1674,7 +1674,7 @@ pub fn resolve_server_tool_selection(
 #[allow(clippy::too_many_arguments)]
 fn build_session_agent(
     registry: Arc<ProviderRegistry>,
-    model: crate::ai::types::Model,
+    model: pir_ai_types::Model,
     thinking_level: &str,
     cwd: &str,
     allow_remote_bash: bool,
@@ -1720,8 +1720,12 @@ fn build_session_agent(
     agent
 }
 
-/// Parse the protocol thinking-level string into a [`ThinkingLevel`]
-/// (unknown values fall back to `medium`, the RPC host default).
+/// Parse the protocol thinking-level string into a [`ThinkingLevel`].
+///
+/// Wire values are already checked against the declared set in `dispatch.rs`
+/// (PIR-BIN-141), so the fallback here only serves a level recovered from a
+/// persisted/session-file projection that was written by an older or
+/// hand-edited source; it keeps `medium`, the RPC host default.
 fn parse_thinking_level(level: &str) -> ThinkingLevel {
     match level {
         "off" => ThinkingLevel::Off,

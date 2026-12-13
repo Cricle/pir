@@ -42,6 +42,9 @@ fn test_config_at(cwd: &Path) -> ExtensionConfig {
 }
 
 async fn new_runtime_at(dir: &Path) -> ExtensionRuntime {
+    // The SDK session-manager ops (`pirSession*`) are a host seam: a front
+    // end installs them before the first runtime is built.
+    pir::extensions::host_seams::register();
     let rt = ExtensionRuntime::new(test_config_at(dir))
         .await
         .expect("runtime construction");

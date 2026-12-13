@@ -16,35 +16,14 @@ pub mod prompt;
 
 pub use prompt::{append_to_prompt, render_memory_brief, render_memory_context, xml_escape};
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
 /// The registered memory tool name.
 pub const TOOL_NAME: &str = "memory";
 
 /// The `/memory` command name.
 pub const COMMAND_NAME: &str = "memory";
 
-/// Minimal protocol-facing shell for the memory builtin.
-pub struct MemoryPlugin {
-    info: PluginInfo,
-}
-
-impl MemoryPlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin(PLUGIN_NAME),
-        }
-    }
-}
-
-impl BuiltinPlugin for MemoryPlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = MemoryPlugin,
-    name = "memory",
+    name = pir_plugin_api::builtin_names::MEMORY,
     factory = new_memory_plugin,
 }

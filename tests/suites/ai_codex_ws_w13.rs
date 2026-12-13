@@ -1462,3 +1462,34 @@ async fn settings_websocket_timeout_reaches_the_session_codex_adapter() {
     drop(agent);
     server.abort();
 }
+
+/// Upstream `requestBodyWithoutInput` ignores `max_output_tokens` when
+/// deciding whether a WebSocket continuation can reuse the previous
+/// response: the context-window clamp changes that value as the transcript
+/// grows, but OpenAI treats a changed limit as a new request (#12444).
+#[test]
+fn codex_continuation_ignores_max_output_tokens() {
+    let first = serde_json::json!({
+        "model": "gpt-5.3-codex",
+        "input": [{"role":"user","content":"one"}],
+        "previous_response_id": null,
+        "max_output_tokens": 8192,
+        "reasoning": {"effort":"high"},
+    });
+    let continued = serde_json::json!({
+        "model": "gpt-5.3-codex",
+        "input": [{"role":"user","content":"one"},{"role":"user","content":"two"}],
+        "previous_response_id": "resp_1",
+        "max_output_tokens": 4096,
+        "reasoning": {"effort":"high"},
+    });
+    assert!(codex_ws::body_without_input_eq(&first, &continued));
+
+    let changed_effort = serde_json::json!({
+        "model": "gpt-5.3-codex",
+        "input": [],
+        "max_output_tokens": 8192,
+        "reasoning": {"effort":"low"},
+    });
+    assert!(!codex_ws::body_without_input_eq(&first, &changed_effort));
+}

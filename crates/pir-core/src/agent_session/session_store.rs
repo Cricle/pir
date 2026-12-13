@@ -424,7 +424,7 @@ impl AgentSession {
         &self,
         entry_id: Option<&str>,
         summary: &str,
-        usage: Option<crate::ai::types::Usage>,
+        usage: Option<pir_ai_types::Usage>,
         from_hook: bool,
     ) -> Option<crate::Result<String>> {
         let session = self.session.as_ref()?;
@@ -503,18 +503,15 @@ impl AgentSession {
         let (collected, old_leaf_id, new_leaf_id, editor_text) = {
             let session = session.lock().await;
             let old_leaf_id = session.leaf_id().map(str::to_owned);
-            if old_leaf_id.as_deref() == Some(target_id) {
-                // No-op: already at the target (upstream `cancelled: false`).
-                return Some(Ok(TreeNavigation::default()));
-            }
+            // Resolve the new leaf FIRST. Selecting a user/custom message
+            // moves the leaf to its parent and returns that message's text
+            // for the editor; the selected prompt leaves the context too,
+            // so it belongs to the branch summary (upstream #12576 /
+            // 12a7ca7ee). The no-op case is only a target that is the leaf
+            // AND stays the leaf — a user message at the leaf still moves.
             if session.entry(target_id).is_none() {
                 return Some(Err(format!("Entry {target_id} not found")));
             }
-            let collected = compaction::branch_summarization::collect_entries_for_branch_summary(
-                &session,
-                old_leaf_id.as_deref(),
-                target_id,
-            );
             let (new_leaf_id, editor_text) = match session.entry(target_id) {
                 Some(FileEntry::Message(inner)) if inner.message.role() == "user" => (
                     inner.parent_id.clone(),
@@ -526,6 +523,16 @@ impl AgentSession {
                 ),
                 _ => (Some(target_id.to_owned()), None),
             };
+            if old_leaf_id.as_deref() == Some(target_id)
+                && new_leaf_id.as_deref() == Some(target_id)
+            {
+                return Some(Ok(TreeNavigation::default()));
+            }
+            let collected = compaction::branch_summarization::collect_entries_for_new_leaf(
+                &session,
+                old_leaf_id.as_deref(),
+                new_leaf_id.as_deref(),
+            );
             (collected, old_leaf_id, new_leaf_id, editor_text)
         };
 
@@ -552,7 +559,7 @@ impl AgentSession {
         let mut extension_summary: Option<(
             String,
             Option<JsonValue>,
-            Option<crate::ai::types::Usage>,
+            Option<pir_ai_types::Usage>,
         )> = None;
         let mut label: Option<String> = None;
         if let Some(plugins) = &self.plugins {
@@ -666,7 +673,7 @@ impl AgentSession {
         // it bypasses the model call entirely.
         let mut summary_text: Option<String> = None;
         let mut summary_details: Option<JsonValue> = None;
-        let mut summary_usage: Option<crate::ai::types::Usage> = None;
+        let mut summary_usage: Option<pir_ai_types::Usage> = None;
         let mut from_extension = false;
         if let Some((text, details, usage)) = extension_summary {
             summary_text = Some(text);

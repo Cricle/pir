@@ -115,9 +115,12 @@ pub fn detect_from_environment(
     if env_present(env, "TMUX") || term.starts_with("tmux") {
         return images(None, has_true_color_hint, tmux_forwards_hyperlink());
     }
-    // screen does not forward OSC 8 hyperlinks.
+    // screen does not forward OSC 8 hyperlinks. It also drops 24-bit color
+    // unless its own `truecolor` option is on, which an inherited COLORTERM
+    // cannot tell (#10618): only a `-direct` terminfo entry counts. An
+    // explicit PI_TRUE_COLOR / settings override is applied later.
     if term.starts_with("screen") {
-        return images(None, has_true_color_hint, false);
+        return images(None, term.ends_with("-direct"), false);
     }
     // D21: Herdr forwards OSC 8 hyperlinks and supports the Kitty graphics
     // protocol; check it before outer-terminal detection because variables

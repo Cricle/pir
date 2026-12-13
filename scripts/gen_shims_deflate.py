@@ -34,8 +34,8 @@ import sys
 import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC_DIR = os.path.join(REPO, "crates", "pir-core", "src", "extensions", "api", "js")
-OUT_DIR = os.path.join(REPO, "crates", "pir-core", "assets", "shims")
+SRC_DIR = os.path.join(REPO, "crates", "pir-js-runtime", "assets", "js")
+OUT_DIR = os.path.join(REPO, "crates", "pir-js-runtime", "assets", "shims")
 SKIP = {"script_boot.js.txt"}  # embedded from src/main_cli (not this tranche)
 
 LEVEL = 9

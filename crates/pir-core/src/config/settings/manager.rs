@@ -1007,7 +1007,7 @@ impl SettingsManager {
 
     /// The transport-level half of `settings.retry.provider.*` (upstream
     /// `sdk.ts:341-352` `getProviderRetrySettings()`), in the shape a host
-    /// installs on [`crate::ai::types::StreamOptions`].
+    /// installs on [`pir_ai_types::StreamOptions`].
     ///
     /// `maxRetries` resolves the upstream `?? 0` default (`Some(0)` when the
     /// user wrote nothing): the provider layer sends one attempt per turn and
@@ -1029,7 +1029,7 @@ impl SettingsManager {
     /// are configured separately (`ProviderRetryOverrides` →
     /// `StreamOptions::max_retries`) and counting both would double-spend the
     /// budget.
-    pub fn agent_retry_policy(&self) -> Option<crate::ai::util::AgentRetryPolicy> {
+    pub fn agent_retry_policy(&self) -> Option<pir_ai_types::util::AgentRetryPolicy> {
         Self::retry_policy_from(&self.retry_settings())
     }
 
@@ -1039,7 +1039,7 @@ impl SettingsManager {
     /// does.
     pub fn retry_policy_from(
         settings: &RetrySettings,
-    ) -> Option<crate::ai::util::AgentRetryPolicy> {
+    ) -> Option<pir_ai_types::util::AgentRetryPolicy> {
         if !settings.enabled.unwrap_or(defaults::RETRY_ENABLED) {
             return None;
         }
@@ -1047,7 +1047,7 @@ impl SettingsManager {
         if max_retries == 0 {
             return None;
         }
-        Some(crate::ai::util::AgentRetryPolicy {
+        Some(pir_ai_types::util::AgentRetryPolicy {
             max_retries,
             base_delay_ms: settings
                 .base_delay_ms

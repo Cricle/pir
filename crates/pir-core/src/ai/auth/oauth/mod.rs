@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::interaction::{AuthInteraction, LoginOptions};
-use crate::ai::error::AiResult;
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::AiResult;
+use pir_ai_types::ModelAuth;
 
 /// A stored canonical OAuth credential (upstream `OAuthCredential`): the
 /// `auth.json` entry shape is `{ "type": "oauth", refresh, access, expires }`
@@ -125,7 +125,7 @@ pub type OAuthFlowBox = Arc<dyn OAuthFlow>;
 
 /// The `Date.now()` equivalent used for `expires` bookkeeping (epoch ms).
 pub fn now_ms() -> i64 {
-    crate::ai::util::now_ms() as i64
+    pir_ai_types::util::now_ms() as i64
 }
 
 /// Upstream `parseAuthorizationInput`: accept a full redirect URL, a

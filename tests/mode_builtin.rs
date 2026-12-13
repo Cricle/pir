@@ -2441,16 +2441,18 @@ async fn persisted_mode_restores_and_rebuilds_the_gate_on_resume() {
 
     // Resume: a fresh plugin instance sees the same session path and the
     // journaled worker call, so it restores foreman and the pending gate.
+    // The transcript is the FLAT message array both hosts publish
+    // (`SessionContextSnapshot.entries`); before PIR-BIN-124 this fixture
+    // wrapped it in `{messages:[...]}`, a shape no host produces, so the
+    // reconstruct path scanned zero messages while appearing to work.
     let session2 = FakeSession::with_path(true, &["subagent", "read"], path.clone());
     session2.set_entries(json!([{
-        "messages": [{
-            "role": "assistant",
-            "content": [{
-                "type": "toolCall",
-                "id": "call-worker",
-                "name": "subagent",
-                "arguments": { "agent": "worker", "task": "write" }
-            }]
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-worker",
+            "name": "subagent",
+            "arguments": { "agent": "worker", "task": "write" }
         }]
     }]));
     let status2 = Arc::new(FakeStatus::default());
@@ -2495,6 +2497,55 @@ async fn persisted_mode_restores_and_rebuilds_the_gate_on_resume() {
     let (_host4, _plugin4) = host_with(session4, Arc::clone(&status4));
     assert_eq!(status4.text("mode"), None);
     assert_eq!(status4.text("mode_phase"), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PIR-BIN-124's foreman half: when the journal is missing but the mode
+/// sidecar still says `foreman`, `reconstruct_gate` rebuilds the worker
+/// generation from `SessionService::entries()`. That array is the FLAT
+/// `Message` list both hosts publish; the scan used to look for
+/// `{messages:[...]}` views, see nothing, and fall through to a journal read
+/// that also finds nothing — so a resumed foreman session silently restarted
+/// at `Planning` with no worker evidence.
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_foreman_gate_rebuilds_from_the_flat_transcript_without_a_journal() {
+    let dir = plan_dir("reconstruct-flat");
+    let path = dir.join("session.jsonl");
+
+    // The sidecar is what tells a fresh host the session is in foreman; no
+    // journal exists, so only the transcript can supply the worker call.
+    std::fs::write(
+        mode_sidecar(&path),
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "mode": "foreman",
+            "settings": { "approvals": "auto", "router": "inline", "worktree": false }
+        }))
+        .expect("encode mode sidecar"),
+    )
+    .expect("write mode sidecar");
+
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    session.set_entries(json!([{
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-worker",
+            "name": "subagent",
+            "arguments": { "agent": "worker", "task": "write the file" }
+        }]
+    }]));
+    let status = Arc::new(FakeStatus::default());
+    let (_host, _plugin) = host_with(session, Arc::clone(&status));
+
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: FOREMAN"));
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: DELEGATING"),
+        "a worker call in the flat transcript must rebuild the generation; \
+         Planning means the scan saw nothing"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2957,16 +3008,15 @@ async fn preapproved_shell_calls_cannot_satisfy_the_contract_without_the_marker(
     let path = dir.join("session.jsonl");
     let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
     // The command was already in the transcript when the plan was approved;
-    // its call id must be part of the persisted baseline.
+    // its call id must be part of the persisted baseline. Flat message array,
+    // the shape both hosts publish (PIR-BIN-124).
     session.set_entries(json!([{
-        "messages": [{
-            "role": "assistant",
-            "content": [{
-                "type": "toolCall",
-                "id": "call-before",
-                "name": "bash",
-                "arguments": { "command": "python -m unittest" }
-            }]
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": "call-before",
+            "name": "bash",
+            "arguments": { "command": "python -m unittest" }
         }]
     }]));
     let status = Arc::new(FakeStatus::default());
@@ -3406,20 +3456,19 @@ async fn a_resumed_failed_worker_still_blocks_a_later_reviewer_pass() {
     drop(host1);
 
     let session2 = FakeSession::with_path(true, &["subagent", "read"], path);
-    session2.set_entries(json!([{
-        "messages": [
-            {
-                "role": "assistant",
-                "content": [{
-                    "type": "toolCall",
-                    "id": "call-worker",
-                    "name": "subagent",
-                    "arguments": { "agent": "worker", "task": "write the file" }
-                }]
-            },
-            worker_failure_result("call-worker", "error")
-        ]
-    }]));
+    // Flat message array: the real `SessionContextSnapshot.entries` shape.
+    session2.set_entries(json!([
+        {
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-worker",
+                "name": "subagent",
+                "arguments": { "agent": "worker", "task": "write the file" }
+            }]
+        },
+        worker_failure_result("call-worker", "error")
+    ]));
     let status2 = Arc::new(FakeStatus::default());
     let (host2, _plugin2) = host_with(session2, status2);
 
@@ -5026,4 +5075,119 @@ fn a_message_wrapped_errored_entry_is_a_failure_for_both_gates() {
         worker_failed_for_tests(&payload, "call-9"),
         "an errored entry must count as a failed worker"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plan panel frame cache (D7): a live_refresh panel re-read the sidecar and
+// replayed the journal on every tick (~4/s). The panel now keys on the
+// `(mtime, len)` of both files: unchanged files reuse the row strings, any
+// touch rebuilds exactly once.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plan_panel_reuses_rows_until_the_sidecar_or_journal_moves() {
+    use pir::plugins::builtin::plan::{plan_panel_fingerprint_for_tests, plan_panel_for_tests};
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-plan-panel-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let session_path = dir.join("session.jsonl");
+    std::fs::write(&session_path, b"").expect("session file");
+    let plan_path = dir.join("session.plan.json");
+
+    let session_arc: Arc<std::path::Path> = Arc::from(session_path.clone().into_boxed_path());
+    let handle = plan_panel_for_tests(plan_path.clone(), Some(session_arc));
+    let render = |width: usize| {
+        handle.component.render(&FactoryRenderContext {
+            width,
+            theme: None,
+            footer_data: None,
+            request_render: None,
+        })
+    };
+
+    // First frame with no sidecar: the "no plan submitted" rows, one read.
+    let empty = render(100);
+    assert!(
+        empty.join("\n").contains("no plan submitted yet"),
+        "{empty:?}"
+    );
+    assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Same files, same width: a pure cache hit.
+    let again = render(100);
+    assert_eq!(again, empty);
+    assert_eq!(
+        handle.reads.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "an unchanged fingerprint must not re-parse the sidecar/journal"
+    );
+
+    // A width change is a different render: rebuild.
+    let narrower = render(40);
+    assert_eq!(
+        handle.reads.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "rows are width-dependent, so the width is part of the key"
+    );
+    assert_ne!(narrower, empty, "a narrow render clips the rows");
+
+    // Writing the sidecar invalidates the cache: exactly one rebuild.
+    std::fs::write(
+        &plan_path,
+        serde_json::json!({
+            "version": 1,
+            "plan": "ship it",
+            "verification": ["cargo test"],
+            "tasks": [
+                {"id": 1, "subject": "do the thing", "status": "pending"},
+                {"id": 2, "subject": "check it", "status": "done"},
+            ],
+            "revised_at_ms": 1_700_000_000_000_u64,
+            "approval": null,
+        })
+        .to_string(),
+    )
+    .expect("write sidecar");
+    let with_plan = render(100);
+    let joined = with_plan.join("\n");
+    assert!(joined.contains("1/2 steps"), "{joined}");
+    assert!(joined.contains("do the thing"), "{joined}");
+    assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    let fingerprint = plan_panel_fingerprint_for_tests(&plan_path, Some(session_path.as_path()));
+    assert!(
+        fingerprint.plan.is_some(),
+        "the sidecar fingerprint is now present"
+    );
+    assert!(
+        fingerprint.journal.is_none(),
+        "no journal yet: its fingerprint stays absent (the panel treats missing as unchanged)"
+    );
+
+    // Touching the journal (a decision written by another process) also
+    // invalidates, even when the sidecar itself did not change.
+    let mut journal_path = session_path.as_os_str().to_owned();
+    journal_path.push(".foreman.jsonl");
+    std::fs::write(
+        std::path::PathBuf::from(journal_path),
+        b"{\"v\":1,\"event\":{\"type\":\"plan_requested\",\"id\":\"abc\"}}\n",
+    )
+    .expect("write journal");
+    assert!(
+        plan_panel_fingerprint_for_tests(&plan_path, Some(session_path.as_path()))
+            .journal
+            .is_some(),
+        "writing the journal gives it a fingerprint"
+    );
+    let _ = render(100);
+    assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

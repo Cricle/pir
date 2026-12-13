@@ -315,7 +315,7 @@ pub struct PreparedNavigateTree {
 pub struct NavigateSummaryOutcome {
     pub summary: Option<String>,
     pub details: Option<JsonValue>,
-    pub usage: Option<crate::ai::types::Usage>,
+    pub usage: Option<pir_ai_types::Usage>,
 }
 
 /// Apply one action against raw session storage under the caller's lock.
@@ -565,17 +565,15 @@ fn prepare_navigate_storage_tree(
     label: Option<&str>,
     binding: Option<&NavigateSummaryBinding>,
 ) -> Result<SessionCommandStep, String> {
-    use crate::compaction::branch_summarization::collect_entries_for_branch_summary;
+    use crate::compaction::branch_summarization::collect_entries_for_new_leaf;
 
     let old_leaf_id = session.leaf_id().map(str::to_owned);
-    if old_leaf_id.as_deref() == Some(target_id) {
-        // No-op: already at the target (upstream `cancelled: false`).
-        return Ok(SessionCommandStep::Applied);
-    }
     if session.entry(target_id).is_none() {
         return Err(format!("Entry {target_id} not found"));
     }
-    let collected = collect_entries_for_branch_summary(session, old_leaf_id.as_deref(), target_id);
+    // Upstream #12576: resolve the new leaf BEFORE collecting the abandoned
+    // branch. A selected user/custom message moves the leaf to its parent,
+    // so the selected prompt itself is part of the summary.
     let new_leaf_id = match session.entry(target_id) {
         Some(FileEntry::Message(inner)) if inner.message.role() == "user" => {
             inner.parent_id.clone()
@@ -583,6 +581,12 @@ fn prepare_navigate_storage_tree(
         Some(FileEntry::CustomMessage(inner)) => inner.parent_id.clone(),
         _ => Some(target_id.to_owned()),
     };
+    // Selecting the current leaf is a no-op only when it stays the leaf.
+    if old_leaf_id.as_deref() == Some(target_id) && new_leaf_id.as_deref() == Some(target_id) {
+        return Ok(SessionCommandStep::Applied);
+    }
+    let collected =
+        collect_entries_for_new_leaf(session, old_leaf_id.as_deref(), new_leaf_id.as_deref());
     if summarize && !collected.entries.is_empty() {
         if binding.is_none() {
             return Err(
@@ -1566,7 +1570,7 @@ fn phone_image_blocks(images: &[JsonValue]) -> Vec<ContentBlock> {
                 .get("mimeType")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("image/png");
-            Some(ContentBlock::Image(crate::ai::types::ImageContent {
+            Some(ContentBlock::Image(pir_ai_types::ImageContent {
                 data: data.to_owned(),
                 mime_type: mime_type.to_owned(),
             }))

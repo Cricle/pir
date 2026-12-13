@@ -922,7 +922,7 @@ pub struct SessionToolLoadout {
     pub registry: Arc<ToolRegistry>,
     /// Tool definitions declared to the model (active set after loadout
     /// hooks), passed as the request's tool list.
-    pub definitions: Vec<crate::ai::types::Tool>,
+    pub definitions: Vec<pir_ai_types::Tool>,
     /// Names tools may call through `ctx.executeTool()` (upstream
     /// `_getCallableTools`).
     pub nested_callable: Arc<std::collections::BTreeSet<String>>,

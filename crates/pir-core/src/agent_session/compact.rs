@@ -22,6 +22,51 @@ impl AgentSession {
         self.compaction_config().is_some()
     }
 
+    /// Install the host settings snapshot used to re-resolve the per-model
+    /// compaction override whenever the selected model changes (PIR-BIN-175,
+    /// upstream `getCompactionSettings(this.model)` at check time). Hosts that
+    /// resolve compaction from settings call this right after construction;
+    /// without it the construction-time config stays frozen.
+    pub fn set_compaction_settings(&self, settings: crate::config::settings::Settings) {
+        *self
+            .compaction_settings_source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(settings);
+    }
+
+    /// Re-resolve the live compaction config for `model` from the installed
+    /// host settings snapshot, preserving the current enabled/disabled state
+    /// and the performance clamp. No-op when no snapshot was installed.
+    pub(super) fn refresh_compaction_config_for_model(&self, model: &pir_ai_types::Model) {
+        let settings_guard = self
+            .compaction_settings_source
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(settings) = settings_guard.as_ref() else {
+            return;
+        };
+        let mut live = self
+            .compaction
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A live `set_auto_compaction_enabled(false)` (or a host that resolved
+        // compaction to None) must stay disabled across a model switch.
+        if live.is_none() {
+            return;
+        }
+        // Read the registry field directly: the `provider_registry()` accessor
+        // is `sdk`-gated, but this refresh runs in every build.
+        let threshold_model = super::threshold_model_for(&self.registry, model);
+        let mut resolved = super::settings_compaction_config(settings, &threshold_model);
+        if let Some(config) = resolved.as_mut() {
+            if self.performance.profile() == PerformanceProfile::Efficient {
+                config.reserve_tokens = config.reserve_tokens.min(8_192);
+                config.keep_recent_tokens = config.keep_recent_tokens.min(12_000);
+            }
+        }
+        *live = resolved;
+    }
+
     /// Enable or disable automatic compaction (upstream
     /// `setAutoCompactionEnabled`). Enabling keeps the configured thresholds;
     /// disabling removes the run's compaction hook.
@@ -344,7 +389,7 @@ impl AgentSession {
                 .map(compaction::CutEntryRef::from_message)
                 .collect()
         } else {
-            compaction::ProjectionEntryMeta::cut_refs(&metas, &context.messages)
+            compaction::projection_cut_refs(&metas, &context.messages)
         };
         let model = self.current_model();
         let config = self.compaction_config().unwrap_or_default();
@@ -622,8 +667,10 @@ impl AgentSession {
         Ok((result, estimated_tokens_after))
     }
     /// The live automatic-compaction config (cloned), or `None` when the
-    /// session has compaction disabled entirely.
-    pub(super) fn compaction_config(&self) -> Option<CompactionConfig> {
+    /// session has compaction disabled entirely. Public for hosts/tests that
+    /// need to observe the config resolved for the currently selected model
+    /// (PIR-BIN-175: per-model overrides follow a live `/model` switch).
+    pub fn compaction_config(&self) -> Option<CompactionConfig> {
         self.compaction
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -850,7 +897,7 @@ impl AgentSession {
                         .map(compaction::CutEntryRef::from_message)
                         .collect()
                 } else {
-                    compaction::ProjectionEntryMeta::cut_refs(metas, &context.messages)
+                    compaction::projection_cut_refs(metas, &context.messages)
                 };
                 // Trigger (upstream `_checkCompaction`): projected tokens when
                 // a projection/branch is available — this skips usage that
@@ -2001,51 +2048,9 @@ fn parse_extension_compaction(
             .unwrap_or_default(),
     })
 }
-/// The upstream `SessionCompactEvent.compactionEntry` payload: the persisted
-/// [`FileEntry::Compaction`] entry in its session-file wire shape (upstream
-/// `CompactionEntry`: `type: "compaction"`, `id`, `parentId`, `timestamp`,
-/// `summary`, `firstKeptEntryId`, `tokensBefore`, plus `details`/`usage`/
-/// `systemMessage` when set).
-///
-/// Only a persisted entry can be reported: a store-less (ephemeral) session
-/// has no entry, so the caller omits `compactionEntry` instead of fabricating
-/// ids and timestamps.
-pub async fn compaction_entry_wire(
-    session: Option<&Arc<tokio::sync::Mutex<SessionManager>>>,
-    entry_id: Option<&str>,
-) -> Option<JsonValue> {
-    let entry_id = entry_id?;
-    let session = session?;
-    let session = session.lock().await;
-    let entry = session.entry(entry_id)?;
-    serde_json::to_value(entry).ok()
-}
 
-/// The wire `CompactionResult` object (upstream `CompactionResult`,
-/// agent-session.ts:2868-2875: summary / firstKeptEntryId / tokensBefore /
-/// estimatedTokensAfter / usage / details).
-///
-/// Shared by the `compaction_end` session event and the RPC `compact`
-/// response (upstream rpc-mode.ts returns the whole `CompactionResult`), so
-/// the two surfaces can never drift: `usage` is the summarizer response's
-/// usage (zeroes when the provider reported none) and `details` the
-/// `CompactionDetails` file lists.
-pub fn compaction_result_wire(result: &CompactionResult, estimated_tokens_after: u64) -> JsonValue {
-    serde_json::json!({
-        "summary": result.summary,
-        "firstKeptEntryId": result.first_kept_entry_id,
-        "tokensBefore": result.tokens_before,
-        "estimatedTokensAfter": estimated_tokens_after,
-        "usage": serde_json::to_value(result.usage).unwrap_or(JsonValue::Null),
-        "details": compaction_details(result),
-    })
-}
-
-/// Compaction entry `details` object: the file-operation lists upstream
-/// persists alongside the summary (`CompactionDetails`).
-pub fn compaction_details(result: &CompactionResult) -> JsonValue {
-    serde_json::json!({
-        "readFiles": result.read_files,
-        "modifiedFiles": result.modified_files,
-    })
-}
+// Wire-shape helpers live in their own, dependency-light module. Re-exported
+// here so every historical `super::compact::<helper>` path keeps working.
+pub use super::compact_wire::{
+    compaction_details, compaction_entry_wire, compaction_result_wire,
+};

@@ -34,8 +34,9 @@ use pir::ai::types::{
 use pir::compaction::prompts::COMPACTION_SUMMARY_PREFIX;
 use pir::compaction::{
     compact_context, estimate_context_tokens, find_projected_cut_point, prepare_compaction,
-    prepare_compaction_refs, recover_from_overflow, should_compact, should_compact_tokens,
-    CompactionConfig, CompleteFn, CutEntry, PathEntryMeta, ProjectionEntryMeta,
+    prepare_compaction_refs, projection_cut_refs, recover_from_overflow, should_compact,
+    should_compact_tokens, CompactionConfig, CompleteFn, CutEntry, PathEntryMeta,
+    ProjectionEntryMeta,
 };
 use pir::session_manager::{FileEntry, SessionManager, StoredMessage, CURRENT_SESSION_VERSION};
 
@@ -1103,7 +1104,7 @@ async fn prepared_compaction_records_first_kept_entry_id() {
 
     let projection = session.build_session_projection().unwrap();
     let metas = ProjectionEntryMeta::from_projection(&projection.entries);
-    let refs = ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+    let refs = projection_cut_refs(&metas, &projection.messages);
     let branch = session.branch_path_meta(None);
     let config = CompactionConfig {
         enabled: true,
@@ -1221,7 +1222,7 @@ fn prepare_compaction_refuses_a_compaction_tail_and_a_small_session() {
 
     let projection = session.build_session_projection().unwrap();
     let metas = ProjectionEntryMeta::from_projection(&projection.entries);
-    let refs = ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+    let refs = projection_cut_refs(&metas, &projection.messages);
     let branch = session.branch_path_meta(None);
     assert!(prepare_compaction_refs(&refs, &branch, &CompactionConfig::default()).is_none());
 

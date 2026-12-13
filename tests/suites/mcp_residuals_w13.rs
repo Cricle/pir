@@ -64,6 +64,19 @@ pub(crate) const MOCK_HEALTHY: &str = "healthy";
 /// A server that records the `tools/call` once, then closes its transport
 /// (exits) without answering: the request may already have run server-side.
 const MOCK_EXECUTE_THEN_CLOSE: &str = "execute-then-close";
+/// A strict server that answers `initialize` with the version the CLIENT
+/// requested (a protocol-faithful server may accept the client's version, and
+/// then the negotiated version is exactly what the client asked for). It
+/// records that version to [`ECHO_VERSION_LOG_ENV`] so a test can assert what
+/// went on the wire.
+const MOCK_ECHO_VERSION: &str = "echo-version";
+/// A server that only speaks the stateless `2026-07-28` revision: it answers
+/// `initialize` with the reserved -32020 code and `server/discover` with the
+/// shape upstream pi accepts (`supportedVersions` + `capabilities`).
+const MOCK_STATELESS: &str = "stateless";
+
+/// Where an echo-version child records the `protocolVersion` it was asked for.
+const ECHO_VERSION_LOG_ENV: &str = "PIR_W13_ECHO_VERSION_LOG";
 
 /// Where an execute-then-close child marks that it closed once. A second
 /// process (the reconnect) sees the marker and answers normally, so the test
@@ -152,17 +165,70 @@ fn serve_mock(mode: &str, delay_ms: u64, init_delay_ms: u64) {
                     // startup budget cancels it).
                     continue;
                 }
+                if mode == MOCK_STATELESS {
+                    // The stateless revision has no handshake: the server
+                    // answers with the reserved code that means "use
+                    // server/discover" (upstream `STATELESS_ERROR_CODES`,
+                    // `protocol/stateless.ts:12-21`).
+                    let line = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32020,
+                            "message": "initialize is not supported by the stateless revision; use server/discover",
+                        },
+                    });
+                    write_line(&stdout, &line);
+                    continue;
+                }
                 if init_delay_ms > 0 {
                     std::thread::sleep(Duration::from_millis(init_delay_ms));
                 }
-                Some(json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "w13b-mock", "version": "1.0.0" },
-                }))
+                if mode == MOCK_ECHO_VERSION {
+                    // A protocol-faithful server: the version it negotiates is
+                    // the one the client asked for. A client that asks for a
+                    // revision it cannot itself accept (the stateless one, no
+                    // handshake) fails against its own request here.
+                    let requested = value
+                        .get("params")
+                        .and_then(|params| params.get("protocolVersion"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Ok(path) = std::env::var(ECHO_VERSION_LOG_ENV) {
+                        crate::common::write_file_atomically(path, &requested);
+                    }
+                    Some(json!({
+                        "protocolVersion": requested,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "w13b-echo", "version": "1.0.0" },
+                    }))
+                } else {
+                    Some(json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "w13b-mock", "version": "1.0.0" },
+                    }))
+                }
             }
             "tools/list" => Some(json!({
                 "tools": [{ "name": "work", "inputSchema": { "type": "object" } }],
+            })),
+            "server/discover" if mode == MOCK_STATELESS => Some(json!({
+                // The shape the real 2026-07-28 revision defines (rmcp's
+                // `DiscoverResult` requires these base fields) with the
+                // server name in `_meta` as upstream reads it.
+                "resultType": "complete",
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": { "tools": {} },
+                "instructions": "Stateless mock",
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "w13b-stateless", "version": "1.0.0"
+                    }
+                },
             })),
             "tools/call" => {
                 match mode {
@@ -1087,6 +1153,123 @@ fn a_never_answering_server_cannot_hold_startup_past_the_budget() {
             "the teardown aborts the continuations"
         );
     });
+}
+
+/// The `initialize` handshake must ASK for a version it can itself accept, and
+/// that version must be one that still has a handshake.
+///
+/// The pinned defect: `ClientConfig::new()` (rmcp) leaves `protocolVersion` at
+/// `ProtocolVersion::default()`, which the SDK moved to `2026-07-28` — the
+/// stateless revision that has no `initialize` handshake at all. A server that
+/// answers with the requested version then leaves the client with a version
+/// its own `SUPPORTED_PROTOCOL_VERSIONS` rejects, so the connection dies
+/// against a perfectly healthy server:
+///
+///     MCP server "abmock" failed to connect: MCP protocol error: MCP server
+///     selected unsupported protocol version 2026-07-28
+///
+/// Upstream asks for `LATEST_PROTOCOL_VERSION` (`client.ts:397`) and treats a
+/// stateless answer as its own case (`:405`), which is what makes the
+/// `server/discover` fallback reachable at all.
+#[test]
+fn the_initialize_handshake_asks_for_a_version_it_can_accept() {
+    use pir::mcp::protocol::{LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
+
+    let tree = Tree::new("echo-version");
+    let requested_path = tree.path("requested");
+    let manager = McpManager::without_log(&std::env::current_dir().expect("cwd"));
+    // The `pir-mock-mcp` helper binary has its own copy of this mock and does
+    // not implement `MOCK_ECHO_VERSION`, so this test re-executes the test
+    // binary instead (same reason as `MOCK_EXECUTE_THEN_CLOSE`).
+    register_mock_with(
+        in_binary_mock_spawn(),
+        &manager,
+        "echo",
+        MOCK_ECHO_VERSION,
+        20,
+        0,
+        &[(ECHO_VERSION_LOG_ENV, requested_path.as_str())],
+    );
+    runtime().block_on(async {
+        let report = manager.discover_all_bounded(Duration::from_secs(30)).await;
+        assert!(
+            report.failed.is_empty(),
+            "a server that accepts the requested version must connect: {report:?}"
+        );
+        manager.shutdown().await;
+    });
+
+    let requested =
+        std::fs::read_to_string(&requested_path).expect("the mock recorded the request");
+    let requested = requested.trim();
+    assert!(
+        !requested.is_empty(),
+        "the handshake must carry a protocolVersion"
+    );
+    assert!(
+        SUPPORTED_PROTOCOL_VERSIONS.contains(&requested),
+        "the client must ask for a version it accepts from the server too \
+         (asked for {requested:?}); the stateless revision is not one: it has \
+         no initialize handshake to answer"
+    );
+    assert_eq!(
+        requested, LATEST_PROTOCOL_VERSION,
+        "upstream asks for LATEST_PROTOCOL_VERSION, not the raw SDK default"
+    );
+}
+
+/// A stateless-only stdio server (`initialize` rejected with -32020,
+/// `server/discover` answers `2026-07-28`) must connect, both through the
+/// `auto` restart and through an explicit `protocol: "2026-07-28"`.
+///
+/// The pinned defect: after the discover handshake negotiated `2026-07-28`,
+/// `finish_connect` re-checked the negotiated version against
+/// `SUPPORTED_PROTOCOL_VERSIONS` — a list that deliberately omits the
+/// stateless revision because it has no `initialize` handshake to answer.
+/// The connection therefore died at its own handshake:
+///
+///     MCP server "stateless" failed to connect: MCP protocol error:
+///     MCP server selected unsupported protocol version 2026-07-28
+///
+/// Upstream checks that list only in `initialize()` (`client.ts:408`);
+/// `discover()` accepts the stateless revision (`client.ts:427`).
+#[test]
+fn a_stateless_only_server_connects_and_registers_its_tools() {
+    for explicit_protocol in [false, true] {
+        let manager = McpManager::without_log(&std::env::current_dir().expect("cwd"));
+        let (command, args) = in_binary_mock_spawn();
+        let mut config = json!({
+            "command": command,
+            "args": args,
+            "env": { "PIR_W13_MOCK": MOCK_STATELESS },
+            "timeout": 20,
+        });
+        if explicit_protocol {
+            config["protocol"] = json!("2026-07-28");
+        }
+        let config: McpServerConfig = serde_json::from_value(config).expect("stateless config");
+        manager.registry().register(McpServerEntry {
+            name: "stateless".to_owned(),
+            config,
+            source: McpServerSource::Extension("w13b".to_owned()),
+        });
+        runtime().block_on(async {
+            let report = manager.discover_all_bounded(Duration::from_secs(30)).await;
+            assert!(
+                report.failed.is_empty(),
+                "a stateless-only server must connect (explicit protocol: {explicit_protocol}): {report:?}"
+            );
+            assert_eq!(
+                report
+                    .snapshot
+                    .get("stateless")
+                    .map(|tools| tools.iter().map(|tool| tool.tool.name.as_str()).collect::<Vec<_>>()),
+                Some(vec!["work"]),
+                "the stateless server's tools must be registered (explicit protocol: {explicit_protocol})"
+            );
+            manager.shutdown().await;
+        });
+    }
 }
 
 /// A failing server is recorded with a bounded reason and the healthy sibling

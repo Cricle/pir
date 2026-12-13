@@ -98,6 +98,37 @@ async fn probe(handle: &ExtensionHandle, code: &str) -> Value {
 // P1-1 + P2-4: user_bash abort semantics and the full result-shape check
 // ---------------------------------------------------------------------------
 
+/// Upstream `core/extensions/loader.ts` rejects a command with no handler at
+/// registration time. pir used to accept it and let `/name` fail opaquely on
+/// first dispatch.
+#[tokio::test(flavor = "current_thread")]
+async fn register_command_requires_a_handler() {
+    let dir = fixture_dir("cmd-no-handler");
+    let handle = ExtensionHandle::start(handle_config(&dir, false)).expect("runtime");
+    let path = dir.join("broken.ts");
+    std::fs::write(
+        &path,
+        r#"
+        export default function (pi) {
+            pi.registerCommand("broken", { description: "no handler" });
+        }
+        "#,
+    )
+    .expect("write fixture");
+    let result = handle
+        .load(std::slice::from_ref(&path))
+        .await
+        .expect("load");
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|load_error| load_error.error.contains("must define handler")),
+        "the load must fail with the handler-specific message: {:?}",
+        result.errors
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn user_bash_throwing_handler_aborts_instead_of_local_execution() {
     let dir = fixture_dir("ub-throw");
@@ -115,7 +146,17 @@ async fn user_bash_throwing_handler_aborts_instead_of_local_execution() {
     .await;
 
     match dispatch_user_bash(&handle, "ls -la", false).await {
-        UserBashOutcome::Aborted => {}
+        // The refusal carries the handler's own failure so the host can
+        // report it (PIR-BIN-138): upstream emits the text as an
+        // `extension_error` frame and refuses with it.
+        UserBashOutcome::Aborted { errors } => {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].event, "user_bash", "{errors:?}");
+            assert!(
+                errors[0].error.contains("bash handler exploded"),
+                "the handler's message must survive the refusal: {errors:?}"
+            );
+        }
         other => panic!("expected Aborted, got {other:?}"),
     }
 }
@@ -158,7 +199,12 @@ async fn user_bash_invalid_shapes_are_rejected_like_upstream() {
 
     for case in 0..8 {
         match dispatch_user_bash(&handle, "ls", false).await {
-            UserBashOutcome::Aborted => {}
+            UserBashOutcome::Aborted { errors } => {
+                assert!(
+                    !errors.is_empty(),
+                    "case {case}: a refusal without a reason"
+                );
+            }
             other => panic!("case {case}: expected Aborted, got {other:?}"),
         }
         let seen = probe(&handle, "globalThis.__lastCase").await;
@@ -185,6 +231,17 @@ async fn user_bash_valid_results_still_reach_the_host() {
                 if (event.command === "ops") {
                     return { operations: { exec: async () => {} } };
                 }
+                if (event.command === "spill") {
+                    return {
+                        result: {
+                            output: "truncated body",
+                            exitCode: 0,
+                            cancelled: false,
+                            truncated: true,
+                            fullOutputPath: "C:/tmp/full.log",
+                        },
+                    };
+                }
                 return undefined;
             });
         }
@@ -193,9 +250,24 @@ async fn user_bash_valid_results_still_reach_the_host() {
     .await;
 
     match dispatch_user_bash(&handle, "handled", false).await {
-        UserBashOutcome::Handled { output, is_error } => {
+        UserBashOutcome::Handled {
+            output,
+            exit_code,
+            cancelled,
+            truncated,
+            full_output_path,
+            full_output_error,
+        } => {
             assert_eq!(output, "out");
-            assert!(!is_error);
+            // The handler's BashResult is carried field for field: a non-zero
+            // exitCode is what `bashExecutionToText` renders as "Command
+            // exited with code 3" for the model. Reading a non-existent
+            // `isError` and synthesizing 0 lost it (PIR-BIN-137).
+            assert_eq!(exit_code, Some(3), "{exit_code:?}");
+            assert!(!cancelled);
+            assert!(!truncated);
+            assert_eq!(full_output_path, None);
+            assert_eq!(full_output_error, None);
         }
         other => panic!("expected Handled, got {other:?}"),
     }
@@ -211,6 +283,23 @@ async fn user_bash_valid_results_still_reach_the_host() {
     match dispatch_user_bash(&handle, "plain", false).await {
         UserBashOutcome::Local => {}
         other => panic!("expected Local, got {other:?}"),
+    }
+
+    // A truncated result keeps its spill path: `bashExecutionToText` renders
+    // "[Output truncated. Full output: <path>]" only when it has one
+    // (PIR-BIN-137).
+    match dispatch_user_bash(&handle, "spill", false).await {
+        UserBashOutcome::Handled {
+            truncated,
+            full_output_path,
+            exit_code,
+            ..
+        } => {
+            assert!(truncated);
+            assert_eq!(full_output_path.as_deref(), Some("C:/tmp/full.log"));
+            assert_eq!(exit_code, Some(0));
+        }
+        other => panic!("expected Handled, got {other:?}"),
     }
 }
 

@@ -7,7 +7,7 @@
 //! content is split at blank lines around ~2 KiB. Every chunk records its
 //! 1-based line range.
 
-use crate::truncate_chars;
+use crate::truncate_chars_trimmed;
 
 /// One parsed chunk (title + content + 1-based line range).
 #[derive(Debug, Clone)]
@@ -201,7 +201,7 @@ fn chunk_plain(content: &str, title_hint: &str) -> Vec<ParsedChunk> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(|line| truncate_chars(line, TITLE_MAX_CHARS))
+        .map(|line| truncate_chars_trimmed(line, TITLE_MAX_CHARS))
         .filter(|line| !line.is_empty())
         .unwrap_or_else(|| title_hint.to_owned());
     let mut section = Section::new(title);

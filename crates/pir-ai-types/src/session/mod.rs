@@ -6,7 +6,10 @@
 //! pir's `Message` union has no dedicated summary role (upstream
 //! `core/messages.ts` `convertToLlm`).
 
+pub mod path_entry;
 pub mod types;
+
+pub use path_entry::{PathEntry, PathEntryMeta, PathEntryShared};
 
 /// Framing prefix of a compaction summary stored as user text (upstream
 /// `core/messages.ts`).

@@ -138,7 +138,7 @@ use crate::agent::tool_execution::{
     AgentTool, BoxFuture, ToolContext, ToolExposure, ToolLoadout, ToolLoadoutChanges,
     ToolNamespace, ToolReach,
 };
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 // Post-timeout / post-interrupt recovery: the shared
 // `extensions::runtime::recover_interrupted` helper (clear the pending
 // uncatchable interrupt exception and drain the pending-job queue), the same
@@ -223,7 +223,8 @@ impl Drop for SandboxThreadAlive {
 
 /// The registered tool name (upstream `CODEMODE_TOOL_NAME`). The MCP side
 /// looks the tool up by this name to decide whether to auto-activate it.
-pub const CODEMODE_TOOL_NAME: &str = "codemode";
+/// Owned by the engine-free crate, re-exported here.
+pub use pir_builtin_codemode::CODEMODE_TOOL_NAME;
 
 /// Script globals that list or look up tools and namespaces, which the script
 /// may then call by any name (upstream `DISCOVERY_GLOBALS`, execute.ts:360).
@@ -4233,10 +4234,7 @@ pub struct CodemodePlugin {
 
 impl CodemodePlugin {
     fn builtin_info() -> PluginInfo {
-        let mut info = PluginInfo::builtin("codemode");
-        info.replaceable =
-            super::builtin_extension_def("codemode").is_some_and(|def| def.replaceable);
-        info
+        super::builtin::builtin_plugin_info(pir_builtin_codemode::CODEMODE_TOOL_NAME)
     }
 
     /// The builtin factory path. The factory has no session cwd (sessions are

@@ -34,8 +34,8 @@ use pir::ai::provider::{Provider, ProviderRegistry};
 use pir::ai::providers::PiEnvironment;
 use pir::ai::types::{
     AssistantMessage, ContentBlock, Context, Message, Model, ModelCost, ModelCostRates, StopReason,
-    StreamOptions, TerminalReason, TextContent, ThinkingLevel, ToolCall, Usage, UserMessage,
-    UserRole,
+    StreamOptions, TerminalReason, TextContent, ThinkingContent, ThinkingLevel, ToolCall, Usage,
+    UserMessage, UserRole,
 };
 use pir::coding_agent::json::to_session_event_json;
 use pir::coding_agent::print::{
@@ -3255,7 +3255,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
             mcp_servers: Some(mcp.to_owned()),
         },
     );
-    let prompt = cache.sync(&registry, &[], None);
+    let prompt = cache.sync(&registry, &[], None, &[]);
     assert!(
         prompt.contains("<mcp_servers>") && prompt.contains("</mcp_servers>"),
         "the print prompt carries the section: {prompt}"
@@ -3274,7 +3274,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
     // Steady state, unchanged section: byte-identical bytes.
     assert_eq!(
         prompt,
-        cache.sync(&registry, &[], None),
+        cache.sync(&registry, &[], None, &[]),
         "an unchanged MCP section reuses the cached prompt"
     );
 
@@ -3285,7 +3285,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
          - mcp__slow (deferred): connected · 1 tool"
             .to_owned(),
     ));
-    let refreshed = cache.sync(&registry, &[], None);
+    let refreshed = cache.sync(&registry, &[], None, &[]);
     assert!(
         refreshed.contains("- mcp__slow (deferred): connected · 1 tool"),
         "the refreshed state lands on the next prompt: {refreshed}"
@@ -3297,7 +3297,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
 
     // Clearing it removes the section and restores the MCP-less bytes.
     cache.set_mcp_servers(None);
-    let without = cache.sync(&registry, &[], None);
+    let without = cache.sync(&registry, &[], None, &[]);
     assert!(!without.contains("mcp_servers"), "{without}");
     let mut plain = pir::coding_agent::print::PrintPromptCache::new(
         None,
@@ -3309,7 +3309,7 @@ fn print_prompt_cache_renders_and_refreshes_the_mcp_section() {
     );
     assert_eq!(
         without,
-        plain.sync(&registry, &[], None),
+        plain.sync(&registry, &[], None, &[]),
         "an MCP-less print prompt is byte-identical to the pre-section build"
     );
 }
@@ -4803,6 +4803,153 @@ fn settings_compaction_config_model_override_beats_ordinary_setting() {
 }
 
 // ---------------------------------------------------------------------------
+// PIR-BIN-165: text mode writes stdout only when the final assistant had a
+// text block. A tool-call-only turn must not emit a bare newline.
+// ---------------------------------------------------------------------------
+
+/// Provider that returns one terminal assistant message with the given content.
+struct FinalContentProvider {
+    model: Model,
+    content: Vec<ContentBlock>,
+}
+
+impl Provider for FinalContentProvider {
+    fn id(&self) -> &str {
+        &self.model.provider
+    }
+    fn name(&self) -> &str {
+        "final-content provider"
+    }
+    fn get_models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        Vec::new()
+    }
+    fn stream(
+        &self,
+        _model: &Model,
+        _context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            AssistantMessage {
+                api: self.model.api.clone(),
+                provider: self.model.provider.clone(),
+                model: self.model.id.clone(),
+                content: self.content.clone(),
+                stop_reason: StopReason::Stop,
+                timestamp: 1,
+                ..AssistantMessage::default()
+            },
+        ));
+        stream
+    }
+}
+
+/// Drive one real `run_print_with_environment` prompt, returning whether the
+/// host would write a stdout line and the exact text it would write.
+async fn print_stdout_shape(content: Vec<ContentBlock>) -> (bool, String) {
+    let temp = TempDir::new("print-stdout-shape");
+    let model = test_model();
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(FinalContentProvider {
+        model: model.clone(),
+        content,
+    }));
+    let settings = Settings::default();
+    let session_dir = temp.0.join("sessions");
+    std::fs::create_dir_all(&session_dir).expect("create sessions dir");
+    let config = Config {
+        session_dir: session_dir.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let options = PrintOptions {
+        prompt: "hi".into(),
+        additional_messages: Vec::new(),
+        mode: OutputMode::Text,
+        session: SessionPlan::New { id: None },
+        no_context_files: true,
+        cli_provider: Some("test".into()),
+        cli_model: Some("test-model".into()),
+        cli_thinking: None,
+        api_key_override: Some("test-key".into()),
+        model_patterns: None,
+        session_name: None,
+        system_prompt_override: None,
+        append_system_prompt: Vec::new(),
+        settings_default_tools: None,
+        cli_tools: Vec::new(),
+        cli_exclude_tools: Vec::new(),
+        no_tools: true,
+        no_builtin_tools: true,
+        is_continuing: false,
+        resources: ResourcePathOptions {
+            no_skills: true,
+            no_prompt_templates: true,
+            ..ResourcePathOptions::default()
+        },
+        images: Vec::new(),
+    };
+    let outcome = run_print_with_environment(
+        options,
+        &config,
+        &[],
+        temp.0.clone(),
+        PiEnvironment {
+            registry,
+            models: vec![model],
+            api_keys: BTreeMap::from([("test".into(), "test-key".into())]),
+            settings,
+        },
+    )
+    .await
+    .expect("run_print");
+    (outcome.emit_stdout_line, outcome.text)
+}
+
+#[tokio::test]
+async fn text_print_with_no_text_block_writes_no_stdout_line() {
+    // A thinking-only final assistant: no text block, no tool call to execute,
+    // so the run terminates after one prompt. Upstream writes no stdout line.
+    let thinking = ContentBlock::Thinking(ThinkingContent {
+        thinking: "internal only".into(),
+        thinking_signature: None,
+        redacted: false,
+    });
+    let (emit, text) = print_stdout_shape(vec![thinking]).await;
+    assert!(
+        !emit,
+        "a thinking-only assistant must not write a stdout line"
+    );
+    assert!(text.is_empty());
+}
+
+#[tokio::test]
+async fn text_print_with_an_empty_text_block_writes_one_newline() {
+    let empty = ContentBlock::Text(TextContent {
+        text: String::new(),
+        text_signature: None,
+    });
+    let (emit, text) = print_stdout_shape(vec![empty]).await;
+    assert!(emit, "a real (empty) text block still writes its newline");
+    assert!(text.is_empty());
+}
+
+#[tokio::test]
+async fn text_print_with_visible_text_writes_the_text() {
+    let (emit, text) = print_stdout_shape(vec![ContentBlock::Text(TextContent {
+        text: "hello".into(),
+        text_signature: None,
+    })])
+    .await;
+    assert!(emit);
+    assert_eq!(text, "hello");
+}
+
+// ---------------------------------------------------------------------------
 // PIR-BIN-057: print installs `settings.retry.provider.*` on its requests
 // ---------------------------------------------------------------------------
 
@@ -5001,4 +5148,851 @@ fn should_replay_background_guards() {
         1,
         pir::agent_session::AGENT_BEFORE_SETTLE_CONTINUATION_CAP + 1
     ));
+}
+
+/// An entry an extension appends from its `session_start` handler must reach
+/// `--mode json` — upstream subscribes the print sink BEFORE
+/// `bindExtensions` for exactly this reason (`print-mode.ts:82-85`). The
+/// print host built its sink after the `session_start` dispatch, so those
+/// frames were silently dropped.
+#[test]
+fn print_json_stream_carries_session_start_entry_appends() {
+    let (port, _captured) = spawn_capturing_mock();
+    let temp = TempDir::new("json-session-start-entry");
+    write_closed_pipe_agent(&temp, port);
+    // The extension persists an entry from its session_start handler, before
+    // the first prompt exists.
+    let ext = temp.0.join("append-on-start.ts");
+    std::fs::write(
+        &ext,
+        r#"export default function (pi) {
+	pi.on("session_start", () => {
+		pi.appendEntry("startup-marker", { at: "start" });
+	});
+}
+"#,
+    )
+    .expect("write extension");
+    let ext_arg = ext.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hello mock",
+            // A real session: `pi.appendEntry` needs a persisted transcript
+            // (print's drain reports "the session is not persisted" and drops
+            // it under `--no-session` by design).
+            "--mode",
+            "json",
+            "-e",
+            ext_arg.as_str(),
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let appended: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter(|event| event["type"] == "entry_appended")
+        .collect();
+    assert!(
+        appended
+            .iter()
+            .any(|event| event["entry"]["customType"] == serde_json::json!("startup-marker")),
+        "the session_start appendEntry frame must reach stdout: {stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-115: a resumed print run announces its system declaration BEFORE
+// the user message and records changed sections (`--append-system-prompt`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn print_resume_announces_the_system_declaration_first() {
+    let port = spawn_closed_pipe_mock();
+    let temp = TempDir::new("resume-declaration-order");
+    write_closed_pipe_agent(&temp, port);
+    let sid = "5b7c9e11-2d34-4c56-8f90-abcdef012345";
+
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "print",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--session-id",
+            sid,
+        ];
+        args.extend_from_slice(extra);
+        args.push("hello");
+        run_print_subcommand(&temp, &args)
+    };
+    let first = run(&[]);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = run(&["--append-system-prompt", "EXTRA RULE"]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // Per-run `message_start` roles: the declaration precedes the prompt.
+    let roles = |output: &std::process::Output| -> Vec<String> {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .filter(|event| event["type"] == "message_start")
+            .filter_map(|event| event["message"]["role"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        roles(&second),
+        vec!["system", "user", "assistant"],
+        "run 2 must announce the declaration before the prompt: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+
+    // The resumed row carries the addendum patch, and the file order is
+    // system → user → assistant → system → user → assistant.
+    let sessions = temp.0.join("agent").join("sessions");
+    let mut path = None;
+    let mut stack = vec![sessions];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|ext| ext == "jsonl") {
+                path = Some(p);
+            }
+        }
+    }
+    let path = path.expect("session file");
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .expect("read session")
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let messages: Vec<(String, serde_json::Value)> = rows
+        .iter()
+        .filter(|row| row["type"] == "message")
+        .map(|row| {
+            let message = &row["message"];
+            (
+                message["role"].as_str().unwrap_or_default().to_owned(),
+                message["sections"].clone(),
+            )
+        })
+        .collect();
+    let roles: Vec<&str> = messages.iter().map(|(role, _)| role.as_str()).collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "system", "user", "assistant"],
+        "the second run's declaration must be appended before its user message: {rows:?}"
+    );
+    let addendum = &messages[3].1;
+    assert!(
+        addendum["addendum"]
+            .as_str()
+            .is_some_and(|text| text.contains("EXTRA RULE")),
+        "the resumed declaration records the append-system-prompt patch: {rows:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-116: `--no-session` keeps the in-memory conversation across the
+// positional prompts (upstream's in-memory SessionManager).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_session_multi_prompt_keeps_the_conversation() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("no-session-multi");
+    write_closed_pipe_agent(&temp, port);
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "--mode",
+            "json",
+            "--no-session",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "first",
+            "second",
+            "third",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 3, "one request per positional prompt");
+    let role_lists: Vec<Vec<String>> = bodies
+        .iter()
+        .map(|raw| {
+            let body: serde_json::Value =
+                serde_json::from_slice(raw).expect("request body is JSON");
+            body["messages"]
+                .as_array()
+                .expect("messages array")
+                .iter()
+                .map(|message| message["role"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        role_lists,
+        vec![
+            vec!["system", "user"],
+            vec!["system", "user", "assistant", "user"],
+            vec!["system", "user", "assistant", "user", "assistant", "user"],
+        ],
+        "each positional prompt must continue the in-memory transcript"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-117: the first print request honours the lane's declaration
+// narrowing chosen in `before_agent_start` — a fresh print run must declare
+// the same small-lane surface RPC and a resumed print declare, not the full
+// pre-lane default loadout.
+//
+// PIR-BIN-120: a handler that explicitly chooses the active set
+// (`systemPromptOptions.selectedTools`, or `pi.setActiveTools()` during the
+// dispatch) must drive BOTH the request declarations and the prompt, exactly
+// like upstream `_prepareRun` applying `_applyToolLoadout(options.selected
+// Tools)`. Before the fix the prompt was re-rendered from the edited options
+// while the wire kept the lane's original names (prompt 2 vs wire 5).
+// ---------------------------------------------------------------------------
+
+/// First provider request's declared tool names, sorted.
+fn request_tool_names(raw: &[u8]) -> Vec<String> {
+    let body: serde_json::Value = serde_json::from_slice(raw).expect("request body is JSON");
+    let mut names: Vec<String> = body
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `<tools>` bullet names in a request's leading system message, sorted.
+fn request_prompt_tool_names(raw: &[u8]) -> Vec<String> {
+    let body: serde_json::Value = serde_json::from_slice(raw).expect("request body is JSON");
+    let system = body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|message| message["role"].as_str() == Some("system"))
+        .expect("the request carries a system message");
+    let text = system["content"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            system["content"].as_array().map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+        })
+        .unwrap_or_default();
+    let Some(start) = text.find("<tools>") else {
+        return Vec::new();
+    };
+    let Some(end) = text[start..].find("</tools>") else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = text[start..start + end]
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter_map(|line| line.split(':').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `toolsAdded` names of the first persisted system row, sorted.
+fn persisted_declaration_names(temp: &TempDir) -> Vec<String> {
+    let sessions = temp.0.join("agent").join("sessions");
+    let mut file = None;
+    if let Ok(entries) = std::fs::read_dir(&sessions) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(nested) = std::fs::read_dir(&path) {
+                    for nested_entry in nested.flatten() {
+                        let candidate = nested_entry.path();
+                        if candidate.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                            file = Some(candidate);
+                        }
+                    }
+                }
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                file = Some(path);
+            }
+        }
+    }
+    let file = file.expect("the print run persists a session file");
+    let content = std::fs::read_to_string(&file).expect("read session file");
+    for line in content.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let message = &entry["message"];
+        if entry["type"] == "message" && message["role"] == "system" {
+            let mut names: Vec<String> = message["toolsAdded"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names.dedup();
+            return names;
+        }
+    }
+    Vec::new()
+}
+
+#[test]
+fn first_print_request_honours_the_lane_declaration() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("lane-declaration");
+    write_closed_pipe_agent(&temp, port);
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    let wire = request_tool_names(&bodies[0]);
+    let prompt_tools = request_prompt_tool_names(&bodies[0]);
+
+    // The small lane declares `read/bash/edit/write` (plus `tool_search` when
+    // registered) — never the inspection trio, background controls, todo or
+    // subagent. Before PIR-BIN-117 this first request carried all twelve of
+    // the pre-lane default loadout.
+    for absent in [
+        "find",
+        "grep",
+        "ls",
+        "bg_abort",
+        "bg_status",
+        "todo",
+        "subagent",
+    ] {
+        assert!(
+            !wire.iter().any(|name| name == absent),
+            "the small lane must not declare `{absent}`: {wire:?}"
+        );
+        assert!(
+            !prompt_tools.iter().any(|name| name == absent),
+            "the prompt's <tools> must not list `{absent}`: {prompt_tools:?}"
+        );
+    }
+    for expected in ["read", "bash", "edit", "write"] {
+        assert!(
+            wire.iter().any(|name| name == expected),
+            "the lane declares `{expected}`: {wire:?}"
+        );
+        assert!(
+            prompt_tools.iter().any(|name| name == expected),
+            "the prompt's <tools> lists `{expected}`: {prompt_tools:?}"
+        );
+    }
+    // The prompt and the wire describe ONE surface (PIR-BIN-117's second
+    // half): the prompt's bullet list is exactly the wire minus the tools
+    // that carry no snippet (the small lane's `send_to_agent`, which the wire
+    // declares but the prompt never lists).
+    let wire_without_snippetless: Vec<String> = wire
+        .iter()
+        .filter(|name| name.as_str() != "send_to_agent")
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompt_tools, wire_without_snippetless,
+        "the prompt's <tools> and the request's tools array must agree"
+    );
+
+    // The declaration persisted into the transcript records the SAME narrowed
+    // set, so a later resume replays the lane surface.
+    assert_eq!(
+        persisted_declaration_names(&temp),
+        wire,
+        "the persisted `toolsAdded` row must record the lane's declaration"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-118: a `before_agent_start` handler that mutates
+// `systemPromptOptions` must not re-render the prompt from the PRE-lane
+// `hiddenTools` snapshot — the render uses the post-dispatch declaration
+// filter, exactly like upstream `_preparePromptAndToolLoadout` overwriting
+// `options.hiddenTools` after the handlers ran.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn before_agent_start_section_mutation_keeps_the_lane_surface() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("lane-options-mutation");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections = {
+      ...(event.systemPromptOptions.sections || {}),
+      memory_brief: "BRIEF-MARKER",
+    };
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    let wire = request_tool_names(&bodies[0]);
+    let prompt_tools = request_prompt_tool_names(&bodies[0]);
+
+    // The handler's section mutation must not widen the declaration back to
+    // the pre-lane set: the lane still hides these from both the wire and the
+    // prompt.
+    for absent in [
+        "find",
+        "grep",
+        "ls",
+        "bg_abort",
+        "bg_status",
+        "todo",
+        "subagent",
+    ] {
+        assert!(
+            !wire.iter().any(|name| name == absent),
+            "the lane's wire must not declare `{absent}` after an options mutation: {wire:?}"
+        );
+        assert!(
+            !prompt_tools.iter().any(|name| name == absent),
+            "the prompt must not list `{absent}` after an options mutation: {prompt_tools:?}"
+        );
+    }
+    let wire_without_snippetless: Vec<String> = wire
+        .iter()
+        .filter(|name| name.as_str() != "send_to_agent")
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompt_tools, wire_without_snippetless,
+        "the mutated-options prompt must still describe exactly the wire surface"
+    );
+
+    // The handler's contribution itself must survive the re-render.
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).expect("request JSON");
+    let prompt = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"].as_str() == Some("system"))
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        prompt.contains("BRIEF-MARKER"),
+        "the handler's `memory_brief` section must reach the prompt: {prompt}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-119: a handler that mutates `systemPromptOptions` must have its
+// RENDERED sections recorded as the run's system declaration — otherwise a
+// resume replays the pre-dispatch snapshot and silently drops the handler's
+// section (a `memory_brief`, in the default `memory` builtin's shape).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn before_agent_start_section_mutation_is_recorded_in_the_declaration() {
+    let (port, _captured) = spawn_capturing_mock();
+    let temp = TempDir::new("lane-options-sections");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections = {
+      ...(event.systemPromptOptions.sections || {}),
+      memory_brief: "BRIEF-MARKER",
+    };
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--session-id",
+            "sections-declaration",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The `message_start(system)` frame carries the run's declared sections.
+    let mut frame_sections: Option<serde_json::Value> = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if event["type"] == "message_start" && event["message"]["role"] == "system" {
+            frame_sections = Some(event["message"]["sections"].clone());
+            break;
+        }
+    }
+    let frame_sections = frame_sections.expect("the run announces its system declaration");
+    assert!(
+        frame_sections
+            .get("memory_brief")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("BRIEF-MARKER")),
+        "the announced declaration must record the handler's section: {frame_sections}"
+    );
+
+    // The persisted row replays the same shape.
+    let sessions = temp.0.join("agent").join("sessions");
+    let mut persisted: Option<serde_json::Value> = None;
+    let mut stack = vec![sessions];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                let content = std::fs::read_to_string(&path).expect("read session");
+                for line in content.lines() {
+                    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    if entry["type"] == "message" && entry["message"]["role"] == "system" {
+                        persisted = Some(entry["message"]["sections"].clone());
+                    }
+                }
+            }
+        }
+    }
+    let persisted = persisted.expect("the run persists its system declaration");
+    assert!(
+        persisted
+            .get("memory_brief")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("BRIEF-MARKER")),
+        "the persisted declaration must record the handler's section: {persisted}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PIR-BIN-120: a `before_agent_start` handler's explicit active-set choice
+// must drive the request declarations as well as the prompt.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn before_agent_start_selected_tools_edits_the_declaration() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("selected-tools-edit");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.selectedTools = ["read", "edit"];
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    assert_eq!(
+        request_tool_names(&bodies[0]),
+        vec!["edit".to_owned(), "read".to_owned()],
+        "the request must declare exactly the handler-chosen tools"
+    );
+    assert_eq!(
+        request_prompt_tool_names(&bodies[0]),
+        vec!["edit".to_owned(), "read".to_owned()],
+        "the prompt must describe exactly the wire surface"
+    );
+    assert_eq!(
+        persisted_declaration_names(&temp),
+        vec!["edit".to_owned(), "read".to_owned()],
+        "the persisted system declaration must record the same surface"
+    );
+}
+
+#[test]
+fn before_agent_start_set_active_tools_edits_the_declaration() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("set-active-tools-edit");
+    write_closed_pipe_agent(&temp, port);
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", () => {
+    pi.setActiveTools(["read", "bash"]);
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    // `pi.setActiveTools()` writes the runtime override store; the print host
+    // must apply it to THIS run's loadout (upstream `getActiveToolNames()`),
+    // not only to later prompts.
+    assert_eq!(
+        request_tool_names(&bodies[0]),
+        vec!["bash".to_owned(), "read".to_owned()],
+        "the request must declare exactly the active-tools override"
+    );
+    assert_eq!(
+        request_prompt_tool_names(&bodies[0]),
+        vec!["bash".to_owned(), "read".to_owned()],
+        "the prompt must describe exactly the wire surface"
+    );
+}
+
+#[test]
+fn before_agent_start_selected_tools_can_add_an_inactive_tool() {
+    let (port, captured) = spawn_capturing_mock();
+    let temp = TempDir::new("selected-tools-add");
+    write_closed_pipe_agent(&temp, port);
+    // Disable the mode/plan builtins: their lane narrowing is a separate,
+    // pir-specific declaration filter that would hide `grep` regardless of
+    // the handler's choice (covered by the lane tests above). Without it this
+    // test isolates the pure handler expansion path.
+    std::fs::write(
+        temp.0.join("agent").join("settings.json"),
+        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
+    )
+    .expect("write settings.json");
+    let extension = temp.0.join("ext.ts");
+    std::fs::write(
+        &extension,
+        r#"export default function (pi) {
+  pi.on("before_agent_start", (event) => {
+    // `grep` is inactive by default (the small lane declares a narrower set)
+    // but is a registered tool; the handler's explicit choice must switch it
+    // ON in both the wire and the prompt.
+    event.systemPromptOptions.selectedTools = ["read", "grep"];
+    return undefined;
+  });
+}
+"#,
+    )
+    .expect("write extension");
+    let extension = extension.to_string_lossy().into_owned();
+    let output = run_print_subcommand(
+        &temp,
+        &[
+            "print",
+            "hi",
+            "--mode",
+            "json",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-model",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "-e",
+            &extension,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = captured.lock().expect("capture lock");
+    assert_eq!(bodies.len(), 1, "one prompt, one request");
+    assert_eq!(
+        request_tool_names(&bodies[0]),
+        vec!["grep".to_owned(), "read".to_owned()],
+        "a handler-selected inactive tool must join the wire declaration"
+    );
+    assert_eq!(
+        request_prompt_tool_names(&bodies[0]),
+        vec!["grep".to_owned(), "read".to_owned()],
+        "a handler-selected inactive tool must join the prompt"
+    );
 }

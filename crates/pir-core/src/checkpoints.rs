@@ -95,10 +95,7 @@ pub fn snapshot_lock_table_len_for_tests() -> usize {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    pir_ai_types::util::now_ms()
 }
 
 /// Prior state of one path.

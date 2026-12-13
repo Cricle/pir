@@ -2146,7 +2146,7 @@ fn p21_bin096_shared_branch_matches_owned_meta() {
 
     let projection = session.build_session_projection().expect("projection");
     let metas = pir::compaction::ProjectionEntryMeta::from_projection(&projection.entries);
-    let refs = pir::compaction::ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+    let refs = pir::compaction::projection_cut_refs(&metas, &projection.messages);
     let prompt = "You are a coding assistant.";
     let with_owned = pir::compaction::estimate_request_projected_context_tokens(
         &refs,

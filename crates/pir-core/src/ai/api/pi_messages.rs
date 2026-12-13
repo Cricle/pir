@@ -11,17 +11,17 @@
 //! arrives fully computed in the terminal event, and `Bearer` auth is
 //! attached by the registry (env key / Radius OAuth) before dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// The Radius provider's API key auth (upstream `providers/radius.ts`:
 /// `envApiKeyAuth("Radius API key", ["RADIUS_API_KEY"])`; the Radius OAuth
@@ -123,9 +123,9 @@ struct PiMessagesRequestOptions {
     #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u64>,
     /// Thinking level string (`off|minimal|low|medium|high|xhigh`); serde
-    /// renames on [`crate::ai::types::ThinkingLevel`] already match.
+    /// renames on [`pir_ai_types::ThinkingLevel`] already match.
     #[serde(rename = "reasoning", skip_serializing_if = "Option::is_none")]
-    reasoning: Option<crate::ai::types::ThinkingLevel>,
+    reasoning: Option<pir_ai_types::ThinkingLevel>,
     #[serde(rename = "cacheRetention", skip_serializing_if = "Option::is_none")]
     cache_retention: Option<String>,
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ struct PiMessagesRequestOptions {
 /// `PI_CACHE_RETENTION=long` env makes `None` mean `long`.
 fn effective_cache_retention(
     options: &StreamOptions,
-    env: Option<&crate::ai::types::ProviderEnv>,
+    env: Option<&pir_ai_types::ProviderEnv>,
 ) -> Option<String> {
     match options.cache_retention {
         Some(CacheRetention::None) => Some("none".into()),
@@ -172,7 +172,7 @@ pub fn build_pi_messages_request(
     let tool_choice = options
         .tool_choice
         .as_ref()
-        .map(crate::ai::types::ToolChoice::openai_chat_json);
+        .map(pir_ai_types::ToolChoice::openai_chat_json);
     let request = PiMessagesRequest {
         model: &model.id,
         context: PiMessagesContext {
@@ -307,6 +307,29 @@ fn terminal_reason(reason: &str) -> StopReason {
     }
 }
 
+/// Whether a parsed wire event carries a `type` this client models. A missing
+/// or unknown `type` is growth on the gateway side, not a malformed frame, so
+/// [`PiMessagesParser::handle_block`] skips it instead of failing the stream.
+fn is_known_pi_messages_event(raw: &Value) -> bool {
+    matches!(
+        raw.get("type").and_then(Value::as_str),
+        Some(
+            "start"
+                | "text_start"
+                | "text_delta"
+                | "text_end"
+                | "thinking_start"
+                | "thinking_delta"
+                | "thinking_end"
+                | "toolcall_start"
+                | "toolcall_delta"
+                | "toolcall_end"
+                | "done"
+                | "error"
+        )
+    )
+}
+
 /// The incremental tool-call argument parser reuses the shared
 /// partial-JSON handler (same reuse as mistral.rs's argument deltas).
 fn parse_tool_arguments(partial: &str) -> BTreeMap<String, Value> {
@@ -346,8 +369,15 @@ pub struct PiMessagesParser {
     /// `true` once a terminal `done`/`error` event was applied.
     terminated: bool,
     /// Raw wire-event observer (upstream `onProviderStreamEvent`).
-    raw_event_hook: Option<crate::ai::types::StreamHook>,
-    buffer: VecDeque<u8>,
+    raw_event_hook: Option<pir_ai_types::StreamHook>,
+    /// Raw block bytes. `scanned` is the first byte not yet searched for the
+    /// `\n\n` block separator; without it a large unterminated block is
+    /// copied and reverse-scanned from byte zero on every feed.
+    buffer: Vec<u8>,
+    scanned: usize,
+    /// Bytes handed to the block-separator search (deterministic linear-cost
+    /// test seam, like `SseLineBuffer::scanned_bytes`).
+    scanned_bytes: u64,
     /// How many times a mutation had to copy the accumulator because a
     /// snapshot (or a `Weak`) was outstanding. One per block start that shares
     /// a chunk with its first delta is the healthy shape; one per delta means
@@ -369,7 +399,9 @@ impl PiMessagesParser {
             tool_mirror: BTreeMap::new(),
             terminated: false,
             raw_event_hook: None,
-            buffer: VecDeque::new(),
+            buffer: Vec::new(),
+            scanned: 0,
+            scanned_bytes: 0,
             copies: 0,
             projected_blocks: 0,
         }
@@ -377,7 +409,7 @@ impl PiMessagesParser {
 
     /// Install the raw wire-event observer (upstream
     /// `onProviderStreamEvent`).
-    fn with_raw_event_hook(mut self, hook: crate::ai::types::StreamHook) -> Self {
+    fn with_raw_event_hook(mut self, hook: pir_ai_types::StreamHook) -> Self {
         self.raw_event_hook = Some(hook);
         self
     }
@@ -445,6 +477,12 @@ impl PiMessagesParser {
         self.projected_blocks
     }
 
+    /// Bytes searched for blank-line block separators since construction.
+    /// One per byte means the block framer is linear in the streamed body.
+    pub fn scanned_bytes(&self) -> u64 {
+        self.scanned_bytes
+    }
+
     fn push_rewrite_diagnostic(&mut self, rewrite: &Value) {
         let mut details = BTreeMap::new();
         if let Some(object) = rewrite.as_object() {
@@ -454,7 +492,7 @@ impl PiMessagesParser {
         }
         self.message_mut().diagnostics.push(DiagnosticInfo {
             diag_type: "pi_messages_rewrite".to_owned(),
-            timestamp: crate::ai::util::now_ms(),
+            timestamp: pir_ai_types::util::now_ms(),
             error_message: None,
             error_name: None,
             error_stack: None,
@@ -735,25 +773,50 @@ impl PiMessagesParser {
     /// `data:` line (upstream pi-messages.ts:314-316 takes `find`, not join);
     /// `data: [DONE]` is ignored. Public for tests/.
     pub fn feed(&mut self, chunk: &[u8], out: &mut Vec<AssistantMessageEvent>) -> AiResult<()> {
-        self.buffer.extend(chunk.iter().copied());
-        let mut text: Vec<u8> = Vec::with_capacity(self.buffer.len());
-        for byte in self.buffer.drain(..) {
-            text.push(if byte == b'\r' { b'\n' } else { byte });
+        self.buffer.extend_from_slice(chunk);
+        // Normalize CR here rather than rewriting the whole retained buffer
+        // on every chunk: only the newly arrived bytes need the pass. A CR at
+        // the chunk boundary is harmless — it is just a byte before the
+        // following `\n`, and `\r\n` still ends at the `\n` below.
+        let from = self.buffer.len() - chunk.len();
+        for byte in &mut self.buffer[from..] {
+            if *byte == b'\r' {
+                *byte = b'\n';
+            }
         }
         // Only complete blocks (up to the last blank line) may be decoded:
         // the trailing bytes can end inside an unfinished multi-byte UTF-8
         // character, which a lossy round-trip would corrupt permanently. The
         // tail stays in raw bytes until the next chunk completes it
         // (upstream decodes incrementally with `{stream: true}`).
-        let complete_end = text
+        //
+        // The search starts at `max(2, scanned)`: two bytes of overlap are
+        // required to detect a `\n\n` split across chunks, and bytes before
+        // that window were already searched. `complete_end` is the last
+        // separator plus two; everything after it is the unfinished block.
+        // The separator is TWO bytes: the last byte of the retained tail and
+        // the first byte of this chunk can form a `\n\n` that neither side
+        // could see alone. Overlap one byte (`scanned - 1`); deeper bytes were
+        // already searched and cannot hide a new separator.
+        let search_from = self.scanned.saturating_sub(1).min(self.buffer.len());
+        let complete_end = self.buffer[search_from..]
             .windows(2)
             .rposition(|pair| pair == b"\n\n")
-            .map_or(0, |index| index + 2);
-        let complete = String::from_utf8_lossy(&text[..complete_end]);
+            .map_or(0, |index| index + search_from + 2);
+        self.scanned = self.buffer.len();
+        self.scanned_bytes += (self.buffer.len() - search_from) as u64;
+        // Copy only the COMPLETE prefix out before dispatching: `handle_block`
+        // mutates `self`, so it cannot run while `self.buffer` is borrowed.
+        // The pre-fix code copied the whole (possibly huge) retained buffer
+        // on every chunk; here `complete_end` is all that is copied, so the
+        // trailing unfinished block stays put.
+        let complete: Vec<u8> = self.buffer[..complete_end].to_vec();
+        let complete = String::from_utf8_lossy(&complete);
         for block in complete.split("\n\n") {
             self.handle_block(block, out)?;
         }
-        self.buffer.extend(text[complete_end..].iter().copied());
+        self.buffer.drain(..complete_end);
+        self.scanned = self.scanned.saturating_sub(complete_end);
         // An unterminated block is buffered until its closing blank line. The
         // shared SSE framing caps one unterminated line at
         // [`crate::ai::api::MAX_SSE_LINE_BYTES`]; this parser buffers whole
@@ -767,6 +830,7 @@ impl PiMessagesParser {
             // The stream is unusable from here: release the oversized block
             // so a caller that keeps the parser does not retain it.
             self.buffer.clear();
+            self.scanned = 0;
             return Err(AiError::NonRetryable(format!(
                 "pi-messages: SSE block buffer exceeds the {}-byte (1 MiB) cap \
                  without a blank line ({buffered} bytes buffered)",
@@ -794,6 +858,14 @@ impl PiMessagesParser {
         if let Some(hook) = &self.raw_event_hook {
             hook(&raw);
         }
+        // Unknown event types are additive protocol growth, not corruption:
+        // the upstream converter spreads an unrecognized event through as an
+        // `AssistantMessageEvent` and only `done`/`error` end the stream
+        // (pi-messages.ts:196-330). A hard error here would break every client
+        // the moment the gateway adds an event kind.
+        if !is_known_pi_messages_event(&raw) {
+            return Ok(());
+        }
         let event: PiMessagesEvent = serde_json::from_value(raw)
             .map_err(|error| AiError::NonRetryable(format!("pi-messages: bad event: {error}")))?;
         out.extend(self.apply(&event));
@@ -805,7 +877,8 @@ impl PiMessagesParser {
     /// end, pi-messages.ts:302-307, and rejects a missing terminal event at
     /// :423). Public for tests/.
     pub fn finish(&mut self, out: &mut Vec<AssistantMessageEvent>) -> AiResult<()> {
-        let tail: Vec<u8> = self.buffer.drain(..).collect();
+        let tail = std::mem::take(&mut self.buffer);
+        self.scanned = 0;
         self.handle_block(&String::from_utf8_lossy(&tail), out)?;
         if self.terminated {
             Ok(())

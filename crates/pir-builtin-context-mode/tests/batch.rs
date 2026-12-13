@@ -145,14 +145,47 @@ fn source_is_stable_and_command_sensitive() {
 }
 
 #[test]
+fn source_label_lowercases_windows_paths_unicode_aware() {
+    let commands = vec!["print".to_owned()];
+    if cfg!(windows) {
+        assert_eq!(
+            source_label("ctx_batch", "C:/Ä/B", &commands),
+            source_label("ctx_batch", "c:/ä/b", &commands)
+        );
+    } else {
+        assert_ne!(
+            source_label("ctx_batch", "C:/Ä/B", &commands),
+            source_label("ctx_batch", "c:/ä/b", &commands)
+        );
+    }
+}
+
+#[test]
 fn cap_reply_truncates_on_boundary() {
     let short = "half".to_owned();
     assert_eq!(cap_reply(short.clone()), short);
 
     let long = "é".repeat(OUTPUT_CAP);
     let capped = cap_reply(long);
-    assert!(capped.ends_with("... [reply truncated at 16 KiB] ..."));
-    assert!(capped.len() <= OUTPUT_CAP + 40);
+    assert!(capped.ends_with(TRUNCATION_MARKER));
+    assert_eq!(capped.len(), OUTPUT_CAP);
     // The truncation marker is always appended and the prefix is valid UTF-8.
     assert!(capped.starts_with('é'));
+}
+
+#[test]
+fn cap_reply_is_a_stable_sixteen_kib_identity() {
+    assert_eq!(OUTPUT_CAP, 16 * 1024);
+    assert_eq!(TRUNCATION_MARKER, "\n... [reply truncated at 16 KiB] ...");
+    let capped = cap_reply("x".repeat(OUTPUT_CAP + 1));
+    assert_eq!(capped.len(), OUTPUT_CAP);
+    assert_eq!(
+        &capped[OUTPUT_CAP - TRUNCATION_MARKER.len()..],
+        TRUNCATION_MARKER
+    );
+    assert_eq!(
+        &capped[..OUTPUT_CAP - TRUNCATION_MARKER.len()],
+        "x".repeat(OUTPUT_CAP - TRUNCATION_MARKER.len())
+    );
+    assert_eq!(cap_reply("x".repeat(OUTPUT_CAP)).len(), OUTPUT_CAP);
 }

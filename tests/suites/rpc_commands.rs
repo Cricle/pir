@@ -57,6 +57,12 @@ use serde_json::json;
 // Process-level helpers
 // ---------------------------------------------------------------------------
 
+/// A real 1x1 PNG. Steering fixtures must carry a decodable image: a queued
+/// image is normalized at delivery (upstream `_normalizeQueuedMessageImages`),
+/// which replaces an undecodable payload with the "omitted" hint.
+const PNG_1X1_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4//8/AAX+Av4zEpUUAAAAAElFTkSuQmCC";
+
 /// Minimal models.json pointed at the shared instant-401 sandbox endpoint:
 /// the session factory builds a real AgentSession and any prompt fails fast
 /// with a non-retryable auth error.
@@ -236,6 +242,28 @@ fn read_response(
     panic!("no {command} response arrived");
 }
 
+/// [`read_response`] correlated by `id` instead of `command`.
+///
+/// Needed for the malformed-`type` cases: their `command` field carries the
+/// client's raw JSON value (`123`, `null`, absent), which a string comparison
+/// cannot address, while the string form is exactly what must NOT be matched.
+fn read_response_by_id(
+    reader: &mut BufReader<std::process::ChildStdout>,
+    id: &str,
+) -> serde_json::Value {
+    for _ in 0..200 {
+        let value = read_line(reader);
+        assert_ne!(
+            value["type"], "event",
+            "events must not be wrapped: {value}"
+        );
+        if value["type"] == "response" && value["id"] == id {
+            return value;
+        }
+    }
+    panic!("no response for id {id} arrived");
+}
+
 // ---------------------------------------------------------------------------
 // Session-control commands that need no model (process level)
 // ---------------------------------------------------------------------------
@@ -293,18 +321,22 @@ fn rpc_session_control_commands_answer_without_a_model() {
     assert_eq!(response["success"], true, "{response}");
     assert!(response.get("data").is_none(), "{response}");
 
-    // steer/follow_up carry the REAL session disposition (idle: "handled").
+    // steer/follow_up ALWAYS answer `queued`: upstream's `_queueUserInput`
+    // returns "queued" on every path that reaches the steer/follow-up queue
+    // (agent-session.ts:2411), and "handled" only when an extension input
+    // handler consumed the message. pir answered from `is_busy()`, so an idle
+    // session reported "handled" for a message that had been parked.
     send(&mut stdin, r#"{"type":"steer","id":"s0","text":"later"}"#);
     // The steer enqueues through the session, whose queue_update event
     // streams BARE on stdout before the response.
     let response = read_response(&mut reader, "steer");
-    assert_eq!(response["data"]["disposition"], "handled", "{response}");
+    assert_eq!(response["data"]["disposition"], "queued", "{response}");
     send(
         &mut stdin,
         r#"{"type":"follow_up","id":"f0","text":"after"}"#,
     );
     let response = read_response(&mut reader, "follow_up");
-    assert_eq!(response["data"]["disposition"], "handled", "{response}");
+    assert_eq!(response["data"]["disposition"], "queued", "{response}");
 
     // get_fork_messages lists the user messages (empty for a fresh session).
     send(&mut stdin, r#"{"type":"get_fork_messages","id":"fm0"}"#);
@@ -377,6 +409,38 @@ fn rpc_session_control_commands_answer_without_a_model() {
     assert_eq!(response["success"], false, "{response}");
     assert_eq!(
         response["error"], "Unknown command: definitely-not-a-command",
+        "{response}"
+    );
+
+    // A malformed `type` still names what the client sent. Upstream echoes
+    // `command.type` verbatim in both fields (`rpc-mode.ts:722-724`): a number
+    // answers `command: 123` / `Unknown command: 123`, JSON null answers
+    // `command: null` / `Unknown command: null`, and a MISSING `type` answers
+    // no `command` field at all plus the text `undefined`.
+    //
+    // Matched by `id`: the helper's `command ==` filter compares JSON values,
+    // so `123` and `"123"` are different answers and must not be confused.
+    send(&mut stdin, r#"{"type":123,"id":"u1"}"#);
+    let response = read_response_by_id(&mut reader, "u1");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["command"], 123, "{response}");
+    assert_eq!(response["error"], "Unknown command: 123", "{response}");
+
+    send(&mut stdin, r#"{"type":null,"id":"u2"}"#);
+    let response = read_response_by_id(&mut reader, "u2");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["command"], serde_json::Value::Null, "{response}");
+    assert_eq!(response["error"], "Unknown command: null", "{response}");
+
+    send(&mut stdin, r#"{"id":"u3"}"#);
+    let response = read_response_by_id(&mut reader, "u3");
+    assert_eq!(response["success"], false, "{response}");
+    assert!(
+        response.get("command").is_none(),
+        "upstream sends no command field when the client sent no type: {response}"
+    );
+    assert_eq!(
+        response["error"], "Unknown command: undefined",
         "{response}"
     );
 
@@ -1545,6 +1609,130 @@ async fn rpc_prompt_images_ride_the_user_message() {
     );
 }
 
+/// A streaming `steer`/`follow_up` carrying `images` queues a USER message
+/// that keeps the image blocks: upstream `session.steer(command.message,
+/// command.images, …)` → `_queueSteer` builds
+/// `{role: "user", content: [text, ...images]}` (agent-session.ts:2453-2478).
+/// pir used to drop the images and queue the bare text.
+#[tokio::test]
+async fn rpc_steer_and_follow_up_images_ride_the_queued_user_message() {
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(AtomicUsize::new(0));
+    let contexts: Arc<std::sync::Mutex<Vec<Context>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory: SessionFactory = {
+        let captured = Arc::clone(&contexts);
+        let registry = fake_registry(Arc::new(move |index, context| {
+            captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(context.clone());
+            if index == 0 {
+                assistant(vec![tool_call("call-1", "gate")], StopReason::ToolUse)
+            } else {
+                assistant(vec![text("saw the steer")], StopReason::Stop)
+            }
+        }));
+        let entered = Arc::clone(&entered);
+        Arc::new(move |session: Option<SessionManager>| {
+            Ok(Arc::new(AgentSession::new(AgentSessionConfig {
+                performance: Default::default(),
+                provider_registry: registry.clone(),
+                model: fake_model(),
+                api_key: None,
+                thinking: ThinkingLevel::Off,
+                tools: tool_registry_with(Some((gate_rx.clone(), Arc::clone(&entered)))),
+                session,
+                compaction: None,
+                max_turns: 4,
+                system_prompt: None,
+                cwd: None,
+                event_stream: None,
+                extensions: None,
+                tool_selection: None,
+                phone_child: None,
+            })))
+        })
+    };
+    let (mut client, _temp) = rpc_pair_with("steer-images", factory).await;
+
+    client.send(json!({ "type": "create" }));
+    let created = client
+        .wait_for(|value| value["command"] == "create" && value["success"] == true)
+        .await;
+    assert_eq!(created["success"], json!(true), "{created}");
+
+    client.send(json!({ "id": "p1", "type": "prompt", "text": "start" }));
+    let started = client
+        .wait_for(|value| value["command"] == "prompt" && value["id"] == "p1")
+        .await;
+    assert_eq!(started["data"]["disposition"], "started", "{started}");
+    wait_for_tool_entry(&entered).await;
+
+    client.send(json!({
+        "id": "s1",
+        "type": "steer",
+        "message": "redirect",
+        // A real 1x1 PNG: the queue normalizes images at delivery
+        // (`_normalizeQueuedMessageImages`), so a placeholder payload would be
+        // replaced by the "omitted" hint instead of riding the message.
+        "images": [{ "type": "image", "data": PNG_1X1_BASE64, "mimeType": "image/png" }]
+    }));
+    let steered = client
+        .wait_for(|value| value["command"] == "steer" && value["id"] == "s1")
+        .await;
+    assert_eq!(steered["success"], json!(true), "{steered}");
+    assert_eq!(steered["data"]["disposition"], "queued", "{steered}");
+
+    client.send(json!({
+        "id": "f1",
+        "type": "follow_up",
+        "message": "afterwards",
+        "images": [{ "type": "image", "data": PNG_1X1_BASE64, "mimeType": "image/png" }]
+    }));
+    let followed = client
+        .wait_for(|value| value["command"] == "follow_up" && value["id"] == "f1")
+        .await;
+    assert_eq!(followed["success"], json!(true), "{followed}");
+    assert_eq!(followed["data"]["disposition"], "queued", "{followed}");
+
+    let _ = gate_tx.send(true);
+    client
+        .wait_for(|value| value["type"] == "agent_settled")
+        .await;
+
+    // Every user message any request carried, flattened.
+    let users: Vec<Vec<ContentBlock>> = contexts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .flat_map(|context| context.messages.iter())
+        .filter_map(|message| match message {
+            Message::User(user) => Some(user.content.clone()),
+            _ => None,
+        })
+        .collect();
+    let image_message = |image_data: &str, text_body: &str| {
+        users.iter().any(|content| {
+            content
+                == &vec![
+                    text(text_body),
+                    ContentBlock::Image(ImageContent {
+                        data: image_data.into(),
+                        mime_type: "image/png".into(),
+                    }),
+                ]
+        })
+    };
+    assert!(
+        image_message(PNG_1X1_BASE64, "redirect"),
+        "the steer image must ride its queued user message: {users:?}"
+    );
+    assert!(
+        image_message(PNG_1X1_BASE64, "afterwards"),
+        "the follow_up image must ride its queued user message: {users:?}"
+    );
+}
+
 /// A successful run settles with `agent_settled { aborted: false }` on the
 /// RPC event stream. The timeout turns a missing event (lane B not merged
 /// yet) into a clear failure instead of an indefinitely parked test.
@@ -1672,6 +1860,74 @@ async fn attach_path(client: &mut RpcClient, path: &std::path::Path) {
     // hide a failed attach behind the helper's next read).
     let attached = client.wait_for(|value| value["command"] == "attach").await;
     assert_eq!(attached["success"], json!(true), "{attached}");
+}
+
+/// `get_fork_messages` walks the RAW entry list, so a user turn a compaction
+/// summarized stays a fork point: upstream `getUserMessagesForForking`
+/// (`agent-session.ts:4378-4397`) iterates `sessionManager.getEntries()` and
+/// keeps every `type:"message"` user entry with text. Reading the projected
+/// (retained) context made the pre-compaction turn disappear from the
+/// selector (PIR-BIN-139).
+#[tokio::test]
+async fn rpc_get_fork_messages_keeps_pre_compaction_user_turns() {
+    let (temp, path) = seeded_session("fork-compaction", |manager| {
+        seed_user(manager, "OLD_TURN_BEFORE_COMPACTION");
+        seed_assistant(manager, "old reply");
+        // The cut must land on the turn AFTER the summary: pointing
+        // `firstKeptEntryId` at the old turn would keep it in the projection,
+        // and the fixture would prove nothing.
+        let kept = seed_user(manager, "KEPT_TURN_AFTER_COMPACTION");
+        manager
+            .append_compaction("COMPACTION_SUMMARY", Some(&kept), 900, None)
+            .expect("append compaction");
+        seed_assistant(manager, "new reply");
+    });
+    let (mut client, _server_temp) = rpc_pair_with(
+        "fork-compaction",
+        recording_factory(Arc::new(std::sync::Mutex::new(None))),
+    )
+    .await;
+    attach_path(&mut client, &path).await;
+
+    // The cut really happened: the projection starts at the kept turn.
+    client.send(json!({ "id": "gm", "type": "get_messages", "view": "llm" }));
+    let projected = client
+        .wait_for(|value| value["command"] == "get_messages" && value["id"] == "gm")
+        .await;
+    assert_eq!(projected["success"], json!(true), "{projected}");
+    let projected_text = projected["data"]["messages"].to_string();
+    assert!(
+        !projected_text.contains("OLD_TURN_BEFORE_COMPACTION"),
+        "the fixture must actually cut the first turn: {projected}"
+    );
+
+    client.send(json!({ "id": "fm", "type": "get_fork_messages" }));
+    let response = client
+        .wait_for(|value| value["command"] == "get_fork_messages" && value["id"] == "fm")
+        .await;
+    assert_eq!(response["success"], json!(true), "{response}");
+    let messages = response["data"]["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"));
+    let texts: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["text"].as_str())
+        .collect();
+    assert!(
+        texts.contains(&"OLD_TURN_BEFORE_COMPACTION"),
+        "the summarized turn is still a fork point: {response}"
+    );
+    assert!(texts.contains(&"KEPT_TURN_AFTER_COMPACTION"), "{response}");
+    assert!(
+        messages
+            .iter()
+            .all(|message| message["entryId"].as_str().is_some_and(|id| !id.is_empty())),
+        "every fork point carries its entry id: {response}"
+    );
+
+    drop(client);
+    drop(_server_temp);
+    drop(temp);
 }
 
 /// `get_messages` defaults to the COMPLETE upstream `session.messages` view:
@@ -3062,5 +3318,119 @@ async fn rpc_steer_after_abort_runs_before_a_later_prompt() {
         ],
         "the later prompt starts a separate later run and does not re-deliver \
          the steer: {requests:?}"
+    );
+}
+
+/// PIR-BIN-138: a `user_bash` handler that throws must reach the client.
+///
+/// Upstream installs `onError` on the extension runtime
+/// (`rpc-mode.ts:370-372`) and emits `{type:"extension_error", extensionPath,
+/// event, error}`, then answers the request with the handler's message. pir
+/// collapsed the failure into a generic `bash command aborted by an extension
+/// handler` and emitted no frame, so the client never learned what the
+/// extension said.
+const THROWING_USER_BASH_EXTENSION: &str = r#"
+export default function (pi) {
+    pi.on("user_bash", () => { throw new Error("EXT_USER_BASH_EXPLODED"); });
+}
+"#;
+
+async fn throwing_user_bash_factory(temp: &TempDir) -> SessionFactory {
+    let extension_path = temp.0.join("throwing-user-bash.ts");
+    std::fs::write(&extension_path, THROWING_USER_BASH_EXTENSION).expect("write extension");
+    let handle = ExtensionHandle::start(ExtensionConfig {
+        cwd: temp.0.clone(),
+        mode: "rpc".to_string(),
+        has_ui: false,
+        limits: Some(Default::default()),
+        ..Default::default()
+    })
+    .expect("extension runtime should start");
+    let loaded = handle
+        .load(std::slice::from_ref(&extension_path))
+        .await
+        .expect("extension load should not fail at the transport level");
+    assert!(
+        loaded.errors.is_empty(),
+        "extension load errors: {:?}",
+        loaded.errors
+    );
+    Arc::new(move |session: Option<SessionManager>| {
+        let registry = fake_registry(Arc::new(|_index, _context| {
+            assistant(vec![text("ok")], StopReason::Stop)
+        }));
+        Ok(Arc::new(AgentSession::new(AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: registry,
+            model: fake_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: ToolRegistry::new(),
+            session,
+            compaction: None,
+            max_turns: 2,
+            system_prompt: None,
+            cwd: None,
+            event_stream: None,
+            extensions: Some(handle.clone()),
+            tool_selection: None,
+            phone_child: None,
+        })))
+    })
+}
+
+#[tokio::test]
+async fn rpc_reports_a_throwing_user_bash_handler_with_its_own_message() {
+    let temp = TempDir::new("throwing-user-bash");
+    let factory = throwing_user_bash_factory(&temp).await;
+    let (mut client, _server_temp) = rpc_pair_with("throwing-user-bash", factory).await;
+
+    client.send(json!({ "type": "create" }));
+    let created = client
+        .wait_for(|value| value["command"] == "create" && value["success"] == true)
+        .await;
+    assert_eq!(created["success"], json!(true), "{created}");
+
+    client.send(json!({ "id": "b1", "type": "bash", "command": "echo SHOULD_NOT_RUN" }));
+    // The extension_error frame and the response may arrive in either order on
+    // the wire (the frame rides the session-event bridge), so collect both.
+    let frames = client
+        .collect_until(|value| value["command"] == "bash" && value["id"] == "b1")
+        .await;
+    let frame = frames
+        .iter()
+        .find(|value| value["type"] == "extension_error")
+        .unwrap_or_else(|| panic!("no extension_error frame: {frames:?}"));
+    assert_eq!(frame["event"], json!("user_bash"), "{frame}");
+    assert!(
+        frame["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("EXT_USER_BASH_EXPLODED"),
+        "the frame must carry the handler's message: {frame}"
+    );
+    assert!(
+        frame["extensionPath"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty()),
+        "the frame names the extension: {frame}"
+    );
+
+    let response = frames
+        .iter()
+        .find(|value| value["command"] == "bash" && value["id"] == "b1")
+        .unwrap_or_else(|| panic!("missing bash response: {frames:?}"));
+    assert_eq!(response["success"], json!(false), "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("EXT_USER_BASH_EXPLODED"),
+        "the refusal must quote the handler, not a generic sentence: {response}"
+    );
+    // The command itself never ran.
+    assert!(
+        !response.to_string().contains("SHOULD_NOT_RUN"),
+        "a refused command must not execute: {response}"
     );
 }

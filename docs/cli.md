@@ -47,8 +47,10 @@ one that merely finished without proving the work, so a failure is never
 reported as `3`. When a run exits `3` the answer on stdout is the model's claim,
 not a verified result — hence the one-line stderr notice naming what failed.
 
-`--mode json` keeps its own convention: exit `0`, with abort and error frames
-in-band on the event stream.
+`--mode json` reports the same codes: the failure/verification verdict is the
+process status, while the event stream keeps its in-band abort and error frames
+(and the final `agent_end.terminal` answer) for consumers that read the stream
+instead of the status.
 
 ## Interactive
 
@@ -143,6 +145,11 @@ Pruning is deliberately conservative about anything still referenced:
   as are `main.jsonl` / `ids.jsonl` and the task transcripts under them.
 - Deleting a transcript removes its `.checkpoints` / `.mode.json` /
   `.checks.json` / `.lane.json` / `.attempts.json` sidecars and the writer lock.
+- A session with a live writer lock, or one modified within the last hour
+  (the active-write safety window), is never deleted.
+- `--dry-run` predicts exactly that: same removals, same `skipped N active`,
+  same `freed N bytes` as the real pass would produce right now. Re-run it after
+  the safety window if a candidate is still "active".
 - `--json` reports genuine failures in `errors` and skipped or junk files in
   `notices`.
 

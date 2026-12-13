@@ -1,6 +1,6 @@
 //! The result of a completed prompt run.
 
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, ContentBlock, Message, StopReason, ToolResultMessage, Usage,
 };
 
@@ -36,14 +36,19 @@ pub struct AgentOutcome {
 }
 
 impl AgentOutcome {
-    pub(crate) fn from_parts(outcome: super::event::LoopOutcome) -> Self {
+    /// Capture the terminal state of one finished agent-loop run.
+    ///
+    /// The loop result is `Arc`-shared with the run, so the owned fields the
+    /// outcome keeps are cloned here. This is the SDK's only terminal-state
+    /// construction path (there is no intermediate per-run struct).
+    pub(crate) fn from_loop_result(result: &crate::agent::agent_loop::LoopResult) -> Self {
         Self {
-            usage: outcome.terminal.usage,
-            message: outcome.terminal,
-            tool_results: outcome.tool_results,
-            messages: outcome.messages,
-            turns: outcome.turns,
-            aborted: outcome.aborted,
+            usage: result.terminal.usage,
+            message: result.terminal.clone(),
+            tool_results: result.tool_results.clone(),
+            messages: result.new_messages.clone(),
+            turns: result.turns,
+            aborted: result.aborted,
         }
     }
 

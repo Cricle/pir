@@ -821,3 +821,50 @@ async fn extension_shutdown_during_a_run_is_not_consumed_by_a_mid_run_command() 
     );
     wait_for_rpc_exit(&mut client).await;
 }
+// ---------------------------------------------------------------------------
+// Idle ctx.shutdown() and the attach-time session_start (PIR-BIN-148)
+// ---------------------------------------------------------------------------
+
+/// Arms `ctx.shutdown()` from a timer installed inside `session_start`: the
+/// request is raised while the host is IDLE (no command arrives, no run
+/// settles), which is the upstream #11599 shape fixed in #11746. Capturing the
+/// handler's own `ctx` keeps the timer outside any command's dispatch.
+const SHUTDOWN_FROM_TIMER_EXTENSION: &str = r#"
+export default function (pi) {
+  pi.on("session_start", (event, ctx) => {
+    globalThis.__session_start_reason = event.reason;
+    setTimeout(() => {
+      ctx.shutdown();
+    }, 500);
+  });
+}
+"#;
+
+/// An idle `ctx.shutdown()` must end the RPC host WITHOUT another command.
+/// The first prompt dispatches `session_start`, whose handler arms a 500 ms
+/// timer; by the time it fires the run has settled and the host is idle — no
+/// command boundary and no `agent_settled` is left to consume the latch. This
+/// is the upstream #11599 shape fixed in #11746.
+#[tokio::test]
+async fn idle_extension_shutdown_ends_the_rpc_host_without_another_command() {
+    let temp = TempDir::new("shutdown-timer");
+    let handle =
+        start_extension_runtime(&temp, "shutdown-timer", SHUTDOWN_FROM_TIMER_EXTENSION, None).await;
+    let (mut client, _temp) = rpc_pair("shutdown-timer", session_factory(handle)).await;
+    attach_session(&mut client).await;
+
+    // The first prompt dispatches `session_start` (arms the timer).
+    client.send(serde_json::json!({ "id": "p1", "type": "prompt", "text": "go" }));
+    let prompt = client
+        .wait_for(|value| value["command"] == "prompt" && value["id"] == "p1")
+        .await;
+    assert_eq!(prompt["success"], serde_json::json!(true), "{prompt}");
+    let settled = client
+        .wait_for(|value| value["type"] == "agent_settled")
+        .await;
+    assert_eq!(settled["aborted"], serde_json::json!(false), "{settled}");
+
+    // No further command: the timer fires `ctx.shutdown()` while idle. The
+    // host must close the protocol stream on its own.
+    wait_for_rpc_exit(&mut client).await;
+}

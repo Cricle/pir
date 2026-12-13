@@ -10,8 +10,8 @@ use crate::ai::api::constrained_sampling::{
     get_json_schema_tool_parameters, resolve_json_schema_strict_sampling,
 };
 use crate::ai::api::transform::transform_messages_lazy_refs;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{
     ContentBlock, Context, Message, Model, StopReason, ThinkingBudgets, ThinkingLevel, Tool,
     ToolChoice, ToolResultMessage, UserMessage,
 };
@@ -370,7 +370,10 @@ pub fn retain_thought_signature(existing: Option<&str>, incoming: Option<&str>) 
     }
 }
 
-/// Thought signatures must be base64 for Google APIs (TYPE_BYTES).
+/// Thought signatures must be base64 for Google APIs (TYPE_BYTES). The proto3
+/// JSON mapping accepts both standard and URL-safe base64, and some
+/// Gemini-compatible hosts return URL-safe signatures (upstream
+/// `base64SignaturePattern`: `/^[A-Za-z0-9+/_-]+={0,2}$/`).
 fn is_valid_thought_signature(signature: &str) -> bool {
     if signature.is_empty() || !signature.len().is_multiple_of(4) {
         return false;
@@ -380,8 +383,9 @@ fn is_valid_thought_signature(signature: &str) -> bool {
     if padding > 2 || body.is_empty() {
         return false;
     }
-    body.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+    body.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'-' || byte == b'_'
+    })
 }
 
 /// Only keep signatures from the same provider/model and with valid base64
@@ -414,7 +418,7 @@ fn normalize_tool_call_id(model_id: &str, id: &str) -> String {
         .collect()
 }
 
-fn is_same_provider_and_model(model: &Model, message: &crate::ai::types::AssistantMessage) -> bool {
+fn is_same_provider_and_model(model: &Model, message: &pir_ai_types::AssistantMessage) -> bool {
     message.provider == model.provider && message.model == model.id
 }
 
@@ -445,12 +449,12 @@ pub fn convert_google_contents(model: &Model, context: &Context) -> (Vec<Value>,
     for message in &context.messages {
         match message {
             Message::System(system) | Message::Developer(system) => {
-                let text = crate::ai::types::leading_system_fragment(system, live_prompt);
+                let text = pir_ai_types::leading_system_fragment(system, live_prompt);
                 if !text.trim().is_empty() {
                     system_parts.push(text);
                 }
             }
-            Message::User(user) if user.role != crate::ai::types::UserRole::User => {
+            Message::User(user) if user.role != pir_ai_types::UserRole::User => {
                 let text = blocks_joined(&user.content);
                 if !text.trim().is_empty() {
                     system_parts.push(text);
@@ -514,7 +518,7 @@ fn user_parts(user: &UserMessage) -> Vec<Value> {
         .collect()
 }
 
-fn assistant_parts(model: &Model, assistant: &crate::ai::types::AssistantMessage) -> Vec<Value> {
+fn assistant_parts(model: &Model, assistant: &pir_ai_types::AssistantMessage) -> Vec<Value> {
     let same = is_same_provider_and_model(model, assistant);
     let mut parts: Vec<Value> = Vec::new();
     for block in &assistant.content {

@@ -205,6 +205,26 @@ pub fn map_initialize_error(error: ClientInitializeError) -> McpError {
         } => McpError::Protocol(format!(
             "no compatible MCP protocol version (client: {client_supported:?}, server: {server_supported:?})"
         )),
+        // rmcp's `{0:?}` renders the WHOLE `InitializeResult` (capabilities,
+        // server implementation, every optional field), which is 500+ bytes of
+        // internal type dump in a user-facing error. Name what actually
+        // happened instead: the server answered the handshake with a payload
+        // the client cannot accept, and (when it is an initialize result) which
+        // protocol revision it chose.
+        ClientInitializeError::ExpectedInitResult(Some(
+            rmcp::model::ServerResult::InitializeResult(result),
+        )) => McpError::Protocol(format!(
+            "MCP server answered initialize with protocol version {} — the stateless revision has no \
+             initialize handshake, so this server must be spoken to with `server/discover` \
+             (set \"protocol\": \"2026-07-28\" on the entry)",
+            result.protocol_version
+        )),
+        ClientInitializeError::ExpectedInitResult(_) => McpError::Protocol(
+            "MCP server answered initialize with a result that is not an initialize result".to_owned(),
+        ),
+        ClientInitializeError::ExpectedInitResponse(_) => McpError::Protocol(
+            "MCP server answered initialize with a message that is not a response".to_owned(),
+        ),
         other => McpError::Protocol(other.to_string()),
     }
 }
