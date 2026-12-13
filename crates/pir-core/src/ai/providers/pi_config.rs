@@ -908,16 +908,13 @@ fn apply_shared_entry_fields(target: &mut Model, over: &PiModelConfig) {
             compat.prompt_cache = Some(prompt_cache.clone());
         }
         if let Some(compat_override) = &over.compat {
-            // `compat` replaces (upstream `mergeCompat` at the models.json
-            // entry boundary); the metadata fields already applied above are
-            // carried over so a compat block in the entry does not drop them.
-            let mut merged_compat = compat_override.clone();
-            merged_compat.input_limits = compat.input_limits.take();
-            merged_compat.prompt_cache = compat.prompt_cache.take();
-            if merged_compat.sampling_params_by_thinking_level.is_none() {
-                merged_compat.sampling_params_by_thinking_level =
-                    compat.sampling_params_by_thinking_level.take();
-            }
+            // Upstream `mergeCompat` (provider-composer.ts:125-145) shallow-
+            // merges the override over the built-in compat: explicit override
+            // fields win, every unspecified catalog/provider flag survives.
+            // `merged_with` is that merge (defaults/None mean "unset"), and
+            // `compat` already carries the metadata fields applied above, so
+            // merging over it keeps those too.
+            let merged_compat = compat.merged_with(Some(compat_override));
             target.compat = Some(merged_compat);
         } else {
             target.compat = Some(compat.clone());

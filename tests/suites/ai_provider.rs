@@ -2272,6 +2272,40 @@ fn models_json_provider_headers_survive_model_overrides() {
     );
 }
 
+/// A `modelOverrides.compat` block merges over the built-in compat instead of
+/// replacing it (upstream `mergeCompat` in provider-composer.ts:125-145). A
+/// one-field override must not drop unrelated catalog flags such as
+/// `supportsStrictTools` (PIR-BIN-176).
+#[test]
+fn models_json_model_override_compat_merges_builtin_flags() {
+    let config = parse_pi_config(
+        r#"{
+            "providers": {
+                "anthropic": {
+                    "modelOverrides": {
+                        "claude-haiku-4-5": {
+                            "compat": { "supportsDeveloperRole": true }
+                        }
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("parse models.json");
+    let models = merge_pi_config(&config).expect("merge");
+    let model = models
+        .iter()
+        .find(|model| model.provider == "anthropic" && model.id == "claude-haiku-4-5")
+        .expect("overridden model");
+    let compat = model.compat.as_ref().expect("compat carried");
+    assert_eq!(compat.supports_developer_role, Some(true));
+    assert_eq!(
+        compat.supports_strict_tools,
+        Some(true),
+        "the built-in compat flag must survive a one-field override: {compat:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // streamSimple / completeSimple (upstream `Models.streamSimple` /
 // `completeSimple`): model-derived thinking defaults and budget preservation
