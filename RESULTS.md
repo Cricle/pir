@@ -1357,3 +1357,11 @@ Threaded session picker: bottom-up subtree-activity pass replaces a per-comparis
 - Alt-screen `zz_merged_2 -E 'test(/altscreen_parity/)'`：66/66 passed。
 - TUI harness `zz_merged_5 -E 'test(/g_tui/)'`：912/912 passed，0 failed；`zz_merged_1 -E 'test(/tui_frame_reuse/)'`：45/45 passed，0 failed。
 - 全部 hermetic，不联网；ledger/evidence 在 `.play/`，不提交。
+
+## 后续探索核实（2026-12-13）
+
+在 162..170 收口后又做了一轮只读探索，三个候选按“先模拟、核实”逐一处理，均未改代码：
+- PIR-BIN-173（HTML 实体解码 off-by-one）：误报。按源码逐字节模拟，`A &amp;amp; B;` 正确解为 `A &amp; B;`；探索代理把 `tail[1..end]` 误算成含分号。12 字节窗口覆盖所有支持的实体（最长 `&#x1F600;` 9 字节）。
+- PIR-BIN-171（tool-repair Phase 0 跳过 Gemini/Anthropic schema）：SUSPECTED，延期。pir 注释明确两处位置"就是 TS handler 的"；第三方 `pi-tool-repair` 源码不在 upstream pi v1.8.0 树中，无法核实应覆盖非 OpenAI provider 形状，不在安全相关路径上做推测改动。
+- PIR-BIN-172（codemode session-call 吞掉 host 错误）：代码层面 VERIFIED，修法延期。JS shim 丢弃 `codemodeSessionCall` 返回的 `{"error":...}`；修它需改 JS 资产并重生成 deflate blob，且尚无真实挂起复现器，先落账不修。
+- 三条 ledger 在 `.play/issues/PIR-BIN-171..173.md`，不提交。三个并发探索代理曾因运行时 OOM 中断，全程只读，核实工作树无改动。
