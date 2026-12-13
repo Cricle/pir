@@ -14,7 +14,6 @@ mod common;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use pir::ai::types::ThinkingLevel;
 use pir::sdk::{AgentBuilder, SdkEvent, SessionMode};
 
 fn main() -> std::process::ExitCode {
@@ -43,8 +42,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
         .session(SessionMode::Dir(dir.clone()))
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
         .build()
         .await?;
 

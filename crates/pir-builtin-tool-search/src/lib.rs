@@ -4,35 +4,15 @@
 
 mod search;
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
-
-pub struct ToolSearchPlugin {
-    info: PluginInfo,
-}
-
-impl ToolSearchPlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin("tool-search"),
-        }
-    }
-}
-
-impl BuiltinPlugin for ToolSearchPlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
 
 pub use search::{
     tokenize, tool_document, tool_search_document_text, Bm25Document, Bm25Ranker, ToolDocumentText,
     ToolNamespace,
 };
 
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = ToolSearchPlugin,
-    name = "tool-search",
+    name = pir_plugin_api::builtin_names::TOOL_SEARCH,
     factory = new_tool_search_plugin,
 }

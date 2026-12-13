@@ -51,7 +51,18 @@ pub mod background;
 pub(crate) mod bash;
 mod build;
 mod cache_warm;
+// The compaction glue (`compact.rs`, 2k lines of `impl AgentSession`). It is
+// not a package boundary — it names the whole `AgentSession` struct — so it
+// stays in the engine while the algorithms it drives live in `pir-session`.
+// Both are always compiled: `compaction` shares the `session` switch, because
+// the glue is too entangled with the prompt loop to stub independently (see
+// docs/crate-extraction.md for the measured 44-site coupling).
 mod compact;
+// The two settings adapters every host resolves (`threshold_model_for`,
+// `settings_compaction_config`) name engine-only types, so they live here
+// rather than in `pir-session`.
+mod compaction_settings;
+pub use compaction_settings::{settings_compaction_config, threshold_model_for};
 mod diagnostics;
 mod events;
 #[cfg(feature = "extensions")]
@@ -96,7 +107,9 @@ mod transcript;
 
 // Crate-visible print-host seams: the sole consumer is `coding_agent/print.rs`
 // (print mode drives the agent loop without an `AgentSession`). Gated on the
-// `print` feature so a minimal SDK embed does not import them as dead code.
+// `print` feature so a minimal SDK embed does not import them as dead code, and
+// — for the compaction pair — on `compaction` as well: the print host's
+// compaction loop is itself behind that feature.
 #[cfg(feature = "print")]
 pub(crate) use compact::{dispatch_before_compact, BeforeCompactDecision, BeforeCompactDispatch};
 #[cfg(feature = "print")]
@@ -316,7 +329,7 @@ pub type SharedEventStreamFn = Arc<
 /// Projection snapshot handed to the compaction hook: the prompt-start
 /// per-entry METADATA (source entry + contributed message count) and the leaf
 /// path metadata. It carries no messages: the hook slices the live context it
-/// is handed ([`compaction::ProjectionEntryMeta::cut_refs`]), so the snapshot
+/// is handed ([`compaction::projection_cut_refs`]), so the snapshot
 /// costs a handful of bytes per entry instead of a copy of the conversation.
 ///
 /// The path side is [`compaction::PathEntryShared`] (PIR-BIN-096): the hook
@@ -1213,7 +1226,7 @@ fn extract_custom_message_text(result: &serde_json::Value) -> Option<String> {
         Some(text)
     }
 }
-fn user_message(text: &str, images: Vec<ContentBlock>) -> Message {
+pub(crate) fn user_message(text: &str, images: Vec<ContentBlock>) -> Message {
     let mut content = vec![ContentBlock::Text(TextContent {
         text: text.to_owned(),
         text_signature: None,

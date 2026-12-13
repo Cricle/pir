@@ -26,7 +26,7 @@ use pir::compaction::chunking::{split_summarization_chunks, summarization_chunk_
 use pir::compaction::paged::PagedRequestPrompt;
 use pir::compaction::prompts::TURN_PREFIX_SUMMARIZATION_PROMPT;
 use pir::compaction::{
-    compact_paged, prepare_compaction_refs, serialize_conversation,
+    compact_paged, prepare_compaction_refs, projection_cut_refs, serialize_conversation,
     summarize_messages_chunked_span, CompactionConfig, CompleteFn, ProjectionEntryMeta,
     SummarizationStyle,
 };
@@ -1800,7 +1800,7 @@ fn projection_meta_and_the_projection_agree_on_message_counts() {
     );
     // And the borrowed refs slice the live list exactly like the projection's
     // own ranges do.
-    let refs = ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+    let refs = projection_cut_refs(&metas, &projection.messages);
     for (index, entry) in projection.entries.iter().enumerate() {
         assert_eq!(
             refs[index].messages,
@@ -1872,7 +1872,7 @@ fn cut_refs_rebases_a_rebuilt_context_that_dropped_the_checkpoint_system_replay(
 
     // The context a compaction returns: summary + retained tail (no replay).
     let rebuilt = &projection.messages[1..];
-    let refs = ProjectionEntryMeta::cut_refs(&metas, rebuilt);
+    let refs = projection_cut_refs(&metas, rebuilt);
     assert_eq!(refs.len(), metas.len());
     assert_eq!(
         refs[0].messages.len(),

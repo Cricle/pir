@@ -480,6 +480,7 @@ pub fn responses_effort_for_level(model: &Model, level: ThinkingLevel) -> String
 /// Effort carried by a `configuration_update` item. Upstream maps an `off`
 /// request to `"none"` (or the model's `off` map entry) instead of filtering
 /// it out: switching back to off must preserve the cached prefix too.
+#[cfg(feature = "provider-openai")]
 pub fn responses_effort_for_configuration_update(model: &Model, level: ThinkingLevel) -> String {
     if level == ThinkingLevel::Off {
         model

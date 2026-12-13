@@ -417,9 +417,7 @@ async fn run_search_once(
         .agent_dir(agent_dir)
         .cwd(project)
         .system_prompt("Offline tool-search matrix agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .with_tool(Arc::new(DeferredProbe {
             name: "alpha_quantum_flux",
             calls: Arc::clone(&calls),
@@ -479,9 +477,7 @@ async fn run_tool_search_union(
         .agent_dir(agent_dir)
         .cwd(project)
         .system_prompt("Offline tool-search union agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .with_tool(Arc::new(DeferredProbe {
             name: "alpha_quantum_flux",
             calls: Arc::clone(&calls),
@@ -565,9 +561,7 @@ async fn run_tool_search_no_match(
         .agent_dir(agent_dir)
         .cwd(project)
         .system_prompt("Offline tool-search no-match agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .with_tool(Arc::new(DeferredProbe {
             name: "alpha_quantum_flux",
             calls: Arc::clone(&calls),
@@ -706,9 +700,7 @@ async fn tool_repair_matrix(root: &Path, project: &Path, agent_dir: &Path) -> Re
         .agent_dir(agent_dir)
         .cwd(project)
         .system_prompt("Offline tool-repair matrix agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .core_tools(true)
         .tools(["read"])
         .builtin("tool-repair")
@@ -788,9 +780,7 @@ async fn subagent_matrix(root: &Path, project: &Path, agent_dir: &Path) -> Resul
         .agent_dir(agent_dir)
         .cwd(project)
         .system_prompt("Offline subagent matrix parent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .builtin("subagent")
         .build()
         .await?;
@@ -849,9 +839,7 @@ async fn subagent_matrix(root: &Path, project: &Path, agent_dir: &Path) -> Resul
         .agent_dir(agent_dir)
         .cwd(project)
         .system_prompt("Offline subagent parallel parent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .builtin("subagent")
         .build()
         .await?;

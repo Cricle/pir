@@ -263,78 +263,9 @@ pub struct PiConfiguredModel {
     pub settings: Settings,
 }
 
-/// Upper bound on the `models.json` source size. [`strip_jsonc`] materializes
-/// the whole source as a `Vec<char>` (~4 bytes per ASCII char) plus the input
-/// and output strings, so an unbounded read of a hostile file multiplies its
-/// size several times over; 8 MiB keeps that peak around 48 MiB.
-pub const MAX_PI_MODELS_JSON_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Strip a UTF-8 BOM, `//` and `/* */` comments, and trailing commas so pi's
-/// JSONC models.json parses with plain `serde_json` (upstream allows JSONC and
-/// strips the BOM).
-pub fn strip_jsonc(contents: &str) -> String {
-    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    let chars: Vec<char> = contents.chars().collect();
-    let mut out = String::with_capacity(contents.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            index += 1;
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_string = true;
-                out.push('"');
-                index += 1;
-            }
-            '/' if index + 1 < chars.len() && chars[index + 1] == '/' => {
-                while index < chars.len() && chars[index] != '\n' {
-                    index += 1;
-                }
-            }
-            '/' if index + 1 < chars.len() && chars[index + 1] == '*' => {
-                index += 2;
-                while index + 1 < chars.len() && !(chars[index] == '*' && chars[index + 1] == '/') {
-                    index += 1;
-                }
-                index = (index + 2).min(chars.len());
-            }
-            ',' => {
-                // Trailing comma: skip when only whitespace precedes the
-                // closing brace/bracket.
-                let mut lookahead = index + 1;
-                while lookahead < chars.len()
-                    && matches!(chars[lookahead], ' ' | '\t' | '\r' | '\n')
-                {
-                    lookahead += 1;
-                }
-                if lookahead < chars.len() && (chars[lookahead] == '}' || chars[lookahead] == ']') {
-                    index += 1;
-                } else {
-                    out.push(',');
-                    index += 1;
-                }
-            }
-            _ => {
-                out.push(ch);
-                index += 1;
-            }
-        }
-    }
-    out
-}
+// JSONC stripping is pure text handling, so it lives with the runtime that
+// also reads a host's settings file. Re-exported for the `models.json` path.
+pub use pir_js_runtime::strip_jsonc::{strip_jsonc, MAX_PI_MODELS_JSON_BYTES};
 
 /// A `models.json` document that pi's `ModelConfig.load` rejects
 /// (`packages/coding-agent/src/core/model-config.ts`).
@@ -2003,6 +1934,39 @@ pub fn load_pi_environment_in_with(
     project_dir: Option<&Path>,
     operator_override: Option<bool>,
 ) -> AiResult<PiEnvironment> {
+    load_pi_environment_in_with_claude_compat(agent_dir, project_dir, operator_override, true)
+}
+
+/// [`load_pi_environment_in`] with the Claude Code environment compatibility
+/// layer (`ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` bootstrapping) disabled.
+///
+/// The compatibility layer is process-global by nature: it reads variables
+/// that describe the whole process, not one agent directory. A caller that
+/// owns an explicit agent directory names configuration FILES, not an
+/// environment, so it must be able to load that directory without silently
+/// picking up another scope's `ANTHROPIC_*` values. Everything else —
+/// settings, `models.json`, credential templates, the built-in catalog —
+/// follows `agent_dir` exactly like [`load_pi_environment_in`].
+pub fn load_pi_environment_in_hermetic(
+    agent_dir: &Path,
+    project_dir: Option<&Path>,
+) -> AiResult<PiEnvironment> {
+    load_pi_environment_in_with_claude_compat(
+        agent_dir,
+        project_dir,
+        crate::extensions::project_trust::env_override_decision(),
+        false,
+    )
+}
+
+/// The one implementation behind the explicit-agent-dir loaders; `claude_compat`
+/// gates the process-global Claude Code bootstrap.
+fn load_pi_environment_in_with_claude_compat(
+    agent_dir: &Path,
+    project_dir: Option<&Path>,
+    operator_override: Option<bool>,
+    claude_compat: bool,
+) -> AiResult<PiEnvironment> {
     let project_trusted = match project_dir {
         Some(cwd) => crate::extensions::project_trust::resolve_project_trust_with(
             cwd,
@@ -2014,6 +1978,7 @@ pub fn load_pi_environment_in_with(
     load_pi_environment_at(
         settings::load_settings_in(agent_dir, project_dir, project_trusted),
         agent_dir,
+        claude_compat,
     )
 }
 
@@ -2036,11 +2001,13 @@ pub fn load_pi_environment_with_settings(
 fn load_pi_environment_at(
     settings_snapshot: Settings,
     agent_dir: &Path,
+    claude_compat: bool,
 ) -> AiResult<PiEnvironment> {
     load_pi_environment_from_paths_at(
         settings_snapshot,
         Some(agent_dir.join("models.json")),
         Some(agent_dir),
+        claude_compat,
     )
 }
 
@@ -2085,7 +2052,7 @@ fn load_pi_environment_from_paths(
     settings_snapshot: Settings,
     models_json_path: Option<PathBuf>,
 ) -> AiResult<PiEnvironment> {
-    load_pi_environment_from_paths_at(settings_snapshot, models_json_path, None)
+    load_pi_environment_from_paths_at(settings_snapshot, models_json_path, None, true)
 }
 
 /// [`load_pi_environment_from_paths`] with the agent directory the
@@ -2095,11 +2062,13 @@ fn load_pi_environment_from_paths(
 /// remaining ambient input: without `agent_dir` a `!cat "$PIR_AGENT_DIR/…"`
 /// key ran against the process directory while the layer came from the
 /// caller's. `None` keeps the process resolution (the historical behavior of
-/// the ambient wrapper).
+/// the ambient wrapper). `claude_compat` gates the process-global Claude Code
+/// bootstrap; explicit-agent-dir callers pass `false`.
 fn load_pi_environment_from_paths_at(
     mut settings_snapshot: Settings,
     models_json_path: Option<PathBuf>,
     agent_dir: Option<&Path>,
+    claude_compat: bool,
 ) -> AiResult<PiEnvironment> {
     // Malformed `models.json` degrades exactly like in [`load_pi_config_from`]
     // (PIR-BIN-098): empty layer + recorded warning, catalog intact.
@@ -2163,8 +2132,13 @@ fn load_pi_environment_from_paths_at(
     // building that intermediate provider: for a configured builtin entry
     // (openrouter: 480 models) `register_builtin_catalog` would deep-clone its
     // whole model list and construct its adapters only to be overwritten.
-    // `claude_env` bootstraps the anthropic provider the same way.
-    let claude_env = ClaudeCodeEnvConfig::from_process_env();
+    // `claude_env` bootstraps the anthropic provider the same way. A caller
+    // that owns an explicit agent directory disables the process-global
+    // compatibility layer (`claude_compat == false`): the variables describe
+    // the process, not the files that caller named.
+    let claude_env = claude_compat
+        .then(ClaudeCodeEnvConfig::from_process_env)
+        .flatten();
     // The SAME directory the settings and `models.json` came from: credential
     // templates, per-provider composition and the auth-backed registry all
     // follow it, so an explicit scope never reaches the process environment.

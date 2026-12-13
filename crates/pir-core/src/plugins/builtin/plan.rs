@@ -134,9 +134,7 @@ impl PlanPlugin {
     /// A standalone instance (tests, protocol shells). `/plan` cannot resolve a
     /// session through it; use [`Self::new_shared`] for a live host.
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin(PLUGIN_NAME);
-        info.replaceable = super::builtin_extension_def(PLUGIN_NAME)
-            .is_some_and(|definition| definition.replaceable);
+        let info = super::builtin_plugin_info(PLUGIN_NAME);
         Self {
             info,
             context: std::sync::RwLock::new(None),
@@ -147,9 +145,7 @@ impl PlanPlugin {
     /// The factory form: the plugin can hand its own handler an `Arc` to
     /// itself, which is how `/plan` reaches the bound session.
     pub fn new_shared() -> Arc<Self> {
-        let mut info = PluginInfo::builtin(PLUGIN_NAME);
-        info.replaceable = super::builtin_extension_def(PLUGIN_NAME)
-            .is_some_and(|definition| definition.replaceable);
+        let info = super::builtin_plugin_info(PLUGIN_NAME);
         Arc::new_cyclic(|weak_self| Self {
             info,
             context: std::sync::RwLock::new(None),

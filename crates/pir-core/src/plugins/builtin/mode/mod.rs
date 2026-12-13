@@ -43,7 +43,6 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
 
-use super::builtin_extension_def;
 use crate::extensions::CommandOutcome;
 use crate::plugins::mode_registry::SubagentPolicy;
 use crate::plugins::plugin::{
@@ -194,9 +193,6 @@ pub const VERIFICATION_NOTE_STATUS_KEY: &str = "mode_verification_note";
 /// The mode label the `foreman` builtin defines. Used only by the detached CLI
 /// bootstrap (`start_foreman_session`) — the live path reads the registry.
 pub const FOREMAN_LABEL: &str = "foreman";
-/// Prompt section key the `foreman` builtin registers. Kept as a constant for
-/// the CLI bootstrap; the live path reads it from the definition.
-pub const FOREMAN_SECTION: &str = "foreman_mode";
 /// Custom-message type used by the settle gate continuation.
 pub const GATE_CUSTOM_TYPE: &str = "foreman_gate";
 /// Maximum settle-gate continuations for one worker generation.
@@ -253,15 +249,37 @@ pub use pir_builtin_mode::{
 /// sets, and the builtins that declare themselves — every name whose absence
 /// from a lane set is a decision rather than an oversight.
 fn is_standard_tool(name: &str) -> bool {
-    crate::coding_agent::tools::CORE_TOOL_NAMES.contains(&name)
+    if crate::coding_agent::tools::CORE_TOOL_NAMES.contains(&name)
         || FOREMAN_ALLOWED_TOOLS.contains(&name)
         || PLAN_ALLOWED_TOOLS.contains(&name)
         || pir_builtin_mode::SMALL_LANE_TOOLS.contains(&name)
         || pir_builtin_mode::MEDIUM_LANE_TOOLS.contains(&name)
-        || matches!(
-            name,
-            "subagent" | "todo" | "memory" | "codemode" | "tool_search"
-        )
+    {
+        return true;
+    }
+    // Every builtin that registers a tool names it in its own crate; a
+    // trimmed build does not ship the ones whose feature is off.
+    #[cfg(feature = "subagent")]
+    if name == pir_builtin_subagent::PLUGIN_NAME {
+        return true;
+    }
+    #[cfg(feature = "todo")]
+    if name == pir_builtin_todo::TOOL_NAME {
+        return true;
+    }
+    #[cfg(feature = "memory")]
+    if name == pir_builtin_memory::TOOL_NAME {
+        return true;
+    }
+    #[cfg(feature = "extensions")]
+    if name == pir_builtin_codemode::CODEMODE_TOOL_NAME {
+        return true;
+    }
+    #[cfg(feature = "tool-search")]
+    if name == pir_builtin_tool_search::TOOL_SEARCH_TOOL_NAME {
+        return true;
+    }
+    false
 }
 
 /// Task sizing (D2a) lives in the engine-free crate: it is a pure function of
@@ -270,96 +288,6 @@ fn is_standard_tool(name: &str) -> bool {
 /// that sees both the sizer and the mode state — and the mode plugin is the
 /// only owner of the lane vocabulary (§2.1 of the 0.3.4 plan).
 use pir_builtin_mode::size;
-
-/// The foreman contract. This is intentionally static: user input never
-/// becomes part of the system prompt through this plugin.
-pub const FOREMAN_PROMPT: &str = r#"<foreman_mode>
-You are in FOREMAN mode. The user explicitly enabled this mode.
-
-Your job is to act as the foreman/router:
-- Understand the user's goal, then make a short plan. Use the `todo` tool for
-  a multi-step plan when useful.
-- Do not edit files, run shell commands, or otherwise mutate the workspace
-  yourself. Those direct tools are hidden and blocked in this mode.
-- Your model-facing tool surface is restricted in this mode. Only the
-  read-only tools, `subagent`, `todo`, and background status/abort tools are
-  exposed. Never try to call an unlisted tool; delegate that work instead.
-- Delegate every workspace mutation and command execution to the existing
-  `subagent` tool. Use single mode for one task, parallel mode for independent
-  tasks, and chain mode for dependent steps.
-- Every worker task must be a compact brief, not a copy of the whole
-  conversation: the goal, constraints, files/paths, and a concrete delivery
-  contract (deliverable, minimum verifiable result, how success is checked).
-  A worker that only reports progress, or whose call errors/aborts, has NOT
-  delivered; do not treat it as done.
-- Use only read-only tools (`read`, `grep`, `find`, `ls`, `tool_search`) to
-  inspect the workspace and worker results.
-- A worker whose call is errored or aborted is a failure. Delegate a concrete
-  fix or report the blocker; never ask a reviewer to pass failed work. The
-  settle gate rejects a reviewer PASS that follows a failed/aborted worker.
-- After ANY successful worker delegation, run an independent verification with a
-  `subagent` call whose agent is exactly `reviewer` before finishing.
-- Give the reviewer the diff/test commands and the acceptance checklist, not
-  the whole parent transcript. For a runnable deliverable, also give its path,
-  working directory, an authorized smoke command, and the expected startup and
-  first execution cycle. Require independent execution on the delivered version,
-  not syntax-only evidence or a worker's report. If no safe command is
-  available, report the blocker; do not settle with a PASS.
-- The reviewer must reply with a JSON object on its first line:
-  {"verdict":"PASS"|"FAIL","visual":"verified"|"not_checked","evidence":"..."}.
-  `visual` may be `verified` only when a rendered artifact/screenshot was
-  actually inspected; otherwise it must be `not_checked`. A plain `PASS` or
-  `FAIL` first line is accepted for compatibility. Treat only `PASS` as
-  accepted.
-- On `FAIL`, an errored reviewer, or no reviewer result, delegate concrete
-  fixes and verify again. Do not report completion in those states.
-- If you try to finish without a passing reviewer, the settle gate sends you
-  back (at most three times). Treat each gate message as a required next step.
-  If the gate limit is reached, the UI marks the run UNVERIFIED.
-- Report a short plan/phase summary to the user. Do not dump raw worker
-  transcripts; the `/subagents` view already carries the details.
-- NEVER waste time with sleep/poll loops. Subagent results and gate messages
-  arrive as messages after your turn: issue the tool call, then END your turn
-  and wait for the notification instead of sleeping, retrying, or doing busy
-  work. If an approval is pending, ask the user and end the turn.
-- Stay in foreman mode until the user runs `/mode normal` or `/mode plan`.
-</foreman_mode>"#;
-
-/// The plan-mode contract.
-pub const PLAN_PROMPT: &str = r#"<plan_mode>
-You are in PLAN mode. The user explicitly enabled this mode.
-
-Your job is to investigate and produce a concrete plan:
-- Do not edit files, run mutating shell commands, or otherwise change the
-  workspace. Those tools are hidden and blocked in this mode.
-- Your model-facing tool surface is restricted to read-only tools and
-  `subagent`; only read-only subagents (`scout`, `planner`, `reviewer`) are
-  allowed. Never try to call an unlisted tool.
-- Inspect the relevant files and repository state. You may delegate read-only
-  investigation to scout/planner subagents.
-- Produce a concrete plan: steps in order, files to change, risks, and how to
-  verify the result. Do not execute the plan.
-- When the plan is ready, call the `submit_plan` tool with the full plan text.
-  `verification` is REQUIRED and must be a non-empty array of exact shell
-  commands (for example ["cargo test"]); prose is rejected because it cannot
-  be checked. The approved plan completes only when one of those commands runs
-  and succeeds. For a deliverable that can run (a program, script, or page),
-  at least one command must execute the delivered artifact's startup and first
-  execution cycle; a parser, grep, or source inspection alone is not enough.
-  If no safe runtime command exists, say so in the plan and name the closest
-  executable check. That sends it to the user for approval. If the user approves,
-  the session switches to normal mode and a follow-up message asks you to
-  implement the approved plan. If the user denies or asks for changes, revise
-  the plan and submit it again. Do not try to execute the plan before it is
-  approved.
-- Ask for clarification only if a missing decision blocks a correct plan.
-- NEVER sleep, poll, or spin while investigation or approval is pending.
-  Subagent results and plan decisions arrive as messages after you END your
-  turn; after `submit_plan`, stop immediately and wait for the decision
-  follow-up instead of doing more work or calling sleep/wait tools.
-- Stay in plan mode until your plan is approved (which switches to normal), or
-  until the user runs `/mode normal` or `/mode foreman`.
-</plan_mode>"#;
 
 const BUSY_MESSAGE: &str =
     "Cannot switch mode while a run is in progress; finish it, abort it, or use /mode normal --force.";
@@ -2074,8 +2002,8 @@ impl ModeState {
     /// Record one `subagent` tool call. Worker calls start a new generation
     /// (invalidating any earlier PASS); reviewer calls remember their call id.
     fn record_subagent_agents(&self, call_id: Option<&str>, agents: &[String]) {
-        let has_worker = agents.iter().any(|agent| agent != "reviewer");
-        let has_reviewer = agents.iter().any(|agent| agent == "reviewer");
+        let has_worker = pir_builtin_mode::has_worker(agents);
+        let has_reviewer = pir_builtin_mode::has_reviewer(agents);
         if has_worker {
             self.worker_generation.fetch_add(1, Ordering::SeqCst);
             self.gate_nudges.store(0, Ordering::SeqCst);
@@ -2104,7 +2032,7 @@ impl ModeState {
             // itself: both share one toolCallId, so a PASS could cover work
             // that ran concurrently (parallel) or after it (chain). Requiring
             // a separate reviewer call matches the documented foreman
-            // contract in `FOREMAN_PROMPT`.
+            // contract in `foreman::FOREMAN_PROMPT`.
             *self
                 .review_passed_generation
                 .write()
@@ -2789,10 +2717,8 @@ pub struct ModePlugin {
 
 impl ModePlugin {
     fn new() -> Self {
-        let mut info = PluginInfo::builtin(PLUGIN_NAME);
-        info.replaceable = builtin_extension_def(PLUGIN_NAME).is_some_and(|def| def.replaceable);
         Self {
-            info,
+            info: super::builtin_plugin_info(PLUGIN_NAME),
             state: Arc::new(ModeState::new()),
         }
     }
@@ -3159,7 +3085,7 @@ impl AgentPlugin for ModePlugin {
                                 .unwrap_or_default();
                             let agents: Vec<String> =
                                 agents.into_iter().map(str::to_owned).collect();
-                            if agents.iter().any(|agent| agent != "reviewer") {
+                            if pir_builtin_mode::has_worker(&agents) {
                                 self.state.record_subagent_agents(Some(&call_id), &agents);
                             }
                         }
@@ -3297,7 +3223,7 @@ impl AgentPlugin for ModePlugin {
                             .into_iter()
                             .map(str::to_owned)
                             .collect();
-                        let has_worker = agents.iter().any(|agent| agent != "reviewer");
+                        let has_worker = pir_builtin_mode::has_worker(&agents);
                         let settings = self.state.settings();
                         let call_id = event.str_field("toolCallId").unwrap_or_default().to_owned();
                         let worker_input = event.payload.get("input").unwrap_or(&Value::Null);
@@ -4086,7 +4012,7 @@ fn verification_evidence_passed(
                     .get("arguments")
                     .map(subagent_agents)
                     .unwrap_or_default();
-                if agents.iter().any(|agent| *agent != "reviewer") {
+                if pir_builtin_mode::has_worker(&agents) {
                     last_mutation = Some(index);
                 }
             }
@@ -5258,32 +5184,11 @@ fn shell_call_baseline(context: &PluginContext) -> Option<Vec<u64>> {
     entries.as_array()?;
     let mut hashes = Vec::new();
     for_each_transcript_message(&entries, |message| {
-        collect_shell_call_hashes(message, &mut hashes);
+        pir_builtin_mode::collect_shell_call_hashes(message, &mut hashes);
     });
     hashes.sort_unstable();
     hashes.dedup();
     Some(hashes)
-}
-
-fn collect_shell_call_hashes(message: &Value, hashes: &mut Vec<u64>) {
-    let Some(blocks) = message.get("content").and_then(Value::as_array) else {
-        return;
-    };
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) != Some("toolCall") {
-            continue;
-        }
-        let name = block
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !matches!(name, "bash" | "shell" | "powershell" | "sh") {
-            continue;
-        }
-        if let Some(id) = block.get("id").and_then(Value::as_str) {
-            hashes.push(journal::call_id_hash(id));
-        }
-    }
 }
 
 /// Apply an approval decision's side effects: send the follow-up message and,

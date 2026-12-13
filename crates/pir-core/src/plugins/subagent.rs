@@ -725,11 +725,9 @@ pub struct SubagentPlugin {
 
 impl SubagentPlugin {
     fn new() -> Self {
-        let mut info = PluginInfo::builtin("subagent");
         // Replaceable: a user JS extension registering a `subagent` tool
         // omits this builtin (upstream `replaceable` factory flag).
-        info.replaceable =
-            super::builtin_extension_def("subagent").is_some_and(|def| def.replaceable);
+        let info = super::builtin::builtin_plugin_info(pir_builtin_subagent::PLUGIN_NAME);
         Self {
             info,
             js: RwLock::new(None),

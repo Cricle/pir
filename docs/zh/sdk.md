@@ -1,75 +1,96 @@
 # SDK
 
-`pir::sdk` 是精选的 Rust 嵌入接口层：**构建** agent（显式端点、环境，或你自己的
-`ProviderRegistry` + `Provider`——这是唯一无需任何 `provider-*` feature 的路径）、**扩展**它
-（闭包/带类型工具、内联 `AgentPlugin`、`on_event`、编译进二进制的 builtin），并**运行**它（`prompt` →
-`AgentOutcome`，或 `prompt_stream` → 有类型的、有界的 `SdkEvent` 流）。
+`pir::sdk` 是精选的 Rust 嵌入接口层：**构建** agent（显式端点、你已有的 provider、环境，或你自己的
+`ProviderRegistry` + `Provider`——最后一种无需任何 `provider-*` feature）、**扩展**它
+（闭包/带类型工具、内联 `AgentPlugin`、`on_event`、编译进二进制的 builtin），并**运行**它（`ask` 取文本，
+`prompt` → `AgentOutcome`，或 `prompt_stream` → 带类型的 `SdkEvent` 流）。
 
 ## 快速开始
 
-一个完整的离线程序：自定义 `Provider`、一次 prompt、`shutdown`——无需网络、API key、`~/.pi` 状态
-或 `provider-*` feature，因为 `with_registry` 直接派发到你的 provider。Provider 位于
-[`examples/common/mod.rs`](../../examples/common/mod.rs)（将其复制到 `main.rs` 旁边，把
-`ScriptedProvider::stream` 替换为你的后端）；这里对应 [`examples/quickstart.rs`](../../examples/quickstart.rs)。
+15 行，纯离线，无需 API key，也不碰 `~/.pi`。`with_registry` 直接派发到你的 provider；`hermetic()`
+表示一次请求一个回答；`ask()` 直接返回文本。
 
 ```toml
 [dependencies]
 # Package `pir-sdk`; the library is still imported as `pir`.
-pir-sdk = { path = "../pir", default-features = false, features = ["sdk"] }
+pir-sdk = { path = "../pir", default-features = false, features = ["sdk", "sdk-testkit"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 ```rust
-mod common; // copy examples/common/mod.rs next to this file
-
-use pir::ai::types::ThinkingLevel;
+use pir::sdk::testing::{text_message, ScriptedProvider}; // 换成你自己的后端
 use pir::sdk::{AgentBuilder, SdkError};
 
 #[tokio::main]
 async fn main() -> Result<(), SdkError> {
-    let (registry, model) = common::ScriptedProvider::registry(vec![common::text_message(
-        "Hello from the pir SDK.",
-    )]);
+    let (registry, model) = ScriptedProvider::registry(vec![text_message("Hello from the pir SDK.")]);
 
     let agent = AgentBuilder::new()
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 
-    let outcome = agent.prompt("Say hello.").await?;
-    println!("assistant: {}", outcome.message_text().unwrap_or_default());
-    println!(
-        "run: turns={} aborted={} tokens={}",
-        outcome.turns, outcome.aborted, outcome.usage.total_tokens
-    );
-
+    println!("assistant: {}", agent.ask("Say hello.").await?);
     agent.shutdown().await?;
     Ok(())
 }
 ```
 
-`with_registry` 会跳过 `models.json`、catalog、auth 和环境。`no_session()` 让运行保持在
-内存中；`no_compaction()` 和 `thinking_level(Off)` 使每次只有一次请求和一个回答；`prompt()` 返回
-`AgentOutcome`；`shutdown()` 会中止进行中的运行并拒绝后续 prompt。
+这就是 [`examples/quickstart.rs`](../../examples/quickstart.rs) 原文。
+
+**各部分的作用。** `with_registry` 跳过 `models.json`、catalog、auth 与环境。`hermetic()` 等于
+`no_session()` + `no_compaction()` + `thinking_level(Off)`（之后再手动设置任一项仍然生效）。`ask()`
+是 `prompt()` 加 `message_text()`；需要完整 `AgentOutcome` 时用 `prompt()`。`shutdown()` 中止进行中的
+运行并拒绝后续 prompt。
+
+**不再需要大栈包装。** `prompt()` 和 `prompt_stream()` 都把 session 跑在 SDK 自己的 16 MiB 工作线程上，
+所以未优化的 Windows 构建也不会撑爆主线程栈；`#[tokio::main]` 就够了。
+
+**用自己的 provider。** 已有 `Provider` 实现时，`.provider(arc)` 直接选用它（取第一个声明的模型），
+`.provider_model(arc, "model-id")` 指定其中一个。构造自定义 `Model` 用 `pir::sdk::model(ModelSpec { .. })`，
+不必再手写 30 个字段的字面量。
+
+**测试替身。** `pir::sdk::testing`（feature `sdk-testkit`）提供 `ScriptedProvider`、`AbortableProvider`、
+`text_message`、`tool_calls_message`、`user_texts` 和 mock `model()`——过去每个嵌入方都要从
+`examples/common/mod.rs` 复制的那一段。
 
 后续步骤，每个都是本仓库中可运行的示例：
 
 | 后续步骤 | 示例 | 命令 |
 |---|---|---|
-| 工具 | [`tools.rs`](../../examples/tools.rs) | `cargo run --example tools --no-default-features --features "sdk,tools"` |
-| 流式输出 | [`streaming.rs`](../../examples/streaming.rs) | `cargo run --example streaming --no-default-features --features "sdk"` |
-| Sessions + 插件 | [`sessions.rs`](../../examples/sessions.rs)、[`plugin.rs`](../../examples/plugin.rs) | `cargo run --example sessions --no-default-features --features "sdk,session"`<br>`cargo run --example plugin --no-default-features --features "sdk"` |
-| 跨进程的 session 生命周期 | [`session_lifecycle.rs`](../../examples/session_lifecycle.rs) | `cargo run --example session_lifecycle --no-default-features --features "sdk,session" -- start <root>`（然后 `continue` / `fork` / `inspect <jsonl>`） |
-| 手动 compaction | [`session_compaction.rs`](../../examples/session_compaction.rs) | `cargo run --example session_compaction --no-default-features --features "sdk,session"` |
-| 用内置工具做一次真实修复 | [`mini_coding.rs`](../../examples/mini_coding.rs) | `cargo run --example mini_coding --no-default-features --features "sdk,tools"` |
+| 工具 | [`tools.rs`](../../examples/tools.rs) | `cargo run --example tools --no-default-features --features "sdk,sdk-testkit,tools"` |
+| 流式输出 | [`streaming.rs`](../../examples/streaming.rs) | `cargo run --example streaming --no-default-features --features "sdk,sdk-testkit"` |
+| Sessions + 插件 | [`sessions.rs`](../../examples/sessions.rs)、[`plugin.rs`](../../examples/plugin.rs) | `cargo run --example sessions --no-default-features --features "sdk,sdk-testkit,session"`<br>`cargo run --example plugin --no-default-features --features "sdk,sdk-testkit"` |
+| 跨进程的 session 生命周期 | [`session_lifecycle.rs`](../../examples/session_lifecycle.rs) | `cargo run --example session_lifecycle --no-default-features --features "sdk,sdk-testkit,session" -- start <root>`（然后 `continue` / `fork` / `inspect <jsonl>`） |
+| 手动 compaction | [`session_compaction.rs`](../../examples/session_compaction.rs) | `cargo run --example session_compaction --no-default-features --features "sdk,sdk-testkit,session"` |
+| 用内置工具做一次真实修复 | [`mini_coding.rs`](../../examples/mini_coding.rs) | `cargo run --example mini_coding --no-default-features --features "sdk,sdk-testkit,tools"` |
 
 `scripts/run_examples.sh` 会运行整个离线集合；`examples/README.md` 列出每个示例，包括两个
 需要网络的示例。
+
+## 读取事件流
+
+`prompt_stream*` 返回 `EventStream`：一个具体的、`Unpin` 的流，自带 `recv()`，所以 `futures_util`
+是可选的。
+
+```rust
+let mut events = agent.prompt_stream("Explain this module.");
+while let Some(event) = events.recv().await {
+    if let Some(delta) = event.text_delta() {
+        print!("{delta}");
+    }
+    if event.is_terminal() {
+        break;
+    }
+}
+```
+
+`SdkEvent::kind()` 返回稳定的线上名称（`"turn_start"`、`"message_update"`、`"tool_execution_end"` …），
+适合日志与"只处理几种、其余忽略"的消费者；`is_thinking()` 区分推理增量与正文。`#[non_exhaustive]`
+枚举仍然支持穷尽 `match`，只是不再强制。
 
 ## Builder 参考
 
@@ -80,6 +101,7 @@ async fn main() -> Result<(), SdkError> {
 | `new()` | 空 builder。模型从环境解析；默认 compaction；默认 session 目录。 |
 | `endpoint(Endpoint)` | 显式端点；从不查询配置。需要匹配的 `provider-*` feature（`Endpoint::new` 默认 128k 上下文 / 8192 最大 token）。合成的模型声明 `reasoning: false`，因此生效的 thinking level 始终为 `off`。不做 system prompt 发现（见注）。与 `model*`/`with_registry` 互斥。 |
 | `model(pattern)` / `model_in_provider(provider, pattern)` | 针对 `~/.pi/agent/models.json`、内置 catalog 和已配置的 auth 解析裸 id、`provider/id` 或模糊模式（可选 `:thinking` 后缀）。system prompt 发现默认开启（与 CLI 一致）。与 `endpoint`/`with_registry` 互斥。 |
+| `provider(Arc<dyn Provider>)` / `provider_model(provider, "id")` | 一步构建 registry：包装你的 provider（取第一个声明的模型，或指定 id 的模型）并直接派发到它。与 `with_registry` 同属免环境解析路径；provider 没有可用模型时 `build()` 以 `SdkError::NoModel` 失败。 |
 | `with_registry(Arc<ProviderRegistry>, Model)` | 调用方提供的 registry 和模型；跳过环境解析。模型必须有非零的 `context_window` 和 `max_tokens`。这是唯一无需任何 `provider-*` feature 即可使用的模型路径。不做 system prompt 发现（见注）。与 `endpoint`/`model*` 互斥。 |
 | `api_key(key)` / `thinking_level(level)` | 请求覆盖项：`api_key` 是无 key 端点的回退（`Endpoint::api_key` 优先）或覆盖已配置 auth / 请求的 level 默认取 settings 默认值，否则 `medium`，并在 `build()` 时被钳制到解析出的模型所支持的范围（非推理模型为 `off`）。 |
 | `system_prompt(text)` / `append_system_prompt(text)` | 替换 system prompt（未设置时派生上下文 prompt，且总会构建；发现的上下文文件/skills 会追加到它），或以空行追加。显式的 `system_prompt` 会固定整个 prompt：不做发现，也不读 `PIR_SYSTEM_PROMPT_FILE`。单独使用时，append 作用于派生的 prompt；两者同时使用时，作用于那个显式 prompt。 |
@@ -97,6 +119,7 @@ async fn main() -> Result<(), SdkError> {
 | `builtin(name)` / `builtins([...])` | 附加一个编译进二进制的 builtin（`"subagent"`、`"mode"`、`"tool-repair"`、`"tool-search"`、`"todo"`、`"memory"`、`"mcp"`、`"context-mode"`、`"codemode"`）。带 `builtin:` 前缀的名称与裸名称等价。`tool-search` 仅面向模型，其 `tool_search` 工具默认不活跃：还需加上 `.tools(["+tool_search"])`（exposure 随后即为模型的调用接口）；deferred 工具按需加载。 |
 | `extension_paths(paths)` / `only_builtin(bool)` | 从文件或 `builtin:<name>` 伪路径加载 JS extension（需要 `extensions`）/ 仅保留 `builtin:<name>`：磁盘路径被忽略并输出一条诊断，无 QuickJS actor（CLI `--only-builtin` 的形态），无默认注入——用 `builtin()`/`builtins()` 附加 builtin。 |
 | `proxy(ProxyProvider, Model)` | 通过应用代理服务器路由请求。在私有 registry 中注册 provider，并像 `with_registry` 一样精确固定模型（两者互斥，且都与 `endpoint`/`model*` 互斥）。 |
+| `hermetic()` | 预设：`no_session()` + `no_compaction()` + `thinking_level(Off)`。一次请求、一个回答、进程外无状态。之后再手动设置任一项仍然生效。 |
 | `session(SessionMode)` / `no_session()` | `DefaultDir`（默认）、`Dir(path)`、`Existing(path)` 或 `None`（`SessionMode::None`，内存中）；持久模式写入上游 JSONL 格式（pi 与 pir 共享 session 文件）。 |
 | `compaction(config)` / `no_compaction()` / `retry(max_retries, max_retry_delay_ms)` | 调整/禁用阈值 compaction / transport 重试覆盖（`None` 字段保持 transport 默认值）。这仅是 HTTP transport 预算：它不驱动 session 的 agent 级自动重试（`AutoRetryStart`/`AutoRetryEnd`），后者完全像上游 `AgentSession._prepareRetry`/`getRetrySettings` 一样遵循 `retry` settings（`enabled`、`maxRetries`、`baseDelayMs`、`maxAgentDelayMs`）；自定义/合成 provider 绕过 transport，因此永远看不到这个预算。 |
 | `tool_hooks(ToolHooks)` / `shared_tool_hooks(Arc<ToolHooks>)` | 为每次运行安装按工具的 `beforeToolCall`/`afterToolCall` 包；共享形式可在多个 agent 间复用，并可在运行时通过 `Agent::set_tool_hooks` 替换。 |
@@ -393,8 +416,9 @@ MiB，+0.063 MiB/轮）。
 
 | 方法 | 作用 |
 |---|---|
-| `prompt(text)` / `prompt_with_images(text, images)` / `prompt_boxed(text)` | 运行一次 prompt 并返回 `AgentOutcome`（无 `SdkEvent` 流）；images 会追加到起始 user 消息；`prompt_boxed` 是 `prompt` 的显式装箱形式 `Pin<Box<dyn Future<...> + Send + '_>>`。 |
-| `prompt_stream(text)` / `prompt_stream_with_images(text, images)` | 返回 `impl Stream<Item = SdkEvent>`（装箱、`Unpin`），可选带图像附件。丢弃流会分离观察者；运行继续。 |
+| `ask(text)` | `prompt(text)` 加 `message_text()`：只返回回答字符串（工具专用或错误结束时为空）。 |
+| `prompt(text)` / `prompt_with_images(text, images)` / `prompt_boxed(text)` | 运行一次 prompt 并返回 `AgentOutcome`（无 `SdkEvent` 流）；images 会追加到起始 user 消息；`prompt_boxed` 是 `prompt` 的显式装箱形式 `Pin<Box<dyn Future<...> + Send + '_>>`。运行在 SDK 的 16 MiB 工作线程上执行，调用方栈大小无关。 |
+| `prompt_stream(text)` / `prompt_stream_with_images(text, images)` | 返回 `EventStream`（具体的、`Unpin` 的 `Stream<Item = SdkEvent>`，自带 `recv()`/`try_recv()`），可选带图像附件。丢弃流会分离观察者；运行继续。 |
 | `prompt_stream_with(text, filter)` / `prompt_stream_with_outcome(text)` | 同 `prompt_stream`，但丢弃 `filter(&SdkEvent)` 为 `false` 的中间事件（过滤器在 loop 线程上运行；终止事件和 loop 外的 session 级事件——`queue_update`、compaction 生命周期、entry/session/thinking/retry/background——会绕过它），或在 `AgentSettled` 之前立即加上 `SdkEvent::AgentOutcome`。 |
 | `set_event_channel_capacity(n)` / `event_channel_capacity()` | 调整（钳制到至少 1）或读取下一次运行使用的有界流通道容量（默认 1024）。 |
 | `steer(text)` / `follow_up(text)` | 排队一条 steering 消息（在下一次模型请求之前投递）或一条 follow-up（在当前轮次序列之后投递）。 |

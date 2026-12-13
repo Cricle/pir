@@ -9,6 +9,27 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+/// Stable bare names of every builtin known to this workspace.
+///
+/// These are the only literals the catalog rows, the protocol shells and the
+/// engine factory table should use. Keeping them here lets a rename fail at
+/// compile time instead of producing a plugin that answers to a slightly
+/// different `builtin:<name>` path at runtime.
+pub mod builtin_names {
+    pub const SUBAGENT: &str = "subagent";
+    pub const MODE: &str = "mode";
+    pub const FOREMAN: &str = "foreman";
+    pub const PLAN: &str = "plan";
+    pub const MCP: &str = "mcp";
+    pub const CODEMODE: &str = "codemode";
+    pub const CONTEXT_MODE: &str = "context-mode";
+    pub const TOOL_SEARCH: &str = "tool-search";
+    pub const TOOL_REPAIR: &str = "tool-repair";
+    pub const TODO: &str = "todo";
+    pub const MEMORY: &str = "memory";
+    pub const PHONE: &str = "phone";
+}
+
 /// Prefix that marks a plugin path as a compiled-in builtin (`builtin:<name>`).
 pub const BUILTIN_PATH_PREFIX: &str = "builtin:";
 
@@ -69,6 +90,26 @@ impl PluginInfo {
             replaceable: false,
         }
     }
+
+    /// The `builtin:<name>` identity for a compiled-in builtin that a
+    /// non-replaceable plugin of the same name may omit.
+    ///
+    /// Every catalog builtin is replaceable (upstream `replaceable: true`);
+    /// this is the one-call form so a shell cannot forget the flag or read it
+    /// from a second table.
+    ///
+    /// ```
+    /// use pir_plugin_api::PluginInfo;
+    ///
+    /// let info = PluginInfo::builtin_replaceable("todo");
+    /// assert_eq!(info.path, "builtin:todo");
+    /// assert!(info.replaceable);
+    /// ```
+    pub fn builtin_replaceable(name: impl Into<String>) -> Self {
+        let mut info = Self::builtin(name);
+        info.replaceable = true;
+        info
+    }
 }
 
 /// The session facts a plugin may observe when the session context changes.
@@ -89,6 +130,12 @@ pub struct SessionContextSnapshot {
 pub struct EventError {
     /// Human-readable message; surfaced to the host's diagnostics.
     pub message: String,
+    /// Whether the error was produced by a handler deadline.
+    ///
+    /// `#[serde(default)]` keeps older wire payloads (and fixtures) valid: an
+    /// error that does not carry the flag is not claiming a timeout.
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 /// What a plugin's event handler decided.
@@ -203,13 +250,70 @@ pub type BuiltinPluginFactory = fn() -> Arc<dyn BuiltinPlugin>;
 /// ```
 #[macro_export]
 macro_rules! builtin_plugin_shell {
-    (plugin = $plugin:ident, name = $name:literal, factory = $factory:ident $(,)?) => {
+    (plugin = $plugin:ident, name = $name:expr, factory = $factory:ident $(,)?) => {
         /// The `builtin:<name>` identity of this plugin.
         pub const PLUGIN_NAME: &str = $name;
 
         impl Default for $plugin {
             fn default() -> Self {
                 Self::new()
+            }
+        }
+
+        /// The factory the catalog descriptor names.
+        pub fn $factory() -> ::std::sync::Arc<dyn $crate::BuiltinPlugin> {
+            ::std::sync::Arc::new(<$plugin>::new())
+        }
+    };
+}
+
+/// Generate a complete protocol-facing builtin shell: the plugin struct (one
+/// `info` field), its `new()`, `Default`, the `BuiltinPlugin` identity impl and
+/// the `new_<name>_plugin()` factory.
+///
+/// [`builtin_plugin_shell!`] only fills in the last three items around a
+/// hand-written struct and `impl BuiltinPlugin`; every crate without extra
+/// state repeated those by hand anyway (ten near-identical blocks). This macro
+/// emits the whole shell so only plugins with real state
+/// (`ToolRepairPlugin`'s model gate, `ModeShell`'s parameterized name) keep a
+/// hand-written struct.
+///
+/// ```ignore
+/// pir_plugin_api::builtin_plugin! {
+///     plugin = MyPlugin,
+///     name = "my-builtin",
+///     factory = new_my_plugin,
+/// }
+/// ```
+#[macro_export]
+macro_rules! builtin_plugin {
+    (plugin = $plugin:ident, name = $name:expr, factory = $factory:ident $(,)?) => {
+        /// The `builtin:<name>` identity of this plugin.
+        pub const PLUGIN_NAME: &str = $name;
+
+        /// Minimal protocol-facing shell for this builtin.
+        pub struct $plugin {
+            info: $crate::PluginInfo,
+        }
+
+        impl $plugin {
+            /// The plugin with its `builtin:<name>` identity.
+            pub fn new() -> Self {
+                Self {
+                    info: $crate::PluginInfo::builtin_replaceable(PLUGIN_NAME),
+                }
+            }
+        }
+
+        impl Default for $plugin {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $crate::BuiltinPlugin for $plugin {
+            fn info(&self) -> &$crate::PluginInfo {
+                &self.info
             }
         }
 

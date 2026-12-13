@@ -106,10 +106,9 @@ pub struct ForemanPlugin {
 
 impl ForemanPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin(PLUGIN_NAME);
-        info.replaceable = super::builtin_extension_def(PLUGIN_NAME)
-            .is_some_and(|definition| definition.replaceable);
-        Self { info }
+        Self {
+            info: super::builtin_plugin_info(PLUGIN_NAME),
+        }
     }
 }
 

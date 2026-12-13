@@ -328,7 +328,7 @@ pub mod api {
     }
 }
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value as JsonValue;
 
@@ -337,6 +337,7 @@ use crate::plugins::plugin::{
     AgentPlugin, EventInterest, PluginEvent, PluginEventOutcome, PluginFuture,
 };
 use crate::plugins::source::PluginInfo;
+use pir_plugin_api::BuiltinPlugin as _;
 
 /// The `tool-repair` builtin plugin: identity plus the lazily loaded config.
 ///
@@ -346,6 +347,7 @@ use crate::plugins::source::PluginInfo;
 /// `before_provider_request` schema sanitizer on the unified plugin event
 /// dispatch.
 pub struct ToolRepairPlugin {
+    /// The engine's identity shape (the protocol shell carries its own copy).
     info: PluginInfo,
     /// Lazily loaded package config (env + `extensions/pi-tool-repair.json`);
     /// `None` until the first access so construction is side-effect free.
@@ -355,12 +357,11 @@ pub struct ToolRepairPlugin {
     /// path; `Some(dir)` is an embedder's or a test's own directory, so no
     /// process-level state is consulted.
     agent_dir: Option<std::path::PathBuf>,
-    /// The model id the host last pushed (`on_session_context`), the model
-    /// gate for the `before_provider_request` handler. `None` before the first
-    /// push (and for hosts that push a non-model snapshot): the gate then
-    /// never matches, which is the safe direction — an unpushed session
-    /// behaves exactly like the JS package's `ctx.model` being undefined.
-    model_id: RwLock<Option<String>>,
+    /// The protocol-facing shell owns the session model gate
+    /// (`on_session_context` / `is_active_for_model` / the Phase 0 pass); this
+    /// engine wrapper only adds the config lifecycle and the engine snapshot
+    /// projection, so the gate exists once.
+    inner: pir_builtin_tool_repair::ToolRepairPlugin,
 }
 
 impl ToolRepairPlugin {
@@ -372,21 +373,14 @@ impl ToolRepairPlugin {
     /// `extensions/pi-tool-repair.json` is read from `agent_dir` instead of
     /// the process environment's agent dir.
     pub fn with_agent_dir(agent_dir: Option<std::path::PathBuf>) -> Self {
-        // The name is the crate's (its identity and this host's must match).
-        let mut info = PluginInfo::builtin(pir_builtin_tool_repair::TOOL_REPAIR_PLUGIN_NAME);
-        // Mirrors the builtin table's `replaceable` flag. Inert for name-based
-        // omission (this plugin claims no tool/command/flag names); the
-        // native-vs-JS `tool-repair` precedence is decided on the effective
-        // extension plan in `plugins::loader`
-        // (`loader::tool_repair_precedence`), not here.
-        info.replaceable =
-            super::builtin_extension_def(pir_builtin_tool_repair::TOOL_REPAIR_PLUGIN_NAME)
-                .is_some_and(|def| def.replaceable);
+        // The engine identity (name + builtin-table replaceable flag) comes
+        // from one helper; the crate shell owns the protocol identity and the
+        // model gate.
         Self {
-            info,
+            info: crate::plugins::builtin::builtin_plugin_info(pir_builtin_tool_repair::TOOL_REPAIR_PLUGIN_NAME),
             config: OnceLock::new(),
             agent_dir,
-            model_id: RwLock::new(None),
+            inner: pir_builtin_tool_repair::ToolRepairPlugin::new(),
         }
     }
 
@@ -428,13 +422,9 @@ impl ToolRepairPlugin {
     /// safe direction — it can keep the value-body path needlessly, but it can
     /// never skip a live handler.
     pub fn is_active_for_model(&self, model: Option<&str>) -> bool {
-        // One rule, owned by the crate (its own plugin uses the same function).
-        let cached = self
-            .model_id
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        pir_builtin_tool_repair::phase0_active_for(model, cached.as_deref())
+        // One rule, owned by the crate's plugin (its own `on_session_context`
+        // caches the model this predicate reads).
+        self.inner.is_active_for_model(model)
     }
 }
 
@@ -473,14 +463,16 @@ impl AgentPlugin for ToolRepairPlugin {
     /// A malformed/absent value clears the gate (safe: no repair without a
     /// known model, mirroring the TS `if (!model) return`).
     fn on_session_context(&self, snapshot: &SessionContextSnapshot) {
-        // The model-id resolution (serialized model object vs configured
-        // model-id string) is the crate's helper: the protocol snapshot and
-        // this engine snapshot carry the same `model` shape.
-        *self
-            .model_id
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            pir_builtin_tool_repair::model_id_from_snapshot_value(&snapshot.model);
+        // Project the engine snapshot onto the protocol's four fields; the
+        // crate resolves the model id (serialized model object vs configured
+        // model-id string) and caches it for the Phase 0 gate.
+        self.inner
+            .on_session_context(&pir_plugin_api::SessionContextSnapshot {
+                model: snapshot.model.clone(),
+                session_id: snapshot.session_id.clone(),
+                cwd: snapshot.cwd.clone(),
+                project_trusted: snapshot.project_trusted,
+            });
     }
 
     fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
@@ -488,18 +480,13 @@ impl AgentPlugin for ToolRepairPlugin {
             if event.name.as_ref() != pir_builtin_tool_repair::BEFORE_PROVIDER_REQUEST_EVENT {
                 return PluginEventOutcome::None;
             }
-            let model = self
-                .model_id
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
             let Some(payload) = event.payload.get_mut("payload") else {
                 return PluginEventOutcome::None;
             };
             // Gate + sanitize in one pure pass: a non-gated model (or a payload
             // with no tools/response_format) returns `false` and the handler
             // has no opinion, so the host keeps its original request body.
-            if !repair::sanitize_request_payload(payload, model.as_deref()) {
+            if !self.inner.sanitize_before_provider_request(payload) {
                 return PluginEventOutcome::None;
             }
             // Mirror the TS handler's `return payload`: the session host reads

@@ -75,9 +75,8 @@ pub mod subagent;
 pub mod tool_repair;
 
 pub use builtin::{
-    active_builtin_catalog, builtin_catalog, builtin_extension_def, builtin_names,
-    install_builtin_catalog, installed_builtin_catalog, instantiate_builtin, BuiltinCatalog,
-    BuiltinExtensionDef, BuiltinResolver, BUILTIN_EXTENSION_FACTORIES,
+    builtin_catalog, builtin_extension_def, builtin_names, instantiate_builtin, BuiltinCatalog,
+    BuiltinExtensionDef, BUILTIN_EXTENSION_FACTORIES,
 };
 pub use builtin_bridge::{adapt_builtin, BuiltinPluginAdapter};
 #[cfg(feature = "extensions")]

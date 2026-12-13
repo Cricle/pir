@@ -91,6 +91,10 @@ fn source_roots() -> Vec<(PathBuf, &'static str)> {
             "crates/pir-ai-types/src/",
         ),
         (
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-session/src"),
+            "crates/pir-session/src/",
+        ),
+        (
             Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/pir-durable/src"),
             "crates/pir-durable/src/",
         ),
@@ -238,7 +242,7 @@ fn src_tree_contains_only_expected_file_kinds() {
             let is_catalog_json = path.extension().is_some_and(|ext| ext == "json")
                 && (relative.starts_with("crates/pir-core/src/ai/providers/catalog/"));
             let is_shim_txt = path.extension().is_some_and(|ext| ext == "txt")
-                && relative.starts_with("crates/pir-core/src/extensions/api/js/");
+                && relative.starts_with("crates/pir-js-runtime/assets/js/");
             let is_phone_asset =
                 relative.starts_with("crates/pir-core/src/plugins/builtin/phone/assets/");
             if !(is_rs || is_catalog_json || is_shim_txt || is_phone_asset) {

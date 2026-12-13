@@ -103,6 +103,11 @@ pub enum PluginEventOutcome {
     /// timeout or the JS actor's deadline). Error text must never be used to
     /// infer it (A-06).
     Error { error: String, timed_out: bool },
+    /// The handler consumed the event (stop dispatch) without producing a
+    /// result. Used by protocol plugins for event families whose wire shape
+    /// has no "handled" return value; `input` / `terminal_input` use their
+    /// dedicated variants instead.
+    Handled,
     /// `tool_call`: block the call and/or flag batch termination (upstream
     /// `ToolCallEventResult`).
     ToolCall {
@@ -191,7 +196,7 @@ impl PluginEventOutcome {
     /// variant is a real return value (possibly empty, e.g. `{cancel: false}`).
     pub fn carries_payload_result(&self) -> bool {
         match self {
-            Self::None | Self::Error { .. } => false,
+            Self::None | Self::Error { .. } | Self::Handled => false,
             Self::Generic(value) => !value.is_null(),
             Self::Js { result, .. } => result.carries_payload_result(),
             Self::ToolCall { .. }

@@ -481,6 +481,87 @@ pub enum SdkEvent {
 }
 
 impl SdkEvent {
+    /// A stable, snake_case name for this event — the wire name the upstream
+    /// event payloads use (`turn_start`, `message_update`, `tool_execution_end`,
+    /// `agent_settled`, …).
+    ///
+    /// Useful for logging, metrics, and the common "handle a few kinds, ignore
+    /// the rest" consumer that does not want a 34-arm `match`:
+    ///
+    /// ```
+    /// use pir_core::sdk::SdkEvent;
+    ///
+    /// fn describe(event: &SdkEvent) -> String {
+    ///     match event.kind() {
+    ///         "message_update" => format!("delta: {}", event.text_delta().unwrap_or_default()),
+    ///         other => other.to_owned(),
+    ///     }
+    /// }
+    /// ```
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SdkEvent::TurnStart { .. } => "turn_start",
+            SdkEvent::TurnEnd { .. } => "turn_end",
+            SdkEvent::MessageStart => "message_start",
+            SdkEvent::MessageUpdate { .. } => "message_update",
+            SdkEvent::MessageEnd { .. } => "message_end",
+            SdkEvent::TranscriptMessageStart { .. } => "transcript_message_start",
+            SdkEvent::TranscriptMessageEnd { .. } => "transcript_message_end",
+            SdkEvent::ToolCallStart { .. } => "tool_call_start",
+            SdkEvent::ToolCallDelta { .. } => "tool_call_delta",
+            SdkEvent::ToolCallEnd { .. } => "tool_call_end",
+            SdkEvent::MessageDone { .. } => "message_done",
+            SdkEvent::MessageError { .. } => "message_error",
+            SdkEvent::ToolExecutionStart { .. } => "tool_execution_start",
+            SdkEvent::ToolExecutionUpdate { .. } => "tool_execution_update",
+            SdkEvent::ToolExecutionEnd { .. } => "tool_execution_end",
+            SdkEvent::Compaction => "compaction",
+            SdkEvent::QueueUpdate { .. } => "queue_update",
+            SdkEvent::CompactionStart { .. } => "compaction_start",
+            SdkEvent::CompactionEnd { .. } => "compaction_end",
+            SdkEvent::EntryAppended { .. } => "entry_appended",
+            SdkEvent::SessionInfoChanged { .. } => "session_info_changed",
+            SdkEvent::ThinkingLevelChanged { .. } => "thinking_level_changed",
+            SdkEvent::HistoryTrimmed { .. } => "history_trimmed",
+            SdkEvent::BashExecutionUpdate { .. } => "bash_execution_update",
+            SdkEvent::AutoRetryStart { .. } => "auto_retry_start",
+            SdkEvent::AutoRetryEnd { .. } => "auto_retry_end",
+            SdkEvent::SummarizationRetryScheduled { .. } => "summarization_retry_scheduled",
+            SdkEvent::SummarizationRetryAttemptStart { .. } => "summarization_retry_attempt_start",
+            SdkEvent::SummarizationRetryFinished => "summarization_retry_finished",
+            SdkEvent::BackgroundToolEnd { .. } => "background_tool_end",
+            SdkEvent::PromptRejected { .. } => "prompt_rejected",
+            SdkEvent::AgentEnd { .. } => "agent_end",
+            SdkEvent::AgentOutcome(_) => "agent_outcome",
+            SdkEvent::AgentSettled { .. } => "agent_settled",
+        }
+    }
+
+    /// The text of a streaming delta ([`SdkEvent::MessageUpdate`]), or `None`
+    /// for every other event.
+    ///
+    /// Assistant text and thinking both arrive as `MessageUpdate`; use
+    /// [`SdkEvent::is_thinking`] to tell them apart.
+    pub fn text_delta(&self) -> Option<&str> {
+        match self {
+            SdkEvent::MessageUpdate { delta, .. } => Some(delta),
+            _ => None,
+        }
+    }
+
+    /// Whether this event is a THINKING delta (a `MessageUpdate` produced by
+    /// the model's reasoning channel) rather than assistant text.
+    pub fn is_thinking(&self) -> bool {
+        matches!(self, SdkEvent::MessageUpdate { thinking: true, .. })
+    }
+
+    /// Whether this event ends the stream: [`SdkEvent::AgentSettled`] is the
+    /// documented terminal event, and [`SdkEvent::PromptRejected`] is followed
+    /// by it.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, SdkEvent::AgentSettled { .. })
+    }
+
     /// Project one session-level [`SessionEvent`] into its SDK event.
     ///
     /// [`crate::sdk::Agent`] subscribes to the session event stream and pushes
@@ -778,7 +859,7 @@ impl SdkEvent {
 /// [`crate::agent_session::AgentSession::prompt`] returns (upstream
 /// `agent_settled`, not `agent_end`).
 ///
-/// `capture_outcome` gates the [`LoopOutcome`] capture on `AgentEnd`: the
+/// `capture_outcome` gates the [`AgentOutcome`] capture on `AgentEnd`: the
 /// plain streaming path passes `false`, so the terminal message and the run's
 /// tool-result messages are never cloned for an outcome nobody reads. Only
 /// [`crate::sdk::Agent::prompt`] and
@@ -792,7 +873,7 @@ pub(crate) fn from_loop_event(
     event: AgentEvent,
     capture_outcome: bool,
     project_agent_end: bool,
-) -> (Option<SdkEvent>, Option<LoopOutcome>) {
+) -> (Option<SdkEvent>, Option<AgentOutcome>) {
     match event {
         AgentEvent::AgentStart { .. } => (None, None),
         AgentEvent::StreamEvent { turn, event } => (stream_delta_event(turn, event), None),
@@ -983,33 +1064,15 @@ fn stream_delta_event(turn: usize, event: AssistantMessageEvent) -> Option<SdkEv
     }
 }
 
-/// The terminal state of one prompt run, captured from the loop's
-/// `AgentEnd` event (the only place tool results, the run's own message slice,
-/// and the aborted flag are available to observers).
-pub(crate) struct LoopOutcome {
-    pub terminal: crate::ai::types::AssistantMessage,
-    pub tool_results: Vec<crate::ai::types::ToolResultMessage>,
-    /// Every message the run appended, in append order (upstream
-    /// `agent_end.messages`).
-    pub messages: Vec<crate::ai::types::Message>,
-    pub turns: usize,
-    pub aborted: bool,
-}
-
 /// Capture the SDK outcome from one finished loop run.
 ///
 /// The agent-loop result is `Arc`-shared with the run, so the owned fields
 /// the SDK outcome keeps are cloned here. Shared by the full event projection
 /// and the non-streaming fast path, which needs the outcome but no
-/// [`SdkEvent`].
-pub(crate) fn loop_outcome(result: &crate::agent::agent_loop::LoopResult) -> LoopOutcome {
-    LoopOutcome {
-        terminal: result.terminal.clone(),
-        tool_results: result.tool_results.clone(),
-        messages: result.new_messages.clone(),
-        turns: result.turns,
-        aborted: result.aborted,
-    }
+/// [`SdkEvent`]. This is the ONLY conversion: [`AgentOutcome`] is the SDK's
+/// single terminal-state type (no intermediate per-run struct).
+pub(crate) fn loop_outcome(result: &crate::agent::agent_loop::LoopResult) -> AgentOutcome {
+    AgentOutcome::from_loop_result(result)
 }
 
 /// Fingerprints of `ToolExecutionUpdate` events the authoritative loop

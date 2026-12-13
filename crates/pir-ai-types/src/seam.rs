@@ -18,8 +18,36 @@ use http::header::HeaderMap;
 use http::Method;
 
 use crate::error::{AiError, AiResult};
+use crate::messages::Context;
 use crate::stream::ProviderStreamHooks;
 use crate::BoxFuture;
+
+/// The agent loop's compaction hook.
+///
+/// SHARED context (pir extension, the memory lane's completion of the loop's
+/// copy-on-write shape): the hook is handed the loop's own `Arc<Context>` and
+/// returns it untouched when the threshold is not met — no deep clone of the
+/// transcript per turn, and the loop's "did it compact?" check is an
+/// [`Arc::ptr_eq`] instead of a whole-context structural comparison. A hook
+/// that compacts returns a NEW `Arc` (the rebuilt context).
+///
+/// The type lives in this crate because the loop and the compaction
+/// implementation now sit on opposite sides of a crate boundary: the loop
+/// names the hook, and the compaction crate produces one. Neither has to know
+/// the other. `pir-core`'s `agent::agent_loop::CompactionFn` and the
+/// compaction module's `CompleteFn` both name this alias.
+pub type CompactionFn =
+    Box<dyn Fn(Arc<Context>) -> BoxFuture<'static, Arc<Context>> + Send + Sync>;
+
+/// The summarizer's non-streaming completion callback (the `CompleteFn` a
+/// compaction run is injected with).
+///
+/// The mechanism is the caller's: the engine drains a provider stream, tests
+/// inject fakes. Returning `Err` fails the compaction. Declared here with the
+/// other seams because it is a pure signature over this crate's types — the
+/// compaction algorithms are behind a feature, this alias is not.
+pub type CompleteFn =
+    Box<dyn Fn(Context) -> BoxFuture<'static, Result<crate::AssistantMessage, String>> + Send + Sync>;
 
 /// Awaitable sink for streamed response body chunks.
 ///

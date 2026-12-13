@@ -27,10 +27,11 @@
 //! the resume come back because the declaration that loaded them is in the
 //! transcript.
 //!
-//! The read-modify-write of the override cell runs under ONE write guard
-//! (same-batch `tool_search` calls serialize instead of losing each other's
-//! matches); the additive-union computation living in the tool (not the
-//! override store) is the remaining deviation from upstream
+//! The read-modify-write of the override cell uses a SHORT write guard: the
+//! search itself (registry walk, document build and BM25 ranking) runs without
+//! the lock, and the write-back re-reads the cell so a concurrent search's
+//! matches are never overwritten. The additive-union computation living in the
+//! tool (not the override store) is the remaining deviation from upstream
 //! `searchAndLoad`/`Bm25Ranker` beyond the language port itself.
 //!
 //! ## The two active-set stores (and the merge rule)
@@ -164,20 +165,15 @@ impl ToolSearchTool {
     /// when no session service is bound behind this tool (a host that drives
     /// `agent_loop` without an `AgentSession`); the caller then falls back to
     /// the exposure defaults.
-    fn resolved_active(&self) -> Option<Vec<String>> {
+    fn resolved_active(&self) -> Arc<[Arc<str>]> {
         let context = self
             .context
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
-        let session = context.session()?;
-        Some(
-            session
-                .active_tools()
-                .iter()
-                .map(|name| name.to_string())
-                .collect(),
-        )
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(session) = context.as_ref().and_then(|context| context.session()) else {
+            return Arc::from(Vec::new());
+        };
+        session.active_tools()
     }
 
     /// Tool names the session's default-tools selection explicitly excluded
@@ -188,21 +184,17 @@ impl ToolSearchTool {
     /// all). `tool_search` would otherwise load such a name back into the
     /// active set through its additive union, un-deleting a tool the user
     /// removed. Empty without a bound session (nothing to honor).
-    fn default_exclusions(&self) -> Vec<String> {
+    fn default_exclusions(&self) -> Arc<[Arc<str>]> {
         let context = self
             .context
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(session) = context.as_ref().and_then(|context| context.session()) else {
-            return Vec::new();
+            return Arc::from(Vec::new());
         };
-        session
-            .default_tool_exclusions()
-            .iter()
-            .map(|name| name.to_string())
-            .collect()
+        session.default_tool_exclusions()
     }
+
 }
 
 impl AgentTool for ToolSearchTool {
@@ -257,17 +249,10 @@ impl AgentTool for ToolSearchTool {
             .to_owned();
         let raw_limit = args.get("limit").cloned();
         let env = ctx.session_env.clone();
-        // The session's resolved active set (upstream `getActiveTools()`),
-        // read HERE: the boxed future is `'static`, so it cannot borrow
-        // `self`, and the answer is a snapshot either way (the write-back
-        // below takes the cell under its own guard).
-        let resolved_active = self.resolved_active();
-        // A default-tools selection's `--exclude-tools` / `-name` entries
-        // outrank activation, so an excluded tool must not even be a
-        // candidate: a match would be unioned back into the active set and
-        // un-delete a tool the user removed. Read here for the same `'static`
-        // reason as the active set above.
+        // The session projections are `Arc<[Arc<str>]>` snapshots (or empty
+        // Arcs when no session is bound), so collecting them here is cheap.
         let exclusions = self.default_exclusions();
+        let resolved_active = self.resolved_active();
         Box::pin(async move {
             let Some(env) = env else {
                 return tool_error("tool_search requires a session environment");
@@ -292,25 +277,25 @@ impl AgentTool for ToolSearchTool {
             let Some(live_tools) = &env.live_tools else {
                 return tool_error("tool_search found no live tool registry");
             };
-            // ONE critical section for the read-modify-write: the override
-            // cell's write guard is taken BEFORE the active set is read and
-            // held through the union write-back below, so two `tool_search`
-            // calls in the same batch (parallel tool execution) cannot read
-            // the same active set and then overwrite each other's matches.
-            let mut override_guard = env.active_override.as_ref().map(|cell| {
-                cell.write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            // The cell value, if this session carries one: tool_search's own
-            // store and the loadout chain's first-precedence source.
-            let cell_names: Option<Vec<String>> =
-                override_guard.as_deref().and_then(|names| names.clone());
+            // Snapshot the active-override cell under a SHORT read guard. The
+            // registry walk, document build and BM25 ranking below run with no
+            // lock held; the write-back re-reads the cell and unions into its
+            // latest value, so parallel searches cannot lose each other's
+            // matches.
+            let initial_cell: Option<Vec<String>> = env
+                .active_override
+                .as_ref()
+                .and_then(|cell| {
+                    cell.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                });
             // Names present in the run's merged registry. When a JS
             // `setActiveTools` override is in effect, `merge_plugin_tools`
             // pruned the registry to exactly that override's names, so every
             // live name IS the JS active set.
-            let live_names: std::collections::BTreeSet<String> =
-                live_tools.names().into_iter().map(str::to_owned).collect();
+            let live_names: std::collections::BTreeSet<&str> =
+                live_tools.names().into_iter().collect();
             // Prune signature of the JS override: a session core tool that
             // left the run registry. Core tools always join the merged
             // registry (the host selection is only the active override and
@@ -325,10 +310,10 @@ impl AgentTool for ToolSearchTool {
             // The baseline active set: the store the loadout currently
             // resolves (see the module doc's merge rule).
             let (baseline, reconcile_to_js): (std::collections::BTreeSet<String>, bool) =
-                match (&cell_names, js_override_pruned) {
+                match (&initial_cell, js_override_pruned) {
                     (Some(cell), false) => (
                         cell.iter()
-                            .filter(|name| live_names.contains(*name))
+                            .filter(|name| live_names.contains(name.as_str()))
                             .cloned()
                             .collect(),
                         false,
@@ -336,11 +321,17 @@ impl AgentTool for ToolSearchTool {
                     // The JS override owns the run but the stale cell still
                     // shadows it: mirror the JS set into the cell (the JS
                     // activation must not keep being masked).
-                    (Some(_), true) => (live_names.clone(), true),
+                    (Some(_), true) => (
+                        live_names.iter().map(|name| (*name).to_owned()).collect(),
+                        true,
+                    ),
                     // The JS override owns the run and the cell is absent:
                     // leave the cell alone (writing it would shadow the JS
                     // store's future updates).
-                    (None, true) => (live_names.clone(), false),
+                    (None, true) => (
+                        live_names.iter().map(|name| (*name).to_owned()).collect(),
+                        false,
+                    ),
                     (None, false) => {
                         // No cell, no JS prune: the baseline is the session's
                         // RESOLVED active set (upstream `getActiveTools()`:
@@ -351,19 +342,20 @@ impl AgentTool for ToolSearchTool {
                         // The session service answers with the names it
                         // resolves against ITS merged registry, so intersect
                         // with the run's live registry like the cell branch.
-                        let baseline = match resolved_active {
-                            Some(names) => names
-                                .into_iter()
-                                .filter(|name| live_names.contains(name))
-                                .collect(),
-                            None => live_tools.active_names(None).into_iter().collect(),
-                        };
+                        let baseline = resolved_active
+                            .iter()
+                            .filter(|name| live_names.contains(name.as_ref()))
+                            .map(|name| name.to_string())
+                            .collect();
                         (baseline, false)
                     }
                 };
             if reconcile_to_js {
-                if let Some(guard) = override_guard.as_mut() {
-                    **guard = Some(baseline.iter().cloned().collect());
+                if let Some(cell) = env.active_override.as_ref() {
+                    let mut guard = cell
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some(baseline.iter().cloned().collect());
                 }
             }
             // Candidates: searchable exposure (codemode | deferred), not
@@ -421,14 +413,22 @@ impl AgentTool for ToolSearchTool {
                 return loaded_result(&[]);
             }
             // Additive union into the active set (upstream
-            // `setActiveTools([...active, ...matches])`), still under the same
-            // guard: the write-back cannot interleave with another call's
-            // read. The baseline already carries every source the loadout
-            // consulted, so the union loses neither the cell's earlier loads
-            // nor the JS store's names.
-            if let Some(mut guard) = override_guard {
-                let mut names = baseline.iter().cloned().collect::<Vec<_>>();
-                names.extend(matches.iter().map(|(name, _)| name.clone()));
+            // `setActiveTools([...active, ...matches])`). Take the write guard
+            // only here and union into its CURRENT value, not the earlier
+            // snapshot: a parallel search's matches are preserved.
+            if let Some(cell) = env.active_override.as_ref() {
+                let mut guard = cell
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut names = guard
+                    .as_deref()
+                    .map(|current| current.to_vec())
+                    .unwrap_or_else(|| baseline.iter().cloned().collect());
+                for (name, _) in &matches {
+                    if !names.iter().any(|current| current == name) {
+                        names.push(name.clone());
+                    }
+                }
                 *guard = Some(names);
             }
             loaded_result(&matches)
@@ -506,11 +506,9 @@ impl Default for ToolSearchPlugin {
 
 impl ToolSearchPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin("tool-search");
         // Replaceable: a user extension registering a `tool_search` tool
         // omits this builtin (upstream `replaceable` factory flag).
-        info.replaceable =
-            super::builtin_extension_def("tool-search").is_some_and(|def| def.replaceable);
+        let info = super::builtin_plugin_info(pir_builtin_tool_search::PLUGIN_NAME);
         Self {
             info,
             context: Arc::new(std::sync::RwLock::new(None)),

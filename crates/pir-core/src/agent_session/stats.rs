@@ -142,7 +142,7 @@ impl AgentSession {
                     // leaf; otherwise build one (cold path).
                     None => match prebuilt_projection {
                         Some(projection) => {
-                            let refs = compaction::ProjectionEntryMeta::cut_refs(
+                            let refs = compaction::projection_cut_refs(
                                 &metas,
                                 &projection.messages,
                             );
@@ -219,7 +219,7 @@ fn projected_context_reestimate<P: compaction::PathEntry>(
     // estimator then drops the stale usage itself (upstream's branch-position
     // invalidation).
     let messages = session.build_session_messages();
-    let refs = compaction::ProjectionEntryMeta::cut_refs(metas, &messages);
+    let refs = compaction::projection_cut_refs(metas, &messages);
     Some(compaction::estimate_projected_context_tokens_with_tail(&refs, &[], path).tokens)
 }
 

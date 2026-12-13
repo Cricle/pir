@@ -164,7 +164,10 @@ async fn jsonl_client_round_trips_commands_events_and_close() {
     });
     let mut events = client.events();
     let disposition = client.steer("queued text").await.expect("steer");
-    assert_eq!(disposition, "handled");
+    // `"queued"` unconditionally: upstream's `_queueUserInput` returns it on
+    // every path that reaches the steer queue, and PIR-BIN-136 aligned pir
+    // with that (an idle session used to answer `"handled"`).
+    assert_eq!(disposition, "queued");
     let event = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let value = events.recv().await.expect("event");
@@ -202,7 +205,8 @@ async fn jsonl_client_round_trips_commands_events_and_close() {
     );
     let steered = client.steer("second queued text");
     let (matched, disposition) = tokio::join!(waited, steered);
-    assert_eq!(disposition.expect("steer 2"), "handled");
+    // `"queued"` unconditionally (see the first steer above).
+    assert_eq!(disposition.expect("steer 2"), "queued");
     let matched = matched.expect("wait_for_event");
     assert_eq!(matched["type"], json!("queue_update"));
 

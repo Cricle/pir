@@ -47,6 +47,11 @@ pub(super) fn run_actor(
         },
     );
 
+    // Register the host seams before the first runtime exists: the runtime asks
+    // this front end for the system prompt, the `models.json` error, the global
+    // limit settings and the agent-side `__pir_host` entries. Idempotent, so
+    // every actor thread and test may call it.
+    crate::extensions::host_seams::register();
     let runtime = match rt.block_on(ExtensionRuntime::new_with_state(
         config.clone(),
         state.clone(),

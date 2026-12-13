@@ -29,7 +29,7 @@ const WIDGET_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 /// result; the activity board only needs a readable preview, and 64 runs must
 /// not pin 64 full model outputs in memory.
 const MAX_TASK_CHARS: usize = 512;
-const MAX_OUTPUT_CHARS: usize = 8 * 1024;
+const MAX_OUTPUT_CHARS: usize = pir_builtin_subagent::RETAINED_TRANSCRIPT_TEXT_CHARS;
 const MAX_ERROR_CHARS: usize = 4 * 1024;
 const MAX_LAST_CHARS: usize = 240;
 /// Widget key (the TUI factory registry slot).
@@ -483,10 +483,15 @@ impl SubagentActivity {
         };
         run.usage = result.usage;
         run.model = result.model.clone();
-        // The full-view switch reads the child conversation, so keep the
-        // bounded projection here. `bounded_messages` applies the same
-        // 50 KB / per-result budget the parent tool result already carries.
-        run.messages = Arc::from(result.bounded_messages());
+        // Live updates keep a bounded preview of the latest assistant turn.
+        // Building the full 50 KB transcript here would re-serialize the whole
+        // child conversation on every turn; `finish()` builds it once.
+        let live = !result.pending;
+        run.messages = Arc::from(if live {
+            result.bounded_messages()
+        } else {
+            result.bounded_messages_live()
+        });
         let output = cap_text(
             super::get_final_output(&result.messages).unwrap_or_default(),
             MAX_OUTPUT_CHARS,
@@ -565,7 +570,7 @@ impl SubagentActivity {
                 "Subagent {agent} {} in {} · {turns} turns · {} tokens",
                 state.label(),
                 format_duration(elapsed),
-                format_tokens(tokens)
+                crate::text::format_tokens(tokens)
             ),
         );
     }
@@ -727,16 +732,6 @@ fn format_duration(duration: Duration) -> String {
         format!("{seconds:.0}s")
     } else {
         format!("{}m{:02}s", (seconds as u64) / 60, (seconds as u64) % 60)
-    }
-}
-
-fn format_tokens(tokens: u64) -> String {
-    if tokens < 1_000 {
-        tokens.to_string()
-    } else if tokens < 1_000_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        format!("{:.2}M", tokens as f64 / 1_000_000.0)
     }
 }
 
@@ -936,7 +931,7 @@ impl OverlayComponent for SubagentOverlay {
                 step,
                 snapshot.state.label(),
                 format_duration(snapshot.elapsed),
-                format_tokens(snapshot.tokens)
+                crate::text::format_tokens(snapshot.tokens)
             );
             lines.push(clip(&row, width));
         }
@@ -959,7 +954,7 @@ impl OverlayComponent for SubagentOverlay {
                     &format!(
                         "usage: {} turns · {} tokens{last}",
                         snapshot.turns,
-                        format_tokens(snapshot.tokens)
+                        crate::text::format_tokens(snapshot.tokens)
                     ),
                     width,
                 ));

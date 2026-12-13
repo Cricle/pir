@@ -14,7 +14,7 @@
 #[cfg(feature = "cli")]
 use clap::{Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(any(feature = "cli", feature = "mcp"))]
+#[cfg(feature = "cli")]
 use std::path::Path;
 
 /// Output/run mode (upstream `Mode = "text" | "json" | "rpc"`).

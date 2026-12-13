@@ -401,19 +401,11 @@ pub struct McpServerListing {
 /// The tool namespace of a server (upstream `mcpNamespace`): `mcp__<server>`
 /// with `-` replaced by `_`.
 ///
-/// The rule is the engine-free crate's whenever the `mcp` builtin is compiled
-/// in (its registry produces the same names). A build without `mcp` still
-/// renders this section's data shape, so the literal fallback keeps that path
-/// dependency-free; the two spellings are pinned equal by test.
+/// The rule is the engine-free crate's (its registry produces the same
+/// names); the crate is always compiled so this section renders the same
+/// spelling in every build.
 fn mcp_namespace(server: &str) -> String {
-    #[cfg(feature = "mcp")]
-    {
-        pir_builtin_mcp::mcp_namespace(server)
-    }
-    #[cfg(not(feature = "mcp"))]
-    {
-        format!("mcp__{}", server.replace('-', "_"))
-    }
+    pir_builtin_mcp::mcp_namespace(server)
 }
 
 /// One line, length-bounded reason text for the section.

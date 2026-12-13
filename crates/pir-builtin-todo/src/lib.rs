@@ -45,29 +45,8 @@ pub use store::{TodoStats, TodoStatsSnapshot, TodoStore};
 pub use transition::is_transition_valid;
 pub use types::{Task, TaskAction, TaskStatus, TodoOp, TodoState};
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
-/// Minimal protocol-facing shell for the todo builtin.
-pub struct TodoPlugin {
-    info: PluginInfo,
-}
-
-impl TodoPlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin(TOOL_NAME),
-        }
-    }
-}
-
-impl BuiltinPlugin for TodoPlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = TodoPlugin,
-    name = "todo",
+    name = pir_plugin_api::builtin_names::TODO,
     factory = new_todo_plugin,
 }

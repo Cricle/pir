@@ -344,7 +344,7 @@ impl AgentSession {
                 .map(compaction::CutEntryRef::from_message)
                 .collect()
         } else {
-            compaction::ProjectionEntryMeta::cut_refs(&metas, &context.messages)
+            compaction::projection_cut_refs(&metas, &context.messages)
         };
         let model = self.current_model();
         let config = self.compaction_config().unwrap_or_default();
@@ -850,7 +850,7 @@ impl AgentSession {
                         .map(compaction::CutEntryRef::from_message)
                         .collect()
                 } else {
-                    compaction::ProjectionEntryMeta::cut_refs(metas, &context.messages)
+                    compaction::projection_cut_refs(metas, &context.messages)
                 };
                 // Trigger (upstream `_checkCompaction`): projected tokens when
                 // a projection/branch is available — this skips usage that

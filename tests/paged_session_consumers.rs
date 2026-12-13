@@ -1141,13 +1141,20 @@ async fn rpc_whole_session_reads_answer_with_the_full_history() {
             }
             "get_tree" => unreachable!("handled on the raw line above"),
             "get_fork_messages" => {
+                // PIR-BIN-139: fork points are the session's ENTRIES, not the
+                // post-compaction context projection. Upstream
+                // `getUserMessagesForForking` walks
+                // `sessionManager.getEntries()`, so a turn the summary replaced
+                // stays forkable; the projection would start at the cut point
+                // and silently drop every pre-compaction user turn.
                 let expected = full
-                    .build_context_entries_with_ids()
-                    .expect("projection with ids")
-                    .into_iter()
-                    .filter_map(|(entry_id, message)| {
-                        let entry_id = entry_id?;
-                        let Message::User(user) = message else {
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| {
+                        let pir::session_manager::FileEntry::Message(message) = entry else {
+                            return None;
+                        };
+                        let Message::User(user) = Message::from(message.message.clone()) else {
                             return None;
                         };
                         let text = user
@@ -1158,8 +1165,10 @@ async fn rpc_whole_session_reads_answer_with_the_full_history() {
                                 _ => None,
                             })
                             .collect::<Vec<_>>()
-                            .join("\n");
-                        Some(serde_json::json!({ "entryId": entry_id, "text": text }))
+                            .join("
+");
+                        (!text.is_empty())
+                            .then(|| serde_json::json!({ "entryId": message.id, "text": text }))
                     })
                     .collect::<Vec<serde_json::Value>>();
                 assert_eq!(

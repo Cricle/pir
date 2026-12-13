@@ -266,6 +266,11 @@ pub struct AgentBuilder {
     /// `(provider, model-id-or-pattern)` resolved against the environment.
     model_pattern: Option<(Option<String>, String)>,
     registry: Option<(Arc<crate::ai::provider::ProviderRegistry>, Model)>,
+    /// Deferred failure from [`AgentBuilder::provider`] /
+    /// [`AgentBuilder::provider_model`]: the provider declared no model (or no
+    /// model with the requested id). Reported by [`AgentBuilder::build`] so
+    /// the caller never silently gets an agent on a different model.
+    provider_error: Option<SdkError>,
     /// Tool-selection request (`tools()` allowlist entries); resolved into a
     /// [`crate::coding_agent::ToolSelection`] at build time.
     tool_allowlist: Vec<String>,
@@ -357,6 +362,7 @@ impl AgentBuilder {
             endpoint: None,
             model_pattern: None,
             registry: None,
+            provider_error: None,
             tool_allowlist: Vec::new(),
             tool_allowlist_requested: false,
             tool_denylist: Vec::new(),
@@ -568,6 +574,113 @@ impl AgentBuilder {
         let mut registry = crate::ai::provider::ProviderRegistry::default();
         registry.set_provider(Arc::new(provider));
         self.with_registry(Arc::new(registry), model)
+    }
+
+    /// The one-call form of [`AgentBuilder::with_registry`] for a caller that
+    /// already has a [`Provider`](crate::ai::provider::Provider): the SDK
+    /// builds the private registry around it.
+    ///
+    /// The model is the provider's FIRST declared model
+    /// ([`Provider::get_models`](crate::ai::provider::Provider::get_models)).
+    /// A provider that advertises several models should use
+    /// [`AgentBuilder::provider_model`] instead. A provider declaring no model
+    /// fails [`AgentBuilder::build`] with [`SdkError::NoModel`] naming it.
+    ///
+    /// Like `with_registry`, this skips `models.json`, the catalog, and auth
+    /// resolution entirely — the provider is called directly, so a custom
+    /// backend needs no `provider-*` cargo feature.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # async fn example(provider: Arc<dyn pir_core::ai::provider::Provider>)
+    /// #     -> Result<(), pir_core::sdk::SdkError> {
+    /// use pir_core::sdk::AgentBuilder;
+    ///
+    /// let agent = AgentBuilder::new()
+    ///     .provider(provider)
+    ///     .hermetic()
+    ///     .build()
+    ///     .await?;
+    /// # let _ = agent;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn provider(self, provider: Arc<dyn crate::ai::provider::Provider>) -> Self {
+        let model = provider.get_models().into_iter().next();
+        self.provider_with_model(provider, model)
+    }
+
+    /// [`AgentBuilder::provider`] with an explicit model id, for a provider
+    /// that advertises more than one model.
+    ///
+    /// The id is matched exactly against
+    /// [`Provider::get_models`](crate::ai::provider::Provider::get_models); an
+    /// unknown id fails [`AgentBuilder::build`] with [`SdkError::NoModel`]
+    /// that lists the ids the provider does declare.
+    pub fn provider_model(
+        self,
+        provider: Arc<dyn crate::ai::provider::Provider>,
+        model_id: impl AsRef<str>,
+    ) -> Self {
+        let wanted = model_id.as_ref();
+        let declared = provider.get_models();
+        let model = declared.iter().find(|model| model.id == wanted).cloned();
+        if model.is_none() {
+            // Record the failure now; `build()` reports it. The builder has no
+            // fallible setter, and the diagnostic needs the provider's model
+            // list, which must be read here.
+            let names = declared
+                .iter()
+                .map(|model| format!("`{}`", model.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return self.record_provider_error(SdkError::NoModel {
+                message: format!(
+                    "provider `{}` declares no model `{wanted}` (it declares: {})",
+                    provider.id(),
+                    if names.is_empty() {
+                        "nothing".to_owned()
+                    } else {
+                        names
+                    }
+                ),
+            });
+        }
+        self.provider_with_model(provider, model)
+    }
+
+    /// Wrap `provider` in a private registry and hand the pair to
+    /// [`AgentBuilder::with_registry`].
+    fn provider_with_model(
+        self,
+        provider: Arc<dyn crate::ai::provider::Provider>,
+        model: Option<Model>,
+    ) -> Self {
+        match model {
+            Some(model) => {
+                let mut registry = crate::ai::provider::ProviderRegistry::default();
+                registry.set_provider(provider);
+                self.with_registry(Arc::new(registry), model)
+            }
+            None => {
+                let message = format!(
+                    "provider `{}` declares no models; use `provider_model(..)` with a \
+                     provider that advertises at least one",
+                    provider.id()
+                );
+                self.record_provider_error(SdkError::NoModel { message })
+            }
+        }
+    }
+
+    /// Record a provider-resolution failure to be reported by
+    /// [`AgentBuilder::build`], without silently building an agent on some
+    /// other model.
+    fn record_provider_error(mut self, error: SdkError) -> Self {
+        self.provider_error = Some(error);
+        self
     }
 
     /// Explicit API key override. An endpoint configured with
@@ -881,6 +994,26 @@ impl AgentBuilder {
         self.compaction.is_some()
     }
 
+    /// The session mode recorded by [`Self::session`] / [`Self::no_session`].
+    ///
+    /// Exposed for the `tests/suites/sdk_units.rs` integration suite; not part
+    /// of the stable SDK surface.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_mode(&self) -> &SessionMode {
+        &self.session
+    }
+
+    /// The thinking level recorded by [`Self::thinking_level`], if any.
+    ///
+    /// Exposed for the `tests/suites/sdk_units.rs` integration suite; not part
+    /// of the stable SDK surface.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn requested_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.thinking_level
+    }
+
     /// Suppress the default tools (upstream SDK `noTools` / CLI `--no-tools`
     /// semantics). With no explicit [`AgentBuilder::tools`] selection the
     /// model is declared no tools; an explicit list still becomes the active
@@ -1099,6 +1232,43 @@ impl AgentBuilder {
         self.session(SessionMode::None)
     }
 
+    /// The hermetic preset: no session file, no automatic compaction, and
+    /// thinking off.
+    ///
+    /// Exactly [`AgentBuilder::no_session`] + [`AgentBuilder::no_compaction`] +
+    /// [`AgentBuilder::thinking_level`]`(ThinkingLevel::Off)` — the three
+    /// calls almost every offline run, test, and one-shot script makes. The
+    /// result is one request, one answer, and no state outside the process.
+    ///
+    /// Each piece keeps its own override: a later [`AgentBuilder::session`] /
+    /// [`AgentBuilder::compaction`] / [`AgentBuilder::thinking_level`] wins, so
+    /// the preset is a starting point, not a lock.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), pir_core::sdk::SdkError> {
+    /// use pir_core::sdk::AgentBuilder;
+    ///
+    /// let agent = AgentBuilder::new()
+    ///     .endpoint(pir_core::sdk::Endpoint::new(
+    ///         "http://localhost:11434/v1",
+    ///         pir_core::sdk::ApiKind::OpenAiCompletions,
+    ///         "llama3",
+    ///     ))
+    ///     .hermetic()
+    ///     .build()
+    ///     .await?;
+    /// # let _ = agent;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn hermetic(self) -> Self {
+        self.no_session()
+            .no_compaction()
+            .thinking_level(ThinkingLevel::Off)
+    }
+
     /// Bound the resident transcript of a persisted live session
     /// (PIR-SDK-018). Between prompts the session keeps only the newest
     /// `max_bytes`/`max_entries` of JSONL resident; the append-only file is
@@ -1289,6 +1459,13 @@ impl AgentBuilder {
                 named.len()
             )));
         }
+        // A `.provider(..)` / `.provider_model(..)` call whose provider
+        // declared no usable model fails here with the diagnostic recorded at
+        // the call, instead of silently falling through to environment
+        // resolution (which would run some other model).
+        if let Some(error) = self.provider_error.take() {
+            return Err(error);
+        }
         // Requested builtins that could not be attached (unknown name, or a
         // real builtin whose cargo feature is off): fail here, before any
         // model/session work, with the diagnostics recorded at the builder
@@ -1387,13 +1564,16 @@ impl AgentBuilder {
                 None => {
                     // D2: the pi environment (`settings.json`, `models.json`,
                     // `auth.json`) must come from the agent's OWN directory.
-                    // The shared loader resolves the agent dir from the
-                    // process environment and takes no directory, so an
-                    // explicit `.agent_dir(..)` build resolves the same
-                    // inputs from public primitives; the default path keeps
-                    // calling the shared loader byte-for-byte.
+                    // Both paths funnel through the shared loader; the explicit
+                    // one uses the hermetic variant, which reads that directory
+                    // without the process-global Claude Code compatibility
+                    // layer (documented on
+                    // `load_pi_environment_in_hermetic`).
                     let environment = if agent_dir_explicit {
-                        load_environment_at(&agent_dir, cwd.as_path())?
+                        crate::ai::providers::load_pi_environment_in_hermetic(
+                            &agent_dir,
+                            Some(cwd.as_path()),
+                        )?
                     } else {
                         crate::ai::providers::load_pi_environment(Some(cwd.as_path()))?
                     };
@@ -1409,8 +1589,11 @@ impl AgentBuilder {
                     // `has_configured_auth` with the stored-credential read
                     // scoped to this agent's auth.json (identical to the
                     // shared check when the dir IS the environment's).
-                    let has_auth =
-                        |provider: &str| has_configured_auth_in(&agent_dir, provider, &api_keys);
+                    let has_auth = |provider: &str| {
+                        crate::ai::providers::has_configured_auth_in(
+                            &agent_dir, provider, &api_keys,
+                        )
+                    };
                     // Settings `defaultTools` (upstream `createAgentSession`
                     // seeds the tool selection from
                     // `settingsManager.getDefaultTools()`); an explicit builder
@@ -1562,8 +1745,11 @@ impl AgentBuilder {
                     .map_err(|error| SdkError::Session(error.to_string()))?,
             ),
             SessionMode::DefaultDir => Some(
-                SessionManager::create(&cwd_text, default_session_dir_in(&agent_dir, &cwd_text))
-                    .map_err(|error| SdkError::Session(error.to_string()))?,
+                SessionManager::create(
+                    &cwd_text,
+                    crate::session_manager::default_session_dir_path_in(&agent_dir, &cwd_text),
+                )
+                .map_err(|error| SdkError::Session(error.to_string()))?,
             ),
         };
         // PIR-SDK-018: persisted SDK sessions get a bounded resident tail by
@@ -1850,7 +2036,7 @@ impl AgentBuilder {
             );
             // `rewire` consumes the instance it re-roots; without a hook the
             // factory instance is used as-is.
-            let rewired = crate::plugins::builtin::active_builtin_catalog()
+            let rewired = crate::plugins::builtin::builtin_catalog()
                 .get(name)
                 .and_then(|def| def.rewire)
                 .map(|rewire| rewire(Arc::clone(&plugin), &paths));
@@ -2086,9 +2272,12 @@ impl AgentBuilder {
                 let denied: Vec<String> = available_tools
                     .iter()
                     .filter(|name| {
-                        self.tool_denylist
-                            .iter()
-                            .any(|pattern| tool_name_pattern_matches(pattern, name.as_str()))
+                        self.tool_denylist.iter().any(|pattern| {
+                            crate::coding_agent::tool_selection::tool_pattern_matches(
+                                pattern,
+                                name.as_str(),
+                            )
+                        })
                     })
                     .cloned()
                     .collect();
@@ -2163,9 +2352,13 @@ impl AgentBuilder {
                 path.parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| default_session_dir_in(&agent_dir, &cwd_text)),
+                    .unwrap_or_else(|| {
+                        crate::session_manager::default_session_dir_path_in(&agent_dir, &cwd_text)
+                    }),
             ),
-            SessionMode::DefaultDir => Some(default_session_dir_in(&agent_dir, &cwd_text)),
+            SessionMode::DefaultDir => Some(crate::session_manager::default_session_dir_path_in(
+                &agent_dir, &cwd_text,
+            )),
         };
         let session_cwd = cwd.clone();
         // An environment-resolved key is provider-specific; the SDK must not
@@ -2345,205 +2538,54 @@ pub fn retain_explicitly_selected(allowlist: &[String], enabled: Vec<String>) ->
                 // (upstream `createToolNameMatcher`): only `*` is a wildcard,
                 // `?` is a literal name character, and matching is
                 // case-sensitive.
-                allowlist
-                    .iter()
-                    .any(|entry| tool_name_pattern_matches(entry, name))
+                allowlist.iter().any(|entry| {
+                    crate::coding_agent::tool_selection::tool_pattern_matches(entry, name)
+                })
             })
             .collect()
     }
 }
 
-/// Upstream `toolPatternRegExp` semantics (mcp-servers.ts:12-24): `*` matches
-/// any run of characters (including none), every other character — `?`
-/// included — is literal, and matching is case-sensitive.
-///
-/// This mirrors the shared resolver's private `tool_pattern_matches`
-/// (`crate::coding_agent::tool_selection`); the SDK builder must not use
-/// [`crate::coding_agent::tool_selection::glob_matches`] for tool names,
-/// whose `?` wildcard and case folding are MODEL-SCOPE semantics. Using it
-/// here made `.exclude_tools(["READ"])`/`["re?d"]` re-express as `-read`, so
-/// a fresh build kept `read` while a resumed build (whose recorded loadout is
-/// the modifier base) dropped it.
-fn tool_name_pattern_matches(pattern: &str, text: &str) -> bool {
-    fn matches(pattern: &[u8], text: &[u8]) -> bool {
-        match (pattern.first(), text.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => (0..=text.len()).any(|skip| matches(&pattern[1..], &text[skip..])),
-            (Some(expected), Some(actual)) if expected == actual => {
-                matches(&pattern[1..], &text[1..])
-            }
-            _ => false,
-        }
-    }
-    matches(pattern.as_bytes(), text.as_bytes())
-}
-
-/// The default session directory for `cwd` under an EXPLICIT agent directory
-/// (`<agent_dir>/sessions/<encoded-cwd>`; the `.agent_dir(..)` form of
-/// [`crate::session_manager::default_session_dir_path`], which resolves the
-/// environment itself).
-fn default_session_dir_in(agent_dir: &Path, cwd: &str) -> PathBuf {
-    crate::session_manager::sessions_dir_in(agent_dir).join(
-        crate::session_manager::encode_cwd_dir_name(&crate::session_manager::resolve_path_str(cwd)),
-    )
-}
+// Tool-name patterns use
+// [`crate::coding_agent::tool_selection::tool_pattern_matches`]: `*` matches
+// any run of characters (including none), every other character — `?`
+// included — is literal, and matching is case-sensitive (upstream
+// `toolPatternRegExp`, mcp-servers.ts:12-24).
+//
+// The SDK builder must not use
+// [`crate::coding_agent::tool_selection::glob_matches`] for tool names, whose
+// `?` wildcard and case folding are MODEL-SCOPE semantics. Using it made
+// `.exclude_tools(["READ"])`/`["re?d"]` re-express as `-read`, so a fresh
+// build kept `read` while a resumed build (whose recorded loadout is the
+// modifier base) dropped it.
 
 /// `has_configured_auth` with the stored-credential read rooted at an explicit
-/// agent directory (D2): the shared version consults
-/// [`crate::ai::auth::FileAuthStorage::default_storage`], which re-resolves
-/// the process environment, so an SDK agent with its own directory would see
-/// another directory's `auth.json`.
-pub(crate) fn has_configured_auth_in(
-    agent_dir: &Path,
-    provider_id: &str,
-    api_keys: &std::collections::BTreeMap<String, String>,
-) -> bool {
-    if api_keys.contains_key(provider_id) {
-        return true;
-    }
-    if crate::ai::auth::env_api_keys::all()
-        .into_iter()
-        .any(|(id, keys)| id == provider_id && keys.iter().any(|key| std::env::var(key).is_ok()))
-    {
-        return true;
-    }
-    crate::ai::auth::FileAuthStorage::in_agent_dir(agent_dir)
-        .read_stored(provider_id)
-        .map(|stored| stored.is_some())
-        .unwrap_or(false)
-}
+/// agent directory (D2): the shared
+/// [`crate::ai::providers::has_configured_auth_in`] re-resolves the process
+/// environment for its *ambient* form, so an SDK agent with its own directory
+/// uses the `_in` variant and never sees another directory's `auth.json`.
+/// Re-exported at the historical `builder::has_configured_auth_in` path.
+pub(crate) use crate::ai::providers::has_configured_auth_in;
 
 /// Load the pi environment (`settings.json` + `models.json` + per-provider
 /// keys) from an EXPLICIT agent directory (D2).
 ///
-/// The shared [`crate::ai::providers::load_pi_environment`] resolves the
-/// global scope from the process environment and takes no directory, so this
-/// composes the same public primitives in the same order: the embedded
-/// catalog first, the `models.json` providers upserted on top through
-/// [`crate::ai::providers::merge_pi_config_in`] (per-provider composition,
-/// `modelOverrides`, `authHeader`, `!command`/`$ENV` headers), and the same
-/// per-provider API-key template resolution. Both the keys and the headers
-/// are keyed by THIS agent dir's config stamps.
-///
-/// Documented difference from the shared loader: the Claude Code environment
-/// compatibility layer (`ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL` bootstrapping)
-/// is not re-applied. Those variables are process-global by nature, and an
-/// explicit agent directory names configuration FILES, not an environment.
+/// A thin alias for
+/// [`crate::ai::providers::load_pi_environment_in_hermetic`]: the one shared
+/// loader, reading this agent's directory for every input (settings, models
+/// layer, credential templates, catalog) and skipping the process-global
+/// Claude Code compatibility layer. It used to be a ~150-line re-implementation
+/// of that loader inside the SDK, which drifted from the core behavior; the
+/// hermetic entry point keeps the documented difference (no `ANTHROPIC_*`
+/// bootstrapping) without a second copy.
 pub(crate) fn load_environment_at(
     agent_dir: &Path,
     cwd: &Path,
 ) -> Result<crate::ai::providers::PiEnvironment, SdkError> {
-    let project_trusted = crate::config::trust::resolve_cwd_trust(cwd, agent_dir);
-    let manager = crate::config::settings::SettingsManager::load(
+    Ok(crate::ai::providers::load_pi_environment_in_hermetic(
         agent_dir,
-        &cwd.join(".pi"),
-        cwd,
-        project_trusted,
-    );
-    let errors = manager.error_messages();
-    if !errors.is_empty() {
-        return Err(SdkError::Other(errors.join("; ")));
-    }
-    let settings_snapshot = manager.settings.clone();
-
-    // pi's `ModelConfig.load` contract (PIR-BIN-098): a malformed models.json
-    // degrades to the empty layer plus pi's error text — this SDK agent keeps
-    // working on the built-in catalog instead of failing the build. The error
-    // text is recorded through the same channel the CLI surfaces read
-    // (`take_models_json_load_warning`), with the file this agent actually
-    // read (the explicit agent dir).
-    let models_json_path = agent_dir.join("models.json");
-    let config = match std::fs::read_to_string(&models_json_path) {
-        Ok(contents) => {
-            let (config, error) =
-                crate::ai::providers::parse_models_json_layer_at(&models_json_path, &contents);
-            crate::ai::providers::record_models_json_load_error(error);
-            config
-        }
-        Err(_) => crate::ai::providers::PiModelsConfig::default(),
-    };
-
-    // Per-provider resolved API keys (models.json templates). The `!command`
-    // form uses the (agent dir, command) cache through
-    // `resolve_config_value_in`, so this agent's command results are cached
-    // under ITS directory and never served to another one (C2).
-    let mut api_keys = std::collections::BTreeMap::new();
-    for (provider_id, provider_config) in &config.providers {
-        if let Some(key) = provider_config.api_key.as_deref().and_then(|key| {
-            crate::ai::providers::config_value::resolve_config_value_in(agent_dir, key, None)
-        }) {
-            api_keys.insert(provider_id.clone(), key);
-        }
-    }
-
-    // Registry: embedded catalog first, then the composed models.json
-    // providers on top (upsert order keeps models.json entries winning per
-    // provider), exactly like the shared loader.
-    let mut registry = crate::ai::provider::ProviderRegistry::default().with_identity(
-        crate::ai::provider::pi_client_identity(crate::ai::provider::install_telemetry_enabled_in(
-            agent_dir,
-        )),
-    );
-    crate::ai::providers::register_builtin_catalog(&mut registry)?;
-    let mut merged: std::collections::BTreeMap<String, Vec<Model>> =
-        std::collections::BTreeMap::new();
-    for model in crate::ai::providers::merge_pi_config_in(agent_dir, &config)? {
-        merged
-            .entry(model.provider.clone())
-            .or_default()
-            .push(model);
-    }
-    for (provider_id, provider_config) in &config.providers {
-        let models = merged.entry(provider_id.clone()).or_default();
-        if models.is_empty() {
-            // Legacy single-model provider entry (e.g. a local Ollama
-            // endpoint) with no model list and no catalog entry: synthesize
-            // it, like the shared loader.
-            let model_id = provider_config
-                .model
-                .clone()
-                .or_else(|| provider_config.models.first().map(|entry| entry.id.clone()))
-                .unwrap_or_else(|| "default".to_string());
-            models.push(crate::ai::providers::construction::model(
-                crate::ai::providers::construction::ModelSpec {
-                    provider: provider_id,
-                    id: &model_id,
-                    name: &model_id,
-                    api: provider_config.api.as_deref().unwrap_or("openai-chat"),
-                    base_url: provider_config
-                        .base_url
-                        .as_deref()
-                        .unwrap_or("http://localhost:11434/v1"),
-                    context_window: 128_000,
-                    max_tokens: 16_384,
-                    input: vec!["text"],
-                },
-            ));
-        }
-        let display_name = provider_config
-            .name
-            .clone()
-            .or_else(|| {
-                crate::ai::providers::catalog::load_provider(provider_id)
-                    .ok()
-                    .flatten()
-                    .map(|builtin| builtin.display_name)
-            })
-            .unwrap_or_else(|| provider_id.clone());
-        registry.set_provider(crate::ai::providers::CatalogProviderEntry::from_models(
-            provider_id,
-            &display_name,
-            models,
-        )?);
-    }
-
-    let models = registry.get_models();
-    Ok(crate::ai::providers::PiEnvironment {
-        registry,
-        models,
-        api_keys,
-        settings: settings_snapshot,
-    })
+        Some(cwd),
+    )?)
 }
 
 /// The `codemode` builtin's config resolved from an EXPLICIT agent

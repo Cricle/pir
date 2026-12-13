@@ -11,8 +11,6 @@
 
 #![deny(unsafe_code)]
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo};
-
 /// The registered codemode tool name.
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 
@@ -82,27 +80,8 @@ pub fn truncate_to_budget(output: &str, budget_tokens: u32) -> String {
     )
 }
 
-/// Minimal protocol-facing shell for the codemode builtin.
-pub struct CodemodePlugin {
-    info: PluginInfo,
-}
-
-impl CodemodePlugin {
-    pub fn new() -> Self {
-        Self {
-            info: PluginInfo::builtin(PLUGIN_NAME),
-        }
-    }
-}
-
-impl BuiltinPlugin for CodemodePlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
+pir_plugin_api::builtin_plugin! {
     plugin = CodemodePlugin,
-    name = "codemode",
+    name = pir_plugin_api::builtin_names::CODEMODE,
     factory = new_codemode_plugin,
 }

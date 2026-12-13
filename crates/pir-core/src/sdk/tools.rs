@@ -23,10 +23,17 @@ use crate::coding_agent::tools::{register_core_tools, CORE_TOOL_NAMES};
 use super::error::SdkError;
 
 /// One registry carrying exactly the core tools compiled into this build.
-fn core_registry() -> ToolRegistry {
-    let mut registry = ToolRegistry::new();
-    register_core_tools(&mut registry);
-    registry
+///
+/// Built once per process: registering is cheap but not free (it constructs
+/// every compiled tool), and the factories below only read. The registry is
+/// immutable after construction, so a shared cached copy is safe.
+fn core_registry() -> &'static ToolRegistry {
+    static REGISTRY: std::sync::OnceLock<ToolRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = ToolRegistry::new();
+        register_core_tools(&mut registry);
+        registry
+    })
 }
 
 /// The cargo feature that gates one tool name (for the missing-feature

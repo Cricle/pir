@@ -31,7 +31,7 @@ use pir::ai::types::{
     AssistantMessage, ContentBlock, Context, Message, Model, ModelCost, ModelCostRates,
     OpenAiCompat, StopReason, StreamOptions, TextContent, Usage,
 };
-use pir::compaction::{self, CompactionConfig, CompleteFn, ProjectionEntryMeta};
+use pir::compaction::{self, projection_cut_refs, CompactionConfig, CompleteFn, ProjectionEntryMeta};
 use pir::session_manager::{SessionManager, DEFAULT_TAIL_PAGE_BYTES, DEFAULT_TAIL_PAGE_ENTRIES};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -304,8 +304,8 @@ fn compaction_peak_attribution() {
     // entry handles are dropped before the compaction runs.
     drop(projection.entries);
     report("after Context { projection messages moved }", &base);
-    let refs = ProjectionEntryMeta::cut_refs(&metas, &context.messages);
-    report("after ProjectionEntryMeta::cut_refs", &base);
+    let refs = projection_cut_refs(&metas, &context.messages);
+    report("after projection_cut_refs", &base);
 
     // Phase 5: the borrowed preparation.
     let config = CompactionConfig {

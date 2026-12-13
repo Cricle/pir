@@ -20,68 +20,20 @@
 //! `executeBash`), and neither does this path: an unusable operations object
 //! is reported as a failed command, not run locally.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value as JsonValue;
 
 use super::ExtensionHandle;
 
-/// Wire key the prelude puts on an exported `{operations}` object.
-pub const OPERATIONS_TOKEN_KEY: &str = "__pirBashOperations";
-
-/// Live chunk sinks, keyed by the exported operations token. The sync host fn
-/// runs on the extension actor thread; the session-side executor registers and
-/// removes the entry around the call. Deliberately a small process-wide map
-/// (not runtime state): the host fn is a plain closure that must not re-enter
-/// the actor or take the runtime-state lock while a JS turn is suspended.
-type ChunkSink = Arc<dyn Fn(&str) + Send + Sync>;
-
-fn sinks() -> &'static Mutex<HashMap<String, ChunkSink>> {
-    static SINKS: OnceLock<Mutex<HashMap<String, ChunkSink>>> = OnceLock::new();
-    SINKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Deliver one output chunk to the token's registered sink. Unknown tokens
-/// (a released/aborted command) drop the chunk.
-pub fn deliver_chunk(token: &str, data: &str) {
-    let sink = sinks()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(token)
-        .cloned();
-    if let Some(sink) = sink {
-        sink(data);
-    }
-}
-
-/// Registers a sink outside the JS path. Test-only seam used by
-/// `tests/suites/user_bash_sink.rs`; the returned guard unregisters on drop.
-#[doc(hidden)]
-pub fn register_sink_for_test(token: &str, sink: Arc<dyn Fn(&str) + Send + Sync>) -> impl Drop {
-    sinks()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(token.to_owned(), sink);
-    SinkRegistration {
-        token: token.to_owned(),
-    }
-}
-
-/// Removes the sink when the execution ends (normal, error or future drop).
-struct SinkRegistration {
-    token: String,
-}
-
-impl Drop for SinkRegistration {
-    fn drop(&mut self) {
-        sinks()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.token);
-    }
-}
+// The chunk-sink table and its token key live in the runtime crate, because
+// the JS host fn (`bashOperationData`, in `context_fns`) writes into THAT
+// table. A second copy here would compile and stay silently empty — the
+// regression that made a custom `BashOperations.exec` return no output.
+pub use pir_js_runtime::user_bash_sink::{
+    deliver_chunk, register_sink_for_test, OPERATIONS_TOKEN_KEY,
+};
 
 /// Outcome of executing one exported `BashOperations.exec`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -126,25 +78,17 @@ local execution)"
     };
     let token = token.to_owned();
     let output = Arc::new(Mutex::new(String::new()));
-    {
-        let output = Arc::clone(&output);
-        sinks()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                token.clone(),
-                Arc::new(move |data: &str| {
-                    output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push_str(data);
-                    on_chunk(data);
-                }),
-            );
-    }
-    let _registration = SinkRegistration {
-        token: token.clone(),
-    };
+    let output_for_sink = Arc::clone(&output);
+    let _registration = pir_js_runtime::user_bash_sink::register_sink_for_test(
+        &token,
+        Arc::new(move |data: &str| {
+            output_for_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_str(data);
+            on_chunk(data);
+        }),
+    );
     let request = serde_json::json!({
         "command": command,
         "cwd": cwd.to_string_lossy(),

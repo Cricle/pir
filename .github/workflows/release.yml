@@ -52,6 +52,7 @@ env:
   #   pir-protocol        wire protocol (CBOR/framing/schemas); no workspace deps
   #   pir-telemetry       span/metric/trace core; no workspace dependencies
   #   pir-ai-types        AI value types (depends on pir-telemetry)
+  #   pir-session         session tree + compaction (depends on pir-ai-types)
   #   pir-durable         durable runtime; no workspace dependencies
   #   pir-builtin-*       each depends only on pir-plugin-api + third party
   #   pir-builtins        the aggregate catalog (depends on the builtins)
@@ -73,6 +74,7 @@ env:
     pir-protocol
     pir-telemetry
     pir-ai-types
+    pir-session
     pir-durable
     pir-builtin-subagent
     pir-builtin-mode
@@ -85,6 +87,7 @@ env:
     pir-builtin-memory
     pir-builtin-phone
     pir-builtins
+    pir-js-runtime
     pir-core
     pir-tui
     pir-sdk

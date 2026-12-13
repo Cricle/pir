@@ -127,7 +127,7 @@ fn continue_maps_to_none_and_handled_maps_per_family() {
     ));
     assert!(matches!(
         outcome_from_protocol("tool_call", api::PluginEventOutcome::Handled),
-        PluginEventOutcome::None
+        PluginEventOutcome::Handled
     ));
 }
 
@@ -169,18 +169,19 @@ fn errors_join_messages_and_empty_lists_are_no_opinion() {
         api::PluginEventOutcome::Errors(vec![
             api::EventError {
                 message: "first".to_owned(),
+                timed_out: false,
             },
             api::EventError {
                 message: "second".to_owned(),
+                timed_out: true,
             },
         ]),
     );
     match joined {
         PluginEventOutcome::Error { error, timed_out } => {
             assert_eq!(error, "first; second");
-            // The protocol cannot express a deadline, so claiming one would be
-            // a lie the diagnostics layer would surface as a timeout.
-            assert!(!timed_out);
+        // A protocol error that carries the deadline marker preserves it.
+        assert!(timed_out);
         }
         other => panic!("expected Error, got {other:?}"),
     }

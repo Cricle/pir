@@ -853,13 +853,11 @@ pub type FollowUpFn = Box<dyn Fn() -> BoxFuture<'static, Vec<PromptMessage>> + S
 /// Optional context compaction hook. The hook may return the SAME shared
 /// context unchanged when no compaction is needed.
 ///
-/// SHARED context (pir extension, the memory lane's completion of the loop's
-/// copy-on-write shape): the hook is handed the loop's own `Arc<Context>` and
-/// returns it untouched when the threshold is not met — no deep clone of the
-/// transcript per turn, and the loop's "did it compact?" check is an
-/// [`Arc::ptr_eq`] instead of a whole-context structural comparison. A hook
-/// that compacts returns a NEW `Arc` (the rebuilt context).
-pub type CompactionFn = Box<dyn Fn(Arc<Context>) -> BoxFuture<'static, Arc<Context>> + Send + Sync>;
+/// The type is `pir_ai_types::seam::CompactionFn` — the loop and the compaction
+/// implementation now sit on opposite sides of a crate boundary, so the alias
+/// moved to the shared value-type crate. Re-exported here so every historical
+/// `crate::agent::agent_loop::CompactionFn` path resolves unchanged.
+pub use pir_ai_types::seam::CompactionFn;
 
 /// Agent and turn lifecycle events.
 #[derive(Debug, Clone)]
@@ -4579,114 +4577,8 @@ fn next_message_update_stream_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Per-stream record of the tool-call `arguments` object most recently sent to
-/// the JS side, keyed by `content_index` (the baseline
-/// [`crate::extensions::runtime::message_update_stream_json`] diffs a
-/// `toolcall_delta` against to ship the O(delta) `patch`). The retained memory
-/// is the arguments of the stream's ACTIVE tool calls — one value per in-flight
-/// call, refreshed in place — never a per-delta table.
-///
-/// The baseline is MUTATED in place instead of being replaced with a clone of
-/// the partial's current map: the common argument delta is one string value
-/// gaining a suffix, so after the patch wire is built only that string's
-/// suffix is appended (`push_str`). Before, every `toolcall_delta` either
-/// cloned the whole `BTreeMap` or copied the whole grown string back into the
-/// baseline (`String::clone_from`), which is still O(args) per delta.
 #[cfg(feature = "extensions")]
-#[derive(Debug, Default)]
-pub struct ToolArgumentBaselines {
-    /// Indexed by content index. A `Vec` instead of a `HashMap`: content
-    /// indices are small dense integers, so the lookup is one bounds check and
-    /// the table itself allocates once per stream, not once per tool call.
-    arguments: Vec<Option<std::collections::BTreeMap<String, serde_json::Value>>>,
-}
-
-#[cfg(feature = "extensions")]
-impl ToolArgumentBaselines {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Drop every baseline (a stream's `start` re-anchors the JS accumulator).
-    pub fn clear(&mut self) {
-        self.arguments.clear();
-    }
-
-    /// The tri-state change between the stored baseline and `current`. The
-    /// returned patch borrows `current` only, so the caller can serialize the
-    /// wire and then apply the matching baseline update. A missing baseline is
-    /// `Full` (the JS side has no previous block to patch against).
-    pub fn diff<'a>(
-        &self,
-        index: usize,
-        current: &'a std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> crate::extensions::runtime::ToolArgumentDiff<'a> {
-        let Some(previous) = self.arguments.get(index).and_then(Option::as_ref) else {
-            return crate::extensions::runtime::ToolArgumentDiff::Full;
-        };
-        crate::extensions::runtime::tool_argument_diff(previous, current)
-    }
-
-    /// Refresh the baseline after a shipped `Patch`: append only the suffix to
-    /// the existing string value. No whole-map clone and no whole-string copy.
-    pub fn commit_patch(
-        &mut self,
-        index: usize,
-        current: &std::collections::BTreeMap<String, serde_json::Value>,
-        patch: crate::extensions::runtime::ToolArgumentPatch<'_>,
-    ) {
-        let Some(previous) = self.arguments.get_mut(index).and_then(Option::as_mut) else {
-            self.put(index, current.clone());
-            return;
-        };
-        if let (
-            Some(serde_json::Value::String(value)),
-            Some(serde_json::Value::String(current_value)),
-        ) = (previous.get_mut(patch.key), current.get(patch.key))
-        {
-            if current_value.starts_with(value.as_str()) {
-                value.push_str(patch.tail);
-            } else {
-                // Defensive: the diff said suffix-only, but never leave a
-                // stale baseline if a caller reused a mutated map.
-                value.clone_from(current_value);
-            }
-        }
-    }
-
-    /// Refresh the baseline after a shipped full block: the map changed in a
-    /// way the patch cannot express, so replace it wholesale.
-    pub fn commit_replace(
-        &mut self,
-        index: usize,
-        current: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) {
-        if let Some(previous) = self.arguments.get_mut(index).and_then(Option::as_mut) {
-            if previous != current {
-                previous.clone_from(current);
-            }
-        } else {
-            self.put(index, current.clone());
-        }
-    }
-
-    pub fn put(
-        &mut self,
-        index: usize,
-        arguments: std::collections::BTreeMap<String, serde_json::Value>,
-    ) {
-        if self.arguments.len() <= index {
-            self.arguments.resize_with(index + 1, || None);
-        }
-        self.arguments[index] = Some(arguments);
-    }
-
-    pub fn forget(&mut self, index: usize) {
-        if let Some(slot) = self.arguments.get_mut(index) {
-            *slot = None;
-        }
-    }
-}
+pub use pir_js_runtime::tool_arg_baselines::ToolArgumentBaselines;
 
 /// Ordered, non-blocking dispatcher for `message_update` extension events.
 ///

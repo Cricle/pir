@@ -24,22 +24,34 @@
 //! Everything below [`types`] is the engine and sits behind the `extensions`
 //! cargo feature (rquickjs + the swc transpile stack). See SDK-SCOPE.md.
 
-/// Compile-only primitives (stub resolver/loader + bytecode write options)
-/// shared by the shim generator and the install-time warm pass.
+// The engine halves (shims, loader, transpiler, QuickJS host, resource limits)
+// moved to the standalone `pir-js-runtime` crate. These re-exports keep every
+// historical `crate::extensions::…` and `pir::extensions::…` path resolving;
+// the runtime crate is a leaf and depends on no member of this workspace.
 #[cfg(feature = "extensions")]
-pub mod aot;
+pub use pir_js_runtime::{aot, api, transpile, warm};
+// `runtime` is two-tier in the runtime crate (`js-engine` picks the engine
+// half): the data-only half — `RuntimeState`, `EventBacklog`, the dispatch
+// epoch and the build watch — is part of every build, exactly as the
+// always-compiled module here used to be.
+pub use pir_js_runtime::runtime;
 #[cfg(feature = "extensions")]
-pub mod api;
-/// Persistent QuickJS bytecode cache for on-disk extension modules (see the
-/// module docs: keys, layout, pruning, `PIR_EXT_BYTECODE_CACHE`).
-#[cfg(feature = "extensions")]
-pub mod bytecode_cache;
-#[cfg(feature = "extensions")]
-pub mod esm_cjs;
-pub mod handle;
+pub use pir_js_runtime::{bytecode_cache, esm_cjs, loader};
+// Limit values come from the runtime crate (glob-forwarded); this module adds
+// the global-settings-scope resolution that needs the host's settings loader.
 pub mod limits;
+pub use limits::global_settings_from_dir;
+pub use pir_js_runtime::types;
+pub mod handle;
+// The agent-side `__pir_host` entries (`ctx.executeTool`, `execAbort`, the
+// codemode bridge): they need the agent, so they live here and reach the
+// runtime through its `HostFnExtension` seam.
 #[cfg(feature = "extensions")]
-pub mod loader;
+pub mod host_ext;
+// The other host seams the runtime asks for (prompt rendering, the
+// `models.json` error, the global limits source), plus their one-time
+// installation.
+pub mod host_seams;
 /// Floating native custom overlays (`ctx.ui.custom` with `overlay: true`):
 /// typed option bag, the native `OverlayHandle`, and the host bounds-publish
 /// seam. Engine-free: the JS face keeps its prelude implementation.
@@ -52,24 +64,15 @@ pub mod project_trust;
 /// Engine-free: the path grammar and merge rules are shared by the session
 /// host and the SDK resource loader.
 pub mod resources;
-pub mod runtime;
 /// The full upstream `BuildSystemPromptOptions` exposed to
 /// `before_agent_start` handlers (`systemPromptOptions`) plus the renderer
 /// that turns mutated options back into this run's system prompt.
 /// Engine-free.
 pub mod system_prompt_options;
-#[cfg(feature = "extensions")]
-pub mod transpile;
-pub mod types;
 /// Execution path for custom `BashOperations` returned by `user_bash`
 /// handlers (upstream `UserBashEventResult.operations`). Engine-free: the
 /// executor drives the runtime through [`ExtensionHandle`].
 pub mod user_bash;
-/// Install-time warm pass: compile a package's extension graph to bytecode so
-/// the first session after an install pays no SWC/compile cost
-/// (`PIR_EXT_WARM`).
-#[cfg(feature = "extensions")]
-pub mod warm;
 
 pub use handle::ExtensionHandle;
 pub use limits::{

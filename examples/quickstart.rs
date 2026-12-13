@@ -1,61 +1,37 @@
 //! The smallest useful pir SDK program: one prompt, one text answer.
 //!
-//! It needs no network, no API key, and no `provider-*` cargo feature. The
-//! scripted [`Provider`](pir::ai::provider::Provider) lives in
-//! `examples/common/mod.rs` — copy that file as the starting point for your
-//! own provider.
+//! No network, no API key, no `provider-*` cargo feature, no `mod common`, no
+//! big-stack wrapper. The scripted provider is the crate's own test double
+//! (`pir::sdk::testing`); replace it with your backend and the rest is
+//! unchanged.
 //!
 //! ```text
 //! cargo run --example quickstart --no-default-features \
-//!   --features "sdk"
+//!   --features "sdk,sdk-testkit"
 //! ```
 
-mod common;
-
-use pir::ai::types::ThinkingLevel;
+use pir::sdk::testing::{text_message, ScriptedProvider};
 use pir::sdk::{AgentBuilder, SdkError};
 
-fn main() -> std::process::ExitCode {
-    common::run_big_stack(async {
-        if let Err(error) = run().await {
-            eprintln!("error: {error:?}");
-            return std::process::ExitCode::FAILURE;
-        }
-        std::process::ExitCode::SUCCESS
-    })
-}
+#[tokio::main]
+async fn main() -> Result<(), SdkError> {
+    // One scripted reply. `with_registry` dispatches straight to this
+    // provider: no models.json, no catalog, no auth.
+    let (registry, model) =
+        ScriptedProvider::registry(vec![text_message("Hello from the pir SDK.")]);
 
-async fn run() -> Result<(), SdkError> {
-    // 1. Build a provider + model. No environment resolution is involved:
-    //    `with_registry` dispatches straight to this provider.
-    let (registry, model) = common::ScriptedProvider::registry(vec![common::text_message(
-        "Hello from the pir SDK. This answer came from a scripted Provider.",
-    )]);
-
-    // 2. Assemble the agent. Tools are opt-in and `no_session()` keeps the
-    //    example hermetic; `no_compaction()` removes the threshold pass and
-    //    `thinking_level(Off)` requests no reasoning, so the run is one
-    //    request and one answer.
+    // `hermetic()` = no session file + no compaction + thinking off, i.e. one
+    // request and one answer. `ask()` returns the answer text directly.
     let agent = AgentBuilder::new()
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 
-    // 3. Run one prompt and inspect the typed outcome. `Agent::prompt` boxes
-    //    its future internally, so the direct call is safe on a small start
-    //    stack even in unoptimized builds.
-    let outcome = agent.prompt("Say hello.").await?;
-    println!("assistant: {}", outcome.message_text().unwrap_or_default());
-    println!(
-        "run: turns={} aborted={} tokens={}",
-        outcome.turns, outcome.aborted, outcome.usage.total_tokens
-    );
+    let answer = agent.ask("Say hello.").await?;
+    println!("assistant: {answer}");
 
-    // 4. Explicit teardown. Dropping the handle performs no async work.
     agent.shutdown().await?;
     Ok(())
 }

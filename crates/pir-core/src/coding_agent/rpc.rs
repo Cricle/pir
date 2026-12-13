@@ -3683,31 +3683,24 @@ fn default_session_factory(
     Ok(agent_session)
 }
 
-/// Run the RPC loop over stdin/stdout with the host's global tool selection.
+/// [`run_rpc_with_options`] plus the pre-Q60 no-selection / no-override defaults.
 ///
-/// `extension_paths` carries the `-e/--extension` entries plus the default
-/// discovery paths resolved by the CLI; extension notifications are printed
-/// to stderr so the JSON-line protocol on stdout stays unchanged.
-///
-/// The request is resolved against the runtime this host actually loads (not
-/// a clone the CLI parked earlier): the final extension plan's builtin facts
-/// plus the runtime's on-disk tools are exactly what the session's plugin host
-/// will merge, so the selection cannot name tools the run registry lacks (and
-/// an on-disk tool named by `--tools` is selectable).
-pub async fn run_rpc_with_tool_selection(
-    extension_paths: &[std::path::PathBuf],
-    tool_selection_request: crate::coding_agent::tool_selection::ToolSelectionRequest,
-) -> crate::Result<()> {
+/// Library embedders keep calling this; the CLI passes a request and overrides
+/// through [`run_rpc_with_options`] directly.
+pub async fn run_rpc(extension_paths: &[std::path::PathBuf]) -> crate::Result<()> {
     run_rpc_with_options(
         extension_paths,
-        tool_selection_request,
+        crate::coding_agent::tool_selection::ToolSelectionRequest::default(),
         RpcOverrides::default(),
     )
     .await
 }
 
-/// [`run_rpc_with_tool_selection`] plus the CLI's model/credential/prompt
-/// overrides, applied to every session this host builds.
+/// Run the RPC loop with a tool selection and the CLI's model/credential/prompt
+/// overrides applied to every session this host builds.
+///
+/// See [`default_session_factory`] for how the selection is resolved against
+/// the final extension plan and the runtime's on-disk tools.
 pub async fn run_rpc_with_options(
     extension_paths: &[std::path::PathBuf],
     tool_selection_request: crate::coding_agent::tool_selection::ToolSelectionRequest,
@@ -3776,18 +3769,6 @@ pub async fn run_rpc_with_options(
         Err(error) if crate::coding_agent::output::is_broken_pipe_error(&error) => Ok(()),
         result => result,
     }
-}
-
-/// Back-compat entry: no CLI selection (the pre-Q60 behavior).
-///
-/// Library embedders keep calling this; only the CLI passes a request through
-/// [`run_rpc_with_tool_selection`].
-pub async fn run_rpc(extension_paths: &[std::path::PathBuf]) -> crate::Result<()> {
-    run_rpc_with_tool_selection(
-        extension_paths,
-        crate::coding_agent::tool_selection::ToolSelectionRequest::default(),
-    )
-    .await
 }
 
 /// Parse a queue-drain mode from the wire (`"all"` / `"one-at-a-time"`,

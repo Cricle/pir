@@ -6700,12 +6700,12 @@ pub fn should_replay_background(
 /// lives in [`crate::compaction`] because every `AgentSession` host needs it
 /// (rpc / TUI / server as well as print); re-exported here so the historical
 /// `coding_agent::print::threshold_model_for` path keeps working.
-pub use crate::compaction::threshold_model_for;
+pub use crate::agent_session::threshold_model_for;
 
 /// The session hosts' compaction config from the settings `compaction` block.
 /// Re-exported from [`crate::compaction`] for the same reason: it is not
 /// print-specific, and an `rpc`-only build has no `print` module at all.
-pub use crate::compaction::settings_compaction_config;
+pub use crate::agent_session::settings_compaction_config;
 
 /// The print host's out-of-loop session-event sink: every compaction
 /// lifecycle frame (`compaction_start` / `compaction_end`) is written through
@@ -7576,7 +7576,7 @@ fn print_compaction_hook_impl(
                         let metas =
                             compaction::ProjectionEntryMeta::from_projection(&projection.entries);
                         let refs =
-                            compaction::ProjectionEntryMeta::cut_refs(&metas, &projection.messages);
+                            compaction::projection_cut_refs(&metas, &projection.messages);
                         if !print_compaction_threshold_met(
                             &refs,
                             &branch,
@@ -7730,7 +7730,7 @@ fn print_compaction_hook_impl(
                     .map(compaction::CutEntryRef::from_message)
                     .collect()
             } else {
-                compaction::ProjectionEntryMeta::cut_refs(metas, &context.messages)
+                compaction::projection_cut_refs(metas, &context.messages)
             };
             // Upstream reads the last assistant usage from the live context:
             // an O(1) check when the caller is already over the window

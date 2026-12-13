@@ -188,17 +188,7 @@ pub fn build_tool_result(
     state: &TodoState,
     op: &TodoOp,
 ) -> ToolResult {
-    let response = build_response(action.as_str(), params, state, op);
-    ToolResult {
-        content: response.content,
-        images: Vec::new(),
-        details: Some(response.details),
-        structured_content: None,
-        // An in-band rejection is still a successful tool call: the model reads
-        // the error text and retries (upstream `isError: false`).
-        is_error: false,
-        terminate: false,
-    }
+    engine_result(build_response(action.as_str(), params, state, op))
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +661,7 @@ impl TodoOverlay {
     fn selected_state(&self) -> (String, TodoState, Option<Task>) {
         let session = self.store.active_session();
         let state = self.store.state(&session);
-        let tasks = visible_tasks(&state);
+        let tasks: Vec<&Task> = state.visible_tasks().collect();
         let selected = self.selected.load(Ordering::Relaxed);
         // A stored id that no longer exists must NOT fall back to the first
         // task: `d` would delete an entry the user never selected. The
@@ -687,7 +677,7 @@ impl TodoOverlay {
 
     fn move_selection(&self, delta: isize) {
         let (_, state, _) = self.selected_state();
-        let tasks = visible_tasks(&state);
+        let tasks: Vec<&Task> = state.visible_tasks().collect();
         if tasks.is_empty() {
             return;
         }
@@ -746,23 +736,6 @@ impl TodoOverlay {
     }
 }
 
-fn visible_tasks(state: &TodoState) -> Vec<&Task> {
-    state
-        .tasks
-        .iter()
-        .filter(|task| task.status != TaskStatus::Deleted)
-        .collect()
-}
-
-fn todo_glyph(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Pending => "○",
-        TaskStatus::InProgress => "◐",
-        TaskStatus::Completed => "✓",
-        TaskStatus::Deleted => "×",
-    }
-}
-
 fn clip_line(text: &str, width: usize) -> String {
     // Display width, not char count: a CJK/emoji task is twice as wide as it
     // is long, and the char-count clip let the overlay row overflow into
@@ -803,7 +776,7 @@ impl OverlayComponent for TodoOverlay {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(todo_state_fingerprint(&state));
-        let tasks = visible_tasks(&state);
+        let tasks: Vec<&Task> = state.visible_tasks().collect();
         let header = format_todos_command(&state)
             .and_then(|text| text.lines().next().map(str::to_owned))
             .unwrap_or_else(|| MSG_NO_TODOS.to_owned());
@@ -822,7 +795,7 @@ impl OverlayComponent for TodoOverlay {
         self.selected.store(selected_id, Ordering::Relaxed);
         for task in &tasks {
             let marker = if task.id == selected_id { "▶" } else { " " };
-            let row = format_command_task_line(task, todo_glyph(task.status));
+            let row = format_command_task_line(task, task.status.glyph());
             lines.push(clip_line(&format!("{marker} {}", row.trim_start()), width));
         }
         if self.expanded.load(Ordering::Relaxed) {
@@ -978,10 +951,9 @@ impl Default for TodoPlugin {
 
 impl TodoPlugin {
     pub fn new() -> Self {
-        let mut info = PluginInfo::builtin("todo");
         // Replaceable: a user extension registering a `todo` tool or `todos`
         // command omits this builtin (upstream `replaceable` factory flag).
-        info.replaceable = super::builtin_extension_def("todo").is_some_and(|def| def.replaceable);
+        let info = super::builtin_plugin_info(TOOL_NAME);
         let has_ui = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
             info,

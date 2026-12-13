@@ -131,17 +131,17 @@ path = "src/lib.rs"
 [[example]]
 name = "builtin"
 path = "examples/builtin.rs"
-required-features = ["sdk", "subagent"]
+required-features = ["sdk", "sdk-testkit", "subagent"]
 
 [[example]]
 name = "builtins_matrix"
 path = "examples/builtins_matrix.rs"
-required-features = ["sdk", "session", "tools", "todo", "memory", "tool-search", "tool-repair", "subagent"]
+required-features = ["sdk", "sdk-testkit", "session", "tools", "todo", "memory", "tool-search", "tool-repair", "subagent"]
 
 [[example]]
 name = "control"
 path = "examples/control.rs"
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 # The two durable examples use the `pir::durable` surface, which since the
 # 2026-11-25 extraction is the default-on `durable` feature (the separate
@@ -161,7 +161,7 @@ required-features = ["durable"]
 [[example]]
 name = "extension"
 path = "examples/extension.rs"
-required-features = ["sdk", "extensions"]
+required-features = ["sdk", "sdk-testkit", "extensions"]
 
 # PIR-SDK-018 live-tail soak: a real persisted session with
 # `live_session_tail`, so it needs `session` for the measurement to be
@@ -169,12 +169,12 @@ required-features = ["sdk", "extensions"]
 [[example]]
 name = "live_tail_soak"
 path = "examples/live_tail_soak.rs"
-required-features = ["sdk", "session"]
+required-features = ["sdk", "sdk-testkit", "session"]
 
 [[example]]
 name = "mini_coding"
 path = "examples/mini_coding.rs"
-required-features = ["sdk", "tools"]
+required-features = ["sdk", "sdk-testkit", "tools"]
 
 # PROTOCOL v6 mmap/COW prototype: the only dependency is `memmap2`, which the
 # `session` feature owns (`pir-core/Cargo.toml` `session = ["dep:memmap2"]`).
@@ -187,7 +187,7 @@ required-features = ["session"]
 [[example]]
 name = "plugin"
 path = "examples/plugin.rs"
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 [[example]]
 name = "phone_relay_demo"
@@ -197,42 +197,42 @@ required-features = ["phone"]
 [[example]]
 name = "proxy"
 path = "examples/proxy.rs"
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 [[example]]
 name = "quickstart"
 path = "examples/quickstart.rs"
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 [[example]]
 name = "real_endpoint"
 path = "examples/real_endpoint.rs"
-required-features = ["sdk", "session", "skills"]
+required-features = ["sdk", "sdk-testkit", "session", "skills"]
 
 [[example]]
 name = "session_compaction"
 path = "examples/session_compaction.rs"
-required-features = ["sdk", "session"]
+required-features = ["sdk", "sdk-testkit", "session"]
 
 [[example]]
 name = "session_lifecycle"
 path = "examples/session_lifecycle.rs"
-required-features = ["sdk", "session"]
+required-features = ["sdk", "sdk-testkit", "session"]
 
 [[example]]
 name = "sessions"
 path = "examples/sessions.rs"
-required-features = ["sdk", "session"]
+required-features = ["sdk", "sdk-testkit", "session"]
 
 [[example]]
 name = "sdk_error_paths"
 path = "examples/sdk_error_paths.rs"
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 [[example]]
 name = "streaming"
 path = "examples/streaming.rs"
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 # R54 whole-history read probes: they open/create real session files through
 # `SessionManager`, so they need the `session` persistence feature.
@@ -244,20 +244,24 @@ required-features = ["session"]
 [[example]]
 name = "transcript_large_probe"
 path = "examples/transcript_large_probe.rs"
-required-features = ["sdk", "session"]
+required-features = ["sdk", "sdk-testkit", "session"]
 
 [[example]]
 name = "tools"
 path = "examples/tools.rs"
 # `tools` is optional: enable it to also see the built-in coding tools in the
 # merged registry. Without it the example still runs with its custom tools.
-required-features = ["sdk"]
+required-features = ["sdk", "sdk-testkit"]
 
 [dependencies]
 # The facade proper: the engine plus (optionally) the terminal front end.
 # Every feature below forwards to these crates; the facade adds no
 # dependencies of its own beyond what the `pir` binary needs to bootstrap.
 pir-core = { workspace = true }
+# The `pir js` / node-compat runner is a thin argv front end over the
+# standalone runtime crate (the same `run_script`/`run_eval` an embedder calls),
+# so the facade names it directly instead of reaching through `pir-core`.
+pir-js-runtime = { workspace = true }
 pir-tui = { workspace = true, optional = true }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "fs", "process", "signal"] }
@@ -322,6 +326,7 @@ full = [
     "mcp-sd",
     "brush",
     "session",
+    "compaction",
     "skills",
     "sdk",
     "client",
@@ -335,8 +340,15 @@ full = [
 # The durable runtime (a separate crate re-exported at `pir::durable`).
 durable = ["pir-core/durable"]
 session = ["pir-core/session", "pir-tui?/session"]
+# Alias of `session`: compaction shares the session switch (see the note in
+# pir-core/Cargo.toml and docs/crate-extraction.md).
+compaction = ["pir-core/compaction"]
 skills = ["pir-core/skills"]
 sdk = ["pir-core/sdk"]
+# Offline SDK test doubles (`pir::sdk::testing`): a scripted Provider, an
+# abortable Provider, and scripted replies. `sdk` alone is enough for an
+# embedder that brings its own provider; this is for tests that do not.
+sdk-testkit = ["pir-core/sdk-testkit"]
 minimal = ["pir-core/minimal"]
 # The embedded provider catalog. `sdk` implies it in `pir-core`, so an
 # `sdk`-bearing profile has it; this name exists so an embed that wants the
@@ -388,7 +400,15 @@ tools = [
     "tool-background",
 ]
 grep-find = ["pir-core/grep-find"]
-extensions = ["pir-core/extensions", "pir-tui?/extensions", "dep:rquickjs"]
+# `pir-js-runtime/js-engine` arms the standalone runner the `pir js` entry
+# calls; `pir-core/extensions` arms the same feature through its own edge, so
+# the two agree on one engine build.
+extensions = [
+    "pir-core/extensions",
+    "pir-tui?/extensions",
+    "pir-js-runtime/js-engine",
+    "dep:rquickjs",
+]
 # Tiered JIT for the JS extension runtime. Forwards to the engine, which
 # attaches the Cranelift backend to the extension runtime it already builds.
 # Deliberately *not* in `default`, and no shipped lane enables it: the backend
@@ -716,6 +736,10 @@ strip = "debuginfo"
 [workspace]
 members = [
     "crates/pir-core",
+    # The embedded QuickJS + Node-compat runtime. Leaf of the workspace graph:
+    # it depends on no other member, and `pir-core` depends on it (not the
+    # other way round), so the agent can be swapped out without the runtime.
+    "crates/pir-js-runtime",
     "crates/pir-tui",
     "crates/pi-phone-server",
     "site/server",
@@ -723,6 +747,11 @@ members = [
     "crates/pir-plugin-api",
     "crates/pir-telemetry",
     "crates/pir-ai-types",
+    # Conversation storage: the session tree + compaction algorithms. Leaf of
+    # the workspace graph (depends only on `pir-ai-types`); `pir-core` takes it
+    # behind its `session` / `compaction` features and re-exports it at the
+    # historical `crate::session_manager` / `crate::compaction` paths.
+    "crates/pir-session",
     "crates/pir-durable",
     "crates/pir-protocol",
     "crates/pir-builtins",
@@ -771,6 +800,9 @@ pir-plugin-api = { path = "crates/pir-plugin-api", version = "0.3.5-rc.1" }
 pir-protocol = { path = "crates/pir-protocol", version = "0.3.5-rc.1" }
 pir-telemetry = { path = "crates/pir-telemetry", version = "0.3.5-rc.1" }
 pir-ai-types = { path = "crates/pir-ai-types", version = "0.3.5-rc.1" }
+# `default-features = false`: each consumer names the planes it wants
+# (`session` for storage, `compaction` for the algorithms).
+pir-session = { path = "crates/pir-session", version = "0.3.5-rc.1", default-features = false }
 pir-durable = { path = "crates/pir-durable", version = "0.3.5-rc.1" }
 pir-builtin-subagent = { path = "crates/pir-builtin-subagent", version = "0.3.5-rc.1" }
 pir-builtin-mode = { path = "crates/pir-builtin-mode", version = "0.3.5-rc.1" }
@@ -783,6 +815,10 @@ pir-builtin-todo = { path = "crates/pir-builtin-todo", version = "0.3.5-rc.1" }
 pir-builtin-memory = { path = "crates/pir-builtin-memory", version = "0.3.5-rc.1" }
 pir-builtin-phone = { path = "crates/pir-builtin-phone", version = "0.3.5-rc.1" }
 pir-builtins = { path = "crates/pir-builtins", version = "0.3.5-rc.1", default-features = false }
+# The embedded JS runtime. `pir-core` takes it with `default-features = false`
+# and forwards the features it needs, so a `--no-default-features` build can
+# still skip the engine entirely.
+pir-js-runtime = { path = "crates/pir-js-runtime", version = "0.3.5-rc.1", default-features = false }
 pir-core = { path = "crates/pir-core", version = "0.3.5-rc.1", default-features = false }
 pir-tui = { path = "crates/pir-tui", version = "0.3.5-rc.1" }
 # Not published (`publish = false`): the auxiliary phone relay binary the dev

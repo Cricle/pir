@@ -405,11 +405,16 @@ async fn extension_handled_bash_is_recorded_and_honors_the_exclude_flag() {
         serde_json::json!("EXT_KEEP_OUTPUT"),
         "{response}"
     );
+    // The response is the handler's `BashResult` verbatim — upstream's
+    // `success(id, "bash", eventResult.result)`. `exitCode` carries the
+    // outcome; there is no separate `isError` key, because upstream never
+    // sends one.
     assert_eq!(
-        response["data"]["isError"],
-        serde_json::json!(false),
+        response["data"]["exitCode"],
+        serde_json::json!(0),
         "{response}"
     );
+    assert_eq!(response["data"]["cancelled"], serde_json::json!(false), "{response}");
 
     // `Handled` + `excludeFromContext`: recorded, but out of the context.
     let response = send_bash(&mut client, "h-excl", "ext-handled-excluded", true).await;

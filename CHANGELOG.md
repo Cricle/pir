@@ -1,5 +1,145 @@
 # Changelog
 
+## Unreleased
+
+### Crate extraction
+
+- **`pir-session`**: the append-only JSONL session tree, its projections and
+  search/retention, the `memmap2` tail-page reader, and the compaction
+  algorithms built on them (~21.5k lines) moved out of `pir-core` into their
+  own engine-free crate. `process_probe` and `file_identity` travel with it.
+  `pir-core` re-exports every module at its historical path, so no call site
+  changed. The crate depends only on `pir-ai-types` (verified by the engine
+  back-edge gate and `cargo tree`). Its `session` feature drops the persistence
+  plane — a working in-memory `SessionManager` remains — so
+  `--no-default-features` is still a runnable agent.
+- `pir-ai-types` gained the shared leaves this needed: agent/session `paths`,
+  `seam::{CompactionFn, CompleteFn}`, the Unicode-aware `tokens` estimators,
+  the `CompactionConfig`/`CompactionResult` data types, and the `PathEntry*`
+  metadata. The settings adapters that name engine types stayed in
+  `agent_session/compaction_settings.rs`.
+- **`compaction` is not independently switchable.** Its engine-side glue is
+  2,051 lines of `impl AgentSession` with 44 compile-time references into the
+  algorithm API; stubbing it would fork six files. `compaction` is therefore a
+  marker alias of `session` (both on together), documented in
+  `docs/crate-extraction.md`. The two *supported* profiles are full and
+  `--no-default-features`.
+- Release/publish order, `scripts/feature_matrix.sh`, both source-hygiene and
+  unsafe gates, and the unsafe allowlist were updated for the new crate.
+
+The Rust SDK stopped re-growing the engine. Four helpers that duplicated core
+implementations line-for-line are gone, the SDK's terminal-state type is the
+only one, and the surface that every embedder was hand-writing moved into the
+crate: a preset for offline runs, a one-call provider path, a text-returning
+`ask`, a concrete event stream, and offline test doubles behind
+`sdk-testkit`.
+
+### Builtins
+
+- **One metadata owner.** `pir_builtins::KNOWN_BUILTINS` is now the only
+  table carrying every builtin fact — order, default-enable, replaceable and
+  host feature — and `pir-core`'s factory table reads its flags from it
+  (`known_or_panic`), so the two hand-maintained 12-row copies and the
+  agreement test's duplicate assertions are gone. `BuiltinCatalog` is a static
+  view: the unused `install_builtin_catalog` / `BuiltinResolver` seam (and its
+  `_with_catalog` loader variants) is removed. This is an RC-internal API
+  shrinkage; no in-tree caller existed.
+- **Dead duplicates deleted.** `mode/mod.rs` dropped ~90 lines of byte-identical
+  `FOREMAN_PROMPT` / `PLAN_PROMPT` / `FOREMAN_SECTION` copies; `todo`
+  returns through `engine_result(build_response(...))` and uses
+  `state.visible_tasks()` / `TaskStatus::glyph()`; `phone` delegates
+  `quota_visible` and its host-event table to the crate; `tool-repair`'s
+  engine wrapper now embeds the crate's protocol shell instead of keeping a
+  second model-id cache and a duplicate gate rule.
+- **Constants and names have one source.** `context-mode`'s query caps and
+  `check_query_limits` live in the crate and the three `ctx_*` validation
+  sites share them; `mcp`, `codemode` and `tool-search` are non-optional
+  `pir-core` dependencies so their names are re-exported, not restated; the
+  26 `PluginInfo::builtin("<literal>")` sites became crate `PLUGIN_NAME`
+  constants through `builtin_plugin_info`.
+- **One plugin shell.** `pir_plugin_api::builtin_plugin!` generates the
+  identity shell (name, struct, `new`, `Default`, `BuiltinPlugin` impl,
+  factory) for the nine stateless crates, and `PluginInfo::builtin_replaceable`
+  keeps the `replaceable: true` rule in one call. `format_tokens` and the
+  `truncate_chars*` family are single definitions (`truncate_chars_with_marker`,
+  `truncate_chars_trimmed`, `truncate_chars_with_ellipsis`), and
+  `plugins/subagent/results.rs` reads its typed result row directly instead of
+  re-serializing the whole transcript per status check.
+
+Behavior is unchanged: the builtin order, default set, model-visible text and
+tool names are identical; the trimmed build still compiles out exactly the same
+features.
+
+A second cleanup pass removes the remaining hand-maintained name copies:
+`pir_plugin_api::builtin_names` now owns the twelve builtin names and the
+catalog rows, protocol shells and core factory table all reference it. The
+`active_builtin_catalog` alias and the intermediate
+`run_rpc_with_tool_selection` forwarder are gone (RC-internal API shrinkage;
+`run_rpc_with_options` is the single entry). `context-mode` shares one query
+extractor and one source-label helper; `ctx_batch` now keeps its reply within
+the advertised 16 KiB and Windows source labels compare Unicode case folds
+rather than only ASCII. `tool_search` no longer holds the active-set write lock
+during BM25 ranking, and parallel searches union into the lock's current value
+instead of overwriting each other. Subagent parallel summaries and the live
+activity board no longer serialize the whole child transcript per update. The
+builtin bridge preserves a protocol plugin's "handled" decision for every event
+family and carries `timed_out` from protocol errors instead of hard-coding it.
+
+### SDK
+
+- **De-duplicated the builder against the core.** `AgentBuilder::build`'s
+  explicit-agent-dir path re-implemented the whole pi environment loader
+  (settings, `models.json`, credential templates, catalog, default seeding,
+  ~150 lines) and had drifted from it: it never applied the Claude Code
+  compatibility layer and turned settings diagnostics into build failures.
+  It now calls one loader,
+  `ai::providers::load_pi_environment_in_hermetic`, and the SDK documents the
+  single intentional difference (no `ANTHROPIC_*` bootstrapping for an
+  explicit directory) instead of maintaining it in a second copy. The
+  `has_configured_auth_in`, `default_session_dir_in` and
+  `tool_name_pattern_matches` copies went the same way — the core versions
+  were already `pub`.
+- **`AgentOutcome` is the only terminal-state type.** The intermediate
+  `LoopOutcome` struct (a third representation of `LoopResult`) is deleted;
+  `prompt` and the streaming capture both construct `AgentOutcome` directly
+  from the loop result.
+- **`core_registry()` is built once per process** instead of on every tool
+  factory call (`create_coding_tools`, `create_tool`, ...).
+- **New: `AgentBuilder::hermetic()`** — `no_session()` + `no_compaction()` +
+  `thinking_level(Off)` in one call, the three-call block that appeared 30+
+  times in this tree. Later setters still win.
+- **New: `AgentBuilder::provider(arc)` / `provider_model(arc, "id")`** — wraps
+  a `Provider` you already have in the private registry and picks its first
+  declared model (or the named one). A provider declaring no usable model
+  fails `build()` with `SdkError::NoModel` listing what it does declare,
+  instead of falling through to environment resolution.
+- **New: `Agent::ask(text)`** — `prompt()` plus `message_text()`.
+- **`Agent::prompt` runs on the SDK's 16 MiB worker thread**, like
+  `prompt_stream` already did. The boxed future is unchanged, so constructing
+  it stays cheap (the 64 KiB small-stack assertion still holds); polling no
+  longer nests the session state machine on the caller's stack, which removes
+  the reason every example (and embedder) needed a `run_big_stack` wrapper on
+  Windows in unoptimized builds.
+- **New: `EventStream`** — `prompt_stream*` now returns a concrete `Unpin`
+  stream with inherent `recv()` / `try_recv()`, so consumers no longer need
+  `futures_util` (it still implements `Stream`, so `.next()` keeps working).
+- **New: `SdkEvent::kind()` / `text_delta()` / `is_thinking()` /
+  `is_terminal()`** — the stable wire name and the common projections, for
+  consumers that do not want a 34-arm `match`.
+- **New: `pir::sdk::testing` behind `sdk-testkit`** — `ScriptedProvider`,
+  `AbortableProvider`, `text_message`, `tool_calls_message`, `user_texts`, and
+  the mock `model()`. This block used to exist only in `examples/common/mod.rs`
+  (~500 lines every embedder copied). The example module now re-exports it and
+  keeps only `EchoTool` and the printing helpers.
+- **`pir::sdk::{model, ModelSpec}` are exported** so an embedder builds a
+  `Model` with the one shared constructor instead of the 30-field literal.
+- `examples/quickstart.rs` is now a plain `#[tokio::main]` program with no
+  `mod common`, no big-stack wrapper, and no three-call preset.
+- `examples/mini_coding.rs` uses the bash tool's actual command transport
+  (`PI_BASH_COMMAND` for Git Bash on Windows) when it re-runs the repaired
+  project, instead of passing the command on argv to a shell that reads it from
+  the environment.
+
 ## 0.3.5-rc.1 (2026-12-11)
 
 Modes became plugins, a subagent call stopped blocking the parent's turn,

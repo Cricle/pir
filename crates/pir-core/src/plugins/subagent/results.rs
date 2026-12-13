@@ -124,6 +124,29 @@ impl SingleResult {
         }
     }
 
+    /// Live-preview rows: only the latest assistant message, with the same
+    /// bounding policy as [`Self::bounded_messages`].
+    ///
+    /// A running child emits one activity update per turn; serializing its
+    /// whole transcript each time is O(n²) for a long task and every earlier
+    /// row is immediately replaced. The settled update ([`Self::finish`] in
+    /// the activity board) builds the full bounded transcript once.
+    pub(super) fn bounded_messages_live(&self) -> Vec<JsonValue> {
+        let last = self
+            .messages
+            .iter()
+            .rposition(|message| matches!(message, Message::Assistant(_)));
+        let slice = match last {
+            Some(index) => &self.messages[index..=index],
+            None => &[],
+        };
+        let (messages, _) = bounded_messages_json(slice);
+        match messages {
+            JsonValue::Array(entries) => entries,
+            _ => Vec::new(),
+        }
+    }
+
     /// Live-update shape: the final (settled) result keeps the bounded full
     /// transcript via [`Self::to_json`]; a per-turn partial only needs the
     /// latest assistant message for the panel preview. Serializing the whole
@@ -237,11 +260,20 @@ impl SingleResult {
 /// Whether a result counts as failed (upstream `isFailedResult`; pir has no
 /// exit code — the child run error plays that role).
 ///
-/// The rule lives in the engine-free `pir-builtin-subagent` crate. `length` is
-/// output truncation: the child did not finish the task it was given, so it
-/// must not be treated as a successful worker or a passing reviewer.
+/// The rule mirrors the engine-free `pir-builtin-subagent` crate's
+/// `is_failed`, but reads this row's typed fields directly: projecting the
+/// whole transcript through [`to_crate_result`] on every status check
+/// re-serialized every message for one `Option<String>` comparison. The
+/// `results_projection_matches_the_crate` test keeps the two definitions in
+/// lockstep, so this stays a projection-free fast path rather than a second
+/// rule. `length` is output truncation: the child did not finish the task it
+/// was given, so it must not be treated as a successful worker or a passing
+/// reviewer.
 pub fn is_failed(result: &SingleResult) -> bool {
-    pir_builtin_subagent::is_failed(&to_crate_result(result))
+    matches!(
+        result.stop_reason.as_deref(),
+        Some("error") | Some("aborted") | Some("length")
+    ) || result.stderr.is_some()
 }
 
 /// Project the engine's result row onto the crate's host-neutral row.
@@ -251,6 +283,10 @@ pub fn is_failed(result: &SingleResult) -> bool {
 /// engine's message model). The engine's `Message` serializer is hand-written
 /// precisely so a JSON hop round-trips losslessly, and the result-formatting
 /// helpers only ever read `role`/`content`, so the projection is exact.
+/// The only user of the full crate projection is the parity test below and
+/// the crate's own aggregate entry; the host's hot path uses the light
+/// projection in [`aggregate_parallel_text`].
+#[cfg(test)]
 fn to_crate_result(result: &SingleResult) -> pir_builtin_subagent::SingleResult {
     pir_builtin_subagent::SingleResult {
         agent: result.agent.clone(),
@@ -307,8 +343,20 @@ pub fn get_final_output(messages: &[Message]) -> Option<String> {
 
 /// Model-visible output of one result with the upstream error-text
 /// precedence: errorMessage → stderr → final output → "(no output)".
+///
+/// Reads the typed row directly for the same reason as [`is_failed`]; the
+/// transcript only reaches the crate in [`aggregate_parallel_text`], the one
+/// formatter that needs its JSON rows.
 pub fn result_output(result: &SingleResult) -> String {
-    pir_builtin_subagent::result_output(&to_crate_result(result))
+    if is_failed(result) {
+        return result
+            .error_message
+            .clone()
+            .or_else(|| result.stderr.clone())
+            .or_else(|| get_final_output(&result.messages))
+            .unwrap_or_else(|| "(no output)".to_owned());
+    }
+    get_final_output(&result.messages).unwrap_or_else(|| "(no output)".to_owned())
 }
 
 /// UTF-8-bounded 50 KB truncation of parallel per-task output (upstream
@@ -325,12 +373,27 @@ pub fn apply_previous(task: &str, previous: &str) -> String {
 
 /// The aggregate parallel result text (upstream summaries format).
 ///
-/// The format lives in the engine-free crate; this projects the engine rows
-/// onto its neutral rows (see [`to_crate_result`]).
+/// The rule and wording live in the engine-free crate. This host path projects
+/// only the fields the formatter reads (agent, pending, failed, output), so a
+/// large child transcript is never re-serialized just to format the summary.
+/// [`to_crate_result`] stays for the parity test that pins both projections.
 pub fn aggregate_parallel_text(results: &[SingleResult]) -> String {
-    let rows: Vec<pir_builtin_subagent::SingleResult> =
-        results.iter().map(to_crate_result).collect();
-    pir_builtin_subagent::aggregate_parallel_text(&rows)
+    let outputs: Vec<String> = results.iter().map(result_output).collect();
+    let rows: Vec<pir_builtin_subagent::LightResult<'_>> = results
+        .iter()
+        .zip(outputs.iter())
+        .map(|(result, output)| {
+            let failed = is_failed(result);
+            pir_builtin_subagent::LightResult {
+                agent: &result.agent,
+                pending: result.pending,
+                failed,
+                stop_reason: result.stop_reason.as_deref(),
+                output,
+            }
+        })
+        .collect();
+    pir_builtin_subagent::aggregate_parallel_text_light(&rows)
 }
 
 /// Builder for the persisted `details` payload (upstream `SubagentDetails`).
@@ -396,5 +459,51 @@ impl DetailsBuilder {
                 }),
         );
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The projection-free fast paths must agree with the crate rule they
+    /// mirror. If a new stop reason (or a new failure input) is added on one
+    /// side, this test fails instead of the two definitions drifting.
+    #[test]
+    fn results_projection_matches_the_crate() {
+        let mut fixtures = vec![
+            SingleResult::failed("a", "t", "boom".to_owned(), None),
+            SingleResult::placeholder("a", "t"),
+        ];
+        let mut length = SingleResult::placeholder("a", "t");
+        length.pending = false;
+        length.stop_reason = Some("length".to_owned());
+        fixtures.push(length);
+        let mut done = SingleResult::placeholder("a", "t");
+        done.pending = false;
+        done.stop_reason = Some("stop".to_owned());
+        done.messages.push(Message::Assistant(crate::ai::types::AssistantMessage {
+            content: vec![crate::ai::types::ContentBlock::Text(
+                crate::ai::types::TextContent {
+                    text: "done text".to_owned(),
+                    text_signature: None,
+                },
+            )],
+            ..Default::default()
+        }));
+        fixtures.push(done);
+
+        for result in &fixtures {
+            let projected = to_crate_result(result);
+            assert_eq!(is_failed(result), pir_builtin_subagent::is_failed(&projected));
+            assert_eq!(result_output(result), pir_builtin_subagent::result_output(&projected));
+        }
+
+        // The host's light aggregate must stay byte-identical to the crate's
+        // full aggregate projection.
+        let full = pir_builtin_subagent::aggregate_parallel_text(
+            &fixtures.iter().map(to_crate_result).collect::<Vec<_>>(),
+        );
+        assert_eq!(aggregate_parallel_text(&fixtures), full);
     }
 }

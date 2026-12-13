@@ -197,17 +197,17 @@ pub fn format_todos_command(state: &TodoState) -> Option<String> {
     }
 
     let mut lines: Vec<String> = vec![header.join(" · ")];
-    for (title, glyph, group) in [
-        ("── Pending ──", "○", &pending),
-        ("── In Progress ──", "◐", &in_progress),
-        ("── Completed ──", "✓", &completed),
+    for (title, status, group) in [
+        ("── Pending ──", TaskStatus::Pending, &pending),
+        ("── In Progress ──", TaskStatus::InProgress, &in_progress),
+        ("── Completed ──", TaskStatus::Completed, &completed),
     ] {
         if group.is_empty() {
             continue;
         }
         lines.push(title.to_owned());
         for task in group {
-            lines.push(format_command_task_line(task, glyph));
+            lines.push(format_command_task_line(task, status.glyph()));
         }
     }
     Some(lines.join("\n"))

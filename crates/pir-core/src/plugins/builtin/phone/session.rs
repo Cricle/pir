@@ -1953,18 +1953,17 @@ pub fn map_host_event(event: &Value, config: &BridgeConfig) -> Option<MappedEven
             event,
             tool_payload(event, config.tool_text_cap_chars.max(1)),
         )),
-        "response"
-        | "message_start"
-        | "message_end"
-        | "extension_ui_request"
-        | "queue_update"
-        | "agent_start"
-        | "agent_end"
-        | "compaction_start"
-        | "compaction_end"
-        | "auto_retry_start"
-        | "auto_retry_end" => Some(rpc_envelope(event, event.clone())),
-        name if name.starts_with("phone.custom.") => Some(rpc_envelope(event, event.clone())),
+        // The remaining pass-through host events are owned by the engine-free
+        // crate's one list (`status`, `message_update` and the three
+        // `tool_execution_*` names were already handled above with their own
+        // shaping). Reading the list instead of restating it keeps a new host
+        // event from being silently dropped here.
+        name if pir_builtin_phone::PHONE_HOST_EVENT_NAMES.contains(&name) => {
+            Some(rpc_envelope(event, event.clone()))
+        }
+        name if name.starts_with(pir_builtin_phone::PHONE_CUSTOM_EVENT_PREFIX) => {
+            Some(rpc_envelope(event, event.clone()))
+        }
         _ => None,
     }?;
     Some(MappedEvent::Line(mapped))

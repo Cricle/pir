@@ -551,7 +551,7 @@ pub fn resolve_tool_selection_with_availability_and_profile(
 /// The tool-name → cargo-feature table for surfaces a full build registers but
 /// a trimmed build compiles out.
 ///
-/// Mirrors [`crate::plugins::builtin::BUILTIN_FEATURES`] for the tool names the
+/// Mirrors [`crate::plugins::builtin::KNOWN_BUILTINS`] for the tool names the
 /// builtin plugins register: `subagent`/`todo`/`codemode` are both the
 /// builtin and the tool name, `tool-search` registers `tool_search`, and the
 /// `context-mode` builtin registers the `ctx_*` family. Each core built-in tool
@@ -591,17 +591,6 @@ const TOOL_SURFACE_FEATURES: &[(&str, &str)] = &[
     ("todo", "todo"),
     ("memory", "memory"),
     ("codemode", "extensions"),
-    ("ctx_execute", "context-mode"),
-    ("ctx_execute_file", "context-mode"),
-    ("ctx_batch_execute", "context-mode"),
-    ("ctx_batch", "context-mode"),
-    ("ctx_index", "context-mode"),
-    ("ctx_search", "context-mode"),
-    ("ctx_resume", "context-mode"),
-    ("ctx_fetch_and_index", "context-mode"),
-    ("ctx_stats", "context-mode"),
-    ("ctx_purge", "context-mode"),
-    ("ctx_doctor", "context-mode"),
 ];
 
 /// The `builtin:<name>` a tool name lives in, when that tool is registered by a
@@ -618,17 +607,6 @@ const TOOL_TO_BUILTIN: &[(&str, &str)] = &[
     ("memory", "memory"),
     ("codemode", "codemode"),
     ("tool_search", "tool-search"),
-    ("ctx_execute", "context-mode"),
-    ("ctx_execute_file", "context-mode"),
-    ("ctx_batch_execute", "context-mode"),
-    ("ctx_batch", "context-mode"),
-    ("ctx_index", "context-mode"),
-    ("ctx_search", "context-mode"),
-    ("ctx_resume", "context-mode"),
-    ("ctx_fetch_and_index", "context-mode"),
-    ("ctx_stats", "context-mode"),
-    ("ctx_purge", "context-mode"),
-    ("ctx_doctor", "context-mode"),
 ];
 
 /// The `builtin:<name>` entries a tool selection requires to actually resolve.
@@ -652,10 +630,15 @@ pub fn builtin_paths_for_selected_tools(names: &[String]) -> Vec<std::path::Path
         if plain.contains('*') || plain.starts_with('+') || plain.starts_with('-') {
             continue;
         }
-        let Some((_, builtin)) = TOOL_TO_BUILTIN.iter().find(|(tool, _)| *tool == plain) else {
-            continue;
+        // The `ctx_*` family is one builtin with twelve tool names; the list
+        // lives in `pir-builtin-context-mode` so this table does not restate
+        // it.
+        let builtin = match TOOL_TO_BUILTIN.iter().find(|(tool, _)| *tool == plain) {
+            Some((_, builtin)) => *builtin,
+            None if is_context_mode_tool(plain) => "context-mode",
+            None => continue,
         };
-        if seen.insert(*builtin) {
+        if seen.insert(builtin) {
             paths.push(std::path::PathBuf::from(format!(
                 "{}{}",
                 crate::plugins::BUILTIN_PATH_PREFIX,
@@ -664,6 +647,26 @@ pub fn builtin_paths_for_selected_tools(names: &[String]) -> Vec<std::path::Path
         }
     }
     paths
+}
+
+/// Whether `name` is one of the `ctx_*` tools the context-mode builtin owns.
+///
+/// The names are gated on the crate dependency rather than named
+/// unconditionally: `pir-builtin-context-mode` is optional, so a build without
+/// the `context-mode` feature must not reference it. Its `TOOL_NAMES` array is
+/// the one authoritative list when the crate IS present.
+fn is_context_mode_tool(name: &str) -> bool {
+    #[cfg(feature = "context-mode")]
+    {
+        pir_builtin_context_mode::TOOL_NAMES.contains(&name)
+    }
+    #[cfg(not(feature = "context-mode"))]
+    {
+        // The feature is off, so `compiled_out_tool_feature` reports the row
+        // from its own table below; nothing here should claim the name.
+        let _ = name;
+        false
+    }
 }
 
 /// Whether `feature` is compiled into this build (a compile-time constant per
@@ -700,6 +703,9 @@ fn tool_feature_compiled_in(feature: &str) -> bool {
 /// enabled feature: those stay silent (an unknown name is upstream's silent
 /// drop).
 pub fn compiled_out_tool_feature(name: &str) -> Option<&'static str> {
+    if is_context_mode_tool(name) {
+        return (!cfg!(feature = "context-mode")).then_some("context-mode");
+    }
     let (_, feature) = TOOL_SURFACE_FEATURES
         .iter()
         .find(|(tool, _)| *tool == name)?;
@@ -1089,8 +1095,9 @@ pub fn tool_pattern_matches(pattern: &str, text: &str) -> bool {
 /// registers AFTER the selection was resolved is excluded exactly like one
 /// that was already registered. Only `*` is a wildcard; `?` is literal and
 /// matching is case-sensitive ([`tool_pattern_matches`]).
-pub fn tool_excluded_by(exclusions: &[String], name: &str) -> bool {
+pub fn tool_excluded_by<S: AsRef<str>>(exclusions: &[S], name: &str) -> bool {
     exclusions.iter().any(|entry| {
+        let entry = entry.as_ref();
         if entry.contains('*') {
             tool_pattern_matches(entry, name)
         } else {

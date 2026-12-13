@@ -1011,12 +1011,12 @@ fn tool_result_title(tool: &str, input: Option<&JsonValue>) -> String {
             .or_else(|| input.get("file_path"))
             .and_then(JsonValue::as_str)
         {
-            return Some(truncate_chars(path.trim(), 80));
+            return Some(truncate_chars_trimmed(path.trim(), 80));
         }
         input
             .get("command")
             .and_then(JsonValue::as_str)
-            .map(|command| truncate_chars(command.split_whitespace().next().unwrap_or(""), 80))
+            .map(|command| truncate_chars_trimmed(command.split_whitespace().next().unwrap_or(""), 80))
     });
     match detail.filter(|detail| !detail.is_empty()) {
         Some(detail) => format!("{tool}: {detail}"),
@@ -1027,7 +1027,7 @@ fn tool_result_title(tool: &str, input: Option<&JsonValue>) -> String {
 /// UTF-8-boundary and char-count truncation, owned by the engine-free crate
 /// (the index and tool results store valid text; a byte-index cut inside a
 /// multi-byte char would panic).
-pub(super) use pir_builtin_context_mode::{truncate_chars, truncate_utf8};
+pub(super) use pir_builtin_context_mode::{truncate_chars_trimmed, truncate_utf8};
 
 // ---------------------------------------------------------------------------
 // The builtin plugin
@@ -1066,9 +1066,7 @@ impl ContextModePlugin {
     /// before the database is first opened.
     #[doc(hidden)]
     pub fn with_retention_limits(path: impl Into<PathBuf>, limits: index::RetentionLimits) -> Self {
-        let mut info = PluginInfo::builtin("context-mode");
-        info.replaceable = crate::plugins::builtin::builtin_extension_def("context-mode")
-            .is_some_and(|def| def.replaceable);
+        let info = crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
         Self {
             info,
             state: Arc::new(ContextModeState::new_with_limits(
@@ -1080,9 +1078,7 @@ impl ContextModePlugin {
     }
 
     fn build(db_path: Option<PathBuf>, db_base_dir: Option<PathBuf>) -> Self {
-        let mut info = PluginInfo::builtin("context-mode");
-        info.replaceable = crate::plugins::builtin::builtin_extension_def("context-mode")
-            .is_some_and(|def| def.replaceable);
+        let info = crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
         Self {
             info,
             state: Arc::new(ContextModeState::new(db_path, db_base_dir)),

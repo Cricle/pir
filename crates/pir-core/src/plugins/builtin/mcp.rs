@@ -937,8 +937,7 @@ impl McpPlugin {
     /// [`AgentPlugin::on_reload`], which moves both together.
     pub fn with_cwd(agent_dir: &std::path::Path, cwd: &std::path::Path) -> Self {
         let manager = McpManager::new(agent_dir, cwd);
-        let mut info = PluginInfo::builtin("mcp");
-        info.replaceable = super::builtin_extension_def("mcp").is_some_and(|def| def.replaceable);
+        let info = super::builtin_plugin_info(pir_builtin_mcp::PLUGIN_NAME);
         Self {
             info,
             manager,

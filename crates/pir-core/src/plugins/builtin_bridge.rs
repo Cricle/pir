@@ -8,11 +8,10 @@
 //! - **runtime state** (QuickJS, SQLite, rmcp transports, `AgentSession`, tool
 //!   registration) stays in this crate, behind [`AgentPlugin`].
 //!
-//! [`BuiltinPluginAdapter`] is the seam. It lets an application layer install a
-//! catalog whose implementations come from outside this crate
-//! ([`super::install_builtin_catalog`] with a [`BuiltinResolver`]) without the
-//! host knowing any concrete plugin type: the resolver hands back
-//! `Arc<dyn BuiltinPlugin>`, the adapter presents it as `Arc<dyn AgentPlugin>`.
+//! [`BuiltinPluginAdapter`] is the seam. It lets an application layer present
+//! a `pir_plugin_api::BuiltinPlugin` as an engine `AgentPlugin` without the
+//! host knowing any concrete plugin type: the adapter takes
+//! `Arc<dyn BuiltinPlugin>` and presents it as `Arc<dyn AgentPlugin>`.
 //!
 //! ## What the adapter translates
 //!
@@ -29,8 +28,6 @@
 //! canonical "raw result JSON for this event name" decoder the JS bridge uses.
 //! A protocol plugin therefore writes the same wire shape a JS extension
 //! returns and gets identical merge semantics for free.
-//!
-//! [`BuiltinResolver`]: super::BuiltinResolver
 
 use std::sync::Arc;
 
@@ -109,7 +106,10 @@ pub fn outcome_from_protocol(event: &str, outcome: api::PluginEventOutcome) -> P
                 consume: true,
                 data: None,
             },
-            _ => PluginEventOutcome::None,
+            // There is no event-specific result shape to fill in, but the
+            // handler still consumed the event: stop dispatch without writing
+            // a bogus payload result (the merge layer's `Handled` variant).
+            _ => PluginEventOutcome::Handled,
         },
         // A real return value: decode it exactly like a JS handler's result so
         // both faces share one interpretation of the wire shape.
@@ -125,11 +125,11 @@ pub fn outcome_from_protocol(event: &str, outcome: api::PluginEventOutcome) -> P
             }
             PluginEventOutcome::Error {
                 error: errors
-                    .into_iter()
-                    .map(|error| error.message)
+                    .iter()
+                    .map(|error| error.message.as_str())
                     .collect::<Vec<_>>()
                     .join("; "),
-                timed_out: false,
+                timed_out: errors.iter().any(|error| error.timed_out),
             }
         }
     }

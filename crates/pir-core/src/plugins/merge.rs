@@ -85,6 +85,12 @@ impl MergedEmit {
 
         match outcome {
             PluginEventOutcome::None => {}
+            PluginEventOutcome::Handled => {
+                // A protocol plugin consumed the event without a wire result.
+                // Stop dispatch, but leave `result` untouched so consumers
+                // never read a boolean/object where this event has no shape.
+                self.stop = true;
+            }
             // Already converted into an isolated error above.
             PluginEventOutcome::Error { .. } => {}
             PluginEventOutcome::Js { result, errors } => {

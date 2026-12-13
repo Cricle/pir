@@ -141,6 +141,9 @@ where
                 .build()
                 .expect("build tokio runtime");
             rt.block_on(async move {
+                // The SDK session-manager ops (`pirSession*`) are a host seam:
+                // a front end installs them before the first runtime is built.
+                pir::extensions::host_seams::register();
                 let runtime = ExtensionRuntime::new(extension_config(&cwd))
                     .await
                     .expect("extension runtime");

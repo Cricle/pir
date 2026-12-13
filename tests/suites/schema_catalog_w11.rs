@@ -741,8 +741,18 @@ fn settings_schema_nested_objects_match_their_structs() {
         ("ThinkingBudgetsSettings", "thinkingBudgets"),
     ];
 
+    // `ExtensionLimitsSettings` is owned by the standalone runtime crate (the
+    // engine resolves its own limits); every other nested object is defined in
+    // the host settings schema.
+    let limits_source =
+        read_source("crates/pir-js-runtime/src/limits_settings.rs");
     for (struct_name, key_path) in cases {
-        let rust: BTreeSet<String> = struct_fields(&source, struct_name)
+        let source_for = if *struct_name == "ExtensionLimitsSettings" {
+            limits_source.as_str()
+        } else {
+            source.as_str()
+        };
+        let rust: BTreeSet<String> = struct_fields(source_for, struct_name)
             .into_iter()
             .map(|field| camel_case(&field))
             .collect();

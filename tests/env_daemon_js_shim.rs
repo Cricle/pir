@@ -24,7 +24,7 @@ use pir::extensions::{ExtensionConfig, ExtensionRuntime};
 use serde_json::{json, Value};
 
 /// The shim under test, included as source so the fixture copy is byte-identical.
-const SHIM: &str = include_str!("../crates/pir-core/src/extensions/api/js/pi_env_shim.js.txt");
+const SHIM: &str = include_str!("../crates/pir-js-runtime/assets/js/pi_env_shim.js.txt");
 
 /// The fixture extension: registers one tool that drives the env client and
 /// reports everything it saw as JSON.

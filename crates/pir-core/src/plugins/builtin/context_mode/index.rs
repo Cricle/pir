@@ -75,11 +75,10 @@ pub const FETCH_CACHE_MAX_ROWS: usize = 256;
 pub const FETCH_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Upper bound on the number of queries in one `ctx_search` call.
-pub const MAX_SEARCH_QUERIES: usize = 32;
-
-/// Upper bound on one query's length (bytes), so a call cannot force the
-/// FTS expression builder / SQL statement to process arbitrary payloads.
-pub const MAX_QUERY_BYTES: usize = 512;
+///
+/// Owned by the engine-free crate (it also validates `ctx_batch`); re-exported
+/// so both tool paths and the crate cannot drift.
+pub use pir_builtin_context_mode::{MAX_QUERY_BYTES, MAX_SEARCH_QUERIES};
 
 /// Files larger than this are skipped by the directory walk.
 const MAX_INDEX_FILE_BYTES: u64 = MAX_FILE_BYTES;
@@ -2989,29 +2988,7 @@ BM25-ranked sections with line hints"
 
     fn run(&self, args: &serde_json::Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
         let state = Arc::clone(&self.state);
-        let mut queries: Vec<String> = args
-            .get("queries")
-            .and_then(serde_json::Value::as_array)
-            .map(|queries| {
-                queries
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|query| !query.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if queries.is_empty() {
-            if let Some(query) = args
-                .get("query")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|query| !query.is_empty())
-            {
-                queries.push(query.to_owned());
-            }
-        }
+        let mut queries = pir_builtin_context_mode::query_list(args, true);
         let source = args
             .get("source")
             .and_then(serde_json::Value::as_str)
@@ -3059,23 +3036,16 @@ BM25-ranked sections with line hints"
                     "ctx_search: provide `queries` (an array of strings) or `query` (a single string)",
                 );
             }
-            if queries.len() > MAX_SEARCH_QUERIES {
-                return ToolResult::error(format!(
-                    "ctx_search: at most {MAX_SEARCH_QUERIES} queries are allowed per call (got {})",
-                    queries.len()
-                ));
-            }
-            if let Some((index, query)) = queries
-                .iter()
-                .enumerate()
-                .filter(|(_, query)| !query.is_empty())
-                .find(|(_, query)| query.len() > MAX_QUERY_BYTES)
-            {
-                return ToolResult::error(format!(
-                    "ctx_search: query #{} is {} bytes; each query is limited to {MAX_QUERY_BYTES} bytes",
-                    index + 1,
-                    query.len()
-                ));
+            if let Err(error) = pir_builtin_context_mode::check_query_limits(&queries) {
+                return ToolResult::error(match error {
+                    pir_builtin_context_mode::QueryLimitError::TooMany { got } => format!(
+                        "ctx_search: at most {MAX_SEARCH_QUERIES} queries are allowed per call (got {got})"
+                    ),
+                    pir_builtin_context_mode::QueryLimitError::TooLong { index, bytes } => format!(
+                        "ctx_search: query #{} is {bytes} bytes; each query is limited to {MAX_QUERY_BYTES} bytes",
+                        index + 1
+                    ),
+                });
             }
             match state
                 .index

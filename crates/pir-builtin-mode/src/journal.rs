@@ -762,7 +762,12 @@ fn session_shell_call_hashes(path: &Path) -> Option<Vec<u64>> {
 }
 
 /// Collect shell tool-call ids from one message's content blocks.
-fn collect_shell_call_hashes(message: &serde_json::Value, hashes: &mut Vec<u64>) {
+///
+/// Shared with the engine's live approval path (`builtin::mode`'s
+/// `shell_call_baseline`), which used to carry a byte-identical copy: the two
+/// baselines must hash exactly the same calls or a pre-approval command could
+/// satisfy the execution contract.
+pub fn collect_shell_call_hashes(message: &serde_json::Value, hashes: &mut Vec<u64>) {
     let Some(blocks) = message.get("content").and_then(serde_json::Value::as_array) else {
         return;
     };

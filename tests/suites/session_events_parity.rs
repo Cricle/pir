@@ -3075,7 +3075,12 @@ async fn rpc_steer_and_clear_queue_stream_queue_update_frames() {
         } else if line["command"] == serde_json::json!("steer")
             && line["id"] == serde_json::json!("s-1")
         {
-            assert_eq!(line["data"]["disposition"], serde_json::json!("handled"));
+            // The queue answer is `"queued"` unconditionally: upstream's
+            // `_queueUserInput` returns it on every path that reaches the
+            // steer/follow-up queue, and pir adopted that in PIR-BIN-136 (an
+            // idle session used to answer `"handled"` for a message that was
+            // in fact parked in the queue).
+            assert_eq!(line["data"]["disposition"], serde_json::json!("queued"));
             saw_response = true;
         }
         if saw_update && saw_response {

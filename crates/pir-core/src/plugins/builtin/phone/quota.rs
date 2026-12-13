@@ -11,11 +11,7 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const MISSING_AUTH_PREFIX: &str = "Missing openai-codex OAuth access/accountId";
 
 pub async fn quota_for_model(provider: Option<&str>, model_id: Option<&str>) -> JsonValue {
-    let visible = provider == Some("openai-codex")
-        && model_id
-            .map(|id| id.to_ascii_lowercase().starts_with("gpt-"))
-            .unwrap_or(false);
-    if !visible {
+    if !pir_builtin_phone::quota_visible(provider, model_id) {
         // The "unavailable" document shape is the PWA contract, owned by the
         // engine-free crate.
         return pir_builtin_phone::unavailable_quota();

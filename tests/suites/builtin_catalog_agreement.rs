@@ -1,35 +1,41 @@
 //! The engine's builtin factory table and the `pir-builtins` catalog must
-//! describe the same builtins, in the same order, with the same flags.
+//! describe the same builtins, with the same flags.
 //!
-//! Both tables exist on purpose during the extraction: `pir-builtins` owns the
-//! metadata (order, default-enable, host feature) for the independent crates,
-//! while `pir-core` still owns the concrete factories and their per-session
-//! `rewire` hooks. Nothing but this test ties them together, so a row added to
-//! one and not the other is a silent product change (a builtin that is listed
-//! but never instantiated, or instantiated but never on the default plan).
+//! `pir-builtins` owns the metadata (order, default-enable, replaceable, host
+//! feature) for every builtin; `pir-core` owns the concrete factories and
+//! their per-session `rewire` hooks. The factory table reads its flags from
+//! `KNOWN_BUILTINS` through `builtin_def`, so a row added to one and not the
+//! other is a compile error or a silent product change. These tests pin the
+//! remaining runtime invariants: the name sets agree and the order comes from
+//! the catalog.
 
 use std::collections::BTreeSet;
 
 use pir::plugins::builtin::{
     builtin_extension_def, builtin_names, BUILTIN_EXTENSION_FACTORIES, KNOWN_BUILTINS,
 };
+use pir::plugins::plugin_api::builtin_names as builtin;
 
 #[test]
-fn factory_table_and_known_table_agree_on_order() {
-    let factories: Vec<&str> = BUILTIN_EXTENSION_FACTORIES
+fn factory_table_and_known_table_list_the_same_names() {
+    let factories: BTreeSet<&str> = BUILTIN_EXTENSION_FACTORIES
         .iter()
         .map(|def| def.name)
         .collect();
-    let known: Vec<&str> = KNOWN_BUILTINS.iter().map(|row| row.name).collect();
+    let known: BTreeSet<&str> = KNOWN_BUILTINS.iter().map(|row| row.name).collect();
     assert_eq!(
         factories, known,
-        "pir-core's factory table and pir-builtins::KNOWN_BUILTINS must list the same builtins in \
-         the same order"
+        "pir-core's factory table and pir-builtins::KNOWN_BUILTINS must list the same builtins"
+    );
+    assert_eq!(
+        BUILTIN_EXTENSION_FACTORIES.len(),
+        KNOWN_BUILTINS.len(),
+        "neither table may repeat a name"
     );
 }
 
 #[test]
-fn factory_table_and_known_table_agree_on_flags() {
+fn factory_table_reads_its_flags_from_the_catalog() {
     for def in BUILTIN_EXTENSION_FACTORIES {
         let row = KNOWN_BUILTINS
             .iter()
@@ -40,27 +46,47 @@ fn factory_table_and_known_table_agree_on_flags() {
             "{} default_enabled disagrees between the factory table and the catalog",
             def.name
         );
-        assert!(
-            def.replaceable,
-            "{} must stay replaceable (a user extension registering the same \
-             tool/command omits the builtin)",
+        assert_eq!(
+            def.replaceable, row.replaceable,
+            "{} replaceable disagrees between the factory table and the catalog",
             def.name
         );
     }
 }
 
 #[test]
-fn default_plan_flags_match_the_catalog() {
-    // `default_builtin_paths_for` reads the factory table, so this is the
-    // engine-side half of the same contract the crate-level catalog test pins.
-    let default_on: BTreeSet<&str> = BUILTIN_EXTENSION_FACTORIES
+fn builtin_names_follow_the_catalog_order() {
+    let expected: Vec<&str> = KNOWN_BUILTINS
         .iter()
-        .filter(|def| def.default_enabled)
-        .map(|def| def.name)
+        .map(|row| row.name)
+        .filter(|name| builtin_extension_def(name).is_some())
+        .collect();
+    assert_eq!(
+        builtin_names(),
+        expected,
+        "builtin_names must be the compiled-in projection of KNOWN_BUILTINS, in catalog order"
+    );
+}
+
+#[test]
+fn default_plan_flags_match_the_catalog() {
+    // `default_builtin_paths` reads `KNOWN_BUILTINS`, so this is the
+    // engine-side half of the same contract the crate-level catalog test pins.
+    let default_on: BTreeSet<&str> = KNOWN_BUILTINS
+        .iter()
+        .filter(|row| row.default_enabled)
+        .filter(|row| builtin_extension_def(row.name).is_some())
+        .map(|row| row.name)
         .collect();
     assert_eq!(
         default_on,
-        BTreeSet::from(["subagent", "mode", "foreman", "plan", "todo"]),
+        BTreeSet::from([
+            builtin::SUBAGENT,
+            builtin::MODE,
+            builtin::FOREMAN,
+            builtin::PLAN,
+            builtin::TODO,
+        ]),
         "the default plan is todo, subagent, mode and its two mode plugins: every \
          other builtin must be named by a flag, a setting or a tool selection, \
          because its schema is paid for on every request"
@@ -74,11 +100,12 @@ fn every_factory_entry_resolves_by_name() {
             .unwrap_or_else(|| panic!("{} does not resolve from the active catalog", def.name));
         assert_eq!(resolved.name, def.name);
     }
-    assert!(builtin_names().contains(&"mcp"));
+    assert!(builtin_names().contains(&builtin::MCP));
 }
 
-/// The enabled name set is identical on both sides (order is pinned by the
-/// first test; this one catches a name that is listed in only one table).
+/// The enabled name set is identical on both sides (order is pinned by
+/// `builtin_names_follow_the_catalog_order`; this one catches a name that is
+/// listed in only one table).
 ///
 /// The catalog side is filtered by *instantiability*, not by the engine's own
 /// factory lookup — filtering by the table under test would make the assertion

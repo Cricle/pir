@@ -715,11 +715,11 @@ fn plan_radius_mcp_server(agent_dir: &std::path::Path) -> AiResult<Option<Radius
             // `radius-mcp`, then `radius-mcp-2`…
             let namespaces: std::collections::BTreeSet<String> = servers
                 .keys()
-                .map(|name| format!("mcp__{}", name.replace('-', "_")))
+                .map(|name| pir_builtin_mcp::mcp_namespace(name))
                 .collect();
             let mut name = "radius".to_string();
             let mut suffix = 1usize;
-            while namespaces.contains(&format!("mcp__{}", name.replace('-', "_"))) {
+            while namespaces.contains(&pir_builtin_mcp::mcp_namespace(&name)) {
                 name = if suffix == 1 {
                     "radius-mcp".to_string()
                 } else {

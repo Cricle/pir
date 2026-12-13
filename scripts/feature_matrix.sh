@@ -87,7 +87,7 @@
 #          loadout the diagnostics come from.
 #          `smoke(cli,tool-read)` pins the partial build: `read` is available
 #          while every other leaf reports its own missing feature.
-#   TOTAL 131 cargo invocations (95 root-package rows + 36 support-crate rows).
+#   TOTAL 136 cargo invocations (96 root-package rows + 40 support-crate rows).
 #
 # It runs in the cargo target dir the caller selects (`CARGO_TARGET_DIR`,
 # default `target-alt`); lanes run it in their own `target-lane-*` dir so an
@@ -181,6 +181,7 @@ CONFIGS=(
   "rpc|--features rpc"
   "export-html|--features export-html"
   "session|--features session"
+  "compaction|--features compaction"
   "skills|--features skills"
   "jobs|--features jobs"
   "checkpoint-cli|--features checkpoint-cli"
@@ -254,7 +255,7 @@ SMOKE_CONFIGS=(
 # a row added without updating the header (or a stale header) fails the gate
 # before it spends any time compiling. The consumer count is asserted in the
 # consumer phase below (its glob is only known there).
-EXPECTED_LIB_ROWS=66
+EXPECTED_LIB_ROWS=67
 EXPECTED_BIN_ROWS=19
 EXPECTED_CONSUMER_ROWS=2
 EXPECTED_SMOKE_ROWS=8
@@ -488,6 +489,7 @@ SUPPORT_CRATES=(
   pir-protocol
   pir-telemetry
   pir-ai-types
+  pir-session
   pir-durable
   pir-builtins
   pir-builtin-subagent
@@ -500,10 +502,11 @@ SUPPORT_CRATES=(
   pir-builtin-todo
   pir-builtin-memory
   pir-builtin-phone
+  pir-js-runtime
   pir-core
   pir-tui
 )
-EXPECTED_SUPPORT_ROWS=36
+EXPECTED_SUPPORT_ROWS=40
 SUPPORT_ROWS=0
 for crate in "${SUPPORT_CRATES[@]}"; do
   queue_or_split "crate:$crate" check -p "$crate" --no-default-features --lib

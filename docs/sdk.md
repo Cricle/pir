@@ -1,75 +1,96 @@
 # SDK
 
-`pir::sdk` is the curated Rust embedding surface: **build** an agent (explicit endpoint, the environment, or your
-own `ProviderRegistry` + `Provider` — the only path needing no `provider-*` feature), **extend** it
-(closure/typed tools, inline `AgentPlugin`s, `on_event`, compiled-in builtins), and **run** it (`prompt` →
-`AgentOutcome`, or `prompt_stream` → typed bounded `SdkEvent` stream).
+`pir::sdk` is the curated Rust embedding surface: **build** an agent (explicit endpoint, a provider you already
+own, the environment, or your own `ProviderRegistry` + `Provider` — the last needing no `provider-*` feature),
+**extend** it (closure/typed tools, inline `AgentPlugin`s, `on_event`, compiled-in builtins), and **run** it
+(`ask` for text, `prompt` → `AgentOutcome`, or `prompt_stream` → typed `SdkEvent` stream).
 
 ## Quickstart
 
-One complete offline program: a custom `Provider`, one prompt, `shutdown` — no network, API key, `~/.pi` state,
-or `provider-*` feature, because `with_registry` dispatches straight to your provider. The provider is
-[`examples/common/mod.rs`](../examples/common/mod.rs) (copy it next to `main.rs`, replace
-`ScriptedProvider::stream` with your backend); this is [`examples/quickstart.rs`](../examples/quickstart.rs).
+Fifteen lines, offline, no API key and no `~/.pi` state. `with_registry` dispatches straight to your provider;
+`hermetic()` means one request and one answer; `ask()` returns the text.
 
 ```toml
 [dependencies]
 # Package `pir-sdk`; the library is still imported as `pir`.
-pir-sdk = { path = "../pir", default-features = false, features = ["sdk"] }
+pir-sdk = { path = "../pir", default-features = false, features = ["sdk", "sdk-testkit"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 ```rust
-mod common; // copy examples/common/mod.rs next to this file
-
-use pir::ai::types::ThinkingLevel;
+use pir::sdk::testing::{text_message, ScriptedProvider}; // your backend instead of the scripted double
 use pir::sdk::{AgentBuilder, SdkError};
 
 #[tokio::main]
 async fn main() -> Result<(), SdkError> {
-    let (registry, model) = common::ScriptedProvider::registry(vec![common::text_message(
-        "Hello from the pir SDK.",
-    )]);
+    let (registry, model) = ScriptedProvider::registry(vec![text_message("Hello from the pir SDK.")]);
 
     let agent = AgentBuilder::new()
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 
-    let outcome = agent.prompt("Say hello.").await?;
-    println!("assistant: {}", outcome.message_text().unwrap_or_default());
-    println!(
-        "run: turns={} aborted={} tokens={}",
-        outcome.turns, outcome.aborted, outcome.usage.total_tokens
-    );
-
+    println!("assistant: {}", agent.ask("Say hello.").await?);
     agent.shutdown().await?;
     Ok(())
 }
 ```
 
-`with_registry` skips `models.json`, the catalog, auth, and the environment. `no_session()` keeps the run in
-memory; `no_compaction()` and `thinking_level(Off)` make one request and one answer; `prompt()` returns an
-`AgentOutcome`; `shutdown()` aborts an in-flight run and rejects later prompts.
+This is [`examples/quickstart.rs`](../examples/quickstart.rs) verbatim.
+
+**What each piece does.** `with_registry` skips `models.json`, the catalog, auth, and the environment.
+`hermetic()` is `no_session()` + `no_compaction()` + `thinking_level(Off)` in one call (any later setter still
+wins). `ask()` is `prompt()` plus `message_text()`; use `prompt()` when you want the whole `AgentOutcome`.
+`shutdown()` aborts an in-flight run and rejects later prompts.
+
+**No big-stack wrapper.** `prompt()` and `prompt_stream()` both run the session on the SDK's own 16 MiB worker
+thread, so an unoptimized Windows build no longer overflows the main-thread stack. `#[tokio::main]` is enough.
+
+**Your own provider.** If you already have a `Provider` implementation, `.provider(arc)` selects it (and its
+first declared model) without hand-building a registry; `.provider_model(arc, "model-id")` picks one of several.
+Build a custom `Model` with `pir::sdk::model(ModelSpec { .. })` instead of the 30-field literal.
+
+**Test doubles.** `pir::sdk::testing` (feature `sdk-testkit`) ships `ScriptedProvider`, `AbortableProvider`,
+`text_message`, `tool_calls_message`, `user_texts`, and a mock `model()` — the block every embedder used to copy
+out of `examples/common/mod.rs`.
 
 Next steps, each a runnable example in this repo:
 
 | Next step | Example | Command |
 |---|---|---|
-| Tools | [`tools.rs`](../examples/tools.rs) | `cargo run --example tools --no-default-features --features "sdk,tools"` |
-| Streaming | [`streaming.rs`](../examples/streaming.rs) | `cargo run --example streaming --no-default-features --features "sdk"` |
-| Sessions + plugins | [`sessions.rs`](../examples/sessions.rs), [`plugin.rs`](../examples/plugin.rs) | `cargo run --example sessions --no-default-features --features "sdk,session"`<br>`cargo run --example plugin --no-default-features --features "sdk"` |
-| Session lifecycle across processes | [`session_lifecycle.rs`](../examples/session_lifecycle.rs) | `cargo run --example session_lifecycle --no-default-features --features "sdk,session" -- start <root>` (then `continue` / `fork` / `inspect <jsonl>`) |
-| Manual compaction | [`session_compaction.rs`](../examples/session_compaction.rs) | `cargo run --example session_compaction --no-default-features --features "sdk,session"` |
-| A real repair with built-in tools | [`mini_coding.rs`](../examples/mini_coding.rs) | `cargo run --example mini_coding --no-default-features --features "sdk,tools"` |
+| Tools | [`tools.rs`](../examples/tools.rs) | `cargo run --example tools --no-default-features --features "sdk,sdk-testkit,tools"` |
+| Streaming | [`streaming.rs`](../examples/streaming.rs) | `cargo run --example streaming --no-default-features --features "sdk,sdk-testkit"` |
+| Sessions + plugins | [`sessions.rs`](../examples/sessions.rs), [`plugin.rs`](../examples/plugin.rs) | `cargo run --example sessions --no-default-features --features "sdk,sdk-testkit,session"`<br>`cargo run --example plugin --no-default-features --features "sdk,sdk-testkit"` |
+| Session lifecycle across processes | [`session_lifecycle.rs`](../examples/session_lifecycle.rs) | `cargo run --example session_lifecycle --no-default-features --features "sdk,sdk-testkit,session" -- start <root>` (then `continue` / `fork` / `inspect <jsonl>`) |
+| Manual compaction | [`session_compaction.rs`](../examples/session_compaction.rs) | `cargo run --example session_compaction --no-default-features --features "sdk,sdk-testkit,session"` |
+| A real repair with built-in tools | [`mini_coding.rs`](../examples/mini_coding.rs) | `cargo run --example mini_coding --no-default-features --features "sdk,sdk-testkit,tools"` |
 
 `scripts/run_examples.sh` runs the whole offline set; `examples/README.md` lists every example, including the two
 network ones.
+
+## Reading the event stream
+
+`prompt_stream*` returns [`EventStream`](../crates/pir-core/src/sdk/agent.rs): a concrete, `Unpin` stream with an
+inherent `recv()`, so `futures_util` is optional.
+
+```rust
+let mut events = agent.prompt_stream("Explain this module.");
+while let Some(event) = events.recv().await {
+    if let Some(delta) = event.text_delta() {
+        print!("{delta}");
+    }
+    if event.is_terminal() {
+        break;
+    }
+}
+```
+
+`SdkEvent::kind()` gives the stable wire name (`"turn_start"`, `"message_update"`, `"tool_execution_end"`, …) for
+logging and for consumers that handle a few kinds and ignore the rest; `is_thinking()` separates reasoning deltas
+from assistant text. The `#[non_exhaustive]` enum still supports exhaustive `match`, it just is not required.
 
 ## Builder reference
 
@@ -80,6 +101,7 @@ network ones.
 | `new()` | Empty builder. Model resolves from the environment; default compaction; default session directory. |
 | `endpoint(Endpoint)` | Explicit endpoint; never consults configuration. Requires the matching `provider-*` feature (`Endpoint::new` defaults to 128k context / 8192 max tokens). The synthesized model declares `reasoning: false`, so the effective thinking level is always `off`. No system-prompt discovery (see note). Mutually exclusive with `model*`/`with_registry`. |
 | `model(pattern)` / `model_in_provider(provider, pattern)` | Resolve a bare id, `provider/id`, or fuzzy pattern (optional `:thinking` suffix) against `~/.pi/agent/models.json`, the built-in catalog, and configured auth. System-prompt discovery is on by default (CLI parity). Mutually exclusive with `endpoint`/`with_registry`. |
+| `provider(Arc<dyn Provider>)` / `provider_model(provider, "id")` | The one-call registry build: wraps your provider (first declared model, or the named one) and dispatches straight to it. Same environment-free path as `with_registry`; a provider declaring no usable model fails `build()` with `SdkError::NoModel`. |
 | `with_registry(Arc<ProviderRegistry>, Model)` | Caller-supplied registry and model; skips environment resolution. The model must have non-zero `context_window` and `max_tokens`. The only model path usable with no `provider-*` feature. No system-prompt discovery (see note). Mutually exclusive with `endpoint`/`model*`. |
 | `api_key(key)` / `thinking_level(level)` | Request overrides: `api_key` is the keyless-endpoint fallback (`Endpoint::api_key` wins) or overrides configured auth / requested level defaults to the settings default, else `medium`, and is clamped to what the resolved model supports at `build()` (`off` for non-reasoning models). |
 | `system_prompt(text)` / `append_system_prompt(text)` | Replace the system prompt (unset derives the context prompt, always built; discovered context files/skills add to it), or append with a blank line. An explicit `system_prompt` pins the whole prompt: no discovery and no `PIR_SYSTEM_PROMPT_FILE`. Alone, append targets the derived prompt; combined, that explicit prompt. |
@@ -97,6 +119,7 @@ network ones.
 | `builtin(name)` / `builtins([...])` | Attach a compiled-in builtin (`"subagent"`, `"mode"`, `"tool-repair"`, `"tool-search"`, `"todo"`, `"memory"`, `"mcp"`, `"context-mode"`, `"codemode"`). `builtin:`-prefixed and bare names are equivalent. `tool-search` is model-only and its `tool_search` tool is default-inactive: also add `.tools(["+tool_search"])` (exposure is then the model's call surface); deferred tools load on demand. |
 | `extension_paths(paths)` / `only_builtin(bool)` | Load JS extensions from files or `builtin:<name>` pseudo-paths (requires `extensions`) / filter to `builtin:<name>` only: on-disk paths ignored with one diagnostic, no QuickJS actor (the CLI `--only-builtin` shape), no default-injection — attach builtins with `builtin()`/`builtins()`. |
 | `proxy(ProxyProvider, Model)` | Route requests through an application proxy server. Registers the provider in a private registry and pins the model exactly like `with_registry` (which it is mutually exclusive with, along with `endpoint`/`model*`). |
+| `hermetic()` | Preset: `no_session()` + `no_compaction()` + `thinking_level(Off)`. One request, one answer, no state outside the process. Any later setter still wins. |
 | `session(SessionMode)` / `no_session()` | `DefaultDir` (default), `Dir(path)`, `Existing(path)`, or `None` (`SessionMode::None`, in-memory); durable modes write the upstream JSONL format (pi and pir share session files). |
 | `compaction(config)` / `no_compaction()` / `retry(max_retries, max_retry_delay_ms)` | Tune/disable threshold compaction / transport retry override (`None` fields keep transport defaults). This is the HTTP transport budget only: it does not drive the session's agent-level auto-retry (`AutoRetryStart`/`AutoRetryEnd`), which follows the `retry` settings (`enabled`, `maxRetries`, `baseDelayMs`, `maxAgentDelayMs`) exactly like upstream `AgentSession._prepareRetry`/`getRetrySettings`; custom/synthetic providers bypass the transport and therefore never see this budget. |
 | `tool_hooks(ToolHooks)` / `shared_tool_hooks(Arc<ToolHooks>)` | Install the per-tool `beforeToolCall`/`afterToolCall` bundle for every run; the shared form is reusable across agents and replaceable at runtime with `Agent::set_tool_hooks`. |
@@ -167,6 +190,10 @@ settlement, so a live receiver always observes them. The enum is `#[non_exhausti
 The table is the complete variant list for this tree (34 variants). "Turn" fields are one-based indexes of the
 low-level agent-loop run; one prompt may run the loop more than once (`agent_before_settle` continuation, overflow
 recovery), and `AgentSettled` closes the whole prompt run, not each loop run.
+
+Consumers that do not want a 34-arm `match` can use the helpers: `kind()` returns the stable wire name
+(`"turn_start"` … `"agent_settled"`), `text_delta()` returns the delta of a `MessageUpdate`, `is_thinking()`
+distinguishes reasoning deltas, and `is_terminal()` is true for `AgentSettled`.
 
 | Event | Payload |
 |---|---|
@@ -410,8 +437,9 @@ MiB, +0.063 MiB/round).
 
 | Method | Effect |
 |---|---|
-| `prompt(text)` / `prompt_with_images(text, images)` / `prompt_boxed(text)` | Run one prompt and return `AgentOutcome` (no `SdkEvent` stream); images append to the starting user message; `prompt_boxed` is `prompt` with an explicitly boxed `Pin<Box<dyn Future<...> + Send + '_>>`. |
-| `prompt_stream(text)` / `prompt_stream_with_images(text, images)` | Return `impl Stream<Item = SdkEvent>` (boxed, `Unpin`), optionally with image attachments. Dropping the stream detaches the observer; the run continues. |
+| `ask(text)` | `prompt(text)` plus `message_text()`: just the answer string (empty on a tool-only or error stop). |
+| `prompt(text)` / `prompt_with_images(text, images)` / `prompt_boxed(text)` | Run one prompt and return `AgentOutcome` (no `SdkEvent` stream); images append to the starting user message; `prompt_boxed` is `prompt` with an explicitly boxed `Pin<Box<dyn Future<...> + Send + '_>>`. The run executes on the SDK's 16 MiB worker thread, so the caller's stack size does not matter. |
+| `prompt_stream(text)` / `prompt_stream_with_images(text, images)` | Return `EventStream` (a concrete, `Unpin` `Stream<Item = SdkEvent>` with an inherent `recv()`/`try_recv()`), optionally with image attachments. Dropping the stream detaches the observer; the run continues. |
 | `prompt_stream_with(text, filter)` / `prompt_stream_with_outcome(text)` | As `prompt_stream`, dropping intermediate events for which `filter(&SdkEvent)` is `false` (the filter runs on the loop thread; terminal and out-of-loop session-level events — `queue_update`, compaction lifecycle, entry/session/thinking/retry/background — bypass it), or adding `SdkEvent::AgentOutcome` immediately before `AgentSettled`. |
 | `set_event_channel_capacity(n)` / `event_channel_capacity()` | Tune (clamped to at least 1) or read the bounded stream channel capacity used by the next run (default 1024). |
 | `steer(text)` / `follow_up(text)` | Queue a steering message (delivered before the next model request) or a follow-up (delivered after the current turn sequence). |

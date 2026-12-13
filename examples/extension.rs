@@ -19,7 +19,6 @@ mod common;
 
 use std::path::PathBuf;
 
-use pir::ai::types::ThinkingLevel;
 use pir::sdk::{AgentBuilder, SdkError};
 
 /// A tiny extension: one tool, registered at load time.
@@ -81,9 +80,7 @@ async fn run() -> Result<(), SdkError> {
         .agent_dir(agent_dir)
         .cwd(dir.clone())
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 

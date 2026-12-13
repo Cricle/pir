@@ -607,9 +607,34 @@ pub fn install_global_limits_source(source: GlobalLimitsSource) {
     let _ = GLOBAL_LIMITS_SOURCE.set(source);
 }
 
-/// Read the injected global limits object, if a host installed a source.
+/// Read the global `extensionLimits` object.
+///
+/// The injected source wins when a host installed one (it may have a settings
+/// layering the runtime must not guess at). With nothing installed the runtime
+/// reads the `settings.json` under [`crate::paths::agent_dir`] itself — the
+/// same file, the same scope rule (GLOBAL only; a project file must never
+/// loosen engine limits). That fallback is what lets a subprocess, a test or a
+/// standalone embedder honor `extensionLimits` without wiring a host.
 fn load_global_settings() -> Option<ExtensionLimitsSettings> {
-    GLOBAL_LIMITS_SOURCE.get().and_then(|source| source())
+    if let Some(source) = GLOBAL_LIMITS_SOURCE.get() {
+        return source();
+    }
+    read_global_limits_file()
+}
+
+/// The `extensionLimits` object of `<agent_dir>/settings.json`, when the file
+/// exists and parses. Any failure is silent here: the host's startup reporter
+/// owns the "settings.json is broken" message, and repeating it per runtime
+/// construction would spam a reload loop.
+fn read_global_limits_file() -> Option<ExtensionLimitsSettings> {
+    let path = crate::paths::agent_dir().join("settings.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    // JSONC: the host accepts `//` comments and trailing commas in its own
+    // settings files, and the runtime must read the same document.
+    let value: serde_json::Value =
+        serde_json::from_str(&crate::strip_jsonc::strip_jsonc(&text)).ok()?;
+    let section = value.get("extensionLimits")?;
+    serde_json::from_value(section.clone()).ok()
 }
 
 fn lookup<'a>(vars: &'a [(&'a str, &'a str)], name: &str) -> Option<&'a str> {

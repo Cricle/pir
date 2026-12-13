@@ -128,6 +128,22 @@ pub fn truncated_chars_marker(dropped: usize) -> String {
     format!("\n\n[... {dropped} more characters truncated]")
 }
 
+/// Truncate on char boundaries, appending a bare `…` when shortened.
+///
+/// The compact sibling of [`truncate_chars_with_marker`] for display strings
+/// (panel rows, summaries). One definition so the engine, the compaction
+/// evidence block and `pir-builtin-mode` cannot drift on the exact-budget
+/// behaviour: a string of `max` characters is returned unchanged, never with
+/// an ellipsis it did not need.
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Tool-output truncation core (shared by `coding_agent::truncate` and
 // `durable::truncate`).
