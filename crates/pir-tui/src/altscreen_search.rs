@@ -703,6 +703,41 @@ fn build_search_corpus(lines: &[String]) -> SearchCorpus {
 /// set are all reused. The cache is cleared when the search overlay closes;
 /// a query edit keeps the row/corpus parse (query-independent) and only
 /// re-runs the match set.
+/// A single content index over the cached rows, shared by anchor discovery
+/// and parse reuse within one incremental sync. Duplicates matter: an anchor
+/// must be unique (ambiguous rows are marked `MAX`), while parse reuse still
+/// accepts the FIRST duplicate (upstream's behavior).
+struct RowContentIndex<'a> {
+    first: std::collections::HashMap<&'a str, usize>,
+    duplicate: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> RowContentIndex<'a> {
+    fn build(rows: &'a [CachedSearchRow]) -> Self {
+        let mut first = std::collections::HashMap::with_capacity(rows.len());
+        let mut duplicate = std::collections::HashSet::new();
+        for (index, row) in rows.iter().enumerate() {
+            if first.insert(row.raw.as_ref(), index).is_some() {
+                duplicate.insert(row.raw.as_ref());
+            }
+        }
+        Self { first, duplicate }
+    }
+
+    /// Unique old index for an anchor (reject duplicated content).
+    fn unique(&self, raw: &str) -> Option<usize> {
+        if self.duplicate.contains(raw) {
+            return None;
+        }
+        self.first.get(raw).copied()
+    }
+
+    /// First old index for parse reuse (duplicates allowed).
+    fn first(&self, raw: &str) -> Option<usize> {
+        self.first.get(raw).copied()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SearchFrameCache {
     /// Normalized query the cached corpus/matches belong to (empty = none).
@@ -716,6 +751,153 @@ pub struct SearchFrameCache {
     row_rebuilds: u64,
     corpus_builds: u64,
     match_runs: u64,
+    /// Content-index builds since construction (PIR-BIN-169: the index must
+    /// be built ONCE per sync, not once per parse call + once for the anchor).
+    content_index_builds: std::cell::Cell<u64>,
+    /// Anchor candidates actually extended (dedup + pruning).
+    anchor_candidates_tried: std::cell::Cell<u64>,
+    /// Per-row `unchanged` comparisons during anchor extension.
+    anchor_compares: std::cell::Cell<u64>,
+}
+
+/// Find the longest contiguous block of old rows that reappears anywhere
+/// in the new frame. A windowed band slide keeps the band rows verbatim,
+/// but the bottom status/search rows change on every keystroke or
+/// wall-clock tick, so the aligned prefix/suffix scans can both collapse
+/// even though almost the whole old band is still present at a shifted
+/// position. Sampling a few unique anchors (tail first, then spread
+/// through the frame) and extending them both ways recovers that block
+/// for reuse (PIR-TUI-011).
+///
+/// Diagnostic work counters for anchor discovery (Cell so the free function
+/// can record work through a shared reference).
+struct AnchorCounters {
+    candidates: std::cell::Cell<u64>,
+    compares: std::cell::Cell<u64>,
+}
+
+fn find_tail_anchor(
+    old_rows: &[CachedSearchRow],
+    lines: &[String],
+    prefix: usize,
+    index: &RowContentIndex<'_>,
+    counters: &AnchorCounters,
+) -> Option<(usize, usize, usize)> {
+    const MAX_TAIL_ROWS: usize = 32;
+    const MIN_BLOCK_ROWS: usize = 256;
+    let old_len = old_rows.len();
+    let new_len = lines.len();
+    if old_len < MIN_BLOCK_ROWS || new_len < MIN_BLOCK_ROWS {
+        return None;
+    }
+    let mut candidates: Vec<usize> = Vec::with_capacity(MAX_TAIL_ROWS + 8);
+    for offset in 0..=MAX_TAIL_ROWS {
+        if let Some(position) = new_len.checked_sub(1 + offset) {
+            if position > prefix {
+                candidates.push(position);
+            }
+        }
+    }
+    for numerator in 1..8 {
+        let position = new_len * numerator / 8;
+        if position > prefix && position < new_len {
+            candidates.push(position);
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let candidates: Vec<usize> = candidates.into_iter().rev().collect();
+    let mut tried_old: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut best: Option<(usize, usize, usize)> = None;
+    for new_end in candidates {
+        let Some(old_hit) = index.unique(lines[new_end].as_str()) else {
+            continue;
+        };
+        if old_hit < prefix || !tried_old.insert(old_hit) {
+            continue;
+        }
+        counters.candidates.set(counters.candidates.get() + 1);
+        let mut start_old = old_hit;
+        let mut start_new = new_end;
+        while start_old > prefix && start_new > prefix && {
+            counters.compares.set(counters.compares.get() + 1);
+            old_rows[start_old - 1].unchanged(&lines[start_new - 1])
+        } {
+            start_old -= 1;
+            start_new -= 1;
+        }
+        let mut end_old = old_hit + 1;
+        let mut end_new = new_end + 1;
+        while end_old < old_len && end_new < new_len && {
+            counters.compares.set(counters.compares.get() + 1);
+            old_rows[end_old].unchanged(&lines[end_new])
+        } {
+            end_old += 1;
+            end_new += 1;
+        }
+        let len = end_old - start_old;
+        if len < MIN_BLOCK_ROWS {
+            continue;
+        }
+        if best.is_none_or(|(_, _, best_len)| len > best_len) {
+            best = Some((start_old, start_new, len));
+            if len * 4 >= new_len * 3 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Parse the rows of a new middle block, reusing the parse of any old row
+/// whose RAW line content is identical. A windowed band slide re-renders
+/// the same entries at a shifted row position; the prefix/suffix scan only
+/// catches the aligned ends, while the bulk middle is identical content at
+/// a different index (one wall-time tick line is enough to make suffix=0).
+/// Content equality guarantees an identical parse (parse depends on the
+/// line bytes only), so this is safe even across different rows. Returns
+/// the rows and how many had to be parsed from scratch (PIR-TUI-011: the
+/// re-parse was the dominant 150-280 ms of `sync_rows_incremental`).
+fn parse_rows_reusing_old(
+    old_rows: &[CachedSearchRow],
+    lines: &[String],
+    index: Option<&RowContentIndex<'_>>,
+) -> (Vec<CachedSearchRow>, u64) {
+    if old_rows.is_empty() {
+        return (
+            lines
+                .iter()
+                .map(|line| CachedSearchRow::parse(line))
+                .collect(),
+            lines.len() as u64,
+        );
+    }
+    // Building the content index over a huge old band costs more than
+    // parsing a handful of rows outright (the anchored splice usually
+    // leaves only the new page/status rows in the middle block).
+    if lines.len() < 64 {
+        return (
+            lines
+                .iter()
+                .map(|line| CachedSearchRow::parse(line))
+                .collect(),
+            lines.len() as u64,
+        );
+    }
+    let mut parsed_count = 0u64;
+    let rows = lines
+        .iter()
+        .map(
+            |line| match index.and_then(|index| index.first(line.as_str())) {
+                Some(index) => old_rows[index].clone(),
+                None => {
+                    parsed_count += 1;
+                    CachedSearchRow::parse(line)
+                }
+            },
+        )
+        .collect();
+    (rows, parsed_count)
 }
 
 impl SearchFrameCache {
@@ -743,6 +925,21 @@ impl SearchFrameCache {
     /// Match scans since construction.
     pub fn match_runs(&self) -> u64 {
         self.match_runs
+    }
+
+    /// Content-index builds since construction (test seam for PIR-BIN-169).
+    pub fn content_index_builds(&self) -> u64 {
+        self.content_index_builds.get()
+    }
+
+    /// Anchor candidates extended after dedup/pruning (PIR-BIN-169).
+    pub fn anchor_candidates_tried(&self) -> u64 {
+        self.anchor_candidates_tried.get()
+    }
+
+    /// Row comparisons during anchor extension (PIR-BIN-169).
+    pub fn anchor_compares(&self) -> u64 {
+        self.anchor_compares.get()
     }
 
     /// Rows currently cached (0 after [`SearchFrameCache::clear`]).
@@ -855,56 +1052,6 @@ impl SearchFrameCache {
         Some(matches)
     }
 
-    /// Parse the rows of a new middle block, reusing the parse of any old row
-    /// whose RAW line content is identical. A windowed band slide re-renders
-    /// the same entries at a shifted row position; the prefix/suffix scan only
-    /// catches the aligned ends, while the bulk middle is identical content at
-    /// a different index (one wall-time tick line is enough to make suffix=0).
-    /// Content equality guarantees an identical parse (parse depends on the
-    /// line bytes only), so this is safe even across different rows. Returns
-    /// the rows and how many had to be parsed from scratch (PIR-TUI-011: the
-    /// re-parse was the dominant 150-280 ms of `sync_rows_incremental`).
-    fn parse_rows_reusing_old(&self, lines: &[String]) -> (Vec<CachedSearchRow>, u64) {
-        if self.rows.is_empty() {
-            return (
-                lines
-                    .iter()
-                    .map(|line| CachedSearchRow::parse(line))
-                    .collect(),
-                lines.len() as u64,
-            );
-        }
-        // Building the content index over a huge old band costs more than
-        // parsing a handful of rows outright (the anchored splice usually
-        // leaves only the new page/status rows in the middle block).
-        if lines.len() < 64 {
-            return (
-                lines
-                    .iter()
-                    .map(|line| CachedSearchRow::parse(line))
-                    .collect(),
-                lines.len() as u64,
-            );
-        }
-        let mut seen: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::with_capacity(self.rows.len());
-        for (index, row) in self.rows.iter().enumerate() {
-            seen.entry(row.raw.as_ref()).or_insert(index);
-        }
-        let mut parsed_count = 0u64;
-        let rows = lines
-            .iter()
-            .map(|line| match seen.get(line.as_str()) {
-                Some(&index) => self.rows[index].clone(),
-                None => {
-                    parsed_count += 1;
-                    CachedSearchRow::parse(line)
-                }
-            })
-            .collect();
-        (rows, parsed_count)
-    }
-
     /// Bring the row cache and corpus up to date with `lines`, reusing the
     /// parse of the longest common prefix AND suffix and splicing only the
     /// changed middle rows into the corpus (PIR-TUI-011). A windowed band
@@ -965,12 +1112,28 @@ impl SearchFrameCache {
         }
         let mut suffix_start = old_len - suffix;
         let mut new_suffix_start = new_len - suffix;
+        // PIR-BIN-169: build the content index ONCE for this sync and share it
+        // between anchor discovery and all parse-reuse calls. The old code
+        // rebuilt a full HashMap per call (3-4x per band slide).
+        let index = if old_len >= 64 {
+            self.content_index_builds
+                .set(self.content_index_builds.get() + 1);
+            Some(RowContentIndex::build(&self.rows))
+        } else {
+            None
+        };
+        let anchor_counters = AnchorCounters {
+            candidates: std::cell::Cell::new(0),
+            compares: std::cell::Cell::new(0),
+        };
         if suffix < 4096 {
             // The aligned suffix scan stops at the first changed bottom
             // status row (wall-clock tick), even when the whole old band is
             // still present one row above it. Anchor on the last stable rows
             // and reuse that block instead (PIR-TUI-011).
-            if let Some((anchor_old, anchor_new, anchor_len)) = self.find_tail_anchor(lines, prefix)
+            if let Some((anchor_old, anchor_new, anchor_len)) = index
+                .as_ref()
+                .and_then(|idx| find_tail_anchor(&self.rows, lines, prefix, idx, &anchor_counters))
             {
                 // Only take the anchor when it replaces a large share of the
                 // rows that would otherwise be re-parsed/re-folded; a small
@@ -985,6 +1148,10 @@ impl SearchFrameCache {
                 }
             }
         }
+        self.anchor_candidates_tried
+            .set(self.anchor_candidates_tried.get() + anchor_counters.candidates.get());
+        self.anchor_compares
+            .set(self.anchor_compares.get() + anchor_counters.compares.get());
         let old_middle = suffix_start - prefix;
         let new_middle = new_suffix_start - prefix;
         let new_tail = new_len - new_suffix_start - suffix;
@@ -992,7 +1159,7 @@ impl SearchFrameCache {
             // No reusable content: the band was genuinely rebuilt. Row parses
             // are still reused for lines whose raw content exists in the old
             // band (a shifted window).
-            let (parsed, actual_parses) = self.parse_rows_reusing_old(lines);
+            let (parsed, actual_parses) = parse_rows_reusing_old(&self.rows, lines, index.as_ref());
             self.rows = parsed;
             self.row_rebuilds += new_len as u64;
             self.corpus = assemble_search_corpus(&self.rows);
@@ -1010,11 +1177,16 @@ impl SearchFrameCache {
             );
             return true;
         }
-        let (parsed, middle_parses) = self.parse_rows_reusing_old(&lines[prefix..new_suffix_start]);
+        let (parsed, middle_parses) =
+            parse_rows_reusing_old(&self.rows, &lines[prefix..new_suffix_start], index.as_ref());
         let (tail_rows, tail_parses) = if new_tail == 0 {
             (Vec::new(), 0)
         } else {
-            self.parse_rows_reusing_old(&lines[new_suffix_start + suffix..])
+            parse_rows_reusing_old(
+                &self.rows,
+                &lines[new_suffix_start + suffix..],
+                index.as_ref(),
+            )
         };
         self.row_rebuilds += (new_middle + new_tail) as u64;
         self.corpus.splice(
@@ -1057,90 +1229,6 @@ impl SearchFrameCache {
             ],
         );
         true
-    }
-
-    /// Find the longest contiguous block of old rows that reappears anywhere
-    /// in the new frame. A windowed band slide keeps the band rows verbatim,
-    /// but the bottom status/search rows change on every keystroke or
-    /// wall-clock tick, so the aligned prefix/suffix scans can both collapse
-    /// even though almost the whole old band is still present at a shifted
-    /// position. Sampling a few unique anchors (tail first, then spread
-    /// through the frame) and extending them both ways recovers that block
-    /// for reuse (PIR-TUI-011).
-    fn find_tail_anchor(&self, lines: &[String], prefix: usize) -> Option<(usize, usize, usize)> {
-        const MAX_TAIL_ROWS: usize = 32;
-        const MIN_BLOCK_ROWS: usize = 256;
-        let old_len = self.rows.len();
-        let new_len = lines.len();
-        if old_len < MIN_BLOCK_ROWS || new_len < MIN_BLOCK_ROWS {
-            return None;
-        }
-        // Raw content -> unique old index; duplicated lines (rules, blanks)
-        // are ambiguous anchors and are marked as such.
-        let mut index: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::with_capacity(old_len);
-        for (position, row) in self.rows.iter().enumerate() {
-            match index.entry(row.raw.as_ref()) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(position);
-                }
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    slot.insert(usize::MAX);
-                }
-            }
-        }
-        let mut candidates: Vec<usize> = Vec::with_capacity(MAX_TAIL_ROWS + 8);
-        for offset in 0..=MAX_TAIL_ROWS {
-            if let Some(position) = new_len.checked_sub(1 + offset) {
-                if position > prefix {
-                    candidates.push(position);
-                }
-            }
-        }
-        for numerator in 1..8 {
-            let position = new_len * numerator / 8;
-            if position > prefix && position < new_len {
-                candidates.push(position);
-            }
-        }
-        let mut best: Option<(usize, usize, usize)> = None;
-        for new_end in candidates {
-            let Some(&old_hit) = index.get(lines[new_end].as_str()) else {
-                continue;
-            };
-            if old_hit == usize::MAX || old_hit < prefix {
-                continue;
-            }
-            let mut start_old = old_hit;
-            let mut start_new = new_end;
-            while start_old > prefix
-                && start_new > prefix
-                && self.rows[start_old - 1].unchanged(&lines[start_new - 1])
-            {
-                start_old -= 1;
-                start_new -= 1;
-            }
-            let mut end_old = old_hit + 1;
-            let mut end_new = new_end + 1;
-            while end_old < old_len
-                && end_new < new_len
-                && self.rows[end_old].unchanged(&lines[end_new])
-            {
-                end_old += 1;
-                end_new += 1;
-            }
-            let len = end_old - start_old;
-            if len < MIN_BLOCK_ROWS {
-                continue;
-            }
-            if best.is_none_or(|(_, _, best_len)| len > best_len) {
-                best = Some((start_old, start_new, len));
-                if len * 4 >= new_len * 3 {
-                    break;
-                }
-            }
-        }
-        best
     }
 
     /// Re-fingerprint only the inclusive `[first, last]` row range (clamped to
