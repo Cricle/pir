@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{Model, ModelCost, ModelCostRates, ModelCostTier};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{Model, ModelCost, ModelCostRates, ModelCostTier};
 
 /// Default OpenRouter API base URL (upstream `OPENROUTER_BASE_URL`).
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";

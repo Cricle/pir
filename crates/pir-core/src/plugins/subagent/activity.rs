@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value as JsonValue;
 
 use super::results::{is_failed, SingleResult, UsageTotals};
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 use crate::plugins::services::{
     DialogOptions, FactoryRenderContext, NotifyLevel, OverlayComponent, OverlayComponentFactory,
     OverlayDone, UiService, WidgetFactory, WidgetPlacement,

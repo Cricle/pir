@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 /// Decrements a tool's live-watcher counter when the watcher future is
 /// dropped. The guard is moved into the spawned task, so it also covers an

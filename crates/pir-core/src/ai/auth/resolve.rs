@@ -16,8 +16,8 @@ use std::time::Duration;
 use super::interaction::{AuthInteraction, LoginOptions};
 use super::oauth::{OAuthCredential, OAuthFlow, OAuthFlowBox};
 use super::storage::{FileAuthStorage, StoredCredential};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{ApiKeyCredential, AuthResult, ModelAuth};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{ApiKeyCredential, AuthResult, ModelAuth};
 use crate::plugins::services::{
     native_provider_auth_hooks, AuthPromptContext, ProviderAuth, ProviderAuthError,
     ProviderAuthHooks,
@@ -33,7 +33,7 @@ const DEFAULT_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 pub fn oauth_expires_soon(credential: &OAuthCredential, minimum_validity_ms: i64) -> bool {
     // Saturating: `expires` and the caller-supplied margin are both i64 and
     // the addition must not overflow on an absurd stored expiry.
-    (crate::ai::util::now_ms() as i64)
+    (pir_ai_types::util::now_ms() as i64)
         .saturating_add(minimum_validity_ms.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS))
         >= credential.expires
 }
@@ -146,7 +146,7 @@ pub async fn resolve_stored_auth(
     storage: &Arc<FileAuthStorage>,
     provider_id: &str,
     oauth_flow: Option<&OAuthFlowBox>,
-    resolve_api_key: &(dyn Fn(Option<&crate::ai::types::ApiKeyCredential>) -> AiResult<Option<AuthResult>>
+    resolve_api_key: &(dyn Fn(Option<&pir_ai_types::ApiKeyCredential>) -> AiResult<Option<AuthResult>>
           + Send
           + Sync),
 ) -> AiResult<Option<AuthResult>> {

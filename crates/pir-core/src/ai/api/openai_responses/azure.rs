@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use crate::ai::api::provider_env_value;
-use crate::ai::types::{Model, ProviderEnv, StreamOptions};
+use pir_ai_types::{Model, ProviderEnv, StreamOptions};
 
 /// Default Azure API version (upstream `DEFAULT_AZURE_API_VERSION`).
 const DEFAULT_AZURE_API_VERSION: &str = "v1";
@@ -49,7 +49,7 @@ pub fn resolve_deployment_name(model: &Model, env: Option<&ProviderEnv>) -> Stri
 pub fn resolve_deployment_name_with_options(
     model: &Model,
     env: Option<&ProviderEnv>,
-    azure: Option<&crate::ai::types::AzureRequestOptions>,
+    azure: Option<&pir_ai_types::AzureRequestOptions>,
 ) -> String {
     if let Some(deployment) = azure
         .and_then(|azure| azure.deployment_name.as_deref())
@@ -108,7 +108,7 @@ pub fn normalize_azure_base_url(base_url: &str) -> Result<String, String> {
 fn resolve_azure_config_with_options(
     model: &Model,
     env: Option<&ProviderEnv>,
-    azure: Option<&crate::ai::types::AzureRequestOptions>,
+    azure: Option<&pir_ai_types::AzureRequestOptions>,
 ) -> Result<(String, String), String> {
     let base_url = resolve_azure_base_url_with_options(model, env, azure)?;
     let api_version = azure
@@ -132,7 +132,7 @@ pub fn resolve_azure_base_url(model: &Model, env: Option<&ProviderEnv>) -> Resul
 pub fn resolve_azure_base_url_with_options(
     model: &Model,
     env: Option<&ProviderEnv>,
-    azure: Option<&crate::ai::types::AzureRequestOptions>,
+    azure: Option<&pir_ai_types::AzureRequestOptions>,
 ) -> Result<String, String> {
     let option_base = azure
         .and_then(|azure| azure.base_url.as_deref())
@@ -178,7 +178,7 @@ pub fn azure_responses_url(model: &Model, env: Option<&ProviderEnv>) -> Result<S
 pub fn azure_responses_url_with_options(
     model: &Model,
     env: Option<&ProviderEnv>,
-    azure: Option<&crate::ai::types::AzureRequestOptions>,
+    azure: Option<&pir_ai_types::AzureRequestOptions>,
 ) -> Result<String, String> {
     let (base_url, api_version) = resolve_azure_config_with_options(model, env, azure)?;
     let deployment = resolve_deployment_name_with_options(model, env, azure);
@@ -193,9 +193,9 @@ pub fn azure_responses_url_with_options(
 /// omissions. Public for tests/.
 pub fn build_azure_params(
     model: &Model,
-    context: &crate::ai::types::Context,
+    context: &pir_ai_types::Context,
     options: &StreamOptions,
-) -> Result<Value, crate::ai::error::AiError> {
+) -> Result<Value, pir_ai_types::error::AiError> {
     use crate::ai::api::openai_responses::responses_compat::ResponsesCompat;
     use crate::ai::api::openai_responses::shared::{
         ResponsesWireOptions, AZURE_TOOL_CALL_PROVIDERS,

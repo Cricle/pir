@@ -17,11 +17,11 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// The Radius provider's API key auth (upstream `providers/radius.ts`:
 /// `envApiKeyAuth("Radius API key", ["RADIUS_API_KEY"])`; the Radius OAuth
@@ -123,9 +123,9 @@ struct PiMessagesRequestOptions {
     #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u64>,
     /// Thinking level string (`off|minimal|low|medium|high|xhigh`); serde
-    /// renames on [`crate::ai::types::ThinkingLevel`] already match.
+    /// renames on [`pir_ai_types::ThinkingLevel`] already match.
     #[serde(rename = "reasoning", skip_serializing_if = "Option::is_none")]
-    reasoning: Option<crate::ai::types::ThinkingLevel>,
+    reasoning: Option<pir_ai_types::ThinkingLevel>,
     #[serde(rename = "cacheRetention", skip_serializing_if = "Option::is_none")]
     cache_retention: Option<String>,
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ struct PiMessagesRequestOptions {
 /// `PI_CACHE_RETENTION=long` env makes `None` mean `long`.
 fn effective_cache_retention(
     options: &StreamOptions,
-    env: Option<&crate::ai::types::ProviderEnv>,
+    env: Option<&pir_ai_types::ProviderEnv>,
 ) -> Option<String> {
     match options.cache_retention {
         Some(CacheRetention::None) => Some("none".into()),
@@ -172,7 +172,7 @@ pub fn build_pi_messages_request(
     let tool_choice = options
         .tool_choice
         .as_ref()
-        .map(crate::ai::types::ToolChoice::openai_chat_json);
+        .map(pir_ai_types::ToolChoice::openai_chat_json);
     let request = PiMessagesRequest {
         model: &model.id,
         context: PiMessagesContext {
@@ -369,7 +369,7 @@ pub struct PiMessagesParser {
     /// `true` once a terminal `done`/`error` event was applied.
     terminated: bool,
     /// Raw wire-event observer (upstream `onProviderStreamEvent`).
-    raw_event_hook: Option<crate::ai::types::StreamHook>,
+    raw_event_hook: Option<pir_ai_types::StreamHook>,
     /// Raw block bytes. `scanned` is the first byte not yet searched for the
     /// `\n\n` block separator; without it a large unterminated block is
     /// copied and reverse-scanned from byte zero on every feed.
@@ -409,7 +409,7 @@ impl PiMessagesParser {
 
     /// Install the raw wire-event observer (upstream
     /// `onProviderStreamEvent`).
-    fn with_raw_event_hook(mut self, hook: crate::ai::types::StreamHook) -> Self {
+    fn with_raw_event_hook(mut self, hook: pir_ai_types::StreamHook) -> Self {
         self.raw_event_hook = Some(hook);
         self
     }
@@ -492,7 +492,7 @@ impl PiMessagesParser {
         }
         self.message_mut().diagnostics.push(DiagnosticInfo {
             diag_type: "pi_messages_rewrite".to_owned(),
-            timestamp: crate::ai::util::now_ms(),
+            timestamp: pir_ai_types::util::now_ms(),
             error_message: None,
             error_name: None,
             error_stack: None,

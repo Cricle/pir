@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{ClassifierAnswer, ClassifierContext, ClassifierQuestion};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{ClassifierAnswer, ClassifierContext, ClassifierQuestion};
 
 /// How the provider encodes choice probabilities.
 pub(super) enum ChoiceProbabilities {

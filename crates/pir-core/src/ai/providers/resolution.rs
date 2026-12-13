@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ai::types::{Model, ThinkingLevel};
+use pir_ai_types::{Model, ThinkingLevel};
 
 /// The default chat thinking level (upstream `DEFAULT_THINKING_LEVEL` from
 /// `core/defaults.ts`).

@@ -18,7 +18,7 @@
 
 use crate::agent::agent_loop::AgentEvent;
 use crate::agent_session::{agent_event_to_json, session_event_to_json, SessionEvent};
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Message, ToolResultMessage,
 };
 
@@ -533,7 +533,7 @@ fn stack_value_len(stack: &mut Vec<&serde_json::Value>) -> usize {
 }
 
 /// Serialized length upper bound of one tool-call content block.
-fn tool_call_len(call: &crate::ai::types::ToolCall) -> usize {
+fn tool_call_len(call: &pir_ai_types::ToolCall) -> usize {
     let mut len = 64 + json_string_len(&call.id) + json_string_len(&call.name);
     // The arguments map serializes as one JSON object; walk its values
     // directly (never clone them into a `Value` just to size them).

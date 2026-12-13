@@ -20,7 +20,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ai::types::AbortSignal;
+use pir_ai_types::AbortSignal;
 
 /// The read-before-edit gate for one mutation target (`edit` / `write`).
 ///

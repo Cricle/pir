@@ -14,8 +14,8 @@ use super::super::callback_server::{CallbackWait, OAuthCallbackServer};
 use super::super::interaction::{AuthEvent, AuthInteraction, AuthPrompt};
 use super::super::pkce::generate_pkce;
 use super::{LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 pub const AUTHORIZE_URL: &str = "https://openrouter.ai/auth";
 pub const TOKEN_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
@@ -138,13 +138,13 @@ async fn login(interaction: &dyn AuthInteraction) -> AiResult<OAuthCredential> {
                     if let Some(error) =
                         super::super::callback_server::authorization_error(&pairs)
                     {
-                        return Err(crate::ai::error::AiError::Authentication(format!(
+                        return Err(pir_ai_types::error::AiError::Authentication(format!(
                             "OpenRouter authorization failed: {error}"
                         )));
                     }
                     super::super::callback_server::query_param(&pairs, "code")
                         .ok_or_else(|| {
-                            crate::ai::error::AiError::Authentication(
+                            pir_ai_types::error::AiError::Authentication(
                                 "Missing authorization code".to_string(),
                             )
                         })?

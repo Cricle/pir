@@ -7656,6 +7656,7 @@ dependencies = [
  "mimalloc",
  "notify",
  "pbkdf2 0.12.2",
+ "pir-builtin-subagent",
  "pir-core",
  "pir-js-runtime",
  "pir-phone-server",

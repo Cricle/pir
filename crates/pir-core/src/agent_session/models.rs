@@ -430,7 +430,7 @@ pub fn resolve_starting_thinking_level(
 /// through the SAME clamp a later shift+tab uses keeps the footer's level and
 /// the wire's effort from disagreeing.
 pub fn clamp_starting_thinking_level_for_model(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     level: ThinkingLevel,
 ) -> ThinkingLevel {
     let available = supported_thinking_levels(model);
@@ -447,7 +447,7 @@ pub fn clamp_starting_thinking_level_for_model(
 /// resolution site should call; the unclamped sibling stays for callers that
 /// clamp later at build (the SDK builder's `set_thinking_level` at build).
 pub fn resolve_starting_thinking_level_for_model(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     explicit: Option<ThinkingLevel>,
     per_model: Option<ThinkingLevel>,
     default_thinking_level: Option<ThinkingLevel>,

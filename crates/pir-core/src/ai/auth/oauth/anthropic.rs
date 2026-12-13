@@ -14,8 +14,8 @@ use super::super::http::{post_json, redact_oauth_body_text, required_string};
 use super::super::interaction::{AuthInteraction, AuthPrompt, SelectOption};
 use super::super::pkce::generate_pkce;
 use super::{now_ms, parse_authorization_input, LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 /// Upstream decodes this from base64 at module load; the plaintext value is
 /// `9d1c250a-e61b-44d9-88ed-5944d1962f5e`.

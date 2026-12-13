@@ -252,9 +252,10 @@ headers.
 | `mimalloc-alloc` | swap the process allocator to mimalloc (the perf harness's A/B) |
 | `durable` | the `pir-durable` conversation/task/document runtime re-exported at `crate::durable`; default-on, and a slim embed can leave it off |
 | `sdk` | `pir::sdk` facade |
+| `sdk-testkit` | offline SDK test doubles (`pir::sdk::testing`); opt-in, not part of `full` |
 | `minimal` | marker only: the minimal profile is `--no-default-features` (it builds `pir-minimal`); naming this feature adds nothing |
-| `telemetry-testing` | test-only telemetry hooks (never a shipping surface) |
-| `full` | all of the above |
+| `telemetry-testing` | test-only telemetry hooks (never a shipping surface); not part of `full` |
+| `full` | all shipping features; excludes `sdk-testkit`, `otel`, `js-jit`, `telemetry-testing`, `mimalloc-alloc` and the inert `minimal` marker |
 
 **Default tool loadout.** A full build with no `--tools` / `defaultTools`
 declares 12 tools: the core nine (`bg_abort`, `bg_status`, `bash`, `edit`,
@@ -322,10 +323,12 @@ site build would otherwise be the only thing to check.
 
 The gates that used to walk `src/` know the new roots:
 
-- `tests/unsafe_gate.rs` scans the facade, engine, TUI, phone-server and
-  native-shell source roots using full workspace-relative keys.
-- `tests/suites/source_hygiene.rs` covers the facade, engine and TUI roots;
-  phone-server/native-shell are protected by crate-level `deny(unsafe_code)`.
+- `tests/unsafe_gate.rs` walks every workspace source root (facade, engine,
+  TUI, the extracted crates, the builtins, and the unpublished relay/shell),
+  using full workspace-relative allowlist keys. `pir-js-runtime/src` is
+  registered here too — its QuickJS FFI is reviewed block by block.
+- `tests/suites/source_hygiene.rs` applies the same no-inline-tests and
+  file-kind rules to all of those roots, including the extracted crates.
 - Source-reading tests use `crates/pir-core/src/...` / `crates/pir-tui/src/...`
   explicitly.
 - Compiled-in assets stay with the engine at `crates/pir-core/assets/`; the

@@ -27,11 +27,11 @@ use crate::ai::api::transform::{
     transform_messages_lazy,
 };
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// Placeholder the Anthropic path uses for empty required text
 /// (upstream `EMPTY_TEXT_PLACEHOLDER`).
@@ -341,7 +341,7 @@ pub fn resolve_bedrock_region(model: &Model, env: Option<&ProviderEnv>) -> Strin
 pub fn resolve_bedrock_region_with_options(
     model: &Model,
     env: Option<&ProviderEnv>,
-    bedrock: Option<&crate::ai::types::BedrockRequestOptions>,
+    bedrock: Option<&pir_ai_types::BedrockRequestOptions>,
 ) -> String {
     if let Some(region) = bedrock
         .and_then(|bedrock| bedrock.region.as_deref())
@@ -653,7 +653,7 @@ pub fn convert_bedrock_messages(
 }
 
 fn tool_result_block(
-    result: &crate::ai::types::ToolResultMessage,
+    result: &pir_ai_types::ToolResultMessage,
     blocks: &[ContentBlock],
 ) -> Value {
     let mut content = Vec::new();
@@ -1014,7 +1014,7 @@ pub struct BedrockEventStreamParser {
     finish: StopReason,
     /// Attached upstream `onProviderStreamEvent` observer (each parsed
     /// provider stream item before pir normalization; read-only).
-    provider_event_hook: Option<crate::ai::types::StreamHook>,
+    provider_event_hook: Option<pir_ai_types::StreamHook>,
 }
 
 impl BedrockEventStreamParser {
@@ -1025,7 +1025,7 @@ impl BedrockEventStreamParser {
                 api: model.api.clone(),
                 provider: model.provider.clone(),
                 model: model.id.clone(),
-                timestamp: crate::ai::util::now_ms(),
+                timestamp: pir_ai_types::util::now_ms(),
                 ..AssistantMessage::default()
             }),
             blocks: BTreeMap::new(),
@@ -1041,7 +1041,7 @@ impl BedrockEventStreamParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider stream item before pir normalization). Public for tests/.
-    pub fn with_provider_event_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_provider_event_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.provider_event_hook = hook;
         self
     }

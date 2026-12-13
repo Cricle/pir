@@ -11,8 +11,8 @@ use super::super::device_code::{poll_device_code_flow, DevicePoll};
 use super::super::http::{oauth_http_failure, positive_number, post_form, required_string};
 use super::super::interaction::{AuthEvent, AuthInteraction};
 use super::{now_ms, LoginOptions, OAuthCredential, OAuthFlow};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::ModelAuth;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::ModelAuth;
 
 const XAI_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const XAI_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";

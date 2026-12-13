@@ -315,7 +315,7 @@ pub struct PreparedNavigateTree {
 pub struct NavigateSummaryOutcome {
     pub summary: Option<String>,
     pub details: Option<JsonValue>,
-    pub usage: Option<crate::ai::types::Usage>,
+    pub usage: Option<pir_ai_types::Usage>,
 }
 
 /// Apply one action against raw session storage under the caller's lock.
@@ -1570,7 +1570,7 @@ fn phone_image_blocks(images: &[JsonValue]) -> Vec<ContentBlock> {
                 .get("mimeType")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("image/png");
-            Some(ContentBlock::Image(crate::ai::types::ImageContent {
+            Some(ContentBlock::Image(pir_ai_types::ImageContent {
                 data: data.to_owned(),
                 mime_type: mime_type.to_owned(),
             }))

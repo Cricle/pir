@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::ai::types::{ContentBlock, Message, Usage};
+use pir_ai_types::{ContentBlock, Message, Usage};
 use crate::session_manager::{
     types::{FileEntry, StoredMessage, StoredSystemMessage},
     SessionManager,
@@ -512,7 +512,7 @@ fn format_tool_call(name: &str, arguments: &serde_json::Value) -> String {
 /// Tool-call HTML: a header, the (pretty) arguments, and the linked result
 /// output/images when present (upstream `renderToolCall`).
 fn render_tool_call_html(
-    call: &crate::ai::types::ToolCall,
+    call: &pir_ai_types::ToolCall,
     results: &BTreeMap<String, ToolResultView>,
 ) -> String {
     let args_json = serde_json::to_value(&call.arguments).unwrap_or(serde_json::Value::Null);
@@ -928,7 +928,7 @@ fn generate_html(
             tokens.cache_read += assistant.usage.cache_read;
             tokens.cache_write += assistant.usage.cache_write;
             cost_total += assistant.usage.cost.total;
-        } else if matches!(message, Message::User(user) if user.role == crate::ai::types::UserRole::User)
+        } else if matches!(message, Message::User(user) if user.role == pir_ai_types::UserRole::User)
         {
             user_messages += 1;
         }

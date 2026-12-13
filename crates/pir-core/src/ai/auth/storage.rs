@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use super::oauth::OAuthCredential;
 use crate::ai::auth::CredentialStore;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::{ApiKeyCredential, Credential};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{ApiKeyCredential, Credential};
 
 /// The stored credential union — the JSON shape of `auth.json`
 /// (upstream `Credential = ApiKeyCredential | OAuthCredential`).
@@ -557,8 +557,8 @@ impl CredentialStore for FileAuthStorage {
                 |(provider_id, credential_type)| crate::ai::auth::CredentialInfo {
                     provider_id,
                     credential_type: match credential_type {
-                        StoredCredentialType::ApiKey => crate::ai::types::CredentialType::ApiKey,
-                        StoredCredentialType::OAuth => crate::ai::types::CredentialType::ApiKey,
+                        StoredCredentialType::ApiKey => pir_ai_types::CredentialType::ApiKey,
+                        StoredCredentialType::OAuth => pir_ai_types::CredentialType::ApiKey,
                     },
                 },
             )

@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
 
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::images::unix_millis;
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
-use crate::ai::types::{
+use pir_ai_types::{
     ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierContext, ClassifierModel,
     ClassifierOptions, ClassifierQuestion, ClassifierRequestOptions, ClassifierResult,
     ClassifierStopReason, Cost, Usage,
@@ -29,7 +29,7 @@ pub async fn classify(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> ClassifierResult {
     let mut extended = ClassifierRequestOptions::from(options);
     extended.signal = signal.cloned();
@@ -132,7 +132,7 @@ fn error_result(result: &mut ClassifierResult, aborted: bool, message: String) -
     result.clone()
 }
 
-fn aborted_now(signal: Option<&crate::ai::types::AbortSignal>) -> bool {
+fn aborted_now(signal: Option<&pir_ai_types::AbortSignal>) -> bool {
     signal.is_some_and(|signal| signal.is_aborted())
 }
 
@@ -149,7 +149,7 @@ async fn post_classifier_request(
     url: &str,
     headers: BTreeMap<String, String>,
     body: &JsonValue,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
 ) -> AiResult<JsonValue> {
     post_classifier_request_with_no_retry(client, url, headers, body, signal, &[]).await
 }
@@ -162,7 +162,7 @@ async fn post_classifier_request_with_no_retry(
     url: &str,
     headers: BTreeMap<String, String>,
     body: &JsonValue,
-    signal: Option<&crate::ai::types::AbortSignal>,
+    signal: Option<&pir_ai_types::AbortSignal>,
     no_retry_statuses: &[u16],
 ) -> AiResult<JsonValue> {
     let mut received = Vec::new();
@@ -174,7 +174,7 @@ async fn post_classifier_request_with_no_retry(
                 &headers,
                 signal,
                 // Utility HTTP (not an AI provider request): no transport hooks.
-                &crate::ai::types::ProviderStreamHooks::default(),
+                &pir_ai_types::ProviderStreamHooks::default(),
             ),
             body,
             no_retry_statuses,

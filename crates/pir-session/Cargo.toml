@@ -67,13 +67,7 @@ default = ["session", "compaction"]
 # disk and every file-backed constructor returns
 # `SESSION_PERSISTENCE_DISABLED`.
 session = ["dep:memmap2"]
-# The COMPACTION algorithms: trigger predicate, cut-point selection, the
-# summarizers, paged compaction and branch summarization. Implies `session`
-# because every compaction entry is persisted and the paged path reads the
-# session file through the tail-page reader.
 # Marker only: kept for feature-name parity with the facade. The algorithms
-# are always compiled (see lib.rs); only `session` strips code.
+# are always compiled (see lib.rs); only `session` strips code. Enabling this
+# alongside `session` is what the facade's `compaction` feature does.
 compaction = []
-# Test-only: expose the page-cache counters a test asserts on.
-# (`#[cfg(test)]` inside the crate cannot reach an integration test.)
-test-internals = []

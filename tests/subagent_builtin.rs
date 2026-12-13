@@ -3673,3 +3673,72 @@ fn subagent_overlay_clips_cjk_rows_by_display_width() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Result projection parity
+// ---------------------------------------------------------------------------
+
+// The engine's hot-path result formatters read the typed `SingleResult`
+// directly; the engine-free crate formats the same run from JSON rows. This
+// local projection mirrors the private `results::to_crate_result` so the two
+// definitions cannot drift (the test lives here, not inline in src/).
+fn to_crate_result(result: &SingleResult) -> pir_builtin_subagent::SingleResult {
+    pir_builtin_subagent::SingleResult {
+        agent: result.agent.clone(),
+        agent_source: result.agent_source,
+        task: result.task.clone(),
+        messages: result
+            .messages
+            .iter()
+            .map(|message| serde_json::to_value(message).unwrap_or(serde_json::Value::Null))
+            .collect(),
+        usage: result.usage.clone(),
+        model: result.model.clone(),
+        stop_reason: result.stop_reason.clone(),
+        error_message: result.error_message.clone(),
+        stderr: result.stderr.clone(),
+        step: result.step,
+        pending: result.pending,
+        worktree: result.worktree.clone(),
+        executor: result.executor,
+    }
+}
+
+#[test]
+fn results_projection_matches_the_crate() {
+    let mut fixtures = vec![
+        SingleResult::failed("a", "t", "boom".to_owned(), None),
+        SingleResult::placeholder("a", "t"),
+    ];
+    let mut length = SingleResult::placeholder("a", "t");
+    length.pending = false;
+    length.stop_reason = Some("length".to_owned());
+    fixtures.push(length);
+    let mut done = SingleResult::placeholder("a", "t");
+    done.pending = false;
+    done.stop_reason = Some("stop".to_owned());
+    done.messages.push(Message::Assistant(AssistantMessage {
+        content: vec![ContentBlock::Text(TextContent {
+            text: "done text".to_owned(),
+            text_signature: None,
+        })],
+        ..Default::default()
+    }));
+    fixtures.push(done);
+
+    for result in &fixtures {
+        let projected = to_crate_result(result);
+        assert_eq!(is_failed(result), pir_builtin_subagent::is_failed(&projected));
+        assert_eq!(
+            result_output(result),
+            pir_builtin_subagent::result_output(&projected)
+        );
+    }
+
+    // The host's light aggregate must stay byte-identical to the crate's
+    // full aggregate projection.
+    let full = pir_builtin_subagent::aggregate_parallel_text(
+        &fixtures.iter().map(to_crate_result).collect::<Vec<_>>(),
+    );
+    assert_eq!(aggregate_parallel_text(&fixtures), full);
+}

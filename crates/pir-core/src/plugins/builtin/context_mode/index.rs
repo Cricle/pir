@@ -938,7 +938,7 @@ impl IndexStore {
                     event.exit_code,
                     event.bytes as i64,
                     event.body,
-                    crate::ai::util::now_ms() as i64,
+                    pir_ai_types::util::now_ms() as i64,
                 ],
             )?;
             let seq = transaction.last_insert_rowid();
@@ -1297,7 +1297,7 @@ impl IndexStore {
             let Some((body, content_type, fetched_at)) = row else {
                 return Ok(None);
             };
-            let age_ms = crate::ai::util::now_ms().saturating_sub(fetched_at.max(0) as u64);
+            let age_ms = pir_ai_types::util::now_ms().saturating_sub(fetched_at.max(0) as u64);
             if age_ms > max_age.as_millis() as u64 {
                 return Ok(None);
             }
@@ -1325,7 +1325,7 @@ impl IndexStore {
                 params![
                     url,
                     source,
-                    crate::ai::util::now_ms() as i64,
+                    pir_ai_types::util::now_ms() as i64,
                     content_type,
                     body
                 ],
@@ -1790,7 +1790,7 @@ fn replace_source(
         "DELETE FROM chunks WHERE source = ?1 AND session_id = ?2",
         params![doc.source, session],
     )?;
-    let indexed_at = crate::ai::util::now_ms() as i64;
+    let indexed_at = pir_ai_types::util::now_ms() as i64;
     let mut insert_chunk = transaction.prepare_cached(
         "INSERT INTO chunks \
          (source, content_type, title, content, line_start, line_end, indexed_at, \
@@ -1859,7 +1859,7 @@ fn trim_session_journal(
     session: &str,
     limits: &RetentionLimits,
 ) -> rusqlite::Result<usize> {
-    let now = crate::ai::util::now_ms() as i64;
+    let now = pir_ai_types::util::now_ms() as i64;
     let oldest = now - (limits.journal_ttl_secs as i64) * 1_000;
     let mut removed = connection.execute(
         "DELETE FROM events WHERE session_id = ?1 AND created_at < ?2",
@@ -2014,7 +2014,7 @@ fn read_retention(
         )
         .optional()?
         .flatten();
-    let now = crate::ai::util::now_ms() as i64;
+    let now = pir_ai_types::util::now_ms() as i64;
     let journal_oldest_secs = oldest_created
         .map(|created| (now.saturating_sub(created).max(0) / 1_000) as u64)
         .unwrap_or(0);

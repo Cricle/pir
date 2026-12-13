@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::shared::{is_thinking_part, map_stop_reason, retain_thought_signature};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::types::*;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::*;
 
 /// Parse a full SSE response body into assistant message events.
 /// Public for tests/ and non-streaming callers; feeds the same
@@ -55,7 +55,7 @@ pub struct GoogleSseParser {
     tool_call_counter: u64,
     /// Attached upstream `onProviderStreamEvent` observer (each parsed
     /// `GenerateContentResponse` before pir normalization; read-only).
-    provider_event_hook: Option<crate::ai::types::StreamHook>,
+    provider_event_hook: Option<pir_ai_types::StreamHook>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +91,7 @@ impl GoogleSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider chunk before pir normalization). Public for tests/.
-    pub fn with_provider_event_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_provider_event_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.provider_event_hook = hook;
         self
     }
@@ -319,7 +319,7 @@ impl GoogleSseParser {
                 _ => format!(
                     "{}_{}_{}",
                     name,
-                    crate::ai::util::now_ms(),
+                    pir_ai_types::util::now_ms(),
                     self.tool_call_counter
                 ),
             };

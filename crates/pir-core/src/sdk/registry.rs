@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::Model;
+use pir_ai_types::Model;
 
 pub use crate::ai::providers::PiEnvironment;
 

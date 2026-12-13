@@ -43,10 +43,10 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::ai::auth::{ApiKeyAuth, AuthContext};
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::{Provider, ProviderBox, ProviderRegistry};
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessageEvent, AuthResult, Context, ErrorReason, Model, ModelAuth, StreamOptions,
 };
 use crate::extensions::runtime::HookStreamItem;
@@ -266,7 +266,7 @@ async fn run_js_stream(
     payload: JsonValue,
     model: Model,
     output: AssistantMessageEventStream,
-    signal: Option<crate::ai::types::AbortSignal>,
+    signal: Option<pir_ai_types::AbortSignal>,
 ) {
     let fail = |message: String| {
         output.push(AssistantMessageEventStream::error_event(

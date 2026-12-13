@@ -2081,7 +2081,7 @@ impl Cli {
 
     /// The parsed `--thinking` level (upstream: an invalid value warns and is
     /// ignored).
-    pub fn thinking_level(&self) -> Option<crate::ai::types::ThinkingLevel> {
+    pub fn thinking_level(&self) -> Option<pir_ai_types::ThinkingLevel> {
         let value = self.thinking.as_deref()?;
         match super::super::ai::providers::resolution::parse_thinking_level(value.trim()) {
             Some(level) => Some(level),

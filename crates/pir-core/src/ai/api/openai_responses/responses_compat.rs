@@ -3,7 +3,7 @@
 //! `OpenAiCompat` are read from there, everything else keeps the upstream
 //! default).
 
-use crate::ai::types::{Model, OpenAiCompat, PromptCacheKeyMode, SessionAffinityFormat};
+use pir_ai_types::{Model, OpenAiCompat, PromptCacheKeyMode, SessionAffinityFormat};
 
 /// Resolved Responses compatibility flags for one model (upstream
 /// `getCompat`'s `Required<OpenAIResponsesCompat>`).

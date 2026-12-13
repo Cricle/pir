@@ -432,7 +432,7 @@ pub trait AgentTool: Send + Sync {
     /// tools (`read`, `bash`, `edit`, `write`) carry
     /// `{ type: "json_schema", strict: "prefer" }`; every other tool —
     /// including extensions and the remaining built-ins — is unrestricted.
-    fn constrained_sampling(&self) -> Option<crate::ai::types::ConstrainedSamplingConfig> {
+    fn constrained_sampling(&self) -> Option<pir_ai_types::ConstrainedSamplingConfig> {
         None
     }
 
@@ -898,14 +898,14 @@ pub struct ToolSessionEnv {
     /// The per-settle model snapshot. Kept for hosts that have no live cell;
     /// session runs should also set [`Self::live_model`], which wins (upstream
     /// `ctx.model` is a live getter on the session's current model).
-    pub model: crate::ai::types::Model,
+    pub model: pir_ai_types::Model,
     /// The parent session's live model cell (upstream `ctx.model` getter).
-    pub live_model: Option<Arc<RwLock<crate::ai::types::Model>>>,
+    pub live_model: Option<Arc<RwLock<pir_ai_types::Model>>>,
     /// The parent session's thinking level snapshot (upstream
     /// `ctx.thinkingLevel` fallback).
-    pub thinking: crate::ai::types::ThinkingLevel,
+    pub thinking: pir_ai_types::ThinkingLevel,
     /// The parent session's live thinking cell.
-    pub live_thinking: Option<Arc<RwLock<crate::ai::types::ThinkingLevel>>>,
+    pub live_thinking: Option<Arc<RwLock<pir_ai_types::ThinkingLevel>>>,
     /// The persisted session id (upstream `ctx.sessionManager.getSessionId()`),
     /// exposed to shell children as `PI_SESSION_ID`. `None` for a host without
     /// session storage (an ephemeral print run or a bare tool execution).
@@ -977,7 +977,7 @@ impl ToolSessionEnv {
     }
     /// The model a tool should route child work to: the live session model
     /// when this host has one (upstream `ctx.model`), else the snapshot.
-    pub fn dispatch_model(&self) -> crate::ai::types::Model {
+    pub fn dispatch_model(&self) -> pir_ai_types::Model {
         match &self.live_model {
             Some(cell) => cell
                 .read()
@@ -988,7 +988,7 @@ impl ToolSessionEnv {
     }
 
     /// The live thinking level (upstream `ctx.thinkingLevel`).
-    pub fn dispatch_thinking(&self) -> crate::ai::types::ThinkingLevel {
+    pub fn dispatch_thinking(&self) -> pir_ai_types::ThinkingLevel {
         match &self.live_thinking {
             Some(cell) => *cell
                 .read()
@@ -1029,7 +1029,7 @@ pub struct ToolContext {
     pub cwd: std::path::PathBuf,
     /// Optional abort signal. The tool should check it periodically and
     /// return early with an error result when aborted.
-    pub signal: Option<crate::ai::types::AbortSignal>,
+    pub signal: Option<pir_ai_types::AbortSignal>,
     /// Nested-call capability (upstream `ctx.executeTool`): when set, the tool
     /// may execute further tool calls that go through the same hooks and
     /// scheduler path. The scheduler rebinds the executor's caller id per
@@ -1483,7 +1483,7 @@ pub fn declared_tool_definitions(
     declared: &[Arc<dyn AgentTool>],
     descriptions: &std::collections::BTreeMap<String, String>,
     hidden_declarations: &std::collections::BTreeSet<String>,
-) -> Vec<crate::ai::types::Tool> {
+) -> Vec<pir_ai_types::Tool> {
     declared_tool_definitions_for_profile(
         declared,
         descriptions,
@@ -1500,11 +1500,11 @@ pub fn declared_tool_definitions_for_profile(
     descriptions: &std::collections::BTreeMap<String, String>,
     hidden_declarations: &std::collections::BTreeSet<String>,
     profile: crate::config::settings::PerformanceProfile,
-) -> Vec<crate::ai::types::Tool> {
+) -> Vec<pir_ai_types::Tool> {
     declared
         .iter()
         .filter(|tool| !hidden_declarations.contains(tool.name()))
-        .map(|tool| crate::ai::types::Tool {
+        .map(|tool| pir_ai_types::Tool {
             name: tool.name().to_string(),
             description: descriptions
                 .get(tool.name())
@@ -2221,7 +2221,7 @@ pub struct ToolResultMerge {
     pub content_blocks: Option<Vec<ToolResultContentBlock>>,
     /// Replacement image blocks alone (a handler that returns `images`
     /// without `content`); applied after any `content_blocks`.
-    pub images: Option<Vec<crate::ai::types::ImageContent>>,
+    pub images: Option<Vec<pir_ai_types::ImageContent>>,
     pub details: Option<serde_json::Value>,
     pub structured_content: Option<serde_json::Value>,
     pub is_error: Option<bool>,
@@ -2487,7 +2487,7 @@ fn parse_content_blocks(value: &JsonValue) -> Option<Vec<ToolResultContentBlock>
                     continue;
                 };
                 parsed.push(ToolResultContentBlock::Image(
-                    crate::ai::types::ImageContent {
+                    pir_ai_types::ImageContent {
                         data: data.to_owned(),
                         mime_type: mime_type.to_owned(),
                     },
@@ -2507,7 +2507,7 @@ fn parse_content_blocks(value: &JsonValue) -> Option<Vec<ToolResultContentBlock>
 
 /// Parse a handler's `images` replacement array (`[{data, mimeType}]`, the
 /// same block shape `ImageContent` serializes to).
-fn parse_image_blocks(value: &JsonValue) -> Option<Vec<crate::ai::types::ImageContent>> {
+fn parse_image_blocks(value: &JsonValue) -> Option<Vec<pir_ai_types::ImageContent>> {
     let blocks = value.as_array()?;
     let mut images = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -2517,7 +2517,7 @@ fn parse_image_blocks(value: &JsonValue) -> Option<Vec<crate::ai::types::ImageCo
         ) else {
             continue;
         };
-        images.push(crate::ai::types::ImageContent {
+        images.push(pir_ai_types::ImageContent {
             data: data.to_owned(),
             mime_type: mime_type.to_owned(),
         });
@@ -2582,10 +2582,10 @@ pub fn apply_tool_result_merge(
 }
 
 /// Lenient parse of a `tool_result` handler's reported usage into
-/// [`crate::ai::types::Usage`] (handler JSON may omit fields; missing numbers
+/// [`pir_ai_types::Usage`] (handler JSON may omit fields; missing numbers
 /// default to 0 and `totalTokens` falls back to `input + output`).
-pub fn parse_usage_json(value: &serde_json::Value) -> Option<crate::ai::types::Usage> {
-    use crate::ai::types::{Cost, Usage};
+pub fn parse_usage_json(value: &serde_json::Value) -> Option<pir_ai_types::Usage> {
+    use pir_ai_types::{Cost, Usage};
     if let Ok(usage) = <Usage as serde::Deserialize>::deserialize(value) {
         return Some(usage);
     }
@@ -2661,7 +2661,7 @@ pub enum ToolResultContentBlock {
     /// A model-facing text block.
     Text(String),
     /// An image block appended after the text.
-    Image(crate::ai::types::ImageContent),
+    Image(pir_ai_types::ImageContent),
 }
 
 /// Result of an `afterToolCall` override.
@@ -2686,7 +2686,7 @@ pub struct AfterToolCallResult {
     /// `AfterToolCallResult.usage`). [`ToolResult`] has no usage field, so the
     /// value is returned alongside the rewritten result and carried on the
     /// finalized tool call to the tool-result message.
-    pub usage: Option<crate::ai::types::Usage>,
+    pub usage: Option<pir_ai_types::Usage>,
     /// Replaces the terminate hint when set.
     pub terminate: Option<bool>,
 }
@@ -2703,7 +2703,7 @@ pub struct AfterToolCallResult {
 pub fn apply_after_tool_call_result(
     mut result: ToolResult,
     overrides: AfterToolCallResult,
-) -> (ToolResult, Option<crate::ai::types::Usage>) {
+) -> (ToolResult, Option<pir_ai_types::Usage>) {
     let content_replaced = overrides.content_blocks.is_some() || overrides.content.is_some();
     if let Some(blocks) = overrides.content_blocks {
         let mut text = String::new();
@@ -2796,10 +2796,10 @@ pub type DetachSink =
 
 /// Extract all `ToolCall` content blocks from an assistant message and convert
 /// them to `AgentToolCall`s.
-pub fn tool_calls_from_message(message: &crate::ai::types::AssistantMessage) -> Vec<AgentToolCall> {
+pub fn tool_calls_from_message(message: &pir_ai_types::AssistantMessage) -> Vec<AgentToolCall> {
     let mut calls = Vec::new();
     for (content_index, block) in message.content.iter().enumerate() {
-        if let crate::ai::types::ContentBlock::ToolCall(tool_call) = block {
+        if let pir_ai_types::ContentBlock::ToolCall(tool_call) = block {
             // Build the `serde_json` map in one pass: cloning the source map
             // and then collecting it again would allocate it twice.
             let arguments: serde_json::Map<String, JsonValue> = tool_call

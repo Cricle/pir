@@ -262,13 +262,13 @@ impl SingleResult {
 ///
 /// The rule mirrors the engine-free `pir-builtin-subagent` crate's
 /// `is_failed`, but reads this row's typed fields directly: projecting the
-/// whole transcript through [`to_crate_result`] on every status check
-/// re-serialized every message for one `Option<String>` comparison. The
-/// `results_projection_matches_the_crate` test keeps the two definitions in
-/// lockstep, so this stays a projection-free fast path rather than a second
-/// rule. `length` is output truncation: the child did not finish the task it
-/// was given, so it must not be treated as a successful worker or a passing
-/// reviewer.
+/// whole transcript through a JSON conversion on every status check would
+/// re-serialize every message for one `Option<String>` comparison. The
+/// `results_projection_matches_the_crate` test in `tests/subagent_builtin.rs`
+/// keeps the two definitions in lockstep, so this stays a projection-free
+/// fast path rather than a second rule. `length` is output truncation: the
+/// child did not finish the task it was given, so it must not be treated as a
+/// successful worker or a passing reviewer.
 pub fn is_failed(result: &SingleResult) -> bool {
     matches!(
         result.stop_reason.as_deref(),
@@ -286,48 +286,6 @@ pub fn is_failed(result: &SingleResult) -> bool {
 /// The only user of the full crate projection is the parity test below and
 /// the crate's own aggregate entry; the host's hot path uses the light
 /// projection in [`aggregate_parallel_text`].
-#[cfg(test)]
-fn to_crate_result(result: &SingleResult) -> pir_builtin_subagent::SingleResult {
-    pir_builtin_subagent::SingleResult {
-        agent: result.agent.clone(),
-        agent_source: result.agent_source,
-        task: result.task.clone(),
-        messages: result
-            .messages
-            .iter()
-            .map(|message| serde_json::to_value(message).unwrap_or(serde_json::Value::Null))
-            .collect(),
-        usage: pir_builtin_subagent::UsageTotals {
-            input: result.usage.input,
-            output: result.usage.output,
-            cache_read: result.usage.cache_read,
-            cache_write: result.usage.cache_write,
-            cost: result.usage.cost,
-            context_tokens: result.usage.context_tokens,
-            turns: result.usage.turns,
-        },
-        model: result.model.clone(),
-        stop_reason: result.stop_reason.clone(),
-        error_message: result.error_message.clone(),
-        stderr: result.stderr.clone(),
-        step: result.step,
-        pending: result.pending,
-        worktree: result
-            .worktree
-            .as_ref()
-            .map(|worktree| pir_builtin_subagent::WorktreeOutcome {
-                repo: worktree.repo.clone(),
-                path: worktree.path.clone(),
-                branch: worktree.branch.clone(),
-                base: worktree.base.clone(),
-                merged: worktree.merged,
-                cleaned: worktree.cleaned,
-                error: worktree.error.clone(),
-            }),
-        executor: result.executor,
-    }
-}
-
 /// The last assistant message's first text block (upstream `getFinalOutput`).
 pub fn get_final_output(messages: &[Message]) -> Option<String> {
     messages.iter().rev().find_map(|message| {
@@ -335,7 +293,7 @@ pub fn get_final_output(messages: &[Message]) -> Option<String> {
             return None;
         };
         assistant.content.iter().find_map(|block| match block {
-            crate::ai::types::ContentBlock::Text(text) => Some(text.text.clone()),
+            pir_ai_types::ContentBlock::Text(text) => Some(text.text.clone()),
             _ => None,
         })
     })
@@ -376,7 +334,7 @@ pub fn apply_previous(task: &str, previous: &str) -> String {
 /// The rule and wording live in the engine-free crate. This host path projects
 /// only the fields the formatter reads (agent, pending, failed, output), so a
 /// large child transcript is never re-serialized just to format the summary.
-/// [`to_crate_result`] stays for the parity test that pins both projections.
+/// The parity test in `tests/subagent_builtin.rs` pins both projections.
 pub fn aggregate_parallel_text(results: &[SingleResult]) -> String {
     let outputs: Vec<String> = results.iter().map(result_output).collect();
     let rows: Vec<pir_builtin_subagent::LightResult<'_>> = results
@@ -459,58 +417,5 @@ impl DetailsBuilder {
                 }),
         );
         value
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The projection-free fast paths must agree with the crate rule they
-    /// mirror. If a new stop reason (or a new failure input) is added on one
-    /// side, this test fails instead of the two definitions drifting.
-    #[test]
-    fn results_projection_matches_the_crate() {
-        let mut fixtures = vec![
-            SingleResult::failed("a", "t", "boom".to_owned(), None),
-            SingleResult::placeholder("a", "t"),
-        ];
-        let mut length = SingleResult::placeholder("a", "t");
-        length.pending = false;
-        length.stop_reason = Some("length".to_owned());
-        fixtures.push(length);
-        let mut done = SingleResult::placeholder("a", "t");
-        done.pending = false;
-        done.stop_reason = Some("stop".to_owned());
-        done.messages
-            .push(Message::Assistant(crate::ai::types::AssistantMessage {
-                content: vec![crate::ai::types::ContentBlock::Text(
-                    crate::ai::types::TextContent {
-                        text: "done text".to_owned(),
-                        text_signature: None,
-                    },
-                )],
-                ..Default::default()
-            }));
-        fixtures.push(done);
-
-        for result in &fixtures {
-            let projected = to_crate_result(result);
-            assert_eq!(
-                is_failed(result),
-                pir_builtin_subagent::is_failed(&projected)
-            );
-            assert_eq!(
-                result_output(result),
-                pir_builtin_subagent::result_output(&projected)
-            );
-        }
-
-        // The host's light aggregate must stay byte-identical to the crate's
-        // full aggregate projection.
-        let full = pir_builtin_subagent::aggregate_parallel_text(
-            &fixtures.iter().map(to_crate_result).collect::<Vec<_>>(),
-        );
-        assert_eq!(aggregate_parallel_text(&fixtures), full);
     }
 }

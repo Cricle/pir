@@ -196,7 +196,7 @@ pub enum SessionEvent {
         /// The real result's image blocks, carried so a host can rebuild the
         /// full `AgentToolResult` content rather than only `output`;
         /// serialized as `images` when non-empty.
-        images: Vec<crate::ai::types::ImageContent>,
+        images: Vec<pir_ai_types::ImageContent>,
         /// The real result's `details` payload, verbatim.
         details: Option<JsonValue>,
         /// The real result's `structuredContent` payload, verbatim.
@@ -211,7 +211,7 @@ pub enum SessionEvent {
         /// `backgroundToolResult` entry details are its carriers. Serialized
         /// as `usage` when present; `None` when neither reported one (or the
         /// handler's value was unparseable).
-        usage: Option<crate::ai::types::Usage>,
+        usage: Option<pir_ai_types::Usage>,
     },
     /// A transport retry was scheduled (upstream `auto_retry_start`,
     /// agent-session.ts:220/3804): fired by the request's retry wait before
@@ -516,7 +516,7 @@ impl<'a> SessionEventWire<'a> {
 /// One `background_tool_end` image block in its upstream result-content shape
 /// (`{"type":"image","data","mimeType"}`, the projection the `Value`
 /// construction builds field for field).
-struct ImageBlockWire<'a>(&'a crate::ai::types::ImageContent);
+struct ImageBlockWire<'a>(&'a pir_ai_types::ImageContent);
 
 impl serde::Serialize for ImageBlockWire<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -531,7 +531,7 @@ impl serde::Serialize for ImageBlockWire<'_> {
 
 /// Borrowed `images` array view (the `Value` construction's array of
 /// `{"type":"image",...}` projections).
-struct ImageBlocksWire<'a>(&'a [crate::ai::types::ImageContent]);
+struct ImageBlocksWire<'a>(&'a [pir_ai_types::ImageContent]);
 
 impl serde::Serialize for ImageBlocksWire<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1124,7 +1124,7 @@ pub fn registry_event_stream(
 ) -> EventStreamFn {
     let base_thinking = options
         .reasoning
-        .unwrap_or(crate::ai::types::ThinkingLevel::Off);
+        .unwrap_or(pir_ai_types::ThinkingLevel::Off);
     Box::new(move |request: ProviderRequest| {
         let model = request.model.unwrap_or_else(|| model.clone());
         let mut options = options.clone();

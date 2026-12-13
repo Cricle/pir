@@ -31,6 +31,15 @@ macro_rules! eprintln {
     }};
 }
 
+// Text-mode background report shaping is a self-contained slice: it only
+// formats `SessionEvent`s. Re-exported so every `print::<helper>` path keeps
+// resolving unchanged.
+mod background_reports;
+pub use background_reports::{
+    background_abort_diagnostic, background_abort_event, background_frame_of,
+    text_with_background_reports,
+};
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -52,7 +61,7 @@ use crate::agent_session::{
     SESSION_IDLE, SESSION_RUNNING,
 };
 use crate::ai::provider::ProviderRegistry;
-use crate::ai::types::{
+use pir_ai_types::{
     ContentBlock, Context, Message, MessageSource as _, TextContent, UserMessage, UserRole,
 };
 use crate::coding_agent::overrides::no_model_message;
@@ -86,7 +95,7 @@ pub fn expand_print_prompt_file_args(
     prompt: &str,
     cwd: &std::path::Path,
     auto_resize: bool,
-) -> crate::Result<(String, Vec<crate::ai::types::ImageContent>)> {
+) -> crate::Result<(String, Vec<pir_ai_types::ImageContent>)> {
     if auto_resize {
         expand_prompt_file_args_with_options(prompt, cwd, Some(PRINT_IMAGE_ATTACHMENT_OPTIONS))
     } else {
@@ -134,8 +143,8 @@ type ProjectionSnapshot = (
 /// Public for tests/.
 pub fn extension_transport_hooks(
     runtime: Option<&crate::extensions::ExtensionHandle>,
-) -> crate::ai::types::ProviderStreamHooks {
-    let mut hooks = crate::ai::types::ProviderStreamHooks::default();
+) -> pir_ai_types::ProviderStreamHooks {
+    let mut hooks = pir_ai_types::ProviderStreamHooks::default();
     let Some(runtime) = runtime else {
         return hooks;
     };
@@ -219,11 +228,11 @@ fn print_allows_paged_prompt_context(plugins: Option<&Arc<PluginHost>>) -> bool 
 ///   context (`print_allows_paged_prompt_context`), and no JS `context` /
 ///   `context_with_system` handler may rewrite it.
 fn print_can_stream_widen(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     plugins: Option<&Arc<PluginHost>>,
     extensions: Option<&crate::extensions::ExtensionHandle>,
     compaction_config: Option<&CompactionConfig>,
-    stream_options: &crate::ai::types::StreamOptions,
+    stream_options: &pir_ai_types::StreamOptions,
 ) -> bool {
     model.api == "openai-completions"
         && compaction_config.is_none_or(|config| !config.enabled)
@@ -276,7 +285,7 @@ fn streamed_declared_tool_names(messages: &[Message]) -> std::collections::BTree
 pub fn print_transport_hooks(
     plugins: Option<&Arc<PluginHost>>,
     runtime: Option<&crate::extensions::ExtensionHandle>,
-) -> crate::ai::types::ProviderStreamHooks {
+) -> pir_ai_types::ProviderStreamHooks {
     print_transport_hooks_with_model(plugins, runtime, None)
 }
 
@@ -300,12 +309,12 @@ pub fn print_transport_hooks(
 pub fn print_transport_hooks_with_model(
     plugins: Option<&Arc<PluginHost>>,
     runtime: Option<&crate::extensions::ExtensionHandle>,
-    model: Option<&crate::ai::types::Model>,
-) -> crate::ai::types::ProviderStreamHooks {
+    model: Option<&pir_ai_types::Model>,
+) -> pir_ai_types::ProviderStreamHooks {
     let Some(plugins) = plugins else {
         return extension_transport_hooks(runtime);
     };
-    let mut hooks = crate::ai::types::ProviderStreamHooks::default();
+    let mut hooks = pir_ai_types::ProviderStreamHooks::default();
     if plugins.has_active_handlers_for(
         "before_provider_request",
         model.map(|model| model.id.as_str()),
@@ -355,7 +364,7 @@ pub fn print_transport_hooks_with_model(
     if plugins.has_handlers("before_provider_headers") {
         let plugins = Arc::clone(plugins);
         hooks.before_provider_headers = Some(Arc::new(
-            move |headers: crate::ai::types::ProviderHeaders| {
+            move |headers: pir_ai_types::ProviderHeaders| {
                 let plugins = Arc::clone(&plugins);
                 Box::pin(async move {
                     let original = headers.clone();
@@ -371,10 +380,10 @@ pub fn print_transport_hooks_with_model(
                     else {
                         return original;
                     };
-                    let mut merged = crate::ai::types::ProviderHeaders::new();
+                    let mut merged = pir_ai_types::ProviderHeaders::new();
                     for (name, value) in updated {
                         if let Some(value) = value.as_str() {
-                            crate::ai::types::insert_header(&mut merged, name, value.to_owned());
+                            pir_ai_types::insert_header(&mut merged, name, value.to_owned());
                         }
                     }
                     merged
@@ -410,9 +419,9 @@ pub fn print_transport_hooks_with_model(
 /// extension runtime snapshot. It is recomputed from the print cwd rather than
 /// granting an unconditional trust override to child agents.
 async fn print_session_snapshot(
-    model: &crate::ai::types::Model,
+    model: &pir_ai_types::Model,
     session: &SharedSession,
-    ephemeral_history: Option<&[crate::ai::types::Message]>,
+    ephemeral_history: Option<&[pir_ai_types::Message]>,
 ) -> SessionContextSnapshot {
     let (entries, session_id, session_path, session_dir, cwd, session_persisted) = {
         let guard = session.lock().await;
@@ -597,7 +606,7 @@ fn print_interpolate_api_key(value: &str) -> String {
 fn print_provider_models(
     provider_id: &str,
     config: &JsonValue,
-) -> Result<Vec<crate::ai::types::Model>, String> {
+) -> Result<Vec<pir_ai_types::Model>, String> {
     let Some(models) = config.get("models").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
     };
@@ -669,7 +678,7 @@ fn print_provider_models(
                 }
             }
         }
-        let parsed_model: crate::ai::types::Model = serde_json::from_value(value)
+        let parsed_model: pir_ai_types::Model = serde_json::from_value(value)
             .map_err(|error| format!("model `{id}` is invalid: {error}"))?;
         parsed.push(parsed_model);
     }
@@ -1058,7 +1067,7 @@ impl PrintSendMessage {
             tools_added: None,
             tools_removed: None,
             sections: None,
-            timestamp: crate::ai::util::now_ms(),
+            timestamp: pir_ai_types::util::now_ms(),
         })
     }
 }
@@ -1141,7 +1150,7 @@ pub async fn drain_print_extension_notifications(
     runtime: Option<&crate::extensions::ExtensionHandle>,
     session: &SharedSession,
     phase: PrintNotificationPhase,
-    run_signal: Option<&crate::ai::types::AbortSignal>,
+    run_signal: Option<&pir_ai_types::AbortSignal>,
     session_events: Option<&PrintSessionEventSink>,
 ) -> Vec<Message> {
     let Some(plugins) = plugins else {
@@ -1191,7 +1200,7 @@ pub async fn drain_print_extension_notifications(
                             tools_added: None,
                             tools_removed: None,
                             sections: None,
-                            timestamp: crate::ai::util::now_ms(),
+                            timestamp: pir_ai_types::util::now_ms(),
                         }));
                     }
                 } else {
@@ -1360,7 +1369,7 @@ pub async fn dispatch_print_agent_before_settle(
     plugins: Option<&PluginHost>,
     session: SharedSession,
     context: &Context,
-    terminal: &crate::ai::types::AssistantMessage,
+    terminal: &pir_ai_types::AssistantMessage,
     pending_messages: bool,
     run_session_id: Option<&str>,
 ) -> bool {
@@ -1526,7 +1535,7 @@ pub fn print_loop_deps(
     extensions: Option<crate::extensions::ExtensionHandle>,
     tool_updates: Option<crate::agent::tool_execution::ToolUpdateFn>,
     tool_call_wait: Option<ToolCallWaitFn>,
-    thinking_level: crate::ai::types::ThinkingLevel,
+    thinking_level: pir_ai_types::ThinkingLevel,
 ) -> LoopDeps {
     LoopDeps {
         tools,
@@ -1563,12 +1572,12 @@ pub fn print_loop_deps(
 fn print_registry_event_stream(
     registry: Arc<ProviderRegistry>,
     session_key: crate::ai::provider::ProviderSessionKey,
-    model: crate::ai::types::Model,
-    options: crate::ai::types::StreamOptions,
+    model: pir_ai_types::Model,
+    options: pir_ai_types::StreamOptions,
 ) -> EventStreamFn {
     let base_thinking = options
         .reasoning
-        .unwrap_or(crate::ai::types::ThinkingLevel::Off);
+        .unwrap_or(pir_ai_types::ThinkingLevel::Off);
     Box::new(move |request: ProviderRequest| {
         let model = request.model.unwrap_or_else(|| model.clone());
         let mut options = options.clone();
@@ -1603,7 +1612,7 @@ fn print_registry_event_stream(
 /// Public for tests/ and for embedders that build print-shaped deps themselves.
 pub fn print_retry_policy(
     settings: &crate::config::settings::Settings,
-) -> Option<crate::ai::util::AgentRetryPolicy> {
+) -> Option<pir_ai_types::util::AgentRetryPolicy> {
     let retry = settings.retry.clone().unwrap_or_default();
     crate::config::settings::SettingsManager::retry_policy_from(&retry)
 }
@@ -1635,7 +1644,7 @@ pub fn print_provider_retry_overrides(
 /// without overriding an explicit value the caller already set (upstream
 /// `options.maxRetries ?? providerRetrySettings.maxRetries`).
 pub fn print_apply_provider_retry(
-    options: &mut crate::ai::types::StreamOptions,
+    options: &mut pir_ai_types::StreamOptions,
     overrides: crate::config::settings::ProviderRetryOverrides,
 ) {
     overrides.apply_to(options);
@@ -2066,94 +2075,6 @@ impl BackgroundExit {
     }
 }
 
-/// The completion frame of one delivered `SessionEvent::BackgroundToolEnd`:
-/// the exact bytes [`crate::agent_session::background`]'s
-/// `background_result_frame` stored in the `backgroundToolResult` entry, so
-/// the text surface and the transcript agree verbatim. `None` for any other
-/// event.
-pub fn background_frame_of(event: &SessionEvent) -> Option<String> {
-    match event {
-        SessionEvent::BackgroundToolEnd {
-            call_id,
-            tool_name,
-            is_error,
-            duration_ms,
-            output,
-            ..
-        } => Some(crate::agent_session::background::background_result_frame(
-            call_id,
-            tool_name,
-            *is_error,
-            *duration_ms,
-            output,
-        )),
-        _ => None,
-    }
-}
-
-/// The text-mode stdout payload: the run's final assistant text followed by
-/// one framed block per background completion the host observed (the
-/// `backgroundToolResult` frames, in settle order), separated by one blank
-/// line. The upstream text contract ("the final response only") stays the
-/// FIRST block; the completion frames are appended so an out-of-run result is
-/// visible on stdout instead of silently vanishing — upstream has no
-/// counterpart to mirror here, and stderr would make the result invisible to
-/// the piping consumer that asked for the run's output.
-pub fn text_with_background_reports(text: &str, reports: &[SessionEvent]) -> String {
-    let frames: Vec<String> = reports.iter().filter_map(background_frame_of).collect();
-    if frames.is_empty() {
-        return text.to_owned();
-    }
-    let joined = frames.join("\n\n");
-    if text.trim().is_empty() {
-        joined
-    } else {
-        format!("{text}\n\n{joined}")
-    }
-}
-
-/// The exit-time abort diagnostic for one call, in the same
-/// `BackgroundToolEnd` event shape every completion uses: `isError: true` (no
-/// result was produced), the `reason` in both the output sentence and the
-/// `details.aborted` marker, so a json consumer can tell an aborted call from
-/// a failed one. There is no pir precedent for aborting a background call
-/// mid-flight (the session's abort delivers nothing at all), but print is
-/// EXITING — silence would be the only alternative to this frame.
-pub fn background_abort_event(status: &BackgroundCallStatus, reason: &str) -> SessionEvent {
-    SessionEvent::BackgroundToolEnd {
-        call_id: status.call_id.clone(),
-        tool_name: status.tool_name.clone(),
-        // Keep the adoption-time attribution: an aborted nested detach still
-        // belongs to its requesting call.
-        parent_call_id: status.parent_call_id.clone(),
-        is_error: true,
-        duration_ms: None,
-        output: format!(
-            "Background tool call '{}' was aborted at print exit ({reason}); its result was not delivered.",
-            status.tool_name
-        ),
-        // No result was produced, so there are no image/structured surfaces.
-        images: Vec::new(),
-        details: Some(serde_json::json!({
-            "aborted": true,
-            "reason": reason,
-        })),
-        structured_content: None,
-        // No result was produced, so there is no handler-reported usage.
-        usage: None,
-    }
-}
-
-/// The stderr line for one call the print host aborted at exit (written in
-/// both output modes: text mode has no frame stream, and json consumers
-/// still deserve the human-readable trace).
-pub fn background_abort_diagnostic(status: &BackgroundCallStatus, reason: &str) -> String {
-    format!(
-        "pir: background tool call '{}' ({}) aborted: {reason}",
-        status.tool_name, status.call_id
-    )
-}
-
 /// Provider tool definitions for a bare print declared set (no
 /// `prepareLoadout` context): the shared session builder
 /// ([`crate::agent::tool_execution::declared_tool_definitions`]), so every
@@ -2163,7 +2084,7 @@ pub fn background_abort_diagnostic(status: &BackgroundCallStatus, reason: &str) 
 /// [`PrintToolLoadout::definitions`] — this builder plus the hook results —
 /// because the bare [`crate::coding_agent::tools::tool_definitions`] declared
 /// no `background` argument at all.
-pub fn print_tool_definitions(registry: &ToolRegistry) -> Vec<crate::ai::types::Tool> {
+pub fn print_tool_definitions(registry: &ToolRegistry) -> Vec<pir_ai_types::Tool> {
     let declared: Vec<Arc<dyn crate::agent::tool_execution::AgentTool>> =
         registry.iter().cloned().collect();
     crate::agent::tool_execution::declared_tool_definitions(
@@ -2190,7 +2111,7 @@ impl PrintToolLoadout {
     /// prompt and the wire disagreed (PIR-BIN-064). The registry stays
     /// deterministic for the UNORDERED paths ([`ToolRegistry::names`] /
     /// [`ToolRegistry::iter`]).
-    pub fn definitions(&self) -> Vec<crate::ai::types::Tool> {
+    pub fn definitions(&self) -> Vec<pir_ai_types::Tool> {
         let declared = crate::agent::tool_execution::declared_tools(&self.registry, &self.declared);
         crate::agent::tool_execution::declared_tool_definitions(
             &declared,
@@ -2235,7 +2156,7 @@ impl PrintToolLoadout {
 /// `toolsRemoved`), the input of [`restore_recorded_active_tools`]. Public
 /// for tests; `None` when the transcript declares nothing (a fresh run).
 pub fn recorded_active_tools(
-    messages: &[crate::ai::types::Message],
+    messages: &[pir_ai_types::Message],
 ) -> Option<std::collections::BTreeSet<String>> {
     crate::agent::agent_loop::declared_tool_names(messages)
 }
@@ -2285,9 +2206,9 @@ pub fn restore_recorded_active_tools(
 /// frame and announces it through the message lifecycle.
 pub fn print_append_initial_system_declaration(
     session: &mut crate::session_manager::SessionManager,
-    tools: &[crate::ai::types::Tool],
+    tools: &[pir_ai_types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
-) -> crate::Result<Option<(String, crate::ai::types::Message)>> {
+) -> crate::Result<Option<(String, pir_ai_types::Message)>> {
     if session.is_paged() {
         return Ok(None);
     }
@@ -2300,7 +2221,7 @@ pub fn print_append_initial_system_declaration(
     if tools_added.is_none() && tools_removed.is_none() && sections_json.is_none() {
         return Ok(None);
     }
-    let timestamp = crate::ai::util::now_ms();
+    let timestamp = pir_ai_types::util::now_ms();
     let entry_id = session.append_system_declaration(
         "",
         sections_json.clone(),
@@ -2336,14 +2257,14 @@ struct DeclarationParts {
 /// the branch is already materialized for the request itself, and a second
 /// full build here doubled that cost on every prompt.
 fn print_system_declaration_delta(
-    transcript: &[crate::ai::types::Message],
-    tools: &[crate::ai::types::Tool],
+    transcript: &[pir_ai_types::Message],
+    tools: &[pir_ai_types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
 ) -> DeclarationParts {
     let mut previous = crate::system_prompt::SystemPromptSections::default();
-    let mut recorded: Vec<crate::ai::types::Tool> = Vec::new();
+    let mut recorded: Vec<pir_ai_types::Tool> = Vec::new();
     for message in transcript {
-        let crate::ai::types::Message::System(system) = message else {
+        let pir_ai_types::Message::System(system) = message else {
             continue;
         };
         if let Some(patch) = &system.sections {
@@ -2383,7 +2304,7 @@ fn print_system_declaration_delta(
                 .collect(),
         )
     });
-    let tools_added: Vec<crate::ai::types::Tool> = tools
+    let tools_added: Vec<pir_ai_types::Tool> = tools
         .iter()
         .filter(
             |tool| match recorded.iter().find(|existing| existing.name == tool.name) {
@@ -2399,10 +2320,10 @@ fn print_system_declaration_delta(
         .collect();
     let tools_json =
         (!tools_added.is_empty()).then(|| serde_json::to_value(&tools_added).unwrap_or_default());
-    let removed: Vec<crate::ai::types::ToolReference> = recorded
+    let removed: Vec<pir_ai_types::ToolReference> = recorded
         .into_iter()
         .filter(|tool| !tools.iter().any(|current| current.name == tool.name))
-        .map(|tool| crate::ai::types::ToolReference { name: tool.name })
+        .map(|tool| pir_ai_types::ToolReference { name: tool.name })
         .collect();
     let removed_json =
         (!removed.is_empty()).then(|| serde_json::to_value(&removed).unwrap_or_default());
@@ -2422,7 +2343,7 @@ fn print_system_declaration_message(
     tools_removed: Option<&serde_json::Value>,
     sections_json: Option<&serde_json::Value>,
     timestamp: u64,
-) -> crate::ai::types::Message {
+) -> pir_ai_types::Message {
     let sections_map = sections_json.and_then(|value| {
         value.as_object().map(|object| {
             object
@@ -2431,10 +2352,10 @@ fn print_system_declaration_message(
                 .collect()
         })
     });
-    crate::ai::types::Message::System(crate::ai::types::UserMessage {
-        role: crate::ai::types::UserRole::System,
-        content: vec![crate::ai::types::ContentBlock::Text(
-            crate::ai::types::TextContent {
+    pir_ai_types::Message::System(pir_ai_types::UserMessage {
+        role: pir_ai_types::UserRole::System,
+        content: vec![pir_ai_types::ContentBlock::Text(
+            pir_ai_types::TextContent {
                 text: String::new(),
                 text_signature: None,
             },
@@ -2455,10 +2376,10 @@ fn print_system_declaration_message(
 /// declaration; a later prompt emits nothing (or the `tool_search` delta the
 /// loop records itself). `None` when nothing changed.
 pub fn print_initial_system_declaration(
-    transcript: &[crate::ai::types::Message],
-    tools: &[crate::ai::types::Tool],
+    transcript: &[pir_ai_types::Message],
+    tools: &[pir_ai_types::Tool],
     sections: &crate::system_prompt::SystemPromptSections,
-) -> Option<crate::ai::types::Message> {
+) -> Option<pir_ai_types::Message> {
     let DeclarationParts {
         tools_added,
         tools_removed,
@@ -2471,7 +2392,7 @@ pub fn print_initial_system_declaration(
         tools_added.as_ref(),
         tools_removed.as_ref(),
         sections_json.as_ref(),
-        crate::ai::util::now_ms(),
+        pir_ai_types::util::now_ms(),
     ))
 }
 
@@ -2491,7 +2412,7 @@ pub fn print_active_definitions(
     registry: &ToolRegistry,
     active: &[String],
     plugin_hidden: &[String],
-) -> Vec<crate::ai::types::Tool> {
+) -> Vec<pir_ai_types::Tool> {
     // `declared_tools` returns the tools in `active` order, so the request
     // array here follows the same order the prompt's `<tools>` section does
     // (PIR-BIN-064; see `PrintToolLoadout::definitions`).
@@ -2531,8 +2452,8 @@ pub fn print_active_definitions(
 /// other print behavior. Public for tests/.
 pub fn print_tool_session_env(
     provider_registry: Arc<ProviderRegistry>,
-    model: &crate::ai::types::Model,
-    thinking: crate::ai::types::ThinkingLevel,
+    model: &pir_ai_types::Model,
+    thinking: pir_ai_types::ThinkingLevel,
     registry: Arc<ToolRegistry>,
     resolved_active: Arc<std::sync::RwLock<Option<Vec<String>>>>,
     background: Option<Arc<dyn crate::agent::tool_execution::BackgroundControl>>,
@@ -2561,8 +2482,8 @@ pub fn print_tool_session_env(
 /// the same bundle with the run's `PI_SESSION_ID` / `PI_SESSION_FILE` values.
 pub struct ToolSessionEnvInputs<'a> {
     pub provider_registry: Arc<ProviderRegistry>,
-    pub model: &'a crate::ai::types::Model,
-    pub thinking: crate::ai::types::ThinkingLevel,
+    pub model: &'a pir_ai_types::Model,
+    pub thinking: pir_ai_types::ThinkingLevel,
     pub registry: Arc<ToolRegistry>,
     pub resolved_active: Arc<std::sync::RwLock<Option<Vec<String>>>>,
     pub background: Option<Arc<dyn crate::agent::tool_execution::BackgroundControl>>,
@@ -2650,11 +2571,11 @@ pub fn print_tool_session_env_with_session(
 /// unchanged cell never re-derives. Public for tests/.
 pub fn print_request_definitions(
     registry: &ToolRegistry,
-    first_build: &[crate::ai::types::Tool],
+    first_build: &[pir_ai_types::Tool],
     active: &[String],
     cell: Option<&[String]>,
     plugin_hidden: &[String],
-) -> Vec<crate::ai::types::Tool> {
+) -> Vec<pir_ai_types::Tool> {
     let mut definitions = match cell {
         Some(names) if names != active => print_active_definitions(registry, names, plugin_hidden),
         _ => first_build.to_vec(),
@@ -3447,8 +3368,8 @@ pub const TRUNCATION_WARNING: &str =
 /// print-mode.ts:155-166): a `length` stop reason still prints the partial
 /// text, warns on stderr, and produces a nonzero exit code; every other
 /// non-`error`/`aborted` reason exits 0.
-pub fn truncation_notice(stop_reason: crate::ai::types::StopReason) -> Option<&'static str> {
-    (stop_reason == crate::ai::types::StopReason::Length).then_some(TRUNCATION_WARNING)
+pub fn truncation_notice(stop_reason: pir_ai_types::StopReason) -> Option<&'static str> {
+    (stop_reason == pir_ai_types::StopReason::Length).then_some(TRUNCATION_WARNING)
 }
 
 /// Whether a resumed session's leaf ends at a failed assistant request
@@ -3468,7 +3389,7 @@ pub fn session_tail_is_error(session: &crate::session_manager::SessionManager) -
         .find_map(|entry| match entry {
             FileEntry::Message(m) => match &m.message {
                 StoredMessage::Assistant(a) => {
-                    Some(a.stop_reason == crate::ai::types::StopReason::Error)
+                    Some(a.stop_reason == pir_ai_types::StopReason::Error)
                 }
                 // Skip non-assistant message entries while scanning back, but
                 // do not let an assistant buried under a later user turn count.
@@ -3585,7 +3506,7 @@ pub struct PrintOptions {
     /// `--model <pattern[:thinking]>`.
     pub cli_model: Option<String>,
     /// `--thinking` (overrides the model-pattern suffix and settings).
-    pub cli_thinking: Option<crate::ai::types::ThinkingLevel>,
+    pub cli_thinking: Option<pir_ai_types::ThinkingLevel>,
     /// `--api-key` (overrides every other credential source for the run).
     pub api_key_override: Option<String>,
     /// `--models` patterns: `None` when the flag was absent (the settings
@@ -3618,7 +3539,7 @@ pub struct PrintOptions {
     /// .initialImages`, forwarded into `session.prompt(initialMessage,
     /// { images })` as image content blocks; text + images share the one user
     /// message). Later prompts are text-only, like upstream.
-    pub images: Vec<crate::ai::types::ImageContent>,
+    pub images: Vec<pir_ai_types::ImageContent>,
 }
 
 /// Run a single prompt in print mode through the configured provider.
@@ -3684,7 +3605,7 @@ pub async fn run_print_with_environment(
     // has no live run yet. Like AgentSession's pre-start run-abort request, it
     // applies to the first prompt that actually starts a run; later prompts
     // get a fresh signal after `clear_abort`.
-    let mut startup_abort = Some(crate::ai::types::AbortSignal::new());
+    let mut startup_abort = Some(pir_ai_types::AbortSignal::new());
 
     // Session storage per the resolved plan (JSONL only), opened BEFORE model
     // resolution so a resumed branch's recorded model/thinking can participate
@@ -4667,7 +4588,7 @@ pub async fn run_print_with_environment(
     if let Some(sink) = &print_session_events {
         let start_sink = Arc::clone(sink);
         transport_hooks.on_retry_start =
-            Some(Arc::new(move |start: &crate::ai::types::AutoRetryStart| {
+            Some(Arc::new(move |start: &pir_ai_types::AutoRetryStart| {
                 start_sink(&crate::agent_session::SessionEvent::AutoRetryStart {
                     attempt: start.attempt,
                     max_attempts: start.max_attempts,
@@ -4677,7 +4598,7 @@ pub async fn run_print_with_environment(
             }));
         let end_sink = Arc::clone(sink);
         transport_hooks.on_retry_end =
-            Some(Arc::new(move |end: &crate::ai::types::AutoRetryEnd| {
+            Some(Arc::new(move |end: &pir_ai_types::AutoRetryEnd| {
                 end_sink(&crate::agent_session::SessionEvent::AutoRetryEnd {
                     success: end.success,
                     attempt: end.attempt,
@@ -4741,7 +4662,7 @@ pub async fn run_print_with_environment(
             // owns a scope for the run; this is the SAME key the prompt's
             // main-loop stream below resolves through.
             let complete_key = print_provider_session.key().clone();
-            let complete_options = crate::ai::types::StreamOptions {
+            let complete_options = pir_ai_types::StreamOptions {
                 api_key: api_key.clone(),
                 reasoning: Some(thinking_level),
                 hooks: transport_hooks.clone(),
@@ -4830,7 +4751,7 @@ pub async fn run_print_with_environment(
     // positional prompt continues the previous one, exactly like upstream's
     // in-memory manager (`runPrintMode` loops `session.prompt()` on ONE
     // session). PIR-BIN-116.
-    let mut ephemeral_history: Vec<crate::ai::types::Message> = Vec::new();
+    let mut ephemeral_history: Vec<pir_ai_types::Message> = Vec::new();
     let mut final_text = String::new();
     // Whether the final assistant carried at least one text block. Upstream
     // writes stdout only inside that loop; a tool-call-only turn emits nothing
@@ -4969,7 +4890,7 @@ pub async fn run_print_with_environment(
             tools_added: None,
             tools_removed: None,
             sections: None,
-            timestamp: crate::ai::util::now_ms(),
+            timestamp: pir_ai_types::util::now_ms(),
         });
         let mut messages: Vec<Message> = Vec::new();
         // This prompt's starting user message, announced by the loop right
@@ -5010,7 +4931,7 @@ pub async fn run_print_with_environment(
             None;
         let mut streamed_declared_tools: Option<std::collections::BTreeSet<String>> = None;
         let stream_support_options = {
-            let mut options = crate::ai::types::StreamOptions {
+            let mut options = pir_ai_types::StreamOptions {
                 api_key: api_key.clone(),
                 reasoning: Some(thinking_level),
                 hooks: transport_hooks.clone(),
@@ -5117,7 +5038,7 @@ pub async fn run_print_with_environment(
                         tools_added: None,
                         tools_removed: None,
                         sections: None,
-                        timestamp: crate::ai::util::now_ms(),
+                        timestamp: pir_ai_types::util::now_ms(),
                     }));
                 }
             }
@@ -5168,7 +5089,7 @@ pub async fn run_print_with_environment(
         // `entry_appended` frame and announce it through the run's preamble
         // so the declaration keeps its upstream `message_start`/`message_end`
         // pair, ahead of the starting/injected messages.
-        let mut initial_declaration: Option<(String, crate::ai::types::Message)> = None;
+        let mut initial_declaration: Option<(String, pir_ai_types::Message)> = None;
         // `--no-session`: there is no storage row, so the leading system
         // declaration is announced from memory instead (upstream builds it as
         // part of the prompt, independent of persistence).
@@ -5363,7 +5284,7 @@ pub async fn run_print_with_environment(
                 thinking_level,
             )
             .with_provider_unchecked(Arc::clone(&provider_registry), model.clone(), {
-                let mut options = crate::ai::types::StreamOptions {
+                let mut options = pir_ai_types::StreamOptions {
                     api_key: api_key.clone(),
                     reasoning: Some(thinking_level),
                     hooks: transport_hooks.clone(),
@@ -5382,7 +5303,7 @@ pub async fn run_print_with_environment(
                     session_id: Some(provider_session_id.clone()),
                     message_source: streamed_prompt_source
                         .clone()
-                        .map(|source| source as Arc<dyn crate::ai::types::MessageSource>),
+                        .map(|source| source as Arc<dyn pir_ai_types::MessageSource>),
                     ..Default::default()
                 };
                 // `settings.retry.provider.*` for the prompt request
@@ -5512,7 +5433,7 @@ pub async fn run_print_with_environment(
         // drained at the settle boundary) wake the same token through the
         // watcher.
         let run_signal =
-            crate::ai::types::AbortSignal::any([termination.signal.clone(), prompt_abort.clone()]);
+            pir_ai_types::AbortSignal::any([termination.signal.clone(), prompt_abort.clone()]);
 
         // The threshold compaction hook is built ONCE for this prompt and
         // re-wrapped per settle iteration (the hook itself is a boxed
@@ -5668,7 +5589,7 @@ pub async fn run_print_with_environment(
                         print_provider_session.key().clone(),
                         model.clone(),
                         {
-                            let mut options = crate::ai::types::StreamOptions {
+                            let mut options = pir_ai_types::StreamOptions {
                                 api_key: api_key.clone(),
                                 reasoning: Some(thinking_level),
                                 hooks: transport_hooks.clone(),
@@ -5921,7 +5842,7 @@ pub async fn run_print_with_environment(
         // the same final result (see [`TERMINAL_ERROR_EXIT_CODE`]).
         if matches!(
             result.terminal.stop_reason,
-            crate::ai::types::StopReason::Error | crate::ai::types::StopReason::Aborted
+            pir_ai_types::StopReason::Error | pir_ai_types::StopReason::Aborted
         ) {
             if result.aborted {
                 // A non-termination abort can only come from an extension's
@@ -6001,7 +5922,7 @@ pub async fn run_print_with_environment(
             // abort settles as a normal (0) run, which the `aborted` arm above
             // already treats as a continuation, not a failure.
             exit_code = match result.terminal.stop_reason {
-                crate::ai::types::StopReason::Error => TERMINAL_ERROR_EXIT_CODE,
+                pir_ai_types::StopReason::Error => TERMINAL_ERROR_EXIT_CODE,
                 _ => 0,
             };
         }
@@ -6114,9 +6035,9 @@ pub async fn run_print_with_environment(
 /// A terminal assistant message carrying `message` as the error stop reason
 /// (mirrors `crate::ai::provider::error_message` for the no-model case, where
 /// no `Model` exists yet).
-fn terminal_error_message(message: &str) -> crate::ai::types::AssistantMessage {
-    crate::ai::types::AssistantMessage {
-        role: crate::ai::types::AssistantRole::Assistant,
+fn terminal_error_message(message: &str) -> pir_ai_types::AssistantMessage {
+    pir_ai_types::AssistantMessage {
+        role: pir_ai_types::AssistantRole::Assistant,
         content: Vec::new(),
         api: String::new(),
         provider: String::new(),
@@ -6125,7 +6046,7 @@ fn terminal_error_message(message: &str) -> crate::ai::types::AssistantMessage {
         response_id: None,
         diagnostics: Vec::new(),
         usage: Default::default(),
-        stop_reason: crate::ai::types::StopReason::Error,
+        stop_reason: pir_ai_types::StopReason::Error,
         deferred: None,
         error_message: Some(message.to_owned()),
         raw_stop_reason: None,
@@ -6133,7 +6054,7 @@ fn terminal_error_message(message: &str) -> crate::ai::types::AssistantMessage {
         provider_thinking_level: None,
         thinking_level: None,
         duration_ms: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     }
 }
 
@@ -6163,7 +6084,7 @@ fn print_ephemeral_header(cwd: &str) {
     let header = crate::session_manager::SessionHeader::new(
         crate::session_manager::new_session_id(),
         cwd,
-        crate::session_manager::iso_from_ms(crate::ai::util::now_ms()),
+        crate::session_manager::iso_from_ms(pir_ai_types::util::now_ms()),
     );
     crate::coding_agent::json::print_session_header(&header);
 }
@@ -6224,7 +6145,7 @@ const SIGNAL_ABORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2
 /// continue with the next positional prompt instead of exiting the process.
 #[derive(Debug)]
 struct PrintTermination {
-    signal: crate::ai::types::AbortSignal,
+    signal: pir_ai_types::AbortSignal,
     requested: AtomicBool,
     exit_code: AtomicI32,
 }
@@ -6232,7 +6153,7 @@ struct PrintTermination {
 impl PrintTermination {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            signal: crate::ai::types::AbortSignal::new(),
+            signal: pir_ai_types::AbortSignal::new(),
             requested: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
         })
@@ -6982,8 +6903,8 @@ fn print_compaction_threshold_met(
     branch: &[compaction::PathEntryMeta],
     messages: &[Message],
     system_prompt: Option<&str>,
-    tools: Option<&[crate::ai::types::Tool]>,
-    model: &crate::ai::types::Model,
+    tools: Option<&[pir_ai_types::Tool]>,
+    model: &pir_ai_types::Model,
     config: &CompactionConfig,
 ) -> bool {
     let plain_estimate = branch.is_empty() && refs.iter().all(|entry| !entry.is_compaction());
@@ -7040,8 +6961,8 @@ fn print_compaction_threshold_met(
 /// the session is not paged (the caller then has a complete resident context).
 async fn widen_paged_context(
     session: &SharedSession,
-    context: &crate::ai::types::Context,
-) -> Option<Arc<crate::ai::types::Context>> {
+    context: &pir_ai_types::Context,
+) -> Option<Arc<pir_ai_types::Context>> {
     let projection = {
         let mut guard = session.lock().await;
         let session = guard.as_mut()?;
@@ -7055,7 +6976,7 @@ async fn widen_paged_context(
         session.build_session_projection().ok()
     };
     let projection = projection?;
-    Some(Arc::new(crate::ai::types::Context {
+    Some(Arc::new(pir_ai_types::Context {
         system_prompt: context.system_prompt.clone(),
         messages: projection.messages,
         tools: context.tools.clone(),
@@ -7164,11 +7085,11 @@ async fn dispatch_print_before_compact(
 /// The run-scoped inputs shared by every [`print_compaction_hook`] variant.
 pub struct PrintCompactionInputs {
     pub config: CompactionConfig,
-    pub model: crate::ai::types::Model,
+    pub model: pir_ai_types::Model,
     pub registry: Arc<ProviderRegistry>,
     pub api_key: Option<String>,
-    pub thinking_level: crate::ai::types::ThinkingLevel,
-    pub hooks: crate::ai::types::ProviderStreamHooks,
+    pub thinking_level: pir_ai_types::ThinkingLevel,
+    pub hooks: pir_ai_types::ProviderStreamHooks,
     pub session: SharedSession,
     pub projected: Option<ProjectionSnapshot>,
     pub plugins: Option<Arc<PluginHost>>,
@@ -7191,7 +7112,7 @@ pub fn print_compaction_hook(inputs: PrintCompactionInputs) -> CompactionFn {
 /// wrapper keeps `false` for host-less callers/tests).
 pub fn print_compaction_hook_with_signal(
     inputs: PrintCompactionInputs,
-    aborted: crate::ai::types::AbortSignal,
+    aborted: pir_ai_types::AbortSignal,
 ) -> CompactionFn {
     print_compaction_hook_impl(inputs, Some(aborted))
 }
@@ -7211,7 +7132,7 @@ fn print_compaction_hook_impl(
         session_events,
         provider_retry,
     }: PrintCompactionInputs,
-    aborted: Option<crate::ai::types::AbortSignal>,
+    aborted: Option<pir_ai_types::AbortSignal>,
 ) -> CompactionFn {
     // The summarizer completes against the same (routed) model the threshold
     // was checked against (agent_session `complete_fn_for`), with the same
@@ -7229,7 +7150,7 @@ fn print_compaction_hook_impl(
         let registry = Arc::clone(&registry);
         let key = complete_session.key().clone();
         let model = complete_model.clone();
-        let mut options = crate::ai::types::StreamOptions {
+        let mut options = pir_ai_types::StreamOptions {
             api_key: api_key.clone(),
             reasoning: Some(thinking_level),
             hooks: hooks.clone(),
@@ -7253,7 +7174,7 @@ fn print_compaction_hook_impl(
     // of the SAME print run rebuild the cut basis from the live session
     // instead of re-slicing the pre-compaction snapshot.
     let snapshot_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    Box::new(move |context: Arc<crate::ai::types::Context>| {
+    Box::new(move |context: Arc<pir_ai_types::Context>| {
         let config = config.clone();
         let model = model.clone();
         let complete = Arc::clone(&complete);

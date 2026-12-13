@@ -1121,9 +1121,9 @@ impl WeakJsOAuthFlow {
     fn upgraded_flow(
         &self,
         op: &str,
-    ) -> crate::ai::error::AiResult<crate::ai::providers::js_stream::JsOAuthFlow> {
+    ) -> pir_ai_types::error::AiResult<crate::ai::providers::js_stream::JsOAuthFlow> {
         let js = self.js.upgrade().ok_or_else(|| {
-            crate::ai::error::AiError::NonRetryable(format!(
+            pir_ai_types::error::AiError::NonRetryable(format!(
                 "provider `{}` oauth {op}: the extension runtime has exited",
                 self.provider_id
             ))
@@ -1153,7 +1153,7 @@ impl crate::ai::auth::OAuthFlow for WeakJsOAuthFlow {
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = crate::ai::error::AiResult<crate::ai::auth::OAuthCredential>,
+                    Output = pir_ai_types::error::AiResult<crate::ai::auth::OAuthCredential>,
                 > + Send
                 + 'a,
         >,
@@ -1170,7 +1170,7 @@ impl crate::ai::auth::OAuthFlow for WeakJsOAuthFlow {
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = crate::ai::error::AiResult<crate::ai::auth::OAuthCredential>,
+                    Output = pir_ai_types::error::AiResult<crate::ai::auth::OAuthCredential>,
                 > + Send
                 + 'a,
         >,
@@ -1184,16 +1184,16 @@ impl crate::ai::auth::OAuthFlow for WeakJsOAuthFlow {
     fn to_auth(
         &self,
         credential: &crate::ai::auth::OAuthCredential,
-    ) -> crate::ai::error::AiResult<crate::ai::types::ModelAuth> {
+    ) -> pir_ai_types::error::AiResult<pir_ai_types::ModelAuth> {
         // Same projection as `JsOAuthFlow::to_auth` (the JS wrapper derives
         // the API key at login/refresh time): pure, no runtime needed.
         match credential.extra_str("apiKey") {
-            Some(api_key) if !api_key.is_empty() => Ok(crate::ai::types::ModelAuth {
+            Some(api_key) if !api_key.is_empty() => Ok(pir_ai_types::ModelAuth {
                 api_key: Some(api_key.to_string()),
                 headers: None,
                 base_url: None,
             }),
-            _ => Err(crate::ai::error::AiError::NonRetryable(format!(
+            _ => Err(pir_ai_types::error::AiError::NonRetryable(format!(
                 "provider `{}`: the stored oauth credential carries no derived API key",
                 self.provider_id
             ))),

@@ -11,7 +11,7 @@
 //! - synthetic `No result provided` tool results for orphaned calls,
 //! - system messages held back across pending tool calls.
 
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, ContentBlock, Context, ImageContent, Message, Model, ToolResultMessage,
 };
 
@@ -174,7 +174,7 @@ fn replace_images_with_placeholder(
         match block {
             ContentBlock::Image(_) => {
                 if !previous_was_placeholder {
-                    result.push(ContentBlock::Text(crate::ai::types::TextContent {
+                    result.push(ContentBlock::Text(pir_ai_types::TextContent {
                         text: placeholder.to_string(),
                         text_signature: None,
                     }));
@@ -323,7 +323,7 @@ where
                 pending.close(&mut result);
                 if matches!(
                     assistant.stop_reason,
-                    crate::ai::types::StopReason::Error | crate::ai::types::StopReason::Aborted
+                    pir_ai_types::StopReason::Error | pir_ai_types::StopReason::Aborted
                 ) {
                     // Skip errored/aborted assistant messages entirely.
                     continue;
@@ -381,7 +381,7 @@ fn transform_message_lazy<'a>(
             if supports_images || !has_image_block(&user.content) {
                 return LazyMessage::Borrowed(message);
             }
-            LazyMessage::Owned(Box::new(Message::User(crate::ai::types::UserMessage {
+            LazyMessage::Owned(Box::new(Message::User(pir_ai_types::UserMessage {
                 content: replace_images_with_placeholder(
                     &user.content,
                     NON_VISION_USER_IMAGE_PLACEHOLDER,
@@ -444,10 +444,10 @@ struct PendingToolCalls<'a> {
 /// The synthetic tool result the orphaned-call pass inserts.
 fn missing_tool_result(id: String, name: String) -> Message {
     Message::ToolResult(ToolResultMessage {
-        role: crate::ai::types::ToolResultRole::ToolResult,
+        role: pir_ai_types::ToolResultRole::ToolResult,
         tool_call_id: id,
         tool_name: name,
-        content: vec![ContentBlock::Text(crate::ai::types::TextContent {
+        content: vec![ContentBlock::Text(pir_ai_types::TextContent {
             text: "No result provided".to_string(),
             text_signature: None,
         })],
@@ -458,7 +458,7 @@ fn missing_tool_result(id: String, name: String) -> Message {
         nested_calls: None,
         is_error: true,
         duration_ms: None,
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
     })
 }
 
@@ -554,7 +554,7 @@ impl<'a> StreamingMessageTransform<'a> {
         if let Message::Assistant(assistant) = &*message {
             let retry_failed = matches!(
                 assistant.stop_reason,
-                crate::ai::types::StopReason::Error | crate::ai::types::StopReason::Aborted
+                pir_ai_types::StopReason::Error | pir_ai_types::StopReason::Aborted
             );
             let calls: Vec<(String, String)> = assistant
                 .content
@@ -647,7 +647,7 @@ fn transform_assistant_lazy<'a>(
                 if same_model {
                     content.push(block.clone());
                 } else {
-                    content.push(ContentBlock::Text(crate::ai::types::TextContent {
+                    content.push(ContentBlock::Text(pir_ai_types::TextContent {
                         text: text.text.clone(),
                         text_signature: None,
                     }));

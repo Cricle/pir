@@ -23,7 +23,7 @@ use crate::agent::tool_execution::{
     finalized_tool_result_event_json, BoxFuture, ToolContext, ToolEventFaces, ToolHooks,
     ToolRegistry,
 };
-use crate::ai::types::{AbortSignal, Usage};
+use pir_ai_types::{AbortSignal, Usage};
 
 /// Limits of the nested-call record on a tool result (upstream
 /// `NESTED_CALL_LIMITS`): arguments over the per-call or total size are
@@ -129,7 +129,7 @@ pub struct NestedToolOutcome {
 /// result's `nestedCalls` record; `usage` folds into the tool-result message.
 #[derive(Debug, Default, Clone)]
 pub struct NestedCallSummary {
-    pub calls: Option<crate::ai::types::NestedToolCalls>,
+    pub calls: Option<pir_ai_types::NestedToolCalls>,
     pub usage: Option<Usage>,
 }
 
@@ -147,7 +147,7 @@ pub fn combine_usage(a: Usage, b: Usage) -> Usage {
         cache_write_1h: sum_opt(a.cache_write_1h, b.cache_write_1h),
         reasoning: sum_opt(a.reasoning, b.reasoning),
         total_tokens: a.total_tokens.saturating_add(b.total_tokens),
-        cost: crate::ai::types::Cost {
+        cost: pir_ai_types::Cost {
             input: a.cost.input + b.cost.input,
             output: a.cost.output + b.cost.output,
             cache_read: a.cost.cache_read + b.cost.cache_read,
@@ -166,7 +166,7 @@ pub fn combine_usage(a: Usage, b: Usage) -> Usage {
 /// including calls its nested tools made (upstream `NestedCallRecorder`).
 #[derive(Debug)]
 pub struct NestedCallRecorder {
-    calls: Vec<crate::ai::types::NestedToolCallRecord>,
+    calls: Vec<pir_ai_types::NestedToolCallRecord>,
     started_at: HashMap<String, std::time::Instant>,
     complete: bool,
     argument_bytes: usize,
@@ -196,12 +196,12 @@ impl NestedCallRecorder {
             self.complete = false;
             return None;
         }
-        let mut record = crate::ai::types::NestedToolCallRecord {
+        let mut record = pir_ai_types::NestedToolCallRecord {
             id: call.call_id.clone(),
             name: call.tool_name.clone(),
             arguments: None,
             arguments_bytes: None,
-            status: crate::ai::types::NestedToolCallStatus::Unfinished,
+            status: pir_ai_types::NestedToolCallStatus::Unfinished,
             duration_ms: None,
             error: None,
         };
@@ -254,9 +254,9 @@ impl NestedCallRecorder {
             .remove(&record.id)
             .unwrap_or_else(std::time::Instant::now);
         record.status = if is_error {
-            crate::ai::types::NestedToolCallStatus::Error
+            pir_ai_types::NestedToolCallStatus::Error
         } else {
-            crate::ai::types::NestedToolCallStatus::Ok
+            pir_ai_types::NestedToolCallStatus::Ok
         };
         record.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         if is_error && !error_text.is_empty() {
@@ -279,7 +279,7 @@ impl NestedCallRecorder {
     }
 
     /// Copy of the record so far, or `None` when no nested call was made.
-    fn snapshot(&self) -> Option<crate::ai::types::NestedToolCalls> {
+    fn snapshot(&self) -> Option<pir_ai_types::NestedToolCalls> {
         if self.calls.is_empty() && self.complete {
             return None;
         }
@@ -287,8 +287,8 @@ impl NestedCallRecorder {
         let complete = self.complete
             && calls
                 .iter()
-                .all(|call| call.status != crate::ai::types::NestedToolCallStatus::Unfinished);
-        Some(crate::ai::types::NestedToolCalls { calls, complete })
+                .all(|call| call.status != pir_ai_types::NestedToolCallStatus::Unfinished);
+        Some(pir_ai_types::NestedToolCalls { calls, complete })
     }
 }
 

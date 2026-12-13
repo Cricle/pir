@@ -74,7 +74,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent_session::phone_child::{self, InlinePromptAction, InlinePromptImage};
 use crate::agent_session::{AgentSession, CustomRunMessage};
-use crate::ai::types::{ContentBlock, ImageContent, Message};
+use pir_ai_types::{ContentBlock, ImageContent, Message};
 use crate::config::Config;
 use crate::extensions::Notification;
 use crate::session_manager::SessionManager;
@@ -2015,7 +2015,7 @@ impl RpcServerState {
     // Session-control commands (upstream rpc-mode.ts)
     // -------------------------------------------------------------------
 
-    fn serialize_model(model: &crate::ai::types::Model) -> Value {
+    fn serialize_model(model: &pir_ai_types::Model) -> Value {
         serde_json::to_value(model).unwrap_or_else(|_| json!(model.id))
     }
 

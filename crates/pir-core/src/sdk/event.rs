@@ -28,7 +28,7 @@ use serde_json::Value as JsonValue;
 
 use crate::agent::agent_loop::AgentEvent;
 use crate::agent_session::SessionEvent;
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ErrorReason, Message, TerminalReason, ToolCall,
 };
 use crate::plugins::{
@@ -88,11 +88,11 @@ pub enum SdkEvent {
         /// One-based index of the turn inside the current prompt run.
         turn_index: usize,
         /// The assistant message that completed the turn.
-        message: crate::ai::types::AssistantMessage,
+        message: pir_ai_types::AssistantMessage,
         /// This turn's tool-result messages in assistant source order
         /// (upstream `turn_end.toolResults`); empty when the turn issued no
         /// tool calls (and for synthetic terminal turns).
-        tool_results: Vec<crate::ai::types::ToolResultMessage>,
+        tool_results: Vec<pir_ai_types::ToolResultMessage>,
     },
 
     /// The assistant message stream started.
@@ -110,7 +110,7 @@ pub enum SdkEvent {
     /// still request tool calls).
     MessageEnd {
         /// The completed assistant message.
-        message: crate::ai::types::AssistantMessage,
+        message: pir_ai_types::AssistantMessage,
     },
 
     /// A NON-assistant transcript message entered the run (upstream
@@ -425,7 +425,7 @@ pub enum SdkEvent {
         /// The real result's text output.
         output: String,
         /// The real result's image blocks.
-        images: Vec<crate::ai::types::ImageContent>,
+        images: Vec<pir_ai_types::ImageContent>,
         /// The real result's `details` payload, verbatim.
         details: Option<JsonValue>,
         /// The real result's `structuredContent` payload, verbatim.
@@ -433,7 +433,7 @@ pub enum SdkEvent {
         /// The completion's usage: the `afterToolCall` hook's report for the
         /// real result, superseded by a parseable `tool_result` handler report
         /// (same precedence as a foreground tool-result message).
-        usage: Option<crate::ai::types::Usage>,
+        usage: Option<pir_ai_types::Usage>,
     },
 
     /// The prompt was rejected before starting (most often because another

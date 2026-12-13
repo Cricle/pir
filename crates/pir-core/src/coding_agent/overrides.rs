@@ -12,7 +12,7 @@ use crate::ai::providers::resolution::{
     find_initial_model, resolve_model_scope, InitialModelOptions,
 };
 use crate::ai::providers::{has_configured_auth, ScopedModel};
-use crate::ai::types::{Model, ThinkingLevel};
+use pir_ai_types::{Model, ThinkingLevel};
 use crate::config::settings::Settings;
 
 /// The CLI flags that select the starting model and credential.

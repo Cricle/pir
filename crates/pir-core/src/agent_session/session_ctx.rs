@@ -3233,7 +3233,7 @@ fn without_retry_class_carrier(complete: Arc<CompleteFn>) -> Arc<CompleteFn> {
         let complete = Arc::clone(&complete);
         Box::pin(async move {
             let mut message = complete(context).await?;
-            crate::ai::error::strip_turn_retry_class(&mut message);
+            pir_ai_types::error::strip_turn_retry_class(&mut message);
             Ok(message)
         })
     }))

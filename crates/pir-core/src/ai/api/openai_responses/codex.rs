@@ -22,7 +22,7 @@
 //! always compresses this endpoint); see
 //! [`codex_ws::zstd_request_compression_available`].
 //!
-//! Continuation key: [`crate::ai::types::StreamOptions::session_id`] (the
+//! Continuation key: [`pir_ai_types::StreamOptions::session_id`] (the
 //! upstream `cacheSessionId`), populated by the agent session from its stable
 //! session identity (`AgentSession::stream_options_with_actor_hooks`). When it
 //! is absent (a direct adapter call with defaulted options) no continuation is
@@ -39,9 +39,9 @@ use serde_json::{json, Value};
 
 use super::shared::{off_map_entry_is_not_null, OPENAI_TOOL_CALL_PROVIDERS};
 use crate::ai::api::transform::get_initial_system_prompt;
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
-use crate::ai::types::{
+use pir_ai_types::{
     AssistantMessageEvent, Model, ProviderHeaders, StreamOptions, ThinkingLevel,
 };
 
@@ -150,9 +150,9 @@ pub fn build_codex_headers(
 /// `buildRequestBody`). Public for tests/.
 pub fn build_codex_body(
     model: &Model,
-    context: &crate::ai::types::Context,
+    context: &pir_ai_types::Context,
     options: &StreamOptions,
-) -> Result<Value, crate::ai::error::AiError> {
+) -> Result<Value, pir_ai_types::error::AiError> {
     use crate::ai::api::openai_responses::responses_compat::ResponsesCompat;
     use crate::ai::api::openai_responses::shared::{
         convert_responses_messages, ConvertResponsesMessagesOptions,
@@ -201,15 +201,15 @@ pub fn build_codex_body(
         "tool_choice": options
             .tool_choice
             .as_ref()
-            .map(crate::ai::types::ToolChoice::openai_responses_json)
+            .map(pir_ai_types::ToolChoice::openai_responses_json)
             .unwrap_or_else(|| json!("auto")),
         "parallel_tool_calls": true,
     });
     // Cache retention: "none" drops the session cache key.
     let cache_retention = options
         .cache_retention
-        .unwrap_or(crate::ai::types::CacheRetention::Short);
-    if cache_retention != crate::ai::types::CacheRetention::None {
+        .unwrap_or(pir_ai_types::CacheRetention::Short);
+    if cache_retention != pir_ai_types::CacheRetention::None {
         if let Some(session_id) = &options.session_id {
             body["prompt_cache_key"] = json!(super::shared::clamp_openai_prompt_cache_key(Some(
                 session_id
@@ -309,7 +309,7 @@ pub struct CodexStreamRequest<'a> {
 /// always sends it whole (upstream's SSE fallback behavior).
 pub async fn stream_codex_responses(
     request: CodexStreamRequest<'_>,
-) -> Result<(), crate::ai::error::AiError> {
+) -> Result<(), pir_ai_types::error::AiError> {
     let CodexStreamRequest {
         client,
         model,
@@ -384,7 +384,7 @@ async fn stream_codex_sse(
     options: &StreamOptions,
     parser: &mut super::shared::ResponsesSseParser,
     sink: &AssistantMessageEventStream,
-) -> Result<(), crate::ai::error::AiError> {
+) -> Result<(), pir_ai_types::error::AiError> {
     // `false`: the consumer is gone — skip the request whose events nobody can
     // read (the transport is never opened).
     if !sink
@@ -415,7 +415,7 @@ async fn stream_codex_sse(
                 // Every consumer handle is gone: release the HTTP response
                 // instead of draining a body nobody reads (normal abandon).
                 if sink.is_abandoned() {
-                    return Err(crate::ai::error::AiError::Aborted);
+                    return Err(pir_ai_types::error::AiError::Aborted);
                 }
                 parser.feed(chunk, ready)
             },
@@ -545,10 +545,10 @@ pub fn parse_error_response(raw: &str, status: u16, now_ms: u64) -> CodexErrorRe
 /// present. `now_ms` is the current Unix time in milliseconds. Message-text
 /// enhancement only; retry classification is unchanged. Public for tests/.
 pub fn enhance_codex_error(
-    error: crate::ai::error::AiError,
+    error: pir_ai_types::error::AiError,
     now_ms: u64,
-) -> crate::ai::error::AiError {
-    use crate::ai::error::AiError;
+) -> pir_ai_types::error::AiError {
+    use pir_ai_types::error::AiError;
     let AiError::NonRetryable(message) = &error else {
         return error;
     };

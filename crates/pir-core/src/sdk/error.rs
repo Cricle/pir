@@ -22,7 +22,7 @@ pub enum SdkError {
     /// The AI layer rejected a request (unknown provider/model, auth
     /// failure, transport error, non-terminated stream, ...).
     #[error("provider error: {0}")]
-    Provider(#[from] crate::ai::error::AiError),
+    Provider(#[from] pir_ai_types::error::AiError),
 
     /// A filesystem or transport I/O error.
     #[error("I/O error: {0}")]
@@ -72,7 +72,7 @@ impl SdkError {
     /// - anything else becomes [`SdkError::Other`].
     ///
     /// Owned AI-layer errors also enter through the direct
-    /// [`From<crate::ai::error::AiError>`] conversion.
+    /// [`From<pir_ai_types::error::AiError>`] conversion.
     pub(crate) fn from_anyhow(error: anyhow::Error) -> Self {
         Self::classify(error, false)
     }
@@ -89,7 +89,7 @@ impl SdkError {
 
     fn classify(error: anyhow::Error, boundary_session_errors: bool) -> Self {
         // `downcast` consumes the error; on failure it hands it back.
-        let error = match error.downcast::<crate::ai::error::AiError>() {
+        let error = match error.downcast::<pir_ai_types::error::AiError>() {
             Ok(ai_error) => return Self::Provider(ai_error),
             Err(error) => error,
         };

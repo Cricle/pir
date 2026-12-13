@@ -36,17 +36,17 @@ impl AgentSession {
     /// (upstream `_prepareRetry`'s abortable sleep + the TUI countdown): arms
     /// the per-attempt latch, notifies the host, waits out the delay and
     /// reports the outcome. `None` when no host sink is installed.
-    fn retry_wait_hook(&self) -> crate::ai::types::RetryWaitHook {
+    fn retry_wait_hook(&self) -> pir_ai_types::RetryWaitHook {
         let sink = self
             .host_retry_notice
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let Some(sink) = sink else {
-            return crate::ai::types::RetryWaitHook::default();
+            return pir_ai_types::RetryWaitHook::default();
         };
         let latch = self.retry_cancel.clone();
-        crate::ai::types::RetryWaitHook::new(std::sync::Arc::new(move |notice| {
+        pir_ai_types::RetryWaitHook::new(std::sync::Arc::new(move |notice| {
             let signal = latch.arm();
             let sink = Arc::clone(&sink);
             Box::pin(async move {
@@ -56,11 +56,11 @@ impl AgentSession {
                     // is used so a large value cannot overflow.
                     _ = tokio::time::sleep(std::time::Duration::from_millis(notice.delay_ms)) => {
                         sink(RetryEvent::Settled);
-                        crate::ai::types::RetryOutcome::Proceed
+                        pir_ai_types::RetryOutcome::Proceed
                     }
                     _ = signal.cancelled() => {
                         sink(RetryEvent::Cancelled(notice));
-                        crate::ai::types::RetryOutcome::Cancelled
+                        pir_ai_types::RetryOutcome::Cancelled
                     }
                 }
             })
@@ -91,11 +91,11 @@ impl AgentSession {
     fn retry_event_hooks(
         &self,
     ) -> (
-        crate::ai::types::AutoRetryStartHook,
-        crate::ai::types::AutoRetryEndHook,
+        pir_ai_types::AutoRetryStartHook,
+        pir_ai_types::AutoRetryEndHook,
     ) {
         let events = Arc::clone(&self.session_events);
-        let start = Arc::new(move |start: &crate::ai::types::AutoRetryStart| {
+        let start = Arc::new(move |start: &pir_ai_types::AutoRetryStart| {
             crate::agent_session::events::emit_session_event_to(
                 &events,
                 SessionEvent::AutoRetryStart {
@@ -107,7 +107,7 @@ impl AgentSession {
             );
         });
         let events = Arc::clone(&self.session_events);
-        let end = Arc::new(move |end: &crate::ai::types::AutoRetryEnd| {
+        let end = Arc::new(move |end: &pir_ai_types::AutoRetryEnd| {
             crate::agent_session::events::emit_session_event_to(
                 &events,
                 SessionEvent::AutoRetryEnd {
@@ -144,7 +144,7 @@ impl AgentSession {
     /// `before_provider_request` / `after_provider_response` faces without a
     /// real HTTP transport.
     #[doc(hidden)]
-    pub fn provider_stream_hooks_for_test(&self) -> crate::ai::types::ProviderStreamHooks {
+    pub fn provider_stream_hooks_for_test(&self) -> pir_ai_types::ProviderStreamHooks {
         self.stream_options(None).hooks
     }
 
@@ -220,7 +220,7 @@ impl AgentSession {
         // other native handler) the hook is omitted and the adapter keeps its
         // streamed body path instead of building a full `Value` request tree.
         // Any handler that could run keeps the historical behavior.
-        let mut hooks = crate::ai::types::ProviderStreamHooks::default();
+        let mut hooks = pir_ai_types::ProviderStreamHooks::default();
         if actor_hooks {
             if let Some(plugins) = &self.plugins {
                 if plugins
@@ -310,7 +310,7 @@ impl AgentSession {
                     // key. `null`/removed keys delete; string values replace.
                     let plugins = Arc::clone(plugins);
                     hooks.before_provider_headers = Some(Arc::new(
-                        move |headers: crate::ai::types::ProviderHeaders| {
+                        move |headers: pir_ai_types::ProviderHeaders| {
                             let plugins = Arc::clone(&plugins);
                             Box::pin(async move {
                                 let original = headers.clone();
@@ -331,10 +331,10 @@ impl AgentSession {
                                 else {
                                     return original;
                                 };
-                                let mut merged = crate::ai::types::ProviderHeaders::new();
+                                let mut merged = pir_ai_types::ProviderHeaders::new();
                                 for (name, value) in updated {
                                     if let Some(value) = value.as_str() {
-                                        crate::ai::types::insert_header(
+                                        pir_ai_types::insert_header(
                                             &mut merged,
                                             name,
                                             value.to_owned(),
@@ -637,7 +637,7 @@ struct ProviderStreamEventJob {
 /// Upstream's `handleProviderStreamEvent` is async and the provider stream
 /// awaits it before consuming more body bytes (sdk.ts:388-401; every built-in
 /// adapter does `await options.onProviderStreamEvent(...)`). In pir the hook
-/// is the SYNC [`crate::ai::types::StreamHook`], invoked from inside the SSE
+/// is the SYNC [`pir_ai_types::StreamHook`], invoked from inside the SSE
 /// parser's feed loop in `src/ai` — a lane this change must not touch — so
 /// there is no `.await` point in the hook. The only way to reproduce the
 /// upstream ordering without buffering events ahead of the handler is to block
@@ -1005,7 +1005,7 @@ fn start_provider_stream_event_worker(
 pub fn provider_stream_event_hook(
     plugins: &Arc<PluginHost>,
     model: &Model,
-) -> crate::ai::types::StreamHook {
+) -> pir_ai_types::StreamHook {
     provider_stream_event_hook_with_signal(plugins, model, None)
 }
 
@@ -1016,7 +1016,7 @@ fn provider_stream_event_hook_with_signal(
     plugins: &Arc<PluginHost>,
     model: &Model,
     signal: Option<AbortSignal>,
-) -> crate::ai::types::StreamHook {
+) -> pir_ai_types::StreamHook {
     let dispatcher = ProviderStreamEventDispatcher::new(plugins, model, signal);
     Arc::new(move |data: &JsonValue| dispatcher.dispatch(data))
 }

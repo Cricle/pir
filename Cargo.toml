@@ -341,8 +341,9 @@ full = [
 durable = ["pir-core/durable"]
 session = ["pir-core/session", "pir-tui?/session"]
 # Alias of `session`: compaction shares the session switch (see the note in
-# pir-core/Cargo.toml and docs/crate-extraction.md).
-compaction = ["pir-core/compaction"]
+# pir-core/Cargo.toml and docs/crate-extraction.md). `pir-tui?/session` mirrors
+# the `session` feature so enabling either name gives the same build.
+compaction = ["pir-core/compaction", "pir-tui?/session"]
 skills = ["pir-core/skills"]
 sdk = ["pir-core/sdk"]
 # Offline SDK test doubles (`pir::sdk::testing`): a scripted Provider, an
@@ -491,6 +492,9 @@ missing_const_for_thread_local = "allow"
 # in-memory recorder in a release build. That entry exists solely to turn a
 # feature on for the engine, which is the one legitimate use of this table.
 pir-telemetry = { workspace = true, features = ["testing"] }
+# The projection-parity test names the engine-free crate directly to pin the
+# host's fast-path formatters against the crate's canonical ones.
+pir-builtin-subagent = { workspace = true }
 criterion = "0.5"
 pir-phone-server = { workspace = true }
 dhat = "0.3"

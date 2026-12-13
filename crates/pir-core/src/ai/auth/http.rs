@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 
 /// The per-request timeout shared by the OAuth flows (upstream sends
 /// `AbortSignal.timeout(30_000)` on token endpoints).

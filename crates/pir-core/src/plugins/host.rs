@@ -775,7 +775,7 @@ pub struct ToolCallOutcome {
     /// Image blocks the tool produced, mirrored out of `result.content` (a JS
     /// tool's images exist only there; a native tool carries them as the
     /// structured `ToolResult.images`).
-    pub images: Vec<crate::ai::types::ImageContent>,
+    pub images: Vec<pir_ai_types::ImageContent>,
 }
 
 /// The committed JS-definition snapshot: the fingerprints the host last
@@ -3129,7 +3129,7 @@ impl PluginHost {
                     .iter()
                     .filter(|item| item.kind == "image")
                     .filter_map(|item| {
-                        Some(crate::ai::types::ImageContent {
+                        Some(pir_ai_types::ImageContent {
                             data: item.data.clone()?,
                             mime_type: item
                                 .mime_type

@@ -12,9 +12,9 @@ use serde::Deserialize;
 
 use super::construction::build_provider_from_models;
 use super::models_store::{read_models_store_entry, write_models_store_entry, ModelsStoreEntry};
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::provider::{ProviderBox, ProviderRegistry};
-use crate::ai::types::{Model, ModelCost, ModelCostRates, ModelCostTier, ModelKind, OpenAiCompat};
+use pir_ai_types::{Model, ModelCost, ModelCostRates, ModelCostTier, ModelKind, OpenAiCompat};
 
 /// Availability-refresh callback for dynamic providers. Returns the up-to-date
 /// model list; an empty list or error keeps the previously known models.
@@ -646,7 +646,7 @@ impl RemoteCatalogOverlay {
         let checked_at = read_models_store_entry(&self.config.agent_dir, &self.config.provider_id)
             .and_then(|entry| entry.checked_at);
         let first_delay =
-            remote_catalog_initial_delay(interval, checked_at, crate::ai::util::now_ms());
+            remote_catalog_initial_delay(interval, checked_at, pir_ai_types::util::now_ms());
         tokio::spawn(async move {
             tokio::time::sleep(first_delay).await;
             let mut ticker = tokio::time::interval(interval);
@@ -1146,7 +1146,7 @@ impl RemoteCatalogOverlay {
             let mut entry = compose(&state);
             // `checkedAt` is Unix milliseconds, matching upstream's
             // `Date.now()` and the radius/JS models-store writers.
-            entry.checked_at = Some(crate::ai::util::now_ms());
+            entry.checked_at = Some(pir_ai_types::util::now_ms());
             entry
         };
         let _ = write_models_store_entry(&self.config.agent_dir, &self.config.provider_id, entry);

@@ -208,7 +208,7 @@
 //!
 //! [`Agent::prompt`] / [`Agent::prompt_stream`] run text prompts;
 //! [`Agent::prompt_with_images`] / [`Agent::prompt_stream_with_images`] attach
-//! typed [`ImageContent`](crate::ai::types::ImageContent) blocks to the
+//! typed [`ImageContent`](pir_ai_types::ImageContent) blocks to the
 //! starting user message. [`Agent::is_idle`] /
 //! [`Agent::pending_message_count`] expose run state,
 //! [`Agent::tools`] snapshots the merged tool registry, and

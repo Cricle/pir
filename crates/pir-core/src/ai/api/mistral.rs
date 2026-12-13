@@ -17,11 +17,11 @@ use serde_json::{json, Value};
 use crate::ai::api::transform::short_hash;
 use crate::ai::api::transform::{transform_messages_lazy, transform_messages_lazy_refs};
 use crate::ai::auth::ApiKeyAuth;
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::*;
+use pir_ai_types::*;
 
 /// Tool-call ids must be exactly this many alphanumeric characters
 /// (upstream `MISTRAL_TOOL_CALL_ID_LENGTH`).
@@ -232,7 +232,7 @@ pub fn build_mistral_payload(
         for message in &context.messages {
             match message {
                 Message::System(system) | Message::Developer(system) => {
-                    let text = crate::ai::types::leading_system_fragment(system, live_prompt);
+                    let text = pir_ai_types::leading_system_fragment(system, live_prompt);
                     if !text.trim().is_empty() {
                         if !collapsed.is_empty() {
                             collapsed.push_str("\n\n");
@@ -262,7 +262,7 @@ pub fn build_mistral_payload(
     for message in &transformed {
         match message.as_ref() {
             Message::System(system) => {
-                let text = crate::ai::types::system_message_text(system);
+                let text = pir_ai_types::system_message_text(system);
                 if !text.is_empty() {
                     messages.push(json!({"role": "system", "content": text}));
                 }
@@ -691,7 +691,7 @@ struct MistralSseParser {
     error_message: Option<String>,
     /// Attached upstream `onProviderStreamEvent` observer (each parsed
     /// provider chunk before pir normalization; read-only).
-    provider_event_hook: Option<crate::ai::types::StreamHook>,
+    provider_event_hook: Option<pir_ai_types::StreamHook>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -726,7 +726,7 @@ impl MistralSseParser {
 
     /// Attach the upstream `onProviderStreamEvent` observer (each parsed
     /// provider chunk before pir normalization). Public for tests/.
-    pub fn with_provider_event_hook(mut self, hook: Option<crate::ai::types::StreamHook>) -> Self {
+    pub fn with_provider_event_hook(mut self, hook: Option<pir_ai_types::StreamHook>) -> Self {
         self.provider_event_hook = hook;
         self
     }

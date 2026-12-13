@@ -115,10 +115,10 @@ use serde_json::Value;
 ))]
 use std::sync::Arc;
 
-use crate::ai::error::{AiError, AiResult};
-use crate::ai::event_stream::AssistantMessageEventStream;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::transport::ProviderRequestClient;
-use crate::ai::types::{
+use pir_ai_types::{
     AbortSignal, AssistantMessage, CacheRetention, ContentBlock, ErrorReason, Model, StopReason,
     StreamOptions, ThinkingBudgets, ThinkingLevel,
 };
@@ -130,9 +130,9 @@ use crate::ai::types::{
     feature = "provider-mistral",
     feature = "provider-openai"
 ))]
-use crate::ai::types::Context;
+use pir_ai_types::Context;
 
-use crate::ai::types::ProviderEnv;
+use pir_ai_types::ProviderEnv;
 
 /// Read a provider-scoped env value: the request env first, then the process
 /// environment (upstream `getProviderEnvValue`).
@@ -519,7 +519,7 @@ pub fn base_message(model: &Model) -> AssistantMessage {
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
-        timestamp: crate::ai::util::now_ms(),
+        timestamp: pir_ai_types::util::now_ms(),
         ..AssistantMessage::default()
     }
 }
@@ -611,7 +611,7 @@ pub fn terminal_error_classification(
 /// upstream's `formatProviderError` shape instead, see
 /// [`upstream_http_error_text`]), the terminal `stop_reason`
 /// classification, and the structural retry class the agent loop uses for its
-/// turn-retry decision (see [`crate::ai::error::TurnRetryClass`]). Public so
+/// turn-retry decision (see [`pir_ai_types::error::TurnRetryClass`]). Public so
 /// hosts/embedders and tests that surface an `AiError` directly terminate with
 /// the same classified message the real adapters emit.
 pub fn terminal_error_message(
@@ -641,11 +641,11 @@ pub fn prefixed_terminal_error_message(
         // Upstream appends the usage hint AFTER `formatProviderError`
         // (openai-responses.ts:253-259); keep that order for the rebuilt
         // upstream-shaped text too.
-        crate::ai::util::append_chatgpt_usage_hint(&text)
+        pir_ai_types::util::append_chatgpt_usage_hint(&text)
     } else {
         format!(
             "{prefix}{}",
-            crate::ai::util::append_chatgpt_usage_hint(&error.user_message())
+            pir_ai_types::util::append_chatgpt_usage_hint(&error.user_message())
         )
     };
     terminal_error_message_with_text(model, error, text, signal)
@@ -698,7 +698,7 @@ fn terminal_error_message_with_text(
     // Structural retry verdict for the agent-level turn retry. The loop takes
     // (and removes) this internal diagnostic before the message is emitted,
     // stored, or persisted, so it never changes the transcript.
-    crate::ai::error::attach_turn_retry_class(&mut message, error);
+    pir_ai_types::error::attach_turn_retry_class(&mut message, error);
     message
 }
 
@@ -822,7 +822,7 @@ where
 pub struct EventChunkSink<'a, F> {
     feed: F,
     sink: &'a AssistantMessageEventStream,
-    ready: Vec<crate::ai::types::AssistantMessageEvent>,
+    ready: Vec<pir_ai_types::AssistantMessageEvent>,
     mode: FeedMode,
 }
 
@@ -836,7 +836,7 @@ enum FeedMode {
 
 impl<'a, F> EventChunkSink<'a, F>
 where
-    F: FnMut(&[u8], &mut Vec<crate::ai::types::AssistantMessageEvent>) -> AiResult<()> + Send,
+    F: FnMut(&[u8], &mut Vec<pir_ai_types::AssistantMessageEvent>) -> AiResult<()> + Send,
 {
     /// Slice size for oversized body chunks (see the type docs).
     pub const FEED_SLICE_BYTES: usize = 4096;
@@ -911,7 +911,7 @@ where
 
 impl<F> crate::ai::transport::ChunkSink for EventChunkSink<'_, F>
 where
-    F: FnMut(&[u8], &mut Vec<crate::ai::types::AssistantMessageEvent>) -> AiResult<()> + Send,
+    F: FnMut(&[u8], &mut Vec<pir_ai_types::AssistantMessageEvent>) -> AiResult<()> + Send,
 {
     fn send<'a>(
         &'a mut self,

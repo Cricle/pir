@@ -1462,7 +1462,7 @@ impl FlowProvider<'_> {
 }
 
 fn now_ms() -> i64 {
-    crate::ai::util::now_ms() as i64
+    pir_ai_types::util::now_ms() as i64
 }
 
 /// 32 random bytes hex-encoded (upstream `provider.state()`).

@@ -13,7 +13,7 @@ use super::resolve::{login_and_store, oauth_flow_for, refresh_stored_oauth_crede
 use super::storage::{FileAuthStorage, StoredCredential};
 use super::{resolve_stored_auth, stored_status, StoredAuthStatus};
 use crate::ai::auth::{env_api_keys, ApiKeyAuth, EnvAuthContext};
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::provider::{ModelsRefreshOptions, ProviderRegistry};
 use crate::plugins::services::{native_provider_auth_hooks, ProviderAuthError};
 
@@ -571,7 +571,7 @@ async fn login_with_api_key(provider: &str) -> AiResult<()> {
     let storage = storage();
     storage.store(
         provider,
-        StoredCredential::ApiKey(crate::ai::types::ApiKeyCredential::new(Some(key))),
+        StoredCredential::ApiKey(pir_ai_types::ApiKeyCredential::new(Some(key))),
     )?;
     println!(
         "Saved API key for {} ({}). Credentials saved to {}",
@@ -1447,11 +1447,11 @@ pub async fn print_bearer_token(
 pub async fn resolve_provider(
     provider: &str,
     api_key_auth: Option<&ApiKeyAuth>,
-) -> AiResult<Option<crate::ai::types::AuthResult>> {
+) -> AiResult<Option<pir_ai_types::AuthResult>> {
     let storage = Arc::new(storage());
     let flow = oauth_flow_for(provider, None);
     resolve_stored_auth(&storage, provider, flow.as_ref(), &|credential: Option<
-        &crate::ai::types::ApiKeyCredential,
+        &pir_ai_types::ApiKeyCredential,
     >| {
         match (api_key_auth, credential) {
             (Some(auth), _) => auth.resolve(&EnvAuthContext::new(), credential),

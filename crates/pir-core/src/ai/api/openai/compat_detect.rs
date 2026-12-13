@@ -3,7 +3,7 @@
 //! models get the right wire shapes from the provider id / base URL; explicit
 //! `model.compat` entries still win per field.
 
-use crate::ai::types::{
+use pir_ai_types::{
     CacheControlFormat, Model, OpenAiCompat, SessionAffinityFormat, ThinkingFormat,
 };
 

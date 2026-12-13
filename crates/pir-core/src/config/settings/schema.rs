@@ -138,7 +138,7 @@ pub struct ProviderRetrySettings {
 }
 
 /// The transport-level knobs `settings.retry.provider.*` resolves to, ready to
-/// install on a request's [`crate::ai::types::StreamOptions`] (upstream
+/// install on a request's [`pir_ai_types::StreamOptions`] (upstream
 /// `ProviderRetrySettings` as `sdk.ts:341-352` maps it onto every request).
 ///
 /// `max_retries` mirrors the upstream `maxRetries ?? 0` resolution
@@ -193,7 +193,7 @@ impl ProviderRetryOverrides {
     /// `options.maxRetries ?? providerRetrySettings.maxRetries`): the
     /// caller-supplied option always wins, including the SDK embedder's
     /// `set_retry` / `retry()`.
-    pub fn apply_to(self, options: &mut crate::ai::types::StreamOptions) {
+    pub fn apply_to(self, options: &mut pir_ai_types::StreamOptions) {
         if options.max_retries.is_none() {
             options.max_retries = self.max_retries;
         }

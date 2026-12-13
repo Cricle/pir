@@ -73,9 +73,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::ai::api::provider_env_value;
-use crate::ai::error::{AiError, AiResult};
+use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
-use crate::ai::types::{AbortSignal, ProviderEnv};
+use pir_ai_types::{AbortSignal, ProviderEnv};
 
 /// Scope @google/genai requires for Vertex (`REQUIRED_VERTEX_AI_SCOPE`,
 /// @google/genai@2.21.0 dist/node/index.cjs:23791); pi passes only
@@ -466,7 +466,7 @@ async fn post_token_form(
                 &headers,
                 signal,
                 // Token-exchange HTTP (not an AI provider request): no hooks.
-                &crate::ai::types::ProviderStreamHooks::default(),
+                &pir_ai_types::ProviderStreamHooks::default(),
             ),
             body.as_bytes().to_vec(),
             &mut on_chunk,

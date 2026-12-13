@@ -251,9 +251,9 @@ async fn find_with_operations(
     pattern: &str,
     search_path: &Path,
     effective_limit: usize,
-    abort_signal: Option<crate::ai::types::AbortSignal>,
+    abort_signal: Option<pir_ai_types::AbortSignal>,
 ) -> ToolResult {
-    use crate::ai::types::AbortSignal;
+    use pir_ai_types::AbortSignal;
 
     if !operations.exists(search_path).await {
         return ToolResult::error(format!("Path not found: {}", display_path(search_path)));
