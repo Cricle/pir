@@ -120,6 +120,15 @@ pub struct ThreadedNode {
 /// another listed session become its children; roots and subtrees sort by the
 /// latest activity in the subtree, descending. Pure; unit-tested.
 pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
+    build_threaded_order_with_work(rows).0
+}
+
+/// Same builder, with the number of precomputed `latest[]` lookups made by
+/// sort comparators. Single lookups are a deterministic linearity oracle:
+/// the old recursive comparator walked a subtree on every comparison.
+#[doc(hidden)]
+pub fn build_threaded_order_with_work(rows: &[SessionRow]) -> (Vec<ThreadedNode>, u64) {
+    let work = std::sync::atomic::AtomicU64::new(0);
     // Node index by canonical path text.
     let index_by_path: std::collections::HashMap<String, usize> = rows
         .iter()
@@ -138,19 +147,43 @@ pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
             _ => roots.push(index),
         }
     }
-    // Latest activity per subtree (upstream `updateLatestActivity`).
-    fn subtree_latest(rows: &[SessionRow], children: &[Vec<usize>], index: usize) -> u128 {
-        let mut latest = rows[index].modified_ms;
-        for child in &children[index] {
-            latest = latest.max(subtree_latest(rows, children, *child));
+    // Latest activity per subtree (upstream `updateLatestActivity`). Compute
+    // it ONCE bottom-up: the old comparator called this recursively for every
+    // comparison, making a caterpillar tree (a fork chain with one leaf
+    // sibling per level) quadratic. The postorder is iterative so deep trees
+    // cannot overflow the stack.
+    let mut latest: Vec<u128> = rows.iter().map(|row| row.modified_ms).collect();
+    let mut postorder: Vec<usize> = Vec::with_capacity(rows.len());
+    let mut seen = vec![false; rows.len()];
+    let mut walk = roots.clone();
+    for index in 0..rows.len() {
+        if !seen[index] {
+            walk.push(index);
         }
-        latest
+    }
+    while let Some(index) = walk.pop() {
+        if seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        postorder.push(index);
+        for child in &children[index] {
+            if !seen[*child] {
+                walk.push(*child);
+            }
+        }
+    }
+    for index in postorder.iter().rev() {
+        for child in &children[*index] {
+            latest[*index] = latest[*index].max(latest[*child]);
+        }
     }
     let mut order: Vec<ThreadedNode> = Vec::new();
     // Iterative pre-order so deep trees cannot blow the stack.
     let mut stack: Vec<(usize, usize, bool, Vec<bool>)> = Vec::new();
     roots.sort_by(|a, b| {
-        subtree_latest(rows, &children, *b).cmp(&subtree_latest(rows, &children, *a))
+        work.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        latest[*b].cmp(&latest[*a])
     });
     for (position, root) in roots.iter().enumerate().rev() {
         stack.push((*root, 0, position + 1 == roots.len(), Vec::new()));
@@ -164,7 +197,8 @@ pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
         });
         let mut kids = children[index].clone();
         kids.sort_by(|a, b| {
-            subtree_latest(rows, &children, *b).cmp(&subtree_latest(rows, &children, *a))
+            work.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+            latest[*b].cmp(&latest[*a])
         });
         for (position, child) in kids.iter().enumerate().rev() {
             let child_is_last = position + 1 == kids.len();
@@ -175,7 +209,7 @@ pub fn build_threaded_order(rows: &[SessionRow]) -> Vec<ThreadedNode> {
             stack.push((*child, depth + 1, child_is_last, continues));
         }
     }
-    order
+    (order, work.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Filter + order the rows for display (upstream `filterSessions` +

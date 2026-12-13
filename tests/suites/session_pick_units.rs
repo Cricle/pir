@@ -255,3 +255,39 @@ fn changing_the_query_resets_the_selection_to_the_top_match() {
     state.note_query_changed(&previous);
     assert_eq!(state.selected, 2, "clearing the filter keeps the highlight");
 }
+
+/// A caterpillar tree (a continuation chain with one leaf sibling per level)
+/// used to rescan each remaining subtree inside every `sort_by` comparison:
+/// O(n²) work on every keystroke in the session picker. The precomputed
+/// `latest[]` table makes each comparison two lookups.
+#[test]
+fn threaded_order_is_linear_on_a_caterpillar_tree() {
+    use pir::coding_agent::session_pick::build_threaded_order_with_work;
+
+    let mut rows = vec![row("/tmp/c0.jsonl", None, "root", 0, None)];
+    const LEVELS: usize = 1500;
+    for level in 1..=LEVELS {
+        let parent = format!("/tmp/c{}.jsonl", level - 1);
+        rows.push(row(
+            &format!("/tmp/c{level}.jsonl"),
+            None,
+            "continuation",
+            level as u128,
+            Some(&parent),
+        ));
+        rows.push(row(
+            &format!("/tmp/l{level}.jsonl"),
+            None,
+            "leaf",
+            level as u128,
+            Some(&parent),
+        ));
+    }
+    let (order, work) = build_threaded_order_with_work(&rows);
+    assert_eq!(order.len(), rows.len());
+    assert!(
+        work <= (rows.len() as u64) * 4,
+        "comparators did {work} latest[] lookups for {} rows; expected O(n), not a subtree walk per comparison",
+        rows.len()
+    );
+}
