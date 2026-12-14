@@ -16,12 +16,12 @@ use std::time::Duration;
 use super::interaction::{AuthInteraction, LoginOptions};
 use super::oauth::{OAuthCredential, OAuthFlow, OAuthFlowBox};
 use super::storage::{FileAuthStorage, StoredCredential};
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::{ApiKeyCredential, AuthResult, ModelAuth};
 use crate::plugins::services::{
     native_provider_auth_hooks, AuthPromptContext, ProviderAuth, ProviderAuthError,
     ProviderAuthHooks,
 };
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::{ApiKeyCredential, AuthResult, ModelAuth};
 
 /// Require this much remaining OAuth-token validity (upstream
 /// `DEFAULT_OAUTH_MINIMUM_VALIDITY_MS`).

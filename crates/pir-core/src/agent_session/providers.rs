@@ -1399,7 +1399,9 @@ impl AgentSession {
             .or_else(|| {
                 (self.current_model().provider == provider_id).then(|| self.current_model())
             })
-            .ok_or_else(|| pir_ai_types::error::AiError::UnknownProvider(provider_id.to_string()))?;
+            .ok_or_else(|| {
+                pir_ai_types::error::AiError::UnknownProvider(provider_id.to_string())
+            })?;
         self.registry.get_auth_for_session(&session, &model).await
     }
 

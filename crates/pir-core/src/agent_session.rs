@@ -26,13 +26,8 @@ use crate::agent::agent_loop::{
 };
 use crate::agent::tool_execution::ToolRegistry;
 use crate::agent::tool_scheduler::{ToolScheduler, ToolSchedulerConfig};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::ProviderRegistry;
 use crate::ai::providers::{DynamicProviderConfig, RegisterDynamicProviderShared};
-use pir_ai_types::{
-    AbortSignal, AssistantMessage, ContentBlock, Context, Message, Model, StopReason,
-    StreamOptions, TextContent, ThinkingLevel, UserMessage, UserRole,
-};
 use crate::compaction::{self, CompactionConfig, CompactionResult, CompleteFn};
 use crate::config::settings::{
     FollowUpMode, PerformanceProfile, PerformanceSettings, SettingsManager, SteeringMode,
@@ -41,6 +36,11 @@ use crate::extensions::{ExtensionConfig, ExtensionHandle, Notification, SessionC
 use crate::plugins::PluginHost;
 use crate::session_manager::projection::custom_message_text;
 use crate::session_manager::{FileEntry, SessionManager};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
+use pir_ai_types::{
+    AbortSignal, AssistantMessage, ContentBlock, Context, Message, Model, StopReason,
+    StreamOptions, TextContent, ThinkingLevel, UserMessage, UserRole,
+};
 
 /// Event listener for [`AgentEvent`] values (re-exported from the loop).
 pub type EventHandler = agent_loop::EventHandler;

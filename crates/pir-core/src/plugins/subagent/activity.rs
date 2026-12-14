@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value as JsonValue;
 
 use super::results::{is_failed, SingleResult, UsageTotals};
-use pir_ai_types::AbortSignal;
 use crate::plugins::services::{
     DialogOptions, FactoryRenderContext, NotifyLevel, OverlayComponent, OverlayComponentFactory,
     OverlayDone, UiService, WidgetFactory, WidgetPlacement,
 };
+use pir_ai_types::AbortSignal;
 
 /// How long a finished run stays visible in the compact widget.
 const RECENT_WINDOW: Duration = Duration::from_secs(12);

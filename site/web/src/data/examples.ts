@@ -24,35 +24,25 @@ export const sdkSamples: Sample[] = [
     title: { en: 'Build an agent and run one prompt', zh: '构建一个智能体并跑一条 prompt' },
     body: { en: 'One complete offline program: a custom Provider, one prompt, then shutdown. No network, no API key, no ~/.pi state, and no provider-* feature — with_registry dispatches straight to your provider.', zh: '一个完整的离线程序：自定义 Provider、一条 prompt，然后关闭。不需要网络、不需要 API key、不碰 ~/.pi 状态，也不需要任何 provider-* feature——with_registry 直接把请求交给你的 provider。' },
     language: 'rust',
-    code: `use pir::ai::types::ThinkingLevel;
+    code: `use pir::sdk::testing::{text_message, ScriptedProvider}; // your backend instead of the scripted double
 use pir::sdk::{AgentBuilder, SdkError};
 
 #[tokio::main]
 async fn main() -> Result<(), SdkError> {
-    let (registry, model) = common::ScriptedProvider::registry(vec![
-        common::text_message("Hello from the pir SDK."),
-    ]);
+    let (registry, model) = ScriptedProvider::registry(vec![text_message("Hello from the pir SDK.")]);
 
     let agent = AgentBuilder::new()
         .with_registry(registry, model)
         .system_prompt("You are a tiny offline example agent.")
-        .no_session()
-        .no_compaction()
-        .thinking_level(ThinkingLevel::Off)
+        .hermetic()
         .build()
         .await?;
 
-    let outcome = agent.prompt("Say hello.").await?;
-    println!("assistant: {}", outcome.message_text().unwrap_or_default());
-    println!(
-        "run: turns={} aborted={} tokens={}",
-        outcome.turns, outcome.aborted, outcome.usage.total_tokens
-    );
-
+    println!("assistant: {}", agent.ask("Say hello.").await?);
     agent.shutdown().await?;
     Ok(())
 }`,
-    command: 'cargo run --example quickstart --no-default-features --features "sdk"',
+    command: 'cargo run --example quickstart --no-default-features --features "sdk,sdk-testkit"',
   },
   {
     id: 'tools',
@@ -74,7 +64,7 @@ async fn main() -> Result<(), SdkError> {
         ToolResult::ok(text.to_uppercase())
     },
 )`,
-    command: 'cargo run --example tools --no-default-features --features "sdk,tools"',
+    command: 'cargo run --example tools --no-default-features --features "sdk,sdk-testkit,tools"',
   },
   {
     id: 'streaming',
@@ -99,7 +89,7 @@ while let Some(event) = events.next().await {
         other => println!("    [{}]", event_name(&other)),
     }
 }`,
-    command: 'cargo run --example streaming --no-default-features --features "sdk"',
+    command: 'cargo run --example streaming --no-default-features --features "sdk,sdk-testkit"',
   },
 ]
 
@@ -123,8 +113,8 @@ export interface SizeRow {
  */
 export const sizeTable: SizeRow[] = [
   { features: 'sdk only', size: '8.67 MiB' },
-  { features: 'sdk, session, skills + tool', size: '9.15 MiB' },
-  { features: 'sdk, session, skills, tool, provider-openai', size: '10.11 MiB' },
+  { features: 'sdk, sdk-testkit, session, skills + tool', size: '9.15 MiB' },
+  { features: 'sdk, sdk-testkit, session, skills, tool, provider-openai', size: '10.11 MiB' },
   { features: 'pir-minimal (zero features)', size: '12.74 MiB' },
   { features: 'pir, full', size: '77.5 MiB' },
 ]
@@ -136,18 +126,18 @@ export interface ExampleRow {
 }
 
 export const examples: ExampleRow[] = [
-  { name: 'quickstart', demonstrates: { en: 'Custom provider, one prompt', zh: '自定义 provider，一条 prompt' }, features: 'sdk' },
-  { name: 'streaming', demonstrates: { en: 'Typed event stream', zh: '类型化事件流' }, features: 'sdk' },
-  { name: 'tools', demonstrates: { en: 'Closure and typed tools', zh: '闭包工具与强类型工具' }, features: 'sdk, tools' },
-  { name: 'plugin', demonstrates: { en: 'Inline plugins and on_event', zh: '内联插件与 on_event' }, features: 'sdk' },
-  { name: 'control', demonstrates: { en: 'steer, follow_up, abort', zh: 'steer、follow_up、abort' }, features: 'sdk' },
-  { name: 'builtin', demonstrates: { en: 'A compiled-in builtin', zh: '编译进二进制的 builtin' }, features: 'sdk, subagent' },
-  { name: 'builtins_matrix', demonstrates: { en: 'todo, memory, tool-search, tool-repair', zh: 'todo、memory、tool-search、tool-repair' }, features: 'sdk, full' },
-  { name: 'extension', demonstrates: { en: 'A JS/TS extension on QuickJS', zh: '运行在 QuickJS 上的 JS/TS 扩展' }, features: 'sdk, extensions' },
-  { name: 'sessions', demonstrates: { en: 'Sessions plus plugins', zh: '会话与插件' }, features: 'sdk, session' },
-  { name: 'session_lifecycle', demonstrates: { en: 'start / continue / fork across processes', zh: '跨进程的 start / continue / fork' }, features: 'sdk, session' },
-  { name: 'session_compaction', demonstrates: { en: 'Manual compaction', zh: '手动压缩' }, features: 'sdk, session' },
-  { name: 'mini_coding', demonstrates: { en: 'A real read → edit → bash repair', zh: '真实的 read → edit → bash 修复流程' }, features: 'sdk, tools' },
-  { name: 'real_endpoint', demonstrates: { en: 'A live provider endpoint', zh: '连接真实的 provider 端点' }, features: 'sdk, session, skills' },
-  { name: 'proxy', demonstrates: { en: 'Routing through an app proxy', zh: '通过应用代理转发' }, features: 'sdk' },
+  { name: 'quickstart', demonstrates: { en: 'Custom provider, one prompt', zh: '自定义 provider，一条 prompt' }, features: 'sdk, sdk-testkit' },
+  { name: 'streaming', demonstrates: { en: 'Typed event stream', zh: '类型化事件流' }, features: 'sdk, sdk-testkit' },
+  { name: 'tools', demonstrates: { en: 'Closure and typed tools', zh: '闭包工具与强类型工具' }, features: 'sdk, sdk-testkit, tools' },
+  { name: 'plugin', demonstrates: { en: 'Inline plugins and on_event', zh: '内联插件与 on_event' }, features: 'sdk, sdk-testkit' },
+  { name: 'control', demonstrates: { en: 'steer, follow_up, abort', zh: 'steer、follow_up、abort' }, features: 'sdk, sdk-testkit' },
+  { name: 'builtin', demonstrates: { en: 'A compiled-in builtin', zh: '编译进二进制的 builtin' }, features: 'sdk, sdk-testkit, subagent' },
+  { name: 'builtins_matrix', demonstrates: { en: 'todo, memory, tool-search, tool-repair', zh: 'todo、memory、tool-search、tool-repair' }, features: 'sdk, sdk-testkit, full' },
+  { name: 'extension', demonstrates: { en: 'A JS/TS extension on QuickJS', zh: '运行在 QuickJS 上的 JS/TS 扩展' }, features: 'sdk, sdk-testkit, extensions' },
+  { name: 'sessions', demonstrates: { en: 'Sessions plus plugins', zh: '会话与插件' }, features: 'sdk, sdk-testkit, session' },
+  { name: 'session_lifecycle', demonstrates: { en: 'start / continue / fork across processes', zh: '跨进程的 start / continue / fork' }, features: 'sdk, sdk-testkit, session' },
+  { name: 'session_compaction', demonstrates: { en: 'Manual compaction', zh: '手动压缩' }, features: 'sdk, sdk-testkit, session' },
+  { name: 'mini_coding', demonstrates: { en: 'A real read → edit → bash repair', zh: '真实的 read → edit → bash 修复流程' }, features: 'sdk, sdk-testkit, tools' },
+  { name: 'real_endpoint', demonstrates: { en: 'A live provider endpoint', zh: '连接真实的 provider 端点' }, features: 'sdk, sdk-testkit, session, skills' },
+  { name: 'proxy', demonstrates: { en: 'Routing through an app proxy', zh: '通过应用代理转发' }, features: 'sdk, sdk-testkit' },
 ]

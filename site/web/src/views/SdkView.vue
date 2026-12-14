@@ -19,7 +19,7 @@ const dependency = computed(
   () => `[dependencies]
 # Package name \`pir-sdk\`; the library is still imported as \`pir\`.
 pir-sdk = { version = "${site.value.version}", default-features = false, features = [
-    "sdk",
+    "sdk", "sdk-testkit",
     # Add only what you use:
     # "session", "skills", "tools", "subagent", "extensions",
     # "provider-openai", "provider-anthropic", "grep-find", "image-tools",
@@ -111,7 +111,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
       </div>
 
       <p class="mt-3 font-mono text-[0.72rem] text-[var(--text-dim)]">
-        $ cargo run --example mini_coding --no-default-features --features "sdk,tools"
+        $ cargo run --example mini_coding --no-default-features --features "sdk,sdk-testkit,tools"
       </p>
 
       <p class="mt-6 text-sm text-[var(--text-dim)]">

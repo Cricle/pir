@@ -34,13 +34,13 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use pir_ai_types::{
-    approximate_message_json_bytes, message_has_tool_history, Message, MessageSource,
-    MessageSourceSummary, SourceMessage,
-};
 use crate::session_manager::projection::push_entry_context_messages as projection_push_messages;
 use crate::session_manager::{
     parse_entry_line_with_version, ContextEditEntry, FileEntry, SessionManager,
+};
+use pir_ai_types::{
+    approximate_message_json_bytes, message_has_tool_history, Message, MessageSource,
+    MessageSourceSummary, SourceMessage,
 };
 /// One selected entry: where its JSONL line lives and which context edit (if
 /// any) the projection would apply to it.

@@ -39,11 +39,9 @@ use serde_json::{json, Value};
 
 use super::shared::{off_map_entry_is_not_null, OPENAI_TOOL_CALL_PROVIDERS};
 use crate::ai::api::transform::get_initial_system_prompt;
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
-use pir_ai_types::{
-    AssistantMessageEvent, Model, ProviderHeaders, StreamOptions, ThinkingLevel,
-};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
+use pir_ai_types::{AssistantMessageEvent, Model, ProviderHeaders, StreamOptions, ThinkingLevel};
 
 /// Default Codex base URL (upstream `DEFAULT_CODEX_BASE_URL`).
 pub const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";

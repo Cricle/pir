@@ -12,8 +12,8 @@ use crate::config::settings::Settings;
 use super::config_value::{resolve_config_value, resolve_config_value_in, resolve_headers_in};
 use super::construction::{build_provider_from_models, model, ModelSpec};
 use super::settings;
-use pir_ai_types::error::AiResult;
 use crate::ai::provider::ProviderRegistry;
+use pir_ai_types::error::AiResult;
 use pir_ai_types::{Model, ModelCostRates, OpenAiCompat};
 
 /// Per-million-token rates as written in a models.json `cost` object

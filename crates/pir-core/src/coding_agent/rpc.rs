@@ -74,10 +74,10 @@ use serde_json::{json, Map, Value};
 
 use crate::agent_session::phone_child::{self, InlinePromptAction, InlinePromptImage};
 use crate::agent_session::{AgentSession, CustomRunMessage};
-use pir_ai_types::{ContentBlock, ImageContent, Message};
 use crate::config::Config;
 use crate::extensions::Notification;
 use crate::session_manager::SessionManager;
+use pir_ai_types::{ContentBlock, ImageContent, Message};
 
 /// Capacity of the bounded stdout channel. A healthy client never fills it;
 /// a stalled one applies backpressure to the run instead of buffering

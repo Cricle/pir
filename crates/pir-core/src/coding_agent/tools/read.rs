@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use crate::agent::read_ledger::ReadLedger;
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use pir_ai_types::AbortSignal;
 use crate::coding_agent::truncate::{
     format_size, tool_output_limits, TruncatedBy, TruncationResult,
 };
+use pir_ai_types::AbortSignal;
 use tokio::io::AsyncReadExt;
 
 // The MIME sniffer is crate-free and always available; the decode/resize half

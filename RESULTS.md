@@ -1381,3 +1381,16 @@ Threaded session picker: bottom-up subtree-activity pass replaces a per-comparis
 - PIR-BIN-173：误报（探索代理算错切片），不改。
 - 最终验收（本轮全部修复后）：binary build 成功（2m44s，无错误）；AI 784/784、tools 534/534（1 leaky）、print 84/84、durable 758/758、TUI g_tui 912/912（2 skipped）；全部 0 failed，hermetic 不联网。
 - 全部 ledger 在 `.play/issues/`，不提交。未合并 master、未改版本号、未 push；并发迁移工作树改动（含 rpc.rs 的 matches! 重构）未触碰，提交只含各自小项文件（rpc.rs 用 add -p 仅暂存本轮 hunk）。
+
+## CI run 49122191003 修复（2026-12-14）
+
+`refactor/pir-js-runtime` @ `30fd358` 的 CI 有 3 个失败 job，逐一复现并修复：
+
+- `Lint + SDK matrix` / `Format`：结构清理期的机械 import 替换留下 ~63 个文件的 rustfmt 漂移；`cargo fmt --all` 统一后 `cargo fmt --all -- --check` 通过。
+- `Tests (shard 1/8)` 的 4 个 `extensions_runtime::exec_*` 失败：`pi.exec` 报 “not a function”。根因是 `pir-js-runtime` 抽取把 agent 侧 host fns（`exec`/`execAbort`）移到 `pir-core::extensions::host_ext` 的 `HostFnExtension` seam，生产路径由 `actor.rs` 安装，但 `extensions_runtime.rs` 的 `new_runtime()` 未调用 `pir::extensions::host_seams::register()`；nextest 每测试独立进程，兄弟测试的安装不共享。按 `pi_shims.rs` 的既有模式在构造 runtime 前注册后，4/4 通过。
+- `phone_session_bridge::bridge_evicts_updates_but_keeps_every_terminal_event`：抽取把事件名集中到 `pir_builtin_phone::PHONE_HOST_EVENT_NAMES` 时漏了 `response`，而 `classify_line` 仍把它当 terminal 并保留，导致 terminal 被 `map_host_event` 丢弃。补入 `response` 后通过。
+- `Tests (shard 3/8)` 的 `sdk_agent_session_errors::agent_session_prompt_rejects_on_failed_and_aborted_turns`：同属 host-seam 未注册（`pirSession*`）；在构造 runtime 前注册后复测。
+- `sdk_extended` 的 2 个 background-tool hook 测试：本分支的 `run_on_agent_worker` 每次 prompt 新建 current-thread runtime 并在 prompt 返回时丢弃，detach 到 `Handle::current()` 的 `background: true` 工具在交付 `BackgroundToolEnd` 前被杀；master 本地 3.66s 通过、本分支 20s 超时，确认是本分支回归。改为进程级持久 16 MiB worker runtime 后复测（保留 `stack_size` 断言）。注意 master 的 CI run 49122213155 也有同样的 7 个 shard-1 失败，属仓库既有问题，本分支一并修复。
+- 文档同步：Gemini `parametersJsonSchema` 消毒、SDK example 的 `sdk-testkit`、feature matrix 136/67/40 计数、中文 architecture 与新增中文 crate-extraction、官网 quickstart/导航、crate README 均对齐当前代码。
+
+`g.token` 为失效 classic PAT（`Bad credentials`），仅以只读方式尝试使用、未读取/打印/提交其内容；诊断改用公开 GitHub API 与本地复现。

@@ -17,10 +17,10 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::*;
 
 /// The Radius provider's API key auth (upstream `providers/radius.ts`:

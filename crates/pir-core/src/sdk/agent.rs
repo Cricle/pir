@@ -10,9 +10,9 @@ use futures_util::Stream;
 
 use crate::agent::agent_loop::{AgentEvent, EventHandler};
 use crate::agent_session::{AgentSession, ClearedQueue, ContextUsage, SessionEvent, SessionStats};
-use pir_ai_types::{ContentBlock, ImageContent, Usage};
 use crate::config::settings::{FollowUpMode, SteeringMode};
 use crate::session_manager::{FileEntry, SessionManager, StoredMessage};
+use pir_ai_types::{ContentBlock, ImageContent, Usage};
 
 use super::error::SdkError;
 use super::event::{SdkEvent, SharedSink};
@@ -70,8 +70,31 @@ fn spawn_agent_task(future: impl Future<Output = ()> + Send + 'static) {
 /// provide a large stack themselves. Running it here makes the API safe on any
 /// caller stack, exactly like the streaming path already was.
 ///
-/// The thread is spawned on FIRST POLL, so merely constructing (and dropping)
-/// a prompt future costs nothing.
+/// Persistent large-stack runtime for non-streaming SDK prompts.
+///
+/// Background tool calls (`background: true`) are detached onto
+/// `Handle::current()`. If each prompt used a throw-away runtime that was
+/// dropped when the prompt returned, those tasks would be killed before they
+/// could deliver `BackgroundToolEnd` — a regression against the old behaviour
+/// where the prompt ran on the caller's long-lived runtime. One runtime for
+/// the whole process keeps detached calls alive across prompts, while still
+/// giving every prompt the 16 MiB stack it needs.
+static AGENT_WORKER_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
+    std::sync::OnceLock::new();
+
+fn agent_worker_runtime() -> &'static tokio::runtime::Runtime {
+    AGENT_WORKER_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("pir-sdk-agent")
+            .thread_stack_size(SDK_AGENT_TASK_STACK_BYTES)
+            .max_blocking_threads(crate::env_daemon::tokio_max_blocking_threads())
+            .enable_all()
+            .build()
+            .unwrap_or_else(|error| panic!("cannot build the SDK agent worker runtime: {error}"))
+    })
+}
+
 async fn run_on_agent_worker<T>(
     future: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, SdkError>
@@ -79,28 +102,9 @@ where
     T: Send + 'static,
 {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("pir-sdk-agent".to_owned())
-        .stack_size(SDK_AGENT_TASK_STACK_BYTES)
-        .spawn(move || {
-            let result = match tokio::runtime::Builder::new_current_thread()
-                .max_blocking_threads(crate::env_daemon::tokio_max_blocking_threads())
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(future),
-                Err(error) => {
-                    tracing::error!(%error, "sdk agent runtime failed");
-                    return;
-                }
-            };
-            let _ = sender.send(result);
-        });
-    if let Err(error) = spawned {
-        return Err(SdkError::Other(format!(
-            "could not spawn the SDK agent worker thread: {error}"
-        )));
-    }
+    agent_worker_runtime().spawn(async move {
+        let _ = sender.send(future.await);
+    });
     receiver.await.map_err(|_| {
         SdkError::Other("the SDK agent worker exited without producing a result".to_owned())
     })
@@ -2385,9 +2389,7 @@ fn fold_entry_stats(stats: &mut SessionStats, entry: &FileEntry) {
                     stats.tool_calls += assistant
                         .content
                         .iter()
-                        .filter(|block| {
-                            matches!(block, pir_ai_types::ContentBlock::ToolCall(_))
-                        })
+                        .filter(|block| matches!(block, pir_ai_types::ContentBlock::ToolCall(_)))
                         .count();
                     add_usage(stats, &assistant.usage);
                 }

@@ -309,9 +309,9 @@ impl CatalogModel {
         }
         let input = input_modalities(&self.input);
         let cost = self.cost.unwrap_or_default();
-        let api = serde_json::from_value::<pir_ai_types::ClassifierApi>(
-            serde_json::Value::String(self.api.clone()),
-        )
+        let api = serde_json::from_value::<pir_ai_types::ClassifierApi>(serde_json::Value::String(
+            self.api.clone(),
+        ))
         .map_err(|_| {
             AiError::Authentication(format!(
                 "catalog classifier model {provider}/{id} has unknown classifier api '{}'",

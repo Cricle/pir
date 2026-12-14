@@ -17,12 +17,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use pir_ai_types::{ContentBlock, Message, Usage};
 use crate::session_manager::{
     types::{FileEntry, StoredMessage, StoredSystemMessage},
     SessionManager,
 };
 use crate::text::format_tokens;
+use pir_ai_types::{ContentBlock, Message, Usage};
 
 // ---------------------------------------------------------------------------
 // HTML helpers

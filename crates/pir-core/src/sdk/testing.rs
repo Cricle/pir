@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::{Provider, ProviderRegistry};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, ErrorReason, Message,
     StopReason, StreamOptions, TerminalReason, TextContent, ToolCall, Usage,

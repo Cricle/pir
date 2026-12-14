@@ -71,8 +71,8 @@ pub struct StreamHookBridge {
     pub on_provider_stream_event: Option<pir_ai_types::StreamHook>,
 }
 
-/// Response observer type, matching `crate::ai::types::stream::ResponseHook`
-/// (that module is private, so the bridge carries a structural alias).
+/// Response observer type, matching the engine's stream `ResponseHook`
+/// (that type is private to the engine, so the bridge carries a structural alias).
 pub type StreamResponseHook =
     std::sync::Arc<dyn Fn(u16, &std::collections::BTreeMap<String, String>) + Send + Sync>;
 
@@ -576,9 +576,9 @@ pub struct SessionContextSnapshot {
     /// render instead of cloning it.
     pub branch_json: Arc<str>,
     /// The full entry tree (`getTree()` / `getEntry()` / `getLeafEntry()`) as
-    /// PRE-RENDERED JSON TEXT — the array `tree()` nests, written by
-    /// [`crate::session_manager::TreeNode::forest_to_json_iterative`] — or
-    /// empty when no session is attached.
+    /// PRE-RENDERED JSON TEXT — the array `tree()` nests, written by the
+    /// engine's `TreeNode::forest_to_json_iterative` — or empty when no session
+    /// is attached.
     ///
     /// Text, not a `Value`: the tree nests one level per entry, and a deeply
     /// nested `Value` recurses per level in `serde_json`'s serializer AND in
@@ -839,7 +839,7 @@ pub enum Notification {
     /// `pi.appendUsage(record)` (upstream `ExtensionAPI.appendUsage`,
     /// extensions/types.ts:1807-1811): record model usage that the session's
     /// own messages do not carry. The payload is the serialized
-    /// [`UsageRecord`](crate::session_manager::UsageEntry) fields; the host
+    /// [`UsageRecord`] fields (the engine's `UsageEntry` wire shape); the host
     /// appends a `usage` session entry and emits `entry_appended`.
     AppendUsage {
         payload: JsonValue,

@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value as JsonValue;
 
-use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::images::unix_millis;
 use crate::ai::transport::{ProviderRequestClient, StreamingRequest};
+use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::{
     ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierContext, ClassifierModel,
     ClassifierOptions, ClassifierQuestion, ClassifierRequestOptions, ClassifierResult,

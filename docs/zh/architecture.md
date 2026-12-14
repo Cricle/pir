@@ -9,7 +9,9 @@ pir 是一个小型 Cargo 工作区。引擎、终端前端和公共 facade 是�
 | Crate | 目录 | 它拥有什么 |
 |---|---|---|
 | `pir-sdk`（lib `pir`，bins `pir`/`pir-minimal`） | `src/` | facade 以历史 `pir::...` 路径重新导出引擎，以及 `pir` 二进制 + CLI/pre-flight 代码，还有 `pir-minimal` profile。 |
-| `pir-core`（lib `pir_core`） | `crates/pir-core/src/` | UI 无关的引擎：agent loop、providers、sessions、tools、config、plugins、extension runtime、protocol。不依赖终端或剪贴板。以历史路径重新导出 `pir-ai-types`、`pir-telemetry` 以及（在默认开启的 `durable` feature 背后）`pir-durable`。 |
+| `pir-core`（lib `pir_core`） | `crates/pir-core/src/` | UI 无关的引擎：agent loop、providers、tools、config、plugins、extension runtime、protocol。不依赖终端或剪贴板。以历史路径重新导出 `pir-ai-types`、`pir-telemetry`、`pir-js-runtime`（作为 `pir_node`）以及（在默认开启的 `durable` feature 背后的）`pir-durable`；并始终将 `pir-session` 重新导出为 `session_manager`/`compaction`。 |
+| `pir-session` | `crates/pir-session/src/` | 会话存储：append-only JSONL 会话树及其投影、分支/会话搜索、retention、`memmap2` 尾页读取器，以及构建其上的压缩算法。仅依赖 `pir-ai-types`；`session` feature 关闭持久化面（仍保留内存 session manager）。详见 `docs/crate-extraction.md`。 |
+| `pir-js-runtime` | `crates/pir-js-runtime/src/` | 内嵌 QuickJS runtime 与 Node 兼容 shims（exec、child_process、node:sqlite 等）、预加载 JS prelude。由 `pir-core` 的 `extensions` feature 以 `pir_node` 路径重新导出；无引擎依赖。 |
 | `pir-tui`（lib `pir_tui`） | `crates/pir-tui/src/` | 终端前端：crossterm 事件循环、渲染器、编辑器、主题、剪贴板。依赖 `pir-core`；引擎从不依赖它。 |
 | `pir-phone-server` | `crates/pi-phone-server/` | 独立的 pi-phone session 多用户中继。不依赖 agent 引擎。 |
 | `pir-plugin-api` | `crates/pir-plugin-api/` | 无引擎的 builtin/plugin 协议：身份、生命周期 DTO、catalog 描述符和运行时中立的结果类型。不依赖任何工作区 crate。 |
@@ -30,15 +32,20 @@ pir-sdk ──▶ pir-core ──adapts──▶ pir-plugin-api
    │            │        ▲            │
    │            ├──▶ pir-ai-types ────┤   (text, session types, partial mirror)
    │            │        ▲            │
+   │            ├──▶ pir-session ─────┤   (JSONL tree + compaction)
+   │            │        ▲            │
    │            ├──▶ pir-durable ─────┤   (the whole durable runtime)
+   │            ├──▶ pir-js-runtime   │   (embedded QuickJS + node shims)
    │            ├──▶ pir-protocol     │
    │            └──▶ pir-builtins ──▶ pir-builtin-*
    └──▶ pir-tui ──▶ pir-core
 ```
 
-`pir-telemetry → pir-ai-types → pir-durable` 链是严格单向的
-（每一层只构建在其上方的层上）；`pir-protocol` 是叶子节点，没有
-工作区依赖。`pir-core` 在其历史路径重新导出全部四个，因此不会有消费者看到这种拆分。
+`pir-telemetry → pir-ai-types → {pir-session, pir-durable}` 链是严格单向的
+（每一层只构建在其上方的层上）；`pir-protocol` 与 `pir-js-runtime` 是叶子节点，没有
+工作区依赖。`pir-core` 在其历史路径重新导出这些 crate，因此不会有消费者看到这种拆分。
+`pir-session` 自身的 `session` feature 只剥离 JSONL 持久化面；内存 session manager
+仍然存在，因此 `--no-default-features` 构建仍是可运行的 agent。
 
 没有任何抽取出的 crate 依赖引擎：方向始终是
 `extracted ──▶ third party (+ pir-plugin-api)`，绝不 `extracted ──▶ pir-core`。
@@ -241,9 +248,10 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `mimalloc-alloc` | 进程分配器换成 mimalloc（性能 A/B 用） |
 | `durable` | `pir-durable` 会话/任务/文档运行时，再导出为 `crate::durable`；默认开启，精简嵌入可关闭 |
 | `sdk` | `pir::sdk` facade |
+| `sdk-testkit` | 离线 SDK test doubles（`pir::sdk::testing`）；opt-in，不属于 `full` |
 | `minimal` | 仅标记：最小 profile 是 `--no-default-features`（构建 `pir-minimal`），点名这个 feature 不会改变任何东西 |
 | `telemetry-testing` | 仅测试用的 telemetry 钩子（从不是发行表面） |
-| `full` | 以上全部 |
+| `full` | 所有发行 feature；排除 `sdk-testkit`、`otel`、`js-jit`、`telemetry-testing`、`mimalloc-alloc`；`minimal` 标记包含在内但无实际作用 |
 
 **默认工具装载。** 没有 `--tools` / `defaultTools` 的 full 构建声明 12 个工具：
 核心九个（`bg_abort`、`bg_status`、`bash`、`edit`、`find`、`grep`、`ls`、`read`、
@@ -262,12 +270,12 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | 裸核心 + 所需 `provider-*` / `sdk` |
 
-**验证。** `bash scripts/feature_matrix.sh` 断言 131 次 cargo 调用：95 个根包行
-（66 库、19 二进制、2 个 SDK 消费者、8 个运行时 smoke）与 36 个支持 crate 行。
+**验证。** `bash scripts/feature_matrix.sh` 断言 136 次 cargo 调用：96 个根包行
+（67 库、19 二进制、2 个 SDK 消费者、8 个运行时 smoke）与 40 个支持 crate 行。
 除 `default`/`full` 外，每个可选根包 feature 都有自己的
 `cargo check --lib --no-default-features --features <f>` 行；例外是 `js-jit`
-（由 `all-features` 行覆盖）、仅测试用的 `telemetry-testing`，以及不改变任何
-东西的 `minimal` 标记（裸 `minimal` 行就是该 profile）。
+（由 `all-features` 行覆盖）、仅测试用的 `telemetry-testing`、opt-in 的测试替身
+add-on `sdk-testkit`，以及不改变任何东西的 `minimal` 标记（裸 `minimal` 行就是该 profile）。
 `mimalloc-alloc` 的开关在 `src/main.rs`，所以它的行是 `bin(cli,mimalloc-alloc)`。
 
 各行按 `MATRIX_JOBS`（默认 4）分片并行，每片有自己的 target 目录；

@@ -1,8 +1,6 @@
 //! The result of a completed prompt run.
 
-use pir_ai_types::{
-    AssistantMessage, ContentBlock, Message, StopReason, ToolResultMessage, Usage,
-};
+use pir_ai_types::{AssistantMessage, ContentBlock, Message, StopReason, ToolResultMessage, Usage};
 
 /// The terminal state of one prompt run.
 ///

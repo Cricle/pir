@@ -28,11 +28,11 @@ use serde_json::Value as JsonValue;
 
 use crate::agent::agent_loop::AgentEvent;
 use crate::agent_session::SessionEvent;
-use pir_ai_types::{
-    AssistantMessage, AssistantMessageEvent, ErrorReason, Message, TerminalReason, ToolCall,
-};
 use crate::plugins::{
     AgentPlugin, EventInterest, PluginEvent, PluginEventOutcome, PluginFuture, PluginInfo,
+};
+use pir_ai_types::{
+    AssistantMessage, AssistantMessageEvent, ErrorReason, Message, TerminalReason, ToolCall,
 };
 
 use super::outcome::AgentOutcome;

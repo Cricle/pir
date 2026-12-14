@@ -26,8 +26,8 @@ use crate::ai::api::openai_responses::{
     AzureOpenAiResponsesProvider, OpenAiCodexResponsesProvider, OpenAiResponsesProvider,
 };
 use crate::ai::auth::{env_api_keys, ApiKeyAuth};
-use pir_ai_types::error::{AiError, AiResult};
 use crate::ai::provider::ProviderBox;
+use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::{Model, ModelCost, ModelCostRates, ModelKind};
 
 /// Inputs for [`model`]: one catalog/endpoint model description.

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 
-use pir_ai_types::CompactionResult;
 use crate::session_manager::SessionManager;
+use pir_ai_types::CompactionResult;
 
 /// [`FileEntry::Compaction`] entry in its session-file wire shape (upstream
 /// `CompactionEntry`: `type: "compaction"`, `id`, `parentId`, `timestamp`,

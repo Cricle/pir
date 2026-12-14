@@ -8,11 +8,11 @@ use serde_json::Value as JsonValue;
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext, ToolRegistry};
 use crate::ai::providers::resolution::InitialModelOptions;
-use pir_ai_types::{Model, ThinkingLevel};
 use crate::plugins::{
     AgentPlugin, EventInterest, PluginEvent, PluginEventOutcome, PluginFuture, PluginInfo,
 };
 use crate::session_manager::SessionManager;
+use pir_ai_types::{Model, ThinkingLevel};
 
 use super::agent::Agent;
 use super::error::SdkError;
@@ -1682,9 +1682,9 @@ impl AgentBuilder {
                                     default_provider: settings.default_provider.as_deref(),
                                     default_model_id: settings.default_model.as_deref(),
                                     // `defaultThinkingLevel` never means `off`.
-                                    default_thinking_level: settings.default_thinking_level.filter(
-                                        |level| *level != pir_ai_types::ThinkingLevel::Off,
-                                    ),
+                                    default_thinking_level: settings
+                                        .default_thinking_level
+                                        .filter(|level| *level != pir_ai_types::ThinkingLevel::Off),
                                     model_thinking_levels,
                                     models: &models,
                                     has_auth: &has_auth,

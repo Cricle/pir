@@ -115,9 +115,9 @@ use serde_json::Value;
 ))]
 use std::sync::Arc;
 
+use crate::ai::transport::ProviderRequestClient;
 use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::event_stream::AssistantMessageEventStream;
-use crate::ai::transport::ProviderRequestClient;
 use pir_ai_types::{
     AbortSignal, AssistantMessage, CacheRetention, ContentBlock, ErrorReason, Model, StopReason,
     StreamOptions, ThinkingBudgets, ThinkingLevel,

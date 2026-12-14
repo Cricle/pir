@@ -19,7 +19,9 @@ site or `pir::…` consumer changed when the code moved out.
   engine's `agent_session::compact` glue is 2,051 lines of `impl AgentSession`
   and is too entangled with the prompt loop to stub independently. `compaction`
   is therefore a marker alias of `session` in `pir-core`; both come on
-  together. See `docs/crate-extraction.md` in the workspace root.
+  together. A direct `pir-session` dependency with `default-features = false`
+  can enable either feature independently (`compaction` stays a no-op marker
+  there). See `docs/crate-extraction.md` in the workspace root.
 
 ## License
 

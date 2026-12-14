@@ -76,7 +76,7 @@ The user's two worked examples get different answers:
 |---|---|---|
 | "session 我不要了" | `--no-default-features` (or omit `session`) | ✅ `SessionManager` still exists as a working **in-memory** session (the existing `session`-off stubs inside `pir-session`, 57 `cfg` sites); JSONL persistence, discovery, retention and the `memmap2` tail-page reader are gone. No call site changes shape. |
 | "压缩我不要了" | — | ⚠️ **Not independently switchable.** `compaction` is a marker alias of `session`; both come on together. |
-| "两个都不要" | `--no-default-features` | ✅ Minimal SDK profile; both the persistence plane and the compaction algorithms are absent from the build graph. |
+| "两个都不要" | `--no-default-features` | ✅ Minimal SDK profile; the persistence plane is stripped to in-memory stubs and the compaction user-facing paths are disabled. Note: the compaction *algorithm modules* remain compiled — `pir-session::compaction` is exported unconditionally because the engine's `AgentSession` glue still names its types (see below). Only the persistence code is actually removed from the build graph. |
 
 **Why compaction cannot be switched off alone.** The engine's
 `agent_session/compact.rs` is 2,051 lines of `impl AgentSession`, not a package

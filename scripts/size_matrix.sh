@@ -5,8 +5,9 @@
 # Two artifact kinds:
 #   * `pir-minimal` — the zero-optional-feature executable (no `sdk`, no
 #     provider, no tools, no session);
-#   * `examples/quickstart` — a library consumer (`pir::sdk` only), which is
-#     what an embedder links. Each row adds features on top of `sdk`.
+#   * `examples/quickstart` — a library consumer (`pir::sdk` + `sdk-testkit`
+#     for its scripted provider), which is what an embedder links. Each row
+#     adds features on top of `sdk,sdk-testkit`.
 #
 # Every row's binary is copied to a per-row file right after its build, because
 # cargo reuses the same `examples/quickstart` output path for every feature set
@@ -29,10 +30,10 @@ out="$CARGO_TARGET_DIR/size-matrix"
 mkdir -p "$out"
 
 features_tiers=(
-  "sdk"
-  "sdk,session,skills"
-  "sdk,session,skills,provider-openai"
-  "sdk,session,skills,provider-openai,tools"
+  "sdk,sdk-testkit"
+  "sdk,sdk-testkit,session,skills"
+  "sdk,sdk-testkit,session,skills,provider-openai"
+  "sdk,sdk-testkit,session,skills,provider-openai,tools"
 )
 
 bytes_of() {

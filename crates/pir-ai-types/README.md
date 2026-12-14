@@ -19,6 +19,8 @@ Public modules:
 | `event_stream` | the assistant message event stream a provider yields |
 | `text` | terminal-text helpers shared by the engine and the UI crates |
 | `util` | retry classification and context-overflow helpers |
+| `paths` | agent/session directory resolution and path normalization helpers |
+| `tokens` | Unicode-aware token estimators and compaction config/result types |
 | `session` | the session-facing value shapes |
 | `seam` | provider seams the engine calls into (transport, hooks, chunk sinks) |
 | `partial_mirror` | the partially-streamed mirror of an assistant message |

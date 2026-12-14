@@ -65,13 +65,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value as JsonValue;
 
-use pir_ai_types::AbortSignal;
 use crate::extensions::overlay::{NativeOverlayHandle, NativeOverlayOptions, OverlayFactorySpec};
 use crate::plugins::plugin::services::{
     ForkOptions, NewSessionOptions, OverlayComponent, OverlayComponentFactory, OverlayDone,
     PluginServiceError,
 };
 use crate::plugins::plugin::PluginContext;
+use pir_ai_types::AbortSignal;
 
 use super::AgentSession;
 

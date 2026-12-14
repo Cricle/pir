@@ -3728,7 +3728,10 @@ fn results_projection_matches_the_crate() {
 
     for result in &fixtures {
         let projected = to_crate_result(result);
-        assert_eq!(is_failed(result), pir_builtin_subagent::is_failed(&projected));
+        assert_eq!(
+            is_failed(result),
+            pir_builtin_subagent::is_failed(&projected)
+        );
         assert_eq!(
             result_output(result),
             pir_builtin_subagent::result_output(&projected)

@@ -249,7 +249,6 @@ use crate::agent_session::{
 };
 use crate::ai::provider::{ProviderBox, ProviderRegistry};
 use crate::ai::providers::RegisterDynamicProviderShared as _;
-use pir_ai_types::{AbortSignal, Model, StreamOptions, ThinkingLevel};
 use crate::ai::virtual_::VirtualModelRegistration;
 use crate::extensions::{
     ExtensionHandle, FlagValue, NativeOverlayHandle, NativeOverlayOptions, Notification,
@@ -273,6 +272,7 @@ use crate::plugins::plugin::services::{
 };
 use crate::plugins::plugin::PluginContext;
 use crate::plugins::PluginHost;
+use pir_ai_types::{AbortSignal, Model, StreamOptions, ThinkingLevel};
 
 /// Upper bound on subscribers per event-bus channel. `subscribe` beyond the
 /// bound returns a no-op [`Subscription`] instead of growing the fan-out

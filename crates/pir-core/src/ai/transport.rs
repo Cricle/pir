@@ -373,10 +373,9 @@ impl ReqwestTransport {
         request: reqwest::Request,
     ) -> crate::agent::tool_execution::BoxFuture<'_, AiResult<HttpResponse>> {
         Box::pin(async move {
-            let response =
-                self.client.execute(request).await.map_err(|error| {
-                    AiError::Http(pir_ai_types::util::error_with_cause_detail(&error))
-                })?;
+            let response = self.client.execute(request).await.map_err(|error| {
+                AiError::Http(pir_ai_types::util::error_with_cause_detail(&error))
+            })?;
             Ok(into_http_response(response))
         })
     }
@@ -401,7 +400,9 @@ impl HttpTransport for ReqwestTransport {
                 .body(body)
                 .send()
                 .await
-                .map_err(|error| AiError::Http(pir_ai_types::util::error_with_cause_detail(&error)))?;
+                .map_err(|error| {
+                    AiError::Http(pir_ai_types::util::error_with_cause_detail(&error))
+                })?;
             Ok(into_http_response(response))
         })
     }

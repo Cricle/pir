@@ -94,8 +94,9 @@ pub const WIRED_NATIVE_EVENTS: &[&str] = &[
 pub const UNSUPPORTED_NATIVE_EVENTS: &[(&str, &str)] = &[];
 
 /// Native-only observation events that have no upstream `ExtensionAPI.on`
-/// counterpart (pir's presentation projection).
-pub const NATIVE_ONLY_EVENTS: &[&str] = &["status", "extension_ui_request"];
+/// counterpart (pir's presentation projection, plus the phone bridge's
+/// terminal response envelope).
+pub const NATIVE_ONLY_EVENTS: &[&str] = &["status", "extension_ui_request", "response"];
 
 /// Events that are emitted by pir but are not part of the upstream
 /// `ExtensionEvent` union (session-event bridge names and pir synthetic

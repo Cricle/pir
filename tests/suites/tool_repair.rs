@@ -2376,10 +2376,10 @@ fn area0_payloads_without_the_target_shapes_are_no_ops() {
 }
 
 /// Gated MiniMax models use the `anthropic-messages` API, whose tools carry
-/// `tools[].input_schema`; Gemini uses `functionDeclarations[].parameters`.
-/// Both are real provider request shapes for anchor-bleed-gated models
-/// (`minimax`, `kimi`, `glm`) and must be sanitized like the OpenAI shape
-/// (PIR-BIN-171).
+/// `tools[].input_schema`; Gemini emits `functionDeclarations[].parametersJsonSchema`
+/// (and legacy/upstream payloads may use `parameters`). Both are real provider
+/// request shapes for anchor-bleed-gated models (`minimax`, `kimi`, `glm`) and
+/// must be sanitized like the OpenAI shape (PIR-BIN-171).
 #[test]
 fn area0_non_openai_provider_tool_shapes_are_sanitized() {
     let mut anthropic = json!({
@@ -2438,7 +2438,10 @@ fn area0_non_openai_provider_tool_shapes_are_sanitized() {
     });
     assert!(sanitize_request_payload(&mut gemini_both, Some("glm-4.6")));
     let declaration = &gemini_both["tools"][0]["functionDeclarations"][0];
-    assert_eq!(declaration["parameters"]["properties"]["a"]["pattern"], json!("a"));
+    assert_eq!(
+        declaration["parameters"]["properties"]["a"]["pattern"],
+        json!("a")
+    );
     assert_eq!(
         declaration["parametersJsonSchema"]["properties"]["b"]["pattern"],
         json!("b")

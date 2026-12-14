@@ -17,10 +17,10 @@ use serde_json::{json, Value};
 use crate::ai::api::transform::short_hash;
 use crate::ai::api::transform::{transform_messages_lazy, transform_messages_lazy_refs};
 use crate::ai::auth::ApiKeyAuth;
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::Provider;
 use crate::ai::transport::ProviderRequestClient;
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::*;
 
 /// Tool-call ids must be exactly this many alphanumeric characters

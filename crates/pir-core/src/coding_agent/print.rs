@@ -61,11 +61,11 @@ use crate::agent_session::{
     SESSION_IDLE, SESSION_RUNNING,
 };
 use crate::ai::provider::ProviderRegistry;
+use crate::coding_agent::overrides::no_model_message;
+use crate::coding_agent::session_resolve::{open_session_manager, SessionPlan};
 use pir_ai_types::{
     ContentBlock, Context, Message, MessageSource as _, TextContent, UserMessage, UserRole,
 };
-use crate::coding_agent::overrides::no_model_message;
-use crate::coding_agent::session_resolve::{open_session_manager, SessionPlan};
 // The shared `@file` implementation lives in `context.rs` so the session
 // prompt input can use the exact same path/MIME/attachment rules without
 // depending on the `print` feature. Re-exported here because every print host
@@ -363,8 +363,8 @@ pub fn print_transport_hooks_with_model(
     }
     if plugins.has_handlers("before_provider_headers") {
         let plugins = Arc::clone(plugins);
-        hooks.before_provider_headers = Some(Arc::new(
-            move |headers: pir_ai_types::ProviderHeaders| {
+        hooks.before_provider_headers =
+            Some(Arc::new(move |headers: pir_ai_types::ProviderHeaders| {
                 let plugins = Arc::clone(&plugins);
                 Box::pin(async move {
                     let original = headers.clone();
@@ -388,8 +388,7 @@ pub fn print_transport_hooks_with_model(
                     }
                     merged
                 })
-            },
-        ));
+            }));
     }
     if let Some(model) = model {
         if plugins.has_handlers("provider_stream_event") {
@@ -4597,14 +4596,13 @@ pub async fn run_print_with_environment(
                 });
             }));
         let end_sink = Arc::clone(sink);
-        transport_hooks.on_retry_end =
-            Some(Arc::new(move |end: &pir_ai_types::AutoRetryEnd| {
-                end_sink(&crate::agent_session::SessionEvent::AutoRetryEnd {
-                    success: end.success,
-                    attempt: end.attempt,
-                    final_error: end.final_error.clone(),
-                });
-            }));
+        transport_hooks.on_retry_end = Some(Arc::new(move |end: &pir_ai_types::AutoRetryEnd| {
+            end_sink(&crate::agent_session::SessionEvent::AutoRetryEnd {
+                success: end.success,
+                attempt: end.attempt,
+                final_error: end.final_error.clone(),
+            });
+        }));
     }
 
     // Live `tool_execution_update` channel (upstream `emitToolExecutionUpdate`,

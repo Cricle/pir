@@ -16,11 +16,11 @@ use super::catalog::BuiltinProvider;
 use super::construction::CatalogProviderEntry;
 use super::models_store::ModelsStoreEntry;
 use crate::ai::auth::{ApiKeyAuth, StoredCredential};
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::provider::{
     ModelsPublication, Provider, ProviderBox, ProviderFuture, RefreshModelsContext,
 };
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
 use pir_ai_types::{
     AbortSignal, Context, Model, ModelCost, ModelKind, ProviderStreamHooks, StreamOptions,
 };

@@ -12,18 +12,20 @@ the smallest useful template for a custom provider.
 
 The SDK / default-on surfaces are separate cargo features. Each example
 declares only the features needed to compile it (`required-features` in
-`Cargo.toml`): `sdk` for most, `sdk,session` for `sessions`, `sdk,subagent`
-for `builtin`, `sdk,extensions` for `extension`, and `sdk,session,skills` for
-`real_endpoint`. The `tools` example compiles with `sdk` and its documented
-command adds the optional `tools` feature. TUI, CLI, context-mode, and MCP stay off;
+`Cargo.toml`): `sdk,sdk-testkit` for most (the scripted provider doubles live
+behind `sdk-testkit`), `sdk,sdk-testkit,session` for `sessions`,
+`sdk,sdk-testkit,subagent` for `builtin`, `sdk,sdk-testkit,extensions` for
+`extension`, and `sdk,sdk-testkit,session,skills` for `real_endpoint`. The
+`tools` example compiles with `sdk,sdk-testkit` and its documented command adds
+the optional `tools` feature. TUI, CLI, context-mode, and MCP stay off;
 only the `extension` example turns on the embedded QuickJS runtime:
 
 ```bash
 # Offline: no network, no credentials.
-cargo run --example quickstart --no-default-features --features "sdk"
-cargo run --example streaming --no-default-features --features "sdk"
-cargo run --example plugin --no-default-features --features "sdk"
-cargo run --example control --no-default-features --features "sdk"
+cargo run --example quickstart --no-default-features --features "sdk,sdk-testkit"
+cargo run --example streaming --no-default-features --features "sdk,sdk-testkit"
+cargo run --example plugin --no-default-features --features "sdk,sdk-testkit"
+cargo run --example control --no-default-features --features "sdk,sdk-testkit"
 
 # Durable is core (no cargo feature): host timer + report sink + native
 # fallback, with real JSONL roots and a task that parks on a durable sleep.
@@ -34,34 +36,34 @@ cargo run --example dev_durable_timers --no-default-features
 cargo run --example dev_durable_reports --no-default-features
 
 # The examples that write/attach transcript files.
-cargo run --example sessions --no-default-features --features "sdk,session"
-cargo run --example session_lifecycle --no-default-features --features "sdk,session" -- start /tmp/pir-lifecycle
-cargo run --example session_compaction --no-default-features --features "sdk,session"
+cargo run --example sessions --no-default-features --features "sdk,sdk-testkit,session"
+cargo run --example session_lifecycle --no-default-features --features "sdk,sdk-testkit,session" -- start /tmp/pir-lifecycle
+cargo run --example session_compaction --no-default-features --features "sdk,sdk-testkit,session"
 
 # `tools` compiles in the built-in coding tools. The example follows the
 # build (`cfg!(feature = "tools")`): with the feature off it registers only
 # its two custom tools; `core_tools(true)` in a tool-less build fails
 # `build()` with an explicit missing-feature diagnostic (never a silent
 # no-op).
-cargo run --example tools --no-default-features --features "sdk,tools"
+cargo run --example tools --no-default-features --features "sdk,sdk-testkit,tools"
 
 # A real end-to-end repair: the scripted model reads/edits a broken shell
 # module with the built-in tools and runs the real test suite.
-cargo run --example mini_coding --no-default-features --features "sdk,tools"
+cargo run --example mini_coding --no-default-features --features "sdk,sdk-testkit,tools"
 
 # Compiled-in builtin (`subagent`).
-cargo run --example builtin --no-default-features --features "sdk,subagent"
+cargo run --example builtin --no-default-features --features "sdk,sdk-testkit,subagent"
 
 # JS extension in the embedded QuickJS runtime.
-cargo run --example extension --no-default-features --features "sdk,extensions"
+cargo run --example extension --no-default-features --features "sdk,sdk-testkit,extensions"
 
 # Application proxy (network): the provider ships with the example.
-cargo run --example proxy --no-default-features --features "sdk"
+cargo run --example proxy --no-default-features --features "sdk,sdk-testkit"
 
 # Real provider (network): the example compiles in its declared
 # `sdk,session,skills` shape; add the wire adapter you need to RUN it.
 cargo run --example real_endpoint --no-default-features \
-  --features "sdk,session,skills,provider-openai"
+  --features "sdk,sdk-testkit,session,skills,provider-openai"
 ```
 
 `--no-default-features` drops `full` (TUI, CLI, extensions, context-mode, MCP, phone,
@@ -148,7 +150,7 @@ external embedder needs the SDK plus the default-on surfaces it uses:
 ```toml
 [dependencies]
 # Package name `pir-sdk`; the library is still imported as `pir`.
-pir-sdk = { version = "1.0.0", default-features = false, features = [
+pir-sdk = { version = "0.3.5-rc.1", default-features = false, features = [
     "sdk",
     # Add only what you use:
     # "session", "skills", "tools", "subagent", "extensions",

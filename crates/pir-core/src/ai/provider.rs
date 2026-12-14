@@ -21,19 +21,19 @@ use crate::ai::auth::{
     resolve_provider_auth, AuthContext, AuthInteraction, CredentialStore, LoginOptions,
     StoredCredential,
 };
-use pir_ai_types::error::{AiError, AiResult};
-use pir_ai_types::event_stream::AssistantMessageEventStream;
 use crate::ai::providers::models_store::{InMemoryModelsStore, ModelsStore, ModelsStoreEntry};
-use pir_ai_types::{
-    calculate_cost, AssistantMessage, AssistantMessageEvent, AuthCheck, AuthType, ClientIdentity,
-    Context, Credential, DeferredHandle, ErrorReason, Model, ProviderHeaders, StopReason,
-    StreamOptions,
-};
 use crate::plugins::services::ProviderAuth;
 use crate::telemetry::{
     AttributeValue, Attributes, Counter, Histogram, HistogramOptions, InstrumentOptions,
     Propagator, Span, SpanError, SpanOptions, SpanStatus, TelemetrySpan, TraceContext,
     W3cPropagator,
+};
+use pir_ai_types::error::{AiError, AiResult};
+use pir_ai_types::event_stream::AssistantMessageEventStream;
+use pir_ai_types::{
+    calculate_cost, AssistantMessage, AssistantMessageEvent, AuthCheck, AuthType, ClientIdentity,
+    Context, Credential, DeferredHandle, ErrorReason, Model, ProviderHeaders, StopReason,
+    StreamOptions,
 };
 
 /// A boxed provider future (object-safe async provider hooks).
@@ -1954,11 +1954,7 @@ impl ProviderRegistry {
         if let Some(identity) = identity.as_ref() {
             extend_headers(
                 &mut layers,
-                &pir_ai_types::identity_headers(
-                    &model.provider,
-                    &model.base_url,
-                    Some(identity),
-                ),
+                &pir_ai_types::identity_headers(&model.provider, &model.base_url, Some(identity)),
             );
         }
         if let Some(provider_headers) = provider.headers() {
@@ -2485,13 +2481,11 @@ impl ProviderRegistry {
                 .await
                 .ok()??;
                 let key = resolved.auth.api_key?;
-                Some(StoredCredential::ApiKey(
-                    pir_ai_types::ApiKeyCredential {
-                        credential_type: pir_ai_types::CredentialType::ApiKey,
-                        key: Some(key),
-                        env: resolved.env,
-                    },
-                ))
+                Some(StoredCredential::ApiKey(pir_ai_types::ApiKeyCredential {
+                    credential_type: pir_ai_types::CredentialType::ApiKey,
+                    key: Some(key),
+                    env: resolved.env,
+                }))
             }
         }
     }

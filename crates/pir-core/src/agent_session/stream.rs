@@ -309,8 +309,8 @@ impl AgentSession {
                     // other request built here without ever exposing the API
                     // key. `null`/removed keys delete; string values replace.
                     let plugins = Arc::clone(plugins);
-                    hooks.before_provider_headers = Some(Arc::new(
-                        move |headers: pir_ai_types::ProviderHeaders| {
+                    hooks.before_provider_headers =
+                        Some(Arc::new(move |headers: pir_ai_types::ProviderHeaders| {
                             let plugins = Arc::clone(&plugins);
                             Box::pin(async move {
                                 let original = headers.clone();
@@ -343,8 +343,7 @@ impl AgentSession {
                                 }
                                 merged
                             })
-                        },
-                    ));
+                        }));
                 }
             }
         }
