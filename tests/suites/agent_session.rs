@@ -4,7 +4,7 @@
 //! `tests/agent_loop.rs`); no `~/.pi` configuration is consulted.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -2240,6 +2240,52 @@ async fn rpc_prompt_steer_and_follow_up_report_dispositions() {
 // P2-8: a writer that dies mid-run ends the session (bounded stdout channel).
 // ---------------------------------------------------------------------------
 
+/// An output writer that can be killed on demand. Dropping both halves of a
+/// `tokio::io::split` duplex closes stdin and the output at once, so the serve
+/// loop can exit through normal EOF (`Ok(())`) before it notices the dead
+/// writer — a race that makes this test flaky. A writer that reports a broken
+/// pipe on demand exercises the real writer-death path deterministically.
+struct KillableWriter<W> {
+    inner: W,
+    dead: Arc<AtomicBool>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for KillableWriter<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.dead.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "output writer killed mid-run",
+            )));
+        }
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.dead.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.dead.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 #[tokio::test]
 async fn rpc_writer_death_during_a_run_ends_the_session() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
@@ -2252,29 +2298,22 @@ async fn rpc_writer_death_during_a_run_ends_the_session() {
 
     let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server_stream);
-    let handle = tokio::spawn(async move { server.serve(server_read, server_write).await });
+    let writer_dead = Arc::new(AtomicBool::new(false));
+    let killed_output = KillableWriter {
+        inner: server_write,
+        dead: Arc::clone(&writer_dead),
+    };
+    let handle = tokio::spawn(async move { server.serve(server_read, killed_output).await });
 
     let (client_read, mut client_write) = tokio::io::split(client_stream);
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    // The reader task owns the client read half; dropping it (on the kill
-    // signal) is what breaks the server's writes.
-    let (kill_tx, mut kill_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let mut lines = BufReader::new(client_read).lines();
-        loop {
-            tokio::select! {
-                _ = kill_rx.changed() => break,
-                read = lines.next_line() => match read {
-                    Ok(Some(line)) => {
-                        if line_tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line_tx.send(line).is_err() {
+                break;
             }
         }
-        drop(lines);
     });
 
     async fn next_response(
@@ -2310,13 +2349,10 @@ async fn rpc_writer_death_during_a_run_ends_the_session() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 
-    // Kill the client side entirely (both halves): the reader task drops its
-    // half on the kill signal, the test drops the write half. The server's
-    // writer task then fails on its next write, and the serve loop must end
-    // instead of streaming into a closed pipe forever.
-    drop(line_rx);
-    let _ = kill_tx.send(true);
-    drop(client_write);
+    // Kill the output writer while the run is parked in the gate tool, then
+    // release the gate. The run's next write hits the killed writer, so the
+    // serve loop must end with its error — no stdin-EOF race.
+    writer_dead.store(true, Ordering::SeqCst);
     let _ = gate_tx.send(true);
     let served = tokio::time::timeout(std::time::Duration::from_secs(10), handle)
         .await
