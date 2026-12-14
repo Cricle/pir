@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.3.5-rc.3 (2026-12-14)
+
+Republish of `0.3.5-rc.2` under a fresh version so the release workflow can
+upload GitHub Release assets cleanly: repeated tag re-creations for the same
+version had exhausted the asset-upload retry budget. `0.3.5-rc.2` is already on
+crates.io; `0.3.5-rc.3` carries the identical code (extension actor drop
+teardown fix and all CI stabilization) and lets the full release gate finish
+green.
+
 ## 0.3.5-rc.2 (2026-12-14)
 
 This release lands the post-rc.1 structure cleanup and its follow-ups: the
