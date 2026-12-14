@@ -236,6 +236,92 @@ async fn reload_releases_the_previous_generations_children_workers_and_servers()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Dropping the last `ExtensionHandle` (WITHOUT an explicit `shutdown()`) must
+/// release the generation's host resources. The actor's mailbox-close tail used
+/// to only emit `session_shutdown` + `invalidate()`, deferring the release to
+/// `ExtensionRuntime::drop()` after the `JoinSet`/`LocalSet` unwinding; a
+/// suspended command holding an `Rc` past the test body left child/worker/net
+/// handles alive, so nextest's process-per-test harness hung at exit (TEST-7).
+/// This pins the drop path to the same eager teardown as explicit shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // the worker-test lock must span the runtime awaits
+async fn dropping_the_last_handle_releases_host_resources() {
+    use std::net::TcpListener;
+
+    let _worker_test = worker_test_guard();
+    let dir = fixture_dir("drop-release");
+    let handle = ExtensionHandle::start(handle_config(&dir, false)).expect("runtime start");
+    seed_and_load(&handle, &dir, "hold.ts", HOLD_RESOURCES_TS).await;
+
+    let generation = handle.generation();
+    let baseline = pir::extensions::runtime::host_resource_counts_for_generation(generation);
+    let result = handle
+        .call_tool("hold_resources", "call-1", &serde_json::json!({}))
+        .await
+        .expect("hold_resources tool");
+    let text = result
+        .content
+        .iter()
+        .find(|item| item.kind == "text")
+        .map(|item| item.text.clone())
+        .expect("tool text");
+    let held: serde_json::Value = serde_json::from_str(&text).expect("held resource json");
+    let pid = held["pid"].as_u64().expect("child pid") as u32;
+    let port = held["port"].as_u64().expect("server port") as u16;
+    assert!(test_pid_alive(pid), "the child starts alive");
+    assert!(
+        TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the HTTP server holds its port before the drop"
+    );
+    assert!(
+        !pir::extensions::runtime::host_resource_counts_for_generation(generation).is_empty(),
+        "the runtime registered its host handles"
+    );
+
+    // Observe actor exit WITHOUT holding a sender clone (ready_flag is a
+    // separate Arc, so dropping the handle really closes the mailbox).
+    let ready = handle.ready_flag();
+    drop(handle);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while ready.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !ready.load(std::sync::atomic::Ordering::Relaxed),
+        "actor must exit on drop"
+    );
+
+    // After the actor exits, its mailbox-close tail must have released every
+    // host resource of this generation — no explicit shutdown() was called.
+    let mut bound = None;
+    while std::time::Instant::now() < deadline {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                bound = Some(listener);
+                break;
+            }
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+    assert!(
+        bound.is_some(),
+        "the dropped generation's server port must be bindable"
+    );
+    let mut alive = test_pid_alive(pid);
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+        alive = test_pid_alive(pid);
+    }
+    assert!(!alive, "the dropped generation's child must be gone");
+    assert_eq!(
+        pir::extensions::runtime::host_resource_counts_for_generation(generation),
+        baseline,
+        "dropping the last handle must release the generation's host tables"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // P2-01: terminate vs. normal completion must report one stable exit code
 // ---------------------------------------------------------------------------

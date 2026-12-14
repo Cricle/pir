@@ -29,6 +29,21 @@ background tools, and the CI/test stabilization work below.
   persistent large-stack runtime instead of a per-prompt throw-away runtime,
   so detached `background: true` tools survive past the prompt that started
   them and still deliver `BackgroundToolEnd`.
+- **Extension actor teardown on handle drop**: the actor's mailbox-close tail
+  now takes the same eager teardown path as an explicit `Shutdown` (drain
+  accepted commands, then `shutdown_runtime` → `release_host_resources`).
+  Previously dropping the last `ExtensionHandle` only emitted
+  `session_shutdown` + `invalidate()`, deferring host-resource release to
+  `ExtensionRuntime::drop()`; a suspended command holding an `Rc` past the
+  test body left child/worker/net handles alive, so nextest's
+  process-per-test harness could hang at process exit (the TEST-7 pattern).
+  A regression test pins that drop-without-shutdown releases the generation's
+  host tables.
+- **CI stabilization**: the RPC writer-death test now kills its output writer
+  deterministically instead of racing stdin EOF; the SDK examples runner uses
+  the current `sdk-testkit` feature set; `response` was registered as a
+  native-only event; and `run_examples.sh` / source-hygiene gates were aligned
+  with the extracted crates.
 
 ### Crate extraction
 

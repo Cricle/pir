@@ -140,16 +140,10 @@ async fn run_probe(temp: &TempDir, snapshot: SessionContextSnapshot) -> Value {
         .emit("session_start", &mut payload)
         .await
         .expect("emit session_start");
-    let probe = handle
+    handle
         .eval_json("JSON.stringify(globalThis.__scalarProbe ?? null)")
         .await
-        .expect("read probe");
-    // Stop the actor thread explicitly. Dropping the last handle closes its
-    // mailbox, but zz_merged_8 runs as one process with many other extension
-    // runtimes: leaving this actor alive makes the WHOLE process hang at exit
-    // when this test happens to be last (the TEST-7 process-exit pattern).
-    handle.shutdown().await.expect("shutdown probe runtime");
-    probe
+        .expect("read probe")
 }
 
 fn full_snapshot() -> SessionContextSnapshot {

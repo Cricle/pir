@@ -14,6 +14,37 @@ fn reap_finished_commands(tasks: &mut tokio::task::JoinSet<()>) {
     }
 }
 
+/// Drain every command the mailbox already accepted, then tear the runtime
+/// generation down on this (owning) thread.
+///
+/// Used by BOTH exit paths: the explicit `Shutdown` command and the
+/// mailbox-close tail when the last `ExtensionHandle` is dropped. Tearing down
+/// here — instead of relying on `ExtensionRuntime::drop()` after the
+/// `JoinSet`/`LocalSet` unwinding — is load-bearing: a suspended command task
+/// holds an `Rc<ExtensionRuntime>` across awaits, which defers `Drop` past the
+/// point the test body returns. On Windows that leaves child/worker/net host
+/// resources alive and nextest's process-per-test harness hangs at process
+/// exit (the TEST-7 pattern) until its 360s bound. `shutdown_runtime`
+/// releases those resources eagerly and idempotently, so both paths are safe.
+async fn drain_and_shutdown(
+    tasks: &mut tokio::task::JoinSet<()>,
+    runtime: &StdMutex<Option<std::rc::Rc<ExtensionRuntime>>>,
+    emit_session_shutdown: bool,
+) -> anyhow::Result<()> {
+    // Commands already accepted were spawned and may be mid-flight. Give them
+    // a bounded window to finish; abort (and reap) whatever ignores the
+    // teardown so it cannot hang on a wedged extension.
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    shutdown_runtime(runtime, emit_session_shutdown).await
+}
+
 /// Actor body: construct the runtime on this thread, then serialize commands.
 ///
 /// Runs on the dedicated `pir-ext-actor` thread. All QuickJS access happens
@@ -97,21 +128,12 @@ pub(super) fn run_actor(
             // spawned behind the very tasks it drains. No command is accepted
             // after it; the mailbox is dropped when the loop breaks.
             if let Command::Shutdown { reply } = command {
-                // Commands already accepted by the mailbox were spawned and
-                // may be mid-flight. Give them a bounded window to finish;
-                // abort (and reap) whatever ignores the shutdown so teardown
-                // cannot hang on a wedged extension.
-                let drained = tokio::time::timeout(Duration::from_secs(2), async {
-                    while tasks.join_next().await.is_some() {}
-                })
+                let result = drain_and_shutdown(
+                    &mut tasks,
+                    &runtime,
+                    !suppress_session_shutdown.load(Ordering::Relaxed),
+                )
                 .await;
-                if drained.is_err() {
-                    tasks.abort_all();
-                    while tasks.join_next().await.is_some() {}
-                }
-                let result =
-                    shutdown_runtime(&runtime, !suppress_session_shutdown.load(Ordering::Relaxed))
-                        .await;
                 let _ = reply.send(result);
                 break;
             }
@@ -453,23 +475,17 @@ pub(super) fn run_actor(
                 }
             });
         }
-        // Stale-instance protocol once the mailbox closes: fire
-        // `session_shutdown {reason: "quit"}` (best-effort), then every
-        // captured `pi`/`ctx` object throws instead of silently working.
-        // An explicit `Shutdown` already took the runtime out above, so this
-        // remains exactly-once for both the drop and explicit paths.
-        //
-        // Disposable trust-bootstrap runtimes skip the event entirely: their
-        // handler instance is not the real session, and the host later emits
-        // `session_shutdown` once for the real runtime.
-        if let Some(runtime) = current_runtime(&runtime) {
-            if !suppress_session_shutdown.load(Ordering::Relaxed) {
-                let mut payload =
-                    serde_json::json!({ "type": "session_shutdown", "reason": "quit" });
-                let _ = runtime.emit("session_shutdown", &mut payload).await;
-            }
-            runtime.invalidate();
-        }
+        // The mailbox closed (last handle dropped). Take the SAME teardown path
+        // as an explicit Shutdown: drain accepted commands, then release this
+        // generation's host resources eagerly. Emitting `session_shutdown` and
+        // calling `invalidate()` alone (the old tail) left child/worker/net
+        // resources alive whenever a suspended command held an `Rc` past the
+        // test body — nextest then hung at process exit. `shutdown_runtime` is
+        // idempotent, so the runtime's own `Drop` releases nothing twice, and
+        // the exactly-once `session_shutdown` contract is preserved (an
+        // explicit Shutdown already took the runtime out of the slot).
+        let emit = !suppress_session_shutdown.load(Ordering::Relaxed);
+        let _ = drain_and_shutdown(&mut tasks, &runtime, emit).await;
     });
 }
 
