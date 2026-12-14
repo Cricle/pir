@@ -778,7 +778,7 @@ resolver = "2"
 # Keep the spelling exactly `version = "x.y.z[-PRERELEASE]"` on one line: the
 # release workflow parses this section (prereleases like `0.3.2-rc.1` are valid).
 [workspace.package]
-version = "0.3.5-rc.1"
+version = "0.3.5-rc.2"
 # Language/toolchain contract for the whole workspace. Every member inherits
 # these via `edition.workspace = true` / `rust-version.workspace = true`, so a
 # bump is one edit here instead of twenty.
@@ -800,31 +800,31 @@ repository = "https://github.com/Cricle/pir"
 # against the manifest, and the published crates resolve each other THROUGH
 # these aliases, so a half-updated block publishes a graph that cannot resolve.
 [workspace.dependencies]
-pir-plugin-api = { path = "crates/pir-plugin-api", version = "0.3.5-rc.1" }
-pir-protocol = { path = "crates/pir-protocol", version = "0.3.5-rc.1" }
-pir-telemetry = { path = "crates/pir-telemetry", version = "0.3.5-rc.1" }
-pir-ai-types = { path = "crates/pir-ai-types", version = "0.3.5-rc.1" }
+pir-plugin-api = { path = "crates/pir-plugin-api", version = "0.3.5-rc.2" }
+pir-protocol = { path = "crates/pir-protocol", version = "0.3.5-rc.2" }
+pir-telemetry = { path = "crates/pir-telemetry", version = "0.3.5-rc.2" }
+pir-ai-types = { path = "crates/pir-ai-types", version = "0.3.5-rc.2" }
 # `default-features = false`: each consumer names the planes it wants
 # (`session` for storage, `compaction` for the algorithms).
-pir-session = { path = "crates/pir-session", version = "0.3.5-rc.1", default-features = false }
-pir-durable = { path = "crates/pir-durable", version = "0.3.5-rc.1" }
-pir-builtin-subagent = { path = "crates/pir-builtin-subagent", version = "0.3.5-rc.1" }
-pir-builtin-mode = { path = "crates/pir-builtin-mode", version = "0.3.5-rc.1" }
-pir-builtin-mcp = { path = "crates/pir-builtin-mcp", version = "0.3.5-rc.1" }
-pir-builtin-codemode = { path = "crates/pir-builtin-codemode", version = "0.3.5-rc.1" }
-pir-builtin-context-mode = { path = "crates/pir-builtin-context-mode", version = "0.3.5-rc.1" }
-pir-builtin-tool-search = { path = "crates/pir-builtin-tool-search", version = "0.3.5-rc.1" }
-pir-builtin-tool-repair = { path = "crates/pir-builtin-tool-repair", version = "0.3.5-rc.1" }
-pir-builtin-todo = { path = "crates/pir-builtin-todo", version = "0.3.5-rc.1" }
-pir-builtin-memory = { path = "crates/pir-builtin-memory", version = "0.3.5-rc.1" }
-pir-builtin-phone = { path = "crates/pir-builtin-phone", version = "0.3.5-rc.1" }
-pir-builtins = { path = "crates/pir-builtins", version = "0.3.5-rc.1", default-features = false }
+pir-session = { path = "crates/pir-session", version = "0.3.5-rc.2", default-features = false }
+pir-durable = { path = "crates/pir-durable", version = "0.3.5-rc.2" }
+pir-builtin-subagent = { path = "crates/pir-builtin-subagent", version = "0.3.5-rc.2" }
+pir-builtin-mode = { path = "crates/pir-builtin-mode", version = "0.3.5-rc.2" }
+pir-builtin-mcp = { path = "crates/pir-builtin-mcp", version = "0.3.5-rc.2" }
+pir-builtin-codemode = { path = "crates/pir-builtin-codemode", version = "0.3.5-rc.2" }
+pir-builtin-context-mode = { path = "crates/pir-builtin-context-mode", version = "0.3.5-rc.2" }
+pir-builtin-tool-search = { path = "crates/pir-builtin-tool-search", version = "0.3.5-rc.2" }
+pir-builtin-tool-repair = { path = "crates/pir-builtin-tool-repair", version = "0.3.5-rc.2" }
+pir-builtin-todo = { path = "crates/pir-builtin-todo", version = "0.3.5-rc.2" }
+pir-builtin-memory = { path = "crates/pir-builtin-memory", version = "0.3.5-rc.2" }
+pir-builtin-phone = { path = "crates/pir-builtin-phone", version = "0.3.5-rc.2" }
+pir-builtins = { path = "crates/pir-builtins", version = "0.3.5-rc.2", default-features = false }
 # The embedded JS runtime. `pir-core` takes it with `default-features = false`
 # and forwards the features it needs, so a `--no-default-features` build can
 # still skip the engine entirely.
-pir-js-runtime = { path = "crates/pir-js-runtime", version = "0.3.5-rc.1", default-features = false }
-pir-core = { path = "crates/pir-core", version = "0.3.5-rc.1", default-features = false }
-pir-tui = { path = "crates/pir-tui", version = "0.3.5-rc.1" }
+pir-js-runtime = { path = "crates/pir-js-runtime", version = "0.3.5-rc.2", default-features = false }
+pir-core = { path = "crates/pir-core", version = "0.3.5-rc.2", default-features = false }
+pir-tui = { path = "crates/pir-tui", version = "0.3.5-rc.2" }
 # Not published (`publish = false`): the auxiliary phone relay binary the dev
 # dependencies and `tests/` link against. It MUST NOT carry a `version`: a
 # dev-dependency that names one makes `cargo publish -p pir-sdk` resolve it

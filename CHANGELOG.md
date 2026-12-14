@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.5-rc.2 (2026-12-14)
+
+This release lands the post-rc.1 structure cleanup and its follow-ups: the
+`pir-session` / `pir-js-runtime` extraction, SDK feature gating, the Gemini
+tool-schema sanitizer fix, the phone `response` event fix, persistent SDK
+background tools, and the CI/test stabilization work below.
+
 ### Fixes
 
 - **Gemini tool-schema sanitization**: the anchor-bleed sanitizer now also
