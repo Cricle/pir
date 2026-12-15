@@ -33,6 +33,7 @@ use pir::ai::providers::catalog;
 use pir::ai::types::{
     AssistantMessage, ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierContext,
     ClassifierModel, ClassifierOptions, ClassifierQuestion, ClassifierStopReason, ContentBlock,
+    ImagesRequestOptions,
     ImageApi, ImageContent, ImageModel, ImagesContent, ImagesContext, ImagesOptions,
     ImagesStopReason, InputModality, Model, ModelCost, ModelCostRates, OutputModality, StopReason,
     TerminalReason, TextContent, ThinkingLevel, ToolCall,
@@ -737,6 +738,7 @@ async fn openrouter_images_http_round_trip() {
         &ImagesOptions {
             api_key: Some("test-key".into()),
             headers: BTreeMap::new(),
+            ..Default::default()
         },
         None,
     )
@@ -1195,4 +1197,458 @@ async fn script_generate_images_rejects_malformed_context() {
         content.contains("models.generateImages() expects a prompt string, a blocks array"),
         "content: {content}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Images + Google Imagen (pir-native surfaces)
+// ---------------------------------------------------------------------------
+
+/// A minimal image model for the new apis, so the tests assert wire shapes
+/// without depending on a catalog entry that may change upstream.
+fn openai_image_model(base_url: &str) -> ImageModel {
+    ImageModel {
+        id: "gpt-image-1".to_owned(),
+        name: "GPT Image 1".to_owned(),
+        api: ImageApi::OpenAiImages,
+        provider: "openai".to_owned(),
+        base_url: base_url.to_owned(),
+        input: vec![InputModality::Text, InputModality::Image],
+        cost: pir::ai::types::ModelCost {
+            rates: pir::ai::types::ModelCostRates {
+                input: 0.0,
+                output: 0.0,
+                cache_read: 0.0,
+                cache_write: 0.0,
+            },
+            tiers: Vec::new(),
+        },
+        headers: None,
+        output: vec![OutputModality::Image],
+    }
+}
+
+fn imagen_model(base_url: &str, id: &str) -> ImageModel {
+    ImageModel {
+        api: ImageApi::GoogleImagen,
+        provider: "google".to_owned(),
+        base_url: base_url.to_owned(),
+        ..openai_image_model(base_url)
+    }
+    .with_id(id)
+}
+
+/// `ImageModel` has no `with_id`, so the helper above needs one small extension.
+trait WithId {
+    fn with_id(self, id: &str) -> Self;
+}
+
+impl WithId for ImageModel {
+    fn with_id(mut self, id: &str) -> Self {
+        self.id = id.to_owned();
+        self.name = id.to_owned();
+        self
+    }
+}
+
+#[test]
+fn openai_generations_body_carries_size_and_knobs() {
+    let model = openai_image_model("https://api.openai.com/v1");
+    let context = ImagesContext::from_prompt("a red circle");
+    let options = ImagesRequestOptions {
+        width: Some(1024),
+        height: Some(1024),
+        n: Some(2),
+        quality: Some("high".to_owned()),
+        background: Some("transparent".to_owned()),
+        output_format: Some("png".to_owned()),
+        ..Default::default()
+    };
+    let body = pir::ai::images::openai_images::build_openai_generations_body(
+        &model, &context, &options, false,
+    )
+    .expect("body");
+    assert_eq!(body["model"], "gpt-image-1");
+    assert_eq!(body["prompt"], "a red circle");
+    assert_eq!(body["size"], "1024x1024");
+    assert_eq!(body["n"], 2);
+    assert_eq!(body["quality"], "high");
+    assert_eq!(body["background"], "transparent");
+    assert_eq!(body["output_format"], "png");
+    // A synchronous submit must not carry the async-only fields.
+    assert!(body.get("async").is_none());
+    assert!(body.get("response_format").is_none());
+}
+
+#[test]
+fn openai_native_size_wins_over_width_height() {
+    let model = openai_image_model("https://api.openai.com/v1");
+    let options = ImagesRequestOptions {
+        width: Some(512),
+        height: Some(512),
+        size: Some("1536x1024".to_owned()),
+        ..Default::default()
+    };
+    let body = pir::ai::images::openai_images::build_openai_generations_body(
+        &model,
+        &ImagesContext::from_prompt("x"),
+        &options,
+        false,
+    )
+    .expect("body");
+    assert_eq!(body["size"], "1536x1024");
+}
+
+#[test]
+fn openai_async_body_uses_url_response_format() {
+    let model = openai_image_model("http://gw.test/v1");
+    let options = ImagesRequestOptions::default();
+    let body = pir::ai::images::openai_images::build_openai_generations_body(
+        &model,
+        &ImagesContext::from_prompt("x"),
+        &options,
+        true,
+    )
+    .expect("body");
+    // These gateways reject any response_format other than `url` together with
+    // `async`, so the pair is asserted together.
+    assert_eq!(body["async"], true);
+    assert_eq!(body["response_format"], "url");
+}
+
+#[test]
+fn openai_negative_prompt_is_appended_to_the_prompt() {
+    let options = ImagesRequestOptions {
+        negative_prompt: Some("no watermark, no text".to_owned()),
+        ..Default::default()
+    };
+    let prompt = pir::ai::images::openai_images::openai_images_prompt(
+        &ImagesContext::from_prompt("a knight"),
+        &options,
+    );
+    assert!(prompt.starts_with("a knight"));
+    assert!(prompt.contains("Avoid: no watermark, no text"));
+}
+
+#[test]
+fn openai_response_parses_b64_and_url_shapes() {
+    let b64 = pir::ai::images::openai_images::parse_openai_images_response(&serde_json::json!({
+        "created": 123,
+        "data": [{ "b64_json": "aGVsbG8=" }]
+    }))
+    .expect("b64 response");
+    assert_eq!(b64.0.len(), 1);
+    match &b64.0[0] {
+        ImagesContent::Image { data, mime_type } => {
+            assert_eq!(data, "aGVsbG8=");
+            // A bare b64_json carries no type; PNG is the API's default.
+            assert_eq!(mime_type, "image/png");
+        }
+        other => panic!("expected image block, got {other:?}"),
+    }
+
+    let url = pir::ai::images::openai_images::parse_openai_images_response(&serde_json::json!({
+        "data": [{ "url": "data:image/webp;base64,aGVsbG8=" }]
+    }))
+    .expect("data-url response");
+    match &url.0[0] {
+        ImagesContent::Image { mime_type, .. } => assert_eq!(mime_type, "image/webp"),
+        other => panic!("expected image block, got {other:?}"),
+    }
+}
+
+#[test]
+fn openai_response_surfaces_provider_errors() {
+    let error = pir::ai::images::openai_images::parse_openai_images_response(&serde_json::json!({
+        "error": { "message": "content policy violation" }
+    }))
+    .expect_err("provider error must fail");
+    assert!(error.user_message().contains("content policy violation"));
+}
+
+#[test]
+fn openai_response_keeps_a_remote_link_as_text_for_the_sdk_to_fetch() {
+    // A completed async task (and several gateways) answer with a media URL. The
+    // adapter cannot inline it — it returns a text block carrying the link, and
+    // `sdk::generate_image` downloads it. This pins that contract: dropping the
+    // URL here would leave the SDK with nothing to fetch.
+    let (output, _, _) = pir::ai::images::openai_images::parse_openai_images_response(
+        &serde_json::json!({
+            "data": [{ "url": "https://img.example.com/media/abc" }]
+        }),
+    )
+    .expect("remote link response parses");
+    match output.first().expect("one block") {
+        pir::ai::types::ImagesContent::Text { text } => {
+            assert_eq!(text, "https://img.example.com/media/abc");
+        }
+        other => panic!("expected the link as text, got {other:?}"),
+    }
+}
+
+#[test]
+fn async_rejection_detection_matches_the_gateway_message() {
+    // The exact wording e6t returns; matching it is what makes the adapter
+    // switch to task submission instead of failing the sprite.
+    assert!(pir::ai::images::openai_images::wants_async_submission(
+        500,
+        "当前图片模型需要异步提交，请刷新页面后重试"
+    ));
+    assert!(pir::ai::images::openai_images::wants_async_submission(
+        400,
+        "This model requires async submission"
+    ));
+    // A successful body is never reinterpreted, and an unrelated error is left
+    // to the caller unchanged.
+    assert!(!pir::ai::images::openai_images::wants_async_submission(200, "async submission"));
+    assert!(!pir::ai::images::openai_images::wants_async_submission(400, "invalid prompt"));
+}
+
+#[test]
+fn openai_edits_builds_a_multipart_body() {
+    let model = openai_image_model("https://api.openai.com/v1");
+    let context = ImagesContext {
+        input: vec![
+            ImagesContent::Text { text: "add a hat".to_owned() },
+            ImagesContent::Image {
+                data: "aGVsbG8=".to_owned(),
+                mime_type: "image/png".to_owned(),
+            },
+        ],
+    };
+    let options = ImagesRequestOptions {
+        width: Some(512),
+        height: Some(512),
+        ..Default::default()
+    };
+    let (body, parts) = pir::ai::images::openai_images::build_openai_edits_multipart(
+        &model, &context, &options, "BOUNDARY",
+    )
+    .expect("multipart");
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.starts_with("--BOUNDARY\r\n"), "body: {text}");
+    assert!(text.contains("name=\"image[]\"; filename=\"image_0.png\""));
+    assert!(text.contains("Content-Type: image/png"));
+    assert!(text.contains("name=\"model\""));
+    assert!(text.contains("name=\"prompt\""));
+    assert!(text.contains("add a hat"));
+    assert!(text.contains("name=\"size\""));
+    assert!(text.ends_with("--BOUNDARY--\r\n"), "body must be terminated: {text}");
+    // The image bytes survive the round trip.
+    assert!(body.windows(5).any(|window| window == b"hello"));
+    assert!(parts.len() >= 4);
+}
+
+#[test]
+fn openai_edits_requires_an_input_image() {
+    let model = openai_image_model("https://api.openai.com/v1");
+    let error = pir::ai::images::openai_images::build_openai_edits_multipart(
+        &model,
+        &ImagesContext::from_prompt("a hat"),
+        &ImagesRequestOptions::default(),
+        "B",
+    )
+    .expect_err("no image must fail");
+    assert!(error.user_message().contains("at least one input image"));
+}
+
+#[test]
+fn imagen_maps_pixel_sizes_onto_supported_ratios() {
+    use pir::ai::images::google_imagen::nearest_aspect_ratio;
+    assert_eq!(nearest_aspect_ratio(Some(1024), Some(1024)), "1:1");
+    assert_eq!(nearest_aspect_ratio(Some(1920), Some(1080)), "16:9");
+    assert_eq!(nearest_aspect_ratio(Some(1080), Some(1920)), "9:16");
+    assert_eq!(nearest_aspect_ratio(Some(1600), Some(1200)), "4:3");
+    assert_eq!(nearest_aspect_ratio(Some(1200), Some(1600)), "3:4");
+    // No size at all is the API's default ratio rather than an error.
+    assert_eq!(nearest_aspect_ratio(None, None), "1:1");
+}
+
+#[test]
+fn imagen_predict_request_uses_the_header_key_and_instance_shape() {
+    let model =
+        imagen_model("https://generativelanguage.googleapis.com/v1beta", "imagen-4.0-generate-001");
+    let mut options = ImagesRequestOptions {
+        width: Some(1024),
+        height: Some(1024),
+        n: Some(2),
+        negative_prompt: Some("blurry".to_owned()),
+        seed: Some(7),
+        ..Default::default()
+    };
+    options
+        .headers
+        .insert("x-goog-api-key".to_owned(), "secret".to_owned());
+    let (url, headers, body) = pir::ai::images::google_imagen::build_imagen_predict_request(
+        &model,
+        &ImagesContext::from_prompt("a koi pond"),
+        &options,
+    )
+    .expect("request");
+    assert_eq!(
+        url,
+        "https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict"
+    );
+    // The key rides a header: a query string lands in logs and proxy history.
+    assert_eq!(headers.get("x-goog-api-key").map(String::as_str), Some("secret"));
+    assert!(!url.contains("key="), "key must not be in the URL: {url}");
+    assert_eq!(body["instances"][0]["prompt"], "a koi pond");
+    assert_eq!(body["instances"][0]["negativePrompt"], "blurry");
+    assert_eq!(body["parameters"]["aspectRatio"], "1:1");
+    assert_eq!(body["parameters"]["sampleCount"], 2);
+    assert_eq!(body["parameters"]["seed"], 7);
+}
+
+#[test]
+fn imagen_parses_predictions_and_surfaces_filters() {
+    let ok = pir::ai::images::google_imagen::parse_imagen_predict_response(&serde_json::json!({
+        "predictions": [{
+            "bytesBase64Encoded": "aGVsbG8=",
+            "mimeType": "image/jpeg"
+        }]
+    }))
+    .expect("predictions");
+    match &ok.0[0] {
+        ImagesContent::Image { mime_type, .. } => assert_eq!(mime_type, "image/jpeg"),
+        other => panic!("expected image block, got {other:?}"),
+    }
+
+    // Imagen reports safety filtering in the payload, not as an HTTP error: an
+    // empty success would hide a filtered sprite.
+    let filtered = pir::ai::images::google_imagen::parse_imagen_predict_response(&serde_json::json!({
+        "predictions": [{ "raiFilteredReason": "Person generation not allowed" }]
+    }))
+    .expect_err("filtered generation must fail");
+    assert!(filtered.user_message().contains("Person generation not allowed"));
+
+    // The nested image shape is also accepted.
+    let nested = pir::ai::images::google_imagen::parse_imagen_predict_response(&serde_json::json!({
+        "predictions": [{ "image": { "bytesBase64Encoded": "aGVsbG8=" } }]
+    }))
+    .expect("nested predictions");
+    assert_eq!(nested.0.len(), 1);
+}
+
+#[test]
+fn imagen_long_running_is_detected_from_the_model_id() {
+    use pir::ai::images::google_imagen::uses_long_running;
+    let veo = imagen_model("https://x.test/v1beta", "veo-3.0-generate-001");
+    assert!(uses_long_running(&veo, &ImagesRequestOptions::default()));
+    let imagen = imagen_model("https://x.test/v1beta", "imagen-4.0-generate-001");
+    assert!(!uses_long_running(&imagen, &ImagesRequestOptions::default()));
+    // An explicit opt-in header works for any model.
+    let mut options = ImagesRequestOptions::default();
+    options
+        .headers
+        .insert("x-pir-long-running".to_owned(), "1".to_owned());
+    assert!(uses_long_running(&imagen, &options));
+}
+
+#[test]
+fn image_api_wire_names_and_size_support() {
+    assert_eq!(ImageApi::OpenAiImages.wire_name(), "openai-images");
+    assert_eq!(ImageApi::GoogleImagen.wire_name(), "google-imagen");
+    // Only the new surfaces honour an explicit size; the OpenRouter chat
+    // surface infers it from the model, so a caller must not be misled.
+    assert!(ImageApi::OpenAiImages.honors_explicit_size());
+    assert!(ImageApi::GoogleImagen.honors_explicit_size());
+    assert!(!ImageApi::OpenRouterChatImages.honors_explicit_size());
+}
+
+#[test]
+fn catalog_exposes_openai_and_google_image_models() {
+    let gpt = catalog::load_image_model("openai", "gpt-image-1")
+        .expect("catalog parse")
+        .expect("gpt-image-1 entry");
+    assert_eq!(gpt.api, ImageApi::OpenAiImages);
+    assert_eq!(gpt.base_url, "https://api.openai.com/v1");
+
+    let imagen = catalog::load_image_model("google", "imagen-4.0-generate-001")
+        .expect("catalog parse")
+        .expect("imagen entry");
+    assert_eq!(imagen.api, ImageApi::GoogleImagen);
+    assert_eq!(
+        imagen.base_url,
+        "https://generativelanguage.googleapis.com/v1beta"
+    );
+}
+
+#[test]
+fn image_endpoint_is_zero_configuration() {
+    // The whole point of the SDK surface: a caller with no agent directory, no
+    // models.json and no auth.json can describe an endpoint inline.
+    let endpoint = pir::sdk::ImageEndpoint::new(
+        "https://api.e6t.cn/v1",
+        ImageApi::OpenAiImages,
+        "GPT-Image-2.6-Sunburst-Web",
+    )
+    .with_api_key("sk-test")
+    .with_size(1024, 1024)
+    .with_background("transparent");
+    let model = endpoint.to_image_model().expect("model");
+    assert_eq!(model.id, "GPT-Image-2.6-Sunburst-Web");
+    assert_eq!(model.api, ImageApi::OpenAiImages);
+    assert_eq!(model.base_url, "https://api.e6t.cn/v1");
+    let options = endpoint.to_options();
+    assert_eq!(options.width, Some(1024));
+    assert_eq!(options.height, Some(1024));
+    assert_eq!(options.api_key.as_deref(), Some("sk-test"));
+    assert_eq!(options.background.as_deref(), Some("transparent"));
+    // The key never appears in the debug form.
+    let debug = format!("{endpoint:?}");
+    assert!(!debug.contains("sk-test"), "debug leaked the key: {debug}");
+}
+
+#[test]
+fn image_endpoint_rejects_a_missing_base_url_or_model() {
+    let no_base = pir::sdk::ImageEndpoint::new("", ImageApi::OpenAiImages, "m");
+    assert!(no_base.to_image_model().is_err());
+    let no_model = pir::sdk::ImageEndpoint::new("https://x.test/v1", ImageApi::OpenAiImages, "");
+    assert!(no_model.to_image_model().is_err());
+}
+#[test]
+fn openai_multipart_field_order_puts_the_image_before_the_prompt() {
+    // The API tolerates any order, but a stable order makes the encoded body
+    // diffable and keeps the file part first (some proxies buffer the first
+    // part to sniff the upload).
+    let model = openai_image_model("https://x.test/v1");
+    let context = pir::ai::types::ImagesContext {
+        input: vec![
+            ImagesContent::Text { text: "recolour this sprite".to_owned() },
+            ImagesContent::Image {
+                data: {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n")
+                },
+                mime_type: "image/png".to_owned(),
+            },
+        ],
+        ..Default::default()
+    };
+    let (_body, parts) = pir::ai::images::openai_images::build_openai_edits_multipart(
+        &model,
+        &context,
+        &ImagesRequestOptions::default(),
+        "boundary123",
+    )
+    .expect("multipart builds");
+    let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+    assert_eq!(names.first(), Some(&"image[]"), "file part first: {names:?}");
+    assert!(names.contains(&"model"));
+    assert!(names.contains(&"prompt"));
+}
+
+#[test]
+fn openai_async_detection_never_fires_on_a_success() {
+    // Any 2xx is a result, never a request to resubmit — even if the body
+    // happens to contain the word. Resubmitting a successful generation would
+    // bill the caller twice.
+    for status in [200u16, 201, 202, 204, 299] {
+        assert!(
+            !pir::ai::images::openai_images::wants_async_submission(status, "async submission"),
+            "status {status} must not trigger a resubmit"
+        );
+    }
+    // And a non-2xx with no async wording is surfaced verbatim instead.
+    assert!(!pir::ai::images::openai_images::wants_async_submission(400, "invalid size"));
+    assert!(!pir::ai::images::openai_images::wants_async_submission(429, "rate limited"));
 }

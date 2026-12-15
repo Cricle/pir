@@ -26,8 +26,14 @@ use pir::ai::providers::catalog::{self, CATALOG_FILES};
 
 // v1.8.0 split OpenRouter's image API into the chat-completions adapter
 // (`openrouter-chat-images`) and the dedicated `POST /images` endpoint
-// (`openrouter-images`).
-const IMAGE_APIS: &[&str] = &["openrouter-chat-images", "openrouter-images"];
+// (`openrouter-images`). pir adds the native `openai-images` and
+// `google-imagen` protocols for the OpenAI/Imagen catalog entries.
+const IMAGE_APIS: &[&str] = &[
+    "openrouter-chat-images",
+    "openrouter-images",
+    "openai-images",
+    "google-imagen",
+];
 const CLASSIFIER_APIS: &[&str] = &[
     "typesafe-system-one",
     "cloudflare-workers-ai-system-one",
@@ -209,12 +215,12 @@ fn representative_provider_counts_match_snapshot() {
     let expected: &[(&str, usize, usize)] = &[
         ("amazon-bedrock", 197, 197),
         ("anthropic", 17, 17),
-        ("google", 24, 24),
+        ("google", 27, 24),
         ("google-vertex", 16, 16),
         ("kimi-coding", 6, 6),
         ("meta", 7, 7),
         ("minimax", 4, 4),
-        ("openai", 47, 46),
+        ("openai", 49, 46),
         ("opencode", 86, 84),
         ("opencode-go", 31, 31),
         ("xai", 7, 7),
@@ -246,7 +252,7 @@ fn representative_provider_counts_match_snapshot() {
             models_of(&raw, provider_id).len()
         })
         .sum();
-    assert_eq!(total_models, 1775, "whole catalog model count");
+    assert_eq!(total_models, 1780, "whole catalog model count");
 }
 
 /// Upstream 1.4.0 removed `gpt-5.5` and `gpt-5.3-codex-spark` from
@@ -533,7 +539,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "google.json",
-        "458cba0b7fc16676b7017252356deb92a81bd15a4680a2b763d847f03ed69847",
+        "47ae7f4b778b6ccaac8e854a3bc23be95c580cc4d900e9593956b3f591753857",
     ),
     (
         "groq.json",
@@ -581,7 +587,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "openai.json",
-        "63fbf0e020e54ec0ef898f0e688ae1d765c337ec3ca2c7d27e0b8fdeaa1159c6",
+        "9c71ca3d246f159bb6661b3cc252cb4c0838dc55ecd912454ea9d9d097f1f810",
     ),
     (
         "opencode-go.json",

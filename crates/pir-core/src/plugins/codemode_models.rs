@@ -219,6 +219,7 @@ impl AgentTool for ModelBridgeTool {
                     let image_options = pir_ai_types::ImagesOptions {
                         api_key: options.api_key,
                         headers: options.headers,
+                        ..Default::default()
                     };
                     let result = crate::ai::images::generate_images(
                         &model,

@@ -90,6 +90,21 @@ pub enum ImageApi {
     /// (upstream `"openrouter-images"`, v1.8.0).
     #[serde(rename = "openrouter-images")]
     OpenRouterImages,
+    /// OpenAI's native Images API: `POST <baseUrl>/images/generations` for
+    /// text-to-image and the multipart `POST <baseUrl>/images/edits` for
+    /// image-to-image / inpainting.
+    ///
+    /// Also serves every OpenAI-shaped gateway (Azure-style proxies, third-party
+    /// resellers): they differ only in base URL, model id, and whether they
+    /// require asynchronous task submission — the adapter adapts to that at
+    /// runtime instead of needing a separate api variant.
+    #[serde(rename = "openai-images")]
+    OpenAiImages,
+    /// Google's Imagen API: `POST <baseUrl>/models/{model}:predict` for a
+    /// synchronous generation, and `:predictLongRunning` +
+    /// `:fetchPredictOperation` for long-running (video / large batch) jobs.
+    #[serde(rename = "google-imagen")]
+    GoogleImagen,
 }
 
 impl ImageApi {
@@ -99,7 +114,16 @@ impl ImageApi {
         match self {
             Self::OpenRouterChatImages => "openrouter-chat-images",
             Self::OpenRouterImages => "openrouter-images",
+            Self::OpenAiImages => "openai-images",
+            Self::GoogleImagen => "google-imagen",
         }
+    }
+
+    /// Whether this api takes an explicitly sized request (`size` /
+    /// `width`+`height`). The OpenRouter chat surface infers the size from the
+    /// model, so a caller-supplied size would be silently ignored there.
+    pub fn honors_explicit_size(&self) -> bool {
+        matches!(self, Self::OpenAiImages | Self::GoogleImagen)
     }
 }
 
@@ -377,6 +401,11 @@ pub struct AssistantImages {
 
 /// Request options for image generation (upstream `ImagesOptions`, the subset
 /// pir's adapters consume).
+///
+/// The generation knobs (`width` … `seed`) are deliberately here rather than on
+/// [`ImagesContext`]: a context is *what* to draw, an option is *how*. Keeping
+/// the context shape unchanged means every existing `from_prompt` caller keeps
+/// working, and an adapter that cannot honour a knob can ignore it explicitly.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImagesOptions {
     /// Explicit API key; when unset, callers fall back to the provider's env
@@ -384,6 +413,28 @@ pub struct ImagesOptions {
     pub api_key: Option<String>,
     /// Extra request headers (caller values override model defaults).
     pub headers: BTreeMap<String, String>,
+    /// Requested width in pixels. Paired with [`Self::height`] when
+    /// [`Self::size`] is unset.
+    pub width: Option<u32>,
+    /// Requested height in pixels.
+    pub height: Option<u32>,
+    /// Native size string (`"1024x1024"`, `"auto"`), sent verbatim to adapters
+    /// whose API accepts one. Wins over `width` + `height`.
+    pub size: Option<String>,
+    /// Number of images to generate (defaults to the adapter's own default).
+    pub n: Option<u32>,
+    /// Provider quality tier (`"low"` / `"medium"` / `"high"` / `"auto"`).
+    pub quality: Option<String>,
+    /// Requested background treatment the provider understands
+    /// (`"transparent"` / `"opaque"` / `"auto"`).
+    pub background: Option<String>,
+    /// Requested encoding of the returned bytes (`"png"` / `"jpeg"` / `"webp"`).
+    pub output_format: Option<String>,
+    /// What to avoid drawing. Adapters that have no separate field append it to
+    /// the prompt so the intent is never silently dropped.
+    pub negative_prompt: Option<String>,
+    /// Deterministic sampling seed, where supported.
+    pub seed: Option<u64>,
 }
 
 /// Extended image-generation request options (upstream `ImagesOptions`
@@ -397,6 +448,24 @@ pub struct ImagesRequestOptions {
     pub api_key: Option<String>,
     /// Extra request headers (caller values override model defaults).
     pub headers: BTreeMap<String, String>,
+    /// Requested width in pixels (see [`ImagesOptions::width`]).
+    pub width: Option<u32>,
+    /// Requested height in pixels.
+    pub height: Option<u32>,
+    /// Native size string, sent verbatim.
+    pub size: Option<String>,
+    /// Number of images to generate.
+    pub n: Option<u32>,
+    /// Provider quality tier.
+    pub quality: Option<String>,
+    /// Background treatment.
+    pub background: Option<String>,
+    /// Encoding of the returned bytes.
+    pub output_format: Option<String>,
+    /// What to avoid drawing.
+    pub negative_prompt: Option<String>,
+    /// Deterministic sampling seed.
+    pub seed: Option<u64>,
     /// Cancellation signal for this request.
     pub signal: Option<super::stream::AbortSignal>,
     /// Provider-scoped environment overrides (upstream
@@ -419,6 +488,15 @@ impl From<&ImagesOptions> for ImagesRequestOptions {
         Self {
             api_key: options.api_key.clone(),
             headers: options.headers.clone(),
+            width: options.width,
+            height: options.height,
+            size: options.size.clone(),
+            n: options.n,
+            quality: options.quality.clone(),
+            background: options.background.clone(),
+            output_format: options.output_format.clone(),
+            negative_prompt: options.negative_prompt.clone(),
+            seed: options.seed,
             ..Self::default()
         }
     }

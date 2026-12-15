@@ -158,6 +158,54 @@ family and carries `timed_out` from protocol errors instead of hard-coding it.
 
 ### SDK
 
+- **Image generation is a kernel capability now, with a zero-configuration SDK
+  surface.** `pir` implemented only OpenRouter's two image surfaces and nothing
+  for OpenAI's native API, Imagen, or async gateways; an embedder that wanted a
+  sprite pipeline had to hand-write HTTP. Two protocols are added, both
+  implemented in full:
+  - `openai-images` — `POST /images/generations`, the RFC 7578 multipart
+    `POST /images/edits` for image inputs, and **adaptive async**: a synchronous
+    rejection that says the model needs async submission (`asynchronous` /
+    `async submission` / `requires async` / `异步`) is resubmitted with
+    `async: true` + `response_format: "url"` and polled on
+    `GET /images/generations/{task_id}`. Only a never-accepted request is
+    repeated, so a successful submit is billed once. Every other provider error
+    is surfaced verbatim.
+  - `google-imagen` — `POST /models/{model}:predict` with the key in
+    `x-goog-api-key` (not a query parameter, which is the form that ends up in
+    logs), `width`/`height` mapped onto Imagen's aspect ratios, and the
+    `:predictLongRunning` + `:fetchPredictOperation` path for long-running
+    models. `raiFilteredReason` surfaces as the error instead of a bare
+    "no image".
+- **`ImagesOptions` carries the request knobs** — `width`, `height`, `size`
+  (native string, sent verbatim and preferred over width×height), `n`,
+  `quality`, `background`, `output_format`, `negative_prompt`, `seed` — so the
+  size parameters live with the image request, not the conversation context.
+- **New: `pir::sdk::{ImageEndpoint, generate_image, generate_image_with,
+  GeneratedImage}`** — the path that needs no configuration at all: an
+  embedder supplies base URL, protocol and model id (plus key and knobs as
+  needed) and gets decoded bytes back. It reads no agent directory, no
+  `models.json` and no `auth.json`. Configuration therefore has three states,
+  each overriding the one before it: built-in catalog → `models.json` provider
+  entry → explicit `ImageEndpoint`.
+- **`models.json` can declare image models** — a provider model entry gained
+  `type` (`"chat"` / `"image"` / `"classifier"`, absent = chat) and `output`
+  (`["image"]`, `["text","image"]`), matching upstream's `Model.type` /
+  `ImageModel.output`. The generated `models.schema.json` documents both.
+- **Image credentials use the normal chain** — explicit
+  `ImagesOptions::api_key`, then the stored credential / OAuth resolution, then
+  the provider's environment variable (`GEMINI_API_KEY` / `GOOGLE_API_KEY` for
+  Google). `ImagesOptions::api_key` still wins.
+- **Catalog: OpenAI and Google image entries** — `gpt-image-1`,
+  `gpt-image-1-mini`, `imagen-4.0-generate-001` and its ultra/fast siblings, so
+  `--list-models` and the image registry both see them.
+- *Breaking for downstream `ImageApi` matches:* the enum is exhaustive by
+  design, so a new variant is a compile error until an adapter handles it.
+  OpenRouter's two variants are unchanged.
+- *Breaking for downstream `ImagesOptions` literals:* the struct gained nine
+  fields, so a struct literal without `..Default::default()` no longer compiles.
+  It derives `Default`, and the fields are all `Option`, so adding the spread
+  is the whole migration.
 - **De-duplicated the builder against the core.** `AgentBuilder::build`'s
   explicit-agent-dir path re-implemented the whole pi environment loader
   (settings, `models.json`, credential templates, catalog, default seeding,

@@ -166,6 +166,14 @@ required-features = ["sdk", "sdk-testkit", "extensions"]
 # PIR-SDK-018 live-tail soak: a real persisted session with
 # `live_session_tail`, so it needs `session` for the measurement to be
 # meaningful (without it every session mode is the documented in-memory stub).
+# The zero-configuration image path: `ImageEndpoint` + `generate_image` need
+# only `sdk` (no agent directory, no models.json, no provider feature — the
+# adapters are in the kernel and reach the API over the shared transport).
+[[example]]
+name = "image_endpoint"
+path = "examples/image_endpoint.rs"
+required-features = ["sdk"]
+
 [[example]]
 name = "live_tail_soak"
 path = "examples/live_tail_soak.rs"

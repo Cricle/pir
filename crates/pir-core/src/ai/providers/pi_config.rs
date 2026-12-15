@@ -82,6 +82,16 @@ pub struct PiModelConfig {
     pub headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub compat: Option<OpenAiCompat>,
+    /// Entry kind (upstream `ProviderModelConfig.type`): omitted means a chat
+    /// model, `"image"` an image-generation model, `"classifier"` a structured
+    /// classifier. Carried so a `models.json` provider can declare image models,
+    /// which a chat-only reader would otherwise drop.
+    #[serde(rename = "type", default)]
+    pub model_type: Option<String>,
+    /// Output modalities of an image model (`["image"]`,
+    /// `["text","image"]`); ignored for chat entries.
+    #[serde(default)]
+    pub output: Option<Vec<String>>,
 }
 
 /// A provider entry from pi's `~/.pi/agent/models.json`

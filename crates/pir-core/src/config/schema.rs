@@ -1486,6 +1486,16 @@ fn model_entry_schema() -> Value {
             "name": string_min("Display name, also matched by --model patterns.", 1),
             "api": string_min("Overrides the provider api.", 1),
             "baseUrl": string_min("Overrides the provider baseUrl.", 1),
+            "type": {
+                "enum": ["chat", "image", "classifier"],
+                "default": "chat",
+                "description": "Entry kind: omitted means a chat model; \"image\" declares an image-generation model dispatched through the Images API, \"classifier\" a structured classifier.",
+            },
+            "output": {
+                "type": "array",
+                "items": { "enum": ["text", "image"] },
+                "description": "Output modalities of an image model ([\"image\"] or [\"text\", \"image\"]); ignored for chat entries.",
+            },
             "reasoning": {
                 "type": "boolean",
                 "default": false,
