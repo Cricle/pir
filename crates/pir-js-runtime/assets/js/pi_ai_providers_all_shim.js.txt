@@ -70,7 +70,7 @@ export function getBuiltinProviders() {
 const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
   "schemaVersion": 6,
   "generatedAt": "2026-10-25T00:00:00.000Z",
-  "structureHash": "c961d32a28eee529aa7d29fdefef8b2f21f74b7e092fe3c1ff3611968e9fbb5c",
+  "structureHash": "c8e969489abdec1dc69094c816e4d4bd9399981c38984302a3614b465ddb2977",
   "files": {
     "amazon-bedrock.json": "91e6ac138f1274720788af67cd7518b6dc05869f6f64b4e32d5fbdb3d14d11f0",
     "ant-ling.json": "a13ffcfc4da96be48049c5a521390747b4eec1966f3039d02cbaf8ec53aba47f",
@@ -84,7 +84,7 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
     "fireworks.json": "885a181a468ab3b4b532a60acf1aea2a3a8df72701e2d9d60214da2e114b5ace",
     "github-copilot.json": "f6292fb2810fd170fce30aeabe01a6984a11c328a4787020668d6e08d518f5d3",
     "google-vertex.json": "c4b174a6d41e2cd064c5e6aeb3dd99fd21ba62c0900672682effc89e18d62a71",
-    "google.json": "c6665bf3e1b46f1d667946c011ccf6d81fb9d780f7229253304a0ab8b55e5492",
+    "google.json": "4aa2f129a8330880def5f45d68e6749c6e03d714321ae53a74df0708a7b69c62",
     "groq.json": "967a985ec41d9dadc6618959a40bcf59f5328cd92118721edb8abeb8c0c6619e",
     "huggingface.json": "c204bec6d0b870190b750cee4b49b3d47b8f367c7183e144e31379f7f4a73719",
     "kimi-coding.json": "34c1aef8d06612c004469ae437bb3f9d5942b51334f6e19c50409c263c249707",
@@ -96,7 +96,7 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
     "moonshotai.json": "4116350aada4dc9c1ee07b2cc0be7c5ef54eb0c11be9ed96580d27a32b734c05",
     "nvidia.json": "76846a933e91c726bb54ebd0cf397d093357b1ab2a08db34ec8ace11bfcc111b",
     "openai-codex.json": "0b251b0d3d2d7f294f3550bd6bd7de6cf38f7e0980208da571a2b8390f682b00",
-    "openai.json": "6d09900810b393a78e097c361e58c4c77f4f12f9bd4d35752dc061f96d5715b1",
+    "openai.json": "bd0b3d5155d6163f21d83eb803b671454c5615ebcde87258155b74f0db2494b4",
     "opencode-go.json": "9a368a88c1bd704ebf1cbe09ae8f4f2b5385a39d8416ac2f88bd0e08ae0da1bd",
     "opencode.json": "0bfa2ec3628648302684999dd6ab97b9c5a1967df1d8808e2e54b57992b85315",
     "openrouter.json": "708cc27f2bc1447b2eeb8e25254349ba8c89234d39ae3514bc1c1209bb3cd10c",
@@ -120,7 +120,7 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
 
 // FNV-1a 64 content fingerprint of every embedded catalog resource
 // (`builtin_catalog_version()`, same value as `getBuiltinModelDataVersion`).
-const PIR_BUILTIN_MODEL_DATA_VERSION = "5365a1c2c537a13b";
+const PIR_BUILTIN_MODEL_DATA_VERSION = "6c68395f7667f388";
 
 /** Upstream `getBuiltinModelDataGeneratedAt`: `generatedAt` in Unix ms. */
 export function getBuiltinModelDataGeneratedAt() {

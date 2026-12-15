@@ -87,6 +87,25 @@
                     "minLength": 1,
                     "description": "Overrides the provider baseUrl."
                   },
+                  "type": {
+                    "enum": [
+                      "chat",
+                      "image",
+                      "classifier"
+                    ],
+                    "default": "chat",
+                    "description": "Entry kind: omitted means a chat model; \"image\" declares an image-generation model dispatched through the Images API, \"classifier\" a structured classifier."
+                  },
+                  "output": {
+                    "type": "array",
+                    "items": {
+                      "enum": [
+                        "text",
+                        "image"
+                      ]
+                    },
+                    "description": "Output modalities of an image model ([\"image\"] or [\"text\", \"image\"]); ignored for chat entries."
+                  },
                   "reasoning": {
                     "type": "boolean",
                     "default": false,

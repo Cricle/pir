@@ -287,6 +287,9 @@ pub mod builder;
 pub mod error;
 pub(crate) mod event;
 pub mod event_bus;
+/// Image generation without any configuration file: an
+/// [`ImageEndpoint`](image::ImageEndpoint) plus a prompt.
+pub mod image;
 pub mod outcome;
 pub mod packages;
 pub mod parity;
@@ -332,6 +335,19 @@ pub use packages::DefaultPackageManager;
 // shape `examples/common/mod.rs` used to teach). One constructor, shared with
 // the catalog and `pir-minimal`.
 pub use crate::ai::providers::construction::{model, ModelSpec};
+// Image generation. The dispatcher and its wire types are re-exported here so an
+// embedder needs only `pir::sdk::*`: `ImageEndpoint` + `generate_image` is the
+// zero-configuration path, `generate_images_with` + `ImageModel` the catalog /
+// `models.json` one.
+pub use crate::ai::images::{
+    generate_images, generate_images_with, price_usage, OPENAI_POLL_INTERVAL_MS,
+    OPENAI_POLL_TIMEOUT_MS,
+};
+pub use image::{generate_image, generate_image_with, GeneratedImage, ImageEndpoint};
+pub use pir_ai_types::{
+    ImageApi, ImageModel, ImagesContent, ImagesContext, ImagesOptions, ImagesRequestOptions,
+    ImagesStopReason,
+};
 // Upstream `index.ts` parity surface (see `parity`). The core items are gated
 // by the `sdk` feature alone; each optional item below keeps the cargo feature
 // of the implementation it wraps.

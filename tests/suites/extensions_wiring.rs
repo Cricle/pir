@@ -892,7 +892,7 @@ mod shim_deflate {
         ),
         (
             "pi_ai_providers_all_shim.js.txt",
-            "bc1efbb28f22d173cb4ff7dc198ae4dbb37080c06e62ebd3a1114665979458fe",
+            "91f8e7b8a8400ffe01077da0e31297dd62ed4c202374ddcf321f6f302519eb3b",
         ),
         (
             "pi_ai_shim.js.txt",

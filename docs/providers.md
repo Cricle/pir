@@ -306,12 +306,70 @@ An image model's `api` decides which provider surface generates it:
 |---|---|---|
 | `openrouter-chat-images` | `POST {baseUrl}/chat/completions` | Chat completions; the image comes back in the assistant message |
 | `openrouter-images` | `POST {baseUrl}/images` | OpenRouter's image endpoint: `model`, `prompt` (text parts joined by a blank line), `response_format: b64_json`, plus `input_references` for image inputs |
+| `openai-images` | `POST {baseUrl}/images/generations`, and multipart `POST {baseUrl}/images/edits` for image inputs | OpenAI Images API: `model`, `prompt`, `size`, `n`, `quality`, `background`, `output_format` |
+| `google-imagen` | `POST {baseUrl}/models/{model}:predict`, long-running: `:predictLongRunning` + `:fetchPredictOperation` | Imagen: `instances[{prompt, negativePrompt}]` + `parameters{sampleCount, aspectRatio, seed}` |
 
 Every built-in OpenRouter image entry carries `openrouter-chat-images`: the
 catalog does not retain models.dev `endpoints` metadata, so the per-model
 `/api/v1/images` selection upstream derives from it cannot be reproduced
 offline. `openrouter-images` is fully implemented for entries that declare it
 (a `models.json` override can), and both surfaces are exercised by the unit suites.
+
+#### `openai-images`
+
+Covers OpenAI's own API and every OpenAI-shaped gateway (Azure-style proxies,
+third-party resellers): they differ only in base URL, model id, and whether the
+gateway insists on asynchronous task submission. The adapter adapts to that at
+runtime rather than needing a separate `api` variant:
+
+1. Submit synchronously. A rejection whose message says the model needs async
+   submission (`asynchronous` / `async submission` / `requires async` / `异步`)
+   is *safe to retry*: such a rejection means the request was never accepted,
+   so the resubmission cannot double-bill.
+2. Resubmit with `async: true` and `response_format: "url"`.
+3. Poll `GET {baseUrl}/images/generations/{task_id}` until the task reaches
+   `completed` / `succeeded` (or fails), bounded by
+   `ImagesRequestOptions::timeout_ms` (default 180 s) at a 3 s interval.
+
+Any other error is surfaced verbatim — the original body is passed through so
+an unrecognized wording is diagnosable rather than silently rewritten.
+
+Sizes: a native `size` string (`"1536x1024"`) is sent verbatim and wins over
+`width`×`height`; without either, the provider default applies. Image inputs
+route to `/images/edits` as RFC 7578 multipart (`image`, optional `mask`,
+`prompt`, `size`, `n`, ...).
+
+#### `google-imagen`
+
+`width`/`height` are mapped onto Imagen's supported aspect ratios
+(`1:1`, `4:3`, `3:4`, `16:9`, `9:16`). The API key travels in the
+`x-goog-api-key` header, not a query parameter — a URL lands in logs and proxy
+history far more often than a header. Model ids that name a long-running
+surface (`veo`, `long-running`, `video`) or requests carrying the
+`x-pir-long-running` header take the `:predictLongRunning` +
+`:fetchPredictOperation` path; everything else is a single `:predict`.
+A safety-filtered prediction surfaces `raiFilteredReason` as the error instead
+of a bare "no image".
+
+#### Configuration: three states
+
+The image path works in all three, and each overrides the one before it:
+
+1. **No configuration at all** — `sdk::ImageEndpoint` carries everything a
+   request needs (base URL, API protocol, model id, optional key and knobs).
+   `sdk::generate_image(&endpoint, prompt)` reads no agent directory, no
+   `models.json`, no `auth.json`.
+2. **`models.json`** — a provider entry can declare image models with
+   `"type": "image"` and `"output": ["image"]`; the loader registers them for
+   `Images` dispatch.
+3. **Built-in catalog** — the OpenAI (`gpt-image-1`, `gpt-image-1-mini`) and
+   Google (`imagen-4.0-generate-001` and friends) entries ship with the
+   embedded catalog.
+
+An explicit `ImagesOptions::api_key` wins; otherwise the normal credential
+chain applies (stored credential, OAuth, then the provider's environment
+variable — `OPENAI_API_KEY` for OpenAI, `GEMINI_API_KEY` / `GOOGLE_API_KEY`
+for Google).
 
 ## See also
 

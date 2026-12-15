@@ -16,6 +16,9 @@
 
 use std::collections::BTreeMap;
 
+pub mod google_imagen;
+pub mod openai_images;
+
 use serde_json::Value as JsonValue;
 
 use crate::ai::transport::{ProviderRequestClient, ProviderRequestConfig};
@@ -24,6 +27,13 @@ use pir_ai_types::{
     AssistantImages, ImageApi, ImageModel, ImagesContent, ImagesContext, ImagesOptions,
     ImagesRequestOptions, ImagesStopReason, OutputModality, ProviderEnv, Usage,
 };
+
+/// Default ceiling for one asynchronous image task, in milliseconds. Premium
+/// models take 20-60s; the ceiling is generous but bounded so one stuck task
+/// cannot stall a pipeline run.
+pub const OPENAI_POLL_TIMEOUT_MS: u64 = 180_000;
+/// Default gap between two polls of an asynchronous image task.
+pub const OPENAI_POLL_INTERVAL_MS: u64 = 3_000;
 
 /// Dispatch one image generation on the model's typed `api` (upstream
 /// `resolveImagesApiProvider` + the images-api registry). With a single known
@@ -57,6 +67,12 @@ pub async fn generate_images_with(
         ImageApi::OpenRouterImages => {
             generate_openrouter_images_endpoint(model, context, options, signal).await
         }
+        ImageApi::OpenAiImages => {
+            openai_images::generate_openai_images(model, context, options, signal).await
+        }
+        ImageApi::GoogleImagen => {
+            google_imagen::generate_google_imagen(model, context, options, signal).await
+        }
     }
 }
 
@@ -68,6 +84,7 @@ fn provider_env_keys(provider: &str) -> &'static [&'static str] {
         "openrouter" => &["OPENROUTER_API_KEY"],
         "typesafe" => &["TYPESAFE_API_KEY"],
         "openai" => &["OPENAI_API_KEY"],
+        "google" | "google-vertex" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "opencode" | "opencode-go" => &["OPENCODE_API_KEY"],
         "vercel-ai-gateway" => &["AI_GATEWAY_API_KEY"],
         "cloudflare-workers-ai" | "cloudflare-ai-gateway" => &["CLOUDFLARE_API_KEY"],
@@ -663,6 +680,103 @@ pub fn price_usage(usage: &mut Usage, input_rate: f64, output_rate: f64) {
 
 fn options_aborted(signal: Option<&pir_ai_types::AbortSignal>) -> bool {
     signal.is_some_and(|signal| signal.is_aborted())
+}
+
+/// Resolve the API key for an image request through pir's full credential
+/// chain, so an image model authenticates exactly like a chat model does:
+///
+/// 1. an explicit `options.api_key` (the caller's own override);
+/// 2. the stored credential for the model's provider in `auth.json` (API key or
+///    OAuth token), resolved through the provider's own auth specification;
+/// 3. the provider-scoped `options.env` map;
+/// 4. the process environment (`GEMINI_API_KEY`, `OPENAI_API_KEY`, ...).
+///
+/// Step 2 is why this is async and lives here rather than in each adapter: the
+/// OpenRouter path predates it and only consulted env vars, which made a
+/// `pir auth login openai` credential invisible to image models.
+pub(crate) async fn resolve_image_api_key(
+    model: &ImageModel,
+    options: &ImagesRequestOptions,
+) -> Option<String> {
+    if let Some(key) = options.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
+        return Some(key.to_owned());
+    }
+    // Stored credentials / OAuth: build a throwaway provider that advertises the
+    // provider's env-key names, then reuse the standard auth resolution.
+    let auth = crate::ai::auth::ApiKeyAuth::new(
+        model.provider.clone(),
+        provider_env_keys(&model.provider)
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+    );
+    let provider = StoredAuthKeyProvider {
+        id: model.provider.clone(),
+        auth,
+    };
+    // `read` belongs to the `CredentialStore` trait, so bring it into scope.
+    use crate::ai::auth::CredentialStore as _;
+    let storage = crate::ai::auth::FileAuthStorage::default_storage();
+    let credential = storage.read(&model.provider).ok().flatten();
+    let ctx = <crate::ai::auth::EnvAuthContext as Default>::default();
+    if let Ok(Some(resolved)) = crate::ai::auth::resolve_provider_auth(
+        &provider,
+        credential.as_ref(),
+        &ctx,
+    )
+    .await
+    {
+        if let Some(key) = resolved.auth.api_key.filter(|key| !key.trim().is_empty()) {
+            return Some(key);
+        }
+    }
+    // Provider-scoped env overrides, then the process environment.
+    resolve_api_key_with_env(&model.provider, None, options.env.as_ref())
+}
+
+/// A minimal [`Provider`] whose only job is to carry the provider's env-key
+/// names into [`crate::ai::auth::resolve_provider_auth`]. The registry types are
+/// chat-shaped, so the image path needs this shim to reuse the same credential
+/// resolution instead of duplicating it.
+struct StoredAuthKeyProvider {
+    id: String,
+    auth: crate::ai::auth::ApiKeyAuth,
+}
+
+impl crate::ai::provider::Provider for StoredAuthKeyProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn name(&self) -> &str {
+        &self.id
+    }
+    fn get_models(&self) -> Vec<pir_ai_types::Model> {
+        Vec::new()
+    }
+    fn stream(
+        &self,
+        _model: &pir_ai_types::Model,
+        _context: pir_ai_types::Context,
+        _options: pir_ai_types::StreamOptions,
+    ) -> pir_ai_types::event_stream::AssistantMessageEventStream {
+        // Never reached: image requests only consume `api_key_auth`, so this
+        // provider exists purely to carry env-key names into auth resolution.
+        pir_ai_types::event_stream::AssistantMessageEventStream::new()
+    }
+    fn api_key_auth(&self) -> Vec<crate::ai::auth::ApiKeyAuth> {
+        // `ApiKeyAuth` is not `Clone`; rebuild the one entry we need.
+        vec![crate::ai::auth::ApiKeyAuth::new(
+            self.auth.name.clone(),
+            self.auth.env_vars.clone(),
+        )]
+    }
+    fn filter_models(
+        &self,
+        models: Vec<pir_ai_types::Model>,
+        _cred: Option<&crate::ai::auth::StoredCredential>,
+    ) -> Vec<pir_ai_types::Model> {
+        models
+    }
 }
 
 /// Fill `result` as a failure (upstream's catch block) and return it.

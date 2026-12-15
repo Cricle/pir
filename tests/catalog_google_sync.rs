@@ -32,7 +32,13 @@ struct CatalogModel {
     #[serde(default)]
     reasoning: bool,
     cost: CatalogCost,
+    /// Chat models carry a context window; `type: "image"` entries (Imagen)
+    /// have none, so the mirror keeps it optional like the real catalog
+    /// (`CatalogModel::context_window` is `Option<u64>`). The per-model
+    /// assertions below still pin the value for every chat entry they name.
+    #[serde(default)]
     context_window: u64,
+    #[serde(default)]
     max_tokens: u64,
 }
 
