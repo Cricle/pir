@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.3.5-rc.4 (2026-12-17)
+
+Image UX: generation got a one-line path and a CLI command; pasted images
+became `[image #N]` chips instead of temp-file paths, and the user's own
+images finally render in the transcript. Also fixes five defects the new
+tests exposed: an OpenRouter endpoint resolving the wrong credential, an
+abort flattened into a non-retryable failure, `AssistantImages` missing
+from the SDK surface, a duplicated render of an attached message, and a
+CLI module gated on the wrong feature.
+
 ### Images: one-line generation, chips instead of paths
 
 The image surface was the least ergonomic part of the product: generating one
