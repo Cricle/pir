@@ -2953,13 +2953,27 @@ pub struct ModePlugin {
     /// The plan bus subscriptions (`plan_decision`, `plan_progress`,
     /// `plan_toggle`). Kept so a rebind replaces the old callbacks instead of
     /// accumulating one set per bind; dropped with the plugin.
+    ///
+    /// Gated on `plan`: the constants live in `builtin::plan`, which does not
+    /// exist in a `subagent`-only build (`mode` is compiled there, `plan` is
+    /// not), and the subscribers have nothing to listen to without that
+    /// plugin anyway.
+    #[cfg(feature = "plan")]
     plan_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    #[cfg(feature = "plan")]
     plan_progress_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    #[cfg(feature = "plan")]
     plan_toggle_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
     /// The todo builtin's `todos_progress` subscription. The band's `todos x/y`
     /// segment reads this instead of reaching into the todo plugin.
+    ///
+    /// Gated on `todo` for the same reason as the plan buses: `builtin::todo`
+    /// only exists when that builtin is compiled in, and `mode` is built with
+    /// just `subagent`.
+    #[cfg(feature = "todo")]
     todo_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
     /// The plan plugin's `plan_cancel` subscription (`/plan clear --force`).
+    #[cfg(feature = "plan")]
     plan_cancel_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
 }
 
@@ -2968,10 +2982,15 @@ impl ModePlugin {
         Self {
             info: super::builtin_plugin_info(PLUGIN_NAME),
             state: Arc::new(ModeState::new()),
+            #[cfg(feature = "plan")]
             plan_bus: std::sync::Mutex::new(None),
+            #[cfg(feature = "plan")]
             plan_progress_bus: std::sync::Mutex::new(None),
+            #[cfg(feature = "plan")]
             plan_toggle_bus: std::sync::Mutex::new(None),
+            #[cfg(feature = "todo")]
             todo_bus: std::sync::Mutex::new(None),
+            #[cfg(feature = "plan")]
             plan_cancel_bus: std::sync::Mutex::new(None),
         }
     }
@@ -2985,6 +3004,7 @@ impl ModePlugin {
     ///
     /// Re-subscribing on every bind is deliberate: the event bus is
     /// per-session and the old subscription points at a dead context.
+    #[cfg(feature = "plan")]
     fn subscribe_plan_bus(&self, ctx: &PluginContext) {
         let Some(events) = ctx.events_arc() else {
             return;
@@ -3120,6 +3140,7 @@ impl ModePlugin {
     ///
     /// Re-subscribing on every bind is deliberate (same reason as
     /// [`Self::subscribe_plan_bus`]: the bus is per-session).
+    #[cfg(feature = "todo")]
     fn subscribe_todo_bus(&self, ctx: &PluginContext) {
         let Some(events) = ctx.events_arc() else {
             return;
@@ -3904,7 +3925,9 @@ impl AgentPlugin for ModePlugin {
             self.state.restore_from_context(ctx);
         }
         self.state.set_session_identity(ctx);
+        #[cfg(feature = "plan")]
         self.subscribe_plan_bus(ctx);
+        #[cfg(feature = "todo")]
         self.subscribe_todo_bus(ctx);
         self.state.refresh_status();
         self.state.refresh_approval_status();
