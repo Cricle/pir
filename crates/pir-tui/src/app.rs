@@ -2704,23 +2704,47 @@ pub fn render_pending_messages(
     steering: &[String],
     follow_up: &[String],
     dequeue_hint: &str,
+    width: usize,
 ) -> Vec<String> {
     if steering.is_empty() && follow_up.is_empty() {
         return Vec::new();
     }
     let dim = |text: &str| with_theme(|theme| theme.fg(ThemeColor::Dim, text));
+    // One display row per message: the dock reserves exactly
+    // `1 + steering + follow_up + 1` rows for this block, so an embedded
+    // newline (a queued multi-line prompt) would consume physical rows the
+    // budget never counted. Whitespace is folded to single spaces; the clip
+    // is the real dock width (a `max(10)` floor on a narrower terminal would
+    // emit a row wider than the screen).
+    let one_line = |text: &str| -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut pending_space = false;
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                pending_space = !out.is_empty();
+            } else {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(ch);
+            }
+        }
+        out
+    };
+    let clip = width.max(1);
     let mut lines = vec![String::new()];
     for message in steering {
         lines.push(truncate_to_width(
-            &dim(&format!("Steering: {message}")),
-            80,
+            &dim(&format!("Steering: {}", one_line(message))),
+            clip,
             "…",
         ));
     }
     for message in follow_up {
         lines.push(truncate_to_width(
-            &dim(&format!("Follow-up: {message}")),
-            80,
+            &dim(&format!("Follow-up: {}", one_line(message))),
+            clip,
             "…",
         ));
     }
@@ -2729,7 +2753,7 @@ pub fn render_pending_messages(
     } else {
         format!("↳ {dequeue_hint} to edit all queued messages")
     };
-    lines.push(truncate_to_width(&dim(&hint), 80, "…"));
+    lines.push(truncate_to_width(&dim(&hint), clip, "…"));
     lines
 }
 

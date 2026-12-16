@@ -544,3 +544,111 @@ async fn foreman_is_refused_when_the_users_selection_leaves_no_subagent() {
     let reason = outcome.error.unwrap_or_default();
     assert!(reason.contains("subagent"), "{reason}");
 }
+
+// ---------------------------------------------------------------------------
+// A mode-required tool that is NOT default-active
+// ---------------------------------------------------------------------------
+
+/// A plugin shaped like the plan mode's `plan_step`: the tool only means
+/// something under the plugin's contract, so it is not `default_active`, yet a
+/// mode must be able to require it.
+struct GatedStepPlugin;
+
+impl AgentPlugin for GatedStepPlugin {
+    fn info(&self) -> &pir::plugins::PluginInfo {
+        static INFO: std::sync::OnceLock<pir::plugins::PluginInfo> = std::sync::OnceLock::new();
+        INFO.get_or_init(|| pir::plugins::PluginInfo::inline("gated-step-test"))
+    }
+
+    fn register(&self, ctx: &mut pir::plugins::RegistrationContext<'_>) -> anyhow::Result<()> {
+        ctx.register_tool(Arc::new(FakeTool {
+            name: "gated_step",
+            exposure: ToolExposure::Direct,
+            default_active: false,
+        }));
+        Ok(())
+    }
+
+    fn required_active_tools(&self) -> Option<Vec<String>> {
+        Some(vec!["gated_step".to_owned()])
+    }
+}
+
+fn gated_fixture(label: &str, selection: Option<ToolSelection>) -> Fixture {
+    let dir = TempDir::new(label);
+    let provider = Arc::new(CaptureProvider::default());
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(provider.clone());
+    let session = AgentSession::new_with_plugins(
+        AgentSessionConfig {
+            performance: pir::config::settings::PerformanceSettings {
+                profile: Some(PerformanceProfile::Balanced),
+                ..Default::default()
+            },
+            provider_registry: Arc::new(registry),
+            model: fake_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: ToolRegistry::new(),
+            session: None,
+            compaction: None,
+            max_turns: 2,
+            system_prompt: Some("base system prompt".into()),
+            cwd: Some(dir.0.clone()),
+            event_stream: None,
+            extensions: None,
+            tool_selection: selection,
+            phone_child: None,
+        },
+        vec![
+            Arc::new(LaneToolsPlugin) as Arc<dyn AgentPlugin>,
+            Arc::new(GatedStepPlugin) as Arc<dyn AgentPlugin>,
+            new_mode_plugin(),
+            instantiate_builtin("foreman").expect("foreman builtin is compiled in"),
+        ],
+    );
+    Fixture {
+        session,
+        provider,
+        _dir: dir,
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_required_tool_is_active_even_with_no_override() {
+    // The bug: `resolve_active_override` returned `None` on a default session,
+    // and the required-tool union lived AFTER its `?`. A default-inactive tool
+    // a mode demands (`plan_step` under an approved plan) therefore never
+    // entered the active set, and the model's call failed with
+    // "Tool plan_step not found" in a real ConPTY run.
+    let fixture = gated_fixture("required-no-override", None);
+    let host = fixture.session.plugin_host().expect("plugin host");
+    let (registry, active) = fixture.session.active_tool_snapshot(Some(host));
+    assert!(
+        registry.get("gated_step").is_some(),
+        "the fixture must register the required tool"
+    );
+    assert!(
+        active.iter().any(|name| name == "gated_step"),
+        "a required default-inactive tool must be active: {active:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_explicit_selection_still_beats_a_required_tool() {
+    // `--tools` is the user's word; the requirement is a fallback for the
+    // default-tools case only (the foreman switch refuses rather than
+    // overriding an explicit selection).
+    let selection = ToolSelection {
+        enabled: vec!["read".to_owned()],
+        ..ToolSelection::default()
+    };
+    let fixture = gated_fixture("required-explicit", Some(selection));
+    let host = fixture.session.plugin_host().expect("plugin host");
+    let (_, active) = fixture.session.active_tool_snapshot(Some(host));
+    assert_eq!(
+        active,
+        vec!["read".to_owned()],
+        "an explicit selection must not be widened by a mode's requirement"
+    );
+}

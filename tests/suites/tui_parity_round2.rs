@@ -625,7 +625,7 @@ fn dequeue_status_text_matches_upstream() {
 
 #[test]
 fn pending_messages_use_the_live_dequeue_hint_and_replace_on_queue_update() {
-    let lines = render_pending_messages(&["steer".to_string()], &[], "alt+q");
+    let lines = render_pending_messages(&["steer".to_string()], &[], "alt+q", 120);
     assert!(
         lines.iter().any(|line| line.contains("alt+q")),
         "the hint must name the live chord: {lines:?}"
@@ -634,7 +634,7 @@ fn pending_messages_use_the_live_dequeue_hint_and_replace_on_queue_update() {
         !lines.iter().any(|line| line.contains("alt+up")),
         "the hint must not hardcode the non-Windows chord: {lines:?}"
     );
-    assert!(render_pending_messages(&[], &[], "alt+q").is_empty());
+    assert!(render_pending_messages(&[], &[], "alt+q", 120).is_empty());
 
     let steering = std::sync::Mutex::new(vec!["old".to_string()]);
     let follow_up = std::sync::Mutex::new(vec!["old follow".to_string()]);
@@ -720,6 +720,327 @@ fn external_editor_failures_report_the_exit_reason() {
         assert_eq!(
             pir::tui::terminal::external_editor_exit_message(&status),
             "External editor exited with SIGTERM; prompt unchanged"
+        );
+    }
+}
+
+#[test]
+fn pending_messages_follow_the_terminal_width_instead_of_a_hard_cap() {
+    // The old renderer truncated every queued line to 80 columns regardless
+    // of the terminal: a 100-character message was cut on a 120-column screen
+    // while the transcript above it wrapped fine.
+    let long = "x".repeat(100);
+    let lines = render_pending_messages(&[long.clone()], &[], "alt+q", 120);
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains(&long),
+        "a 100-char message must survive on a 120-col terminal: {joined:?}"
+    );
+
+    // A narrow terminal still clips (with the ellipsis marker), so the dock's
+    // row budget holds.
+    let lines = render_pending_messages(&[long.clone()], &[], "alt+q", 40);
+    let joined = lines.join("\n");
+    assert!(
+        !joined.contains(&long),
+        "a 40-col terminal must clip: {joined:?}"
+    );
+    assert!(joined.contains('…'), "{joined:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The tool-output pager (alt+o)
+// ---------------------------------------------------------------------------
+
+use pir::tui::tool_output::{
+    latest_tool_output, ToolOutputOutcome, ToolOutputOverlay, ToolOutputSource,
+};
+
+fn pager(width: usize) -> ToolOutputOverlay {
+    let mut body = String::new();
+    for index in 1..=300 {
+        body.push_str(&format!("row-{index:03}\n"));
+    }
+    ToolOutputOverlay::new(
+        ToolOutputSource {
+            tool_name: "bash".to_owned(),
+            exit: Some(0),
+            output: body,
+            is_error: false,
+            call_line: "$ make check".to_owned(),
+        },
+        width,
+    )
+}
+
+#[test]
+fn the_pager_titles_the_tool_and_its_exit_status() {
+    let pager = pager(100);
+    let lines = pager.render(100, Some(20));
+    let joined = lines.join("\n");
+    assert!(joined.contains("Tool output · bash · exit 0"), "{joined}");
+    assert!(joined.contains("Esc closes"), "{joined}");
+    assert!(joined.contains("$ make check"), "{joined}");
+}
+
+#[test]
+fn the_pager_starts_at_the_head_and_pages_with_the_viewport() {
+    let pager = pager(100);
+    let first = pager.render(100, Some(10));
+    let joined = first.join("\n");
+    assert!(
+        joined.contains("row-001"),
+        "the head is the first page: {joined}"
+    );
+    assert!(!joined.contains("row-100"), "{joined}");
+    assert!(first.len() <= 10, "{}", first.len());
+
+    // Page down twice: `row-100`-ish territory.
+    pager.handle_key("\u{1b}[6~");
+    pager.handle_key("\u{1b}[6~");
+    let joined = pager.render(100, Some(10)).join("\n");
+    assert!(!joined.contains("row-001"), "{joined}");
+
+    // G jumps to the end, g returns to the head.
+    pager.handle_key("\u{1b}[F");
+    let joined = pager.render(100, Some(10)).join("\n");
+    assert!(joined.contains("row-300"), "{joined}");
+    pager.handle_key("g");
+    let joined = pager.render(100, Some(10)).join("\n");
+    assert!(joined.contains("row-001"), "{joined}");
+}
+
+#[test]
+fn a_finished_call_without_an_exit_code_reads_done_not_running() {
+    // An agent-side bash result records no `exitCode` (the bash tool only
+    // writes `details` when its output was truncated), so the old
+    // `None => running` mapping titled a settled block "running". Only a
+    // genuinely stopped/failed call may say anything else.
+    let finished = pir::tui::app::ChatEntry::ToolExecution {
+        call_id: Some("c1".to_owned()),
+        tool_name: "bash".to_owned(),
+        args: std::sync::Arc::new(serde_json::json!({ "command": "true" })),
+        output: "ok".into(),
+        is_error: false,
+        duration_ms: Some(4),
+        pending: false,
+        details: None,
+        started_at: None,
+        preview: None,
+        images: std::sync::Arc::new(Vec::new()),
+    };
+    let source = latest_tool_output(&[finished]).expect("a finished call");
+    let overlay = ToolOutputOverlay::new(source, 80);
+    let joined = overlay.render(80, Some(10)).join("\n");
+    assert!(joined.contains("Tool output · bash · done"), "{joined}");
+    assert!(!joined.contains("running"), "{joined}");
+
+    // A user `!` bash block keeps the code in `args`.
+    let failed = pir::tui::app::ChatEntry::ToolExecution {
+        call_id: None,
+        tool_name: "bash".to_owned(),
+        args: std::sync::Arc::new(serde_json::json!({
+            "command": "false", "userBash": true, "exitCode": 1
+        })),
+        output: "boom".into(),
+        is_error: false,
+        duration_ms: Some(4),
+        pending: false,
+        details: None,
+        started_at: None,
+        preview: None,
+        images: std::sync::Arc::new(Vec::new()),
+    };
+    let source = latest_tool_output(&[failed]).expect("a finished call");
+    let joined = ToolOutputOverlay::new(source, 80)
+        .render(80, Some(10))
+        .join("\n");
+    assert!(joined.contains("Tool output · bash · exit 1"), "{joined}");
+}
+
+#[test]
+fn the_pager_hint_keeps_its_keys_when_the_call_line_is_long() {
+    // The footer is keys first, call line last: a narrow terminal clips the
+    // invocation summary, not `Esc closes`. Before the reorder a long `$ …`
+    // command pushed the keys past the right edge and the row read `g/…`.
+    let long_command = format!("$ {}", "x".repeat(200));
+    let body = (1..=40)
+        .map(|i| format!("body-{i:02}\n"))
+        .collect::<String>();
+    let overlay = ToolOutputOverlay::new(
+        ToolOutputSource {
+            tool_name: "bash".to_owned(),
+            exit: Some(0),
+            output: body,
+            is_error: false,
+            call_line: long_command,
+        },
+        60,
+    );
+    let joined = overlay.render(60, Some(10)).join("\n");
+    assert!(joined.contains("Esc closes"), "{joined}");
+    assert!(joined.contains("↑/↓ scroll"), "{joined}");
+    // At 60 columns the call line is gone entirely — the keys won.
+    assert!(!joined.contains("xxxxxxxxxx"), "{joined}");
+    // Wide enough for the range: it sits right after the keys, still ahead of
+    // the call line.
+    let joined = overlay.render(100, Some(10)).join("\n");
+    assert!(joined.contains("[1-6/40]"), "{joined}");
+}
+
+#[test]
+fn the_pager_esc_closes_and_j_k_scroll_one_row() {
+    let pager = pager(100);
+    pager.render(100, Some(10));
+    assert!(matches!(pager.handle_key("j"), ToolOutputOutcome::None));
+    let joined = pager.render(100, Some(10)).join("\n");
+    assert!(
+        !joined.contains("row-001"),
+        "one row down leaves row-001 above the fold: {joined}"
+    );
+    pager.handle_key("k");
+    assert!(pager.render(100, Some(10)).join("\n").contains("row-001"));
+    assert!(matches!(
+        pager.handle_key("\u{1b}"),
+        ToolOutputOutcome::Close
+    ));
+}
+
+#[test]
+fn the_pager_refuses_to_page_a_running_call() {
+    // A pending block's output is a partial snapshot; the pager must pick an
+    // older finished call instead (or nothing at all).
+    let pending = pir::tui::app::ChatEntry::ToolExecution {
+        call_id: Some("c2".to_owned()),
+        tool_name: "bash".to_owned(),
+        args: std::sync::Arc::new(serde_json::json!({ "command": "sleep 60" })),
+        output: "partial".into(),
+        is_error: false,
+        duration_ms: None,
+        pending: true,
+        details: None,
+        started_at: None,
+        preview: None,
+        images: std::sync::Arc::new(Vec::new()),
+    };
+    let finished = pir::tui::app::ChatEntry::ToolExecution {
+        call_id: Some("c1".to_owned()),
+        tool_name: "read".to_owned(),
+        args: std::sync::Arc::new(serde_json::json!({ "path": "notes.md" })),
+        output: "file body".into(),
+        is_error: false,
+        duration_ms: Some(12),
+        pending: false,
+        details: None,
+        started_at: None,
+        preview: None,
+        images: std::sync::Arc::new(Vec::new()),
+    };
+    let source = latest_tool_output(&[finished, pending]).expect("an older finished call");
+    assert_eq!(source.tool_name, "read");
+    assert!(
+        source.call_line.contains("notes.md"),
+        "{}",
+        source.call_line
+    );
+}
+
+#[test]
+fn a_transcript_without_tool_output_has_no_pager_source() {
+    let notice = pir::tui::app::ChatEntry::Notice {
+        kind: pir::tui::app::NoticeKind::Status,
+        text: "hello".to_owned(),
+    };
+    assert!(latest_tool_output(&[notice]).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// The editor's height budget scales with the terminal
+// ---------------------------------------------------------------------------
+
+/// The editor used to reserve a fixed three content rows, so a 40-row terminal
+/// composed in a window the size of a phone's. `editor_rows_for` takes 15% of
+/// the terminal, clamped to 3..=8: tall screens get a usable window, short
+/// ones keep a floor, and the ceiling keeps a maximised 4K terminal from
+/// eating the transcript.
+#[test]
+fn the_editor_height_follows_the_terminal_height() {
+    use pir::tui::terminal::editor_rows_for;
+    assert_eq!(editor_rows_for(24), 3, "a short terminal keeps the floor");
+    assert_eq!(editor_rows_for(40), 6, "15% of 40");
+    assert_eq!(editor_rows_for(60), 8, "the ceiling");
+    assert_eq!(editor_rows_for(100), 8, "a maximised terminal is clamped");
+    assert_eq!(
+        editor_rows_for(0),
+        3,
+        "a zero-row report cannot go below the floor"
+    );
+    // Monotone: a taller terminal never gets a shorter editor.
+    let mut previous = 0;
+    for rows in 0..=120 {
+        let current = editor_rows_for(rows);
+        assert!(current >= previous, "rows {rows}: {current} < {previous}");
+        assert!((3..=8).contains(&current), "rows {rows}: {current}");
+        previous = current;
+    }
+}
+
+/// The dialog's row budget must subtract EVERY dock row that paints besides
+/// it, not just the footer. The old arithmetic (`rows - editor - footer - 1`)
+/// ignored the session band, queued messages, below-editor widgets and the
+/// autocomplete popup, so a windowed select overran the frame by exactly
+/// those rows and the frame clamp cut the dialog's own top border and title.
+#[test]
+fn the_dialog_budget_reserves_every_other_dock_row() {
+    use pir::tui::terminal::dialog_row_budget;
+    // 24-row terminal, 3-row editor block (3 content + 2 borders = 5), a
+    // 1-row band, a 1-row footer and one breathing row: 24 - 5 - (2 + 1) = 16.
+    assert_eq!(dialog_row_budget(24, 2), 16);
+    // The same terminal with a queue of two messages (1 + 2 + 1 = 4 rows)
+    // gives the dialog four rows less, which is what keeps its top border on
+    // screen.
+    assert_eq!(dialog_row_budget(24, 6), 12);
+    // A dialog that would not fit at all must NOT return 0: the overlay reads
+    // 0 as "budget unknown" and would paint its entire option list on a short
+    // terminal. One row is the floor.
+    assert_eq!(dialog_row_budget(10, 40), 1);
+    assert_eq!(dialog_row_budget(0, 0), 1);
+    // A 40-row terminal: 6 content + 2 borders, so 32 rows before other rows.
+    assert_eq!(dialog_row_budget(40, 0), 31);
+}
+
+/// A queued message renders ONE row, whatever it contains: the dock reserves
+/// `1 + steering + follow_up + 1` rows for this block, so an embedded newline
+/// (a multi-line prompt queued mid-run) would consume physical rows the budget
+/// never counted and push the frame's top — including a dialog's border — off
+/// screen.
+#[test]
+fn a_queued_multi_line_message_still_renders_one_row() {
+    let multi = "first line\nsecond line\n\nthird line";
+    let lines = render_pending_messages(&[multi.to_owned()], &[], "alt+q", 120);
+    // Blank + one message row + hint.
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let row = &lines[1];
+    assert!(
+        !row.contains('\n'),
+        "the row carries a raw newline: {row:?}"
+    );
+    assert!(!row.contains('\r'), "{row:?}");
+    assert!(row.contains("first line second line third line"), "{row:?}");
+}
+
+/// The clip follows the dock's real width, not a 10-column floor: on a screen
+/// narrower than 10 the old `width.max(10)` emitted rows wider than the
+/// terminal, which wraps and drifts the whole dock.
+#[test]
+fn a_narrow_terminal_clips_queued_rows_to_its_own_width() {
+    let message = "0123456789abcdef".to_owned();
+    let lines = render_pending_messages(&[message.clone()], &[], "alt+q", 8);
+    for line in &lines {
+        let cells = pir::tui::ansi::visible_width(line);
+        assert!(
+            cells <= 8,
+            "{cells} cells on an 8-column terminal: {line:?}"
         );
     }
 }

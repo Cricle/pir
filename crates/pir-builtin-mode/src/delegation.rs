@@ -101,6 +101,10 @@ pub const REVIEWER_CHILD_TOOLS: &[&str] = &["read", "grep", "find", "ls", "bash"
 /// Registration name of the plan-submission tool.
 pub const SUBMIT_PLAN_TOOL: &str = "submit_plan";
 
+/// Registration name of the plan-progress tool. Not in any mode allowlist: it
+/// is gated by the execution contract, not by a mode.
+pub const PLAN_STEP_TOOL: &str = "plan_step";
+
 /// Every agent named by one `subagent` call: `agent` for single mode plus
 /// each `tasks[]` / `chain[]` item.
 pub fn subagent_agents(input: &Value) -> Vec<&str> {

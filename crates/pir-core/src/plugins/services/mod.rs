@@ -1199,6 +1199,13 @@ pub const CUSTOM_OVERLAY_RENDER_KIND: &str = "customOverlays";
 ///   `requestRender()`.
 pub struct FactoryRenderContext<'a> {
     pub width: usize,
+    /// Visible rows the component may paint, when the host knows them.
+    ///
+    /// `None` means unbounded (widgets and footer bars are cached slots with
+    /// no viewport of their own). External overlays pass the terminal height
+    /// so a component that pages (the plan panel) can render one screenful and
+    /// keep its own scroll offset.
+    pub height: Option<usize>,
     pub theme: Option<&'a ThemeSnapshot>,
     pub footer_data: Option<&'a JsonValue>,
     pub request_render: Option<&'a dyn Fn()>,

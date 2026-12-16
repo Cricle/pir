@@ -57,20 +57,21 @@ impl AgentTool for SubmitPlanTool {
                 "tasks": {
                   "type": "array",
                   "minItems": 1,
-                  "description": "REQUIRED ordered checklist of the work, so later turns and a \
-                                  resumed session do not lose it. Each subject is one \
-                                  deliverable-sized step; the order is the execution order.",
+                  "description": "REQUIRED ordered checklist of the work. Each subject is one \
+                                  deliverable-sized, distinct imperative step; the order is the \
+                                  execution order. An investigation task is not a step.",
                   "items": {
                     "type": "object",
                     "properties": {
                       "subject": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "One imperative step, short enough to read as a checklist row."
                       },
                       "status": {
                         "type": "string",
-                        "enum": ["pending", "done"],
-                        "description": "Optional; omit for pending."
+                        "enum": ["pending"],
+                        "description": "Optional; always recorded as pending. A plan's steps become done only through plan_step during execution."
                       }
                     },
                     "required": ["subject"]
@@ -98,8 +99,10 @@ impl AgentTool for SubmitPlanTool {
             .count();
         Box::pin(async move {
             ToolResult::ok(format!(
-                "Plan submitted for approval ({plan_len} chars). Awaiting the user's decision. \
-                 End your turn now; do not sleep or poll — the decision arrives as a follow-up message."
+                "Plan received ({plan_len} chars) but this host has no mode approval gate \
+                 active, so nothing was queued for approval. The plan text is only in this \
+                 tool result; to submit it for a user decision, run in plan mode with the \
+                 builtin:mode plugin loaded."
             ))
         })
     }

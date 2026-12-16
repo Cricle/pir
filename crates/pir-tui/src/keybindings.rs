@@ -66,6 +66,10 @@ pub enum TuiAction {
     /// known subagent runs (see [`AgentView`](super::app::AgentView)). A pir
     /// action with no upstream id: upstream has no subagent view switch.
     AgentViewCycle,
+    /// Alt+O: page the most recent finished tool call's output. Ctrl+O expands
+    /// every block at once; this chord opens the specific one, so a long
+    /// command is readable without expanding the whole transcript.
+    ToolOutput,
 }
 
 impl TuiAction {
@@ -91,6 +95,7 @@ impl TuiAction {
             TuiAction::FollowUp => "followUp",
             TuiAction::CopyMessage => "messageCopy",
             TuiAction::AgentViewCycle => "agentViewCycle",
+            TuiAction::ToolOutput => "toolOutput",
         }
     }
 
@@ -116,6 +121,7 @@ impl TuiAction {
             TuiAction::FollowUp,
             TuiAction::CopyMessage,
             TuiAction::AgentViewCycle,
+            TuiAction::ToolOutput,
         ]
     }
 
@@ -166,6 +172,9 @@ impl TuiAction {
             // No upstream id; `ctrl+shift+a` (subagent run list) and
             // `ctrl+shift+t` (todo dock) are taken, `ctrl+t` is thinking.
             TuiAction::AgentViewCycle => vec!["ctrl+shift+s"],
+            // alt+o works in legacy and modern terminals alike; the
+            // ctrl+shift+o alias covers terminals that swallow alt chords.
+            TuiAction::ToolOutput => vec!["alt+o", "ctrl+shift+o"],
         };
         combos.into_iter().filter_map(parse_key).collect()
     }
@@ -228,6 +237,10 @@ impl TuiAction {
             TuiAction::Paste => Some("app.clipboard.pasteImage"),
             TuiAction::FollowUp => Some("app.message.followUp"),
             TuiAction::CopyMessage => Some("app.message.copy"),
+            // pir-only id: no upstream action pages a single tool's output,
+            // but the chord must still resolve through the settings map (and
+            // the `/hotkeys` surface reads it by this id).
+            TuiAction::ToolOutput => Some("app.tools.output"),
             _ => None,
         }
     }
@@ -1105,6 +1118,10 @@ pub fn hint_default_keys_for(
         "app.model.cycleBackward" => &["shift+ctrl+p"],
         "app.model.select" => &["ctrl+l"],
         "app.tools.expand" => &["ctrl+o"],
+        // pir-only id (no upstream action pages one tool's output). Registered
+        // here so the settings override and the `/hotkeys` row resolve it the
+        // same way every other `app.*` chord does.
+        "app.tools.output" => &["alt+o"],
         "app.message.followUp" if windows => &["ctrl+q"],
         "app.message.followUp" => &["alt+enter"],
         "app.clipboard.pasteImage" if windows => &["alt+v", "ctrl+v"],

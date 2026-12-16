@@ -398,6 +398,15 @@ impl JournalState {
                 self.verification_passed_id = None;
                 self.verified_call = None;
             }
+            JournalEvent::PlanProgress { tasks } => {
+                // Keep the active contract's checklist in step with the
+                // sidecar: an execution run resumed after a crash reads the
+                // contract, and its steps must not be the submission-time
+                // snapshot.
+                if let Some(contract) = self.active_contract.as_mut() {
+                    contract.tasks = tasks;
+                }
+            }
             JournalEvent::Contract { contract } => {
                 self.active_contract = Some(contract);
                 self.verification_passed_id = None;
@@ -411,6 +420,15 @@ impl JournalState {
                 self.verification_passed_id = Some(approval_id);
                 self.verified_call = call;
                 self.phase = Phase::Verified;
+            }
+            JournalEvent::ContractCancelled { .. } => {
+                // The promise was withdrawn, not kept: clear the contract and
+                // return to Idle. Deliberately does NOT set the pass id — an
+                // abandoned plan must never read as verified on resume.
+                self.active_contract = None;
+                self.verification_passed_id = None;
+                self.verified_call = None;
+                self.phase = Phase::Idle;
             }
             JournalEvent::Verification {
                 approval_id,
@@ -522,6 +540,13 @@ pub enum JournalEvent {
     },
     /// The submitted plan was revised/replaced; clear the persisted copy.
     PlanRevision,
+    /// Checklist progress under an approved plan. The full task list is
+    /// carried (it is small) so a journal replay and the sidecar agree even
+    /// when the sidecar write was lost.
+    PlanProgress {
+        #[serde(default)]
+        tasks: Vec<crate::plan_file::PlanTask>,
+    },
     /// An approved plan became the active execution contract (Normal mode).
     Contract {
         contract: ExecutionContract,
@@ -532,6 +557,19 @@ pub enum JournalEvent {
         approval_id: String,
         #[serde(default)]
         call: Option<String>,
+    },
+    /// The user withdrew the active contract (`/check clear` on a
+    /// declared-check floor, `/plan clear --force` on an approved plan).
+    ///
+    /// Distinct from [`Self::ContractCompleted`] on purpose: completion means
+    /// the promise was kept (the phase becomes `Verified`), cancellation means
+    /// it was abandoned. The approval id stays in the journal as the audit
+    /// trail, and no later settle is gated by this contract.
+    ContractCancelled {
+        #[serde(default)]
+        approval_id: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// Execution-time verification evidence was judged (pass/fail) for a contract.
     Verification {

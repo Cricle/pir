@@ -942,15 +942,14 @@ impl SessionService for LiveSessionService {
         let names: Vec<String> = match (self.state.session(), self.state.host()) {
             (Some(session), Some(host)) => {
                 let registry = session.merged_tool_registry(&host);
-                let previous = session.active_tool_order_snapshot();
-                registry.active_names_after(override_names.as_deref(), previous.as_deref())
+                session.resolve_active_names(&registry, Some(&host))
             }
             _ => {
                 let defs = self.state.all_tools();
                 let exposure = |def: &ToolInfo| {
                     ToolExposure::parse(&def.exposure).unwrap_or(ToolExposure::Direct)
                 };
-                match override_names.as_deref() {
+                let mut names: Vec<String> = match override_names.as_deref() {
                     Some(wanted) => {
                         let by_name: std::collections::BTreeMap<&str, &ToolInfo> =
                             defs.iter().map(|def| (def.name.as_str(), def)).collect();
@@ -972,7 +971,23 @@ impl SessionService for LiveSessionService {
                         names.sort();
                         names
                     }
+                };
+                // Same required-tool union as the session path: a mode contract
+                // (an approved plan's `plan_step`, a foreman session's
+                // `subagent`) is not a profile's to strip. A default-inactive
+                // required tool is absent from both branches above.
+                if self.state.uses_default_tools {
+                    if let Some(host) = self.state.host() {
+                        for name in host.required_active_tools() {
+                            if !names.iter().any(|existing| existing == &name)
+                                && defs.iter().any(|def| def.name == name)
+                            {
+                                names.push(name);
+                            }
+                        }
+                    }
                 }
+                names
             }
         };
         Arc::from(names.into_iter().map(Arc::<str>::from).collect::<Vec<_>>())

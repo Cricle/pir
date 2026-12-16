@@ -435,3 +435,81 @@ fn cycle_index_matches_upstream_get_next_cycle_index() {
     assert_eq!(cycle_index(3, None, true), Some(0));
     assert_eq!(cycle_index(3, None, false), Some(0));
 }
+
+// ---------------------------------------------------------------------------
+// /help discoverability
+// ---------------------------------------------------------------------------
+
+/// The old `/help` was a hand-kept string that predated the plugin era: it
+/// omitted every native command (`/plan`, `/check`, `/todos`, …). The list now
+/// comes from the live registries, so a command is never missing from its own
+/// help output.
+#[test]
+fn the_help_list_names_every_builtin_native_and_extension_command() {
+    let text = pir::tui::slash::help_text(
+        &[
+            "plan".to_owned(),
+            "check".to_owned(),
+            "todos".to_owned(),
+            "mode".to_owned(),
+        ],
+        &["deploy".to_owned(), "audit".to_owned()],
+    );
+    // The historical first line keeps its prefix (startup hint + old notice).
+    assert!(text.starts_with("Commands: /"), "{text}");
+    // A native command sits at the END of its line, so match the slash-name
+    // without requiring a trailing space.
+    for name in ["/plan", "/check", "/todos", "/mode"] {
+        assert!(text.contains(name), "missing {name}: {text}");
+    }
+    // Native commands get their own line, sorted.
+    let native_line = text
+        .lines()
+        .find(|line| line.starts_with("Native: "))
+        .unwrap_or_default();
+    assert!(native_line.contains("/plan"), "{text}");
+    assert!(native_line.contains("/check"), "{text}");
+    assert!(native_line.contains("/todos"), "{text}");
+    assert!(native_line.contains("/mode"), "{text}");
+    // Extensions are listed separately and sorted.
+    let extension_line = text
+        .lines()
+        .find(|line| line.starts_with("Extensions: "))
+        .unwrap_or_default();
+    assert!(extension_line.contains("/audit"), "{text}");
+    assert!(extension_line.contains("/deploy"), "{text}");
+    assert!(
+        extension_line.find("/audit") < extension_line.find("/deploy"),
+        "extension names are sorted: {text}"
+    );
+}
+
+#[test]
+fn help_stays_two_lines_without_native_or_extension_commands() {
+    let text = pir::tui::slash::help_text(&[], &[]);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(!text.contains("Native:"), "{text}");
+    assert!(!text.contains("Extensions:"), "{text}");
+    // Every routed builtin is present, including the ones the old string lost.
+    for name in pir::tui::slash::BUILTIN_ACTION_NAMES {
+        assert!(
+            text.contains(&format!("/{name} ")),
+            "missing /{name}: {text}"
+        );
+    }
+}
+
+/// A native command that shadows a builtin appears once, on the builtin line.
+#[test]
+fn help_deduplicates_a_native_name_that_matches_a_builtin() {
+    // `help` IS an autocomplete builtin, so a plugin claiming it must not
+    // print it twice.
+    let text = pir::tui::slash::help_text(&["help".to_owned(), "plan".to_owned()], &[]);
+    let native_line = text
+        .lines()
+        .find(|line| line.starts_with("Native: "))
+        .unwrap_or_default();
+    assert!(!native_line.contains("/help"), "{text}");
+    assert!(native_line.contains("/plan"), "{text}");
+    assert_eq!(text.matches("/help ").count(), 1, "{text}");
+}

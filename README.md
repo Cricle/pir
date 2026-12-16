@@ -29,9 +29,14 @@ are in [Field verification](docs/field-verification.md).
 cargo install pir-sdk      # package `pir-sdk`; the installed binary is `pir`
 ```
 
-Rust 1.97 or newer. Release tags also attach per-platform archives (MSVC on
-Windows, musl on Linux, arm64 and x86_64 on macOS), each containing `pir` and
-`pir-phone-server`. To build from source instead:
+Rust 1.97 or newer, plus an LLVM C toolchain (`clang` + `llvm-ar`): the
+bundled SQLite amalgamation and the QuickJS sources are compiled with clang,
+and Rust links through `rust-lld`. On Windows a portable
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) msvcrt build matches the
+`x86_64-pc-windows-gnu` target; gcc/MSYS2 are not required. Release tags also
+attach per-platform archives (MSVC on Windows, musl on Linux, arm64 and x86_64
+on macOS), each containing `pir` and `pir-phone-server`. To build from source
+instead:
 
 ```bash
 cargo build --release

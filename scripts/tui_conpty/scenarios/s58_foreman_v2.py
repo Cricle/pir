@@ -55,6 +55,10 @@ OPS = [
     ("send", b"/approvals\r"),
     ("wait", 1.5),
     ("snap", "s58_approval_dialog"),
+    # Cancel leads the picker, so Enter no longer approves anything by
+    # default; one Down moves onto the worker's Approve row.
+    ("send", b"\x1b[B"),
+    ("wait", 0.4),
     ("send", b"\r"),
     ("wait", 1.2),
     ("snap", "s58_approved"),

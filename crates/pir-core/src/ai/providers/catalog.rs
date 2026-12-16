@@ -24,7 +24,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::{
@@ -616,13 +615,7 @@ pub fn builtin_catalog_structure() -> AiResult<BTreeMap<String, BTreeMap<String,
 pub fn builtin_catalog_structure_hash() -> AiResult<String> {
     let structure = builtin_catalog_structure()?;
     let json = serde_json::to_string(&structure)?;
-    Ok(sha256_hex(json.as_bytes()))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    Ok(crate::util::sha256_hex(json.as_bytes()))
 }
 
 fn build_builtin_catalog_manifest() -> AiResult<BuiltinCatalogManifest> {
@@ -631,7 +624,7 @@ fn build_builtin_catalog_manifest() -> AiResult<BuiltinCatalogManifest> {
     for (_, file) in CATALOG_FILES {
         files.insert(
             (*file).to_string(),
-            sha256_hex(embedded_catalog(file)?.as_bytes()),
+            crate::util::sha256_hex(embedded_catalog(file)?.as_bytes()),
         );
     }
     Ok(BuiltinCatalogManifest {

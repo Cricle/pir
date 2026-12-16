@@ -3371,6 +3371,7 @@ fn subagent_activity_live_preview_handles_no_assistant_message() {
 fn activity_context() -> FactoryRenderContext<'static> {
     FactoryRenderContext {
         width: 90,
+        height: None,
         theme: None,
         footer_data: None,
         request_render: None,
@@ -3659,6 +3660,7 @@ fn subagent_overlay_clips_cjk_rows_by_display_width() {
     let overlay = overlay_component_for_tests(activity, Arc::new(|_| {}));
     let context = FactoryRenderContext {
         width: 36,
+        height: None,
         theme: None,
         footer_data: None,
         request_render: None,

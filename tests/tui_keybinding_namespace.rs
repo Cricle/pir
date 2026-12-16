@@ -475,3 +475,39 @@ fn modifiers_of(combo: &pir::tui::keybindings::KeyCombo) -> KeyModifiers {
     }
     modifiers
 }
+
+/// `alt+o` opens the tool-output pager, and the alias survives terminals that
+/// swallow the alt chord (`ctrl+shift+o`). Both spellings resolve to the same
+/// action; the settings key is `toolOutput`.
+#[test]
+fn the_tool_output_pager_is_bound_to_alt_o_and_its_alias() {
+    let kb = Keybindings::new();
+    for (code, modifiers, label) in [
+        (KeyCode::Char('o'), KeyModifiers::ALT, "alt+o"),
+        (
+            KeyCode::Char('O'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+            "alt+O",
+        ),
+        (
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            "ctrl+shift+o",
+        ),
+        (
+            KeyCode::Char('O'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            "ctrl+shift+O",
+        ),
+    ] {
+        assert!(
+            kb.matches(TuiAction::ToolOutput, &key(code, modifiers)),
+            "{label} must open the pager"
+        );
+    }
+    // It must not collide with Ctrl+O, which still expands the transcript.
+    let ctrl_o = key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(kb.matches(TuiAction::ToolExpand, &ctrl_o));
+    assert!(!kb.matches(TuiAction::ToolOutput, &ctrl_o));
+    assert_eq!(TuiAction::ToolOutput.name(), "toolOutput");
+}

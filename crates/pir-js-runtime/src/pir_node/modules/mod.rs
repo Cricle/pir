@@ -11,6 +11,7 @@ pub mod fs_watch;
 pub mod http;
 pub mod npm;
 pub mod path;
+#[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod sys;
 pub mod url;

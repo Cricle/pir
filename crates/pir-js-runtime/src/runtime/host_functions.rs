@@ -546,7 +546,10 @@ pub(super) fn register_host_functions(
     register_system_ops(ctx)?;
     // SQLite row paths (`__pirSqliteQuery`): bind from a live array and build
     // row values directly, one C call per statement (see `sqlite_ops`).
-    register_sqlite_ops(ctx)?;
+    #[cfg(feature = "sqlite")]
+    {
+        register_sqlite_ops(ctx)?;
+    }
     // WHATWG URL family (`__pirUrlParse`/`__pirUrlSearchParams`): the `url`
     // shim is pure JS today, so `new URL` pays a full re-parse per
     // construction. Typed entries hand back live component values (see
@@ -692,6 +695,7 @@ pub(super) fn release_host_generation(generation: u64) {
     crate::pir_node::modules::child::release_generation(generation);
     crate::pir_node::modules::fs_watch::release_generation(generation);
     crate::pir_node::modules::http::release_generation(generation);
+    #[cfg(feature = "sqlite")]
     crate::pir_node::modules::sqlite::release_generation(generation);
 }
 
@@ -771,6 +775,7 @@ use self::inspect_ops::register_inspect_ops;
 use self::node_fns::register_node_host_fns;
 use self::path_ops::register_path_ops;
 use self::session_fns::register_session_host_fns;
+#[cfg(feature = "sqlite")]
 use self::sqlite_ops::register_sqlite_ops;
 use self::system_ops::register_system_ops;
 use self::url_ops::register_url_ops;
@@ -783,6 +788,7 @@ mod inspect_ops;
 mod node_fns;
 mod path_ops;
 mod session_fns;
+#[cfg(feature = "sqlite")]
 mod sqlite_ops;
 mod system_ops;
 mod url_ops;

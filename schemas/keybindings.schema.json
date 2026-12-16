@@ -236,6 +236,10 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle tool output"
     },
+    "app.tools.output": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Page the last finished tool call's output"
+    },
     "app.thinking.toggle": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle thinking blocks"

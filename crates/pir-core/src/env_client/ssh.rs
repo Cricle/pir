@@ -31,7 +31,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures_util::future::BoxFuture;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1248,16 +1247,10 @@ pub async fn connect_ssh(options: SshConnectOptions) -> Result<SshEnv, SshFailur
 
 /// Lowercase hex of `bytes`.
 fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
+    crate::util::hex_encode(bytes)
 }
 
 /// SHA-256 of `bytes`, lowercase hex (`createHash("sha256").update(bytes).digest("hex")`).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex(&hasher.finalize())
+    crate::util::sha256_hex(bytes)
 }

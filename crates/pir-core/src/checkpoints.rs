@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Default number of recent checkpoints retained per session.
 pub const DEFAULT_MAX_CHECKPOINTS: usize = 20;
@@ -1029,12 +1028,4 @@ fn sync_parent_directory(_parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+use crate::util::sha256_hex;

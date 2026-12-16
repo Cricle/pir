@@ -151,11 +151,38 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 进入。宿主持有当前模式、审批队列、journal、执行契约与 `MODE:`/`PHASE:` 单元格；
 定义只说明该 label 激活时 session 如何表现（prompt 段、只读白名单、初始 phase）。
 
+`/mode --json` 以 JSON 打印模式注册表（`{mode, labels, phase, phases, definitions}`），
+脚本无需解析散文即可知道本次构建支持哪些模式、每个模式能做什么。
+
+### Normal 模式：会话状态带
+
+Normal 是基线（没有 `MODE:` 徽标），但不再是一片空白：只要会话有内容要表达，编辑器下方
+就会出现一条轻量状态带。各段按优先级为：已批准计划的 `x/y steps`、验证检查
+（`--check` 显示 `1 check (flag)`，已批准计划的验收命令显示 `1 check (plan)`——同一段，
+绝不出现两个计数）、待处理审批（`2 approvals`）、todo 组件的 `todos x/y`、
+medium/large lane（`lane large`）与正在运行的工具（`running bash`）。放不下的段会被舍弃
+而不是把整行裁断，行尾始终是本面板的快捷键：普通会话是 `ctrl+shift+m`，已批准计划
+仍在执行时是 `ctrl+shift+n`（用户想重读的清单在计划面板里）。所有段都为空时状态带被清除，
+空闲的普通会话因此仍少一行。
+
+todo 计数经 `todos_progress` 总线通道到达（`builtin:todo` 每次重绘发布
+`{done,total,inProgress}`），运行中的工具来自 `tool_execution_start`/`tool_execution_end`；
+嵌套的 subagent 调用被忽略，发起它们的最外层工具保持自己的名字。
+
+`ctrl+shift+m` 在 normal 模式下打开会话面板：它报告状态带压缩后的内容——now/idle、lane、
+带来源的 checks、计划状态、todos 与审批队列——队列可直接决策：`↑/↓`（或 `j`/`k`）选择、
+`a` 批准、`d` 拒绝、`r` 为计划拒绝打开编辑器填写反馈。Esc 关闭。同一套状态带与面板机制
+服务于 foreman 与 plan，所以快捷键不会换。
+
+编辑器可见高度随终端缩放而不是固定三行：`editor_rows_for` 保留终端高度的 15%，
+夹在 3..=8（24 行→3，40 行→6，60+→8），高终端得到可用的编辑窗口，矮终端则保持 dock 可见。
+
 模式激活时宿主还会在编辑器下方画一条状态带，而它说的是 dock 的语言而不是页脚的语言：
-`Foreman · delegating · review pending · /approvals · ctrl+shift+m` —— 界面名、此刻
-在做什么、然后是要紧的细节。它不重复 `MODE:`/`PHASE:`（那是下一行的页脚单元格），
-并且写 `/approvals` 而不是计数（数字在页脚的 `APPROVALS:` 里）。设置项只在非默认时
-出现，所以默认会话这一行只有模式、活动与快捷键。整屏面板把同样的状态列在 `Now:` 下，
+`Foreman · delegating · review pending · /approvals · todos 1/3 · ctrl+shift+m` ——
+界面名、此刻在做什么、然后是要紧的细节。它不重复 `MODE:`/`PHASE:`（那是下一行的页脚
+单元格），并且写 `/approvals` 而不是计数（数字在页脚的 `APPROVALS:` 里）。todo 计数
+在这里同样出现：状态带是 `/mode` 切换前后唯一不动的表面，foreman 下记的清单不能在
+工作运行时消失。设置项只在非默认时出现，所以默认会话这一行只有模式、活动与快捷键。整屏面板把同样的状态列在 `Now:` 下，
 并把 `Settings:` 放在最后，因为配置是参考信息而不是活动。`ctrl+shift+m` 开 foreman
 面板，`ctrl+shift+n` 开 plan 面板，band 的提示跟着当前模式走。
 
@@ -172,8 +199,10 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
   `verification` 精确 shell 命令数组；自由文本被拒绝。对于可运行的
   交付物（程序、脚本或页面），至少一条命令应执行交付产物的启动和首次
   执行周期；仅解析器、grep 或源码检查是不够的。该工具在闸门处被阻止
-  并创建 plan 审批：`/approvals` 显示计划决策对话框。批准会把 session 切换到
-  normal 模式，并作为 follow-up 发回已批准的计划，以便使用完整工具表面执行。
+  并创建 plan 审批。批准会把 session 切换到 normal 模式，并作为 follow-up 发回
+  已批准的计划，以便使用完整工具表面执行。`alt+m` 可从任意模式切换 plan 模式，
+  plan 面板内可直接决定（`a` 批准、`d` 拒绝、`r` 请求修改）；`/plan approve [id]`、
+  `/plan deny [id] [反馈]` 是等价的文字入口，`/approvals` 仍然可用。
   验证命令成为执行契约：只有当某条已声明命令的成功工具调用（零退出状态、无错误）
   发生之后，运行才可正常收尾。否则宿主会注入
   `EXECUTION CONTRACT` 提醒，最多 3 次，然后以 `PHASE: UNVERIFIED` 收尾。首次成功会使契约
@@ -183,16 +212,23 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 
   Plan 模式就是 `builtin:plan`，因此它同时是「插件定义模式」的范例：一条
   `ModeDefinition`（只读白名单、`plan_mode` prompt 段、`Planning` phase、只读子进程、
-  `accepts_plans`）加上那个工具。`submit_plan` 还要求一个 `tasks` 数组，每项是
+  `accepts_plans`）加上那些工具。`submit_plan` 还要求一个 `tasks` 数组，每项是
   `{subject, status}` 步骤；提交内容写入 transcript 旁的 `<session>.plan.json`，
-  已批准计划的步骤会进入执行契约，所以 resume 后清单仍在。计划有自己的整屏面板
-  `ctrl+shift+n`（或 `/plan panel`）：`Plan · 1/2 steps · awaiting approval`（决定
-  之后变成 `· approved <id>` 或 `· denied <id>`——裁决来自 journal，因为侧车只记录
-  提交时的 id）、单独一行的侧车路径、每步一行 `✓`/`○`、以及验收命令，每帧重读。
-  `/plan status` 打印同样内容，`/plan clear` 撤回未决定的计划。plan 模式激活时状态
-  带加上 `1/2 steps`，而 `awaiting approval` 只在决定仍在排队时出现。checks 段读作
-  `2 checks (plan)`：计划的验收命令*就是*声明的 checks，所以是一个段而不是对同一批
-  命令的两个计数。
+  已批准计划的步骤会进入执行契约，所以 resume 后清单仍在。批准后的执行期通过
+  `plan_step`（`{steps: [{id, status}]}`）更新清单，因此 band 的 `x/y steps` 反映真实
+  进度而不是提交时的快照。计划有自己的整屏面板 `ctrl+shift+n`（或 `/plan panel`）：
+  `Plan · 1/2 steps · awaiting approval`（决定之后变成 `· approved <id>` 或
+  `· denied <id>`——裁决来自 journal，因为侧车只记录提交时的 id）、单独一行的侧车
+  路径、步骤清单之前先显示折行后的计划正文、每步一行 `✓`/`◐`/`○`、以及验收命令，
+  每帧重读。面板用 `↑/↓`、`PgUp/PgDn`、`g`/`G` 滚动，最后一行固定为按键提示。
+  `alt+m` 可从任意模式切换 plan 模式；面板内 `a` 批准、`d` 拒绝、`r` 在编辑器里
+  预填带反馈的拒绝命令。`/plan status` 打印同样内容，`/plan approve [id]` 与
+  `/plan deny [id] [反馈]` 是等价的文字入口，`/plan clear` 撤回计划（连同仍在等待的
+  审批一起撤销）。已批准计划在其契约下执行时不能被普通 `/plan clear` 清除；
+  `/plan clear --force` 会放弃它——契约被取消（journal 记录 `contract_cancelled`，
+  phase 回到 idle），而附属文件保留作审计而不是删除。plan 模式激活时状态带加上 `1/2 steps`，而 `awaiting approval`
+  只在决定仍在排队时出现。checks 段读作 `2 checks (plan)`：计划的验收命令*就是*
+  声明的 checks，所以是一个段而不是对同一批命令的两个计数。
 - **Reviewer 闸门**——在任何非 reviewer 的 `subagent` 调用之后，`agent_before_settle` 边界会检查最新的
   reviewer 结果。首选 reviewer 回复是其第一行的 JSON 对象，
   `{"verdict":"PASS"|"FAIL","evidence":"..."}`；内置 reviewer 还会报告
@@ -218,7 +254,10 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
   执行后端，`/foreman approvals auto|manual` 选择审批策略，`/foreman clean` 移除
   保留的 worktree。
 - **`/approvals`**——列出待处理的 worker 委派，并在附加了 UI 时打开批准/拒绝对话框。
-  手动审批在 `tool_call` 处以稳定的 approval id 阻止 worker；批准会发送一条触发轮次的
+  选择器第一行是 `Cancel (Esc)`：以前打开它看一下再按 Enter 会批准一次委派，这是整个
+  界面唯一不可逆的默认。计划行还提供 `Deny … with feedback…`，先打开编辑器，再把文本
+  随拒绝一起交给模型（取消编辑器则请求保持排队；不带反馈的拒绝仍然可用）。worker 行
+  会写出该委派将要运行的目录。手动审批在 `tool_call` 处以稳定的 approval id 阻止 worker；批准会发送一条触发轮次的
   自定义消息，使 foreman 重试委派。被拒绝的调用不会创建 worker 代数。
 - **持久化 journal**——`<session>.foreman.jsonl` 存储 mode、阶段、代数、reviewer 调用 id、提醒
   计数、settings 和审批。它在恢复/重载时被重放，并优先于 transcript 扫描；
@@ -247,8 +286,16 @@ Extension 渲染器、widget、页脚和头部工厂回调在 TUI 主线程上�
 ## 模式
 
 - Steering：在运行执行时发送消息（排队，在工具批次之间应用）。
-- Esc 中止当前运行；`/quit` 退出；ctrl+c 中止（空闲时双击退出）。Esc 不会取消
+- Esc 与 ctrl+c 都会中止流式运行。两者都先把排队的 steering/follow-up 文本恢复到编辑器；
+  ctrl+c 空闲时双击退出，`/quit` 退出。Esc 不会取消
   后台工具调用——它们随 session 结束（切换或退出）。
+- `alt+o`（或 `ctrl+shift+o`）在编辑器槽位翻页最近一个已完成工具调用的完整输出——
+  `Tool output · bash · exit 0`、`Tool output · bash · done`，`↑/↓`、PgUp/PgDn、`g`/`G`、Esc。
+  调用记录了退出码时显示 `exit N`（用户 `!` 块，或被截断的 shell 结果），否则显示
+  `done`/`failed`；已完成的调用绝不会显示 `running`。Ctrl+O 仍然展开所有工具块；
+  翻页器是针对一条长命令的定向阅读。没有已完成的调用时它改为切换展开，而不是什么都不做。
+- `/clear` 启动新会话（等同 `/new`，不是清空 transcript），且 `/new`/`/clear` 在运行中
+  重置之前会打印 `Starting a new session aborts the current run`。
 - `/resume`、`/tree`、`/fork`（默认最新用户消息）、`/clone`、`/export`（HTML）、`/session`
   （用量/成本）。`/fork` 和 `/clone` 报告与上游逐字一致的状态文本（`Forked to new session` /
   `Cloned to new session`，PIR-TUI-019），并用被 fork 出去的用户消息填充输入区。

@@ -70,6 +70,10 @@ pub use journal::{ExecutionContract, Verification};
 use journal::{JournalEvent, JournalState};
 pub(crate) use settings::{ApprovalMode, ModeSettings, RouterMode};
 
+/// The decision seam the panel reports its keys through, for the tests that
+/// pin `a`/`d`/`r` without a terminal.
+#[doc(hidden)]
+pub use overlay::foreman_panel_decider_for_tests;
 /// The foreman panel, built around a supplied snapshot source. Exposed for
 /// the integration tests that pin the panel's own behaviour (render, key
 /// handling, live refresh); production opens it through `/foreman panel` or
@@ -136,23 +140,46 @@ pub fn read_journal_state(session_path: &Path) -> Option<JournalState> {
 
 /// How the user decided the plan approval `id`, as the journal recorded it.
 ///
-/// `"approved"` / `"denied"` for a decided record, `None` when the journal has
-/// no record of that id at all (a legacy sidecar, or a decision another process
-/// made). Callers must treat `None` as "unknown", never as approval: the
-/// sidecar's `approval` field is written at submission, so it cannot tell a
-/// rejection from an acceptance.
+/// `"approved"` / `"denied"` for a decided record, `"completed"` when the
+/// approved plan's verification contract was satisfied and retired (the
+/// durable `ContractCompleted` marker), `None` when the journal has no record
+/// of that id at all (a legacy sidecar, or a decision another process made).
+/// Callers must treat `None` as "unknown", never as approval: the sidecar's
+/// `approval` field is written at submission, so it cannot tell a rejection
+/// from an acceptance.
 ///
 /// Shared by the mode host and the plan plugin so both surfaces read one
 /// source; the plan plugin is a separate crate consumer of the engine, so this
 /// lives here rather than in `pir-builtin-mode`.
 pub fn plan_decision(session_path: &Path, id: &str) -> Option<&'static str> {
     let state = read_journal_state(session_path)?;
+    plan_decision_in(&state, id)
+}
+
+/// [`plan_decision`] against an already-read journal state.
+///
+/// Exists for callers that also need other facts from the same read: two
+/// separate `read_state` calls can straddle a snapshot rewrite and disagree
+/// about the same journal.
+pub fn plan_decision_in(state: &JournalState, id: &str) -> Option<&'static str> {
     let record = state
         .approvals
         .iter()
         .find(|record| record.id == id && record.kind == ApprovalKind::Plan)?;
     match record.state {
-        ApprovalState::Approved => Some("approved"),
+        ApprovalState::Approved => {
+            // Approved + verification passed + no active contract is the one
+            // completed shape. `verification_passed_id` outlives the contract
+            // as an audit marker, so it is checked together with
+            // `active_contract`; a re-armed contract resets it anyway.
+            if state.active_contract.is_none()
+                && state.verification_passed_id.as_deref() == Some(id)
+            {
+                Some("completed")
+            } else {
+                Some("approved")
+            }
+        }
         ApprovalState::Denied => Some("denied"),
         ApprovalState::Expired => Some("expired"),
         ApprovalState::Requested => None,
@@ -164,6 +191,9 @@ pub use pir_builtin_mode::PLUGIN_NAME;
 /// The slash command. It is never registered as a tool, so the model cannot
 /// enter or leave a mode on its own.
 pub const COMMAND_NAME: &str = "mode";
+/// Declared-check management (`/check`): inspect, replace, or clear the
+/// verification command a `--check` flag persisted. Not model-visible.
+pub const CHECK_COMMAND_NAME: &str = "check";
 /// Settings command (`/foreman`). Also not model-visible.
 pub const FOREMAN_COMMAND_NAME: &str = "foreman";
 /// Approval queue command (`/approvals`).
@@ -301,14 +331,21 @@ const BUSY_MESSAGE: &str =
 fn mode_usage(state: &ModeState) -> String {
     let labels = state.mode_labels();
     if labels.is_empty() {
-        return "Usage: /mode normal | /mode auto [--force]".to_owned();
+        return "Usage: /mode normal | /mode auto [--force] | /mode --json".to_owned();
     }
-    let mut usage = String::from("Usage: /mode ");
-    for label in &labels {
+    // `normal` and `auto` are not definitions, so they are never in `labels`;
+    // appending them unconditionally is what produced `… normal | normal |`.
+    let named: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| *label != "normal")
+        .collect();
+    let mut usage = String::from("Usage: /mode normal");
+    for label in &named {
+        usage.push_str(" | /mode ");
         usage.push_str(label);
-        usage.push_str(" | ");
     }
-    usage.push_str("/mode normal | /mode auto [--force]");
+    usage.push_str(" | /mode auto [--force] | /mode --json");
     usage
 }
 // `Mode` / `Phase` are the host-neutral state labels; the single definition
@@ -403,6 +440,16 @@ struct ModeState {
     /// heuristic, and silently re-routing a user who asked for foreman would
     /// be the worst kind of clever.
     user_chose_mode: AtomicBool,
+    /// The todo widget's counts, pushed by the todo builtin on
+    /// `TODOS_PROGRESS_CHANNEL`. `None` until a report arrives (or when the
+    /// todo builtin is not loaded); the normal band and session panel render
+    /// it as `todos x/y`.
+    todo_progress: RwLock<Option<panel::TodoLine>>,
+    /// The tool currently executing, reported by `tool_execution_start` /
+    /// `tool_execution_end`. The normal band shows `running <tool>` so a long
+    /// command has a name even after the editor border scrolls away. Paired
+    /// with the call id so an out-of-order end only clears its own call.
+    running_tool: RwLock<Option<(String, String)>>,
     journal: RwLock<Option<journal::ForemanJournal>>,
 }
 
@@ -544,6 +591,8 @@ impl ModeState {
             check_source: RwLock::new(CheckSource::None),
             chosen_lane: RwLock::new(None),
             user_chose_mode: AtomicBool::new(false),
+            todo_progress: RwLock::new(None),
+            running_tool: RwLock::new(None),
             journal: RwLock::new(None),
         }
     }
@@ -675,10 +724,36 @@ impl ModeState {
     ///
     /// Reads the file rather than the in-memory submission so the panel and the
     /// execution contract agree with what a resumed process would see.
+    ///
+    /// A plan-mode session without a sidecar still yields a view: the panel
+    /// then says "none submitted yet" instead of silently dropping its plan
+    /// section, which made an empty plan mode look like a normal session.
     fn plan_view(&self) -> Option<panel::PlanView> {
         let path = self.plan_file_path()?;
-        let file = pir_builtin_mode::PlanFile::read(&path).ok().flatten();
-        let file = file?;
+        let file = match pir_builtin_mode::PlanFile::read(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                // Surface the read failure instead of pretending no plan
+                // exists. The path stays visible so the user can inspect it.
+                return Some(panel::PlanView {
+                    path: format!("{} (unreadable: {error})", path.display()),
+                    ..panel::PlanView::default()
+                });
+            }
+        };
+        let Some(file) = file else {
+            // No sidecar: still in plan mode before the first submission.
+            if self
+                .active_definition()
+                .is_some_and(|definition| definition.accepts_plans)
+            {
+                return Some(panel::PlanView {
+                    path: path.display().to_string(),
+                    ..panel::PlanView::default()
+                });
+            }
+            return None;
+        };
         // `file.approval` is the decision id written at submission, so it
         // cannot say whether anyone decided. The live queue can: a plan-kind
         // record still pending is the only "awaiting" there is.
@@ -714,6 +789,10 @@ impl ModeState {
         };
         Some(panel::PlanView {
             path: path.display().to_string(),
+            // The mode panel and the band only count steps and read the
+            // verdict; the plan panel owns the prose. Cloning it here would
+            // put the whole plan into every status refresh and widget datum.
+            body: String::new(),
             submitted: !file.plan.trim().is_empty() || !file.tasks.is_empty(),
             tasks: file
                 .tasks
@@ -742,13 +821,31 @@ impl ModeState {
 
     /// Every mode this host loaded, in registration order (the baseline is not
     /// listed: it is the absence of a definition).
+    ///
+    /// The definitions map is a `BTreeMap` for deterministic lookup, so its
+    /// key order is alphabetical; the registry's insertion order is carried
+    /// separately and restored here. Falling back to the map order for a
+    /// label the registry no longer has keeps a reloaded-away mode visible
+    /// until `refresh_mode_definitions` drops it.
     fn mode_labels(&self) -> Vec<String> {
-        self.mode_definitions
+        let definitions = self
+            .mode_definitions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut labels: Vec<String> = self
+            .context
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .map(|label| label.to_string())
-            .collect()
+            .as_ref()
+            .and_then(|context| context.modes())
+            .map(|service| service.labels())
+            .unwrap_or_default();
+        for label in definitions.keys() {
+            if !labels.iter().any(|known| known == label.as_ref()) {
+                labels.push(label.to_string());
+            }
+        }
+        labels
     }
 
     /// Refresh the snapshot from the bound context.
@@ -1097,6 +1194,44 @@ impl ModeState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The active contract only when it came from an approved plan.
+    ///
+    /// `--check` also arms an `ExecutionContract`, but with an empty plan and
+    /// no steps. Plan surfaces (`plan_step`, the plan band, the plan panel
+    /// section) must not appear for a plain declared-check run.
+    fn plan_contract(&self) -> Option<ExecutionContract> {
+        self.active_contract()
+            .filter(|contract| !contract.plan.trim().is_empty())
+    }
+
+    /// Whether `plan_step` may run: the plan is executing under a contract, OR
+    /// its verification just retired the contract and its checklist can still
+    /// be finished.
+    ///
+    /// The second half matters because a model often runs the acceptance
+    /// command before writing the last `plan_step` call. Without it the final
+    /// tick answered `Tool plan_step not found` and the plan stayed `1/2`
+    /// forever — exactly what a real ConPTY run showed. Only the plan whose own
+    /// approval id matches the durable `verification_passed_id` qualifies; a
+    /// new plan, or a completed one replaced by another, does not.
+    fn completed_plan_allows_steps(&self) -> bool {
+        if self.active_contract().is_some() {
+            return false;
+        }
+        let Some(id) = self.verification_passed_id() else {
+            return false;
+        };
+        self.plan_file_path()
+            .and_then(|path| pir_builtin_mode::PlanFile::read(&path).ok().flatten())
+            .is_some_and(|plan| plan.approval.as_deref() == Some(id.as_str()))
+    }
+
+    /// `plan_step` is a plan surface: armed while the contract runs, and while
+    /// a just-completed plan still has steps to tick.
+    fn plan_step_armed(&self) -> bool {
+        self.plan_contract().is_some() || self.completed_plan_allows_steps()
     }
 
     fn declared_checks(&self) -> Vec<String> {
@@ -2233,6 +2368,37 @@ impl ModeState {
                 },
                 false,
             );
+            // The verification gate and the plan checklist are two different
+            // records: the gate proves the command ran, `plan_step` says what
+            // work finished. A verified plan whose own steps are still open is
+            // a real completion-quality problem, not a cosmetic one — say so
+            // before retiring the contract, and leave the evidence in the
+            // journal so a headless host sees it too.
+            if let Some(approval_id) = contract.approval_id.as_deref() {
+                if let Some(plan) = self
+                    .plan_file_path()
+                    .and_then(|path| pir_builtin_mode::PlanFile::read(&path).ok().flatten())
+                {
+                    let (done, total) = plan.progress();
+                    if total > 0 && done < total {
+                        let note = format!(
+                            "VERIFICATION PASSED with {done}/{total} plan steps still open. \
+                             Run the remaining steps, or mark them done with `plan_step`, \
+                             before treating the plan as complete."
+                        );
+                        self.journal_append(
+                            JournalEvent::Verification {
+                                approval_id: approval_id.to_owned(),
+                                pass: true,
+                                call: Some(format!("{call_id} (checklist {done}/{total})")),
+                            },
+                            true,
+                        );
+                        self.notify_level(NotifyLevel::Warning, &note);
+                        self.publish_verification_note(&note);
+                    }
+                }
+            }
             self.complete_contract(&approval_id, Some(call_id));
             return None;
         }
@@ -2377,6 +2543,51 @@ impl ModeState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = panel::ForemanSnapshot::default();
         self.band_registered.store(false, Ordering::SeqCst);
+        // A rebind means another session: a tool name from the previous one
+        // says nothing about this one's run (a live run reports again).
+        *self
+            .running_tool
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The counts themselves are per-session too, and this cell gates the
+        // band: leaving the previous session's `todos x/y` in place would show
+        // another session's checklist until the new one reports. Today's bind
+        // order re-subscribes this host before `builtin:todo` repaints (mode is
+        // registered first), but that is an ordering dependency, not a
+        // guarantee — a replay pushes on `on_session_context`, which can fire
+        // in any order. Cleared here, the band simply starts without todos.
+        *self
+            .todo_progress
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The submitted plan text is per-session state too, and it is only
+        // WRITTEN (into `journal_state`, hence into the next snapshot): a
+        // rebind to a session with no journal never restores it, so a stale
+        // copy would ride into the new session's journal the first time a
+        // snapshot is taken. The sidecar is the durable record; this cell is
+        // the live submission and belongs to the session that made it.
+        *self
+            .submitted_plan
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The execution contract and the approval queue are the strongest
+        // per-session state this plugin holds: an approved plan gates every
+        // turn with its own verification commands, and an approved worker
+        // allowance admits a delegation. Neither may cross a rebind.
+        //
+        // This has to be unconditional and BEFORE the journal branch. The
+        // no-journal path never restored a contract, so an old one survived
+        // it; worse, its presence made the `!normal || contract` test below
+        // take the `open_journal` arm, which skipped `clear_approvals()` — so
+        // the previous session's whole approval queue and worker allowance
+        // came along too. A fresh session then ran under another session's
+        // approved plan (verified: its `<execution_contract>` section gated
+        // the new session's first prompt).
+        *self
+            .active_contract
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.clear_approvals();
         let (mode, settings) = persisted_mode_settings(context);
         let journaled = context
             .session()
@@ -2544,6 +2755,11 @@ impl ModeState {
             size: choice.size.label().to_owned(),
             reason: choice.reason.to_owned(),
         });
+        let contract = self.plan_contract().is_some();
+        let plan_surface = self
+            .active_definition()
+            .is_some_and(|definition| definition.accepts_plans)
+            || contract;
         panel::ForemanSnapshot {
             mode: Some(self.mode()),
             phase: Some(self.phase()),
@@ -2558,11 +2774,20 @@ impl ModeState {
             accepts_plans: self
                 .active_definition()
                 .is_some_and(|definition| definition.accepts_plans),
-            plan: self
-                .active_definition()
-                .is_some_and(|definition| definition.accepts_plans)
-                .then(|| self.plan_view())
-                .flatten(),
+            // An approved plan keeps its band while it executes in normal
+            // mode: the checklist progress is the running work.
+            contract,
+            plan: plan_surface.then(|| self.plan_view()).flatten(),
+            todo: *self
+                .todo_progress
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            running_tool: self
+                .running_tool
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|(name, _)| name.clone()),
             worker_generation: self.worker_generation.load(Ordering::SeqCst),
             review_passed: self
                 .review_passed_generation
@@ -2615,14 +2840,19 @@ impl ModeState {
     /// long settings row would shove the dock's layout on a narrow terminal.
     /// The factory receives the real width every render and clips to it.
     ///
-    /// `None` mode: the widget is cleared, so a normal session grows no
-    /// foreman row.
+    /// `None` mode: the widget is cleared, so a plain normal session grows no
+    /// row; a normal session with something to say (a lane, checks, an
+    /// approval, todo progress, a running tool, a plan contract) keeps a
+    /// lightweight row instead.
     fn refresh_foreman_band(&self, context: &PluginContext) {
         let Some(ui) = context.ui() else {
             return;
         };
         let next = self.foreman_snapshot();
-        let active = !self.mode().is_normal();
+        // `is_active` covers a non-normal mode and an approved plan
+        // executing in normal mode; `normal_has_content` covers the baseline
+        // session's own facts (lane/checks/approvals/todos/running tool).
+        let active = next.is_active() || next.normal_has_content();
         let registered = self.band_registered.load(Ordering::SeqCst);
         {
             let mut current = self
@@ -2703,9 +2933,16 @@ impl crate::plugins::services::WidgetFactory for ForemanBandWidget {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        panel::status_band(&snapshot, context.width)
-            .into_iter()
-            .collect()
+        // A normal session renders the lightweight session band; a mode
+        // renders the mode band. `normal_band` returns `None` for a normal
+        // snapshot with nothing to report, so a stale activation can never
+        // paint an empty row.
+        let line = if snapshot.mode().is_none() {
+            panel::normal_band(&snapshot, context.width)
+        } else {
+            panel::status_band(&snapshot, context.width)
+        };
+        line.into_iter().collect()
     }
 }
 
@@ -2713,6 +2950,17 @@ impl crate::plugins::services::WidgetFactory for ForemanBandWidget {
 pub struct ModePlugin {
     info: PluginInfo,
     state: Arc<ModeState>,
+    /// The plan bus subscriptions (`plan_decision`, `plan_progress`,
+    /// `plan_toggle`). Kept so a rebind replaces the old callbacks instead of
+    /// accumulating one set per bind; dropped with the plugin.
+    plan_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    plan_progress_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    plan_toggle_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    /// The todo builtin's `todos_progress` subscription. The band's `todos x/y`
+    /// segment reads this instead of reaching into the todo plugin.
+    todo_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    /// The plan plugin's `plan_cancel` subscription (`/plan clear --force`).
+    plan_cancel_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
 }
 
 impl ModePlugin {
@@ -2720,7 +2968,195 @@ impl ModePlugin {
         Self {
             info: super::builtin_plugin_info(PLUGIN_NAME),
             state: Arc::new(ModeState::new()),
+            plan_bus: std::sync::Mutex::new(None),
+            plan_progress_bus: std::sync::Mutex::new(None),
+            plan_toggle_bus: std::sync::Mutex::new(None),
+            todo_bus: std::sync::Mutex::new(None),
+            plan_cancel_bus: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Subscribe to the plan plugin's bus channels.
+    ///
+    /// The plan panel is `builtin:plan`'s surface, but the approval queue and
+    /// the session mode are this plugin's state. A one-message bus keeps the
+    /// decision semantics here (`decide_approval` + `apply_decision`) instead
+    /// of teaching the plan plugin to rewrite journal and mode state.
+    ///
+    /// Re-subscribing on every bind is deliberate: the event bus is
+    /// per-session and the old subscription points at a dead context.
+    fn subscribe_plan_bus(&self, ctx: &PluginContext) {
+        let Some(events) = ctx.events_arc() else {
+            return;
+        };
+        // A rebind replaces the previous session's callbacks: leaving them in
+        // place would deliver every decision twice (once with a dead context
+        // and once with the live one).
+        for slot in [
+            &self.plan_bus,
+            &self.plan_progress_bus,
+            &self.plan_toggle_bus,
+            &self.plan_cancel_bus,
+        ] {
+            if let Some(old) = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                old.cancel();
+            }
+        }
+        // Decision channel.
+        let state = Arc::clone(&self.state);
+        let decision = events.subscribe(
+            crate::plugins::builtin::plan::PLAN_DECISION_CHANNEL,
+            Arc::new(move |data| {
+                let Some(id) = data.get("id").and_then(Value::as_str) else {
+                    return;
+                };
+                let approved = data
+                    .get("approved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let feedback = data.get("feedback").and_then(Value::as_str);
+                // A plan decision may only settle a plan. The id spaces are
+                // disjoint (`p…` vs worker ids) but a bus message is
+                // cross-plugin input: check BEFORE deciding, or a forged id
+                // could approve a worker and then be ignored here.
+                let is_plan = state
+                    .pending_approvals()
+                    .iter()
+                    .any(|record| record.id == id && record.kind == ApprovalKind::Plan);
+                if !is_plan {
+                    return;
+                }
+                let messages = state.context().and_then(|context| context.messages_arc());
+                if let Some(record) = state.decide_approval(id, approved) {
+                    apply_decision(&state, messages.as_deref(), &record, approved, feedback);
+                }
+            }),
+        );
+        *self
+            .plan_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decision);
+        // Progress channel: the band/footer read the sidecar, so a repaint is
+        // all that is needed.
+        let progress_state = Arc::clone(&self.state);
+        let progress = events.subscribe(
+            crate::plugins::builtin::plan::PLAN_PROGRESS_CHANNEL,
+            Arc::new(move |_| {
+                progress_state.refresh_status();
+                progress_state.refresh_approval_status();
+            }),
+        );
+        *self
+            .plan_progress_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(progress);
+        // One-key toggle: the plan plugin knows the chord, this plugin owns
+        // the mode, so the decision belongs here.
+        let toggle_state = Arc::clone(&self.state);
+        let toggle = events.subscribe(
+            crate::plugins::builtin::plan::PLAN_TOGGLE_CHANNEL,
+            Arc::new(move |_| {
+                let target = if toggle_state.mode().label() == "plan" {
+                    ModeId::normal()
+                } else {
+                    ModeId::new("plan")
+                };
+                let outcome = if toggle_state.knows_mode(target.label()) {
+                    Some(user_mode_switch(&toggle_state, target, false))
+                } else {
+                    None
+                };
+                if let Some(ui) = toggle_state.context().and_then(|context| context.ui_arc()) {
+                    match outcome {
+                        Some(outcome) => {
+                            if let Some(message) = outcome.error {
+                                ui.notify(NotifyLevel::Info, &message);
+                            }
+                        }
+                        None => ui.notify(
+                            NotifyLevel::Warning,
+                            "Plan mode is not defined in this host.",
+                        ),
+                    }
+                }
+            }),
+        );
+        *self
+            .plan_toggle_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(toggle);
+        // Contract cancellation: the plan plugin's `/plan clear --force` asks
+        // this host to abandon the approved plan's contract (the state, the
+        // journal line, and the phase all live here). Only the contract whose
+        // approval id matches is cancelled — a forged id must not drop a run's
+        // gate.
+        let cancel_state = Arc::clone(&self.state);
+        let cancel = events.subscribe(
+            crate::plugins::builtin::plan::PLAN_CANCEL_CHANNEL,
+            Arc::new(move |data| {
+                let Some(id) = data.get("id").and_then(Value::as_str) else {
+                    return;
+                };
+                let reason = data.get("reason").and_then(Value::as_str);
+                cancel_active_contract(&cancel_state, id, reason);
+            }),
+        );
+        *self
+            .plan_cancel_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel);
+    }
+
+    /// Subscribe to the todo builtin's progress channel.
+    ///
+    /// The normal band renders `todos x/y`, and the todo store lives in
+    /// `builtin:todo` — this host never reads it directly. The payload is a
+    /// whole snapshot (`{done,total,inProgress}`), so a dropped message cannot
+    /// make the band drift: the next report overwrites the cell.
+    ///
+    /// Re-subscribing on every bind is deliberate (same reason as
+    /// [`Self::subscribe_plan_bus`]: the bus is per-session).
+    fn subscribe_todo_bus(&self, ctx: &PluginContext) {
+        let Some(events) = ctx.events_arc() else {
+            return;
+        };
+        if let Some(old) = self
+            .todo_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            old.cancel();
+        }
+        let state = Arc::clone(&self.state);
+        let subscription = events.subscribe(
+            crate::plugins::builtin::todo::TODOS_PROGRESS_CHANNEL,
+            Arc::new(move |data| {
+                let total = data.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let done = data.get("done").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let in_progress =
+                    data.get("inProgress").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let line = panel::TodoLine {
+                    done,
+                    total,
+                    in_progress,
+                };
+                *state
+                    .todo_progress
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    line.is_visible().then_some(line);
+                state.refresh_status();
+            }),
+        );
+        *self
+            .todo_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(subscription);
     }
 }
 
@@ -2778,6 +3214,24 @@ impl AgentPlugin for ModePlugin {
             Some("Review pending foreman worker and plan approvals"),
             Some(CommandBackend::Rust(approvals_handler)),
         );
+        // `/check` exists because `--check` had no exit: the flag persisted a
+        // command into `<session>.checks.json` forever, and a session started
+        // with the wrong check could never drop or replace it without deleting
+        // the sidecar by hand.
+        let check_state = Arc::clone(&self.state);
+        let check_handler: CommandHandler = Arc::new(move |args: &str| {
+            let state = Arc::clone(&check_state);
+            let args = args.to_owned();
+            Box::pin(async move { handle_check_command(&state, &args) })
+        });
+        ctx.register_command(
+            CHECK_COMMAND_NAME,
+            Some(
+                "Inspect or change the session's declared verification command: \
+                 /check | /check set <command> | /check clear",
+            ),
+            Some(CommandBackend::Rust(check_handler)),
+        );
         // `ctrl+shift+m` opens the full-screen panel. The shortcut and the
         // `/foreman panel` command share one opener: a keyboard user learns the
         // chord from the band's hint, and a user who prefers typing has the
@@ -2806,6 +3260,16 @@ impl AgentPlugin for ModePlugin {
             "session_start".to_owned(),
             "before_agent_start".to_owned(),
             "tool_call".to_owned(),
+            // The normal band's `running <tool>` segment. Both frames carry a
+            // plain `toolName`, so the handler stores a name and repaints; the
+            // end frame clears the segment when the call that named itself
+            // finishes. This is the only native declaration of these events
+            // beyond the phone bridge, so the loop's observer check turns the
+            // args payload on for interactive runs — which already build it
+            // for the host sink — while a store-less embedder without a sink
+            // keeps the fast path through `handles_event_now`.
+            "tool_execution_start".to_owned(),
+            "tool_execution_end".to_owned(),
             "agent_before_settle".to_owned(),
         ])
     }
@@ -2857,6 +3321,10 @@ impl AgentPlugin for ModePlugin {
             .state
             .active_definition()
             .is_some_and(|definition| definition.accepts_plans);
+        // The progress tool is a normal-mode surface under an approved plan.
+        // In a restrictive mode the definition's fence decides; plan mode has
+        // no contract anyway and foreman delegates.
+        let plan_step_armed = self.state.mode().is_normal() && self.state.plan_step_armed();
         session
             .all_tools()
             .iter()
@@ -2867,6 +3335,16 @@ impl AgentPlugin for ModePlugin {
                 // never advertise it there either.
                 if name == pir_builtin_mode::SUBMIT_PLAN_TOOL && !accepts_plans {
                     return true;
+                }
+                // The progress tool only means something while an approved
+                // plan is executing. It is registered unconditionally (the
+                // plan plugin owns it), so hiding its declaration is how "no
+                // plan, no tool" is expressed.
+                if name == pir_builtin_mode::PLAN_STEP_TOOL && definition.is_none() {
+                    // Armed: never hide it, not even by a lane's narrow set —
+                    // the model must be able to report the approved plan's
+                    // steps. A restrictive definition still decides below.
+                    return !plan_step_armed;
                 }
                 match &definition {
                     Some(definition) => !definition.allows_tool(name),
@@ -2889,17 +3367,35 @@ impl AgentPlugin for ModePlugin {
         // Only the mode-appropriate allowlist: in normal mode the lane narrows
         // the DECLARATION instead (`hidden_tool_declarations`), which leaves
         // every tool callable and only stops advertising it.
-        let definition = self.state.active_definition()?;
-        if !definition.read_only {
-            return None;
-        }
-        Some(
-            definition
-                .allowed_tools
+        //
+        // An armed execution contract additionally insists on `plan_step`:
+        // the model must be able to report checklist progress, and the tool is
+        // not default-active (no plan, no tool).
+        let contract_armed = self.state.mode().is_normal() && self.state.plan_step_armed();
+        let mut names: Vec<String> = self
+            .state
+            .active_definition()
+            .filter(|definition| definition.read_only)
+            .map(|definition| {
+                definition
+                    .allowed_tools
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if contract_armed
+            && !names
                 .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
-        )
+                .any(|name| name == pir_builtin_mode::PLAN_STEP_TOOL)
+        {
+            names.push(pir_builtin_mode::PLAN_STEP_TOOL.to_owned());
+        }
+        if names.is_empty() {
+            None
+        } else {
+            Some(names)
+        }
     }
 
     fn on_event<'a>(&'a self, mut event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
@@ -3027,6 +3523,14 @@ impl AgentPlugin for ModePlugin {
                                     contract.plan.trim(),
                                     MAX_CONTRACT_PLAN_PROMPT_CHARS,
                                 ));
+                                // The checklist is the surface `plan_step` acts
+                                // on, and its ordinals are the tool's `id`s. The
+                                // prose above is free-form: a plan can be written
+                                // without numbers, or the plan message can fall out
+                                // of the context window. Spell the authoritative
+                                // list out so a resumed run does not have to guess
+                                // which ordinal means which step.
+                                append_contract_tasks(&mut prompt, &contract.tasks);
                                 if let Some(verification) = contract.verification.as_ref() {
                                     let text = verification.display();
                                     if !text.trim().is_empty() {
@@ -3064,6 +3568,20 @@ impl AgentPlugin for ModePlugin {
                             block: true,
                             reason: Some(
                                 "submit_plan is only available in plan mode (/mode plan)."
+                                    .to_owned(),
+                            ),
+                            terminate: false,
+                        };
+                    }
+                    // `plan_step` only exists while an approved plan is
+                    // executing, or while a just-completed plan still has
+                    // steps to tick. The declaration gate hides it; this is
+                    // the execution fence for a model that guesses the name.
+                    if tool == pir_builtin_mode::PLAN_STEP_TOOL && !self.state.plan_step_armed() {
+                        return PluginEventOutcome::ToolCall {
+                            block: true,
+                            reason: Some(
+                                "plan_step is only available while an approved plan is executing."
                                     .to_owned(),
                             ),
                             terminate: false,
@@ -3134,20 +3652,61 @@ impl AgentPlugin for ModePlugin {
                                 terminate: false,
                             };
                         }
+                        if let Some(vacuous) =
+                            verification.as_ref().and_then(vacuous_verification_command)
+                        {
+                            return PluginEventOutcome::ToolCall {
+                                block: true,
+                                reason: Some(format!(
+                                    "submit_plan got the always-succeeding command `{vacuous}` \
+                                     as its verification. A check that cannot fail proves \
+                                     nothing, and the approval queue would auto-verify the \
+                                     plan. Name a command that actually exercises the \
+                                     deliverable (a test, a build, or the program's startup \
+                                     and first execution cycle)."
+                                )),
+                                terminate: false,
+                            };
+                        }
                         let tasks = parse_plan_tasks(
                             event
                                 .payload
                                 .get("input")
                                 .and_then(|input| input.get("tasks")),
                         );
+                        if tasks.is_empty() {
+                            return PluginEventOutcome::ToolCall {
+                                block: true,
+                                reason: Some(
+                                    "submit_plan requires `tasks` as a non-empty ordered array of \
+                                     {subject} steps; the checklist is what the panel and the \
+                                     execution run track. Write one deliverable-sized step per \
+                                     entry."
+                                        .to_owned(),
+                                ),
+                                terminate: false,
+                            };
+                        }
+                        if let Some(duplicate) = duplicate_task_subject(&tasks) {
+                            return PluginEventOutcome::ToolCall {
+                                block: true,
+                                reason: Some(format!(
+                                    "submit_plan got two steps with the same subject \
+                                     (`{duplicate}`). Each step must be distinct so plan_step \
+                                     can identify it by its ordinal."
+                                )),
+                                terminate: false,
+                            };
+                        }
                         let (id, created) =
                             self.state.submit_plan(&call_id, &plan, verification, tasks);
                         if created {
                             self.state.notify_level(
                                 NotifyLevel::Warning,
                                 &format!(
-                                    "PLAN APPROVAL: plan `{id}` is waiting. Run /approvals to \
-                                     approve or request changes. End your turn now; the decision \
+                                    "PLAN APPROVAL: plan `{id}` is waiting. Press ctrl+shift+n to \
+                                     review and decide it, or run /plan approve {id} / \
+                                     /plan deny {id} <feedback>. End your turn now; the decision \
                                      arrives as a follow-up (no sleeping/polling)."
                                 ),
                             );
@@ -3261,6 +3820,55 @@ impl AgentPlugin for ModePlugin {
                     }
                     PluginEventOutcome::None
                 }
+                "tool_execution_start" | "tool_execution_end" => {
+                    // The normal band's `running <tool>` segment: track the
+                    // call in flight so a long bash/edit has a name on screen
+                    // after the transcript scrolled it away. Nested calls
+                    // (`parentToolCallId`) are subagent internals — the
+                    // top-level call that started them already names the work,
+                    // and an inner call finishing must not clear it.
+                    if event.payload.get("parentToolCallId").is_some() {
+                        return PluginEventOutcome::None;
+                    }
+                    let call_id = event.str_field("toolCallId").unwrap_or_default();
+                    let tool_name = event.str_field("toolName").unwrap_or_default();
+                    if tool_name.is_empty() {
+                        return PluginEventOutcome::None;
+                    }
+                    let next = if event.name.as_ref() == "tool_execution_start" {
+                        Some((tool_name.to_owned(), call_id.to_owned()))
+                    } else {
+                        None
+                    };
+                    let changed = {
+                        let mut current = self
+                            .state
+                            .running_tool
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match &next {
+                            Some(next) => {
+                                let changed = current.as_ref() != Some(next);
+                                *current = Some(next.clone());
+                                changed
+                            }
+                            // Only the call that named itself clears the row;
+                            // an end frame for an earlier call must not blank a
+                            // newer one that started while it ran.
+                            None => match current.as_ref() {
+                                Some((_, current_call)) if current_call == call_id => {
+                                    *current = None;
+                                    true
+                                }
+                                _ => false,
+                            },
+                        }
+                    };
+                    if changed {
+                        self.state.refresh_status();
+                    }
+                    PluginEventOutcome::None
+                }
                 "agent_before_settle" => match self.state.gate_continuation(event.payload) {
                     Some(result) => PluginEventOutcome::Generic(result),
                     None => PluginEventOutcome::None,
@@ -3296,6 +3904,8 @@ impl AgentPlugin for ModePlugin {
             self.state.restore_from_context(ctx);
         }
         self.state.set_session_identity(ctx);
+        self.subscribe_plan_bus(ctx);
+        self.subscribe_todo_bus(ctx);
         self.state.refresh_status();
         self.state.refresh_approval_status();
     }
@@ -3369,6 +3979,14 @@ fn handle_mode_command(state: &ModeState, args: &str) -> CommandOutcome {
         },
         "auto" => resume_auto_lane_selection(state),
         "normal" => user_mode_switch(state, ModeId::normal(), force),
+        // A machine-readable view of the registry: which modes exist, which
+        // one is live, and each definition's capability flags. A script (or a
+        // user piping the TUI's notice output) needs this to answer "can this
+        // build enter plan?" without parsing the usage sentence.
+        "--json" | "json" => CommandOutcome {
+            ok: true,
+            error: Some(mode_json(state)),
+        },
         // Any other argument is a mode label. The registry decides whether it
         // exists, which is the whole point of plugin-defined modes: `/mode
         // audit` works the moment a plugin registers it, with no engine change.
@@ -3388,6 +4006,98 @@ fn handle_mode_command(state: &ModeState, args: &str) -> CommandOutcome {
             error: Some(mode_usage(state)),
         },
     }
+}
+
+/// Abandon the active execution contract, if it belongs to `approval_id`.
+///
+/// The one place a contract is withdrawn (shared by `/plan clear --force` via
+/// the bus and `/check clear` for a declared-check floor). Clearing is not
+/// completing: the pass markers are dropped, the phase returns to `Idle` (never
+/// `Verified`), and the journal records a `ContractCancelled` line so a resume
+/// can tell an abandoned promise from a kept one.
+fn cancel_active_contract(state: &Arc<ModeState>, approval_id: &str, reason: Option<&str>) {
+    let Some(contract) = state.active_contract() else {
+        return;
+    };
+    // A contract with no approval id is a declared-check floor; it can only be
+    // cleared by `/check clear` (which calls this with the empty id), so match
+    // the ids exactly either way.
+    if contract.approval_id.as_deref().unwrap_or("") != approval_id {
+        return;
+    }
+    *state
+        .active_contract
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state
+        .verification_passed_id
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *state
+        .verified_call
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    state.set_phase_silent(Phase::Idle);
+    state.journal_append(
+        JournalEvent::ContractCancelled {
+            approval_id: contract.approval_id.clone(),
+            reason: reason.map(str::to_owned),
+        },
+        true,
+    );
+    state.refresh_status();
+}
+
+/// `/mode --json`: the registry as one JSON object.
+///
+/// `mode` is the live label (`normal` included), `labels` is every enterable
+/// label this session knows (`normal` first, then the definitions in
+/// registration order), and `definitions` carries each definition's
+/// capability flags — what a script needs to tell a read-only planning mode
+/// from a delegating router without parsing prose.
+fn mode_json(state: &ModeState) -> String {
+    let labels = state.mode_labels();
+    let definitions: Vec<Value> = labels
+        .iter()
+        .filter_map(|label| state.definition(label))
+        .map(|definition| {
+            serde_json::json!({
+                "label": definition.label.as_ref(),
+                "readOnly": definition.read_only,
+                "acceptsPlans": definition.accepts_plans,
+                "wantsSettleHandler": definition.wants_settle_handler,
+                "allowedTools": definition.allowed_tools.iter().copied().collect::<Vec<_>>(),
+                "initialPhase": definition.initial_phase.label(),
+                "subagent": match definition.subagent {
+                    crate::plugins::mode_registry::SubagentPolicy::Delegate => "delegate",
+                    crate::plugins::mode_registry::SubagentPolicy::ReadOnlyChildren => "read-only-children",
+                    crate::plugins::mode_registry::SubagentPolicy::Unrestricted => "unrestricted",
+                },
+            })
+        })
+        .collect();
+    let mut known: Vec<String> = vec![pir_builtin_mode::NORMAL_LABEL.to_owned()];
+    known.extend(labels);
+    let phases: Vec<&str> = [
+        Phase::Idle,
+        Phase::Planning,
+        Phase::Delegating,
+        Phase::Review,
+        Phase::Rework,
+        Phase::Verified,
+        Phase::Unverified,
+    ]
+    .iter()
+    .map(|phase| phase.label())
+    .collect();
+    serde_json::json!({
+        "mode": state.mode().label(),
+        "labels": known,
+        "phase": state.phase().label(),
+        "phases": phases,
+        "definitions": definitions,
+    })
+    .to_string()
 }
 
 /// A `/mode …` the user typed: run the switch, and record the user's choice
@@ -3817,6 +4527,29 @@ fn persisted_declared_checks_with_source(context: &PluginContext) -> (Vec<String
         .map(CheckSource::from_str)
         .unwrap_or(CheckSource::Flag);
     (checks, source)
+}
+
+/// Remove the persisted declared-checks sidecar.
+///
+/// `/check clear` must survive a restart: leaving the file would make the
+/// clear session-only, and the next launch would silently re-arm the check the
+/// user just removed. A missing file is success (nothing to delete).
+fn delete_declared_checks(context: &PluginContext) {
+    let Some(path) = context
+        .session()
+        .and_then(|session| session.session_path())
+        .map(|path| declared_checks_path_for(path.as_ref()))
+    else {
+        return;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => crate::ext_diag!(
+            "[mode] failed to remove declared checks at {}: {error}",
+            path.display()
+        ),
+    }
 }
 
 fn persist_declared_checks(context: &PluginContext, checks: &[String], source: CheckSource) {
@@ -4667,13 +5400,70 @@ fn parse_plan_tasks(input: Option<&Value>) -> Vec<pir_builtin_mode::PlanTask> {
             if subject.is_empty() {
                 return None;
             }
-            let mut task = pir_builtin_mode::PlanTask::new(index as u64 + 1, subject);
-            if let Some(status) = item.get("status").and_then(Value::as_str) {
-                task.status = pir_builtin_mode::PlanTaskStatus::from_label(status);
-            }
-            Some(task)
+            // A submitted plan is a PLAN: every step starts open. Accepting a
+            // `done` here let a model submit a plan that already claims its own
+            // work finished, which the panel then showed as real progress.
+            // Execution is what marks steps done, through `plan_step`.
+            Some(pir_builtin_mode::PlanTask::new(index as u64 + 1, subject))
         })
         .collect()
+}
+
+/// The first duplicated checklist subject, if any. Compared case-insensitively
+/// after trimming: two rows a human cannot tell apart are not two steps.
+fn duplicate_task_subject(tasks: &[pir_builtin_mode::PlanTask]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    for task in tasks {
+        let key = task.subject.trim().to_ascii_lowercase();
+        if !seen.insert(key) {
+            return Some(task.subject.clone());
+        }
+    }
+    None
+}
+
+/// [`vacuous_verification_command`] for a bare command string.
+///
+/// `/check set` takes one command, not a [`Verification`], and must apply the
+/// same refusal: a user typing `true` would arm a gate that can never fail.
+fn vacuous_check_command(command: &str) -> Option<String> {
+    vacuous_verification_command(&Verification(vec![command.to_owned()]))
+}
+
+/// An acceptance command that can never fail, so it can never verify anything.
+///
+/// The plan's verification is the one gate that turns "the model says it is
+/// done" into evidence. A model that cannot think of a real check writes
+/// `true` (or `:`, `exit 0`, an unconditional `echo`), and the gate then
+/// reports VERIFIED without exercising the deliverable. Reject the known
+/// vacuous shapes at submission; the user still approves the plan afterwards.
+///
+/// Deliberately syntactic and tiny: a full shell parser is out of scope, and
+/// a false negative is harmless (the user sees the command in the panel).
+fn vacuous_verification_command(verification: &Verification) -> Option<String> {
+    verification.commands().iter().find_map(|command| {
+        // Compare the whole command after normalizing whitespace and shell
+        // separators, so `true `, `true;`, `:`, and `exit 0` are all caught.
+        let normalized: String = command
+            .trim()
+            .trim_end_matches([';', '&'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lower = normalized.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "true"
+                | ":"
+                | "exit 0"
+                | "exit 0 0"
+                | "cmd /c exit 0"
+                | "cmd /c exit /b 0"
+                | "powershell -command exit 0"
+                | "pwsh -command exit 0"
+        )
+        .then(|| command.trim().to_owned())
+    })
 }
 
 /// Delegation pure functions (approval ids/summaries, subagent-call scanning,
@@ -4703,8 +5493,63 @@ async fn open_foreman_panel(state: &Arc<ModeState>) -> CommandOutcome {
         );
     };
     let source_state = Arc::clone(state);
+    // The panel's a/d/r keys report a decision; this host applies it. The
+    // decision belongs here because the queue, the journal, the worker
+    // allowance and the follow-up message are all this plugin's state — the
+    // panel is a view over it.
+    //
+    // `r` (request changes) collects the feedback through the editor first: a
+    // bare denial tells the model nothing about what to change, and the plan
+    // loop's whole point is that the user can steer the next revision.
+    let decide_state = Arc::clone(state);
+    let decision_ui = Arc::clone(&ui);
+    let decide: overlay::DecisionSink = Arc::new(move |decision: overlay::PanelDecision<'_>| {
+        let state = Arc::clone(&decide_state);
+        let ui = Arc::clone(&decision_ui);
+        let id = decision.id.to_owned();
+        let approved = decision.approved;
+        let request_changes = decision.request_changes;
+        // The overlay's input callback is synchronous; the editor and the
+        // follow-up are async. Spawn so the panel's own key handling never
+        // blocks the render loop on a dialog.
+        tokio::spawn(async move {
+            let feedback = if request_changes {
+                match ui
+                    .editor(
+                        &format!("Deny plan {id} with feedback"),
+                        Some(""),
+                        DialogOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(text) => text
+                        .map(|text| text.trim().to_owned())
+                        .filter(|text| !text.is_empty()),
+                    // A cancelled editor is a cancelled request: do not deny
+                    // behind the user's back.
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            if request_changes && feedback.is_none() {
+                return;
+            }
+            let messages = state.context().and_then(|context| context.messages_arc());
+            if let Some(record) = state.decide_approval(&id, approved) {
+                apply_decision(
+                    &state,
+                    messages.as_deref(),
+                    &record,
+                    approved,
+                    feedback.as_deref(),
+                );
+            }
+        });
+    });
     let factory = Arc::new(overlay::ForemanPanelFactory {
         source: Arc::new(move || source_state.foreman_snapshot()),
+        decide: Some(decide),
     });
     match ui.custom(factory, overlay::panel_options()).await {
         Ok(_) => CommandOutcome {
@@ -4908,6 +5753,141 @@ fn clean_retained_worktrees(state: &ModeState) -> String {
     format!("Cleaned {removed} retained worktree(s); {failed} failed.")
 }
 
+/// `/check`: inspect, replace, or clear the declared verification command.
+///
+/// The `--check` flag had no in-session exit: it wrote `<session>.checks.json`,
+/// the session restored it on every start, and the only way to change it was
+/// to start a new session or delete the sidecar by hand. This command is that
+/// exit.
+///
+/// A change is refused while a run is in flight: the declared check arms the
+/// settle gate at the prompt boundary, so mutating it mid-run would change the
+/// promise a run is already being judged by.
+fn handle_check_command(state: &Arc<ModeState>, args: &str) -> CommandOutcome {
+    let args = args.trim();
+    let (subcommand, rest) = match args.split_once(char::is_whitespace) {
+        Some((head, tail)) => (head.to_ascii_lowercase(), tail.trim()),
+        None => (args.to_ascii_lowercase(), ""),
+    };
+    // Busy guard: the checks arm a contract at the next prompt boundary, so a
+    // change mid-run would retroactively alter what this run is graded on.
+    if let Some(context) = state.context() {
+        if let Some(session) = context.session() {
+            if !session.is_idle() {
+                return CommandOutcome {
+                    ok: false,
+                    error: Some(BUSY_MESSAGE.to_owned()),
+                };
+            }
+        }
+    }
+    match subcommand.as_str() {
+        "" | "show" | "status" => {
+            let checks = state.declared_checks();
+            if checks.is_empty() {
+                return CommandOutcome {
+                    ok: true,
+                    error: Some(
+                        "No declared check in this session. Set one with /check set <command>, \
+                         or start with --check <command>."
+                            .to_owned(),
+                    ),
+                };
+            }
+            let source = state.check_source().as_str();
+            let mut text = format!(
+                "Declared check ({source}): {}",
+                checks
+                    .iter()
+                    .map(|check| format!("`{check}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if state
+                .active_contract()
+                .is_some_and(|contract| !contract.plan.trim().is_empty())
+            {
+                text.push_str(
+                    "\nAn approved plan's contract is active; it takes precedence over this check.",
+                );
+            }
+            CommandOutcome {
+                ok: true,
+                error: Some(text),
+            }
+        }
+        "set" => {
+            let command = rest.trim();
+            if command.is_empty() {
+                return CommandOutcome {
+                    ok: false,
+                    error: Some("Usage: /check set <command>".to_owned()),
+                };
+            }
+            if let Some(vacuous) = vacuous_check_command(command) {
+                return CommandOutcome {
+                    ok: false,
+                    error: Some(format!(
+                        "`{vacuous}` cannot fail, so it would verify nothing. Name a command that \
+                         actually exercises the work."
+                    )),
+                };
+            }
+            state.set_declared_checks(vec![command.to_owned()]);
+            state.set_check_source(CheckSource::Flag);
+            if let Some(context) = state.context() {
+                persist_declared_checks(&context, &[command.to_owned()], CheckSource::Flag);
+            }
+            state.refresh_status();
+            CommandOutcome {
+                ok: true,
+                error: Some(format!(
+                    "Declared check set to `{command}`. The next prompt must run it (verbatim) \
+                     and show a successful result before reporting done."
+                )),
+            }
+        }
+        "clear" => {
+            let had = !state.declared_checks().is_empty();
+            state.set_declared_checks(Vec::new());
+            state.set_check_source(CheckSource::None);
+            // Drop the persisted sidecar: leaving it would make `/check clear`
+            // a session-only change that comes back on the next start.
+            if let Some(context) = state.context() {
+                delete_declared_checks(&context);
+            }
+            // A declared-check floor is the contract a `--check` line armed;
+            // retiring it is what makes the clear real. An approved plan's
+            // contract is NOT touched here (that needs `/plan clear --force`),
+            // so say so instead of pretending the floor never existed.
+            let retired = state
+                .active_contract()
+                .is_some_and(|contract| contract.plan.trim().is_empty());
+            if retired {
+                // Shared with `/plan clear --force`: one cancellation
+                // implementation keeps the journal line and the cleared pass
+                // markers from drifting between the two entry points.
+                cancel_active_contract(state, "", Some("cleared with /check clear"));
+            }
+            state.refresh_status();
+            CommandOutcome {
+                ok: true,
+                error: Some(match (had, retired) {
+                    (true, true) => {
+                        "Declared check cleared; the verification gate is retired.".to_owned()
+                    }
+                    (true, false) => "Declared check cleared.".to_owned(),
+                    (false, _) => "No declared check to clear.".to_owned(),
+                }),
+            }
+        }
+        _ => CommandOutcome {
+            ok: false,
+            error: Some("Usage: /check | /check set <command> | /check clear".to_owned()),
+        },
+    }
+}
+
 async fn handle_approvals_command(state: &Arc<ModeState>, _args: &str) -> CommandOutcome {
     let pending = state.pending_approvals();
     if pending.is_empty() {
@@ -4968,37 +5948,80 @@ async fn run_approval_ui(
         let has_plan = pending
             .iter()
             .any(|approval| approval.kind == ApprovalKind::Plan);
-        let mut options: Vec<SelectOption> = Vec::with_capacity(pending.len() * 3 + 2);
+        // A worker approval starts work in the user's filesystem: name the
+        // directory it will run in. The picker is one line, so keep the tail
+        // (the leaf directory is the identifying part of a long path).
+        let worker_cwd = state
+            .context()
+            .and_then(|context| context.session_arc())
+            .and_then(|session| session.cwd())
+            .map(|cwd| {
+                let text = cwd.to_string_lossy();
+                let tail = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+                if tail.is_empty() {
+                    text.into_owned()
+                } else {
+                    format!("…{}{}", std::path::MAIN_SEPARATOR, tail)
+                }
+            });
+        let mut options: Vec<SelectOption> = Vec::with_capacity(pending.len() * 4 + 2);
+        // Cancel is FIRST, not last. The old order put `Approve worker #…`
+        // under the initial cursor, so a user who opened `/approvals` to look
+        // and pressed Enter approved a delegation by accident — the one
+        // irreversible default in the whole surface. Enter now cancels.
+        options.push(SelectOption::new("Cancel (Esc)", "cancel"));
         for approval in &pending {
             let label = if approval.kind == ApprovalKind::Plan {
                 "plan"
             } else {
                 "worker"
             };
-            let detail = approval_dialog_detail(approval);
+            let mut detail = approval_dialog_detail(approval);
+            if approval.kind == ApprovalKind::Worker {
+                if let Some(cwd) = worker_cwd.as_deref() {
+                    detail.push_str(" · cwd=");
+                    detail.push_str(cwd);
+                }
+            }
             options.push(SelectOption::new(
                 format!("Approve {label} #{} — {detail}", approval.id),
                 format!("approve:{}", approval.id),
             ));
-            options.push(SelectOption::new(
-                format!("Deny {label} #{} — {detail}", approval.id),
-                format!("deny:{}", approval.id),
-            ));
             if approval.kind == ApprovalKind::Plan {
-                // The plan text is far too long for a one-line picker; offer
-                // an explicit read-only view (Esc returns to this menu). It
-                // stays below Approve/Deny so the existing fast path (Enter
-                // approves) is unchanged.
+                // A denial without a reason teaches the model nothing, and the
+                // plan loop's next revision is exactly where the user's
+                // objection belongs. This entry opens the editor first and
+                // denies with the text.
                 options.push(SelectOption::new(
-                    format!("Review plan #{} — {detail}", approval.id),
+                    format!("Deny plan #{} with feedback… — {detail}", approval.id),
+                    format!("deny_feedback:{}", approval.id),
+                ));
+                options.push(SelectOption::new(
+                    format!("Deny plan #{} — {detail}", approval.id),
+                    format!("deny:{}", approval.id),
+                ));
+                // The plan text is far too long for a one-line picker; offer an
+                // explicit read-only view (Esc returns to this menu). It stays
+                // below the decisions, and Cancel leads the whole list.
+                // The title says read-only because the editor below returns an
+                // edited copy that is deliberately discarded.
+                options.push(SelectOption::new(
+                    format!(
+                        "Review plan #{} — {detail} (read-only; edits are not saved)",
+                        approval.id
+                    ),
                     format!("review:{}", approval.id),
+                ));
+            } else {
+                options.push(SelectOption::new(
+                    format!("Deny {label} #{} — {detail}", approval.id),
+                    format!("deny:{}", approval.id),
                 ));
             }
         }
         if pending.len() > 1 {
             options.push(SelectOption::new("Approve all", "approve_all"));
         }
-        options.push(SelectOption::new("Cancel", "cancel"));
         let Some(choice) = ui
             .select(
                 if has_plan {
@@ -5047,7 +6070,7 @@ async fn run_approval_ui(
             for approval in pending {
                 if let Some(record) = state.decide_approval(&approval.id, true) {
                     approved_plan |= record.kind == ApprovalKind::Plan;
-                    apply_decision(state, messages.as_deref(), &record, true);
+                    apply_decision(state, messages.as_deref(), &record, true, None);
                     count += 1;
                 }
             }
@@ -5064,14 +6087,49 @@ async fn run_approval_ui(
         };
         let approved = match decision {
             "approve" => true,
-            "deny" => false,
+            "deny" | "deny_feedback" => false,
             _ => return "Approval cancelled.".to_owned(),
         };
+        // The feedback entry runs the editor before the decision, so a
+        // cancelled editor leaves the request queued instead of denying it
+        // behind the user's back. A dismissed editor arrives as `Ok(None)` —
+        // the same "no decision" as an error.
+        let mut feedback: Option<String> = None;
+        if decision == "deny_feedback" {
+            match ui
+                .editor(
+                    &format!("Deny plan {id} with feedback"),
+                    Some(""),
+                    DialogOptions::default(),
+                )
+                .await
+            {
+                Ok(Some(text)) => {
+                    let text = text.trim().to_owned();
+                    if text.is_empty() {
+                        return "Approval cancelled.".to_owned();
+                    }
+                    feedback = Some(text);
+                }
+                Ok(None) | Err(_) => return "Approval cancelled.".to_owned(),
+            }
+        }
         if let Some(record) = state.decide_approval(id, approved) {
-            apply_decision(state, messages.as_deref(), &record, approved);
+            apply_decision(
+                state,
+                messages.as_deref(),
+                &record,
+                approved,
+                feedback.as_deref(),
+            );
             return match (record.kind == ApprovalKind::Plan, approved) {
                 (true, true) => format!(
                     "Approved plan {}; switching to normal mode to execute the verification contract.",
+                    record.id
+                ),
+                (true, false) if feedback.is_some() => format!(
+                    "Denied plan {} with feedback. Still in plan mode; the model revises the plan \
+                     with your notes.",
                     record.id
                 ),
                 (true, false) => format!(
@@ -5091,12 +6149,45 @@ const EXECUTION_CONTRACT_SECTION: &str = "execution_contract";
 /// approval follow-up and the journal; repeating it on every turn was pure
 /// context cost (and cache_read kept paying for it).
 const MAX_CONTRACT_PLAN_PROMPT_CHARS: usize = 2000;
+
+/// Append the approved checklist to an execution prompt, in the exact ordinals
+/// `plan_step` accepts.
+///
+/// Only open steps are listed: a resumed run after a crash should not re-read
+/// work it already reported done, and "all steps done" is itself useful signal
+/// for the final verification. An empty checklist prints nothing — a contract
+/// from before `tasks` existed must not grow a fake section.
+fn append_contract_tasks(prompt: &mut String, tasks: &[pir_builtin_mode::PlanTask]) {
+    use pir_builtin_mode::PlanTaskStatus;
+    if tasks.is_empty() {
+        return;
+    }
+    let done = tasks
+        .iter()
+        .filter(|task| task.status == PlanTaskStatus::Done)
+        .count();
+    prompt.push_str(&format!(
+        "\n\nPlan checklist ({done}/{} done). Call `plan_step` with these exact ids:\n",
+        tasks.len()
+    ));
+    for task in tasks {
+        let mark = match task.status {
+            PlanTaskStatus::Done => '✓',
+            PlanTaskStatus::InProgress => '◐',
+            PlanTaskStatus::Pending => '○',
+        };
+        prompt.push_str(&format!("  {mark} {} {}\n", task.id, task.subject));
+    }
+}
 const EXECUTION_CONTRACT_PROMPT_HEAD: &str = r#"<execution_contract>
 An approved plan is active for this run. It is the only active plan: ignore
 any earlier plan text in this conversation that conflicts with it. Keep it as
 the acceptance contract:
 "#;
 const EXECUTION_CONTRACT_PROMPT_TAIL: &str = r#"
+The plan's ordered steps live in `<session>.plan.json`; call `plan_step` with
+the step ordinal when you start and finish each one, so the checklist and the
+status band track the real work instead of the submission snapshot.
 Before reporting done you MUST actually run a verification command with the
 available tools and observe a successful result. Saying "verified" or reasoning
 about correctness is not verification: a real tool result with a zero exit
@@ -5200,6 +6291,7 @@ fn apply_decision(
     messages: Option<&dyn crate::plugins::services::MessageService>,
     record: &ApprovalRecord,
     approved: bool,
+    feedback: Option<&str>,
 ) {
     if record.kind == ApprovalKind::Plan {
         if approved {
@@ -5233,7 +6325,7 @@ fn apply_decision(
         }
     }
     if let Some(messages) = messages {
-        send_approval_message(messages, record, approved);
+        send_approval_message(messages, record, approved, feedback);
     }
 }
 
@@ -5257,6 +6349,7 @@ fn send_approval_message(
     messages: &dyn crate::plugins::services::MessageService,
     record: &ApprovalRecord,
     approved: bool,
+    feedback: Option<&str>,
 ) {
     let content = if record.kind == ApprovalKind::Plan {
         if approved {
@@ -5266,6 +6359,10 @@ fn send_approval_message(
                  now. Use the appropriate tools and verify the result before reporting done.",
                 record.id, plan
             );
+            // The checklist is the authoritative step list; the prose above is
+            // free-form and may not be numbered at all. Hand the model the same
+            // ordinals the panel shows and `plan_step` accepts.
+            append_contract_tasks(&mut content, &record.tasks);
             if let Some(verification) = record.verification.as_ref() {
                 let text = verification.display();
                 if !text.trim().is_empty() {
@@ -5278,12 +6375,21 @@ fn send_approval_message(
             }
             content
         } else {
-            format!(
-                "PLAN DENIED: the user did not approve plan `{}`. Revise it or ask a clarifying \
-                 question, then call submit_plan again; follow any feedback the user adds in \
-                 their next message.",
+            let mut content = format!(
+                "PLAN DENIED: the user did not approve plan `{}`. Revise it and call submit_plan \
+                 again.",
                 record.id
-            )
+            );
+            if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty()) {
+                content.push_str("\n\nUser feedback:\n");
+                content.push_str(feedback);
+            } else {
+                content.push_str(
+                    "\n\nNo feedback was provided; look for a clarifying question from the user \
+                     in their next message.",
+                );
+            }
+            content
         }
     } else if approved {
         format!(

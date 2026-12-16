@@ -392,6 +392,12 @@ impl ModeRegistry {
                     "switchMessage": definition.switch_message,
                     "wantsSettleHandler": definition.wants_settle_handler,
                     "announceOnResume": definition.announce_on_resume,
+                    "acceptsPlans": definition.accepts_plans,
+                    "subagent": match definition.subagent {
+                        SubagentPolicy::Unrestricted => "unrestricted",
+                        SubagentPolicy::ReadOnlyChildren => "readOnlyChildren",
+                        SubagentPolicy::Delegate => "delegate",
+                    },
                 })
             })
             .collect();

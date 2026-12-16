@@ -1393,6 +1393,69 @@ pub fn hotkeys_text(sections: &[(&str, Vec<(String, String)>)]) -> String {
     lines.join("\n")
 }
 
+/// The `/help` body (upstream `handleHelpCommand`'s command listing).
+///
+/// The first line keeps the historical `Commands: …` prefix (the startup
+/// hint and the old notice both pointed at it) but the list comes from the
+/// LIVE registries: the builtin autocomplete table (which `builtin_action`
+/// routes), the host's native plugin commands (`/plan`, `/check`, `/todos`,
+/// …), and the loaded extensions. The old hardcoded string predated the
+/// plugin era and silently omitted every native command — the one surface a
+/// user consults to find them.
+///
+/// Order is stable and deduplicated: builtins in their table order, then
+/// native names sorted, then extensions sorted. A native or extension name
+/// that shadows a builtin is listed once (whichever registry wins dispatch is
+/// outside this renderer's knowledge; the loader's own precedence applies).
+pub fn help_text(native: &[String], extensions: &[String]) -> String {
+    let builtins: Vec<String> = crate::autocomplete::builtin_commands()
+        .into_iter()
+        .map(|command| command.name)
+        .collect();
+    let mut seen: std::collections::BTreeSet<&str> = builtins.iter().map(String::as_str).collect();
+    let mut lines = vec![format!(
+        "Commands: {} · ! runs bash",
+        builtins
+            .iter()
+            .map(|name| format!("/{name}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )];
+    let mut sorted_native: Vec<&String> = native
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .collect();
+    sorted_native.sort();
+    sorted_native.dedup();
+    if !sorted_native.is_empty() {
+        lines.push(format!(
+            "Native: {}",
+            sorted_native
+                .iter()
+                .map(|name| format!("/{name}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    let mut sorted_extensions: Vec<&String> = extensions
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .collect();
+    sorted_extensions.sort();
+    sorted_extensions.dedup();
+    if !sorted_extensions.is_empty() {
+        lines.push(format!(
+            "Extensions: {}",
+            sorted_extensions
+                .iter()
+                .map(|name| format!("/{name}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    lines.join("\n")
+}
+
 /// The `/hotkeys` "Extensions" section rows (upstream
 /// `handleHotkeysCommand`'s extension-registered shortcuts block,
 /// interactive-mode.ts:6901-6914): one `(key — description)` row per

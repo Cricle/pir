@@ -267,6 +267,9 @@ pub use pir_session::session_manager;
 pub mod shell_embed;
 pub mod skills;
 pub mod system_prompt;
+// Shared lowercase-hex / SHA-256 helpers (one implementation instead of a
+// private copy in checkpoints, bedrock, the catalog and the SSH client).
+pub mod util;
 
 // Portable telemetry core, now its own crate (`pir-telemetry`): vendor-neutral
 // spans/metrics/propagation/trace-store over pure std + serde_json, with no

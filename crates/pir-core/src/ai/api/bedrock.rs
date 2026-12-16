@@ -1908,10 +1908,7 @@ fn civil_from_days(days: i64) -> (i64, u64, u64) {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex_encode(&hasher.finalize())
+    crate::util::sha256_hex(data)
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> AiResult<Vec<u8>> {
@@ -1925,11 +1922,5 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> AiResult<Vec<u8>> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(*byte >> 4) as usize] as char);
-        out.push(HEX[(*byte & 0xf) as usize] as char);
-    }
-    out
+    crate::util::hex_encode(bytes)
 }

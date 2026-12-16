@@ -1733,6 +1733,10 @@ const KEYBINDING_ACTIONS: &[(&str, &str)] = &[
     ("app.model.cycleBackward", "Cycle to previous model"),
     ("app.model.select", "Open model selector"),
     ("app.tools.expand", "Toggle tool output"),
+    (
+        "app.tools.output",
+        "Page the last finished tool call's output",
+    ),
     ("app.thinking.toggle", "Toggle thinking blocks"),
     (
         "app.session.toggleNamedFilter",

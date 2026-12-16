@@ -86,6 +86,8 @@ mod phone_live_session;
 mod phone_session_bridge;
 #[path = "pi_shims.rs"]
 mod pi_shims;
+#[path = "plan_panel_flow.rs"]
+mod plan_panel_flow;
 #[path = "plugin_renderer_completion.rs"]
 mod plugin_renderer_completion;
 #[path = "plugin_services_hardening.rs"]

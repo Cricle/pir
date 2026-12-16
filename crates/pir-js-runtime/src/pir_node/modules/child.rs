@@ -1695,10 +1695,12 @@ pub fn zlib_op(op: &str, payload: &JsonValue) -> NodeResult {
                 payload_bool(payload, "rejectGarbageAfterEnd"),
             )?
         }
+        #[cfg(feature = "zstd")]
         "zstdCompress" => (
             zlib_zstd_compress(&data, payload, dictionary.as_deref(), max_output)?,
             data.len(),
         ),
+        #[cfg(feature = "zstd")]
         "zstdDecompress" => (
             zlib_zstd_decompress(
                 &data,
@@ -1710,6 +1712,13 @@ pub fn zlib_op(op: &str, payload: &JsonValue) -> NodeResult {
             )?,
             data.len(),
         ),
+        #[cfg(not(feature = "zstd"))]
+        "zstdCompress" | "zstdDecompress" => {
+            return Err(NodeError::new(
+                "ENOSYS",
+                "zstd support not compiled in (enable the `zstd` feature)",
+            ))
+        }
         "inflate" | "inflateSync" => zlib_inflate(
             &data,
             true,
@@ -2475,6 +2484,7 @@ fn brotli_decoder_error(code: i32) -> NodeError {
     error
 }
 
+#[cfg(feature = "zstd")]
 fn zlib_zstd_compress(
     data: &[u8],
     payload: &JsonValue,
@@ -2539,6 +2549,7 @@ fn zlib_zstd_compress(
     zlib_check_output_limit(out, max_output)
 }
 
+#[cfg(feature = "zstd")]
 fn zlib_zstd_decompress(
     data: &[u8],
     dictionary: Option<&[u8]>,

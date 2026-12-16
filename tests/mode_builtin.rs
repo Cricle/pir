@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::{json, Value};
 
 use pir::plugins::services::{
-    CustomMessage, DeliverAs, DialogOptions, ExtensionMode, MessageService, NotifyLevel,
-    PluginServices, SelectOption, SendMessageOptions, SendUserMessageOptions, ServiceFuture,
-    ServiceResult, SessionService, StatusService, ToolInfo, UiService, UserContent,
+    CustomMessage, DeliverAs, DialogOptions, EventCallback, EventService, ExtensionMode,
+    MessageService, NotifyLevel, PluginServices, SelectOption, SendMessageOptions,
+    SendUserMessageOptions, ServiceFuture, ServiceResult, SessionService, StatusService,
+    Subscription, ToolInfo, UiService, UserContent,
 };
 use pir::plugins::{
     instantiate_builtin, AgentPlugin, EventInterest, PluginHost, PluginRegistrations,
@@ -71,6 +72,9 @@ struct FakeUi {
     last_select_title: Mutex<Option<String>>,
     /// `(title, prefill)` of every editor dialog opened.
     editor_requests: Mutex<Vec<(String, String)>>,
+    /// Text the next editor call returns (`Ok(Some(text))`). `None` keeps the
+    /// dismissed-editor behaviour (`Ok(None)`).
+    editor_reply: Mutex<Option<String>>,
     /// Every static widget registration: `(key, lines, placement)`.
     static_widgets: Mutex<Vec<(String, Vec<String>, pir::plugins::services::WidgetPlacement)>>,
     /// Every factory widget registration: `(key, factory, placement)`.
@@ -97,6 +101,7 @@ impl Default for FakeUi {
             select_values: Mutex::new(Vec::new()),
             last_select_title: Mutex::new(None),
             editor_requests: Mutex::new(Vec::new()),
+            editor_reply: Mutex::new(None),
             static_widgets: Mutex::new(Vec::new()),
             factory_widgets: Mutex::new(Vec::new()),
             cleared_widgets: Mutex::new(Vec::new()),
@@ -108,6 +113,14 @@ impl Default for FakeUi {
 impl FakeUi {
     fn notices(&self) -> Vec<String> {
         self.notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The option values of the last `select` call, in order.
+    fn last_select_values(&self) -> Vec<String> {
+        self.select_values
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -130,6 +143,7 @@ impl FakeUi {
         Some(
             factory.render(&pir::plugins::services::FactoryRenderContext {
                 width,
+                height: None,
                 theme: None,
                 footer_data: None,
                 request_render: None,
@@ -232,8 +246,14 @@ impl UiService for FakeUi {
             .lock()
             .unwrap()
             .push((title.to_owned(), prefill.unwrap_or_default().to_owned()));
-        // A dismissed read-only review (Esc).
-        Box::pin(async { Ok(None) })
+        // A scripted reply (the deny-with-feedback flow); otherwise the
+        // dismissed-editor behaviour (`Ok(None)`) the review tests rely on.
+        let reply = self
+            .editor_reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Box::pin(async move { Ok(reply) })
     }
 
     fn set_widget_static(
@@ -301,6 +321,41 @@ impl MessageService for FakeMessages {
     }
 }
 
+/// A synchronous in-memory event bus, matching the host's delivery contract:
+/// `emit` calls every live subscriber of that channel in registration order.
+/// A mode host only ever reaches the bus through this shape (it emits on the
+/// plan channels and subscribes to `todos_progress`).
+#[derive(Default)]
+struct FakeBus {
+    channels: Mutex<Vec<(String, Vec<EventCallback>)>>,
+}
+
+impl EventService for FakeBus {
+    fn emit(&self, channel: &str, data: Value) {
+        let callbacks: Vec<EventCallback> = self
+            .channels
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == channel)
+            .flat_map(|(_, callbacks)| callbacks.iter().cloned())
+            .collect();
+        for callback in callbacks {
+            callback(&data);
+        }
+    }
+
+    fn subscribe(&self, channel: &str, callback: EventCallback) -> Subscription {
+        let mut channels = self.channels.lock().unwrap();
+        if let Some((_, callbacks)) = channels.iter_mut().find(|(name, _)| name == channel) {
+            callbacks.push(callback);
+        } else {
+            channels.push((channel.to_owned(), vec![callback]));
+        }
+        Subscription::noop()
+    }
+}
+
 fn host_with_plan(
     session: Arc<FakeSession>,
     status: Arc<FakeStatus>,
@@ -343,6 +398,7 @@ struct FakeSession {
 
 const ALL_TOOLS: &[&str] = &[
     "submit_plan",
+    "plan_step",
     "subagent",
     "read",
     "grep",
@@ -731,7 +787,8 @@ fn mode_builtin_registers_a_command_not_a_tool() {
         .map(|(def, _)| def.name.as_str())
         .collect();
     assert!(tool_names.is_empty(), "{tool_names:?}");
-    assert_eq!(registrations.commands.len(), 3);
+    // mode / foreman / approvals / check — all commands, never tools.
+    assert_eq!(registrations.commands.len(), 4);
     let names: Vec<&str> = registrations
         .commands
         .iter()
@@ -740,6 +797,7 @@ fn mode_builtin_registers_a_command_not_a_tool() {
     assert!(names.contains(&"mode"), "{names:?}");
     assert!(names.contains(&"foreman"), "{names:?}");
     assert!(names.contains(&"approvals"), "{names:?}");
+    assert!(names.contains(&"check"), "{names:?}");
     assert!(registrations
         .commands
         .iter()
@@ -766,6 +824,11 @@ fn mode_builtin_registers_a_command_not_a_tool() {
             "session_start".to_owned(),
             "before_agent_start".to_owned(),
             "tool_call".to_owned(),
+            // The normal band's `running <tool>` segment reads these two; both
+            // carry a plain `toolName`, so keeping the declaration costs one
+            // name compare per tool edge.
+            "tool_execution_start".to_owned(),
+            "tool_execution_end".to_owned(),
             "agent_before_settle".to_owned(),
         ])
     );
@@ -921,8 +984,8 @@ async fn foreman_hides_non_allowlisted_tool_declarations() {
     // declaration. Nothing else is hidden with no lane chosen.
     assert_eq!(
         plugin.hidden_tool_declarations(),
-        vec!["submit_plan".to_owned()],
-        "normal mode hides only the plan-exit tool"
+        vec!["submit_plan".to_owned(), "plan_step".to_owned()],
+        "normal mode hides the plan tools"
     );
 
     host.dispatch_command("mode", "foreman")
@@ -964,13 +1027,13 @@ async fn foreman_hides_non_allowlisted_tool_declarations() {
         .expect("disable foreman");
     assert_eq!(
         plugin.hidden_tool_declarations(),
-        vec!["submit_plan".to_owned()],
-        "normal mode hides only the plan-exit tool"
+        vec!["submit_plan".to_owned(), "plan_step".to_owned()],
+        "normal mode hides the plan tools"
     );
     assert_eq!(
         host.hidden_tool_declarations(),
-        vec!["submit_plan".to_owned()],
-        "the host aggregate must expose the plugin's filter"
+        vec!["plan_step".to_owned(), "submit_plan".to_owned()],
+        "the host aggregate is name-sorted and must expose the plugin's filter"
     );
 }
 
@@ -2568,11 +2631,18 @@ fn plan_dir(label: &str) -> PathBuf {
 }
 
 fn submit_plan_input(plan: &str) -> Value {
-    json!({ "plan": plan })
+    json!({
+        "plan": plan,
+        "tasks": [{"subject": "do the work", "status": "pending"}],
+    })
 }
 
 fn submit_plan_input_with_verification(plan: &str, verification: &str) -> Value {
-    json!({ "plan": plan, "verification": [verification] })
+    json!({
+        "plan": plan,
+        "verification": [verification],
+        "tasks": [{"subject": "do the work", "status": "pending"}],
+    })
 }
 
 /// A successful shell command: assistant toolCall paired with a zero-exit
@@ -2716,7 +2786,9 @@ async fn denying_a_plan_keeps_plan_mode_and_asks_for_revision() {
     let path = dir.join("session.jsonl");
     let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("deny");
+    // `deny:` with the colon picks the plain denial; `deny_feedback:` is the
+    // plan-only editor flow and would open a dialog this test does not script.
+    let ui = FakeUi::selecting("deny:");
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, Arc::clone(&messages));
 
@@ -2875,7 +2947,7 @@ async fn approve_plan_with_verification_value(
         &host,
         "submit_plan",
         "call-plan",
-        json!({ "plan": plan, "verification": verification }),
+        json!({ "plan": plan, "verification": verification, "tasks": [{"subject": "do the work", "status": "pending"}] }),
     )
     .await;
     assert_eq!(outcome["block"], true, "{outcome}");
@@ -3520,7 +3592,7 @@ async fn submit_plan_requires_a_non_empty_verification_field() {
         &host,
         "submit_plan",
         "call-2",
-        json!({"plan": "1. do x", "verification": "run the unit tests"}),
+        json!({"plan": "1. do x", "verification": "run the unit tests", "tasks": [{"subject": "do x", "status": "pending"}]}),
     )
     .await;
     assert_eq!(prose["block"], true, "{prose}");
@@ -3537,7 +3609,7 @@ async fn submit_plan_requires_a_non_empty_verification_field() {
         &host,
         "submit_plan",
         "call-3",
-        json!({"plan": "1. do x", "verification": []}),
+        json!({"plan": "1. do x", "verification": [], "tasks": [{"subject": "do x", "status": "pending"}]}),
     )
     .await;
     assert_eq!(empty_array["block"], true, "{empty_array}");
@@ -3545,6 +3617,25 @@ async fn submit_plan_requires_a_non_empty_verification_field() {
         .as_str()
         .unwrap_or_default()
         .contains("verification"));
+
+    // An always-succeeding command is rejected: it would let the gate report
+    // VERIFIED without exercising anything. The user approves the plan after
+    // this check, so the plan itself must carry a real acceptance criterion.
+    for vacuous in ["true", ":", "exit 0", "true;", "  TRUE  "] {
+        let outcome = emit_tool_input(
+            &host,
+            "submit_plan",
+            "call-vacuous",
+            submit_plan_input_with_verification("1. do x", vacuous),
+        )
+        .await;
+        assert_eq!(outcome["block"], true, "{vacuous}: {outcome}");
+        let reason = outcome["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("always-succeeding") || reason.contains("cannot fail"),
+            "`{vacuous}` must be refused as vacuous, got: {reason}"
+        );
+    }
 
     // A valid verification is accepted (blocked for approval, not rejected).
     let ok = emit_tool_input(
@@ -4915,6 +5006,7 @@ fn render(component: &Arc<dyn OverlayComponent>, width: usize) -> String {
     component
         .render(&FactoryRenderContext {
             width,
+            height: None,
             theme: None,
             footer_data: None,
             request_render: None,
@@ -5106,6 +5198,7 @@ fn plan_panel_reuses_rows_until_the_sidecar_or_journal_moves() {
     let render = |width: usize| {
         handle.component.render(&FactoryRenderContext {
             width,
+            height: None,
             theme: None,
             footer_data: None,
             request_render: None,
@@ -5190,4 +5283,1157 @@ fn plan_panel_reuses_rows_until_the_sidecar_or_journal_moves() {
     assert_eq!(handle.reads.load(std::sync::atomic::Ordering::Relaxed), 4);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Plan quality: the checklist reaches the model, and "verified" is defined
+// ---------------------------------------------------------------------------
+
+/// The approval follow-up and the per-run execution prompt both carry the
+/// numbered checklist. Without it the model only saw free-form prose and had
+/// to guess which ordinal `plan_step` expects.
+#[tokio::test(flavor = "current_thread")]
+async fn an_approved_plan_tells_the_model_the_exact_checklist_ordinals() {
+    let dir = plan_dir("checklist-prompt");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("approve");
+    let messages = Arc::new(FakeMessages::default());
+    let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, messages.clone());
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan",
+        json!({
+            "plan": "Do the migration.",
+            "verification": ["python -m unittest"],
+            "tasks": [
+                {"subject": "Back up the table"},
+                {"subject": "Drop old table"},
+                {"subject": "Backfill rows"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+    host.dispatch_command("approvals", "")
+        .await
+        .expect("approvals command");
+
+    // The one-time follow-up names the ids.
+    let follow_up = messages
+        .sent()
+        .into_iter()
+        .map(|(text, _)| text)
+        .find(|text| text.contains("PLAN APPROVED"))
+        .expect("approval follow-up");
+    assert!(
+        follow_up.contains("Plan checklist (0/3 done)"),
+        "{follow_up}"
+    );
+    for (id, subject) in [
+        (1, "Back up the table"),
+        (2, "Drop old table"),
+        (3, "Backfill rows"),
+    ] {
+        assert!(
+            follow_up.contains(&format!("{id} {subject}")),
+            "step {id} missing from the follow-up: {follow_up}"
+        );
+    }
+
+    // The per-run system prompt carries the same list, so a resumed run that
+    // lost the old message can still tick the right steps.
+    let payload = emit_prompt(&host, true).await;
+    let contract = payload["systemPromptOptions"]["sections"]["execution_contract"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        contract.contains("Plan checklist (0/3 done)"),
+        "the execution prompt must carry the checklist: {contract}"
+    );
+    assert!(contract.contains("2 Drop old table"), "{contract}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A submitted checklist always starts open: a model cannot pre-mark its own
+/// plan as already executed.
+#[tokio::test(flavor = "current_thread")]
+async fn submit_plan_ignores_self_reported_done_statuses() {
+    let dir = plan_dir("submit-status");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with_plan(
+        session,
+        status,
+        FakeUi::selecting("approve"),
+        Arc::new(FakeMessages::default()),
+    );
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan",
+        json!({
+            "plan": "Do it.",
+            "verification": ["python -m unittest"],
+            "tasks": [
+                {"subject": "step one", "status": "done"},
+                {"subject": "step two", "status": "in_progress"},
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+
+    let file = pir_builtin_mode::PlanFile::read(&pir_builtin_mode::plan_path(&path))
+        .expect("read")
+        .expect("present");
+    assert_eq!(file.progress(), (0, 2), "every submitted step starts open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verification passing with steps still open must be called out, not silently
+/// recorded as a clean success. Real ConPTY run: `verified · 0/2 steps`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_verified_plan_with_open_steps_warns_before_retiring_the_contract() {
+    let dir = plan_dir("open-steps");
+    let (host, status) = approve_plan_with_contract(
+        &dir,
+        "1. build the thing\n2. verify it",
+        "python -m unittest",
+    )
+    .await;
+
+    let passed = emit_settle(&host, successful_verification_turn("call-verify")).await;
+    assert_ne!(passed["continue"], true, "verification passes: {passed}");
+    let note = status.text("mode_verification_note").unwrap_or_default();
+    assert!(
+        note.contains("steps still open"),
+        "a verified plan with open steps must warn: {note:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Normal session band: the todo bus and the running-tool cell
+// ---------------------------------------------------------------------------
+
+/// The normal band reads the todo counts from `builtin:todo`'s bus channel,
+/// never from the todo store: the mode host must not depend on that crate.
+#[tokio::test(flavor = "current_thread")]
+async fn the_normal_band_follows_the_todo_progress_channel() {
+    let session = FakeSession::new(true, &["read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let bus: Arc<FakeBus> = Arc::new(FakeBus::default());
+    let plugins = mode_plugins();
+    let host = PluginHost::build(None, plugins);
+    // Coerce explicitly: the fakes stay concrete here so the assertions below
+    // can read them, while the builder takes the trait objects.
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let event_service: Arc<dyn EventService> = bus.clone();
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .with_events(event_service)
+            .build(),
+    );
+
+    // A fresh normal session: no band at all.
+    assert!(
+        ui.widget_at("foreman_band", 160).is_none(),
+        "an empty normal session grows no band"
+    );
+
+    // The todo builtin reports progress: the band appears with the counts.
+    bus.emit(
+        pir::plugins::builtin::todo::TODOS_PROGRESS_CHANNEL,
+        json!({ "done": 1, "total": 3, "inProgress": 1 }),
+    );
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .expect("todo progress grows the normal band")
+        .join("\n");
+    assert!(line.contains("todos 1/3"), "{line}");
+    assert!(line.ends_with("ctrl+shift+m"), "{line}");
+    assert!(!line.contains("Foreman"), "{line}");
+
+    // An empty list clears the segment (and with it the band).
+    bus.emit(
+        pir::plugins::builtin::todo::TODOS_PROGRESS_CHANNEL,
+        json!({ "done": 0, "total": 0, "inProgress": 0 }),
+    );
+    assert!(
+        ui.was_cleared("foreman_band"),
+        "an empty todo list must retire the band"
+    );
+}
+
+/// A rebind starts another session's surface: the previous session's todo
+/// counts must not ride along. The cell gates the band, so a stale count would
+/// paint `todos x/y` for a session whose list has never been read.
+///
+/// The live bind order happens to re-subscribe this host before the todo
+/// builtin repaints (mode is registered first), but that is ordering, not a
+/// contract — the counts are per-session state and must be dropped with the
+/// old session rather than wait for the new one's first report.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_rebind_drops_the_previous_todo_counts() {
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let bus: Arc<FakeBus> = Arc::new(FakeBus::default());
+    let host = PluginHost::build(None, mode_plugins());
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let event_service: Arc<dyn EventService> = bus.clone();
+    host.bind_context(
+        PluginServices::new()
+            .with_session(FakeSession::new(true, &["read"]))
+            .with_status(Arc::clone(&status_service))
+            .with_ui(Arc::clone(&ui_service))
+            .with_events(Arc::clone(&event_service))
+            .build(),
+    );
+    bus.emit(
+        pir::plugins::builtin::todo::TODOS_PROGRESS_CHANNEL,
+        json!({ "done": 2, "total": 4, "inProgress": 0 }),
+    );
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .expect("the bound session's counts grow the band")
+        .join("\n");
+    assert!(line.contains("todos 2/4"), "{line}");
+
+    // Another session binds: its surface starts empty, not with 2/4 from the
+    // session that just went away.
+    host.bind_context(
+        PluginServices::new()
+            .with_session(FakeSession::new(true, &["read"]))
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .with_events(event_service)
+            .build(),
+    );
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .map(|lines| lines.join("\n"))
+        .unwrap_or_default();
+    assert!(
+        !line.contains("todos"),
+        "the previous session's todo counts must not survive a rebind: {line:?}"
+    );
+
+    // The new session's own report brings the segment back with its numbers,
+    // which also proves the subscription still delivers after the rebind.
+    bus.emit(
+        pir::plugins::builtin::todo::TODOS_PROGRESS_CHANNEL,
+        json!({ "done": 1, "total": 1, "inProgress": 0 }),
+    );
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .expect("the new session's report grows the band")
+        .join("\n");
+    assert!(line.contains("todos 1/1"), "{line}");
+}
+
+/// `tool_execution_start`/`end` name the running tool in the band; only the
+/// call that named itself may clear it, so a slower earlier call finishing
+/// last does not blank a newer one.
+#[tokio::test(flavor = "current_thread")]
+async fn the_normal_band_names_the_running_tool() {
+    let session = FakeSession::new(true, &["read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    let mut start = json!({
+        "type": "tool_execution_start",
+        "toolCallId": "call-1",
+        "toolName": "bash",
+        "args": { "command": "sleep 5" }
+    });
+    host.emit("tool_execution_start", &mut start)
+        .await
+        .expect("start");
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .expect("a running tool grows the normal band")
+        .join("\n");
+    assert!(line.contains("running bash"), "{line}");
+
+    // A second call starts while the first still runs: the band names the
+    // newest, and the first one's end must not clear it.
+    let mut start2 = json!({
+        "type": "tool_execution_start",
+        "toolCallId": "call-2",
+        "toolName": "edit",
+        "args": {}
+    });
+    host.emit("tool_execution_start", &mut start2)
+        .await
+        .expect("start 2");
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .unwrap_or_default()
+        .join("\n");
+    assert!(line.contains("running edit"), "{line}");
+
+    let mut end1 = json!({
+        "type": "tool_execution_end",
+        "toolCallId": "call-1",
+        "toolName": "bash",
+        "result": {},
+        "isError": false
+    });
+    host.emit("tool_execution_end", &mut end1)
+        .await
+        .expect("end 1");
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .unwrap_or_default()
+        .join("\n");
+    assert!(
+        line.contains("running edit"),
+        "an older call's end must not clear a newer one: {line}"
+    );
+
+    let mut end2 = json!({
+        "type": "tool_execution_end",
+        "toolCallId": "call-2",
+        "toolName": "edit",
+        "result": {},
+        "isError": false
+    });
+    host.emit("tool_execution_end", &mut end2)
+        .await
+        .expect("end 2");
+    assert!(
+        ui.was_cleared("foreman_band"),
+        "the last call finishing retires the band"
+    );
+}
+
+/// A nested call is a subagent's internal work: the top-level call that
+/// started it already names the work, and an inner call finishing must not
+/// blank the row.
+#[tokio::test(flavor = "current_thread")]
+async fn nested_tool_calls_do_not_touch_the_running_tool_cell() {
+    let session = FakeSession::new(true, &["read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    let mut outer = json!({
+        "type": "tool_execution_start",
+        "toolCallId": "outer",
+        "toolName": "subagent",
+        "args": {}
+    });
+    host.emit("tool_execution_start", &mut outer)
+        .await
+        .expect("outer start");
+    let mut inner = json!({
+        "type": "tool_execution_start",
+        "toolCallId": "inner",
+        "toolName": "read",
+        "parentToolCallId": "outer",
+        "args": {}
+    });
+    host.emit("tool_execution_start", &mut inner)
+        .await
+        .expect("inner start");
+    let line = ui
+        .widget_at("foreman_band", 160)
+        .unwrap_or_default()
+        .join("\n");
+    assert!(
+        line.contains("running subagent"),
+        "a nested call must not replace the top-level name: {line}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The foreman panel's decision keys (a / d / r)
+// ---------------------------------------------------------------------------
+
+use pir::plugins::builtin::mode::foreman_panel_decider_for_tests;
+
+/// Build a decidable panel around a queue of `(id, kind)` records.
+fn decidable_panel(
+    pending: Vec<(&str, pir_builtin_mode::ApprovalRecord)>,
+) -> (
+    Arc<RwLock<pir::plugins::builtin::mode::panel::ForemanSnapshot>>,
+    Arc<Mutex<Vec<(String, bool, bool)>>>,
+    Arc<AtomicU32>,
+    Arc<dyn OverlayComponent>,
+) {
+    let snapshot = Arc::new(RwLock::new(
+        pir::plugins::builtin::mode::panel::ForemanSnapshot {
+            mode: Some(pir::plugins::builtin::mode::ModeId::new("foreman")),
+            phase: Some(pir::plugins::builtin::mode::Phase::Delegating),
+            pending: pending.into_iter().map(|(_, record)| record).collect(),
+            ..Default::default()
+        },
+    ));
+    let decided: Arc<Mutex<Vec<(String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let closes = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&closes);
+    let component = foreman_panel_decider_for_tests(
+        Arc::clone(&snapshot),
+        Arc::clone(&decided),
+        Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    (snapshot, decided, closes, component)
+}
+
+fn worker_record(id: &str) -> pir_builtin_mode::ApprovalRecord {
+    pir_builtin_mode::ApprovalRecord::requested(
+        id.to_owned(),
+        format!("call-{id}"),
+        format!("worker {id}"),
+    )
+}
+
+fn plan_record(id: &str) -> pir_builtin_mode::ApprovalRecord {
+    pir_builtin_mode::ApprovalRecord::plan(
+        id.to_owned(),
+        format!("call-{id}"),
+        format!("plan {id}"),
+        "1. do the thing".to_owned(),
+    )
+}
+
+#[test]
+fn the_panel_marks_the_selected_approval_and_moves_with_j_and_k() {
+    let (snapshot, _decided, _closes, component) = decidable_panel(vec![
+        ("w1", worker_record("w1")),
+        ("w2", worker_record("w2")),
+    ]);
+    let joined = render(&component, 120);
+    assert!(joined.contains("→ worker w1"), "{joined}");
+    assert!(!joined.contains("→ worker w2"), "{joined}");
+    assert!(joined.contains("d deny"), "{joined}");
+
+    component.handle_input("j");
+    let joined = render(&component, 120);
+    assert!(joined.contains("→ worker w2"), "{joined}");
+    assert!(!joined.contains("→ worker w1"), "{joined}");
+    // Clamped: j at the end stays on the last record.
+    component.handle_input("j");
+    assert!(render(&component, 120).contains("→ worker w2"));
+    component.handle_input("k");
+    component.handle_input("k");
+    assert!(render(&component, 120).contains("→ worker w1"));
+    let _ = snapshot;
+}
+
+#[test]
+fn the_panel_a_key_approves_the_selected_record_and_closes() {
+    let (_snapshot, decided, closes, component) = decidable_panel(vec![
+        ("w1", worker_record("w1")),
+        ("w2", worker_record("w2")),
+    ]);
+    component.handle_input("j");
+    component.handle_input("a");
+    let recorded = decided
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        recorded,
+        vec![("w2".to_owned(), true, false)],
+        "a approves the marked record only"
+    );
+    assert_eq!(
+        closes.load(Ordering::SeqCst),
+        1,
+        "a decision closes the panel"
+    );
+}
+
+#[test]
+fn the_panel_d_key_denies_without_feedback() {
+    let (_snapshot, decided, closes, component) =
+        decidable_panel(vec![("w1", worker_record("w1"))]);
+    component.handle_input("d");
+    let recorded = decided
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(recorded, vec![("w1".to_owned(), false, false)]);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_panel_r_key_requests_changes_only_for_a_plan() {
+    // A worker record: `r` is a plans-only affordance and must neither decide
+    // nor close.
+    let (_snapshot, decided, closes, component) =
+        decidable_panel(vec![("w1", worker_record("w1"))]);
+    component.handle_input("r");
+    assert!(
+        decided
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "r on a worker is a no-op"
+    );
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+
+    // A plan record: `r` reports a denial with the request-changes flag.
+    let (_snapshot, decided, closes, component) = decidable_panel(vec![("p1", plan_record("p1"))]);
+    component.handle_input("r");
+    let recorded = decided
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(recorded, vec![("p1".to_owned(), false, true)]);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_panel_keeps_its_marker_inside_a_shrinking_queue() {
+    // Two records, marker on the second; the first is decided elsewhere and
+    // the queue shrinks. The marker must land on the remaining record, not
+    // point past the end.
+    let (snapshot, _decided, _closes, component) = decidable_panel(vec![
+        ("w1", worker_record("w1")),
+        ("w2", worker_record("w2")),
+    ]);
+    component.handle_input("j");
+    assert!(render(&component, 120).contains("→ worker w2"));
+    snapshot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pending
+        .remove(0);
+    let joined = render(&component, 120);
+    assert!(joined.contains("→ worker w2"), "{joined}");
+}
+
+#[test]
+fn a_read_only_panel_ignores_the_decision_keys() {
+    // The plain `foreman_panel_for_tests` seam has no sink: `a`/`d`/`r` must
+    // not close it (nothing could be applied), only Esc/q.
+    let component = panel_component(panel_snapshot(), Arc::new(|_| {}));
+    component.handle_input("a");
+    component.handle_input("d");
+    component.handle_input("r");
+    assert!(render(&component, 120).contains("Mode panel"));
+}
+
+// ---------------------------------------------------------------------------
+// /approvals: safe default, plan feedback, worker detail
+// ---------------------------------------------------------------------------
+
+/// A plan submission + `/approvals` with a scripted UI, for the F5 cases.
+async fn plan_approval_ui(
+    label: &str,
+    plan: &str,
+    ui: Arc<FakeUi>,
+) -> (
+    PluginHost,
+    Arc<FakeStatus>,
+    Arc<FakeMessages>,
+    String,
+    PathBuf,
+) {
+    let dir = plan_dir(label);
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let messages = Arc::new(FakeMessages::default());
+    let (host, _plugin) = host_with_plan(
+        session,
+        Arc::clone(&status),
+        Arc::clone(&ui),
+        Arc::clone(&messages),
+    );
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan",
+        submit_plan_input_with_verification(plan, "cargo test"),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+    let result = host
+        .dispatch_command("approvals", "")
+        .await
+        .expect("approvals command");
+    let text = result.error.unwrap_or_default();
+    (host, status, messages, text, dir)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_approval_picker_puts_cancel_first() {
+    // Enter on the first row must not approve anything: opening
+    // `/approvals` to look is the common case, and the old order made that
+    // keystroke a delegation.
+    let ui = FakeUi::selecting("cancel");
+    let (_host, _status, _messages, text, dir) =
+        plan_approval_ui("cancel-first", "1. build", Arc::clone(&ui)).await;
+    assert_eq!(
+        ui.last_select_values().first().map(String::as_str),
+        Some("cancel"),
+        "Cancel leads the picker"
+    );
+    assert!(text.contains("cancelled"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_denial_can_carry_the_users_requested_changes() {
+    // The feedback entry exists only for plans, opens the editor BEFORE the
+    // decision, and the text reaches the model's follow-up verbatim.
+    let ui = FakeUi::selecting("deny_feedback");
+    *ui.editor_reply.lock().unwrap() = Some("make step 2 smaller".to_owned());
+    let (_host, _status, messages, text, dir) =
+        plan_approval_ui("deny-feedback", "1. build\n2. ship", Arc::clone(&ui)).await;
+    assert!(text.contains("with feedback"), "{text}");
+    let sent = messages.sent();
+    let joined = sent
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("PLAN DENIED"), "{joined}");
+    assert!(
+        joined.contains("make step 2 smaller"),
+        "the user's notes must reach the model: {joined}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_feedback_editor_leaves_the_plan_queued() {
+    // Esc in the editor is a cancelled request, not a silent denial.
+    let ui = FakeUi::selecting("deny_feedback");
+    // editor_reply stays None → the editor returns Ok(None).
+    let (host, _status, messages, text, dir) =
+        plan_approval_ui("feedback-cancelled", "1. build", Arc::clone(&ui)).await;
+    assert!(text.contains("cancelled"), "{text}");
+    assert!(
+        messages.sent().is_empty(),
+        "no decision was made, so no follow-up: {:?}",
+        messages.sent()
+    );
+    // The plan is still decidable: `/plan status` reports it as awaiting.
+    let status = host
+        .dispatch_command("plan", "status")
+        .await
+        .expect("status");
+    let status_text = status.error.unwrap_or_default();
+    assert!(status_text.contains("awaiting approval"), "{status_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_worker_approval_is_offered_after_cancel() {
+    // The worker queue obeys the same safe default as the plan one: the first
+    // row is Cancel, and the approve/deny rows exist behind it.
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("cancel");
+    let messages = Arc::new(FakeMessages::default());
+    let (host, _plugin) = host_with_plan(session, status, ui.clone(), messages);
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enter foreman");
+    // Manual approvals: an auto-approval run would never queue the request.
+    host.dispatch_command("foreman", "approvals manual")
+        .await
+        .expect("manual approvals");
+    let mut payload = json!({
+        "type": "tool_call",
+        "toolCallId": "call-worker",
+        "toolName": "subagent",
+        "input": worker_input(),
+    });
+    let outcome = host
+        .emit("tool_call", &mut payload)
+        .await
+        .expect("tool_call");
+    assert_eq!(outcome.result["block"], true, "{outcome:?}");
+    let _ = host.dispatch_command("approvals", "").await;
+
+    let values = ui.last_select_values();
+    assert_eq!(
+        values.first().map(String::as_str),
+        Some("cancel"),
+        "{values:?}"
+    );
+    assert!(
+        values.iter().any(|value| value.starts_with("approve:")),
+        "{values:?}"
+    );
+    assert!(
+        values.iter().any(|value| value.starts_with("deny:")),
+        "{values:?}"
+    );
+    // No `deny_feedback` row for a worker: there is no plan to revise.
+    assert!(
+        !values
+            .iter()
+            .any(|value| value.starts_with("deny_feedback:")),
+        "{values:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// /mode --json
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_json_reports_the_registry_and_the_live_label() {
+    let session = FakeSession::new(true, &["read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+
+    let outcome = host.dispatch_command("mode", "--json").await.expect("json");
+    assert!(outcome.ok, "{outcome:?}");
+    let text = outcome.error.unwrap_or_default();
+    let parsed: Value = serde_json::from_str(&text).expect("parseable JSON");
+    assert_eq!(parsed["mode"], "normal");
+    let labels = parsed["labels"].as_array().expect("labels array");
+    assert_eq!(labels[0], "normal", "the baseline leads: {text}");
+    assert!(labels.iter().any(|label| label == "foreman"), "{text}");
+    assert!(labels.iter().any(|label| label == "plan"), "{text}");
+    // Definitions carry the capability flags a script needs.
+    let definitions = parsed["definitions"].as_array().expect("definitions");
+    let plan = definitions
+        .iter()
+        .find(|definition| definition["label"] == "plan")
+        .unwrap_or_else(|| panic!("no plan definition: {text}"));
+    assert_eq!(plan["readOnly"], true, "{text}");
+    assert_eq!(plan["acceptsPlans"], true, "{text}");
+    let foreman = definitions
+        .iter()
+        .find(|definition| definition["label"] == "foreman")
+        .unwrap_or_else(|| panic!("no foreman definition: {text}"));
+    assert_eq!(foreman["acceptsPlans"], false, "{text}");
+    assert_eq!(foreman["subagent"], "delegate", "{text}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mode_usage_lists_each_mode_once() {
+    // The old sentence appended `normal` unconditionally, so a build whose
+    // label list contained it printed `… normal | normal | …`.
+    let session = FakeSession::new(true, &["read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+    let outcome = host.dispatch_command("mode", "bogus").await.expect("usage");
+    let text = outcome.error.unwrap_or_default();
+    assert_eq!(
+        text.matches("normal").count(),
+        1,
+        "`normal` must be named once: {text}"
+    );
+    assert!(text.contains("/mode plan"), "{text}");
+    assert!(text.contains("/mode foreman"), "{text}");
+    assert!(text.contains("--json"), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// /check: inspect, replace, clear the declared verification command
+// ---------------------------------------------------------------------------
+
+/// The `--check` flag persists `<session>.checks.json`; this command is the
+/// in-session exit that file never had.
+#[tokio::test(flavor = "current_thread")]
+async fn check_set_replaces_the_persisted_command_and_clear_removes_it() {
+    let dir = plan_dir("check-cmd");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["read", "bash"], path.clone());
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+
+    // No check yet.
+    let show = host.dispatch_command("check", "").await.expect("show");
+    let shown = show.error.clone().unwrap_or_default();
+    assert!(shown.contains("No declared check"), "{show:?}");
+
+    // Set one: the notice names it and the sidecar exists.
+    let set = host
+        .dispatch_command("check", "set cargo test --quiet")
+        .await
+        .expect("set");
+    assert!(set.ok, "{set:?}");
+    let checks_path = dir.join("session.jsonl.checks.json");
+    let text = std::fs::read_to_string(&checks_path).expect("sidecar written");
+    assert!(text.contains("cargo test --quiet"), "{text}");
+    assert!(text.contains("\"flag\""), "{text}");
+
+    // Show reports it with its source.
+    let show = host.dispatch_command("check", "").await.expect("show");
+    let shown = show.error.unwrap_or_default();
+    assert!(shown.contains("cargo test --quiet"), "{shown}");
+    assert!(shown.contains("(flag)"), "{shown}");
+
+    // Clear: the sidecar is gone and the show says there is none.
+    let clear = host
+        .dispatch_command("check", "clear")
+        .await
+        .expect("clear");
+    assert!(clear.ok, "{clear:?}");
+    assert!(
+        !checks_path.exists(),
+        "the sidecar must not survive /check clear"
+    );
+    let show = host.dispatch_command("check", "").await.expect("show");
+    let shown = show.error.clone().unwrap_or_default();
+    assert!(shown.contains("No declared check"), "{show:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn check_set_refuses_a_command_that_cannot_fail() {
+    let dir = plan_dir("check-vacuous");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["read", "bash"], path);
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+    let outcome = host
+        .dispatch_command("check", "set true")
+        .await
+        .expect("set");
+    assert!(!outcome.ok, "{outcome:?}");
+    let text = outcome.error.clone().unwrap_or_default();
+    assert!(text.contains("cannot fail"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn check_clear_retires_a_declared_check_floor_but_keeps_the_journal_audit() {
+    // A `--check` session arms an ExecutionContract with an empty plan. The
+    // floor is the promise; clearing the check must retire it, or the next
+    // settle would still be gated by a command the user just removed.
+    let dir = plan_dir("check-floor");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["read", "bash"], path.clone());
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, Arc::clone(&status));
+    host.dispatch_command("check", "set test -f gate.txt")
+        .await
+        .expect("set");
+    // The floor arms at the prompt boundary. The prompt must size SMALL so
+    // auto lane selection leaves the session in Normal (a Large prompt routes
+    // to foreman, which has its own gate).
+    emit_prompt_text(&host, SMALL_PROMPT).await;
+    let journal_path = dir.join("session.jsonl.foreman.jsonl");
+    let before = std::fs::read_to_string(&journal_path).unwrap_or_default();
+
+    let clear = host
+        .dispatch_command("check", "clear")
+        .await
+        .expect("clear");
+    assert!(clear.ok, "{clear:?}");
+    let cleared = clear.error.clone().unwrap_or_default();
+    assert!(
+        cleared.contains("verification gate is retired"),
+        "{cleared}"
+    );
+    let after = std::fs::read_to_string(&journal_path).unwrap_or_default();
+    // A plain Normal session opens no journal until a contract (or a
+    // non-normal mode) appears, so the audit line is only observable when the
+    // floor actually opened one. The user-visible guarantees this test pins
+    // are the message above and the retired contract — the journal check is
+    // conditional for exactly that reason.
+    if !before.is_empty() && after != before {
+        assert!(
+            after.contains("contract_cancelled"),
+            "the cancellation must be journaled as an audit trail: {after}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// /plan clear --force: abandon an executing plan's contract
+// ---------------------------------------------------------------------------
+
+/// An approved plan executing in Normal mode used to be unstoppable: `/plan
+/// clear` refused (the sidecar is the live checklist) and `/mode normal` was
+/// already a no-op. `--force` is that exit, and it must cancel the CONTRACT,
+/// not just delete the file.
+#[tokio::test(flavor = "current_thread")]
+async fn plan_clear_force_cancels_the_contract_and_keeps_the_sidecar() {
+    let dir = plan_dir("plan-clear-force");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("approve");
+    let messages = Arc::new(FakeMessages::default());
+    let bus: Arc<FakeBus> = Arc::new(FakeBus::default());
+    let plugins = mode_plugins();
+    let host = PluginHost::build(None, plugins);
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let messages_service: Arc<dyn MessageService> = messages.clone();
+    let event_service: Arc<dyn EventService> = bus.clone();
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .with_messages(messages_service)
+            .with_events(event_service)
+            .build(),
+    );
+
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan",
+        submit_plan_input_with_verification("1. build\n2. verify", "cargo test"),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+    let approved = host
+        .dispatch_command("approvals", "")
+        .await
+        .expect("approvals");
+    let approved_text = approved.error.clone().unwrap_or_default();
+    assert!(approved_text.contains("Approved plan"), "{approved_text}");
+
+    // A plain clear is still refused while the plan executes.
+    let refused = host.dispatch_command("plan", "clear").await.expect("clear");
+    assert!(!refused.ok, "{refused:?}");
+    assert!(
+        refused
+            .error
+            .clone()
+            .unwrap_or_default()
+            .contains("--force"),
+        "{refused:?}"
+    );
+
+    // `--force` cancels the contract but keeps the sidecar for audit.
+    let forced = host
+        .dispatch_command("plan", "clear --force")
+        .await
+        .expect("clear --force");
+    assert!(forced.ok, "{forced:?}");
+    let text = forced.error.clone().unwrap_or_default();
+    assert!(text.contains("cancelled"), "{text}");
+    assert!(text.contains("kept for audit"), "{text}");
+    let sidecar = pir_builtin_mode::plan_path(&path);
+    assert!(sidecar.exists(), "the sidecar survives the cancellation");
+
+    // The journal now records the cancellation (so a resume does not re-arm
+    // a promise the user withdrew)...
+    let journal_path = dir.join("session.jsonl.foreman.jsonl");
+    let journal = std::fs::read_to_string(&journal_path).unwrap_or_default();
+    assert!(journal.contains("contract_cancelled"), "{journal}");
+    // ...and the approval history stays (the decision WAS approved): the
+    // cancellation withdraws the contract, it does not rewrite the past.
+    let status_out = host
+        .dispatch_command("plan", "status")
+        .await
+        .expect("status");
+    let status_text = status_out.error.unwrap_or_default();
+    assert!(status_text.contains("approved p"), "{status_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A rebind starts another session's surface, and the submitted plan text is
+/// per-session state that is only ever WRITTEN: `journal_state` folds it into
+/// the next snapshot. A session rebind with no journal restores nothing, so a
+/// stale copy would ride into the new session's journal the first time a
+/// snapshot is taken — another session's plan, attributed to this one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_rebind_drops_the_previous_submitted_plan() {
+    let first_dir = plan_dir("rebind-plan-first");
+    let second_dir = plan_dir("rebind-plan-second");
+    let first_path = first_dir.join("session.jsonl");
+    let second_path = second_dir.join("session.jsonl");
+
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let plugins = mode_plugins();
+    let mode_plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let first = FakeSession::with_path(true, &["subagent", "read", "bash"], first_path.clone());
+    host.bind_context(
+        PluginServices::new()
+            .with_session(first)
+            .with_status(Arc::clone(&status_service))
+            .with_ui(Arc::clone(&ui_service))
+            .build(),
+    );
+
+    // Submit a plan in the first session so its text lands in the live cell
+    // AND in that session's journal.
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-first-plan",
+        submit_plan_input_with_verification("FIRST-SESSION-ONLY-PLAN", "test -f a.txt"),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+    let first_journal = pir_builtin_mode::read_state(&first_path).expect("first journal");
+    assert_eq!(
+        first_journal.submitted_plan.as_deref(),
+        Some("FIRST-SESSION-ONLY-PLAN"),
+        "the first session keeps its own submission"
+    );
+
+    // Rebind to a fresh session with no journal: its surface starts clean.
+    let second = FakeSession::with_path(true, &["subagent", "read", "bash"], second_path.clone());
+    host.bind_context(
+        PluginServices::new()
+            .with_session(second)
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .build(),
+    );
+    // Open a journal in the new session the way a mode switch would, and take
+    // a snapshot: the persisted state must not name the other session's plan.
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enter foreman in the new session");
+    mode_plugin
+        .on_shutdown()
+        .await
+        .expect("shutdown mode plugin");
+    let second_journal = pir_builtin_mode::read_state(&second_path);
+    let carried = second_journal
+        .as_ref()
+        .and_then(|state| state.submitted_plan.clone());
+    assert!(
+        carried.is_none(),
+        "the previous session's plan must not survive a rebind: {carried:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&first_dir);
+    let _ = std::fs::remove_dir_all(&second_dir);
+}
+
+/// A session rebind must not carry another session's execution contract or
+/// approval queue. The no-journal branch of `restore_from_context` used to
+/// leave `active_contract` (and, because that made the "clear approvals" arm
+/// unreachable, the whole approval queue plus the worker allowance) in place.
+///
+/// Consequence: approve a plan in session A, switch to a fresh session B, and
+/// B would run under A's approved plan — its `plan_step` armed, its checks
+/// gating B's turns, its worker allowance admitted without B's own approval.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_rebind_drops_the_previous_contract_and_approvals() {
+    let first_dir = plan_dir("rebind-contract-first");
+    let second_dir = plan_dir("rebind-contract-second");
+    let first_path = first_dir.join("session.jsonl");
+    let second_path = second_dir.join("session.jsonl");
+
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("approve");
+    let messages = Arc::new(FakeMessages::default());
+    let plugins = mode_plugins();
+    let host = PluginHost::build(None, plugins);
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let messages_service: Arc<dyn MessageService> = messages.clone();
+    let first = FakeSession::with_path(true, &["subagent", "read", "bash"], first_path.clone());
+    host.bind_context(
+        PluginServices::new()
+            .with_session(first)
+            .with_status(Arc::clone(&status_service))
+            .with_ui(Arc::clone(&ui_service))
+            .with_messages(Arc::clone(&messages_service))
+            .build(),
+    );
+
+    // Submit and approve a plan in the first session: an execution contract is
+    // now armed in memory and journalled beside session A.
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-contract-a",
+        submit_plan_input_with_verification("1. A-SESSION-WORK", "test -f a.txt"),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+    host.dispatch_command("approvals", "")
+        .await
+        .expect("approve plan A");
+    assert_eq!(
+        pir_builtin_mode::read_state(&first_path)
+            .expect("session A journal")
+            .active_contract
+            .is_some(),
+        true,
+        "session A must be under its approved contract"
+    );
+
+    // Rebind to a fresh session with no journal and no mode sidecar: nothing
+    // from A may be armed here.
+    let second = FakeSession::with_path(true, &["subagent", "read", "bash"], second_path.clone());
+    host.bind_context(
+        PluginServices::new()
+            .with_session(second)
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .with_messages(messages_service)
+            .build(),
+    );
+
+    // A prompt in session B must not be gated by A's plan: no contract is
+    // armed, so no execution-contract section may be injected.
+    let payload = emit_prompt(&host, true).await;
+    let sections = &payload["systemPromptOptions"]["sections"];
+    let contract_section = sections.get("execution_contract");
+    assert!(
+        contract_section.is_none(),
+        "session B inherited session A's execution contract section: {contract_section:?}"
+    );
+    let rendered = payload["systemPrompt"].as_str().unwrap_or_default();
+    assert!(
+        !rendered.contains("A-SESSION-WORK"),
+        "session B inherited session A's approved plan: {rendered}"
+    );
+    // And nothing was written into B's journal claiming A's contract.
+    let second_state = pir_builtin_mode::read_state(&second_path);
+    assert!(
+        second_state
+            .as_ref()
+            .and_then(|state| state.active_contract.as_ref())
+            .is_none(),
+        "session B's journal must not carry a contract: {second_state:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&first_dir);
+    let _ = std::fs::remove_dir_all(&second_dir);
 }

@@ -237,7 +237,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::new("model", "Select model (opens selector UI)")
             .with_argument_hint("<provider/model>"),
         SlashCommand::new("thinking", "Set thinking level").with_argument_hint("<level>"),
-        SlashCommand::new("clear", "Clear the conversation"),
+        SlashCommand::new("clear", "Start a new session (same as /new)"),
         SlashCommand::new("compact", "Manually compact the session context")
             .with_argument_hint("[instructions]"),
         SlashCommand::new(

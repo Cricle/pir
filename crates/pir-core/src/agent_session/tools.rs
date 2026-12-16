@@ -107,11 +107,7 @@ impl AgentSession {
                 Arc::new(registry)
             }
         };
-        let previous = self.active_tool_order_snapshot();
-        let active = registry.active_names_after(
-            self.resolve_active_override(plugins).as_deref(),
-            previous.as_deref(),
-        );
+        let active = self.resolve_active_names(&registry, plugins);
         (registry, active)
     }
 
@@ -268,13 +264,13 @@ impl AgentSession {
     ///
     /// `None` means no override: the exposure defaults decide the active set.
     ///
-    /// **Except that a mode's own contract is not a profile's to override.**
-    /// Whichever store wins, a tool a stateful plugin requires
-    /// ([`PluginHost::required_active_tools`]) is unioned back in — on a
-    /// default-tools session only, so an explicit `--tools` stays the user's
-    /// word. Without this, `--perf-profile efficient` strips a foreman
-    /// session's `subagent` (a `Direct` tool outside the active set is not
-    /// callable at all) and ships a mode that cannot delegate.
+    /// The tools a stateful plugin *requires* are unioned in by
+    /// [`Self::resolve_active_names`], after this chain is applied: a `None`
+    /// override is not a list to append to, and a `Direct` tool outside the
+    /// active set is not callable at all. Without that union,
+    /// `--perf-profile efficient` strips a foreman session's `subagent` (its
+    /// whole contract) and an approved plan loses `plan_step` (a
+    /// default-inactive tool), so the mode silently cannot do its job.
     pub(super) fn resolve_active_override(
         &self,
         plugins: Option<&PluginHost>,
@@ -302,21 +298,6 @@ impl AgentSession {
                 })
             });
         let mut names = resolved?;
-        // A required tool is re-added to whatever the profile narrowed, but only
-        // where the user did not name the tools themselves: `--tools` is an
-        // instruction, a profile is a preset. No registry check here: the
-        // required names come from a mode's contract and may be plugin-registered
-        // (`subagent` is), and `active_names_after` drops any name the merged
-        // registry does not actually have.
-        if self.uses_default_tools() {
-            if let Some(plugins) = plugins {
-                for name in plugins.required_active_tools() {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-            }
-        }
         // Direct MCP bridges stay active on a default-tools session: whichever
         // store won, an extension's snapshot must not drop the servers'
         // registration-activated tools. An explicit selection already answers
@@ -327,6 +308,40 @@ impl AgentSession {
             }
         }
         Some(names)
+    }
+
+    /// The active tool names for one loadout: the override chain resolved
+    /// against `registry`, plus the tools a stateful plugin requires.
+    ///
+    /// The required union has to happen AFTER `active_names_after`, not inside
+    /// `resolve_active_override`: a default session has no override at all
+    /// (`None` = "every registration-active tool"), so there is no list there
+    /// to append to. That was the bug: `plan_step` is `default_active: false`,
+    /// so an approved plan armed the mode contract but the tool never entered
+    /// the active set and every call answered `Tool plan_step not found`.
+    ///
+    /// `registry.get` filters names no plugin actually registered, so a mode
+    /// can list a tool unconditionally without widening the model surface.
+    pub(super) fn resolve_active_names(
+        &self,
+        registry: &ToolRegistry,
+        plugins: Option<&PluginHost>,
+    ) -> Vec<String> {
+        let previous = self.active_tool_order_snapshot();
+        let mut active = registry.active_names_after(
+            self.resolve_active_override(plugins).as_deref(),
+            previous.as_deref(),
+        );
+        if self.uses_default_tools() {
+            if let Some(plugins) = plugins {
+                for name in plugins.required_active_tools() {
+                    if !active.contains(&name) && registry.get(&name).is_some() {
+                        active.push(name);
+                    }
+                }
+            }
+        }
+        active
     }
 
     /// Build the model-facing tool loadout for one run (upstream
@@ -354,13 +369,8 @@ impl AgentSession {
                 Arc::new(registry)
             }
         };
-        // A host-resolved tool selection IS the active override (upstream
-        // creates exactly the selected tools); an extension `setActiveTools`
-        // override wins over it.
-        let override_names = self.resolve_active_override(plugins);
         // Same-set re-apply keeps the current order; new names append (#11495).
-        let previous = self.active_tool_order_snapshot();
-        let active = registry.active_names_after(override_names.as_deref(), previous.as_deref());
+        let active = self.resolve_active_names(&registry, plugins);
         self.record_active_tool_order(&active);
         let declared = declared_tools(&registry, &active);
         let callable = callable_tools(&registry, &active);
