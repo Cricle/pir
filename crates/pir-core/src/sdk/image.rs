@@ -99,9 +99,9 @@ impl ImageEndpoint {
     /// An endpoint with no key, no size and no optional knobs.
     pub fn new(base_url: impl Into<String>, api: ImageApi, model_id: impl Into<String>) -> Self {
         let provider = match api {
-            ImageApi::OpenAiImages | ImageApi::OpenRouterChatImages | ImageApi::OpenRouterImages => {
-                "openai".to_owned()
-            }
+            ImageApi::OpenAiImages
+            | ImageApi::OpenRouterChatImages
+            | ImageApi::OpenRouterImages => "openai".to_owned(),
             ImageApi::GoogleImagen => "google".to_owned(),
         };
         Self {
@@ -351,11 +351,10 @@ pub async fn generate_image_with(
                 .unwrap_or_else(|| "provider returned no image".to_owned()),
         ));
     };
-    let bytes = base64::Engine::decode(
-        &base64::engine::general_purpose::STANDARD,
-        data.as_bytes(),
-    )
-    .map_err(|error| AiError::NonRetryable(format!("provider image is not valid base64: {error}")))?;
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
+        .map_err(|error| {
+            AiError::NonRetryable(format!("provider image is not valid base64: {error}"))
+        })?;
     Ok(GeneratedImage {
         bytes,
         mime_type,
@@ -392,7 +391,10 @@ async fn fetch_remote_image(url: &str, endpoint_timeout_ms: Option<u64>) -> AiRe
         None,
         &no_hooks,
     );
-    match client.request_streaming(request, Vec::new(), &mut on_chunk).await {
+    match client
+        .request_streaming(request, Vec::new(), &mut on_chunk)
+        .await
+    {
         Ok((status, _)) if (200..300).contains(&status) => {}
         Ok((status, _)) => {
             return Err(AiError::Retryable(format!(
@@ -403,12 +405,16 @@ async fn fetch_remote_image(url: &str, endpoint_timeout_ms: Option<u64>) -> AiRe
             return Err(match error {
                 // A cancelled generation stays cancelled.
                 AiError::Aborted => AiError::Aborted,
-                other => AiError::Retryable(format!("image download failed: {}", other.user_message())),
+                other => {
+                    AiError::Retryable(format!("image download failed: {}", other.user_message()))
+                }
             });
         }
     }
     if received.is_empty() {
-        return Err(AiError::Retryable("image download returned no bytes".to_owned()));
+        return Err(AiError::Retryable(
+            "image download returned no bytes".to_owned(),
+        ));
     }
     Ok(received)
 }

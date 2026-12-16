@@ -29,7 +29,9 @@ use pir::sdk::{generate_image, ImageApi, ImageEndpoint};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let api = match std::env::var("IMAGE_API").unwrap_or_else(|_| "openai-images".to_owned()).as_str()
+    let api = match std::env::var("IMAGE_API")
+        .unwrap_or_else(|_| "openai-images".to_owned())
+        .as_str()
     {
         "google-imagen" => ImageApi::GoogleImagen,
         "openai-images" => ImageApi::OpenAiImages,

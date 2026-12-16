@@ -65,9 +65,16 @@ pub fn nearest_aspect_ratio(width: Option<u32>, height: Option<u32>) -> &'static
 /// An explicit `size` (`"1024x1024"`) maps to a ratio too; anything else falls
 /// back to `width`/`height`, then `1:1`.
 fn aspect_ratio_for(options: &ImagesRequestOptions) -> &'static str {
-    if let Some(size) = options.size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(size) = options
+        .size
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some((width, height)) = size.split_once('x') {
-            if let (Ok(width), Ok(height)) = (width.trim().parse::<u32>(), height.trim().parse::<u32>()) {
+            if let (Ok(width), Ok(height)) =
+                (width.trim().parse::<u32>(), height.trim().parse::<u32>())
+            {
                 return nearest_aspect_ratio(Some(width), Some(height));
             }
         }
@@ -100,10 +107,7 @@ pub fn build_imagen_predict_request(
     options: &ImagesRequestOptions,
 ) -> AiResult<(String, BTreeMap<String, String>, JsonValue)> {
     let base = imagen_base(model)?;
-    let url = format!(
-        "{base}/models/{}:predict",
-        model.id.trim()
-    );
+    let url = format!("{base}/models/{}:predict", model.id.trim());
     let mut headers = imagen_headers(model, options);
     pir_ai_types::insert_header(&mut headers, "content-type", "application/json".to_owned());
 
@@ -116,7 +120,10 @@ pub fn build_imagen_predict_request(
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        instance.insert("negativePrompt".to_owned(), JsonValue::String(negative.to_owned()));
+        instance.insert(
+            "negativePrompt".to_owned(),
+            JsonValue::String(negative.to_owned()),
+        );
     }
     let mut parameters = serde_json::Map::new();
     parameters.insert(
@@ -157,7 +164,10 @@ pub fn build_imagen_long_running_request(
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        instance.insert("negativePrompt".to_owned(), JsonValue::String(negative.to_owned()));
+        instance.insert(
+            "negativePrompt".to_owned(),
+            JsonValue::String(negative.to_owned()),
+        );
     }
     let mut parameters = serde_json::Map::new();
     parameters.insert(
@@ -218,7 +228,10 @@ pub fn parse_imagen_predict_response(
                     .and_then(JsonValue::as_str)
                     .unwrap_or("image/png")
                     .to_owned();
-                output.push(ImagesContent::Image { data: data.to_owned(), mime_type: mime });
+                output.push(ImagesContent::Image {
+                    data: data.to_owned(),
+                    mime_type: mime,
+                });
             }
         }
     }
@@ -241,7 +254,10 @@ pub fn parse_imagen_predict_response(
                     .and_then(JsonValue::as_str)
                     .unwrap_or("video/mp4")
                     .to_owned();
-                output.push(ImagesContent::Image { data: data.to_owned(), mime_type: mime });
+                output.push(ImagesContent::Image {
+                    data: data.to_owned(),
+                    mime_type: mime,
+                });
             }
         }
     }
@@ -355,7 +371,11 @@ pub async fn generate_google_imagen(
     let (url, headers, body) = match request {
         Ok(request) => request,
         Err(error) => {
-            return error_result(&mut result, super::options_aborted(signal), error.user_message())
+            return error_result(
+                &mut result,
+                super::options_aborted(signal),
+                error.user_message(),
+            )
         }
     };
     let client = match super::request_client(
@@ -365,7 +385,11 @@ pub async fn generate_google_imagen(
     ) {
         Ok(client) => client,
         Err(error) => {
-            return error_result(&mut result, super::options_aborted(signal), error.user_message())
+            return error_result(
+                &mut result,
+                super::options_aborted(signal),
+                error.user_message(),
+            )
         }
     };
     let timeout = options.timeout_ms.unwrap_or(super::OPENAI_POLL_TIMEOUT_MS);
@@ -391,14 +415,15 @@ pub async fn generate_google_imagen(
             .unwrap_or_default()
             .to_owned();
         let base = model.base_url.trim().trim_end_matches('/');
-        match poll_operation(&client, base, &model.id, &operation, &headers, timeout, signal).await {
+        match poll_operation(
+            &client, base, &model.id, &operation, &headers, timeout, signal,
+        )
+        .await
+        {
             // The finished operation nests the payload under `response`; a video
             // model keeps `generatedVideos` there, an image model keeps
             // `predictions`.
-            Ok(done) => done
-                .get("response")
-                .cloned()
-                .unwrap_or(done),
+            Ok(done) => done.get("response").cloned().unwrap_or(done),
             Err(error) => {
                 return error_result(&mut result, super::options_aborted(signal), error);
             }
@@ -416,7 +441,11 @@ pub async fn generate_google_imagen(
             result.usage = usage;
             result
         }
-        Err(error) => error_result(&mut result, super::options_aborted(signal), error.user_message()),
+        Err(error) => error_result(
+            &mut result,
+            super::options_aborted(signal),
+            error.user_message(),
+        ),
     }
 }
 
@@ -446,13 +475,21 @@ async fn poll_operation(
             received.extend_from_slice(chunk);
             Ok(())
         };
-        let request = StreamingRequest::new(reqwest::Method::POST, &url, headers, signal, &no_hooks);
+        let request =
+            StreamingRequest::new(reqwest::Method::POST, &url, headers, signal, &no_hooks);
         let encoded = serde_json::to_vec(&body).unwrap_or_default();
-        match client.request_streaming(request, encoded, &mut on_chunk).await {
+        match client
+            .request_streaming(request, encoded, &mut on_chunk)
+            .await
+        {
             Ok((status, _)) if (200..300).contains(&status) => {
                 let value: JsonValue = serde_json::from_slice(&received)
                     .map_err(|error| format!("unreadable operation response: {error}"))?;
-                if value.get("done").and_then(JsonValue::as_bool).unwrap_or(false) {
+                if value
+                    .get("done")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                {
                     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
                         return Err(format!("Imagen operation failed: {error}"));
                     }
@@ -472,7 +509,10 @@ async fn poll_operation(
                 timeout_ms / 1000
             ));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(super::OPENAI_POLL_INTERVAL_MS)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(
+            super::OPENAI_POLL_INTERVAL_MS,
+        ))
+        .await;
     }
 }
 
@@ -491,20 +531,29 @@ async fn post_json(
     };
     let request = StreamingRequest::new(reqwest::Method::POST, url, headers, signal, &no_hooks);
     match client
-        .request_streaming(request, serde_json::to_vec(body).unwrap_or_default(), &mut on_chunk)
+        .request_streaming(
+            request,
+            serde_json::to_vec(body).unwrap_or_default(),
+            &mut on_chunk,
+        )
         .await
     {
-        Ok((status, _)) if (200..300).contains(&status) => {
-            serde_json::from_slice(&received).map_err(|error| {
+        Ok((status, _)) if (200..300).contains(&status) => serde_json::from_slice(&received)
+            .map_err(|error| {
                 format!(
                     "unreadable response: {error}: {}",
-                    String::from_utf8_lossy(&received).chars().take(200).collect::<String>()
+                    String::from_utf8_lossy(&received)
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
                 )
-            })
-        }
+            }),
         Ok((status, _)) => Err(format!(
             "HTTP {status}: {}",
-            String::from_utf8_lossy(&received).chars().take(300).collect::<String>()
+            String::from_utf8_lossy(&received)
+                .chars()
+                .take(300)
+                .collect::<String>()
         )),
         Err(error) => Err(error.user_message()),
     }

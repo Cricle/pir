@@ -698,7 +698,12 @@ pub(crate) async fn resolve_image_api_key(
     model: &ImageModel,
     options: &ImagesRequestOptions,
 ) -> Option<String> {
-    if let Some(key) = options.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
+    if let Some(key) = options
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
         return Some(key.to_owned());
     }
     // Stored credentials / OAuth: build a throwaway provider that advertises the
@@ -719,12 +724,8 @@ pub(crate) async fn resolve_image_api_key(
     let storage = crate::ai::auth::FileAuthStorage::default_storage();
     let credential = storage.read(&model.provider).ok().flatten();
     let ctx = <crate::ai::auth::EnvAuthContext as Default>::default();
-    if let Ok(Some(resolved)) = crate::ai::auth::resolve_provider_auth(
-        &provider,
-        credential.as_ref(),
-        &ctx,
-    )
-    .await
+    if let Ok(Some(resolved)) =
+        crate::ai::auth::resolve_provider_auth(&provider, credential.as_ref(), &ctx).await
     {
         if let Some(key) = resolved.auth.api_key.filter(|key| !key.trim().is_empty()) {
             return Some(key);

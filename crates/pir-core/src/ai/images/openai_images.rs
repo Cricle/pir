@@ -107,9 +107,7 @@ pub fn openai_images_size(options: &ImagesRequestOptions) -> Option<String> {
         return Some(size.to_owned());
     }
     match (options.width, options.height) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => {
-            Some(format!("{width}x{height}"))
-        }
+        (Some(width), Some(height)) if width > 0 && height > 0 => Some(format!("{width}x{height}")),
         _ => None,
     }
 }
@@ -141,16 +139,25 @@ pub fn build_openai_generations_body(
         body.insert("quality".to_owned(), JsonValue::String(quality.to_owned()));
     }
     if let Some(background) = options.background.as_deref().filter(|b| !b.is_empty()) {
-        body.insert("background".to_owned(), JsonValue::String(background.to_owned()));
+        body.insert(
+            "background".to_owned(),
+            JsonValue::String(background.to_owned()),
+        );
     }
     if let Some(format) = options.output_format.as_deref().filter(|f| !f.is_empty()) {
-        body.insert("output_format".to_owned(), JsonValue::String(format.to_owned()));
+        body.insert(
+            "output_format".to_owned(),
+            JsonValue::String(format.to_owned()),
+        );
     }
     if asynchronous {
         // These gateways accept only `url` together with `async`; asking for
         // base64 makes them reject the submit outright.
         body.insert("async".to_owned(), JsonValue::Bool(true));
-        body.insert("response_format".to_owned(), JsonValue::String("url".to_owned()));
+        body.insert(
+            "response_format".to_owned(),
+            JsonValue::String("url".to_owned()),
+        );
     }
     Ok(JsonValue::Object(body))
 }
@@ -198,13 +205,13 @@ pub fn build_openai_edits_multipart(
         let ImagesContent::Image { data, mime_type } = block else {
             continue;
         };
-        let bytes = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            data.as_bytes(),
-        )
-        .map_err(|error| {
-            AiError::NonRetryable(format!("input image {index} is not valid base64: {error}"))
-        })?;
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
+                .map_err(|error| {
+                    AiError::NonRetryable(format!(
+                        "input image {index} is not valid base64: {error}"
+                    ))
+                })?;
         parts.push(MultipartPart {
             name: "image[]".to_owned(),
             filename: Some(format!("image_{index}.{}", extension_for_mime(mime_type))),
@@ -311,14 +318,14 @@ pub fn parse_openai_images_response(
             return Err(AiError::NonRetryable(message));
         }
     }
-    let response_id = body
-        .get("id")
-        .or_else(|| body.get("created"))
-        .and_then(|value| match value {
-            JsonValue::String(text) => Some(text.clone()),
-            JsonValue::Number(number) => Some(number.to_string()),
-            _ => None,
-        });
+    let response_id =
+        body.get("id")
+            .or_else(|| body.get("created"))
+            .and_then(|value| match value {
+                JsonValue::String(text) => Some(text.clone()),
+                JsonValue::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
     let usage = body.get("usage").and_then(parse_openai_usage);
     let mut output = Vec::new();
     if let Some(items) = body.get("data").and_then(JsonValue::as_array) {
@@ -332,7 +339,10 @@ pub fn parse_openai_images_response(
             // item has no inline bytes to fall back on.
             if let Some(url) = item.get("url").and_then(JsonValue::as_str) {
                 if let Some((inline_mime, data)) = parse_data_url(url) {
-                    output.push(ImagesContent::Image { data, mime_type: inline_mime });
+                    output.push(ImagesContent::Image {
+                        data,
+                        mime_type: inline_mime,
+                    });
                     continue;
                 }
                 if url.starts_with("http://") || url.starts_with("https://") {
@@ -350,11 +360,17 @@ pub fn parse_openai_images_response(
                     continue;
                 }
                 if let Some((inline_mime, data)) = parse_data_url(raw) {
-                    output.push(ImagesContent::Image { data, mime_type: inline_mime });
+                    output.push(ImagesContent::Image {
+                        data,
+                        mime_type: inline_mime,
+                    });
                     continue;
                 }
                 let mime = mime_type.unwrap_or_else(|| "image/png".to_owned());
-                output.push(ImagesContent::Image { data: raw.to_owned(), mime_type: mime });
+                output.push(ImagesContent::Image {
+                    data: raw.to_owned(),
+                    mime_type: mime,
+                });
             }
         }
     }
@@ -386,8 +402,14 @@ fn parse_openai_usage(raw: &JsonValue) -> Option<Usage> {
     if !raw.is_object() {
         return None;
     }
-    let input = raw.get("input_tokens").and_then(JsonValue::as_u64).unwrap_or(0);
-    let output = raw.get("output_tokens").and_then(JsonValue::as_u64).unwrap_or(0);
+    let input = raw
+        .get("input_tokens")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let output = raw
+        .get("output_tokens")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
     let total = raw
         .get("total_tokens")
         .and_then(JsonValue::as_u64)
@@ -462,20 +484,18 @@ pub async fn poll_image_task(
             received.extend_from_slice(chunk);
             Ok(())
         };
-        let request = StreamingRequest::new(
-            reqwest::Method::GET,
-            &url,
-            &headers,
-            None,
-            &no_hooks,
-        );
-        match client.request_streaming(request, Vec::new(), &mut on_chunk).await {
+        let request = StreamingRequest::new(reqwest::Method::GET, &url, &headers, None, &no_hooks);
+        match client
+            .request_streaming(request, Vec::new(), &mut on_chunk)
+            .await
+        {
             Ok((status, _)) => {
                 if (200..300).contains(&status) {
-                    let value: JsonValue = serde_json::from_slice(&received)
-                        .map_err(|error| AiError::Retryable(format!(
+                    let value: JsonValue = serde_json::from_slice(&received).map_err(|error| {
+                        AiError::Retryable(format!(
                             "image task {task_id} returned unreadable JSON: {error}"
-                        )))?;
+                        ))
+                    })?;
                     match value.get("status").and_then(JsonValue::as_str) {
                         Some("completed") | Some("succeeded") => return Ok(value),
                         Some("failed") | Some("error") => {
@@ -557,7 +577,8 @@ async fn submit_openai_images(
             Err(SubmitFailure { status, body }) if wants_async_submission(status, &body) => {
                 // The gateway refused to accept a synchronous submit; retry as a
                 // task. Nothing was billed, so this cannot double-charge.
-                return submit_as_task(model, context, options, base, &client, timeout, signal).await;
+                return submit_as_task(model, context, options, base, &client, timeout, signal)
+                    .await;
             }
             Err(SubmitFailure { body, .. }) => return Err(AiError::NonRetryable(body)),
         }
@@ -651,9 +672,19 @@ async fn post_json(
         Ok(())
     };
     let request = StreamingRequest::new(reqwest::Method::POST, url, headers, signal, &no_hooks);
-    match client.request_streaming(request, serde_json::to_vec(body).unwrap_or_default(), &mut on_chunk).await {
+    match client
+        .request_streaming(
+            request,
+            serde_json::to_vec(body).unwrap_or_default(),
+            &mut on_chunk,
+        )
+        .await
+    {
         Ok((status, _)) => parse_submit_body(status, &received),
-        Err(error) => Err(SubmitFailure { status: 0, body: error.user_message() }),
+        Err(error) => Err(SubmitFailure {
+            status: 0,
+            body: error.user_message(),
+        }),
     }
 }
 
@@ -695,7 +726,10 @@ fn parse_submit_body(status: u16, received: &[u8]) -> Result<JsonValue, SubmitFa
     }
     let value: JsonValue = serde_json::from_slice(received).map_err(|error| SubmitFailure {
         status,
-        body: format!("unreadable response: {error}: {}", text.chars().take(200).collect::<String>()),
+        body: format!(
+            "unreadable response: {error}: {}",
+            text.chars().take(200).collect::<String>()
+        ),
     })?;
     // An accepted task answers with `task_id` / `id` and no `data`.
     if value.get("data").is_none() {
@@ -756,8 +790,16 @@ pub async fn generate_openai_images(
                 result.usage = usage;
                 result
             }
-            Err(error) => error_result(&mut result, super::options_aborted(signal), error.user_message()),
+            Err(error) => error_result(
+                &mut result,
+                super::options_aborted(signal),
+                error.user_message(),
+            ),
         },
-        Err(error) => error_result(&mut result, super::options_aborted(signal), error.user_message()),
+        Err(error) => error_result(
+            &mut result,
+            super::options_aborted(signal),
+            error.user_message(),
+        ),
     }
 }
