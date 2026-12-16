@@ -267,6 +267,33 @@ Accepted by every subcommand (`global = true`).
 | `--offline` | Disable startup network operations (same as `PI_OFFLINE=1`) |
 | `--verbose` | Verbose logging |
 
+## `pir image`
+
+Generate an image from a prompt, or discover the catalog's image models. The
+credential chain is the normal one (`auth.json`, then the provider's environment
+variable); nothing is read from an agent directory beyond that.
+
+```text
+pir image models
+pir image generate --prompt "a koi pond" --out koi.png
+pir image generate --prompt "a koi pond" --model google/imagen-4.0-generate-001
+```
+
+| Argument | Effect |
+|---|---|
+| `--prompt <TEXT>` | What to draw (required for `generate`) |
+| `-o`, `--out <PATH>` | Output file. Omitted: `image-<unix-millis>.<ext>`, where the extension follows the returned MIME type. With `--n > 1` the path becomes a stem (`out-1.png`, `out-2.png`) |
+| `--model <provider/id>` | Catalog image model; overrides `PIR_IMAGE_MODEL` |
+| `--size <WxH>` | Pixel size; providers that only take an aspect ratio translate it |
+| `--n <COUNT>` | How many images; each is written as its own file |
+| `--quality` / `--background` / `--negative` / `--seed` | Provider knobs, forwarded where the API supports them |
+| `--dry-run` | Print the resolved provider, model, base URL and parameters, then exit **without sending a request** (offline check of a configuration) |
+
+Progress goes to stderr; the written path, byte count and MIME type go to
+stdout, one line per image. `pir image models` lists every catalog image model
+with `key: yes` / `key: no`, which is the fastest way to see why a run would
+fail before it starts.
+
 ## See also
 
 - [`settings.md`](settings.md) — the settings.json surface behind these flags

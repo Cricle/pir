@@ -114,6 +114,7 @@
 | `PI_TRUE_COLOR` | Truecolor 覆盖：精确的 `1`/`0` 强制开/关；其他任何值（包括 `auto`）保持检测到的值 |
 | `PI_IMAGE_PROTOCOL` | 内联图像协议覆盖：`kitty`/`iterm2` 强制使用，`none`/`0` 禁用（不区分大小写）；其他任何值保持检测。它参与与 `terminal.images` 相同的能力解析，后者决定 settings 菜单中的图像行，并为 `/image` 选择协议输出或半块输出 |
 | `PI_TUI_ESC_TIMEOUT` | 单独 ESC 之后等待多久才将其视为 Escape（毫秒）：正数替换默认值（小数部分截断）；SSH 下（`SSH_CONNECTION`/`SSH_TTY`）默认 `100`，其他情况 `10`。如果 Alt 键输入被误读为 Escape，可调高此值 |
+| `PIR_IMAGE_MODEL` | `pir image generate`（以及 `sdk::generate`）使用的目录图片模型 `<provider>/<id>`，例如 `openai/gpt-image-1`。不设置时取第一个凭据可解析的内置默认（先 `openai`，再 `google`）；`--model` 优先于此变量。`pir image models` 可列出目录 |
 | `VISUAL`, `EDITOR` | `externalEditor` 设置为空时的外部编辑器（Ctrl+G）：先 `VISUAL`，再 `EDITOR`；空白值跳过；Windows 默认 `notepad`，其他平台 `nano` |
 | `PI_SHARE_VIEWER_URL` / `PI_RADIUS_GATEWAY` | `/share` gist 查看器 URL 前缀（默认 `https://pi.dev/session/`）/ Radius 网关覆盖（默认 `https://radius.pi.dev`） |
 | `PIR_NATIVE_SHELL_URL` / `PIR_NATIVE_SHELL_MODEL` | `pir-native-shell` 无头桌面 harness 驱动的端点（`OpenAiCompletions`；默认 `http://localhost:11434/v1`）/ 发送给它的模型 id（默认 `default`）。只有 native-shell crate 读取它们；常规 TUI/CLI 从不读取 |

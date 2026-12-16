@@ -1413,6 +1413,68 @@ pub enum Command {
     },
     /// Show version information
     Version,
+    /// Generate an image from a prompt (needs `--prompt`), or list the image
+    /// models the catalog knows
+    ///
+    /// Key resolution is the normal credential chain: `auth.json`, then the
+    /// provider's env var (`OPENAI_API_KEY`, or `GEMINI_API_KEY` /
+    /// `GOOGLE_API_KEY`). `PIR_IMAGE_MODEL=provider/id` picks a non-default
+    /// catalog model.
+    #[command(subcommand)]
+    Image(ImageCommand),
+}
+
+/// The `pir image` subcommands.
+///
+/// `generate` is the only action; `models` exists so a user can discover which
+/// image models the embedded catalog ships and which of them already has a
+/// credential, instead of guessing a `provider/id` that will not resolve.
+#[cfg(feature = "cli")]
+#[derive(Debug, Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum ImageCommand {
+    // `pir image generate` is the default (`pir image --prompt x` also works
+    // through the flatten below), so the common case does not pay a
+    // subcommand word.
+    /// Generate an image and write it to a file
+    Generate {
+        /// What to draw (the prompt sent to the provider)
+        #[arg(long = "prompt", value_name = "TEXT")]
+        prompt: Option<String>,
+        /// Output file; when omitted the extension follows the returned MIME
+        /// type and the name is `image-<unix-millis>`
+        #[arg(short = 'o', long = "out", value_name = "PATH")]
+        out: Option<std::path::PathBuf>,
+        /// `provider/model` from the catalog (default: the same resolution as
+        /// `PIR_IMAGE_MODEL`, then a provider with a resolvable credential)
+        #[arg(long = "model", value_name = "PROVIDER/ID")]
+        model: Option<String>,
+        /// `WIDTHxHEIGHT`; providers that only accept an aspect ratio translate
+        /// it
+        #[arg(long = "size", value_name = "WxH")]
+        size: Option<String>,
+        /// How many images to generate (each is written as `<stem>-N.<ext>`)
+        #[arg(long = "n", value_name = "COUNT")]
+        n: Option<u32>,
+        /// Provider quality tier (`low` / `medium` / `high` / `auto`)
+        #[arg(long = "quality", value_name = "TIER")]
+        quality: Option<String>,
+        /// Background treatment (`transparent` / `opaque` / `auto`)
+        #[arg(long = "background", value_name = "KIND")]
+        background: Option<String>,
+        /// What to avoid drawing
+        #[arg(long = "negative", value_name = "TEXT")]
+        negative: Option<String>,
+        /// Deterministic sampling seed, where the provider supports one
+        #[arg(long = "seed", value_name = "N")]
+        seed: Option<u64>,
+        /// Print the resolved endpoint and parameters, then exit without
+        /// sending a request (offline check of a configuration)
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// List the image models in the catalog and whether a credential resolves
+    Models,
 }
 
 /// The parsed `pir update` request (upstream `UpdateTarget` subset): which

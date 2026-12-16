@@ -597,6 +597,29 @@ session 级事件；`tool_call`/`tool_result` 通过同一个统一宿主派发
 | `SteeringMode` / `FollowUpMode` | 排队投递顺序模式。 |
 | `SessionStats` / `ContextUsage` | 整 session 聚合与当前上下文窗口用量。 |
 
+## 图片生成
+
+图片生成属于 `sdk` feature，不需要代理目录、`models.json` 或 `auth.json`，除非凭据链路确实要读取它们。返回的是**字节**：SDK 不会替你决定写到哪。
+
+```rust
+// 一行调用，走内置的 OpenAI 默认；key 由凭据链路解析出来。
+let image = pir::sdk::generate("a koi pond at ukiyo-e sunset").await?;
+std::fs::write("koi.png", image.bytes())?;
+```
+
+| 条目 | 作用 |
+|---|---|
+| `generate(prompt) -> AiResult<GeneratedImage>` | 一行式入口。模型选择顺序：`PIR_IMAGE_MODEL`（目录中的 `provider/id`），否则第一个凭据可解析的内置默认（先 `openai`，再 `google`），否则返回指明该设哪些变量的认证错误。 |
+| `generate_image(&endpoint, prompt)` / `generate_image_with(&endpoint, context)` | 通过显式 `ImageEndpoint` 生成一张；后者额外接收图生图/修补输入上下文。两者在结果含多张时**拒绝**返回，而不是只留第一张。 |
+| `generate_many(&endpoint, prompt, n)` -> `AiResult<Vec<GeneratedImage>>` | 提供方返回的每一张图。`n` 优先于 endpoint 自身的计数。 |
+| `ImageEndpoint` | 零配置端点：`base_url`、`api`（`ImageApi`）、`model_id`，以及可选的 `api_key` / `provider` / 尺寸 / `n` / 质量 / 背景 / 输出格式 / 反向提示词 / 种子 / 请求头 / 超时。`ImageEndpoint::openai()` 与 `::google()` 是内置预设。`provider` 默认跟随**线上** API，因此 OpenRouter 端点解析的是 `OPENROUTER_API_KEY` 而不是 OpenAI 的。 |
+| `GeneratedImage` | `bytes`、`mime_type`、`provider`、`model`；`bytes()` 是借用形式的访问器。 |
+| `extension_for_generated_image(mime)` | MIME 类型对应的文件扩展名（`image/jpeg` → `jpg`），调用方写文件时不必硬编码 `.png`。 |
+| `default_endpoint()` | `generate` 会选用的端点，但不发请求——供前端展示或预校验选择结果。 |
+| `generate_images` / `generate_images_with` / `AssistantImages` | 底层 dispatcher 与它的带内结果（`stop_reason`、`error_message`、`usage`）。失败以数据返回而非 `Err`；被中止的运行由 SDK 入口以 `AiError::Aborted` 呈现，绝不会当成可重试失败。 |
+
+`PIR_IMAGE_MODEL=<provider>/<id>` 选择目录中的模型（命令行侧的同一套解析见 [`cli.md`](cli.md#pir-image)）。目录模型及其 API 见 [`providers.md`](../providers.md#image-generation-apis)（该节目前只有英文版）。
+
 ## Session 级与运行时的接口面
 
 `AgentBuilder` 是符合人体工学的单 agent 路径。同一个 SDK 还暴露了原生上游 session 对象和

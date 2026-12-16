@@ -18,6 +18,7 @@ pub mod alloc_trace;
 pub mod altscreen_search;
 pub mod ansi;
 pub mod app;
+pub mod attachment_display;
 pub mod autocomplete;
 pub mod bug_report;
 pub mod clipboard;

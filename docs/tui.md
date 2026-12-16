@@ -22,7 +22,19 @@ frame is a hand-rolled diff painter over crossterm): multiline editor with kill-
   otherwise as a half-block truecolor preview (up to 20
   rows, `terminal.imageWidthCells`, default 60 cols). `terminal.showImages: false` (or a slim build without the
   `image-protocol` feature) renders the upstream text fallback `[Image: <path> [<mime>] <WxH>]`, with the read or
-  decode error appended. A relative path resolves against the active session cwd.
+  decode error appended. A relative path resolves against the active session cwd. `/image` with **no** argument
+  previews the newest attached image the composer still carries (`/image` after a paste is the "check it before
+  sending" step); with no chip present it prints the usage line.
+- **Attached images are chips, not paths**: a pasted bitmap (or a copied image *file*) enters the composer as an
+  atomic `[image #1]` chip. The temp path stays in the editor's paste registry and is expanded back to the
+  `@"…"` prompt reference only on submit, so the worker's `expand_prompt_file_args` path is unchanged. The chip
+  behaves like a `[paste #N]` marker: arrow keys step over it as one unit, backspace deletes it whole and frees
+  its id, and undo restores it.
+- **Your own images render**: a submitted image appears in the transcript as its preview rows under the user
+  bubble, and a `/resume` replay rebuilds the same previews from the session's image blocks. An attachment's
+  path never appears in a transcript row: `@"<tmp>/pi-clipboard-<uuid>.png"` and the model-facing
+  `<file name="…"></file>` marker both fold to `[image <stem>]` for display only — the text sent to the model and
+  the session file are untouched.
 
 ## Mouse & selection
 

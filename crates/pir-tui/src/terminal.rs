@@ -12015,11 +12015,29 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             // normal mode joins with newlines. Cursor spacing
                             // is applied around the raw insert (upstream
                             // `handleClipboardPaste`).
-                            let paths = super::clipboard::format_paths_for_insert(
-                                &paths,
-                                editor_is_bash_mode(&app),
-                            );
-                            insert_clipboard_path(&app, &paths, true);
+                            if editor_is_bash_mode(&app) {
+                                let paths = super::clipboard::format_paths_for_insert(&paths, true);
+                                insert_clipboard_path(&app, &paths, true);
+                            } else {
+                                // A copied image FILE (Explorer / Finder /
+                                // uri-list) arrives here, not through the
+                                // bitmap reader. Insert each image as a chip so
+                                // it becomes an attachment, and keep the text
+                                // insertion for everything else: a bare path
+                                // has no `@`, so the model would read it as
+                                // literal text.
+                                for path in &paths {
+                                    if super::attachment_display::has_image_extension(path) {
+                                        insert_image_chip(&app, path);
+                                    } else {
+                                        let text = super::clipboard::format_paths_for_insert(
+                                            std::slice::from_ref(path),
+                                            false,
+                                        );
+                                        insert_clipboard_path(&app, &text, true);
+                                    }
+                                }
+                            }
                         }
                         Ok(Some(super::clipboard::ClipboardPaste::ImagePath(path))) => {
                             if editor_is_bash_mode(&app) {
@@ -12028,15 +12046,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                 // keep the raw path the shell can use.
                                 insert_clipboard_path(&app, &path, true);
                             } else {
-                                // The prompt expander only recognizes `@path`
-                                // tokens: a bare temp-file path reaches the
-                                // model as literal text and never becomes an
-                                // image attachment. Insert the quoted prompt
-                                // reference instead; `expand_prompt_file_args`
-                                // turns it into an `ImageContent` block on
-                                // submit.
-                                let reference = super::clipboard_image::image_path_reference(&path);
-                                insert_clipboard_path(&app, &reference, true);
+                                // A `[image #N]` chip: the editor keeps the
+                                // path in its registry and expands it to the
+                                // `@"…"` reference on submit, so the composer
+                                // shows a label instead of a temp-file path.
+                                insert_image_chip(&app, &path);
                             }
                         }
                         Ok(Some(super::clipboard::ClipboardPaste::Text(text))) => {
@@ -19081,10 +19095,14 @@ pub fn collect_user_display_text<'a>(blocks: impl IntoIterator<Item = &'a str>) 
 ///
 /// `display` is capped at [`USER_ENTRY_DISPLAY_MAX_BYTES`] so a huge paste
 /// does not retain a second full-size copy in the transcript; `to_model` is
-/// always the exact raw prompt.
+/// always the exact raw prompt. Image attachment paths are folded to
+/// `[image <stem>]` in `display` only — see
+/// [`super::attachment_display::fold_attachment_paths_for_display`].
 pub fn submit_user_texts(raw: &str, transformed: &str) -> SubmitTexts {
     SubmitTexts {
-        display: collect_user_display_text(std::iter::once(transformed)).unwrap_or_default(),
+        display: super::attachment_display::fold_attachment_paths_for_display(
+            &collect_user_display_text(std::iter::once(transformed)).unwrap_or_default(),
+        ),
         to_model: raw.to_string(),
     }
 }
@@ -21193,6 +21211,28 @@ fn insert_clipboard_path(app: &App, text: &str, apply_spacing: bool) {
     update_autocomplete(app);
 }
 
+/// Insert one pasted image as a `[image #N]` chip, with the cursor spacing a
+/// path insertion gets so the chip never fuses with the surrounding word.
+fn insert_image_chip(app: &App, path: &str) {
+    let state = app.editor.state_snapshot();
+    let line = state
+        .lines
+        .get(state.cursor_line)
+        .map(String::as_str)
+        .unwrap_or_default();
+    let before = state
+        .cursor_col
+        .checked_sub(1)
+        .and_then(|column| line.chars().nth(column));
+    // A chip is marker-shaped, so it separates like a path token.
+    if before.is_some_and(|character| !character.is_whitespace()) {
+        app.editor.insert_text(" ");
+    }
+    app.editor.insert_image_chip(path);
+    app.note_editor_change();
+    update_autocomplete(app);
+}
+
 /// Bash mode is the composer's explicit `!` mode bit (BASHMODE): copied file
 /// paths are then space-joined and shell-quoted instead of newline-joined.
 /// Text that merely starts with `!` from a paste is NOT bash mode.
@@ -21443,54 +21483,65 @@ fn handle_command(
         // `image-protocol` feature the row is the upstream text fallback
         // instead of halfblocks.
         if name == "image" {
-            if args.is_empty() {
-                entries.push(ChatEntry::Notice {
-                    kind: super::app::NoticeKind::Warning,
-                    text: "Usage: /image <path>".to_string(),
-                });
+            // No argument: preview the image the composer currently carries a
+            // chip for. That is the reading half of the paste flow — the user
+            // dropped an image in and wants to check it before sending — so an
+            // empty composer falls back to the usage line.
+            let args = if args.is_empty() {
+                match app.editor.latest_image_path() {
+                    Some(path) => path,
+                    None => {
+                        entries.push(ChatEntry::Notice {
+                            kind: super::app::NoticeKind::Warning,
+                            text: "Usage: /image <path> (or paste an image first)".to_string(),
+                        });
+                        return SlashCommandOutcome::Handled;
+                    }
+                }
             } else {
-                let terminal_settings = app
-                    .configured
-                    .as_ref()
-                    .and_then(|configured| configured.settings.terminal.as_ref())
-                    .cloned();
-                let image_settings =
-                    super::image_preview::ImageSettings::from_terminal(terminal_settings.as_ref());
-                // Resolve a relative argument against the active session cwd;
-                // absolute paths pass through unchanged.
-                let image_path = super::image_preview::resolve_image_path(
-                    std::path::Path::new(args),
-                    &app.image_cwd(),
-                );
-                // Read/decode/base64 on a helper thread: a 32 MiB camera image
-                // took long enough to freeze input on the UI thread.
-                let event_tx = app
-                    .event_tx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let thread_path = image_path.clone();
-                let _ = std::thread::Builder::new()
-                    .name("pir-image-preview".to_owned())
-                    .spawn(move || {
-                        let result = super::image_preview::render_image_with_terminal(
-                            &thread_path,
-                            IMAGE_PREVIEW_MAX_ROWS,
-                            image_settings,
-                            terminal_settings.as_ref(),
-                        );
-                        if let Some(event_tx) = event_tx {
-                            let _ = event_tx.send(WorkerEvent::ImagePreview {
-                                path: thread_path,
-                                result,
-                            });
-                        }
-                    });
-                entries.push(ChatEntry::Notice {
-                    kind: super::app::NoticeKind::Status,
-                    text: format!("/image: rendering {}…", image_path.display()),
+                args.to_owned()
+            };
+            let terminal_settings = app
+                .configured
+                .as_ref()
+                .and_then(|configured| configured.settings.terminal.as_ref())
+                .cloned();
+            let image_settings =
+                super::image_preview::ImageSettings::from_terminal(terminal_settings.as_ref());
+            // Resolve a relative argument against the active session cwd;
+            // absolute paths pass through unchanged.
+            let image_path = super::image_preview::resolve_image_path(
+                std::path::Path::new(&args),
+                &app.image_cwd(),
+            );
+            // Read/decode/base64 on a helper thread: a 32 MiB camera image
+            // took long enough to freeze input on the UI thread.
+            let event_tx = app
+                .event_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let thread_path = image_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("pir-image-preview".to_owned())
+                .spawn(move || {
+                    let result = super::image_preview::render_image_with_terminal(
+                        &thread_path,
+                        IMAGE_PREVIEW_MAX_ROWS,
+                        image_settings,
+                        terminal_settings.as_ref(),
+                    );
+                    if let Some(event_tx) = event_tx {
+                        let _ = event_tx.send(WorkerEvent::ImagePreview {
+                            path: thread_path,
+                            result,
+                        });
+                    }
                 });
-            }
+            entries.push(ChatEntry::Notice {
+                kind: super::app::NoticeKind::Status,
+                text: format!("/image: rendering {}…", image_path.display()),
+            });
             return SlashCommandOutcome::Handled;
         }
         // Plugin-registered slash command. Two registries are consulted:
@@ -23619,6 +23670,8 @@ fn submit_user_prompt(
         });
     }
     let texts = submit_user_texts(text, &transformed);
+    let submitted = texts.display.clone();
+    let images = image_attachments_of(text);
     submit_prompt(
         app,
         entries,
@@ -23627,6 +23680,53 @@ fn submit_user_prompt(
         texts.display,
         follow_up,
     );
+    // The user's own images were never rendered: `ChatEntry::User` holds text
+    // only, so an attached screenshot showed up as its label and nothing else.
+    // Append the same trusted preview rows a tool result uses, right after the
+    // bubble this submit just pushed.
+    if !images.is_empty()
+        && entries
+            .iter()
+            .rev()
+            .any(|entry| matches!(entry, ChatEntry::User(existing) if *existing == submitted))
+    {
+        entries.push(ChatEntry::Raw {
+            call_id: None,
+            lines: super::messages::tool_image_lines(&images, 60),
+            render: None,
+        });
+    }
+}
+
+/// The image attachments named by a prompt's `@"…"` references.
+///
+/// Reads each referenced temp file and base64-encodes it for the preview rows;
+/// a path that vanished between paste and submit is skipped (the worker still
+/// reports the missing attachment as a hard error, which is where the user
+/// finds out). Bounded by the same file cap the preview uses, so a stray
+/// multi-gigabyte path cannot spike memory here.
+fn image_attachments_of(text: &str) -> Vec<pir_core::ai::types::ImageContent> {
+    use base64::Engine as _;
+    let mut images = Vec::new();
+    for path in super::clipboard_image::image_references(text) {
+        if !super::attachment_display::has_image_extension(&path) {
+            continue;
+        }
+        let Ok(bytes) =
+            super::image_preview::read_image_file_for_attachment(std::path::Path::new(&path))
+        else {
+            continue;
+        };
+        let mime_type = pir_core::coding_agent::tools::image::detect_supported_image_mime_type(
+            &bytes[..bytes.len().min(64)],
+        )
+        .unwrap_or("image/png");
+        images.push(pir_core::ai::types::ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            mime_type: mime_type.to_owned(),
+        });
+    }
+    images
 }
 
 /// The Status notice shown when a prompt is submitted while a compaction
@@ -27408,14 +27508,38 @@ pub fn transcript_entries_from_messages(
         match message {
             Message::User(user) => {
                 // Upstream `getUserMessageText`: text blocks joined with ""
-                // (interactive-mode.ts:3795-3801).
+                // (interactive-mode.ts:3795-3801). The joined text carries the
+                // `<file name="…"></file>` attachment markers, so display
+                // folding runs here too — a resumed bubble must not show the
+                // raw temp path the live bubble folded away.
                 if let Some(text) =
                     collect_user_display_text(user.content.iter().filter_map(|block| match block {
                         ContentBlock::Text(text) => Some(text.text.as_str()),
                         _ => None,
                     }))
                 {
-                    replayed.push(ChatEntry::User(text));
+                    replayed.push(ChatEntry::User(
+                        super::attachment_display::fold_attachment_paths_for_display(&text),
+                    ));
+                }
+                // Image blocks are attachments the user sent; the text arm
+                // above cannot render them, so their previews follow as trusted
+                // raw rows (the `/image` shape). Without this a resumed session
+                // shows nothing where the user's screenshots were.
+                let images: Vec<_> = user
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Image(image) => Some(image.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !images.is_empty() {
+                    replayed.push(ChatEntry::Raw {
+                        call_id: None,
+                        lines: super::messages::tool_image_lines(&images, 60),
+                        render: None,
+                    });
                 }
             }
             // Upstream renders nothing for system messages on bind
@@ -30414,11 +30538,18 @@ pub fn entry_appended_user_text(entry: &serde_json::Value) -> Option<String> {
 /// transcript. Comparing both spellings covers the markdown-transformed
 /// display text of a typed prompt and the raw text used by queue delivery and
 /// the `entry_appended` wire.
+///
+/// Both sides are folded to the display form first: the optimistic bubble shows
+/// the folded `[image …]` label while the `entry_appended` wire carries the
+/// same prompt with the `<file name="…">` marker the worker expanded, so an
+/// unfolded compare would never match and the message would render twice.
 #[doc(hidden)]
 pub fn user_message_already_rendered(entries: &[ChatEntry], raw: &str, display: &str) -> bool {
+    let fold = super::attachment_display::fold_attachment_paths_for_display;
+    let (raw, display) = (fold(raw), fold(display));
     for entry in entries.iter().rev() {
         match entry {
-            ChatEntry::User(existing) if existing == raw || existing == display => return true,
+            ChatEntry::User(existing) if *existing == raw || *existing == display => return true,
             ChatEntry::User(_) => continue,
             _ => return false,
         }

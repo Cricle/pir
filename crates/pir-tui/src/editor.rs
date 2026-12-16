@@ -428,7 +428,12 @@ pub fn parse_bash_submission(bash_mode: bool, text: &str) -> Option<BashSubmissi
     })
 }
 
-/// A parsed `[paste #N ( +L lines | C chars)?]` marker occurrence.
+/// A parsed `[paste #N ( +L lines | C chars)?]` / `[image #N]` marker
+/// occurrence.
+///
+/// Both kinds share one grammar and one registry mechanism; only the label
+/// differs. `kind` is what the marker renders as and what renumbering must
+/// write back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PasteMarker {
     id: usize,
@@ -437,6 +442,27 @@ struct PasteMarker {
     /// The optional suffix between the id digits and `]` (e.g.
     /// ` +5 lines`), preserved verbatim through renumbering.
     suffix: String,
+    /// Which label this marker carries (`paste` or `image`).
+    kind: MarkerKind,
+}
+
+/// The two marker labels the editor folds content into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerKind {
+    /// `[paste #N +L lines]` — a folded large paste; expands to its text.
+    Paste,
+    /// `[image #N]` — an attached image; expands to its `@"path"` reference.
+    Image,
+}
+
+impl MarkerKind {
+    /// The literal between `[` and ` #`.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Paste => "paste",
+            Self::Image => "image",
+        }
+    }
 }
 
 /// The editor component.
@@ -1232,22 +1258,13 @@ impl Editor {
             .unwrap_or(0)
     }
 
-    /// Parse a paste marker starting at `chars[index] == '['` — port of the
-    /// upstream `PASTE_MARKER_REGEX` shape `\[paste #(\d+)( (\+\d+ lines|\d+
-    /// chars))?\]` (`editor.ts:32`).
+    /// Parse a paste/image marker starting at `chars[index] == '['` — port of
+    /// the upstream `PASTE_MARKER_REGEX` shape `\[paste #(\d+)( (\+\d+
+    /// lines|\d+ chars))?\]` (`editor.ts:32`), extended with the `[image #N]`
+    /// label the same grammar carries.
     fn parse_paste_marker(chars: &[char], index: usize) -> Option<PasteMarker> {
-        const HEAD: &str = "[paste #";
-        if chars.len() < index + HEAD.len() + 2 {
-            return None;
-        }
-        if chars[index..index + HEAD.len()]
-            .iter()
-            .copied()
-            .ne(HEAD.chars())
-        {
-            return None;
-        }
-        let mut cursor = index + HEAD.len();
+        let (kind, head_len) = Self::marker_head(chars, index)?;
+        let mut cursor = index + head_len;
         let digits_start = cursor;
         while cursor < chars.len() && chars[cursor].is_ascii_digit() {
             cursor += 1;
@@ -1263,6 +1280,11 @@ impl Editor {
             });
         let mut suffix = String::new();
         if chars.get(cursor) == Some(&' ') {
+            // Only a paste marker carries the line/char count; an image marker
+            // has nothing to count, so a suffix disqualifies it.
+            if kind != MarkerKind::Paste {
+                return None;
+            }
             let mut probe = cursor + 1;
             if chars.get(probe) == Some(&'+') {
                 probe += 1;
@@ -1292,7 +1314,24 @@ impl Editor {
             id,
             len: cursor + 1 - index,
             suffix,
+            kind,
         })
+    }
+
+    /// Which marker label starts at `index`, and how many chars its head
+    /// (`[paste #` / `[image #`) occupies.
+    fn marker_head(chars: &[char], index: usize) -> Option<(MarkerKind, usize)> {
+        for kind in [MarkerKind::Paste, MarkerKind::Image] {
+            let head = format!("[{} #", kind.label());
+            let len = head.chars().count();
+            if chars.len() < index + len + 1 {
+                continue;
+            }
+            if chars[index..index + len].iter().copied().eq(head.chars()) {
+                return Some((kind, len));
+            }
+        }
+        None
     }
 
     /// The paste marker, if any, whose closing `]` sits exactly at `col` on
@@ -1382,7 +1421,12 @@ impl Editor {
                 if chars[index] == '[' {
                     if let Some(marker) = Self::parse_paste_marker(&chars, index) {
                         if marker.id > target_id {
-                            out.push_str(&format!("[paste #{}{}]", marker.id - 1, marker.suffix));
+                            out.push_str(&format!(
+                                "[{} #{}{}]",
+                                marker.kind.label(),
+                                marker.id - 1,
+                                marker.suffix
+                            ));
                             index += marker.len;
                             continue;
                         }
@@ -1409,6 +1453,91 @@ impl Editor {
         self.push_undo_snapshot();
         self.set_last_action(None);
         self.insert_text_inner(text);
+    }
+
+    /// The `@"path"` of the newest image chip in the composer, if any.
+    ///
+    /// "Newest" is the highest registered marker id, which is the most
+    /// recently inserted chip (`insert_image_chip` never reuses a live id).
+    /// The entry is the `@"…"` reference the chip expands to, so the caller
+    /// gets the path back without a second registry.
+    pub fn latest_image_path(&self) -> Option<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = self
+            .paste_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Collect the image markers PRESENT IN THE TEXT: a chip the user
+        // backspaced away is gone from the registry too, but scanning the text
+        // keeps this correct even if a snapshot restored a stale entry.
+        let mut newest: Option<(usize, String)> = None;
+        for line in &state.lines {
+            let chars: Vec<char> = line.chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                if chars[index] == '[' {
+                    if let Some(marker) = Self::parse_paste_marker(&chars, index) {
+                        if marker.kind == MarkerKind::Image {
+                            if let Some(reference) = registry.pastes.get(&marker.id) {
+                                let is_newer =
+                                    newest.as_ref().is_none_or(|(id, _)| marker.id >= *id);
+                                if is_newer {
+                                    newest = Some((marker.id, reference.to_string()));
+                                }
+                            }
+                        }
+                        index += marker.len;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+        }
+        newest
+            .map(|(_, reference)| reference)
+            .and_then(|reference| {
+                crate::clipboard_image::image_references(&reference)
+                    .into_iter()
+                    .next()
+            })
+    }
+
+    /// Insert an image attachment as a `[image #N]` chip at the cursor.
+    ///
+    /// The chip is an ordinary marker over the paste registry: the registry
+    /// entry holds the `@"path"` prompt reference the worker expands on submit,
+    /// so cursor movement, whole-chip backspace, renumbering, and undo all reuse
+    /// the paste-marker machinery instead of a parallel implementation.
+    ///
+    /// Returns the marker text inserted, or `None` when the editor refused it.
+    /// The path is expected to be an absolute temp file the caller already
+    /// wrote; this method neither reads nor validates it.
+    pub fn insert_image_chip(&self, path: &str) -> Option<String> {
+        if path.is_empty() {
+            return None;
+        }
+        self.end_paste_burst();
+        self.push_undo_snapshot();
+        self.set_last_action(None);
+        let reference = crate::clipboard_image::image_path_reference(path);
+        let paste_id = {
+            let mut registry = self
+                .paste_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry.paste_counter += 1;
+            let id = registry.paste_counter;
+            registry
+                .pastes
+                .insert(id, std::sync::Arc::from(reference.as_str()));
+            id
+        };
+        let marker = format!("[{} #{paste_id}]", MarkerKind::Image.label());
+        self.insert_text_inner(&marker);
+        Some(marker)
     }
 
     /// Batch insertion for an input burst or a paste chunk: the caller owns

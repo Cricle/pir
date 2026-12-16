@@ -107,6 +107,8 @@ boxes the remaining deep futures.
 | [`extension.rs`](extension.rs) | `extension_paths`, a JS `registerTool` extension running in QuickJS | `sdk,extensions` | no |
 | [`proxy.rs`](proxy.rs) | `ProxyProvider` / `ProxyEndpoint`, requests through an application proxy | `sdk` | yes |
 | [`real_endpoint.rs`](real_endpoint.rs) | `Endpoint`, `ApiKind`, `api_key`, a real HTTP provider | `sdk,session,skills`; add `provider-openai` (or `provider-anthropic` / `provider-google`) to RUN | yes |
+| [`image_quickstart.rs`](image_quickstart.rs) | `generate(prompt)`: the one-line image path, model selection by `PIR_IMAGE_MODEL` then the credential chain, `extension_for_generated_image` for the output name | `sdk` | yes |
+| [`image_endpoint.rs`](image_endpoint.rs) | `ImageEndpoint` with size / background knobs, `generate_image`, a gateway override, `IMAGE_API=google-imagen` for Imagen | `sdk` | yes |
 
 [`common/mod.rs`](common/mod.rs) is shared code, not an example target. It
 contains the complete `Model`, the scripted `Provider` (with an optional

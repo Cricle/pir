@@ -391,7 +391,8 @@ fn termux_never_reads_an_image() {
 // ---------------------------------------------------------------------------
 
 use pir::tui::clipboard_image::{
-    image_content_from_clipboard_image, image_path_reference, powershell_save_png_script,
+    image_content_from_clipboard_image, image_path_reference, image_references,
+    powershell_save_png_script,
 };
 
 #[test]
@@ -455,4 +456,137 @@ fn windows_powershell_image_script_covers_dib_and_png_payloads() {
     assert!(script.contains("Clipboard]::GetImage()"), "{script}");
     assert!(script.contains("GetData('PNG')"), "{script}");
     assert!(script.contains("MemoryStream"), "{script}");
+}
+
+// ---------------------------------------------------------------------------
+// Image chips + display folding (the pasted image is shown as a chip, and an
+// attachment path never appears in the transcript)
+// ---------------------------------------------------------------------------
+
+use pir::tui::attachment_display::fold_attachment_paths_for_display;
+
+#[test]
+fn display_folds_a_clipboard_reference_into_a_label() {
+    // The composer reference is what an image paste used to insert verbatim,
+    // double backslashes and all.
+    assert_eq!(
+        fold_attachment_paths_for_display(
+            r#"describe @"C:\Users\me\AppData\Local\Temp\pi-clipboard-1a2b.png""#
+        ),
+        "describe [image pi-clipboard-1a2b]"
+    );
+}
+
+#[test]
+fn display_folds_a_resumed_attachment_block() {
+    // What `expand_prompt_file_args` writes, and what a `/resume` replay reads.
+    assert_eq!(
+        fold_attachment_paths_for_display(
+            &(r#"<file name="C:\Temp\shot.png"></file>"#.to_owned() + "\nwhat is this?")
+        ),
+        "[image shot]\nwhat is this?"
+    );
+}
+
+#[test]
+fn display_leaves_a_text_file_block_alone() {
+    // The body is the file's CONTENT: folding it would delete what the user
+    // sent.
+    let text = "<file name=\"notes.txt\">hello</file>";
+    assert_eq!(fold_attachment_paths_for_display(text), text);
+}
+
+#[test]
+fn display_folds_a_resize_hint_body() {
+    // An image that was resized carries bracketed notes between the tags.
+    assert_eq!(
+        fold_attachment_paths_for_display(
+            "<file name=\"/tmp/a.png\">\
+             [Image converted from image/png to image/jpeg.]\n\
+             [Image: original 4000x3000, displayed at 2000x1500.]\
+             </file>"
+        ),
+        "[image a]"
+    );
+}
+
+#[test]
+fn display_leaves_prose_and_non_image_paths_alone() {
+    assert_eq!(
+        fold_attachment_paths_for_display(r#"@"C:\tmp\notes.txt""#),
+        r#"@"C:\tmp\notes.txt""#
+    );
+    assert_eq!(
+        fold_attachment_paths_for_display("use @ here, mail a@b.com"),
+        "use @ here, mail a@b.com"
+    );
+}
+
+#[test]
+fn display_folds_several_and_keeps_the_rest() {
+    assert_eq!(
+        fold_attachment_paths_for_display("@\"/t/a.png\" and @\"/t/b.jpg\" with words"),
+        "[image a] and [image b] with words"
+    );
+}
+
+#[test]
+fn image_references_round_trips_the_reference_writer() {
+    // `image_references` is the inverse of `image_path_reference`; the submit
+    // path uses it to learn which files became attachments.
+    for path in [r"C:\tmp\a b.png", "/tmp/a b.png", "a\"b.png"] {
+        let reference = image_path_reference(path);
+        assert_eq!(image_references(&reference), vec![path.to_owned()]);
+    }
+}
+
+#[test]
+fn image_chip_expands_to_the_prompt_reference_on_submit() {
+    // The chip is a paste-registry marker: submit expands it back to the
+    // `@"…"` reference, so the worker's `expand_prompt_file_args` path is
+    // unchanged.
+    let editor = pir::tui::editor::Editor::new();
+    editor.insert_text("look at ");
+    let marker = editor.insert_image_chip("/tmp/shot.png").expect("chip");
+    assert_eq!(marker, "[image #1]");
+    assert_eq!(editor.get_text(), "look at [image #1]");
+    assert_eq!(
+        editor.submit().as_deref(),
+        Some("look at @\"/tmp/shot.png\"")
+    );
+}
+
+#[test]
+fn image_chip_is_one_atomic_unit_for_the_cursor() {
+    // Backspace deletes the whole chip and frees its registry entry, the same
+    // contract a `[paste #N]` marker has.
+    let editor = pir::tui::editor::Editor::new();
+    assert!(editor.insert_image_chip("/tmp/shot.png").is_some());
+    assert_eq!(editor.get_text(), "[image #1]");
+    editor.backspace();
+    assert_eq!(editor.get_text(), "");
+    // The freed id is reused: the next chip is #1 again.
+    assert_eq!(
+        editor.insert_image_chip("/tmp/other.png"),
+        Some("[image #1]".to_owned())
+    );
+}
+
+#[test]
+fn latest_image_path_prefers_the_newest_chip() {
+    let editor = pir::tui::editor::Editor::new();
+    editor.insert_image_chip("/tmp/first.png");
+    editor.insert_text(" ");
+    editor.insert_image_chip("/tmp/second.png");
+    assert_eq!(
+        editor.latest_image_path().as_deref(),
+        Some("/tmp/second.png")
+    );
+}
+
+#[test]
+fn latest_image_path_is_none_without_a_chip() {
+    let editor = pir::tui::editor::Editor::new();
+    editor.insert_text("just words and @\"/tmp/a.png\" text");
+    assert_eq!(editor.latest_image_path(), None);
 }

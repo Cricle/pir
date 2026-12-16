@@ -50,6 +50,53 @@ pub fn image_path_reference(path: &str) -> String {
     format!("@\"{escaped}\"")
 }
 
+/// Every `@"…"` path a prompt carries, unescaped.
+///
+/// The inverse of [`image_path_reference`]: it accepts exactly the quoted-token
+/// grammar that function writes — `\\` and `\"` are escapes, so a quote inside a
+/// path does not end the reference — and it never crosses a line boundary (a `"`
+/// in prose is not a reference). Used by the submit path to learn which files
+/// became attachments, and by the tests to pin the round trip.
+pub fn image_references(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("@\"") {
+        let body = &rest[start + 2..];
+        let mut raw = String::new();
+        let mut chars = body.chars();
+        let mut closed = false;
+        while let Some(character) = chars.next() {
+            match character {
+                // A reference is one prompt token: neither a newline nor a CR
+                // can appear inside it.
+                '\n' | '\r' => break,
+                // `\"` / `\\` keep the escaped character in the path.
+                '\\' => match chars.next() {
+                    Some(escaped @ ('"' | '\\')) => raw.push(escaped),
+                    // Any other escape is not this grammar; keep both chars.
+                    Some(other) => {
+                        raw.push('\\');
+                        raw.push(other);
+                    }
+                    None => break,
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                other => raw.push(other),
+            }
+        }
+        if !closed {
+            break;
+        }
+        paths.push(raw);
+        // Continue after the closing quote.
+        rest = &body[body.len() - chars.as_str().len()..];
+    }
+    paths
+}
+
 /// Read the clipboard image as an inline attachment for Ctrl+V.
 ///
 /// Route order: the existing platform reader first (arboard on Windows/macOS,

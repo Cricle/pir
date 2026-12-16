@@ -36,6 +36,9 @@ mod main_alloc;
 #[cfg(feature = "foreman")]
 #[path = "main_cli/foreman_mode.rs"]
 mod foreman_mode;
+#[cfg(feature = "sdk")]
+#[path = "main_cli/image_mode.rs"]
+mod image_mode;
 #[cfg(feature = "extensions")]
 #[path = "main_cli/js_mode.rs"]
 mod js_mode;

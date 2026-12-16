@@ -73,6 +73,72 @@ mod consumer {
         let _ = AgentBuilder::new().session(SessionMode::None);
     }
 
+    /// The image-generation surface, named from `pir::sdk` alone.
+    ///
+    /// Both the one-line entry points (`generate` / `generate_image` /
+    /// `generate_many`) and the explicit-endpoint builder are pinned, plus the
+    /// dispatcher's return type: `generate_images` was re-exported without
+    /// `AssistantImages`, so an embedder could call it but not name its result.
+    pub fn image_surface() {
+        use pir::sdk::{
+            generate, generate_image, generate_image_with, generate_many, AssistantImages,
+            GeneratedImage, ImageApi, ImageEndpoint, ImageModel, ImagesContent, ImagesContext,
+            ImagesOptions, ImagesRequestOptions, ImagesStopReason,
+        };
+
+        let endpoint = ImageEndpoint::new("http://127.0.0.1:1/v1", ImageApi::OpenAiImages, "pin")
+            .with_api_key("sk-pin")
+            .with_provider("openai")
+            .with_size(1024, 1024)
+            .with_native_size("1024x1024")
+            .with_n(1)
+            .with_quality("high")
+            .with_background("transparent")
+            .with_output_format("png")
+            .with_negative_prompt("pin")
+            .with_seed(1)
+            .with_header("x-pin", "1")
+            .with_timeout_ms(1_000);
+        // The shipped defaults and the catalog-backed presets.
+        let _ = ImageEndpoint::openai();
+        let _ = ImageEndpoint::google();
+
+        // Every conversion the endpoint offers, and the options types they
+        // produce (so a rename of any of them breaks the embed check).
+        let _: Result<ImageModel, _> = endpoint.to_image_model();
+        let _: ImagesOptions = endpoint.to_options();
+        let _: ImagesRequestOptions = endpoint.to_request_options();
+
+        // The output shape: bytes, MIME, and a borrowed accessor.
+        const _: fn(&GeneratedImage) -> &[u8] = GeneratedImage::bytes;
+        let image = GeneratedImage {
+            bytes: Vec::new(),
+            mime_type: "image/png".to_owned(),
+            provider: "openai".to_owned(),
+            model: "pin".to_owned(),
+        };
+        assert_eq!(image.bytes(), &[] as &[u8]);
+
+        // The prompt and continuation shapes.
+        let context: ImagesContext = ImagesContext::from_prompt("pin");
+        let _ = ImagesContent::Text {
+            text: "pin".to_owned(),
+        };
+        let _ = ImagesStopReason::Stop;
+
+        // The free functions, as values. Each call produces a future that is
+        // dropped without being awaited: naming the signature is the pin, and no
+        // request is made (an `impl Future` return type cannot be named in a
+        // `fn` pointer, so the call itself is the check).
+        let _ = &endpoint;
+        drop(generate("pin"));
+        drop(generate_image(&endpoint, "pin"));
+        drop(generate_image_with(&endpoint, &context));
+        drop(generate_many(&endpoint, "pin", 2));
+        // The dispatcher's type is nameable through the facade.
+        const _: fn(&AssistantImages) -> usize = |images: &AssistantImages| images.output.len();
+    }
+
     /// The per-tool lifecycle hook surface (upstream `beforeToolCall` /
     /// `afterToolCall`): the hook bundle plus every callback payload type is
     /// reachable from `pir::sdk` alone.
@@ -541,6 +607,7 @@ async fn model_switches(
 async fn consumer_surface_compiles_with_the_sdk_feature() {
     // The sdk-only module's builders, enums and errors type-check and run.
     consumer::builder_surface();
+    consumer::image_surface();
     assert_eq!(
         consumer::endpoint_surface(),
         [
