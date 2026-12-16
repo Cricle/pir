@@ -143,6 +143,15 @@ OPS = [
     ("send", b"\x1b[6~"),
     ("wait", 1.2),
     ("snap", "s48_mid"),
+    # The paged window depends on the transcript viewport, which is no longer
+    # a constant: the editor keeps 15% of the terminal height (F1) and the
+    # normal session band takes a row (F2), so a 40-row terminal shows four
+    # fewer transcript rows than when this scenario was calibrated. Page
+    # again and keep the destination (the grep call line) as the check.
+    ("log", "page again: the extra viewport rows F1/F2 removed"),
+    ("send", b"\x1b[6~"),
+    ("wait", 1.2),
+    ("snap", "s48_mid2"),
     ("log", "ctrl+end: back to the live end (edit diff + final text)"),
     ("send", b"\x1b[1;5F"),
     ("wait", 1.2),
@@ -157,12 +166,16 @@ CHECKS = [
     # ---- head (ctrl+home): the first write blocks ----
     ("screen_contains", "s48_head", "write pine/README.md"),
     ("screen_contains", "s48_head", "write pine/src/main.rs"),
-    # ---- middle (one page-down): the remaining fixture writes ----
+    # ---- middle (two page-downs): the fixture writes, then the grep/read/edit ----
+    # The window is viewport-dependent: the first page shows the tail of the
+    # fixture writes, the second the grep call line and the read/edit that
+    # follow it. Both screens are asserted where their content actually
+    # landed, so a taller editor (F1) or the session band (F2) cannot shift
+    # the check off the window.
     ("screen_contains", "s48_mid", "write pine/src/legacy.rs"),
-    ("screen_contains", "s48_mid", "write pine/docs/notes.txt"),
-    # the real grep call line, tail of the mid window (`grep /pat/` + a
-    # separately styled ` in pine`, so the gap is whitespace, not one space)
-    ("screen_regex", "s48_mid", r"grep /" + MARKER + r"/\s+in pine"),
+    ("screen_contains", "s48_mid", "write pine/tests/smoke.txt"),
+    ("screen_regex", "s48_mid2", r"grep /" + MARKER + r"/\s+in pine"),
+    ("screen_contains", "s48_mid2", "fixture tree for the W16K grep task."),
 
     # ---- tail (ctrl+end): the grep RESULT, the read header, the edit ----
     # grep formats matched paths relative to the search root (grep.rs:85-99):

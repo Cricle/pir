@@ -27,7 +27,7 @@ pub use delegation::{
     has_worker, lane_tool_set, plan_approval_block_reason, plan_approval_id, plan_summary,
     scan_subagent_calls, subagent_agents, tool_allowed_in_definition, tool_visible_in_definition,
     truncate_chars, FOREMAN_ALLOWED_TOOLS, MEDIUM_LANE_TOOLS, PLAN_ALLOWED_TOOLS, PLAN_CHILD_TOOLS,
-    REVIEWER_CHILD_TOOLS, SMALL_LANE_TOOLS, SUBMIT_PLAN_TOOL,
+    PLAN_STEP_TOOL, REVIEWER_CHILD_TOOLS, SMALL_LANE_TOOLS, SUBMIT_PLAN_TOOL,
 };
 pub use journal::{
     call_id_hash, collect_shell_call_hashes, decide_approval_for_session, journal_path, read_state,

@@ -8,9 +8,9 @@
 # lib unit target.
 #
 # The local Windows toolchain in this environment is
-# `stable-x86_64-pc-windows-gnu` (see tools/mingw and target/build-release.bat),
-# so the GNU target needs the same linker override. `rustc -C linker=rust-lld`
-# resolves to the rust-lld bundled with the toolchain and links COFF directly.
+# `stable-x86_64-pc-windows-gnu` (see ../tools/llvm-mingw), so the GNU target
+# needs the same linker override. `rustc -C linker=rust-lld` resolves to the
+# rust-lld bundled with the toolchain and links COFF directly.
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
@@ -22,8 +22,37 @@ linker = "rust-lld"
 # 2 MiB test-thread stack. CI exports this already; Cargo's [env] table makes
 # a direct local `cargo nextest run` / `cargo test` inherit it too, instead of
 # reporting a stack overflow (0xc00000fd) caused only by the missing variable.
+#
+# C compiler for every target this repo builds for: clang + llvm-ar, never gcc.
+# The variables are target-qualified so an MSVC build keeps its normal
+# cl.exe/clang-cl path. On macOS `ar` is Apple's LLVM archiver; `llvm-ar` is
+# not always installed there. `force = true` keeps a stale CC/AR in the
+# caller's shell from silently pointing back at gcc. The binaries still have to
+# be on PATH — cargo re-derives PATH for child processes and ignores `[env]
+# PATH`.
 [env]
 RUST_MIN_STACK = "8388608"
+CC_x86_64_pc_windows_gnu = { value = "clang", force = true }
+CXX_x86_64_pc_windows_gnu = { value = "clang++", force = true }
+AR_x86_64_pc_windows_gnu = { value = "llvm-ar", force = true }
+
+CC_x86_64_unknown_linux_gnu = { value = "clang", force = true }
+CXX_x86_64_unknown_linux_gnu = { value = "clang++", force = true }
+AR_x86_64_unknown_linux_gnu = { value = "llvm-ar", force = true }
+CC_aarch64_unknown_linux_gnu = { value = "clang", force = true }
+CXX_aarch64_unknown_linux_gnu = { value = "clang++", force = true }
+AR_aarch64_unknown_linux_gnu = { value = "llvm-ar", force = true }
+# x86_64-unknown-linux-musl is deliberately NOT pinned here: the release
+# workflow builds that artifact with `musl-gcc` (CC_x86_64_unknown_linux_musl)
+# because a plain clang lacks the musl sysroot; force-pinning clang would break
+# the static release build.
+
+CC_x86_64_apple_darwin = { value = "clang", force = true }
+CXX_x86_64_apple_darwin = { value = "clang++", force = true }
+AR_x86_64_apple_darwin = { value = "ar", force = true }
+CC_aarch64_apple_darwin = { value = "clang", force = true }
+CXX_aarch64_apple_darwin = { value = "clang++", force = true }
+AR_aarch64_apple_darwin = { value = "ar", force = true }
 
 # CI runs `scripts/test_parallel.ps1`, which shards the suite and gives each
 # shard `max(4, cores / shards)` libtest threads. A bare local `cargo test

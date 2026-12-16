@@ -52,6 +52,7 @@ pub mod terminal_image;
 pub mod terminal_input;
 pub mod terminal_reply;
 pub mod theme;
+pub mod tool_output;
 pub mod update_check;
 pub mod wheel_scroll;
 

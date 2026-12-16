@@ -800,6 +800,7 @@ pub fn widget_lines_for_tests(activity: &SubagentActivity, width: usize) -> Vec<
     }
     .render(&FactoryRenderContext {
         width,
+        height: None,
         theme: None,
         footer_data: None,
         request_render: None,

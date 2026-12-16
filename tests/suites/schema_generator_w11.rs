@@ -15,7 +15,7 @@
 //!   four enum knobs, `compat` is a `$ref` in all three places,
 //!   `models[].required` is `["id"]` while `modelOverrides` entries stay
 //!   unconstrained,
-//! - `keybindings`: 90 action ids as `properties`, `additionalProperties` and
+//! - `keybindings`: 91 action ids as `properties`, `additionalProperties` and
 //!   `$defs.KeybindingValue` preserved, key-id regex escaped,
 //! - `settings`: the seven documented defaults plus
 //!   `extensionLimits.beforeAgentStartTimeoutMs`,
@@ -337,7 +337,7 @@ fn w11_keybindings_list_every_action_and_keep_the_permissive_fallthrough() {
         .keys()
         .filter(|key| key.as_str() != "$schema")
         .collect();
-    assert_eq!(actions.len(), 90, "keybinding action id count");
+    assert_eq!(actions.len(), 91, "keybinding action id count");
     assert_eq!(
         keybindings["additionalProperties"]["$ref"],
         "#/$defs/KeybindingValue"

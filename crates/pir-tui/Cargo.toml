@@ -29,14 +29,14 @@ pir-core = { workspace = true, features = [
     "ui-support",
 ] }
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "fs", "process", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tracing = "0.1"
 regex = "1.13.1"
 base64 = "0.23"
 semver = "1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29.0"
 unicode-width = "0.2.2"

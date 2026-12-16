@@ -151,14 +151,44 @@ with `ctx.register_mode(ModeDefinition::…)`, which `/mode <label>` then accept
 the approval queue, the journal, the execution contract and the `MODE:`/`PHASE:` cells; a definition says only
 how the session behaves while its label is active (prompt section, read-only allowlist, initial phase).
 
+`/mode --json` prints the registry as JSON (`{mode, labels, phase, phases, definitions}`), so a script can ask
+what this build supports and what each mode may do without parsing prose.
+
+### Normal mode: the session band
+
+Normal is the baseline (no `MODE:` badge), but it is no longer a blank slate: a lightweight band appears under
+the editor whenever the session has something to say. Its segments, in priority order, are the approved plan's
+`x/y steps`, the verification checks (`1 check (flag)` for `--check`, `1 check (plan)` for an approved plan's
+acceptance commands — one segment, never two counts), pending approvals (`2 approvals`), the todo widget's
+`todos x/y`, a medium/large lane (`lane large`), and the running tool (`running bash`). A segment that does not
+fit the terminal width is dropped rather than clipping the row, and the row always ends with its panel chord:
+`ctrl+shift+m` for the session panel, or `ctrl+shift+n` while an approved plan is still executing (the
+checklist the user wants to reread lives in the plan panel). When every segment is empty the band is cleared, so
+an idle plain session stays one row shorter.
+
+The todo counts arrive over the `todos_progress` bus channel (`builtin:todo` publishes `{done,total,
+inProgress}` on every repaint), and the running tool comes from `tool_execution_start`/`tool_execution_end`;
+nested subagent calls are ignored so the top-level tool that started them keeps its name.
+
+`ctrl+shift+m` opens the session panel in normal mode. It reports what the band compresses — now/idle, lane,
+checks with their source, plan status, todos, and the approval queue — and the queue is decidable in place:
+`↑/↓` (or `j`/`k`) selects, `a` approves, `d` denies, and `r` opens the editor for a plan denial's feedback.
+Esc closes. The same band and panel machinery serves foreman and plan, so the chord never moves.
+
+The editor's visible height scales with the terminal instead of a fixed three rows: `editor_rows_for` keeps 15%
+of the terminal height, clamped to 3..=8 (24 rows → 3, 40 rows → 6, 60+ → 8), so a tall terminal gets a usable
+compose window and a short one keeps the dock in view.
+
 While a mode is active the host also paints a band under the editor, and that row speaks the dock's language
-rather than the footer's: `Foreman · delegating · review pending · /approvals · ctrl+shift+m` — surface name,
-what it is doing now, then the details. It does not repeat `MODE:`/`PHASE:` (the footer cells one row below)
-and names `/approvals` instead of a count (the footer's `APPROVALS:` carries the number). A setting appears only
-when it is not the default, so a default session's band is just the mode, its activity and the key. The
-full-screen panel lists the same state under `Now:` and puts `Settings:` last, because configuration is
-reference rather than activity. `ctrl+shift+m` opens the foreman panel, `ctrl+shift+n` the plan panel, and the
-band's hint follows the active mode.
+rather than the footer's: `Foreman · delegating · review pending · /approvals · todos 1/3 · ctrl+shift+m` —
+surface name, what it is doing now, then the details. It does not repeat `MODE:`/`PHASE:` (the footer cells one
+row below) and names `/approvals` instead of a count (the footer's `APPROVALS:` carries the number). The todo
+counts appear here too: the band is the one surface that stays put across `/mode` switches, so a checklist
+recorded under foreman must not vanish while the work runs. A setting appears only when it is not the default,
+so a default session's band is just the mode, its activity and the key. The full-screen panel lists the same
+state under `Now:` and puts `Settings:` last, because configuration is reference rather than activity.
+`ctrl+shift+m` opens the foreman panel, `ctrl+shift+n` the plan panel, and the band's hint follows the active
+mode.
 
 - **`/mode foreman`** — the main agent becomes a read-only foreman/router. It plans, delegates every workspace
   mutation or command to the existing `subagent` tool, inspects results with read-only tools, and must get an
@@ -173,8 +203,10 @@ band's hint follows the active mode.
   `verification` array of exact shell commands; free-form prose is rejected. For a deliverable that can run
   (a program, script, or page), at least one command should execute the delivered artifact's startup and first
   execution cycle; a parser, grep, or source inspection alone is not sufficient. That tool is blocked at the gate
-  and creates a plan approval: `/approvals` shows the plan decision dialog. Approving switches the session to
-  normal mode and sends the approved plan back as a follow-up so it is executed with the full tool surface.
+  and creates a plan approval. Approving switches the session to normal mode and sends the approved plan back as
+  a follow-up so it is executed with the full tool surface. `alt+m` toggles plan mode from any mode, and the plan
+  panel decides an approval in place (`a` approve, `d` deny, `r` request changes); `/plan approve [id]` and
+  `/plan deny [id] [feedback]` are the typed equivalents, and `/approvals` still works.
   The verification commands become an execution contract: the run may settle normally only after a successful
   tool call for one of the declared commands (zero exit status, no error). Otherwise the host injects an
   `EXECUTION CONTRACT` nudge, up to 3 times, then settles as `PHASE: UNVERIFIED`. The first success retires the
@@ -184,16 +216,22 @@ band's hint follows the active mode.
 
   Plan mode is `builtin:plan`, so it is also a worked example of a plugin-defined mode: one
   `ModeDefinition` (read-only allowlist, `plan_mode` prompt section, `Planning` phase, read-only children,
-  `accepts_plans`) plus the tool. `submit_plan` additionally takes a required `tasks` array of
+  `accepts_plans`) plus the tools. `submit_plan` additionally takes a required `tasks` array of
   `{subject, status}` steps; the submission is written to `<session>.plan.json` next to the transcript, and an
-  approved plan's steps ride into the execution contract so a resume keeps the checklist. The plan has its own
-  full-screen panel on `ctrl+shift+n` (or `/plan panel`): `Plan · 1/2 steps · awaiting approval` (then `· approved
-  <id>` or `· denied <id>` — the verdict comes from the journal, because the sidecar records the id at
-  submission), the sidecar path on its own row, one `✓`/`○` row per step, and the acceptance commands,
-  re-read every frame. `/plan status` prints the same thing, `/plan clear` withdraws an undecided plan. While
-  plan mode is active the band adds `1/2 steps`, and `awaiting approval` only while a decision is still queued.
-  The checks segment reads `2 checks (plan)`: a plan's acceptance commands *are* the declared checks, so they
-  are one segment rather than two counts of the same commands.
+  approved plan's steps ride into the execution contract so a resume keeps the checklist. An approved run
+  updates that checklist through `plan_step` (`{steps: [{id, status}]}`), so the band's `x/y steps` reflects
+  the real work rather than the submission snapshot. The plan has its own full-screen panel on `ctrl+shift+n`
+  (or `/plan panel`): `Plan · 1/2 steps · awaiting approval` (then `· approved <id>` or `· denied <id>` — the
+  verdict comes from the journal, because the sidecar records the id at submission), the sidecar path on its own
+  row, the plan prose wrapped before the checklist, one `✓`/`◐`/`○` row per step, and the acceptance commands,
+  re-read every frame. The panel scrolls with `↑/↓`, `PgUp/PgDn`, `g`/`G` and keeps its key hint on the last
+  row. `/plan status` prints the same thing, `/plan clear` withdraws a plan (and any still-pending approval with
+  it). An approved plan executing under its contract cannot be cleared by plain `/plan clear`; `/plan clear
+  --force` abandons it — the contract is cancelled (journaled as `contract_cancelled`, phase back to idle) and
+  the sidecar is kept for audit rather than deleted. While plan mode is active the band adds `1/2 steps`, and
+  `awaiting approval` only while a decision is still queued. The checks segment reads `2 checks (plan)`: a plan's
+  acceptance commands *are* the declared checks, so they are one segment rather than two counts of the same
+  commands.
 - **Reviewer gate** — after any non-reviewer `subagent` call, the `agent_before_settle` boundary checks the latest
   reviewer result. The preferred reviewer reply is a JSON object on its first line,
   `{"verdict":"PASS"|"FAIL","evidence":"..."}`; the built-in reviewer also reports
@@ -218,6 +256,10 @@ band's hint follows the active mode.
   execution backend, `/foreman approvals auto|manual` selects the approval policy, and `/foreman clean` removes
   retained worktrees.
 - **`/approvals`** — lists pending worker delegations and opens the approve/deny dialogs when a UI is attached.
+  The picker's first row is `Cancel (Esc)`: opening it to look and pressing Enter used to approve a delegation,
+  the one irreversible default in the surface. A plan row also offers `Deny … with feedback…`, which opens the
+  editor first and delivers the text to the model with the denial (a cancelled editor leaves the request queued;
+  a bare denial still works). Worker rows name the directory the delegation will run in.
   Manual approvals block the worker at `tool_call` with a stable approval id; approving sends a trigger-turn
   custom message so the foreman retries the delegation. Denied calls do not create a worker generation.
 - **Durable journal** — `<session>.foreman.jsonl` stores the mode, phase, generation, reviewer call id, nudge
@@ -247,8 +289,18 @@ and the detached child carries `PIR_FOREMAN_STRICT_EXIT=1` so the print host exi
 ## Modes
 
 - Steering: send messages while a run executes (queued, applied between tool batches).
-- Esc aborts the current run; `/quit` exits; ctrl+c aborts (double-press exits when idle). Esc does not cancel
+- Esc and ctrl+c both abort a streaming run. Either chord first restores queued steering/follow-up text to the
+  editor (the same `restoreQueuedMessagesToEditor` behaviour, main-screen only needs the editor); ctrl+c
+  double-press exits when idle, and `/quit` exits. Esc does not cancel
   background tool calls — they end with the session (switch or exit).
+- `alt+o` (or `ctrl+shift+o`) pages the most recent finished tool call's full output in the editor slot —
+  `Tool output · bash · exit 0`, `Tool output · bash · done`, `↑/↓`, PgUp/PgDn, `g`/`G`, Esc. The status is
+  `exit N` when the call recorded one (a user `!` block, or a truncated shell result), else `done`/`failed`;
+  a finished call never reads `running`. Ctrl+O still expands every tool block; the pager
+  is the targeted read for one long command. With no finished call it toggles the expansion instead of doing
+  nothing.
+- `/clear` starts a new session (it is `/new`, not a transcript wipe), and `/new`/`/clear` print `Starting a new
+  session aborts the current run` when a run is streaming before they reset the transcript.
 - `/resume`, `/tree`, `/fork` (defaults to newest user message), `/clone`, `/export` (HTML), `/session`
   (usage/cost). `/fork` and `/clone` report upstream-verbatim status text (`Forked to new session` /
   `Cloned to new session`, PIR-TUI-019) and seed the composer with the forked-away user message.

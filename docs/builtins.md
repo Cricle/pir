@@ -8,9 +8,9 @@ changing prompts or settings.
 | Builtin | Feature | Default | Registers |
 |---|---|---|---|
 | `subagent` | `subagent` | on | the `subagent` tool |
-| `mode` | `mode` | on | `/mode`, `/approvals`, lane selection, the mode panel — the mode **host** |
+| `mode` | `mode` | on | `/mode`, `/check`, `/approvals`, lane selection, the mode panel — the mode **host** |
 | `foreman` | `foreman` | on | the `foreman` mode definition, `/foreman`, `ctrl+shift+m`, `pir foreman` |
-| `plan` | `plan` | on | the `plan` mode definition, `submit_plan`, `/plan`, `ctrl+shift+n` |
+| `plan` | `plan` | on | the `plan` mode definition, `submit_plan`, `plan_step`, `/plan`, `alt+m`, `ctrl+shift+n` |
 | `mcp` | `mcp` | off | MCP clients and the `mcp` tool |
 | `codemode` | `extensions` | off | the `codemode` sandbox tool |
 | `context-mode` | `context-mode` | off | twelve `ctx_*` tools, two hooks |
@@ -168,11 +168,12 @@ repair). Config: `<agent-dir>/extensions/pi-tool-repair.json`.
   delegation contract, `/foreman` for its routing settings, `ctrl+shift+m` for
   the panel. See [`foreman.md`](foreman.md).
 - **`plan`** — the investigation mode as a plugin: a read-only `ModeDefinition`,
-  the `submit_plan` exit tool, `/plan status|panel|clear`, `ctrl+shift+n` for
-  the panel, and the `<session>.plan.json` plan of record. This native mode
-  **replaces the third-party `pi-plan` package**: `pi-plan`'s `[DONE:n]`
-  markers are not understood — a plan's steps are `tasks` in the sidecar. See
-  [`foreman.md`](foreman.md#plan-of-record).
+  the `submit_plan` exit tool, the `plan_step` progress tool (armed only under an
+  approved plan), `/plan status|panel|approve|deny|clear`, `alt+m` to toggle the
+  mode and `ctrl+shift+n` for the panel, and the `<session>.plan.json` plan of
+  record. This native mode **replaces the third-party `pi-plan` package**:
+  `pi-plan`'s `[DONE:n]` markers are not understood — a plan's steps are `tasks`
+  in the sidecar. See [`foreman.md`](foreman.md#plan-of-record).
 - **`mcp`** — MCP server clients and tool exposure. See [`mcp.md`](mcp.md).
 - **`codemode`** — a sandboxed QuickJS script whose only bridge is
   `await executeTool(name, params)`. It runs in a worker process by default

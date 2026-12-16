@@ -768,3 +768,46 @@ fn js_face_overlay_does_not_publish_native_bounds() {
         })
     );
 }
+
+/// An inline (editor-slot) overlay only gets the terminal MINUS the rows the
+/// dock paints below it. Sizing it to `term_height - 1` let a page-sized
+/// component (the plan panel) overflow the frame; the frame clamp then cut the
+/// TOP of the panel, hiding its header while the footer stayed visible (found
+/// on a real ConPTY run).
+#[test]
+fn an_inline_overlay_reserves_the_rows_painted_below_it() {
+    let component = FakeComponent::new();
+    let entry = overlay_with(Arc::clone(&component) as Arc<dyn OverlayComponent>, None);
+    entry.refresh_for_terminal_reserving(80, 24, 3, None);
+    // 24 - 3 footer rows - 1 chrome row: the component asked for exactly the
+    // space the dock can give it.
+    let rendered = entry.lines();
+    assert_eq!(rendered.len(), 1);
+    // A component that ignores `height` is truncated to the same budget, and
+    // its last row survives so its own key hint stays reachable.
+    let tall = Arc::new(TallComponent);
+    let entry = Arc::new(ExternalOverlay::new(
+        31,
+        "tall",
+        tall as Arc<dyn OverlayComponent>,
+        Instant::now() + Duration::from_secs(60),
+    ));
+    entry.refresh_for_terminal_reserving(80, 24, 3, None);
+    let lines = entry.lines();
+    assert_eq!(lines.len(), 20, "24 rows - 3 footer - 1 chrome");
+    assert_eq!(lines.last().map(String::as_str), Some("hint row"));
+}
+
+/// A component that ignores the offered height: the truncation safety net
+/// must keep its LAST row (the key hint) visible.
+struct TallComponent;
+
+impl OverlayComponent for TallComponent {
+    fn render(&self, _context: &FactoryRenderContext<'_>) -> Vec<String> {
+        let mut lines: Vec<String> = (0..40).map(|index| format!("row {index}")).collect();
+        lines.push("hint row".to_owned());
+        lines
+    }
+
+    fn handle_input(&self, _data: &str) {}
+}

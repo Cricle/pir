@@ -12,7 +12,8 @@
 //! `source_hygiene` gate forbids `#[cfg(test)]` under `src/`.
 
 use pir_builtin_mode::panel::{
-    clip, panel_lines, status_band, ForemanSnapshot, LaneLine, PlanTaskLine, PlanView,
+    clip, normal_band, panel_lines, status_band, ForemanSnapshot, LaneLine, PlanTaskLine, PlanView,
+    TodoLine,
 };
 use pir_builtin_mode::{
     ApprovalMode, ApprovalRecord, ModeId, ModeSettings, Phase, PlanTaskStatus, RouterMode,
@@ -24,12 +25,15 @@ fn snapshot() -> ForemanSnapshot {
         phase: Some(Phase::Delegating),
         settings: ModeSettings::default(),
         pending: Vec::new(),
+        todo: None,
+        running_tool: None,
         lane: None,
         checks: Vec::new(),
         check_source: None,
         worker_generation: 0,
         review_passed: false,
         accepts_plans: false,
+        contract: false,
         plan: None,
     }
 }
@@ -272,6 +276,7 @@ fn plan_snapshot() -> ForemanSnapshot {
     snapshot.accepts_plans = true;
     snapshot.plan = Some(PlanView {
         path: "/tmp/session.jsonl.plan.json".to_owned(),
+        body: "Add the panel and keep the sidecar in sync.".to_owned(),
         tasks: vec![
             PlanTaskLine {
                 id: 1,
@@ -314,6 +319,21 @@ fn the_plan_band_counts_steps_and_checks() {
     // truth, so they share one segment instead of two counts.
     assert!(band.contains("1 check (plan)"), "{band}");
     assert!(!band.contains("verification="), "{band}");
+}
+
+#[test]
+fn a_mode_band_carries_the_todo_counts() {
+    // The band is the one surface that stays put across `/mode` switches. A
+    // foreman that recorded its checklist must keep `todos x/y` visible while
+    // it delegates, not just after returning to normal.
+    let mut snapshot = plan_snapshot();
+    snapshot.todo = Some(TodoLine {
+        done: 1,
+        total: 3,
+        in_progress: 1,
+    });
+    let band = status_band(&snapshot, 300).unwrap_or_default();
+    assert!(band.contains("todos 1/3"), "{band}");
 }
 
 #[test]
@@ -537,4 +557,298 @@ fn every_plan_row_fits_a_narrow_terminal() {
             "row overflows the width: {line:?}"
         );
     }
+}
+
+#[test]
+fn the_plan_panel_shows_the_plan_prose_before_the_checklist() {
+    // The steps are the index; the prose says *how* and *why*. A reviewer who
+    // cannot see it is approving a summary, so the body is rendered and it
+    // comes before the steps.
+    let joined = panel_lines(&plan_snapshot(), 400).join("\n");
+    assert!(
+        joined.contains("Add the panel and keep the sidecar in sync."),
+        "{joined}"
+    );
+    let body_at = joined.find("Add the panel").expect("body row");
+    let steps_at = joined.find("1. split the mode plugin").expect("step row");
+    assert!(
+        body_at < steps_at,
+        "body must precede the checklist: {joined}"
+    );
+}
+
+#[test]
+fn an_in_progress_step_gets_its_own_glyph() {
+    let mut snapshot = plan_snapshot();
+    if let Some(plan) = snapshot.plan.as_mut() {
+        plan.tasks[1].status = PlanTaskStatus::InProgress.label().to_owned();
+    }
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(joined.contains("◐ 2. give plan its own panel"), "{joined}");
+}
+
+#[test]
+fn a_plan_with_no_steps_says_it_is_incomplete() {
+    let mut snapshot = plan_snapshot();
+    if let Some(plan) = snapshot.plan.as_mut() {
+        plan.tasks.clear();
+    }
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(joined.contains("the plan is incomplete"), "{joined}");
+}
+
+#[test]
+fn a_long_plan_body_is_capped_with_an_ellipsis() {
+    // One runaway plan must not push the checklist and acceptance rows out of
+    // the panel; the cap's last row says the body was truncated.
+    let mut snapshot = plan_snapshot();
+    if let Some(plan) = snapshot.plan.as_mut() {
+        plan.body = (0..200)
+            .map(|index| format!("line {index} of a very long plan"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let lines = panel_lines(&snapshot, 80);
+    let joined = lines.join("\n");
+    assert!(joined.contains('…'), "a truncated body says so: {joined}");
+    assert!(joined.contains("1. split the mode plugin"), "{joined}");
+}
+
+#[test]
+fn an_approved_plan_keeps_its_band_while_it_executes() {
+    // Approval leaves plan mode, so `mode` is normal. The checklist is the
+    // running work and must stay visible; the band names the surface `Plan`
+    // without claiming the session is in plan mode.
+    let mut snapshot = plan_snapshot();
+    snapshot.mode = Some(ModeId::normal());
+    snapshot.phase = Some(Phase::Idle);
+    snapshot.contract = true;
+    if let Some(plan) = snapshot.plan.as_mut() {
+        plan.awaiting = false;
+        plan.approval = Some("p1".to_owned());
+        plan.decision = Some("approved".to_owned());
+    }
+    assert!(
+        snapshot.is_active(),
+        "an armed contract is an active surface"
+    );
+    let band = status_band(&snapshot, 300).unwrap_or_default();
+    assert!(band.starts_with("Plan"), "{band}");
+    assert!(band.contains("1/2 steps"), "{band}");
+    assert!(band.contains("ctrl+shift+n"), "{band}");
+    // Not `planning`: the plan mode itself is over.
+    assert!(!band.contains("planning"), "{band}");
+}
+
+#[test]
+fn a_declared_check_contract_shows_no_plan_surface() {
+    // `--check` arms an ExecutionContract with an empty plan. That is not a
+    // plan run: no Plan band, no plan section.
+    let mut snapshot = snapshot();
+    snapshot.mode = Some(ModeId::normal());
+    snapshot.contract = false;
+    snapshot.accepts_plans = false;
+    assert!(!snapshot.is_active());
+    assert_eq!(status_band(&snapshot, 300), None);
+}
+
+#[test]
+fn a_completed_plan_says_so_instead_of_approved() {
+    // `approved` describes a decision, not an outcome. Once verification has
+    // passed and the contract retired, the plan's own status row must say so;
+    // otherwise a finished plan was indistinguishable from one still running.
+    let mut snapshot = plan_snapshot();
+    snapshot.pending.clear();
+    if let Some(plan) = snapshot.plan.as_mut() {
+        plan.awaiting = false;
+        plan.approval = Some("p1".to_owned());
+        plan.decision = Some("completed".to_owned());
+    }
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(
+        joined.contains("Plan · 1/2 steps · completed (verified) p1"),
+        "{joined}"
+    );
+    assert!(!joined.contains("approved p1"), "{joined}");
+}
+
+// ---------------------------------------------------------------------------
+// Normal session band + session panel
+// ---------------------------------------------------------------------------
+
+fn normal_snapshot() -> ForemanSnapshot {
+    let mut snapshot = snapshot();
+    snapshot.mode = Some(ModeId::normal());
+    snapshot.phase = None;
+    snapshot
+}
+
+#[test]
+fn a_plain_normal_session_grows_no_band() {
+    // The baseline must stay one row shorter: an idle normal session has
+    // nothing the band could say, so it paints nothing at all.
+    let snapshot = normal_snapshot();
+    assert!(!snapshot.normal_has_content());
+    assert_eq!(normal_band(&snapshot, 120), None);
+}
+
+#[test]
+fn declared_checks_put_a_segment_in_the_normal_band() {
+    let mut snapshot = normal_snapshot();
+    snapshot.checks = vec!["test -f gate.txt".to_owned()];
+    snapshot.check_source = Some("flag".to_owned());
+    assert!(snapshot.normal_has_content());
+    let band = normal_band(&snapshot, 200).unwrap_or_default();
+    assert!(band.contains("1 check (flag)"), "{band}");
+    assert!(band.ends_with("ctrl+shift+m"), "{band}");
+    assert!(!band.contains("Foreman"), "{band}");
+    assert!(!band.contains("MODE:"), "{band}");
+}
+
+#[test]
+fn plan_progress_outranks_the_other_normal_segments() {
+    // An approved plan executing in normal mode is the running work; the band
+    // leads with its step count and still names the todo progress below it.
+    let mut snapshot = normal_snapshot();
+    snapshot.contract = true;
+    snapshot.plan = Some(PlanView {
+        path: String::new(),
+        body: String::new(),
+        tasks: vec![
+            PlanTaskLine {
+                id: 1,
+                subject: "one".to_owned(),
+                status: PlanTaskStatus::Done.label().to_owned(),
+            },
+            PlanTaskLine {
+                id: 2,
+                subject: "two".to_owned(),
+                status: PlanTaskStatus::Pending.label().to_owned(),
+            },
+        ],
+        submitted: true,
+        approval: Some("p1".to_owned()),
+        awaiting: false,
+        decision: Some("approved".to_owned()),
+        verification: Vec::new(),
+    });
+    snapshot.todo = Some(TodoLine {
+        done: 1,
+        total: 3,
+        in_progress: 1,
+    });
+    snapshot.running_tool = Some("bash".to_owned());
+    let band = normal_band(&snapshot, 300).unwrap_or_default();
+    assert!(band.starts_with("1/2 steps"), "{band}");
+    assert!(band.contains("todos 1/3"), "{band}");
+    assert!(band.contains("running bash"), "{band}");
+    // An executing plan surface keeps the plan panel's chord: the checklist
+    // the user wants to reread is there, not in the session panel.
+    assert!(band.ends_with("ctrl+shift+n"), "{band}");
+}
+
+#[test]
+fn an_executing_plan_merges_its_checks_into_one_segment() {
+    // After approval the session runs in Normal under the contract, so
+    // `normal_band` (not `status_band`) paints the row. The plan's own
+    // acceptance commands must keep their one `(plan)` segment and share it
+    // with the `x/y steps` progress; a declared `--check` never adds a second
+    // count beside it.
+    let mut snapshot = normal_snapshot();
+    snapshot.checks = vec!["test -f flag.txt".to_owned()];
+    snapshot.check_source = Some("flag".to_owned());
+    snapshot.plan = Some(PlanView {
+        path: String::new(),
+        body: String::new(),
+        tasks: vec![PlanTaskLine {
+            id: 1,
+            subject: "one".to_owned(),
+            status: PlanTaskStatus::Pending.label().to_owned(),
+        }],
+        submitted: true,
+        approval: Some("p1".to_owned()),
+        awaiting: false,
+        decision: Some("approved".to_owned()),
+        verification: vec!["test -f combo.txt".to_owned()],
+    });
+    let band = normal_band(&snapshot, 300).unwrap_or_default();
+    assert!(band.contains("0/1 steps"), "{band}");
+    assert!(band.contains("1 check (plan)"), "{band}");
+    assert!(!band.contains("1 check (flag)"), "{band}");
+    assert_eq!(band.matches("check").count(), 1, "{band}");
+}
+
+#[test]
+fn a_narrow_normal_band_drops_segments_but_keeps_the_hint() {
+    // A narrow terminal must not clip the row mid-segment: low-priority
+    // segments drop out and the key hint survives.
+    let mut snapshot = normal_snapshot();
+    snapshot.checks = vec!["cargo test --all".to_owned()];
+    snapshot.todo = Some(TodoLine {
+        done: 1,
+        total: 4,
+        in_progress: 0,
+    });
+    snapshot.running_tool = Some("bash".to_owned());
+    let band = normal_band(&snapshot, 34).unwrap_or_default();
+    assert!(band.ends_with("ctrl+shift+m"), "{band}");
+    assert!(!band.contains("todos"), "{band}");
+    assert!(!band.contains("running"), "{band}");
+}
+
+#[test]
+fn a_small_lane_stays_out_of_the_normal_band() {
+    // Every auto-sized session lands in `small`; reciting that would be pure
+    // noise. A medium/large lane is a real statement and does show.
+    let mut snapshot = normal_snapshot();
+    snapshot.lane = Some(LaneLine {
+        size: "small".to_owned(),
+        reason: "single file".to_owned(),
+    });
+    assert!(!snapshot.normal_has_content());
+    assert_eq!(normal_band(&snapshot, 200), None);
+    snapshot.lane = Some(LaneLine {
+        size: "large".to_owned(),
+        reason: "cross-cutting".to_owned(),
+    });
+    let band = normal_band(&snapshot, 200).unwrap_or_default();
+    assert!(band.contains("lane large"), "{band}");
+}
+
+#[test]
+fn the_normal_session_panel_reports_the_hidden_facts() {
+    let mut snapshot = normal_snapshot();
+    snapshot.checks = vec!["test -f gate.txt".to_owned()];
+    snapshot.check_source = Some("flag".to_owned());
+    snapshot.todo = Some(TodoLine {
+        done: 1,
+        total: 2,
+        in_progress: 1,
+    });
+    let joined = panel_lines(&snapshot, 200).join("\n");
+    assert!(joined.contains("Session · normal mode"), "{joined}");
+    assert!(joined.contains("checks: 1 (flag)"), "{joined}");
+    assert!(joined.contains("$ test -f gate.txt"), "{joined}");
+    assert!(
+        joined.contains("todos: 1/2 done · 1 in progress"),
+        "{joined}"
+    );
+    assert!(joined.contains("Approvals: none pending."), "{joined}");
+    assert!(joined.contains("/mode"), "{joined}");
+}
+
+/// An armed contract whose sidecar disappeared still executes, and the band's
+/// hint must still name the PLAN panel (`ctrl+shift+n`). `plan.submitted`
+/// alone left `plan` as `None` in that state and sent the chord to the session
+/// panel — a surface that does not show what was approved.
+#[test]
+fn a_contract_without_a_sidecar_still_points_at_the_plan_panel() {
+    let mut snapshot = normal_snapshot();
+    snapshot.contract = true;
+    snapshot.plan = None;
+    snapshot.checks = vec!["cargo test".to_owned()];
+    snapshot.check_source = Some("plan".to_owned());
+    let line = normal_band(&snapshot, 160).expect("a contract grows the band");
+    assert!(line.ends_with("ctrl+shift+n"), "{line}");
+    assert!(!line.contains("ctrl+shift+m"), "{line}");
 }

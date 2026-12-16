@@ -2121,6 +2121,7 @@ fn overlay_store() -> Arc<TodoStore> {
 fn overlay_context() -> FactoryRenderContext<'static> {
     FactoryRenderContext {
         width: 80,
+        height: None,
         theme: None,
         footer_data: None,
         request_render: None,
@@ -2281,6 +2282,7 @@ fn todo_overlay_clips_cjk_rows_by_display_width() {
     let overlay = todo_overlay_component_for_tests(store, Arc::new(|_| {}));
     let context = FactoryRenderContext {
         width: 40,
+        height: None,
         theme: None,
         footer_data: None,
         request_render: None,

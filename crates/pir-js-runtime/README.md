@@ -45,7 +45,12 @@ cargo run -p pir-js-runtime --example node_like -- -e 'console.log(require("fs")
 
 - `js-engine` *(default)* — the loader/transpiler stack, the embedded shims
   and the QuickJS host. Without it the crate is the pure `pir_node` builtin
-  surface plus the engine-free data types.
+  surface plus the engine-free data types. It enables `sqlite` and `zstd`.
+- `sqlite` — `node:sqlite` / better-sqlite3 over the bundled SQLite
+  amalgamation. This is the only C build the Node surface needs; an embedder
+  that does not use it can leave it off.
+- `zstd` — `node:zlib`'s `zstdCompress` / `zstdDecompress` (the `zstd-sys` C
+  build). Also optional for the same reason.
 - `js-jit` — the Cranelift tiered backend, attached per runtime at run time
   (`PIR_EXT_JIT=1`). Deliberately not in `default`: it is a measured win on
   arithmetic loops and a slight loss on the call-dense shape extension modules

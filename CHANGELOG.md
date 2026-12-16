@@ -2,6 +2,102 @@
 
 ## Unreleased
 
+### Normal mode overhaul
+
+Normal is the default entry point and was the least usable surface: nothing
+persistent was visible (lane, `--check`, approvals, todos all hidden), the
+editor was always three rows, queue text was clipped at 80 columns, Ctrl+C
+dropped queued messages, `/clear` was mislabeled, `/approvals` defaulted its
+cursor to Approve, and the extension select dialog overflowed a short terminal.
+
+- **Session band (normal mode)**: a lightweight row above the footer shows the
+  approved plan's `x/y steps`, verification checks (one segment — an approved
+  plan's acceptance commands read `1 check (plan)`, a `--check` floor
+  `1 check (flag)`), pending approvals, todo counts, a medium/large lane, and
+  the running tool. Segments drop out when the terminal is narrow and the row
+  clears when empty; the hint names `ctrl+shift+m`, or `ctrl+shift+n` while an
+  approved plan is still executing (the checklist lives in the plan panel).
+  Todo counts arrive over the new `todos_progress` bus channel; running tool
+  state comes from `tool_execution_start`/`_end` (nested calls ignored). The
+  mode band (foreman/plan) carries the same todo counts, so a checklist
+  recorded in one mode does not vanish on `/mode normal`.
+- **Session panel + decisions**: `ctrl+shift+m` opens the session panel in
+  normal mode; its approval queue is decidable in place (`j`/`k`, `a`, `d`, and
+  `r` for a plan denial with editor feedback). The foreman/plan panels gained
+  the same selection marker.
+- **Editor height scales with the terminal**: 15% clamped to 3..=8 rows
+  (24→3, 40→6, 60+→8).
+- **`/approvals` safe default**: `Cancel (Esc)` is the first row (Enter used to
+  approve a delegation); plans add `Deny … with feedback…`, which opens the
+  editor first and delivers the text to the model; worker rows name the
+  directory the delegation will run in.
+- **Input fixes**: queued-message lines follow the terminal width instead of a
+  hard 80-column cap; Ctrl+C aborts like Esc and restores queued
+  steering/follow-up text; `/clear` is documented and worded as "start a new
+  session (same as /new)" and both `/new`/`/clear` warn before aborting a
+  streaming run.
+- **Tool output pager (`alt+o`, `ctrl+shift+o`)**: pages the most recent
+  finished tool call in the editor slot (`↑/↓`, PgUp/PgDn, `g`/`G`, Esc), while
+  Ctrl+O keeps its expand-everything meaning.
+- **Discoverability**: `/help` now lists the live builtin, native
+  (`/plan`, `/check`, `/todos`, …) and extension commands instead of a
+  hardcoded string that omitted every plugin command; `/hotkeys` resolves all
+  rows through the live keybindings and adds ctrl+x, ctrl+shift+s, dequeue,
+  alt+o and the thinking toggle; `/mode --json` prints the mode registry as
+  JSON and `mode_usage` no longer repeats `normal`.
+- **`/check`**: inspect, replace or clear the declared verification command
+  (`/check`, `/check set <cmd>`, `/check clear`). It persists to
+  `<session>.checks.json`, refuses commands that can never fail, and `/check
+  clear` retires a `--check` floor's contract (journaled as
+  `contract_cancelled`) instead of leaving the file to re-arm on restart.
+- **`/plan clear --force`**: abandons an executing plan's contract (journaled
+  `contract_cancelled`, phase idle) while keeping the sidecar for audit. Plain
+  `/plan clear` still refuses a running plan but now names the `--force` exit.
+- **Extension select windows itself**: a long option list is cut around the
+  cursor with `… N more` rows to the dock's row budget instead of pushing the
+  dialog's own border and hint off screen; the render memo keys on the window
+  so a resize re-windows.
+
+### Build
+
+- **SDK builds compile no C**: `pir-js-runtime`'s `rusqlite` (bundled SQLite)
+  and `zstd` dependencies are now optional, behind new `sqlite` / `zstd`
+  features that `js-engine` enables. A `--no-default-features --features sdk`
+  build no longer compiles the SQLite amalgamation or zstd C sources. The
+  default (`full`) profile is unchanged.
+- **LLVM-only C toolchain**: the GNU target's C compiler is pinned to
+  `clang`/`llvm-ar` in `.cargo/config.toml`; gcc is no longer required.
+
+### Plan mode usability
+
+- **Plan panel**: renders the plan prose (wrapped) before the checklist, scrolls
+  with arrows/`PgUp`/`PgDn`/`g`/`G` while keeping the key hint on the last row,
+  and decides an approval in place with `a` (approve), `d` (deny) and `r`
+  (pre-fill a deny with feedback). The panel is bounded to one screenful
+  instead of pushing the transcript off-screen, and the budget excludes the
+  dock's footer/widget rows so the panel header is not clipped on a real
+  terminal.
+- **Fewer steps**: `alt+m` toggles plan mode from any mode; `/plan approve [id]`
+  and `/plan deny [id] [feedback]` are typed equivalents of the panel keys; the
+  plan submission notice names the panel and the commands instead of only
+  `/approvals`.
+- **Real progress**: a new `plan_step` tool writes checklist status back to
+  `<session>.plan.json` (and the foreman journal), so the band's `x/y steps`
+  follows the executing run instead of freezing at submission. The tool is
+  unioned into the active set from the mode's contract — a default-inactive
+  tool a mode requires used to be absent from the run's callable set.
+- **Plan quality**: `submit_plan` now rejects an empty or duplicate checklist
+  and the prompt requires deliverable-sized, distinct steps.
+- **Honest errors**: an unreadable plan sidecar is reported in the panel and
+  `/plan status` rather than shown as "no plan"; `/plan clear` withdraws a
+  still-pending approval before deleting the file; a host without the mode
+  approval gate no longer tells the model its plan was queued; `/plan
+  approve`/`deny` confirm the journal recorded the decision instead of
+  reporting success for a fire-and-forget event no subscriber applied.
+- **Status spelling**: the plan sidecar serializes `in_progress` (the tool
+  schema's spelling) instead of serde's folded `inprogress`, so the panel's
+  glyph lookup sees the state `plan_step` just wrote.
+
 ## 0.3.5-rc.3 (2026-12-14)
 
 Republish of `0.3.5-rc.2` under a fresh version so the release workflow can

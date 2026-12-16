@@ -112,6 +112,8 @@ enum Action {
     /// `ctrl+shift+s`: cycle the transcript area between the main agent and
     /// the known subagent runs (see [`AgentView`](super::app::AgentView)).
     AgentViewCycle,
+    /// `alt+o`: open the tool-output pager over the newest finished call.
+    ToolOutput,
 }
 
 /// Bound for extension dialogs waiting behind the visible modal. Each queued
@@ -430,20 +432,60 @@ impl ExternalOverlay {
         term_height: usize,
         theme: Option<&ThemeSnapshot>,
     ) -> bool {
+        self.refresh_for_terminal_reserving(term_width, term_height, 0, theme)
+    }
+
+    /// [`Self::refresh_for_terminal`] with `reserved_rows` the dock paints
+    /// BELOW an inline overlay (the footer, pending rows, below-editor
+    /// widgets).
+    ///
+    /// The overlay is not the whole dock: the footer always follows it. A
+    /// component sized against `term_height` alone overflows and the frame
+    /// clamps the TOP away — a real ConPTY run showed a page-sized plan panel
+    /// losing its `Plan · 0/N steps` header while the footer stayed visible.
+    /// Floating overlays ignore the budget: they composite over the frame and
+    /// clip to their own rectangle.
+    pub fn refresh_for_terminal_reserving(
+        &self,
+        term_width: usize,
+        term_height: usize,
+        reserved_rows: usize,
+        theme: Option<&ThemeSnapshot>,
+    ) -> bool {
         let width = self.render_width(term_width);
         let mut changed = false;
         if self.needs_render(width) {
             let previous = self.lines();
-            self.refresh(width, theme);
+            let height = term_height
+                .saturating_sub(reserved_rows)
+                .saturating_sub(1)
+                .max(1);
+            let clipped = if self.options.is_none() {
+                Some(height)
+            } else {
+                None
+            };
+            self.refresh_sized(width, clipped, theme);
+            let mut lines = self
+                .lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(options) = &self.options {
                 if let Some(max_height) = options.max_height(term_height) {
-                    let mut lines = self
-                        .lines
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     lines.truncate(max_height);
                 }
+            } else if lines.len() > height && height > 0 {
+                // Keep the component's own hint row (its last line) visible:
+                // it names the keys that make the hidden rows reachable.
+                let tail = lines.last().cloned();
+                lines.truncate(height);
+                if let (Some(tail), Some(last)) = (tail, lines.last_mut()) {
+                    if *last != tail {
+                        *last = tail;
+                    }
+                }
             }
+            drop(lines);
             changed = self.lines() != previous;
         }
         let previous_bounds = self.bounds();
@@ -558,6 +600,20 @@ impl ExternalOverlay {
     /// the dock's render path). A panicking component is isolated: the last
     /// good frame is kept, or one honest error row when it never rendered.
     pub fn refresh(&self, width: usize, theme: Option<&ThemeSnapshot>) {
+        self.refresh_sized(width, None, theme);
+    }
+
+    /// [`Self::refresh`] with the visible row budget the host knows.
+    ///
+    /// `height` lets a paging component (the plan panel) render one screenful
+    /// and keep its own scroll offset. `None` keeps the pre-height behavior
+    /// for callers that render into an unbounded slot.
+    pub fn refresh_sized(
+        &self,
+        width: usize,
+        height: Option<usize>,
+        theme: Option<&ThemeSnapshot>,
+    ) {
         // Clear the request BEFORE the render: a `requestRender()` issued from
         // inside the component's own render then survives into the next tick
         // instead of being swallowed by this call.
@@ -567,6 +623,7 @@ impl ExternalOverlay {
         };
         let context = FactoryRenderContext {
             width,
+            height,
             theme,
             footer_data: None,
             request_render: None,
@@ -950,6 +1007,11 @@ pub struct Overlay {
     auth_type: Option<super::command_dialogs::AuthTypeSelector>,
     /// `/tree` label editor (upstream `LabelInput`).
     tree_label: Option<TreeLabelEditor>,
+    /// `alt+o`: the tool-output pager over the most recent finished tool
+    /// call. A TUI-native surface (no plugin owns it): the transcript block
+    /// is the source, and the pager exists so a 300-line bash output does not
+    /// force Ctrl+O's expand-everything.
+    tool_output: Option<super::tool_output::ToolOutputOverlay>,
     /// The ONE generic slot for externally supplied (extension) overlays —
     /// upstream `ctx.ui.custom`'s focused component. Additive: the typed
     /// selector fields above are untouched and keep their paint/key priority.
@@ -984,6 +1046,7 @@ impl Overlay {
             || self.auth.is_some()
             || self.auth_type.is_some()
             || self.tree_label.is_some()
+            || self.tool_output.is_some()
             || self
                 .external
                 .visible()
@@ -2392,6 +2455,10 @@ pub(crate) struct App {
     /// Bottom dock height in rows, updated by the dock component each render
     /// (the windowed scroll path keeps the dock visible).
     dock_height: Arc<std::sync::atomic::AtomicUsize>,
+    /// Live terminal height in rows (startup + `Event::Resize`). Shared with
+    /// the dock so the editor's visible-line budget can grow on a tall
+    /// terminal instead of the old fixed three content rows.
+    terminal_rows: Arc<std::sync::atomic::AtomicUsize>,
     /// Runtime thinking-block visibility (`app.thinking.toggle`).
     hide_thinking: bool,
     /// `outputPad` (upstream `this.outputPad`, `SETTINGS_DEFAULTS` 1): the
@@ -3025,6 +3092,9 @@ impl App {
         // Bottom dock height (rows), reported by the dock component on every
         // render and consumed by the windowed scroll path.
         let dock_height: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        // Live terminal height, shared with the dock so the editor's visible
+        // content rows scale with the terminal (see `editor_rows_for`).
+        let terminal_rows: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(core.rows().max(1)));
         // Editor cursor cell, recorded by the dock component on every render
         // and consumed by the renderer's hardware-cursor sync.
         let dock_cursor: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
@@ -3050,6 +3120,7 @@ impl App {
             auth: None,
             auth_type: None,
             tree_label: None,
+            tool_output: None,
             external: ExternalOverlaySlot::default(),
         }));
         core.push_content(Box::new(DockComponent {
@@ -3072,6 +3143,7 @@ impl App {
             dialog: Arc::clone(&dialog),
             overlay: Arc::clone(&overlay),
             dock_height: Arc::clone(&dock_height),
+            terminal_rows: Arc::clone(&terminal_rows),
             cursor_cell: Arc::clone(&dock_cursor),
             mouse_layout: Some(Arc::clone(&dock_mouse_layout)),
             thinking_level: Arc::clone(&thinking_level),
@@ -3271,6 +3343,7 @@ impl App {
             alt_config,
             wheel,
             dock_height,
+            terminal_rows,
             hide_thinking,
             output_pad: startup_output_pad,
             osc_progress: false,
@@ -4683,6 +4756,74 @@ impl App {
         pir_core::plugins::host::merge_statuses(&js, &native)
     }
 
+    /// How many rows the dock paints besides an inline external overlay.
+    ///
+    /// Excludes the editor slot itself: an inline overlay REPLACES it. It
+    /// counts every other row the dock can paint in one frame: above-editor
+    /// widgets, pending messages, below-editor widgets/factory widgets, the
+    /// footer (built-in or the `ctx.ui.setFooter` replacement), and the
+    /// autocomplete popup. Under-reserving is the direction that clips the
+    /// overlay's HEADER (the frame clamps the overrun from the top), so the
+    /// count errs generous: a spare row only trims the scroll viewport.
+    ///
+    /// A `ctx.ui.setFooter` factory replaces the built-in footer, so its row
+    /// count wins when one is registered.
+    fn dock_rows_below_overlay(&self, width: usize) -> usize {
+        let static_rows = |widgets: &Mutex<Vec<(String, String)>>| -> usize {
+            widgets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(_, text)| text.lines().count())
+                .sum()
+        };
+        let above = static_rows(&self.extension_widgets_above);
+        let below = static_rows(&self.extension_widgets_below);
+        let factory_widgets = self
+            .factory_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|widget| widget.lines.len())
+            .sum::<usize>();
+        let factory_footer = self
+            .factory_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|footer| footer.lines.len())
+            .unwrap_or(0);
+        let footer = if factory_footer > 0 {
+            factory_footer
+        } else {
+            self.footer.render(width).len()
+        };
+        let pending = {
+            let steering = self
+                .pending_steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let follow_up = self
+                .pending_follow_up
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if steering.is_empty() && follow_up.is_empty() {
+                0
+            } else {
+                // One blank separator + one row per message + the hint.
+                1 + steering.len() + follow_up.len() + 1
+            }
+        };
+        let popup = self
+            .autocomplete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|popup| popup.render_lines(width).len())
+            .unwrap_or(0);
+        above + below + factory_widgets + footer + pending + popup
+    }
+
     /// Recompute the built-in footer state AND mark the extension/factory
     /// footer's cached lines dirty.
     ///
@@ -5513,6 +5654,27 @@ fn app_chord_text(app: &App, id: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+/// The first bound chord for a [`TuiAction`], formatted like the table's
+/// neighbouring rows; `fallback` when the action is unbound.
+///
+/// Two namespaces have to be tried: a `tui.*` action resolves through
+/// `upstream_id`, an `app.*` one through `app_upstream_id`, and the two
+/// actions with neither (the pir-only transcript chords) fall back to their
+/// default spelling — which is exactly what the handler would match.
+fn action_chord_text(app: &App, action: TuiAction, fallback: &str) -> String {
+    let combos = action
+        .upstream_id()
+        .and_then(|id| app.keybindings.keys_for_id(id))
+        .or_else(|| {
+            action
+                .app_upstream_id()
+                .and_then(|id| app.keybindings.keys_for_app_id(id))
+        });
+    combos
+        .and_then(|combos| combos.first().map(combo_text))
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 /// The `/hotkeys` row for model cycling: forward and backward resolved
 /// separately, joined the way the table shows them (`ctrl+p / alt+p`).
 fn model_cycle_chord_text(app: &App) -> String {
@@ -5783,6 +5945,9 @@ struct DockComponent {
     overlay: Arc<Mutex<Overlay>>,
     /// Reported row count (the windowed scroll path keeps the dock visible).
     dock_height: Arc<AtomicUsize>,
+    /// Live terminal height in rows: the editor's visible content-row budget
+    /// scales with it (see [`editor_rows_for`]).
+    terminal_rows: Arc<AtomicUsize>,
     /// Editor cursor cell (dock-relative row, column) recorded on every
     /// render; `None` while a selector overlay replaces the editor. The
     /// renderer positions (or hides) the hardware cursor from it — upstream
@@ -5796,6 +5961,129 @@ struct DockComponent {
     /// Live thinking level: the editor border returns to its thinking color
     /// when bash mode exits.
     thinking_level: Arc<Mutex<String>>,
+}
+
+impl DockComponent {
+    /// How many rows the dock paints BELOW the editor/overlay slot.
+    ///
+    /// The inline overlay (a selector, a dialog, the tool-output pager)
+    /// replaces the editor slot, so a page-height overlay must size itself to
+    /// what is left: terminal rows minus the rows above the slot, the slot's
+    /// own reserved rows, and everything the dock paints below it. Mirrors
+    /// `App::dock_rows_below_overlay`, but reads the dock's own fields (the
+    /// `App` copy exists for the dialog admission arithmetic).
+    fn rows_below_overlay(&self, width: usize) -> usize {
+        let static_rows = |widgets: &Mutex<Vec<(String, String)>>| -> usize {
+            widgets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(_, text)| text.lines().count())
+                .sum()
+        };
+        let below = static_rows(&self.widgets_below);
+        let factory_widgets = self
+            .factory_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|widget| widget.lines.len())
+            .sum::<usize>();
+        let factory_footer = self
+            .factory_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|footer| footer.lines.len())
+            .unwrap_or(0);
+        let footer = if factory_footer > 0 {
+            factory_footer
+        } else {
+            self.footer.render(width).len()
+        };
+        let pending = {
+            let steering = self
+                .pending_steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let follow_up = self
+                .pending_follow_up
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if steering.is_empty() && follow_up.is_empty() {
+                0
+            } else {
+                1 + steering.len() + follow_up.len() + 1
+            }
+        };
+        below + factory_widgets + footer + pending
+    }
+
+    /// How many rows the dock needs BESIDES the dialog / overlay slot.
+    ///
+    /// Unlike [`Self::rows_below_overlay`], this is the budget a *dialog* must
+    /// fit into: the dialog paints at the top of the dock but the editor slot
+    /// still renders below it (the dialog replaces only the transcript's
+    /// lower rows, not the editor). So every row the dock paints after the
+    /// dialog counts: pending messages, both widget bands, below-editor
+    /// factory widgets, the footer, and the autocomplete popup. Missing one of
+    /// these made a windowed select overrun the frame by exactly that many
+    /// rows, and the frame clamps from the top — the dialog lost its own top
+    /// border and title, the rows that name what is being asked.
+    fn rows_around_dialog(&self, width: usize) -> usize {
+        let static_rows = |widgets: &Mutex<Vec<(String, String)>>| -> usize {
+            widgets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(_, text)| text.lines().count())
+                .sum()
+        };
+        let above = static_rows(&self.widgets_above);
+        let below = static_rows(&self.widgets_below);
+        let factory_widgets = self
+            .factory_widgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|widget| widget.lines.len())
+            .sum::<usize>();
+        let factory_footer = self
+            .factory_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|footer| footer.lines.len())
+            .unwrap_or(0);
+        let footer = if factory_footer > 0 {
+            factory_footer
+        } else {
+            self.footer.render(width).len()
+        };
+        let pending = {
+            let steering = self
+                .pending_steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let follow_up = self
+                .pending_follow_up
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if steering.is_empty() && follow_up.is_empty() {
+                0
+            } else {
+                1 + steering.len() + follow_up.len() + 1
+            }
+        };
+        let popup = self
+            .autocomplete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|popup| popup.render_lines(width).len())
+            .unwrap_or(0);
+        above + below + factory_widgets + footer + pending + popup
+    }
 }
 
 impl Component for DockComponent {
@@ -5817,9 +6105,20 @@ impl Component for DockComponent {
             .dialog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
+            .as_mut()
         {
             dialog_open = true;
+            // The dialog paints at the top of the dock and the editor slot
+            // still renders BELOW it, so its budget is what the terminal has
+            // left after the editor, every other dock row (pending messages,
+            // widgets, footer, popup) and one breathing row. A long select
+            // list windows itself to fit instead of pushing its own
+            // border/hint off the top of a short screen.
+            let rows = self
+                .terminal_rows
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let dialog_budget = dialog_row_budget(rows, self.rows_around_dialog(width));
+            dialog.set_visible_rows(dialog_budget);
             for line in dialog.render(width) {
                 push_padded_row(out, &line, width);
             }
@@ -5865,7 +6164,7 @@ impl Component for DockComponent {
             .dequeue_hint
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for line in render_pending_messages(&steering, &follow_up, &dequeue_hint) {
+        for line in render_pending_messages(&steering, &follow_up, &dequeue_hint, width) {
             out.push(&line);
         }
         drop(dequeue_hint);
@@ -5893,11 +6192,15 @@ impl Component for DockComponent {
                 }
             }
         }
-        // P2-7: size the editor's visible window to the dock budget (border
-        // + 3 content rows + border) so the cursor can never scroll past a
-        // row the dock actually renders.
-        const DOCK_EDITOR_LINES: usize = 5;
-        let editor_rows = DOCK_EDITOR_LINES.saturating_sub(2).max(1);
+        // P2-7: size the editor's visible window to the dock budget (two
+        // borders plus the content rows) so the cursor can never scroll past a
+        // row the dock actually renders. The content budget scales with the
+        // live terminal height (`editor_rows_for`) instead of the old fixed
+        // three rows, so a 40+ row terminal gets a usable compose window.
+        let editor_rows = editor_rows_for(
+            self.terminal_rows
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         // DEFECT-1: an open selector overlay renders in the editor slot
         // instead of the editor (upstream `showSelector` swaps the selector
         // into `editorContainer`, interactive-mode.ts:4903-4905). The dialog
@@ -5910,6 +6213,24 @@ impl Component for DockComponent {
                 .overlay
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The tool-output pager needs the dock's actual row budget —
+            // `render_active_overlay` has no height argument, so the budget is
+            // stored on the pager just before it paints. Everything the dock
+            // paints below the overlay slot is reserved (footer, pending
+            // messages, widgets, autocomplete), plus one slack row.
+            if let Some(pager) = overlay.tool_output.as_ref() {
+                // The pager is a page-sized reader: it takes what the terminal
+                // has left after the rows the dock paints BELOW the slot
+                // (footer, pending messages, widgets). The frame clamps any
+                // transcript rows above it, exactly like the dialog's own
+                // budget; subtracting `above` (the whole transcript) would
+                // shrink the body to the editor slot's spare rows.
+                let rows = self
+                    .terminal_rows
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let budget = rows.saturating_sub(self.rows_below_overlay(width) + 1);
+                pager.set_height(budget.max(4));
+            }
             render_active_overlay(&overlay, width)
         };
         let editor_replaced = overlay_lines.is_some();
@@ -6253,6 +6574,11 @@ pub fn render_active_overlay(overlay: &Overlay, width: usize) -> Option<Vec<Stri
         // The label editor replaces the tree list (upstream `LabelInput`
         // swaps in above the tree).
         Some(editor.render(width))
+    } else if let Some(pager) = &overlay.tool_output {
+        // The pager's height budget is derived by the dock (the same
+        // `dock_rows_below_overlay` arithmetic the dialogs use); its `None`
+        // path is only for the tests that render at a plain width.
+        Some(pager.render(width, None))
     } else if let Some(selector) = &overlay.tree {
         Some(selector.render(width))
     } else if let Some(selector) = &overlay.settings {
@@ -9637,7 +9963,7 @@ fn handle_main_screen_mouse(mouse: &crossterm::event::MouseEvent, app: &mut App)
                 return false;
             };
             let width = app.core.columns();
-            let editor_rows = dock_editor_content_rows();
+            let editor_rows = dock_editor_content_rows(app);
             let Some((line, column)) =
                 app.editor
                     .cursor_position_at(width, editor_rows, content_row, col)
@@ -9653,11 +9979,45 @@ fn handle_main_screen_mouse(mouse: &crossterm::event::MouseEvent, app: &mut App)
     }
 }
 
-/// The editor's visible content-row budget in the dock (the dock renders
-/// `DOCK_EDITOR_LINES` frame rows: top border + content + bottom border).
-fn dock_editor_content_rows() -> usize {
-    const DOCK_EDITOR_LINES: usize = 5;
-    DOCK_EDITOR_LINES.saturating_sub(2).max(1)
+/// The editor's visible content-row budget for a terminal `rows` high.
+///
+/// 15% of the terminal, clamped to `[3, 8]`: a 24-row console keeps the
+/// historical 3 content rows (the dock must leave the transcript room), a
+/// 40-row console gets 6, and a tall console caps at 8 so the transcript still
+/// owns most of the screen. Exposed for the unit tests that pin the tiers.
+pub fn editor_rows_for(rows: usize) -> usize {
+    (rows * 15 / 100).clamp(3, 8)
+}
+
+/// The row budget a dialog may paint.
+///
+/// The dialog renders at the top of the dock; the editor slot still paints
+/// BELOW it (two border rows per [`editor_rows_for`] content rows), and so do
+/// every other dock row the host reports (`rows_around`: pending messages,
+/// widget bands, the footer, the autocomplete popup) plus one breathing row.
+/// Under-reserving here pushes the dialog's own top border and title off the
+/// frame, because the frame clamps the overrun from the top. The result is
+/// never `0`: [`DialogOverlay::set_visible_rows`](crate::tui::dialogs::DialogOverlay)
+/// reads `0` as "no budget known, render unbounded", and returning it for a
+/// saturated (too-small) terminal would paint every option. One row is the
+/// floor the dialog chrome can fit around.
+pub fn dialog_row_budget(terminal_rows: usize, rows_around: usize) -> usize {
+    let chrome = editor_rows_for(terminal_rows) + 2;
+    let budget = terminal_rows
+        .saturating_sub(chrome)
+        .saturating_sub(rows_around + 1);
+    // NEVER 0. `DialogOverlay::set_visible_rows(0)` means "no budget known,
+    // render unbounded", which is right for a caller with no terminal but
+    // catastrophic here: a short terminal saturates to 0 and the select would
+    // then paint its whole option list. 1 is the honest floor — one option row
+    // — and the dialog's own chrome is what the frame clamps around.
+    budget.max(1)
+}
+
+/// The editor's visible content-row budget for the CURRENT terminal, read from
+/// the shared dock cell (main-screen click-to-position uses it).
+fn dock_editor_content_rows(app: &App) -> usize {
+    editor_rows_for(app.terminal_rows.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether the transcript handles a mouse event given the overlay state
@@ -13525,6 +13885,15 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // never uses a stale width for the rest of the session
                     // (the diff renderer full-repaints on the width change).
                     app.core.terminal().set_size(cols as usize, rows as usize);
+                    // The dock's editor budget follows the live height
+                    // (`editor_rows_for`); publish it before the next frame.
+                    // The dialog's own row budget is NOT set here: it depends on
+                    // the rows the dock paints around the dialog, which only the
+                    // dock's render knows. It re-applies
+                    // `dialog_row_budget(rows, rows_around)` before every
+                    // dialog paint, so a value written here would be both wrong
+                    // (the whole terminal height) and immediately replaced.
+                    app.terminal_rows.store(rows as usize, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -14265,6 +14634,24 @@ fn queued_message_count(app: &App) -> usize {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+}
+
+/// Abort a streaming run after restoring its queued messages to the editor.
+///
+/// Both abort chords share this: Esc (`defaultEditor.onEscape` →
+/// `restoreQueuedMessagesToEditor({ abort: true })`) and Ctrl+C
+/// (`handleCtrlC`). The ORDER is load-bearing — a dequeue after the abort
+/// races the run teardown and can lose the texts — and a queue-less abort
+/// skips the dequeue so it does not print a "No queued messages to restore"
+/// notice on a plain interrupt.
+///
+/// The drain itself rides the worker's `Dequeued` event; this helper only
+/// fires the request.
+fn abort_restoring_queue(app: &App, worker: &WorkerHandle) {
+    if queued_message_count(app) > 0 && worker.is_streaming() {
+        worker.dequeue();
+    }
+    worker.abort();
 }
 
 /// The external-editor command (upstream `getExternalEditorCommand`,
@@ -15088,6 +15475,8 @@ fn handle_key(
         Some(Action::ModelCycle { forward: false })
     } else if kb.matches(TuiAction::ToolExpand, key) {
         Some(Action::ToolExpand)
+    } else if kb.matches(TuiAction::ToolOutput, key) {
+        Some(Action::ToolOutput)
     } else if kb.matches(TuiAction::AgentViewCycle, key) {
         Some(Action::AgentViewCycle)
     } else if kb.matches_app_id("app.clipboard.pasteImage", key)
@@ -15262,7 +15651,11 @@ fn handle_key(
     // arms, and a second press within 500ms exits regardless of content.
     if kb.matches(TuiAction::Clear, key) {
         if worker.is_streaming() {
-            worker.abort();
+            // Same queue restoration as Esc: a queued steering/follow-up text
+            // the user typed must not vanish with the run it was aimed at. A
+            // Ctrl+C is the key users reach for first, so leaving it as a
+            // bare abort lost queued text that Esc preserved.
+            abort_restoring_queue(app, worker);
             // Same visible state as the Esc abort path: the live status row
             // must not survive the aborted run and linger into the next turn.
             *app.working_message
@@ -15331,6 +15724,21 @@ fn handle_command_overlay_key(
     entries: &mut Vec<ChatEntry>,
     worker: &WorkerHandle,
 ) -> bool {
+    // The tool-output pager owns every key while open: its scroll chords
+    // (`j`/`k`, `g`/`G`) collide with editor and selector bindings, so it must
+    // be checked before any other overlay handler can interpret them.
+    let tool_output_open = {
+        let overlay = app
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        overlay.tool_output.is_some()
+    };
+    if tool_output_open {
+        handle_tool_output_key(key, app);
+        return true;
+    }
+
     let settings_open = {
         let overlay = app
             .overlay
@@ -16485,6 +16893,74 @@ fn handle_sessions_overlay_key(
             }
         }
         None => {}
+    }
+}
+
+/// The `alt+o` pager's keys: scroll, page, jump, close.
+///
+/// Raw escape sequences are matched as text because the overlay slot hands a
+/// component (and this handler) raw terminal chunks, exactly like the plan
+/// panel's own key handling.
+fn handle_tool_output_key(key: &KeyEvent, app: &mut App) {
+    // The pager takes the same spellings a terminal can produce; the
+    // `ToolOutputOverlay::handle_key` side owns the semantics.
+    let data = match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => "\u{1b}".to_owned(),
+        (KeyCode::Up, _) => "\u{1b}[A".to_owned(),
+        (KeyCode::Down, _) => "\u{1b}[B".to_owned(),
+        (KeyCode::PageUp, _) => "\u{1b}[5~".to_owned(),
+        (KeyCode::PageDown, _) => "\u{1b}[6~".to_owned(),
+        (KeyCode::Home, _) => "\u{1b}[H".to_owned(),
+        (KeyCode::End, _) => "\u{1b}[F".to_owned(),
+        (KeyCode::Char('g'), _) => "g".to_owned(),
+        (KeyCode::Char('G'), _) => "\u{1b}[F".to_owned(),
+        (KeyCode::Char('j'), _) => "j".to_owned(),
+        (KeyCode::Char('k'), _) => "k".to_owned(),
+        (KeyCode::Char('q'), _) => "q".to_owned(),
+        _ => return,
+    };
+    let outcome = {
+        let overlay = app
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pager) = &overlay.tool_output else {
+            return;
+        };
+        pager.handle_key(&data)
+    };
+    if matches!(outcome, super::tool_output::ToolOutputOutcome::Close) {
+        app.overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tool_output = None;
+        // The editor slot switches back; the transcript behind it must
+        // repaint from scratch (its rows were the pager's).
+        app.core.invalidate_frame();
+    }
+}
+
+/// Open the `alt+o` pager over the newest finished tool call.
+///
+/// With no tool output to show, say so instead of doing nothing: a chord that
+/// silently no-ops reads as an unbound key. The check runs over the transcript
+/// entries the event loop owns (the pager reads the same block the user saw).
+fn open_tool_output(app: &mut App, entries: &[ChatEntry]) {
+    let width = app.core.columns();
+    match super::tool_output::latest_tool_output(entries) {
+        Some(source) => {
+            app.overlay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tool_output = Some(super::tool_output::ToolOutputOverlay::new(source, width));
+            app.core.invalidate_frame();
+        }
+        None => {
+            // No finished block with output: route the press to the same
+            // expander Ctrl+O drives, so the key is never a dead end.
+            app.tools_expanded.fetch_xor(true, Ordering::SeqCst);
+            app.core.invalidate_frame();
+        }
     }
 }
 
@@ -18924,7 +19400,12 @@ fn refresh_external_overlay(app: &App) -> bool {
         overlay.mark_dirty();
     }
     let theme = native_factory_theme();
-    overlay.refresh_for_terminal(term_width, term_height, theme.as_ref())
+    // Reserve what the dock paints around an inline overlay (footer, pending
+    // messages, below-editor widgets). Sizing the overlay to the full terminal
+    // let a page-sized panel push its own header off the top of the frame (a
+    // real ConPTY run), because the frame clamps the overrun from the top.
+    let reserved = app.dock_rows_below_overlay(term_width);
+    overlay.refresh_for_terminal_reserving(term_width, term_height, reserved, theme.as_ref())
 }
 
 /// Mark one factory slot dirty for the next pump (key-scoped
@@ -20290,20 +20771,7 @@ fn run_action(
             // user aborted and can no longer see. With nothing queued, a
             // dequeue would only add a "No queued messages to restore" notice
             // to a normal Esc, so it is skipped.
-            let queued = !app
-                .pending_steering
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-                || !app
-                    .pending_follow_up
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty();
-            if queued && worker.is_streaming() {
-                worker.dequeue();
-            }
-            worker.abort();
+            abort_restoring_queue(app, worker);
             *app.working_message
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -20471,6 +20939,10 @@ fn run_action(
             let run_ids = app.agent_run_ids();
             app.agent_view = super::app::next_agent_view(app.agent_view, &run_ids);
             app.sync_agent_view();
+            false
+        }
+        Action::ToolOutput => {
+            open_tool_output(app, entries);
             false
         }
     }
@@ -21425,9 +21897,31 @@ fn handle_command(
             };
         }
         super::slash::SlashAction::Help => {
+            // Discoverability is the complaint that started this pass: the
+            // old list omitted every native plugin command (`/plan`, `/check`,
+            // `/todos`, …) because it was a hand-kept string. Build it from
+            // the live registries instead — builtin autocomplete commands,
+            // the host's native command names, and the loaded extensions — so
+            // a command is never missing from its own help output.
+            let native: Vec<String> = app
+                .native_commands
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let extensions: Vec<String> = app
+                .ext
+                .as_ref()
+                .map(|extensions| {
+                    extensions
+                        .command_defs()
+                        .into_iter()
+                        .map(|command| command.name)
+                        .collect()
+                })
+                .unwrap_or_default();
             entries.push(ChatEntry::Notice {
                 kind: super::app::NoticeKind::Status,
-                text: "Commands: /model /thinking /clear /compact /new /resume /sessions /fork /clone /name /session /copy /settings /tree /scoped-models /trust /login /logout /changelog /hotkeys /share /import /export /bug /reload /debug /image /mcp /mode /approvals /foreman /subagents /todos /quit /help · ! runs bash".to_string(),
+                text: super::slash::help_text(&native, &extensions),
             });
         }
         super::slash::SlashAction::Tree => {
@@ -21732,18 +22226,21 @@ fn handle_command(
             let other = vec![
                 row(&["tui.input.tab"], "Path completion / accept autocomplete"),
                 (
-                    "esc".to_owned(),
+                    app_chord_text(app, "app.interrupt", "esc"),
                     "Cancel autocomplete / abort streaming".to_owned(),
                 ),
                 (
-                    "ctrl+c".to_owned(),
-                    "Clear editor (first) / exit (second)".to_owned(),
+                    app_chord_text(app, "app.clear", "ctrl+c"),
+                    "Abort run (streaming) / clear editor, twice exits".to_owned(),
                 ),
                 (
-                    "ctrl+d".to_owned(),
+                    app_chord_text(app, "app.exit", "ctrl+d"),
                     "Exit (when editor is empty)".to_owned(),
                 ),
-                ("shift+tab".to_owned(), "Cycle thinking level".to_owned()),
+                (
+                    app_chord_text(app, "app.thinking.cycle", "shift+tab"),
+                    "Cycle thinking level".to_owned(),
+                ),
                 (
                     // Resolve the LIVE chords like the neighbouring rows do
                     // (PIR-TUI-031): the Windows defaults are `ctrl+p` /
@@ -21753,10 +22250,25 @@ fn handle_command(
                     model_cycle_chord_text(app),
                     "Cycle models".to_owned(),
                 ),
-                ("ctrl+l".to_owned(), "Open model selector".to_owned()),
                 (
-                    "ctrl+o".to_owned(),
+                    app_chord_text(app, "app.model.select", "ctrl+l"),
+                    "Open model selector".to_owned(),
+                ),
+                (
+                    app_chord_text(app, "app.tools.expand", "ctrl+o"),
                     "Toggle tool output expansion".to_owned(),
+                ),
+                (
+                    app_chord_text(app, "app.tools.output", "alt+o"),
+                    "Page the last tool output".to_owned(),
+                ),
+                (
+                    app_chord_text(app, "app.message.copy", "ctrl+x"),
+                    "Copy the last agent message".to_owned(),
+                ),
+                (
+                    app_chord_text(app, "app.message.dequeue", "alt+up"),
+                    "Restore queued messages to the editor".to_owned(),
                 ),
                 (
                     {
@@ -21776,6 +22288,17 @@ fn handle_command(
                     // here taught a key that does something else entirely.
                     app_chord_text(app, "app.message.followUp", "ctrl+q"),
                     "Queue follow-up message".to_owned(),
+                ),
+                (
+                    app_chord_text(app, "app.thinking.toggle", "ctrl+t"),
+                    "Show/hide thinking blocks".to_owned(),
+                ),
+                // The two pir-only transcript chords have no `app.*` id (they
+                // are `TuiAction`s, not upstream ids), so they resolve through
+                // the action table.
+                (
+                    action_chord_text(app, TuiAction::AgentViewCycle, "ctrl+shift+s"),
+                    "Cycle main/subagent transcript".to_owned(),
                 ),
                 ("/".to_owned(), "Slash commands".to_owned()),
                 ("!".to_owned(), "Run bash command".to_owned()),
@@ -22158,6 +22681,15 @@ fn reset_session_view_state(app: &mut App) {
 fn start_new_session(app: &mut App, entries: &mut Vec<ChatEntry>, worker: &WorkerHandle) {
     app.program_status_session_reset();
     reset_session_transcript(app, entries);
+    // The run in flight dies with the old session; say so BEFORE the reset
+    // notice, the same warning `/sessions new` prints. Silently throwing away
+    // a streaming turn (and its partial output) reads as a bug.
+    if worker.is_streaming() {
+        entries.push(ChatEntry::Notice {
+            kind: super::app::NoticeKind::Warning,
+            text: "Starting a new session aborts the current run".to_string(),
+        });
+    }
     // The outgoing run's queued events must not repopulate the reset
     // transcript: arm the gate until the worker acknowledges the swap.
     let switch_epoch = app.session_switch.begin();

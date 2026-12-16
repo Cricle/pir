@@ -19,6 +19,7 @@ use pir::ai::types::*;
 use pir::session_manager::SessionManager;
 use pir::tui::app::{format_tokens, render_footer, FooterState, UsageTotals};
 use pir::tui::command_dialogs::AuthProviderKind;
+use pir::tui::core::Component;
 use pir::tui::dialogs::{dialog_key_from_crossterm, DialogBody, DialogKey, DialogOverlay};
 use pir::tui::editor::EditorState;
 use pir::tui::keybindings::{parse_key, Keybindings};
@@ -852,4 +853,173 @@ fn format_tokens_matches_upstream_rounding() {
     assert_eq!(format_tokens(12_500), "13k");
     assert_eq!(format_tokens(4_000_000), "4.0M");
     assert_eq!(format_tokens(12_500_000), "13M");
+}
+
+// ---------------------------------------------------------------------------
+// Extension select: the option list windows to the terminal budget.
+// ---------------------------------------------------------------------------
+
+use pir::tui::dialogs::DialogOption;
+
+fn big_select(count: usize) -> DialogOverlay {
+    let options: Vec<DialogOption> = (0..count)
+        .map(|index| DialogOption {
+            value: serde_json::json!(index),
+            label: format!("option-{index:02}"),
+            description: None,
+        })
+        .collect();
+    DialogOverlay::new(
+        1,
+        DialogBody::Select {
+            title: "Pick one".to_owned(),
+            options,
+            default: None,
+        },
+    )
+}
+
+/// A long option list used to paint in full, and the frame clamps the overrun
+/// from the TOP — so the dialog's own title and hint row scrolled off screen.
+/// The window keeps the frame inside the budget, and announces the cut.
+#[test]
+fn a_big_select_windows_itself_to_the_visible_rows() {
+    // 15 options + 8 chrome rows overflow a 20-row budget.
+    let overlay = big_select(15);
+    overlay.set_visible_rows(20);
+    let rows = overlay.render(80);
+    assert!(
+        rows.len() <= 20,
+        "a 20-row budget must fit: got {} rows",
+        rows.len()
+    );
+    // The frame survives: title above, hint row below.
+    let joined = rows.join(
+        "
+",
+    );
+    assert!(joined.contains("Pick one"), "{joined}");
+    assert!(joined.contains("navigate"), "{joined}");
+    // The list is cut, and the cut is ANNOUNCED rather than silently dropped.
+    assert!(joined.contains("… "), "{joined}");
+    assert!(joined.contains("more"), "{joined}");
+}
+
+/// The plan scenario: 15 options on a 24-row terminal. The chrome is ~8 rows,
+/// so the full list still fits — the window must not clip a list that fits.
+#[test]
+fn a_fifteen_option_select_fits_a_24_row_terminal() {
+    let overlay = big_select(15);
+    overlay.set_visible_rows(24);
+    let rows = overlay.render(80);
+    assert!(rows.len() <= 24, "{} rows", rows.len());
+    let joined = rows.join(
+        "
+",
+    );
+    assert!(joined.contains("option-00"), "{joined}");
+    assert!(joined.contains("option-14"), "{joined}");
+}
+
+#[test]
+fn the_select_window_follows_the_cursor_to_the_end() {
+    let mut overlay = big_select(15);
+    overlay.set_visible_rows(20);
+    // Down to the last option: the window must scroll, not clip the marker
+    // away from the selected row.
+    for _ in 0..14 {
+        overlay.handle_key(DialogKey::Down);
+    }
+    let rows = overlay.render(80);
+    assert!(rows.len() <= 20, "{}", rows.len());
+    let joined = rows.join("\n");
+    assert!(joined.contains("option-14"), "{joined}");
+    assert!(!joined.contains("option-00"), "{joined}");
+    assert!(joined.contains("more above"), "{joined}");
+}
+
+#[test]
+fn a_select_that_fits_renders_without_markers() {
+    let overlay = big_select(3);
+    overlay.set_visible_rows(24);
+    let joined = overlay.render(80).join("\n");
+    assert!(joined.contains("option-00"), "{joined}");
+    assert!(joined.contains("option-02"), "{joined}");
+    assert!(!joined.contains("more"), "{joined}");
+}
+
+#[test]
+fn a_shrinking_budget_rewindows_the_cached_frame() {
+    // The render memo must key on the window: without it, a resize painted
+    // the old full list from cache.
+    let overlay = big_select(15);
+    overlay.set_visible_rows(30);
+    let wide = overlay.render(80).join("\n");
+    assert!(wide.contains("option-08"), "{wide}");
+    overlay.set_visible_rows(16);
+    let narrow = overlay.render(80).join("\n");
+    assert!(
+        !narrow.contains("option-08"),
+        "the cached 30-row frame must not survive a 16-row budget: {narrow}"
+    );
+    assert!(narrow.contains("more"), "{narrow}");
+}
+
+/// The window must never paint more rows than the budget it was given.
+///
+/// Two off-by-ones lived here: the chrome constant counted nine rows where
+/// `framed_lines` emits eight (four spacers, two borders, title, hint), and a
+/// two-row budget left the shrink loop returning one option plus BOTH `… N
+/// more` markers — three rows into a two-row window. Both were invisible while
+/// the only caller gave generous budgets, and one-row overruns are exactly what
+/// pushes a dialog's top border off the frame.
+#[test]
+fn a_windowed_select_never_exceeds_its_budget() {
+    // Chrome rows for a single-line title and hint. A budget equal to the
+    // chrome cannot be honoured: the frame alone is eight rows and at least
+    // the marked option must paint, so that one case overruns by exactly one
+    // row (see the test below). Everything above it must be exact.
+    const CHROME: usize = 8;
+    for count in [2usize, 3, 4, 15, 100] {
+        for budget in (CHROME + 1)..60 {
+            for cursor in [0usize, 1, count / 2, count - 1] {
+                let mut overlay = big_select(count);
+                for _ in 0..cursor {
+                    overlay.handle_key(DialogKey::Down);
+                }
+                overlay.set_visible_rows(budget);
+                let rows = overlay.render(80);
+                assert!(
+                    rows.len() <= budget,
+                    "{count} options, cursor {cursor}, budget {budget}: {} rows\n{}",
+                    rows.len(),
+                    rows.join("\n")
+                );
+                // The frame still carries its title and hint.
+                let joined = rows.join("\n");
+                assert!(joined.contains("Pick one"), "budget {budget}: {joined}");
+                assert!(
+                    joined.contains(&format!("option-{cursor:02}")),
+                    "{count} options, cursor {cursor}, budget {budget}: cursor hidden
+{joined}"
+                );
+            }
+        }
+    }
+}
+
+/// A budget below the chrome cannot be honoured (the frame alone is eight
+/// rows), but the dialog must still name the marked option instead of painting
+/// markers it has no room for.
+#[test]
+fn a_budget_below_the_chrome_shows_the_marked_option_alone() {
+    let mut overlay = big_select(15);
+    for _ in 0..7 {
+        overlay.handle_key(DialogKey::Down);
+    }
+    overlay.set_visible_rows(9); // inner = 1
+    let joined = overlay.render(80).join("\n");
+    assert!(joined.contains("option-07"), "{joined}");
+    assert!(!joined.contains("more above"), "{joined}");
+    assert!(!joined.contains("more below"), "{joined}");
 }

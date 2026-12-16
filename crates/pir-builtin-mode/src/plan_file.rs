@@ -37,10 +37,18 @@ pub const PLAN_VERSION: u8 = 1;
 /// always fail open toward "still to do", which is the honest direction: a
 /// garbled status never claims work as finished.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
 pub enum PlanTaskStatus {
     #[default]
+    #[serde(rename = "pending")]
     Pending,
+    /// `in_progress`, not serde's `lowercase` spelling `inprogress`: the wire
+    /// form is the tool schema's enum and `label()`'s string. `lowercase`
+    /// silently folded the underscore away, so a file written by `plan_step`
+    /// carried `"inprogress"` while every reader looked for `"in_progress"`
+    /// (the parser accepts both, but the panel glyph lookup did not).
+    #[serde(rename = "in_progress")]
+    InProgress,
+    #[serde(rename = "done")]
     Done,
 }
 
@@ -63,6 +71,7 @@ impl PlanTaskStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::InProgress => "in_progress",
             Self::Done => "done",
         }
     }
@@ -72,8 +81,9 @@ impl PlanTaskStatus {
     /// Failing open toward "still to do" is the honest default: a garbled
     /// status must not report work as finished.
     pub fn from_label(value: &str) -> Self {
-        match value {
-            "done" => Self::Done,
+        match value.trim().to_ascii_lowercase().as_str() {
+            "done" | "completed" | "complete" => Self::Done,
+            "in_progress" | "in-progress" | "inprogress" | "doing" | "active" => Self::InProgress,
             _ => Self::Pending,
         }
     }
@@ -181,32 +191,22 @@ impl PlanFile {
         crate::panel::plan_outcome(self.approval.as_deref(), awaiting, decision).phrase()
     }
 
-    /// Mark every step whose `subject` matches a completed todo subject.
+    /// Apply a list of `(step id, status)` updates from the model.
     ///
-    /// The join is by subject because that is the only stable thing both sides
-    /// have: a `todo` id is session-local and a plan id is plan-local. A
-    /// subject that matches nothing leaves the step as it was — a plan must
-    /// never claim progress it cannot identify.
-    pub fn apply_done_subjects<I, S>(&mut self, done: I) -> bool
+    /// Ids are the plan's own stable ordinals (1-based). Unknown ids are
+    /// ignored: a step that does not exist cannot be marked. Returns whether
+    /// anything changed, so the caller can skip a redundant rewrite.
+    pub fn apply_statuses<I>(&mut self, updates: I) -> bool
     where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        I: IntoIterator<Item = (u64, PlanTaskStatus)>,
     {
-        let subjects: Vec<String> = done
-            .into_iter()
-            .map(|subject| subject.as_ref().trim().to_owned())
-            .collect();
         let mut changed = false;
-        for task in &mut self.tasks {
-            if task.status.is_done() {
-                continue;
-            }
-            if subjects
-                .iter()
-                .any(|subject| subject == task.subject.trim())
-            {
-                task.status = PlanTaskStatus::Done;
-                changed = true;
+        for (id, status) in updates {
+            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+                if task.status != status {
+                    task.status = status;
+                    changed = true;
+                }
             }
         }
         if changed {

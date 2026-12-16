@@ -53,30 +53,15 @@ pir-ai-types = { workspace = true }
 pir-plugin-api = { workspace = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-serde_yaml = "0.9"
 anyhow = "1"
-thiserror = "2"
-tracing = "0.1"
-regex = "1.13.1"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
-    "net",
-    "io-std",
-    "io-util",
     "sync",
     "time",
-    "fs",
-    "process",
-    "signal",
 ] }
 tokio-util = "0.7"
 futures-util = "0.3"
-derive_more = { version = "2", features = ["display", "from"] }
-globset = "0.4"
-semver = "1"
-memchr = "2"
-encoding_rs = "0.8"
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3"
 base64 = "0.23"
@@ -101,10 +86,14 @@ flate2 = { version = "1.1", default-features = false, features = [
     "runtime_detection",
 ] }
 brotli = "9"
-zstd = "0.13"
+# node:zlib's zstd pair. Optional on purpose: the C `zstd-sys` build is only
+# needed by the JS engine surface, so a host that takes this crate for its
+# engine-free `pir_node` layer (the SDK profile) must not compile it.
+zstd = { version = "0.13", optional = true }
 # node:sqlite (`DatabaseSync`) over a bundled SQLite; the authorization hook
-# enforces the runtime's read/write fences.
-rusqlite = { version = "0.31", features = ["bundled", "hooks"] }
+# enforces the runtime's read/write fences. Optional for the same reason: the
+# SQLite amalgamation is the other C library an embedder may not need.
+rusqlite = { version = "0.31", features = ["bundled", "hooks"], optional = true }
 # node:fs.watch (`fs_watch` module).
 notify = "8.2"
 # WHATWG URL parsing behind the `url` virtual module and `fs`'s `URL` paths.
@@ -146,7 +135,16 @@ js-engine = [
     "dep:swc_ecma_transforms_base",
     "dep:swc_ecma_transforms_typescript",
     "dep:swc_common",
+    # The engine's Node surface includes the SQLite and zstd host ops; split
+    # out as their own features so an embedder can leave the C builds behind.
+    "sqlite",
+    "zstd",
 ]
+# node:sqlite (`DatabaseSync` + better-sqlite3 shim). Pulls the bundled SQLite
+# amalgamation, i.e. one C build.
+sqlite = ["dep:rusqlite"]
+# node:zlib's zstdCompress/zstdDecompress. Pulls zstd-sys, i.e. one C build.
+zstd = ["dep:zstd"]
 # Tiered JIT backend: `BaselineOnly` Cranelift, one compile worker, opt-in at
 # runtime with `PIR_EXT_JIT=1`. Not part of `default`: the measured policy
 # (docs/extensions.md) is a win on arithmetic loops and a small loss on the

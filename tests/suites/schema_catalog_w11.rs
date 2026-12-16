@@ -642,10 +642,12 @@ fn keybindings_schema_enumerates_every_rust_action_id() {
     let mut documented: BTreeSet<String> = keys_of(properties);
     documented.remove("$schema");
 
+    // 90 upstream action ids plus pir's `app.tools.output` (a pir-only
+    // action, documented in the schema and bound in `TuiAction`).
     assert_eq!(
         rust_ids.len(),
-        90,
-        "the union of the three Rust registries is the 90 upstream action ids"
+        91,
+        "the union of the three Rust registries is the 91 action ids"
     );
     assert_eq!(
         documented, rust_ids,

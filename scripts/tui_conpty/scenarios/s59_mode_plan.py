@@ -45,6 +45,9 @@ OPS = [
     ("send", b"/approvals\r"),
     ("wait", 1.5),
     ("snap", "s59_dialog"),
+    # Cancel leads the picker; one Down reaches `Approve plan #…`.
+    ("send", b"\x1b[B"),
+    ("wait", 0.4),
     ("send", b"\r"),
     ("wait", 1.5),
     ("snap", "s59_approved"),
@@ -76,7 +79,14 @@ CHECKS = [
     ("screen_contains", "s59_pending", "1 check (plan)"),
     ("screen_contains", "s59_dialog", "Plan & approvals"),
     ("screen_contains", "s59_dialog", "plan"),
-    ("screen_contains", "s59_approved", "Approved plan"),
+    # The approved contract is LIVE in normal mode: the band carries the plan's
+    # step progress, its single `(plan)` check segment and the plan panel's
+    # chord, and MODE: PLAN is gone. (The one-line `Approved plan …` notice is
+    # a transient row that the taller editor + session band can scroll off on
+    # a 40-row screen — this assertion holds at any viewport height.)
+    ("screen_contains", "s59_approved", "0/2 steps"),
+    ("screen_contains", "s59_approved", "1 check (plan)"),
+    ("screen_contains", "s59_approved", "ctrl+shift+n"),
     ("screen_not_contains", "s59_approved", "MODE: PLAN"),
     # The sidecar keeps the submission-time id, so `/plan status` has to say
     # how the journal decided. A bare `approval <id>` was indistinguishable from

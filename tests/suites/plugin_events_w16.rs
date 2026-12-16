@@ -428,6 +428,11 @@ fn expected_builtin_events() -> Vec<(&'static str, EventInterest)> {
                 "session_start".to_owned(),
                 "before_agent_start".to_owned(),
                 "tool_call".to_owned(),
+                // The status band shows `running <tool>` for the duration of a
+                // tool call, so the mode plugin also subscribes to the
+                // execution brackets.
+                "tool_execution_start".to_owned(),
+                "tool_execution_end".to_owned(),
                 "agent_before_settle".to_owned(),
             ]),
         ),

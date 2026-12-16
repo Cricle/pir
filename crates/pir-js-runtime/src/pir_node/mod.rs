@@ -40,7 +40,13 @@ impl NodeRuntime {
                     other => other,
                 }
             }
+            #[cfg(feature = "sqlite")]
             "sqlite" => modules::sqlite::sqlite_op(self, op, payload),
+            #[cfg(not(feature = "sqlite"))]
+            "sqlite" => Err(NodeError::new(
+                "ENOSYS",
+                "sqlite support not compiled in (enable the `sqlite` feature)",
+            )),
             "bcrypt" => modules::bcrypt::bcrypt_op(op, payload),
             "child" => modules::child::child_op(op, payload, self),
             "fs_watch" | "fsWatch" => modules::fs_watch::fs_watch_op(op, payload, self),

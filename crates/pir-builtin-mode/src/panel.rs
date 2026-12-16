@@ -38,6 +38,13 @@ pub struct ForemanSnapshot {
     /// Approvals still awaiting a decision.
     #[serde(default)]
     pub pending: Vec<ApprovalRecord>,
+    /// The session's todo counts, when the todo builtin reports any. Filled by
+    /// the `todos_progress` bus channel; `None` hides the segment.
+    #[serde(default)]
+    pub todo: Option<TodoLine>,
+    /// The tool a run is executing right now, when one is in flight.
+    #[serde(default)]
+    pub running_tool: Option<String>,
     /// The lane auto-selection chose, as `(size, reason)`, when one was chosen.
     #[serde(default)]
     pub lane: Option<LaneLine>,
@@ -62,6 +69,15 @@ pub struct ForemanSnapshot {
     /// and renders the routing/approval view it always did.
     #[serde(default)]
     pub accepts_plans: bool,
+    /// Whether an approved plan is executing in normal mode.
+    ///
+    /// An approved plan leaves plan mode and runs under an execution contract.
+    /// The band must stay visible then — the checklist progress is exactly
+    /// what the user needs after approval — even though `mode` is `normal`.
+    /// The band then titles itself `Plan` without claiming the session is in
+    /// plan mode.
+    #[serde(default)]
+    pub contract: bool,
     /// The plan of record, when the active mode keeps one.
     ///
     /// Only the `plan` mode fills this in; a foreman snapshot leaves it `None`
@@ -72,14 +88,22 @@ pub struct ForemanSnapshot {
 
 /// The plan of record as display data.
 ///
-/// A separate shape (not the on-disk [`PlanFile`](crate::plan_file::PlanFile))
-/// because the panel must render a *summary* without dragging the whole prose
-/// body through a widget row.
+/// A separate shape (not the on-disk [`PlanFile`](crate::plan_file::PlanFile)):
+/// the band needs the counters without parsing prose, while the panel needs
+/// the body. `body` is only filled by the panel's own reader.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanView {
     /// The sidecar the plan lives in, so the user knows where to look.
     pub path: String,
+    /// The plan prose exactly as submitted.
+    ///
+    /// The panel shows this before the check-list: the steps say *what* the
+    /// work is, the prose says *how* and *why*, and a reviewer who cannot see
+    /// it is approving a summary instead of the plan. The band's snapshot
+    /// leaves this empty so a status refresh never clones the whole plan.
+    #[serde(default)]
+    pub body: String,
     /// Steps, in plan order.
     #[serde(default)]
     pub tasks: Vec<PlanTaskLine>,
@@ -131,18 +155,61 @@ pub struct LaneLine {
     pub reason: String,
 }
 
+/// The todo widget's progress, as the normal band reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoLine {
+    pub done: usize,
+    pub total: usize,
+    pub in_progress: usize,
+}
+
+impl TodoLine {
+    /// Whether there is anything to report (an empty list hides the segment).
+    pub fn is_visible(&self) -> bool {
+        self.total > 0
+    }
+}
+
 impl ForemanSnapshot {
     /// Whether this snapshot describes a session the panel should render for.
     ///
     /// Plan mode also gets the surface: its phase and its approval queue are
     /// the same machinery, and a submitted plan is an approval like a worker.
+    /// An armed execution contract counts too: the plan is executing in
+    /// normal mode and its checklist is the running work.
     pub fn is_active(&self) -> bool {
-        self.mode().is_some_and(|mode| !mode.is_normal())
+        self.mode().is_some_and(|mode| !mode.is_normal()) || self.contract
+    }
+
+    /// Whether the NORMAL session band has anything to say.
+    ///
+    /// Normal is the baseline, so it never grows a mode row. It may still
+    /// carry the lane, the declared checks, a plan contract, a pending
+    /// approval, the todo counts, or the running tool — the exact facts the
+    /// old UI left invisible until `/mode` or `/approvals`.
+    pub fn normal_has_content(&self) -> bool {
+        self.mode().is_none()
+            && (self.contract
+                || !self.checks.is_empty()
+                || !self.pending.is_empty()
+                || self.todo.is_some_and(|todo| todo.is_visible())
+                || self.running_tool.is_some()
+                || self.lane.as_ref().is_some_and(|lane| lane.size != "small"))
     }
 
     /// The active mode, unless it is the baseline.
     pub fn mode(&self) -> Option<&ModeId> {
         self.mode.as_ref().filter(|mode| !mode.is_normal())
+    }
+
+    /// The badge/panel name: the mode, or `Plan` while an approved plan
+    /// executes in normal mode.
+    pub fn surface_name(&self) -> Option<String> {
+        if self.mode().is_none() && self.contract {
+            return Some("Plan".to_owned());
+        }
+        self.display_name()
     }
 
     /// The mode badge text (`FOREMAN`, `PLAN`, or any plugin-defined label
@@ -392,11 +459,11 @@ pub fn clip(line: &str, width: usize) -> String {
 /// tail — the hint first, the activity at narrower widths — which is exactly
 /// the loss the order was supposed to prevent.
 pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
-    let mode = snapshot.display_name()?;
+    let mode = snapshot.surface_name()?;
     // The hint is reserved in every measurement, so appending it last can
     // never overflow. If even `mode · hint` does not fit, the terminal is too
     // narrow for a shortcut and the mode alone is what survives.
-    let key_hint = if snapshot.accepts_plans {
+    let key_hint = if snapshot.accepts_plans || snapshot.contract {
         "ctrl+shift+n"
     } else {
         "ctrl+shift+m"
@@ -485,6 +552,15 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
     if let Some(lane) = &snapshot.lane {
         optional.push(format!("lane {}", lane.size));
     }
+    // The todo list outlives the mode: a foreman that recorded its checklist
+    // keeps it after `/mode normal`, and a delegating session's `x/y` is the
+    // same fact as the normal band's. It sits here too rather than only in the
+    // normal branch — the band is the one surface that stays put across the
+    // switch, so dropping it here made the counts vanish exactly while the
+    // work was running.
+    if let Some(todo) = snapshot.todo.filter(TodoLine::is_visible) {
+        optional.push(format!("todos {}/{}", todo.done, todo.total));
+    }
     // Suppress `/approvals` only when the band's own `awaiting approval`
     // already named *every* queued decision. With a plan and a worker both
     // waiting, the plan record is the one `awaiting approval` describes, so
@@ -515,6 +591,116 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
     Some(clip(&parts.join(" · "), width))
 }
 
+/// The NORMAL session band: one lightweight row above the footer.
+///
+/// Normal is the baseline — no mode badge — so this row spends its width on
+/// the facts a normal session used to hide: the plan contract's progress,
+/// declared `--check` commands, pending approvals, todo counts, the selected
+/// lane (medium/large only — every auto-sized session is "small", so showing
+/// that would be pure noise) and the running tool. The hint names the session
+/// panel's chord. Returns `None` when every segment is empty: an idle, plain
+/// normal session must not grow a row.
+pub fn normal_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
+    if !snapshot.mode().is_none() {
+        return None;
+    }
+    // An executing plan outlives plan mode: after approval the session runs in
+    // Normal under the contract, and the plan's own acceptance commands are
+    // still what the run is graded on. Point at the plan panel (`ctrl+shift+n`)
+    // then, not the session panel — the checklist the user wants to reread
+    // lives there, and the band already said `x/y steps`.
+    //
+    // `contract` matters independently of the sidecar: an armed contract whose
+    // file was deleted mid-run still executes, and the plan panel is still the
+    // surface that shows what was approved. `plan.submitted` alone sent the
+    // hint to the session panel in exactly that state.
+    let plan_surface =
+        snapshot.contract || snapshot.plan.as_ref().is_some_and(|plan| plan.submitted);
+    let hint = if plan_surface {
+        "ctrl+shift+n"
+    } else {
+        "ctrl+shift+m"
+    };
+    let mut optional: Vec<String> = Vec::new();
+    if let Some(plan) = &snapshot.plan {
+        if !plan.tasks.is_empty() {
+            let done = plan
+                .tasks
+                .iter()
+                .filter(|task| task.status == "done")
+                .count();
+            optional.push(format!("{done}/{} steps", plan.tasks.len()));
+        }
+    } else if snapshot.contract {
+        // A contract without a sidecar (declared `--check` floor) has its
+        // commands in `checks` below.
+    }
+    // Declared checks and the plan's acceptance commands are two sources of
+    // the same answer, so they share one segment — the same rule the mode band
+    // applies. The plan wins when it has any: those commands were written for
+    // this task, and the plan panel lists them in full.
+    let checks = match &snapshot.plan {
+        Some(plan) if !plan.verification.is_empty() => Some((plan.verification.len(), "plan")),
+        _ if !snapshot.checks.is_empty() => {
+            let source = match snapshot.check_source.as_deref() {
+                Some("flag") => "flag",
+                Some("planned_task") | Some("plan") => "plan",
+                _ => "declared",
+            };
+            Some((snapshot.checks.len(), source))
+        }
+        _ => None,
+    };
+    if let Some((count, source)) = checks {
+        optional.push(format!(
+            "{count} check{} ({source})",
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+    if !snapshot.pending.is_empty() {
+        optional.push(format!(
+            "{} approval{}",
+            snapshot.pending.len(),
+            if snapshot.pending.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(todo) = snapshot.todo.filter(TodoLine::is_visible) {
+        optional.push(format!("todos {}/{}", todo.done, todo.total));
+    }
+    if let Some(lane) = &snapshot.lane {
+        if lane.size != "small" {
+            optional.push(format!("lane {}", lane.size));
+        }
+    }
+    if let Some(tool) = &snapshot.running_tool {
+        optional.push(format!("running {tool}"));
+    }
+    if optional.is_empty() {
+        return None;
+    }
+    // Priority is the push order above: the plan's progress outranks a tool
+    // name, checks outrank approvals, approvals outrank todos. A segment that
+    // does not fit is dropped rather than clipping the whole row.
+    let fits = |parts: &[String]| {
+        let mut candidate = parts.to_vec();
+        candidate.push(hint.to_owned());
+        UnicodeWidthStr::width(candidate.join(" · ").as_str()) <= width
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for segment in optional {
+        let mut candidate = parts.clone();
+        candidate.push(segment);
+        if fits(&candidate) {
+            parts = candidate;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(hint.to_owned());
+    Some(clip(&parts.join(" · "), width))
+}
+
 /// Where a submitted plan stands, in one phrase, shared by the band, the mode
 /// panel and the plan plugin's panel and `status`.
 ///
@@ -527,12 +713,14 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
 pub enum PlanOutcome<'a> {
     /// A decision is still queued.
     Awaiting,
-    /// The user approved it.
+    /// The user approved it and it is still executing.
     Approved(&'a str),
     /// The user denied it.
     Denied(&'a str),
     /// Submitted before this build recorded decisions, or no decision yet.
     Undecided(&'a str),
+    /// The approved plan's verification contract was satisfied and retired.
+    Completed(&'a str),
     /// The sidecar has no decision id at all.
     NotSubmitted,
 }
@@ -545,6 +733,7 @@ impl PlanOutcome<'_> {
             Self::Approved(id) => format!("approved {id}"),
             Self::Denied(id) => format!("denied {id}"),
             Self::Undecided(id) => format!("not decided ({id})"),
+            Self::Completed(id) => format!("completed (verified) {id}"),
             Self::NotSubmitted => "not submitted for approval".to_owned(),
         }
     }
@@ -569,6 +758,7 @@ pub fn plan_outcome<'a>(
     match decision {
         Some("approved") => PlanOutcome::Approved(id),
         Some("denied") => PlanOutcome::Denied(id),
+        Some("completed") => PlanOutcome::Completed(id),
         _ => PlanOutcome::Undecided(id),
     }
 }
@@ -580,18 +770,22 @@ pub fn plan_outcome<'a>(
 /// it sits last, so a caller with a height budget can keep the head (the fixed
 /// settings rows) and drop the queue's tail.
 pub fn panel_lines(snapshot: &ForemanSnapshot, width: usize) -> Vec<String> {
-    let Some(mode) = snapshot.display_name() else {
-        return vec![
-            clip("Mode panel · mode is normal", width),
-            String::new(),
-            // No labels here: the set of modes is whatever the loaded plugins
-            // define, so naming two of them would be wrong on a host that
-            // loaded one, or another plugin's. `/mode` alone lists them.
-            clip(
-                "Switch with /mode <label>; /mode normal returns. Esc closes.",
-                width,
-            ),
-        ];
+    panel_lines_with_selection(snapshot, width, None)
+}
+
+/// [`panel_lines`] with a selectable approval queue.
+///
+/// `selected` is an index into [`ForemanSnapshot::pending`]; the record it
+/// names gets the `→` marker instead of the `◆` bullet. The interactive
+/// panel passes its marker position so `a`/`d`/`r` have a visible target;
+/// every non-interactive caller passes `None` and gets the read-only shape.
+pub fn panel_lines_with_selection(
+    snapshot: &ForemanSnapshot,
+    width: usize,
+    selected: Option<usize>,
+) -> Vec<String> {
+    let Some(mode) = snapshot.surface_name() else {
+        return normal_panel_lines_with_selection(snapshot, width, selected);
     };
     let mut lines: Vec<String> = Vec::new();
     let activity = snapshot.activity().unwrap_or("idle");
@@ -684,18 +878,50 @@ pub fn panel_lines(snapshot: &ForemanSnapshot, width: usize) -> Vec<String> {
             ),
             width,
         ));
-        for record in workers.iter().chain(plans.iter()) {
+        // Display order groups workers before plans; the marker index is into
+        // the SNAPSHOT list (what the panel's cursor counts), so map each
+        // display row back to its snapshot position.
+        let order: Vec<usize> = snapshot
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.kind == ApprovalKind::Worker)
+            .chain(
+                snapshot
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, record)| record.kind == ApprovalKind::Plan),
+            )
+            .map(|(index, _)| index)
+            .collect();
+        for index in order {
+            let Some(record) = snapshot.pending.get(index) else {
+                continue;
+            };
             let kind = record.kind.label();
+            let marker = if selected == Some(index) {
+                "→"
+            } else {
+                "◆"
+            };
             lines.push(clip(
-                &format!("  ◆ {kind} {} · {}", record.id, record.summary),
+                &format!("  {marker} {kind} {} · {}", record.id, record.summary),
                 width,
             ));
         }
-        lines.push(clip(
-            "  Decide with /approvals. A detached `pir foreman approve <id>` writes the \
-             decision for the run it resumes; this session sees it on resume.",
-            width,
-        ));
+        if selected.is_some() {
+            lines.push(clip(
+                "  ↑/↓ select · a approve · d deny · r request changes (plan)",
+                width,
+            ));
+        } else {
+            lines.push(clip(
+                "  Decide with /approvals. A detached `pir foreman approve <id>` writes the \
+                 decision for the run it resumes; this session sees it on resume.",
+                width,
+            ));
+        }
     }
     lines.push(String::new());
     // Settings last: configuration is reference, not activity.
@@ -714,9 +940,129 @@ pub fn panel_lines(snapshot: &ForemanSnapshot, width: usize) -> Vec<String> {
     ));
     lines.push(String::new());
     lines.push(clip(
-        "Esc closes · /approvals decides · /mode picks the mode",
+        if selected.is_some() {
+            "Esc closes · a/d decide · r requests changes · /mode picks the mode"
+        } else {
+            "Esc closes · /approvals decides · /mode picks the mode"
+        },
         width,
     ));
+    lines
+}
+
+/// The NORMAL session panel (`ctrl+shift+m` when no mode is active).
+///
+/// It replaces the old two-line "mode is normal" stub with the same facts the
+/// band compresses: what the session is doing, its lane and checks, a plan
+/// contract, the approval queue, the todo counts, and the way back into a
+/// mode. No mode name is shouted at the top — normal IS the baseline.
+///
+/// The public entry is [`panel_lines`] (via
+/// [`panel_lines_with_selection`]); this shape exists because the normal
+/// branch needs the marker position its padded rows carry.
+fn normal_panel_lines_with_selection(
+    snapshot: &ForemanSnapshot,
+    width: usize,
+    selected: Option<usize>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(clip("Session · normal mode · full tool surface", width));
+    lines.push(String::new());
+    if let Some(tool) = &snapshot.running_tool {
+        lines.push(clip(&format!("Now: running {tool}"), width));
+    } else {
+        lines.push(clip("Now: idle", width));
+    }
+    if let Some(lane) = &snapshot.lane {
+        lines.push(clip(
+            &format!("  lane: {} — {}", lane.size, lane.reason),
+            width,
+        ));
+    }
+    if !snapshot.checks.is_empty() {
+        lines.push(clip(
+            &format!(
+                "  checks: {} ({})",
+                snapshot.checks.len(),
+                match snapshot.check_source.as_deref() {
+                    Some("flag") => "flag",
+                    Some("planned_task") | Some("plan") => "plan",
+                    _ => "declared",
+                }
+            ),
+            width,
+        ));
+        for command in &snapshot.checks {
+            lines.push(clip(&format!("    $ {command}"), width));
+        }
+    }
+    if let Some(plan) = &snapshot.plan {
+        let (done, total) = (
+            plan.tasks
+                .iter()
+                .filter(|task| task.status == "done")
+                .count(),
+            plan.tasks.len(),
+        );
+        lines.push(clip(
+            &format!(
+                "  plan: {} · {done}/{total} steps",
+                plan_outcome(
+                    plan.approval.as_deref(),
+                    plan.awaiting,
+                    plan.decision.as_deref()
+                )
+                .phrase()
+            ),
+            width,
+        ));
+    }
+    if let Some(todo) = snapshot.todo.filter(TodoLine::is_visible) {
+        lines.push(clip(
+            &format!(
+                "  todos: {}/{} done{}",
+                todo.done,
+                todo.total,
+                if todo.in_progress > 0 {
+                    format!(" · {} in progress", todo.in_progress)
+                } else {
+                    String::new()
+                }
+            ),
+            width,
+        ));
+    }
+    lines.push(String::new());
+    if snapshot.pending.is_empty() {
+        lines.push(clip("Approvals: none pending.", width));
+    } else {
+        lines.push(clip(
+            &format!("Approvals: {} pending", snapshot.pending.len()),
+            width,
+        ));
+        for (index, record) in snapshot.pending.iter().enumerate() {
+            let marker = if selected == Some(index) {
+                "→"
+            } else {
+                "◆"
+            };
+            lines.push(clip(
+                &format!(
+                    "  {marker} {} {} · {}",
+                    record.kind.label(),
+                    record.id,
+                    record.summary
+                ),
+                width,
+            ));
+        }
+        lines.push(clip(
+            "  ↑/↓ select · a approve · d deny · r request changes (plan)",
+            width,
+        ));
+    }
+    lines.push(String::new());
+    lines.push(clip("Switch modes with /mode <label>; Esc closes.", width));
     lines
 }
 
@@ -762,14 +1108,30 @@ fn plan_section(plan: &PlanView, width: usize) -> Vec<String> {
     if !plan.path.is_empty() {
         lines.push(clip(&format!("  file: {}", plan.path), width));
     }
+    // The prose first: it is the plan a human is being asked to approve; the
+    // checklist below is its index. A cap keeps one runaway plan from pushing
+    // every other section out of the panel.
+    if !plan.body.trim().is_empty() {
+        lines.push(String::new());
+        lines.push(clip("Plan:", width));
+        for line in wrap_display(plan.body.trim(), width.saturating_sub(2), 40) {
+            lines.push(format!("  {line}"));
+        }
+    }
     if plan.tasks.is_empty() {
-        lines.push(clip("  steps: none declared", width));
+        lines.push(clip(
+            "  steps: none declared — the plan is incomplete",
+            width,
+        ));
     } else {
         for task in &plan.tasks {
-            // `○` for pending, the same glyph the todo dock uses. A `·` here
-            // read as another segment separator once the header joined its
-            // fields with ` · `.
-            let mark = if task.status == "done" { "✓" } else { "○" };
+            // `○` pending, `◐` in progress, `✓` done — the same three glyph
+            // shapes the todo dock uses, so the states read the same way.
+            let mark = match task.status.as_str() {
+                "done" => "✓",
+                "in_progress" => "◐",
+                _ => "○",
+            };
             lines.push(clip(
                 &format!("  {mark} {}. {}", task.id, task.subject),
                 width,

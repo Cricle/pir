@@ -456,11 +456,21 @@ fn todo_batch_item_schema() -> JsonValue {
 /// Widget key used by the todo overlay (upstream `ctx.ui.setWidget("todos", …)`).
 const WIDGET_KEY: &str = "todos";
 
+/// Bus channel the todo plugin publishes its counts on (`{done,total,
+/// inProgress}`). Consumed by the mode host's normal band; any plugin may
+/// subscribe. The payload is a whole snapshot, so a lost message cannot make
+/// a consumer drift.
+pub const TODOS_PROGRESS_CHANNEL: &str = "todos_progress";
+
 /// Shared UI cell: the bound [`UiService`] plus the collapse state. The tool
 /// and the shortcut both hold this, so a task mutation or `ctrl+shift+t`
 /// repaints the same overlay without re-plumbing the plugin host.
 struct TodoUi {
     service: RwLock<Option<Arc<dyn UiService>>>,
+    /// Session event bus: `todos_progress` is published on every repaint so a
+    /// consumer (the mode host's normal band) sees the counts without
+    /// reaching into this plugin.
+    events: RwLock<Option<Arc<dyn crate::plugins::services::EventService>>>,
     collapsed: Arc<AtomicBool>,
     has_ui: Arc<AtomicBool>,
 }
@@ -469,6 +479,7 @@ impl TodoUi {
     fn new(has_ui: Arc<AtomicBool>) -> Self {
         Self {
             service: RwLock::new(None),
+            events: RwLock::new(None),
             collapsed: Arc::new(AtomicBool::new(false)),
             has_ui,
         }
@@ -481,7 +492,18 @@ impl TodoUi {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = service;
     }
 
+    fn bind_events(&self, events: Option<Arc<dyn crate::plugins::services::EventService>>) {
+        *self
+            .events
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+    }
+
     fn repaint(&self, store: &Arc<TodoStore>) {
+        // Progress first, and regardless of the UI gate: a headless host has
+        // no todo widget but the mode host's band (and tests) still observe
+        // the counts.
+        self.publish_progress(store);
         if !self.has_ui.load(Ordering::Relaxed) {
             return;
         }
@@ -500,6 +522,45 @@ impl TodoUi {
                 collapsed: Arc::clone(&self.collapsed),
             }),
             WidgetPlacement::Overlay,
+        );
+    }
+
+    /// Publish `{done,total,inProgress}` for the active session on the bus.
+    fn publish_progress(&self, store: &Arc<TodoStore>) {
+        let Some(events) = self
+            .events
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let session = store.active_session();
+        let counts = store
+            .with_state(&session, |state| {
+                let visible: Vec<&pir_builtin_todo::Task> = state
+                    .tasks
+                    .iter()
+                    .filter(|task| task.status != pir_builtin_todo::TaskStatus::Deleted)
+                    .collect();
+                let done = visible
+                    .iter()
+                    .filter(|task| task.status == pir_builtin_todo::TaskStatus::Completed)
+                    .count();
+                let in_progress = visible
+                    .iter()
+                    .filter(|task| task.status == pir_builtin_todo::TaskStatus::InProgress)
+                    .count();
+                (done, visible.len(), in_progress)
+            })
+            .unwrap_or((0, 0, 0));
+        events.emit(
+            TODOS_PROGRESS_CHANNEL,
+            serde_json::json!({
+                "done": counts.0,
+                "total": counts.1,
+                "inProgress": counts.2,
+            }),
         );
     }
 
@@ -576,6 +637,7 @@ pub fn widget_lines_for_tests(store: &Arc<TodoStore>, collapsed: bool) -> Vec<St
     }
     .render(&FactoryRenderContext {
         width: 80,
+        height: None,
         theme: None,
         footer_data: None,
         request_render: None,
@@ -1201,6 +1263,7 @@ impl AgentPlugin for TodoPlugin {
             Ordering::Relaxed,
         );
         self.ui.bind(service);
+        self.ui.bind_events(ctx.events_arc());
         self.ui.repaint(&self.store);
     }
 

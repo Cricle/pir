@@ -94,21 +94,10 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 sha2 = "0.10"
 hmac = { version = "0.12", optional = true }
-md-5 = { version = "0.10", optional = true }
-sha1 = { version = "0.10", optional = true }
 getrandom = "0.3"
-pbkdf2 = { version = "0.12", optional = true }
 # node:zlib host ops (deflate/gzip/brotli/zstd) and the shim-deflate inflation in
-# `extensions::api::embedded`. The `zlib-rs` backend is pure Rust like
-# miniz_oxide but roughly 2x faster (a port of zlib's C, including the
-# longest-match deflate path); it also provides the `any_zlib` API surface
-# (`new_with_window_bits`, `set_dictionary`) the node:zlib stream implementation
-# needs, which the default miniz_oxide backend does not expose.
-flate2 = { version = "1.1", default-features = false, features = [
-    "zlib-rs",
-    "runtime_detection",
-], optional = true }
-brotli = { version = "9", optional = true }
+# `extensions::api::embedded` live in `pir-js-runtime`; the engine only names
+# `zstd` for the Codex request body under `provider-openai`/`extensions`.
 zstd = { version = "0.13", optional = true }
 cm-memory = { version = "0.3.1", default-features = false, optional = true }
 rsa = { version = "0.9", features = ["sha2"], optional = true }
@@ -118,7 +107,6 @@ unicode-normalization = { version = "0.1", optional = true }
 # The edit-preview diff engine. Only `coding_agent/tools/edit.rs` uses it, and
 # that module is compiled for `tool-edit` / `ui-support` only.
 similar = { version = "2", optional = true }
-memchr = "2"
 # Embedded QuickJS. `parallel` swaps rquickjs's `Lrc` for `Arc`, which is what
 # makes a `Runtime`/`Context` (and the session that owns them) `Send`: the
 # `python`/`context-mode` tools hold a session across an await inside the
@@ -147,12 +135,10 @@ rquickjs = { package = "quickjs-jit", version = "=0.14.2", features = [
 # the JIT attach that uses it: `pir-js-runtime`'s `js-jit` feature carries the
 # dependency, and this crate's `js-jit` forwards to it. Pinned to the vendored
 # fork by `[patch.crates-io]` in the workspace manifest, unchanged.
-swc_ecma_parser = { version = "46.0.0", optional = true }
-swc_ecma_codegen = { version = "32.0.3", optional = true }
-swc_ecma_ast = { version = "29.0.2", optional = true }
-swc_ecma_transforms_base = { version = "50.0.0", optional = true }
-swc_ecma_transforms_typescript = { version = "56.0.0", optional = true }
-swc_common = { version = "26.0.0", optional = true }
+#
+# The SWC transpile stack is no longer named here: it moved into
+# `pir-js-runtime` with `transpile`/`esm_cjs`, and `pir-js-runtime/js-engine`
+# already pulls the exact same crates. `pir-core` only re-exports the modules.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"], optional = true }
 grep-searcher = { version = "0.1", optional = true }
 grep-regex = { version = "0.1", optional = true }
@@ -171,12 +157,6 @@ rmcp = { version = "3.5", default-features = false, optional = true, features = 
     "server",
     "transport-io",
 ] }
-aes = { version = "0.8", optional = true }
-scrypt = { version = "0.11", optional = true }
-# SHA-3 (Keccak) behind node:crypto's `sha3-*` digests.
-sha3 = { version = "0.10", optional = true }
-# WHATWG URL parsing behind the `url` virtual module and `fs`'s `URL` paths.
-url = { version = "2.5", optional = true }
 rusqlite = { version = "0.31", features = ["bundled", "hooks"], optional = true }
 brush-core = { version = "0.5.0", optional = true }
 brush-builtins = { version = "0.2.0", optional = true }
@@ -320,26 +300,7 @@ grep-find = [
 extensions = [
     "pir-js-runtime/js-engine",
     "dep:rquickjs",
-    "dep:notify",
-    "dep:flate2",
-    "dep:brotli",
     "dep:zstd",
-    "dep:aes",
-    "dep:scrypt",
-    "dep:sha3",
-    "dep:url",
-    "dep:md-5",
-    "dep:sha1",
-    "dep:pbkdf2",
-    "dep:rsa",
-    "dep:hmac",
-    "dep:rusqlite",
-    "dep:swc_ecma_parser",
-    "dep:swc_ecma_codegen",
-    "dep:swc_ecma_ast",
-    "dep:swc_ecma_transforms_base",
-    "dep:swc_ecma_transforms_typescript",
-    "dep:swc_common",
     "pir-builtins/codemode",
 ]
 # The Cranelift backend now belongs to the standalone runtime crate (the JIT
@@ -403,4 +364,6 @@ negative_feature_names = "warn"
 missing_const_for_thread_local = "allow"
 
 [package.metadata.cargo-machete]
-ignored = ["md-5", "openssl-sys"]
+# `openssl-sys` is a target-only vendored edge for musl (the lib is linked by
+# `native-tls`, not named from Rust code); nothing else here is an unused dep.
+ignored = ["openssl-sys"]

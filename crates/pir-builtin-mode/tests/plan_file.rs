@@ -123,26 +123,31 @@ fn a_plan_from_before_tasks_existed_still_loads() {
 }
 
 #[test]
-fn matching_done_subjects_advances_only_those_steps() {
+fn step_status_updates_advance_only_the_named_ids() {
     let mut plan = sample();
-    let changed = plan.apply_done_subjects(["give plan a panel", "unrelated work"]);
+    let changed = plan.apply_statuses([(2, PlanTaskStatus::Done), (99, PlanTaskStatus::Done)]);
     assert!(changed);
     assert!(!plan.tasks[0].status.is_done());
     assert!(plan.tasks[1].status.is_done());
     assert!(!plan.tasks[2].status.is_done());
     assert_eq!(plan.progress(), (1, 3));
 
-    // Re-applying the same set changes nothing, so the caller can call it on
-    // every settle without rewriting the file.
-    assert!(!plan.apply_done_subjects(["give plan a panel"]));
+    // Re-applying the same status changes nothing, so the caller can skip a
+    // redundant rewrite.
+    assert!(!plan.apply_statuses([(2, PlanTaskStatus::Done)]));
 }
 
 #[test]
 fn an_unknown_status_reads_as_pending() {
     // Failing open toward "still to do": a garbled status must never report
-    // work as finished.
+    // work as finished. Clear spellings of the three real states are accepted
+    // case-insensitively so a hand-edited file behaves as written.
     assert_eq!(PlanTaskStatus::from_label("done"), PlanTaskStatus::Done);
-    assert_eq!(PlanTaskStatus::from_label("DONE"), PlanTaskStatus::Pending);
+    assert_eq!(PlanTaskStatus::from_label("DONE"), PlanTaskStatus::Done);
+    assert_eq!(
+        PlanTaskStatus::from_label("in_progress"),
+        PlanTaskStatus::InProgress
+    );
     assert_eq!(PlanTaskStatus::from_label("weird"), PlanTaskStatus::Pending);
     assert_eq!(PlanTaskStatus::from_label(""), PlanTaskStatus::Pending);
 }
@@ -174,6 +179,34 @@ fn a_file_with_an_unreadable_status_still_loads() {
 
     let plan = PlanFile::read(&path).expect("read").expect("present");
     assert_eq!(plan.tasks.len(), 3);
-    assert_eq!(plan.progress(), (0, 3), "no unknown status claims done");
+    // `DONE` is a real spelling and reads as done; the two genuinely unknown
+    // values (`weird`, a number) fail open to pending and never claim work.
+    assert_eq!(plan.progress(), (1, 3), "only a real status claims done");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_step_status_serializes_with_the_schema_spelling() {
+    // The tool schema and `label()` say `in_progress`; serde's `lowercase`
+    // rename produced `inprogress` on disk, so the panel's glyph lookup (which
+    // reads `label()`) never saw its own writes. Pin the wire spelling both
+    // ways so the file, the tool and the panel stay one vocabulary.
+    let dir = temp_dir("status-spelling");
+    let path = plan_path(&dir.join("session.jsonl"));
+    let mut plan = sample();
+    plan.apply_statuses([(1, PlanTaskStatus::InProgress)]);
+    plan.write(&path).expect("write");
+
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(
+        text.contains("\"status\":\"in_progress\""),
+        "the sidecar must carry the schema spelling: {text}"
+    );
+    assert!(
+        !text.contains("\"inprogress\""),
+        "the folded spelling must never reach disk: {text}"
+    );
+
+    let read = PlanFile::read(&path).expect("read").expect("present");
+    assert_eq!(read.tasks[0].status.label(), "in_progress");
 }

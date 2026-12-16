@@ -423,6 +423,7 @@ impl RendererInvoker for FactoryRendererInvoker<'_> {
             let theme = self.theme.and_then(|build| build());
             let context = FactoryRenderContext {
                 width,
+                height: None,
                 theme: theme.as_ref(),
                 footer_data: request.options.get("footerData"),
                 request_render: self.request_render.map(|render| render as &dyn Fn()),
@@ -1328,6 +1329,7 @@ impl OwnedFactoryRendererInvoker {
                 };
                 let context = FactoryRenderContext {
                     width,
+                    height: None,
                     theme: theme.as_ref(),
                     footer_data: footer_data.as_deref(),
                     request_render: Some(&request_render),

@@ -24,12 +24,22 @@ own architecture; the single-arch archives are roughly half the size of a
 universal binary.
 
 Building from source needs Rust 1.97 or newer (the MSRV is enforced by
-`rust-version` in `Cargo.toml`):
+`rust-version` in `Cargo.toml`) and an LLVM C toolchain: `clang` and
+`llvm-ar` (SQLite's bundled amalgamation and the QuickJS C sources are compiled
+with clang; Rust links with `rust-lld`). On Windows, use a portable
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) **msvcrt** build (matching
+the `x86_64-pc-windows-gnu` target) — gcc/MSYS2 are not required:
 
 ```bash
 cargo build            # debug build, default `full` features
 cargo build --release  # release build
 ```
+
+The `.cargo/config.toml` pins `CC_x86_64_pc_windows_gnu` / `CXX_...` / `AR_...`
+to `clang` / `clang++` / `llvm-ar`, so any LLVM toolchain on `PATH` (or
+`LLVM_ROOT`) is enough. A library-only SDK build
+(`--no-default-features --features sdk`) compiles no C at all: SQLite and zstd
+are optional features of `pir-js-runtime`, off outside the JS engine profile.
 
 The executable requires only the `cli` feature; every optional surface is a
 cargo feature and `full` is the default. See

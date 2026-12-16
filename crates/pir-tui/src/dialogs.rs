@@ -202,6 +202,11 @@ pub struct DialogOverlay {
     /// built `Vec` instead of rebuilding a `Container` plus one `Text` per
     /// option (500+ allocations for a 500-option select).
     render_memo: Mutex<DialogRenderMemo>,
+    /// Rows the host last said the dialog may paint (the dock's budget). `0`
+    /// means unknown/unbounded. A select with more options than fit is
+    /// WINDOWED around the cursor (`… N more` rows at the ends) instead of
+    /// pushing its own border and hint off a short terminal.
+    visible_rows: std::sync::atomic::AtomicUsize,
 }
 
 impl DialogOverlay {
@@ -371,6 +376,7 @@ impl DialogOverlay {
             internal: false,
             content_revision: 0,
             render_memo: Mutex::new(DialogRenderMemo::default()),
+            visible_rows: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -385,6 +391,65 @@ impl DialogOverlay {
 
     pub fn body(&self) -> &DialogBody {
         &self.body
+    }
+
+    /// Set the row budget the dock will paint for this dialog (0 = unbounded).
+    /// The select body windows its option list to fit; other bodies ignore it.
+    pub fn set_visible_rows(&self, rows: usize) {
+        self.visible_rows
+            .store(rows, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The select option indices to paint for a `visible_rows` budget, as
+    /// `(start, end)`. The window follows the cursor; when either end is cut
+    /// the missing side gets a `… N more` marker row. `visible_rows` includes
+    /// the framed chrome ([`DIALOG_CHROME_ROWS`]).
+    fn select_window(&self, options: usize) -> (usize, usize) {
+        let budget = self.visible_rows.load(std::sync::atomic::Ordering::Relaxed);
+        let inner = budget.saturating_sub(DIALOG_CHROME_ROWS);
+        if budget == 0 || options <= inner {
+            return (0, options);
+        }
+        if inner <= 2 {
+            // One option plus at most one marker row. `inner == 2` is included
+            // deliberately: the shrink loop would otherwise stop at `take == 1`
+            // with BOTH markers (cursor in the middle of a long list), painting
+            // three rows into a two-row budget. Showing the marked option alone
+            // is the honest trade — one row, no markers.
+            let marked = self.select_index.min(options - 1);
+            return (marked, marked + 1);
+        }
+        // Start from the largest window and shrink until the two possible
+        // marker rows fit too. One marker is always present (the list is cut),
+        // so `inner - 1` is the ceiling.
+        let mut take = inner - 1;
+        loop {
+            let start = self
+                .select_index
+                .saturating_sub((take - 1) / 2)
+                .min(options.saturating_sub(take));
+            let markers = usize::from(start > 0) + usize::from(start + take < options);
+            if take + markers <= inner || take == 1 {
+                return (start, start + take);
+            }
+            take -= 1;
+        }
+    }
+
+    /// Whether a window `(start, end)` needs the `… N more` marker rows, so
+    /// `build_rows` and the budget agree on the height (`select_window`
+    /// deliberately drops the markers for a single-option window).
+    fn window_markers(&self, options: usize, start: usize, end: usize) -> (bool, bool) {
+        let budget = self.visible_rows.load(std::sync::atomic::Ordering::Relaxed);
+        // The single-option window comes from `select_window`'s `inner <= 2`
+        // branch, which has no room for a marker row either. Recognise it by
+        // the budget rather than by `end - start == 1`: a one-option LIST
+        // (`options == 1`) also yields a one-option window but has no marker
+        // to drop.
+        if budget != 0 && options > 1 && budget.saturating_sub(DIALOG_CHROME_ROWS) <= 2 {
+            return (false, false);
+        }
+        (start > 0, end < options)
     }
 
     /// Whether the dialog's timeout deadline has passed (auto-close sweep).
@@ -748,6 +813,11 @@ pub(super) fn selector_option(label: &str, selected: bool) -> String {
     }
 }
 
+/// A muted `… N more` row for a windowed select list.
+pub(super) fn selector_hint_row(label: &str) -> String {
+    with_theme(|theme| format!("  {}", theme.fg(ThemeColor::Muted, label)))
+}
+
 /// Upstream `sliceByColumn` (pi-tui `utils.ts`): take up to `max_width`
 /// cells starting at column `start_col`, splitting whole chars (a wide char
 /// straddling the start column is dropped).
@@ -851,6 +921,19 @@ pub(crate) fn render_input_line(editor: &Editor, width: usize) -> String {
 /// `extension-editor.ts:66-104`). Title and hint render with a 1-cell pad
 /// (`new Text(..., 1, 0)` upstream); `line_pad` is the body rows' own pad
 /// (selector options 1, the input `> ` line 0, the nested editor 0).
+///
+/// The fixed chrome around the body: border / blank / title / blank / body /
+/// blank / hint / blank / border — eight rows when the title and hint each fit
+/// one line (four spacers + two borders + two text rows). [`DialogOverlay`]
+/// uses this to size a windowed select list against the dock's row budget.
+///
+/// A title or hint that WRAPS adds rows this constant cannot predict, so the
+/// budget it produces is a lower bound on the chrome; the window is then up to
+/// that many rows too tall. That is the safe direction only because the dock
+/// clamps from the top of the frame, and the components that page (the plan
+/// panel) render their own hint differently. Widening the budget by the real
+/// wrap would need the framed text, which does not exist until render time.
+const DIALOG_CHROME_ROWS: usize = 8;
 fn framed_lines(
     title: &str,
     inner: Vec<String>,
@@ -879,10 +962,27 @@ fn framed_lines(
 /// body mutation) because every mutator bumps [`DialogOverlay::content_revision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogRenderState {
-    Select { selected: usize, revision: u64 },
-    Confirm { yes: bool, revision: u64 },
-    Input { revision: u64 },
-    Editor { revision: u64 },
+    /// `window` is the option slice this frame paints: a resize or a cursor
+    /// move that changes it must invalidate the memo, or the cached rows keep
+    /// painting a window that no longer matches the budget.
+    Select {
+        selected: usize,
+        revision: u64,
+        /// `(start, end, head marker, tail marker)`: the slice this frame
+        /// paints plus which `… N more` rows it carries. A resize that changes
+        /// only the markers (the slice fits the same way) must still rebuild.
+        window: (usize, usize, bool, bool),
+    },
+    Confirm {
+        yes: bool,
+        revision: u64,
+    },
+    Input {
+        revision: u64,
+    },
+    Editor {
+        revision: u64,
+    },
 }
 
 /// The complete render input set of one dialog frame: everything the framed
@@ -921,10 +1021,18 @@ impl DialogOverlay {
     /// theme and interaction state.
     fn render_key(&self, width: usize, countdown: Option<u64>) -> DialogRenderKey {
         let state = match &self.body {
-            DialogBody::Select { .. } => DialogRenderState::Select {
-                selected: self.select_index,
-                revision: self.content_revision,
-            },
+            DialogBody::Select { options, .. } => {
+                let (start, end) = self.select_window(options.len());
+                let (head_cut, tail_cut) = self.window_markers(options.len(), start, end);
+                DialogRenderState::Select {
+                    selected: self.select_index,
+                    revision: self.content_revision,
+                    // The window AND its markers: the same slice can paint one
+                    // or two `… N more` rows depending on the budget, so the
+                    // slice alone is not a complete key.
+                    window: (start, end, head_cut, tail_cut),
+                }
+            }
             DialogBody::Confirm { .. } => DialogRenderState::Confirm {
                 yes: self.confirm_yes,
                 revision: self.content_revision,
@@ -950,15 +1058,32 @@ impl DialogOverlay {
     fn build_rows(&self, width: usize, countdown: Option<u64>) -> Vec<String> {
         match &self.body {
             DialogBody::Select { title, options, .. } => {
-                // Full list, no window: upstream renders every option in
-                // order (`extension-selector.ts:85-94`).
-                let inner: Vec<String> = options
-                    .iter()
-                    .enumerate()
-                    .map(|(index, option)| {
-                        selector_option(&option.label, index == self.select_index)
-                    })
-                    .collect();
+                // Full list when the host gave no budget; otherwise a
+                // cursor-following window with `… N more` markers. A 15-option
+                // extension prompt on a 24-row terminal used to push its own
+                // border and hint off screen (the dock clamps from the top).
+                let (start, end) = self.select_window(options.len());
+                let (head_cut, tail_cut) = self.window_markers(options.len(), start, end);
+                let mut inner: Vec<String> = Vec::with_capacity(end - start + 2);
+                if head_cut {
+                    inner.push(selector_hint_row(&format!("… {start} more above")));
+                }
+                inner.extend(
+                    options
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .map(|(index, option)| {
+                            selector_option(&option.label, index == self.select_index)
+                        }),
+                );
+                if tail_cut {
+                    inner.push(selector_hint_row(&format!(
+                        "… {} more below",
+                        options.len() - end
+                    )));
+                }
                 // Bold accent title with the live countdown (upstream
                 // `theme.fg("accent", theme.bold(`${baseTitle} (${s}s)`))`,
                 // extension-selector.ts:48/58).

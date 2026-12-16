@@ -269,14 +269,20 @@ A submitted plan is written next to the transcript as
 - `version` is checked on read: a newer file is refused rather than guessed at.
 - `tasks` is what `submit_plan` requires (`subject` per step, ordered). It is
   also carried into the execution contract, so an approved plan's checklist
-  survives into normal execution and a resume.
+  survives into normal execution and a resume. An executing run updates it with
+  `plan_step` (`{steps: [{id, status}]}`, status `pending|in_progress|done`);
+  the write is atomic, mirrored into the journal as `plan_progress`, and
+  `x/y steps` in the band follows it.
 - `approval` is the id the decision queue knows the plan by.
 - A plan from before `tasks` existed still loads: the field is
   `#[serde(default)]` and an absent list is an empty plan, not a corrupt one.
 
 The whole file is read on every panel frame, so `/plan panel` and the band show
-the plan the session actually holds. `/plan status` prints it, `/plan clear`
-withdraws an undecided plan; a decided one lives on in its execution contract.
+the plan the session actually holds. A read error (corrupt JSON, a newer
+version) is reported in the panel instead of masquerading as "no plan".
+`/plan status` prints it, `/plan approve [id]` and `/plan deny [id] [feedback]`
+decide it, and `/plan clear` withdraws it (withdrawing a still-pending approval
+first); a decided one lives on in its execution contract.
 
 The surface:
 
@@ -292,9 +298,13 @@ The surface:
   view: `Plan · 1/2 steps · awaiting approval`, then `· approved <id>` or
   `· denied <id>` once the user decides — the sidecar only records the id at
   submission, so both surfaces read the verdict from the journal. The sidecar
-  path sits on its own row, with the checklist as `✓`/`○` rows and the
-  acceptance commands below. `Esc` closes it; it re-reads the file every frame,
-  so a decision appears without reopening it.
+  path sits on its own row, the plan prose is wrapped before the checklist,
+  the checklist is `✓`/`◐`/`○` rows, and the acceptance commands follow.
+  `↑/↓` and `PgUp/PgDn` scroll (`g`/`G` jump); the last row keeps the key hint.
+  While a decision is queued, `a` approves, `d` denies, and `r` pre-fills
+  `/plan deny <id> ` in the editor so the revision request can carry feedback.
+  `Esc` closes it; it re-reads the file every frame, so a decision appears
+  without reopening it.
 
 ## Verification floor (`--check`)
 
@@ -335,6 +345,23 @@ landed before it finally passed.
 replace the stored list; without it, the session keeps its checks. There is no
 `settings.json` key. It does not gate `foreman` or `plan`: foreman has its own
 independent reviewer, and plan installs the approved plan's contract.
+
+The check is editable mid-session with `/check`:
+
+- `/check` prints the current commands and their source (`flag` or a planned
+  task's `plan`).
+- `/check set <command>` replaces the list, persists it to
+  `<session>.checks.json`, and refuses a command that can never fail (`true`,
+  `:`, `exit 0`) — such a "check" would report VERIFIED without proving
+  anything.
+- `/check clear` removes the memory copy AND the sidecar (so a restart does not
+  re-arm the check the user just dropped) and retires the contract a `--check`
+  line armed. An approved plan's contract is not affected; that needs
+  `/plan clear --force`.
+
+The commands are refused while a run is in flight: the floor arms at the prompt
+boundary, so changing it mid-run would change what the running task is graded
+on.
 
 The floor is owned by the `mode` builtin, so the flag needs it on the plan: a
 run whose extensions exclude `builtin:mode` (`--no-extensions`,
