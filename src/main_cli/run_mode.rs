@@ -1496,6 +1496,14 @@ pub(super) async fn run() -> Result<()> {
         },
         Some(Command::Grep { args }) => pir::native_cli::run_grep(&args),
         Some(Command::Sed { args }) => pir::native_cli::run_sed(&args),
+        // The image adapters live in the kernel and are reachable with `sdk`
+        // alone (no agent directory, no provider-* adapter), so the command is
+        // gated on that feature rather than on `cli` — a trimmed build still
+        // reports the real reason instead of a clap parse error.
+        #[cfg(feature = "sdk")]
+        Some(Command::Image(subcommand)) => crate::image_mode::run_image_command(&subcommand).await,
+        #[cfg(not(feature = "sdk"))]
+        Some(Command::Image { .. }) => Err(missing_feature("pir image", "sdk")),
         Some(Command::Session) => {
             let path = std::path::Path::new(&config.session_dir);
             let exists = path.is_dir();

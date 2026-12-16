@@ -1685,3 +1685,120 @@ fn openai_async_detection_never_fires_on_a_success() {
         "rate limited"
     ));
 }
+
+// ---------------------------------------------------------------------------
+// 8. SDK plural/multi-image surface, provider identity, abort fidelity
+// ---------------------------------------------------------------------------
+
+/// The `n > 1` entry point must return EVERY image the provider sent.
+///
+/// The singular path used to `find_map` the first block and drop the rest after
+/// the provider had already billed for them. The local server here answers one
+/// response with two image blocks, which is the shape an `n=2` request takes.
+#[tokio::test]
+async fn generate_many_returns_every_image_block() {
+    let (base_url, _requests) = spawn_json_server(
+        r#"{"id":"resp-2","choices":[{"message":{"content":"","images":[{"image_url":{"url":"data:image/png;base64,aGk="}},{"image_url":{"url":"data:image/png;base64,dHdv"}}]}}]}"#,
+    )
+    .await;
+    let endpoint =
+        pir::sdk::ImageEndpoint::new(base_url, ImageApi::OpenRouterChatImages, "image-model")
+            .with_api_key("test-key");
+    let images = pir::sdk::generate_many(&endpoint, "two circles", 2)
+        .await
+        .expect("two images");
+    assert_eq!(images.len(), 2, "both billed images must come back");
+    assert_eq!(images[0].bytes, b"hi");
+    assert_eq!(images[1].bytes, b"two");
+    // Each carries the provider/model that served the request.
+    for image in &images {
+        assert_eq!(image.provider, "openrouter");
+        assert_eq!(image.model, "image-model");
+    }
+}
+
+/// The singular entry point must REFUSE a multi-image result rather than
+/// silently keep the first one.
+#[tokio::test]
+async fn generate_image_rejects_a_multi_image_result() {
+    let (base_url, _requests) = spawn_json_server(
+        r#"{"id":"resp-2","choices":[{"message":{"content":"","images":[{"image_url":{"url":"data:image/png;base64,aGk="}},{"image_url":{"url":"data:image/png;base64,dHdv"}}]}}]}"#,
+    )
+    .await;
+    let endpoint =
+        pir::sdk::ImageEndpoint::new(base_url, ImageApi::OpenRouterChatImages, "image-model")
+            .with_api_key("test-key");
+    let error = pir::sdk::generate_image(&endpoint, "two circles")
+        .await
+        .expect_err("two images is a caller mistake");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("generate_many"),
+        "the error must name the entry point that returns all of them: {message}"
+    );
+}
+
+/// An OpenRouter endpoint without an explicit key must resolve the OpenRouter
+/// credential, not OpenAI's.
+///
+/// `ImageEndpoint::new` mapped every OpenAI-shaped API onto the `openai`
+/// provider, so an OpenRouter endpoint read `OPENAI_API_KEY` and silently
+/// ignored `OPENROUTER_API_KEY`.
+#[test]
+fn image_endpoint_provider_follows_the_wire_api() {
+    for (api, provider) in [
+        (ImageApi::OpenAiImages, "openai"),
+        (ImageApi::GoogleImagen, "google"),
+        (ImageApi::OpenRouterChatImages, "openrouter"),
+        (ImageApi::OpenRouterImages, "openrouter"),
+    ] {
+        let endpoint = pir::sdk::ImageEndpoint::new("https://x.test/v1", api, "m");
+        assert_eq!(
+            endpoint.provider,
+            provider,
+            "{} must resolve the {provider} credential",
+            api.wire_name()
+        );
+        assert_eq!(endpoint.to_image_model().expect("model").provider, provider);
+    }
+}
+
+/// The shipped presets carry the documented provider/model/base URL.
+#[test]
+fn image_endpoint_presets_are_the_documented_defaults() {
+    let openai = pir::sdk::ImageEndpoint::openai();
+    assert_eq!(openai.base_url, pir::sdk::OPENAI_IMAGE_BASE_URL);
+    assert_eq!(openai.model_id, pir::sdk::OPENAI_IMAGE_MODEL);
+    assert_eq!(openai.api, ImageApi::OpenAiImages);
+    assert_eq!(openai.provider, "openai");
+
+    let google = pir::sdk::ImageEndpoint::google();
+    assert_eq!(google.base_url, pir::sdk::GOOGLE_IMAGE_BASE_URL);
+    assert_eq!(google.model_id, pir::sdk::GOOGLE_IMAGE_MODEL);
+    assert_eq!(google.api, ImageApi::GoogleImagen);
+    assert_eq!(google.provider, "google");
+}
+
+/// The output extension follows the returned MIME type.
+///
+/// The example used to hard-code `.png`, which wrote a JPEG payload into a file
+/// named `.png`.
+#[test]
+fn generated_image_extension_follows_the_mime_type() {
+    for (mime, extension) in [
+        ("image/png", "png"),
+        ("image/jpeg", "jpg"),
+        ("image/jpeg; charset=binary", "jpg"),
+        ("IMAGE/WEBP", "webp"),
+        ("image/gif", "gif"),
+        // Unknown and non-image types still yield a usable name.
+        ("application/octet-stream", "png"),
+        ("", "png"),
+    ] {
+        assert_eq!(
+            pir::sdk::extension_for_generated_image(mime),
+            extension,
+            "mime {mime:?}"
+        );
+    }
+}

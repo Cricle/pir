@@ -24,8 +24,13 @@
 //! For Imagen, set `IMAGE_API=google-imagen`, a Google base URL and an Imagen
 //! model id; the key then comes from `GEMINI_API_KEY` / `GOOGLE_API_KEY` unless
 //! `IMAGE_API_KEY` is set.
+//!
+//! The shortest form of the same thing is `pir::sdk::generate(prompt)` (see the
+//! `image_quickstart` example): one call, the shipped default, no endpoint to
+//! assemble. This example stays at the endpoint level because it shows the
+//! knobs (size, background, provider override) the one-liner hides.
 
-use pir::sdk::{generate_image, ImageApi, ImageEndpoint};
+use pir::sdk::{extension_for_generated_image, generate_image, ImageApi, ImageEndpoint};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -38,12 +43,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("unknown IMAGE_API `{other}`").into()),
     };
     let base_url = std::env::var("IMAGE_BASE_URL").unwrap_or_else(|_| match api {
-        ImageApi::GoogleImagen => "https://generativelanguage.googleapis.com/v1beta".to_owned(),
-        _ => "https://api.openai.com/v1".to_owned(),
+        ImageApi::GoogleImagen => pir::sdk::GOOGLE_IMAGE_BASE_URL.to_owned(),
+        _ => pir::sdk::OPENAI_IMAGE_BASE_URL.to_owned(),
     });
     let model_id = std::env::var("IMAGE_MODEL").unwrap_or_else(|_| match api {
-        ImageApi::GoogleImagen => "imagen-4.0-generate-001".to_owned(),
-        _ => "gpt-image-1".to_owned(),
+        ImageApi::GoogleImagen => pir::sdk::GOOGLE_IMAGE_MODEL.to_owned(),
+        _ => pir::sdk::OPENAI_IMAGE_MODEL.to_owned(),
     });
 
     let mut endpoint = ImageEndpoint::new(base_url, api, model_id)
@@ -66,7 +71,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         endpoint.base_url, endpoint.model_id
     );
     let image = generate_image(&endpoint, prompt).await?;
-    let path = std::env::var("IMAGE_OUT").unwrap_or_else(|_| "image-endpoint.png".to_owned());
+    // The extension follows the returned MIME type: hard-coding `.png` here
+    // would write a JPEG payload into a file named `.png`.
+    let path = std::env::var("IMAGE_OUT").unwrap_or_else(|_| {
+        format!(
+            "image-endpoint.{}",
+            extension_for_generated_image(&image.mime_type)
+        )
+    });
     std::fs::write(&path, &image.bytes)?;
     println!(
         "wrote {path} ({} bytes, {}, {}/{})",

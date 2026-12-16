@@ -239,6 +239,28 @@ MCP 服务器管理：`add`、`remove`、`check`、`login`、`logout`（[mcp.md]
 | `--offline` | 禁用启动时的网络操作（等同于 `PI_OFFLINE=1`） |
 | `--verbose` | 详细日志 |
 
+## `pir image`
+
+根据提示词生成图片，或查看目录中的图片模型。凭据走常规链路（`auth.json`，然后是提供方的环境变量）；除此之外不读取代理目录。
+
+```text
+pir image models
+pir image generate --prompt "a koi pond" --out koi.png
+pir image generate --prompt "a koi pond" --model google/imagen-4.0-generate-001
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--prompt <TEXT>` | 要画什么（`generate` 必填） |
+| `-o`, `--out <PATH>` | 输出文件。省略时为 `image-<unix-millis>.<ext>`，扩展名跟随返回的 MIME 类型。`--n > 1` 时按主干命名（`out-1.png`、`out-2.png`） |
+| `--model <provider/id>` | 目录中的图片模型，优先于 `PIR_IMAGE_MODEL` |
+| `--size <WxH>` | 像素尺寸；只接受宽高比的提供方会做换算 |
+| `--n <COUNT>` | 生成几张，每张写一个文件 |
+| `--quality` / `--background` / `--negative` / `--seed` | 提供方参数，在其 API 支持时转发 |
+| `--dry-run` | 打印解析后的提供方、模型、base URL 与参数后退出，**不发请求**（离线检查配置） |
+
+进度写入 stderr；写入路径、字节数与 MIME 类型写到 stdout，每张图一行。`pir image models` 会列出目录中每个图片模型并标注 `key: yes` / `key: no`，这是判断一次运行会不会失败最快的方式。
+
 ## 参见
 
 - [`settings.md`](settings.md) —— 这些参数背后的 settings.json 面

@@ -91,4 +91,10 @@ run extension "sdk,sdk-testkit,extensions"
 # compile-check the example's declared (adapter-free) shape.
 check real_endpoint "sdk,sdk-testkit,session,skills"
 
+# Image generation: both examples are network-only at runtime, and the
+# `cargo check --examples` above already compiles their declared shape
+# (`required-features = ["sdk"]`), so they are deliberately not re-checked here:
+# the `sdk-testkit` shape this script builds pulls in the C dependencies
+# (`zstd-sys`, `libsqlite3-sys`) those two examples do not need.
+
 printf '\nAll offline examples passed; network examples compile.\n'

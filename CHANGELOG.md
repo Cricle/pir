@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+### Images: one-line generation, chips instead of paths
+
+The image surface was the least ergonomic part of the product: generating one
+required assembling a base-url/protocol/model/key tuple by hand, there was no
+command for it, and pasting a screenshot put a UUID temp path into the composer
+and the transcript while the user's own image never rendered at all.
+
+- **`pir image`** — `models` lists every catalog image model with `key: yes` /
+  `key: no` (the fastest way to see why a run would fail); `generate` writes the
+  file and prints its path. `--dry-run` prints the resolved endpoint without
+  sending a request. The output extension follows the returned MIME type, so a
+  JPEG is no longer written to a `.png` name, and `--n > 1` writes
+  `stem-1.ext`, `stem-2.ext` instead of overwriting one file.
+- **`sdk::generate(prompt)`** — one line for the common case. Model selection
+  is `PIR_IMAGE_MODEL=provider/id`, else the first shipped default whose
+  credential resolves (`openai`, then `google`), else an authentication error
+  naming the variables to set. `ImageEndpoint::openai()` / `::google()` are the
+  presets behind that path. Nothing is written to disk: the SDK returns bytes
+  and the caller decides.
+- **`sdk::generate_many(endpoint, prompt, n)`** returns every billed image.
+  `generate_image` used to keep the first block of an `n > 1` response and drop
+  the rest; it now refuses that result and names `generate_many` instead.
+- **Fixed: an OpenRouter endpoint resolved the wrong credential.**
+  `ImageEndpoint::new` mapped both OpenRouter protocols onto the `openai`
+  provider, so an endpoint without an explicit key read `OPENAI_API_KEY` and
+  ignored `OPENROUTER_API_KEY`.
+- **Fixed: an abort was reported as a non-retryable failure.** The dispatcher
+  reports aborts in-band (`stop_reason: Aborted`); the SDK entry points now
+  surface `AiError::Aborted` instead of flattening it into `NonRetryable`.
+- **`pir::sdk::AssistantImages` is exported.** `generate_images` was re-exported
+  without its return type, so an embedder could call it but not name the result.
+- **Pasted images are `[image #1]` chips.** The clipboard path used to insert
+  `@"<temp>/pi-clipboard-<uuid>.png"` into the composer — an unreadable temp
+  path the user had to carry around. The chip is a paste-registry marker: it is
+  atomic for cursor movement and backspace, undo restores it, and it expands to
+  the same `@"…"` reference on submit, so the worker's expansion path is
+  unchanged. A copied image *file* takes the same route instead of inserting a
+  bare path the model read as literal text.
+- **Your own images render, and paths stop leaking into the transcript.** A
+  submitted image shows its preview rows under the user bubble; a `/resume`
+  replay rebuilds them from the session's image blocks (`ChatEntry::User` used
+  to drop image blocks entirely). Both the filter-namespace
+  `@"<temp>/pi-clipboard-….png"` reference and the model-facing
+  `<file name="…"></file>` marker fold to `[image <stem>]` **for display only** —
+  the text sent to the model and the session file are untouched. The same
+  folding makes the `entry_appended` dedupe compare two equal strings: the
+  optimistic bubble and the expanded echo used to differ, so an attached image
+  could render twice.
+- **`/image` with no argument** previews the newest image the composer holds,
+  which is the "check it before sending" step after a paste.
+
 ### Normal mode overhaul
 
 Normal is the default entry point and was the least usable surface: nothing

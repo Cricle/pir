@@ -55,6 +55,15 @@ pub fn resolve_image_path(path: &Path, cwd: &Path) -> PathBuf {
 /// spiking RSS on the UI thread.
 pub(super) const IMAGE_PREVIEW_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Read an image file for an inline attachment, with the preview size cap.
+///
+/// Unlike [`read_image_file_capped`] this is public: the submit path reads a
+/// just-pasted temp file to render the user's own image in the transcript, and
+/// it must apply the same bound the preview does rather than trusting the path.
+pub fn read_image_file_for_attachment(path: &Path) -> Result<Vec<u8>, String> {
+    read_image_file_capped(path)
+}
+
 /// Read an image file with the preview size cap, checking metadata first and
 /// re-checking the actual read so a file growing between stat and read cannot
 /// bypass the bound.

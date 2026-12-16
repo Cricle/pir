@@ -22,7 +22,9 @@ pir 的交互式 TUI 是上游 pi-tui 组件的 crossterm 移植（不依赖 `ra
   渲染本地 PNG/JPEG/GIF/WebP（最多 20
   行，`terminal.imageWidthCells`，默认 60 列）。`terminal.showImages: false`（或没有
   `image-protocol` feature 的精简构建）渲染上游文本回退 `[Image: <path> [<mime>] <WxH>]`，并附加读取或
-  解码错误。相对路径以活动 session 的 cwd 为基准解析。
+  解码错误。相对路径以活动 session 的 cwd 为基准解析。`/image` **不带参数**时预览编辑器里最新附带的图片（粘贴后 `/image` 就是"发送前先看一眼"这一步）；没有芯片时打印用法行。
+- **附带的图片是芯片，不是路径**：粘贴位图（或复制的图片**文件**）以原子 `[image #1]` 芯片进入编辑器。临时路径留在编辑器的 paste 注册表里，只在提交时才展开回 `@"…"` 提示词引用，因此 worker 侧的 `expand_prompt_file_args` 路径完全不变。芯片的行为与 `[paste #N]` 标记一致：方向键整块跨过，退格整块删除并回收其 id，撤销可恢复。
+- **你自己发的图片会显示**：提交的图片在用户气泡下方以预览行呈现，`/resume` 重放会从 session 的图片块重建同样的预览。附件路径绝不会出现在转录行里：`@"<tmp>/pi-clipboard-<uuid>.png"` 与面向模型的 `<file name="…"></file>` 标记在显示时都折叠为 `[image <stem>]`——发给模型的文本与 session 文件一字不改。
 
 ## 鼠标与选择
 

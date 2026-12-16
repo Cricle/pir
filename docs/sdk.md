@@ -617,6 +617,34 @@ session-level events in the builder table; `tool_call` /`tool_result` dispatch t
 | `SteeringMode` / `FollowUpMode` | Queue delivery-order modes. |
 | `SessionStats` / `ContextUsage` | Whole-session aggregates and current context-window usage. |
 
+## Image generation
+
+Image generation is part of the `sdk` feature and needs no agent directory,
+`models.json` or `auth.json` unless the credential chain reaches them. The
+result is **bytes**: the SDK never chooses a destination for you.
+
+```rust
+// One line, the shipped OpenAI default; the key comes from the credential chain.
+let image = pir::sdk::generate("a koi pond at ukiyo-e sunset").await?;
+std::fs::write("koi.png", image.bytes())?;
+```
+
+| Item | Effect |
+|---|---|
+| `generate(prompt) -> AiResult<GeneratedImage>` | The one-line path. Model selection: `PIR_IMAGE_MODEL` (`provider/id` in the catalog), else the first shipped default whose credential resolves (`openai`, then `google`), else an authentication error naming the variables to set. |
+| `generate_image(&endpoint, prompt)` / `generate_image_with(&endpoint, context)` | One image through an explicit `ImageEndpoint`; `generate_image_with` adds the image-to-image/inpaint input context. Both **refuse** a multi-image result instead of returning only the first. |
+| `generate_many(&endpoint, prompt, n)` -> `AiResult<Vec<GeneratedImage>>` | Every image the provider returned. `n` overrides the endpoint's own count. |
+| `ImageEndpoint` | The zero-configuration endpoint: `base_url`, `api` (`ImageApi`), `model_id`, optional `api_key` / `provider` / size / `n` / quality / background / output format / negative prompt / seed / headers / timeout. `ImageEndpoint::openai()` and `::google()` are the shipped presets. The `provider` defaults follow the **wire** API, so an OpenRouter endpoint resolves `OPENROUTER_API_KEY`, not OpenAI's. |
+| `GeneratedImage` | `bytes`, `mime_type`, `provider`, `model`; `bytes()` is the borrowed accessor. |
+| `extension_for_generated_image(mime)` | The file extension a MIME type implies (`image/jpeg` → `jpg`), so a caller writing a file does not hard-code `.png`. |
+| `default_endpoint()` | The endpoint `generate` would pick, without sending a request — for a front end that wants to show or pre-validate the choice. |
+| `generate_images` / `generate_images_with` / `AssistantImages` | The low-level dispatcher and its in-band result (`stop_reason`, `error_message`, `usage`). Failures arrive as data, not as `Err`; an `Aborted` run is surfaced by the SDK entry points as `AiError::Aborted`, never as a retryable failure. |
+
+`PIR_IMAGE_MODEL=<provider>/<id>` selects a catalog model (see
+[`cli.md`](cli.md#pir-image) for the same resolution on the command line).
+Catalog models and their APIs are listed in
+[`providers.md`](providers.md#image-generation-apis).
+
 ## Session-level and runtime surface
 
 `AgentBuilder` is the ergonomic single-agent path. The same SDK also exposes the raw upstream session objects and

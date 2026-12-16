@@ -36,6 +36,18 @@ use pir_ai_types::{
     InputModality, ModelCost, ModelCostRates, OutputModality, ProviderId,
 };
 
+/// Base URL of OpenAI's Images API (`gpt-image-*`).
+pub const OPENAI_IMAGE_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Base URL of Google's Generative Language API (`imagen-*`).
+pub const GOOGLE_IMAGE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+/// The model [`ImageEndpoint::openai`] selects.
+pub const OPENAI_IMAGE_MODEL: &str = "gpt-image-1";
+
+/// The model [`ImageEndpoint::google`] selects.
+pub const GOOGLE_IMAGE_MODEL: &str = "imagen-4.0-generate-001";
+
 /// A caller-supplied image endpoint: the zero-configuration path.
 ///
 /// Every field is public so an embedder can construct one from its own settings
@@ -96,12 +108,42 @@ impl std::fmt::Debug for ImageEndpoint {
 }
 
 impl ImageEndpoint {
+    /// The OpenAI default endpoint: `https://api.openai.com/v1` + `gpt-image-1`.
+    ///
+    /// The zero-argument constructor for the common case. It still leaves the
+    /// key unset, so the normal credential chain resolves it (`auth.json` entry
+    /// for `openai`, then `OPENAI_API_KEY`).
+    pub fn openai() -> Self {
+        Self::new(
+            OPENAI_IMAGE_BASE_URL,
+            ImageApi::OpenAiImages,
+            OPENAI_IMAGE_MODEL,
+        )
+    }
+
+    /// The Google default endpoint: the Generative Language API +
+    /// `imagen-4.0-generate-001`.
+    ///
+    /// Key resolution is the same chain as [`Self::openai`], ending at
+    /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`.
+    pub fn google() -> Self {
+        Self::new(
+            GOOGLE_IMAGE_BASE_URL,
+            ImageApi::GoogleImagen,
+            GOOGLE_IMAGE_MODEL,
+        )
+    }
+
     /// An endpoint with no key, no size and no optional knobs.
     pub fn new(base_url: impl Into<String>, api: ImageApi, model_id: impl Into<String>) -> Self {
+        // The provider id picks the credential chain (`auth.json` entry and
+        // env var name), so it must follow the WIRE protocol, not the shape of
+        // the request. Mapping the two OpenRouter protocols onto `openai` made
+        // an OpenRouter endpoint read `OPENAI_API_KEY` and silently ignore an
+        // `OPENROUTER_API_KEY` the user had set.
         let provider = match api {
-            ImageApi::OpenAiImages
-            | ImageApi::OpenRouterChatImages
-            | ImageApi::OpenRouterImages => "openai".to_owned(),
+            ImageApi::OpenAiImages => "openai".to_owned(),
+            ImageApi::OpenRouterChatImages | ImageApi::OpenRouterImages => "openrouter".to_owned(),
             ImageApi::GoogleImagen => "google".to_owned(),
         };
         Self {
@@ -319,14 +361,161 @@ pub async fn generate_image_with(
     endpoint: &ImageEndpoint,
     context: &ImagesContext,
 ) -> AiResult<GeneratedImage> {
+    let mut images = generate_images_collect(endpoint, context).await?;
+    match images.len() {
+        // The endpoint asked for `n > 1`: returning the first and dropping the
+        // rest would discard images the provider already billed. The singular
+        // entry point is for exactly one image, so a multi-image request is a
+        // caller mistake worth naming rather than a silent truncation.
+        0 => Err(AiError::NonRetryable(
+            "provider returned no image".to_owned(),
+        )),
+        1 => Ok(images.remove(0)),
+        count => Err(AiError::NonRetryable(format!(
+            "endpoint requested {count} images; use `generate_many` (or leave `n` unset) \
+             to receive all of them"
+        ))),
+    }
+}
+
+/// [`generate_image`] for `n > 1`: every image the provider returned.
+///
+/// The endpoint's own `n` is overridden, so the argument always wins. An empty
+/// vector is not returned: a request that produced no image is an error, the
+/// same as the singular entry point.
+pub async fn generate_many(
+    endpoint: &ImageEndpoint,
+    prompt: impl Into<String>,
+    n: u32,
+) -> AiResult<Vec<GeneratedImage>> {
+    let mut endpoint = endpoint.clone();
+    endpoint.n = Some(n.max(1));
+    let images = generate_images_collect(&endpoint, &ImagesContext::from_prompt(prompt)).await?;
+    if images.is_empty() {
+        return Err(AiError::NonRetryable(
+            "provider returned no image".to_owned(),
+        ));
+    }
+    Ok(images)
+}
+
+/// Generate one image through [`ImageEndpoint::openai`], with no configuration.
+///
+/// The one-line entry point: the provider, base URL and model are the OpenAI
+/// defaults, and the key comes from the normal credential chain (`auth.json`,
+/// then `OPENAI_API_KEY`). Nothing is written to disk — the caller decides
+/// whether `GeneratedImage::bytes` becomes a file, an upload or a memory-only
+/// buffer.
+///
+/// A missing key is reported with the variable to set, not a bare "no API key".
+///
+/// # Errors
+///
+/// Returns [`AiError::Authentication`] when no credential can be resolved, and
+/// the provider's own error (as [`AiError::NonRetryable`] or
+/// [`AiError::Retryable`]) when the request is rejected. [`AiError::Aborted`]
+/// survives as itself so an abort is distinguishable from a failure.
+pub async fn generate(prompt: impl Into<String>) -> AiResult<GeneratedImage> {
+    let endpoint = resolve_default_endpoint().await?;
+    generate_image(&endpoint, prompt).await
+}
+
+/// The default endpoint [`generate`] would use.
+///
+/// Same resolution order as [`generate`], including `PIR_IMAGE_MODEL`. Exposed
+/// so a front end can show or pre-validate the choice without sending a request
+/// (the `pir image` command's `--dry-run`) instead of re-implementing the
+/// provider order: adding a default provider stays one edit here.
+pub async fn default_endpoint() -> AiResult<ImageEndpoint> {
+    resolve_default_endpoint().await
+}
+
+/// Pick the endpoint [`generate`] uses.
+///
+/// Order, with no silent guessing past the first match:
+///
+/// 1. `PIR_IMAGE_MODEL=provider/id` names a catalog entry explicitly. This is
+///    the only way to reach a non-default provider (OpenRouter, a gateway).
+/// 2. Otherwise the first of `openai`, `google` whose credential resolves —
+///    through the full chain, so a stored `auth.json` credential counts.
+/// 3. Otherwise an authentication error naming the variables to set.
+async fn resolve_default_endpoint() -> AiResult<ImageEndpoint> {
+    if let Some(spec) = std::env::var("PIR_IMAGE_MODEL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        let (provider, model) = spec.split_once('/').ok_or_else(|| {
+            AiError::NonRetryable(format!(
+                "PIR_IMAGE_MODEL must be `provider/model` (got `{spec}`)"
+            ))
+        })?;
+        let model = crate::ai::providers::catalog::load_image_model(provider, model)?;
+        let Some(model) = model else {
+            return Err(AiError::NonRetryable(format!(
+                "PIR_IMAGE_MODEL names `{spec}`, which is not an image model in the catalog"
+            )));
+        };
+        return Ok(ImageEndpoint {
+            base_url: model.base_url.clone(),
+            api: model.api,
+            model_id: model.id.clone(),
+            api_key: None,
+            provider: model.provider.clone(),
+            width: None,
+            height: None,
+            size: None,
+            n: None,
+            quality: None,
+            background: None,
+            output_format: None,
+            negative_prompt: None,
+            seed: None,
+            headers: model.headers.clone().unwrap_or_default(),
+            timeout_ms: None,
+        });
+    }
+    for endpoint in [ImageEndpoint::openai(), ImageEndpoint::google()] {
+        let model = endpoint.to_image_model()?;
+        let options = endpoint.to_request_options();
+        // The same chain the request will use (explicit → `auth.json` → env),
+        // so a credential that resolves later cannot make the choice wrong.
+        if crate::ai::images::resolve_image_api_key(&model, &options)
+            .await
+            .is_some()
+        {
+            return Ok(endpoint);
+        }
+    }
+    Err(AiError::Authentication(
+        "no image credential: set OPENAI_API_KEY (or GEMINI_API_KEY / GOOGLE_API_KEY), \
+         or name a catalog model with PIR_IMAGE_MODEL=provider/id"
+            .to_owned(),
+    ))
+}
+
+/// The shared body of every singular/plural entry point: all decoded images.
+async fn generate_images_collect(
+    endpoint: &ImageEndpoint,
+    context: &ImagesContext,
+) -> AiResult<Vec<GeneratedImage>> {
     let model = endpoint.to_image_model()?;
     let options = endpoint.to_request_options();
     let result = crate::ai::images::generate_images_with(&model, context, &options).await;
-    let first = result.output.iter().find_map(|block| match block {
-        ImagesContent::Image { data, mime_type } => Some((data.clone(), mime_type.clone())),
-        ImagesContent::Text { .. } => None,
-    });
-    let Some((data, mime_type)) = first else {
+    // An abort is not a provider failure: the caller cancelled, so it must not
+    // be reported as a non-retryable error the caller then retries.
+    if result.stop_reason == pir_ai_types::ImagesStopReason::Aborted {
+        return Err(AiError::Aborted);
+    }
+    let inline: Vec<(String, String)> = result
+        .output
+        .iter()
+        .filter_map(|block| match block {
+            ImagesContent::Image { data, mime_type } => Some((data.clone(), mime_type.clone())),
+            ImagesContent::Text { .. } => None,
+        })
+        .collect();
+    if inline.is_empty() {
         let remote = result.output.iter().find_map(|block| match block {
             ImagesContent::Text { text } if text.starts_with("http") => Some(text.clone()),
             _ => None,
@@ -338,29 +527,33 @@ pub async fn generate_image_with(
         if let Some(url) = remote {
             let bytes = fetch_remote_image(&url, endpoint.timeout_ms).await?;
             let mime_type = sniff_mime(&url, &bytes);
-            return Ok(GeneratedImage {
+            return Ok(vec![GeneratedImage {
                 bytes,
                 mime_type,
                 provider: result.provider,
                 model: result.model,
-            });
+            }]);
         }
-        return Err(AiError::NonRetryable(
-            result
-                .error_message
-                .unwrap_or_else(|| "provider returned no image".to_owned()),
-        ));
-    };
-    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
-        .map_err(|error| {
-            AiError::NonRetryable(format!("provider image is not valid base64: {error}"))
-        })?;
-    Ok(GeneratedImage {
-        bytes,
-        mime_type,
-        provider: result.provider,
-        model: result.model,
-    })
+        return Err(match result.error_message {
+            Some(message) => AiError::NonRetryable(message),
+            None => AiError::NonRetryable("provider returned no image".to_owned()),
+        });
+    }
+    let mut images = Vec::with_capacity(inline.len());
+    for (data, mime_type) in inline {
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
+                .map_err(|error| {
+                    AiError::NonRetryable(format!("provider image is not valid base64: {error}"))
+                })?;
+        images.push(GeneratedImage {
+            bytes,
+            mime_type,
+            provider: result.provider.clone(),
+            model: result.model.clone(),
+        });
+    }
+    Ok(images)
 }
 
 /// Download a provider-hosted image.
@@ -457,4 +650,27 @@ fn sniff_mime(url: &str, bytes: &[u8]) -> String {
     // Unknown but non-empty: PNG is the format these APIs are asked for, and the
     // caller decodes by content anyway (a wrong label only affects diagnostics).
     "image/png".to_owned()
+}
+
+/// File extension for a generated image's media type.
+///
+/// Used wherever generated bytes become a file name: writing
+/// `image-endpoint.png` for a JPEG response is the bug this avoids. A
+/// parameterized type (`image/png; charset=…`) is accepted. Unknown or
+/// non-image media types fall back to `png`, matching [`sniff_mime`]'s
+/// default, so a caller always gets a usable name.
+pub fn extension_for_generated_image(mime_type: &str) -> &'static str {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        _ => "png",
+    }
 }

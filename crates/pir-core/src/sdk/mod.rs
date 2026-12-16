@@ -343,10 +343,16 @@ pub use crate::ai::images::{
     generate_images, generate_images_with, price_usage, OPENAI_POLL_INTERVAL_MS,
     OPENAI_POLL_TIMEOUT_MS,
 };
-pub use image::{generate_image, generate_image_with, GeneratedImage, ImageEndpoint};
+// `AssistantImages` is the dispatcher's return type; without it an embedder
+// that calls the re-exported `generate_images` cannot name what it gets back.
+pub use image::{
+    default_endpoint, extension_for_generated_image, generate, generate_image, generate_image_with,
+    generate_many, GeneratedImage, ImageEndpoint, GOOGLE_IMAGE_BASE_URL, GOOGLE_IMAGE_MODEL,
+    OPENAI_IMAGE_BASE_URL, OPENAI_IMAGE_MODEL,
+};
 pub use pir_ai_types::{
-    ImageApi, ImageModel, ImagesContent, ImagesContext, ImagesOptions, ImagesRequestOptions,
-    ImagesStopReason,
+    AssistantImages, ImageApi, ImageModel, ImagesContent, ImagesContext, ImagesOptions,
+    ImagesRequestOptions, ImagesStopReason,
 };
 // Upstream `index.ts` parity surface (see `parity`). The core items are gated
 // by the `sdk` feature alone; each optional item below keeps the cargo feature

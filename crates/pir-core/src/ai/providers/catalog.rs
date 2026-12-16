@@ -723,6 +723,30 @@ pub fn load_image_model(provider_id: &str, model_id: &str) -> AiResult<Option<Im
         .find(|model| model.id == model_id))
 }
 
+/// Every provider id the embedded catalog ships, in declaration order.
+///
+/// Exposed so a listing front end (`pir image models`) can enumerate without
+/// reaching into [`CATALOG_FILES`] itself. Empty when `catalog` is off.
+pub fn catalog_provider_ids() -> Vec<String> {
+    CATALOG_FILES
+        .iter()
+        .map(|(id, _)| (*id).to_owned())
+        .collect()
+}
+
+/// Every `image` model one catalog provider ships.
+///
+/// Same data as [`load_image_model`] without the single-id filter. An unknown
+/// provider id returns an empty list rather than an error: a listing walks the
+/// catalog and "this provider has no image models" is not a failure.
+pub fn image_models_for_provider(provider_id: &str) -> AiResult<Vec<ImageModel>> {
+    let Some((_, file)) = CATALOG_FILES.iter().find(|(id, _)| *id == provider_id) else {
+        return Ok(Vec::new());
+    };
+    let provider = CatalogProvider::parse(embedded_catalog(file)?)?;
+    provider.image_models(provider_id)
+}
+
 /// Look up one `classifier` catalog model by provider and id (upstream
 /// `getBuiltinClassifierModel`).
 pub fn load_classifier_model(
