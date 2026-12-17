@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **CI: the dhat heap-profiling tests no longer share `zz_merged_8`.** The
+  merged harness 8 installed a `dhat::Alloc` global allocator at its crate
+  root, so every ordinary test in that binary allocated through dhat's
+  process-wide spin lock (`mintex::Mutex`). On Windows, libtest's process exit
+  tears down FLS/TLS values while a test thread can still hold that lock;
+  `ExitProcess` kills the worker, the lock is never released, and the main
+  thread spins forever in `dhat::Alloc::dealloc`. The test prints `ok`, nextest
+  reports `TIMEOUT [360s]`, and the release `publish`/`build` jobs are skipped
+  (v0.3.5-rc.4 shard 8 timed out on
+  `pi_phone_default_disabled::explicit_cli_extension_wins_over_the_default_policy`;
+  v0.3.5-rc.2 hit `g_tools::tool_exposure_virtual_models`). The six ignored
+  dhat tests now live in a dedicated `zz_merged_dhat` test target whose root
+  installs the allocator, `zz_merged_8` no longer declares it, and
+  `scripts/gen_merged_tests.ps1`, `Cargo.toml`, the CI target fallback, and the
+  harness tooling know about the extra target.
+
 ## 0.3.5-rc.4 (2026-12-17)
 
 Image UX: generation got a one-line path and a CLI command; pasted images

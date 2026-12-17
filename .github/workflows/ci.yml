@@ -356,6 +356,7 @@ jobs:
             targets=(
               zz_merged_1 zz_merged_2 zz_merged_3 zz_merged_4
               zz_merged_5 zz_merged_6 zz_merged_7 zz_merged_8
+              zz_merged_dhat
               worker_threads_real g_durable_integration
               print_native_session resume_on_error
               feature_off_surface sdk_consumer_surface sdk_consumer_embed
@@ -368,7 +369,7 @@ jobs:
           echo "integration test targets: ${targets[*]}"
           # Every target is linked once, here, by the group's own nextest run.
           # The old `cargo test --no-run --tests` prebuild is gone: it linked all
-          # thirteen binaries and then each sequential group relinked its own,
+          # fourteen binaries and then each sequential group relinked its own,
           # so the prebuild bought nothing on this runner.
           #
           # `TEST_GROUPS` is this runner's group list (one group in parallel mode, all

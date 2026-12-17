@@ -330,16 +330,17 @@ if (-not $NoSmoke) { foreach ($t in $SmokeTargets) { [void]$targets.Add($t) } }
 # name to the harness that actually includes it instead of silently dropping it.
 $knownTargets = @(
     "zz_merged_1", "zz_merged_2", "zz_merged_3", "zz_merged_4",
-    "zz_merged_5", "zz_merged_6", "zz_merged_7", "zz_merged_8"
+    "zz_merged_5", "zz_merged_6", "zz_merged_7", "zz_merged_8",
+    "zz_merged_dhat"
 ) + @("worker_threads_real", "durable_memcopy_bench", "g_durable", "print_native_session", "resume_on_error", "feature_off_surface", "sdk_consumer_surface", "sdk_consumer_embed", "rpc_export_off", "pir")
 
 function Resolve-MergedTarget([string]$name) {
     if ($knownTargets -contains $name) { return $name }
     $module = "$name.rs"
-    foreach ($index in 1..8) {
-        $harness = Join-Path $root "tests/zz_merged_$index.rs"
+    foreach ($harnessName in @("zz_merged_1", "zz_merged_2", "zz_merged_3", "zz_merged_4", "zz_merged_5", "zz_merged_6", "zz_merged_7", "zz_merged_8", "zz_merged_dhat")) {
+        $harness = Join-Path $root "tests\$harnessName.rs"
         if ((Test-Path $harness) -and (Select-String -LiteralPath $harness -SimpleMatch -Pattern "path = `"$module`"" -Quiet)) {
-            return "zz_merged_$index"
+            return $harnessName
         }
     }
     return $null

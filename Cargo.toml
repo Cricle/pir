@@ -876,6 +876,10 @@ name = "zz_merged_8"
 path = "tests/zz_merged_8.rs"
 
 [[test]]
+name = "zz_merged_dhat"
+path = "tests/zz_merged_dhat.rs"
+
+[[test]]
 name = "worker_threads_real"
 path = "tests/worker_threads_real.rs"
 

@@ -2,8 +2,9 @@
 # which_harness.sh - map a test suite/module (or tests/ path) to the merged
 # integration-test harness that compiles it, and print a ready-to-run command.
 #
-# The harnesses are the generated tests/zz_merged_1..8.rs files plus the
-# standalone [[test]] targets declared at the end of Cargo.toml. See
+# The harnesses are the generated tests/zz_merged_1..8.rs and
+# tests/zz_merged_dhat.rs files plus the standalone [[test]] targets declared
+# at the end of Cargo.toml. See
 # docs/test-harness-map.md for the full table.
 #
 # Usage:

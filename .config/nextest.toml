@@ -43,8 +43,9 @@ terminate-after = 3
 
 # CI profile (`cargo nextest run --profile ci`).
 #
-# The tree has 13 integration test targets (8 merged zz_merged_* harnesses + 5
-# standalone tests/*.rs); the lib unit target has no tests and the bin unit
+# The tree has 14 integration test targets (8 merged zz_merged_* harnesses,
+# the dedicated zz_merged_dhat harness and 5 standalone tests/*.rs); the lib
+# unit target has no tests and the bin unit
 # harness is a separate cargo target. 6.3k test functions; many spawn bash
 # processes or bind local sockets, so under contention a real-timer test can
 # look slow.
