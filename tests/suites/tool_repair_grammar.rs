@@ -1118,12 +1118,18 @@ fn require_known_tool_recovers_a_known_name() {
 }
 
 #[test]
-fn unknown_names_are_neither_recovered_nor_stripped() {
+fn unknown_names_are_stripped_but_not_recovered() {
+    // M32: the known-tool gate decides RECOVERY only. The leaked markup is a
+    // grammar artifact either way, and leaving it in the transcript is the
+    // bug; an unknown name must lose its markup without becoming a call.
     let leaked = json_tool_call("mystery_tool", json!({ "x": 1 }));
     let (message, result) = run(&leaked, &gated_config(&["qwen"]), &known(&["bash"]));
 
-    assert_eq!(result, GrammarRepairResult::default());
-    assert_eq!(part_text(&message, 0), leaked);
+    assert!(result.changed);
+    assert!(result.recovered_calls.is_empty());
+    assert_eq!(result.stripped_ranges, 1);
+    assert_eq!(part_text(&message, 0), "");
+    assert!(appended_calls(&message).is_empty());
 }
 
 #[test]
@@ -1168,10 +1174,13 @@ fn mangled_suffix_with_real_characters_is_never_cut() {
     let leaked = json_tool_call("read_multiple_files", json!({ "path": "/x" }));
     let (message, result) = run(&leaked, &gated_config(&["qwen"]), &known(&["read"]));
 
-    // The suffix `_multiple_files` carries letters: no longest-prefix cut, no
-    // recovery, and — because the gate also guards the strip — no removal.
-    assert_eq!(result, GrammarRepairResult::default());
-    assert_eq!(part_text(&message, 0), leaked);
+    // The suffix `_multiple_files` carries letters: no longest-prefix cut, so
+    // no recovery. M32: the markup is still stripped even though recovery is
+    // refused.
+    assert!(result.changed);
+    assert!(result.recovered_calls.is_empty());
+    assert_eq!(part_text(&message, 0), "");
+    assert!(appended_calls(&message).is_empty());
 }
 
 #[test]

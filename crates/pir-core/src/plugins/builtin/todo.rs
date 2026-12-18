@@ -313,6 +313,7 @@ fn engine_result(response: TodoResponse) -> ToolResult {
         details: Some(response.details),
         structured_content: None,
         is_error: false,
+        blocked: false,
         terminate: false,
     }
 }

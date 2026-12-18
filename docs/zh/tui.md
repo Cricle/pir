@@ -185,8 +185,9 @@ todo 计数经 `todos_progress` 总线通道到达（`builtin:todo` 每次重绘
 单元格），并且写 `/approvals` 而不是计数（数字在页脚的 `APPROVALS:` 里）。todo 计数
 在这里同样出现：状态带是 `/mode` 切换前后唯一不动的表面，foreman 下记的清单不能在
 工作运行时消失。设置项只在非默认时出现，所以默认会话这一行只有模式、活动与快捷键。整屏面板把同样的状态列在 `Now:` 下，
-并把 `Settings:` 放在最后，因为配置是参考信息而不是活动。`ctrl+shift+m` 开 foreman
-面板，`ctrl+shift+n` 开 plan 面板，band 的提示跟着当前模式走。
+再加上实时的 `Workers:`/`Usage:`/`Last delivery:` 行与 `Action needed:` 提示条，
+并把 `Settings:` 放在最后，因为配置是参考信息而不是活动。`ctrl+shift+m`（或不带参数的
+`/foreman`）开 foreman 面板，`ctrl+shift+n` 开 plan 面板，band 的提示跟着当前模式走。
 
 - **`/mode foreman`**——主 agent 变成只读 foreman/router。它制定计划，把每个工作区
   变更或命令委派给现有的 `subagent` 工具，用只读工具检查结果，并且必须在报告完成之前
@@ -202,9 +203,13 @@ todo 计数经 `todos_progress` 总线通道到达（`builtin:todo` 每次重绘
   交付物（程序、脚本或页面），至少一条命令应执行交付产物的启动和首次
   执行周期；仅解析器、grep 或源码检查是不够的。该工具在闸门处被阻止
   并创建 plan 审批。批准会把 session 切换到 normal 模式，并作为 follow-up 发回
-  已批准的计划，以便使用完整工具表面执行。`alt+m` 可从任意模式切换 plan 模式，
-  plan 面板内可直接决定（`a` 批准、`d` 拒绝、`r` 请求修改）；`/plan approve [id]`、
-  `/plan deny [id] [反馈]` 是等价的文字入口，`/approvals` 仍然可用。
+  已批准的计划，以便使用完整工具表面执行。新计划一提交，plan 面板就会自动打开
+  （与 `ctrl+shift+n` 是同一界面；无 UI 时跳过），并可在面板内直接决定（`a` 批准、
+  `d` 拒绝、`r` 请求修改）；`alt+m` 可从任意模式切换 plan 模式，`/plan approve [id]`、
+  `/plan deny [id] [反馈]` 是等价的文字入口，`/approvals` 仍然可用。被闸门阻断的调用
+  ——等待审批的 `submit_plan`、plan/foreman 模式下对直接改动的调用、挂起的 worker 委派
+  ——用琥珀色 `toolBlockedBg` 背景加 `· blocked` 后缀渲染（`ToolPhase::Blocked`），
+  折叠时只显示摘要首行，而不是错误红色。
   验证命令成为执行契约：只有当某条已声明命令的成功工具调用（零退出状态、无错误）
   发生之后，运行才可正常收尾。否则宿主会注入
   `EXECUTION CONTRACT` 提醒，最多 3 次，然后以 `PHASE: UNVERIFIED` 收尾。首次成功会使契约
@@ -251,19 +256,36 @@ todo 计数经 `todos_progress` 总线通道到达（`builtin:todo` 每次重绘
 - **`/mode normal`**——清除 mode、闸门状态、待处理审批和阶段，并恢复基线
   prompt、工具和状态行。
 - **`/mode`**——打印当前 mode。
-- **`/foreman`**——foreman 专属设置。`/foreman status` 显示阶段和待处理审批；
-  `/foreman worktree on|off` 要求干净的 git 仓库，`/foreman router inline|process` 选择
-  执行后端，`/foreman approvals auto|manual` 选择审批策略，`/foreman clean` 移除
-  保留的 worktree。
+- **`/foreman`**——foreman 面板与设置。附加 UI 时，不带参数的 `/foreman` 打开面板；
+  `/foreman panel` 显式打开，`/foreman status` 以文本打印阶段、设置与待处理审批
+  （无 UI 的宿主对不带参数的 `/foreman` 得到该文本）。`/foreman report` 打印最近的交付
+  报告。`/foreman worktree on|off` 要求干净的 git 仓库，`/foreman router
+  inline|process` 选择执行后端，`/foreman approvals auto|manual` 选择审批策略，
+  `/foreman clean` 移除保留的 worktree。
+- **实时 worker、用量与报告**——subagent 活动板通过 `subagents_progress` 总线通道发布
+  运行中的任务；状态带从这些行加上主 agent 的 `message_end` 用量补出 `workers 1 running
+  · 2 done` 与 `84k tok` 段，面板在 `Workers:` 下每个 worker 一行（`◐ worker · task ·
+  running · 12.3s · 3 turns · 4.2k tok · last line`）以及一行 `Usage:`（`128k tok (main
+  42k · workers 86k · cache 46% · 7 turns · $0.42) · context 34%`）。面板顶部有
+  `Action needed:` / `No action needed` 提示条（待决审批、UNVERIFIED 结果、报告就绪，
+  或 foreman 正在工作）。foreman 运行以 Verified 或 Unverified 结束时，每个（worker 代数,
+  判定）发一份交付报告并保留给 `/foreman report`：`FOREMAN REPORT · VERIFIED|UNVERIFIED`、
+  `Changed:` 文件（来自 worker 的 `write`/`edit`/`apply_patch` 调用）、`Verification:`
+  reviewer 判定与证据、`Checks:`、`Worktree:` 分支去向、`Workers:`/`Main:`/`Total:` 的
+  token、缓存、成本与上下文行，以及 `Next:`；UNVERIFIED 版本以 `Reason:` 开头。闸门
+  消息（`foreman_gate`、`verification_gate`、`foreman_report`）通过原生 message renderer
+  渲染为带标题的折行卡片，而不是 `[customType]` JSON dump。面板可交互时 `j`/`k`/方向键
+  移动标记，`a` 批准、`d` 拒绝、`r` 带反馈拒绝——worker 委派与计划都适用。
 - **`/approvals`**——列出待处理的 worker 委派，并在附加了 UI 时打开批准/拒绝对话框。
   选择器第一行是 `Cancel (Esc)`：以前打开它看一下再按 Enter 会批准一次委派，这是整个
-  界面唯一不可逆的默认。计划行还提供 `Deny … with feedback…`，先打开编辑器，再把文本
-  随拒绝一起交给模型（取消编辑器则请求保持排队；不带反馈的拒绝仍然可用）。worker 行
-  会写出该委派将要运行的目录。手动审批在 `tool_call` 处以稳定的 approval id 阻止 worker；批准会发送一条触发轮次的
-  自定义消息，使 foreman 重试委派。被拒绝的调用不会创建 worker 代数。
-- **持久化 journal**——`<session>.foreman.jsonl` 存储 mode、阶段、代数、reviewer 调用 id、提醒
-  计数、settings 和审批。它在恢复/重载时被重放，并优先于 transcript 扫描；
-  缺失的 journal 回退到 `<session>.mode.json` 加 transcript 重建。
+  界面唯一不可逆的默认。计划行与 worker 行都提供 `Deny … with feedback…`，先打开编辑器，
+  再把文本随拒绝一起交给模型（取消编辑器则请求保持排队；不带反馈的拒绝仍然可用）。
+  worker 行会写出该委派将要运行的目录。手动审批在 `tool_call` 处以稳定的 approval id
+  阻止 worker；批准会发送一条触发轮次的自定义消息，使 foreman 重试委派。被拒绝的调用
+  不会创建 worker 代数；带反馈的拒绝以 `User feedback:` 段到达 foreman。
+- **持久化 journal**——`<session>.foreman.jsonl` 存储 mode、阶段、代数、reviewer 调用 id、
+  提醒计数、settings、审批、主会话用量和最近的交付报告。它在恢复/重载时被重放，并优先于
+  transcript 扫描；缺失的 journal 回退到 `<session>.mode.json` 加 transcript 重建。
 - **Worktree**——当 `worktree on` 时，每个 worker 在干净的 git worktree 中运行；成功的更改会被提交
   并合并回，冲突会保留 worktree 并使任务失败。Reviewer 调用针对合并后的工作区运行；
   FAIL 是正向修复，而非自动回滚。
@@ -413,11 +435,11 @@ id 组：`tui.editor.*`（移动、kill-ring、undo）、`tui.input.*`（提交�
 | `export` | 否 | HTML 导出用的三个背景色 |
 
 颜色接受 `oklch()`、`okhsl()`、hex 与普通名称；角色也可引用 `vars` 条目。未知
-字段会被拒绝（fail-closed）。五个角色可省略并继承默认值：`scrollbarTrack`、
-`scrollbarThumb`、`searchMatchBg`、`searchMatchText`、`thinkingMax`。
+字段会被拒绝（fail-closed）。六个角色可省略并继承默认值：`scrollbarTrack`、
+`scrollbarThumb`、`searchMatchBg`、`searchMatchText`、`thinkingMax`、`toolBlockedBg`。
 
 角色族：表面与文本（`pageBg`、`cardBg`、`text`、`muted`、`dim`）、消息、工具
-（`toolPendingBg`、`toolSuccessBg`、`toolErrorBg`、`toolTitle`、`toolOutput`、
+（`toolPendingBg`、`toolSuccessBg`、`toolErrorBg`、`toolBlockedBg`、`toolTitle`、`toolOutput`、
 diff 颜色）、markdown（`mdHeading`、`mdLink`、`mdCode` 等）、语法高亮、每个思考
 等级一个角色，以及 chrome（`accent`、`error`、`scrollbar*`、`searchMatch*`）。
 

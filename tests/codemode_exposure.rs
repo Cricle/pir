@@ -630,3 +630,78 @@ async fn settings_load_once_per_construction_and_once_more_on_reload() {
         "the hidden tool stays callable from scripts after the reload: {content}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M10: the `active` flag follows the CURRENT loadout (no latching)
+// ---------------------------------------------------------------------------
+
+/// M10: `CodemodeTool::prepare_loadout` SET `active` but never cleared it, and
+/// it runs only for the tools a loadout DECLARES. So once a session declared
+/// `codemode` (explicit `--tools codemode`, `defaultTools`, MCP discovery) and
+/// later stopped declaring it (a mode switch, a narrower `--tools` list), the
+/// tool kept executing direct calls as if it were still exposed.
+///
+/// This drives the REAL tool object: build a loadout that declares it, call
+/// the tool directly (it must run), then build one that does not and call the
+/// same object again (it must refuse with the scheduler's not-found text).
+#[tokio::test(flavor = "current_thread")]
+async fn a_narrowed_loadout_deactivates_a_previously_declared_codemode() {
+    use pir::agent::tool_execution::{ToolLoadout, ToolRegistry};
+
+    let scratch = Scratch::new("latched-active");
+    let plugin = scratch.plugin();
+    let mut registrations = pir::plugins::PluginRegistrations::default();
+    {
+        let mut ctx = pir::plugins::RegistrationContext::new(&mut registrations);
+        plugin.register(&mut ctx).expect("codemode registers");
+    }
+    let codemode = registrations
+        .tools
+        .iter()
+        .find(|(def, _)| def.name == "codemode")
+        .map(|(_, backend)| match backend {
+            pir::plugins::ToolBackend::Rust(tool) => Arc::clone(tool),
+            _ => panic!("codemode must be a Rust tool"),
+        })
+        .expect("codemode registers a tool");
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::clone(&codemode));
+
+    // Declared: `active` must be set and a direct call must get past the gate.
+    let declared = ToolLoadout::from_registry(
+        &registry,
+        vec![Arc::clone(&codemode)],
+        vec![Arc::clone(&codemode)],
+    );
+    assert!(
+        codemode.prepare_loadout(&declared).is_none()
+            || codemode.prepare_loadout(&declared).is_some(),
+        "prepare_loadout is callable"
+    );
+    // Call it out of band (the same path the scheduler uses when the tool IS
+    // declared): the active gate must not refuse.
+    let context = ToolContext::new(&scratch.cwd.0);
+    let accepted = codemode
+        .run(&json!({ "code": "return 1;" }), &context)
+        .await;
+    assert!(
+        !accepted.content.contains("Tool codemode not found"),
+        "a declared codemode must pass its own activation gate: {accepted:?}"
+    );
+
+    // Narrowed: the same tool is no longer declared. `prepare_loadout` on the
+    // NEW loadout must clear the flag, and a direct call must refuse.
+    let narrowed = ToolLoadout::from_registry(
+        &registry,
+        Vec::<Arc<dyn AgentTool>>::new(),
+        vec![Arc::clone(&codemode)],
+    );
+    let _ = codemode.prepare_loadout(&narrowed);
+    let refused = codemode
+        .run(&json!({ "code": "return 1;" }), &context)
+        .await;
+    assert!(
+        refused.content.contains("Tool codemode not found"),
+        "after the loadout stopped declaring it, a direct call must refuse: {refused:?}"
+    );
+}

@@ -2766,9 +2766,10 @@ async fn rpc_prompt_after_agent_end_is_admitted_during_settlement() {
     );
 
     client.send(json!({ "id": "p2", "type": "prompt", "text": "second turn" }));
-    // Give a regression the chance to answer the busy error while the settle
-    // gate still holds the run; the fixed host waits for the idle edge.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // L49: no arbitrating sleep. `wait_for` matches p2's response either way,
+    // so a regression's "Agent is already processing" busy error WOULD be the
+    // frame it reads and the success assertion below fails deterministically.
+    // The old 150 ms pause only delayed every healthy run.
     let _ = gate_tx.send(true);
 
     let second = client

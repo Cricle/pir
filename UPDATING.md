@@ -89,7 +89,7 @@ a test, so an import typo or a re-layered index was a browser-only failure.
 `check_site.py` also runs `scripts/perf/field_facts.py --check`, so a site that
 quotes a campaign it has not regenerated fails here.
 
-If a shim (`crates/pir-core/src/extensions/api/js/*.js.txt`) changed, also
+If a shim (`crates/pir-js-runtime/assets/js/*.js.txt`) changed, also
 regenerate its assets before testing:
 
 ```bash

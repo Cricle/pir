@@ -792,20 +792,42 @@ if (typeof globalThis.AbortController !== "function") {
     static any(signals) {
       const combined = new PirAbortSignal();
       const list = Array.isArray(signals) ? signals : [];
+      // L46: once one source aborts, the listeners on every OTHER source
+      // must come off. The old version left one closure per source (and the
+      // whole combined signal) reachable from long-lived signals for the
+      // rest of the session.
+      const cleanups = [];
+      const cleanup = () => {
+        while (cleanups.length > 0) {
+          const entry = cleanups.pop();
+          try { entry.source.removeEventListener("abort", entry.listener); } catch { /* best-effort */ }
+        }
+      };
       for (const source of list) {
         if (!source) continue;
         if (source.aborted) {
+          cleanup();
           combined.aborted = true;
           combined.reason = source.reason;
           return combined;
         }
-        source.addEventListener("abort", () => {
+        const listener = () => {
           if (combined.aborted) return;
+          cleanup();
           combined.aborted = true;
           combined.reason = source.reason;
           combined.pirDispatchAbort();
-        });
+        };
+        cleanups.push({ source, listener });
+        source.addEventListener("abort", listener);
       }
+      // The combined signal is itself abortable through its controller (the
+      // dispatcher): let a direct abort release the sources too.
+      const dispatch = combined.pirDispatchAbort.bind(combined);
+      combined.pirDispatchAbort = () => {
+        cleanup();
+        dispatch();
+      };
       return combined;
     }
   }
@@ -873,7 +895,16 @@ function pirUtf8ByteLength(str) {
     const code = str.charCodeAt(i);
     if (code < 0x80) bytes += 1;
     else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i++; }
+    // L45: a high surrogate is only 4 bytes when a low surrogate ACTUALLY
+    // follows; a lone one (end of string, or followed by anything else) is
+    // encoded as its own 3-byte WTF-8/UTF-8 unit. The old code consumed the
+    // next char unconditionally, so a trailing lone surrogate counted 4 and
+    // a high surrogate followed by an ASCII char swallowed that char.
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; }
+      else bytes += 3;
+    }
     else bytes += 3;
   }
   return bytes;
@@ -1746,19 +1777,22 @@ function pirTruncateStringToBytesFromEnd(str, maxBytes) {
   let index = str.length;
   while (index > 0) {
     const code = str.charCodeAt(index - 1);
+    // L45: the same pairing rule as `pirUtf8ByteLength`, backwards. A low
+    // surrogate is only half of a 4-byte pair when the char before it is a
+    // HIGH surrogate; a lone low surrogate is 3 bytes on its own. The old
+    // check took any low surrogate as a pair start and stepped back two, so
+    // it could split an unrelated character into the slice.
+    const paired = code >= 0xdc00 && code <= 0xdfff && index >= 2 &&
+      str.charCodeAt(index - 2) >= 0xd800 && str.charCodeAt(index - 2) <= 0xdbff;
     let width;
-    if (code >= 0xdc00 && code <= 0xdfff && index >= 2) {
+    if (paired) {
       width = 4;
-      index -= 2;
     } else if (code < 0x80) width = 1;
     else if (code < 0x800) width = 2;
     else width = 3;
-    if (bytes + width > maxBytes) {
-      if (width === 4) index += 2; // keep the full surrogate pair out
-      break;
-    }
+    if (bytes + width > maxBytes) break;
     bytes += width;
-    if (width !== 4) index -= 1;
+    index -= paired ? 2 : 1;
   }
   return str.slice(index);
 }

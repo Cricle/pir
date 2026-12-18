@@ -1903,3 +1903,168 @@ fn default_page_caps_are_bounded() {
     const { assert!(DEFAULT_TAIL_PAGE_BYTES <= 8 * 1024 * 1024) };
     const { assert!(DEFAULT_TAIL_PAGE_ENTRIES <= 8192) };
 }
+
+/// H3: a paged compaction must append the deterministic evidence block over
+/// the streamed prefix (and carry the previous compaction's evidence forward),
+/// exactly like the resident path — the prefix never becomes resident.
+#[tokio::test]
+async fn paged_compaction_writes_evidence_from_the_streamed_prefix() {
+    use std::io::Write as _;
+    let dir = temp_dir("paged-evidence");
+    let path = dir.join("big.jsonl");
+    // A session carrying a read + failed bash in the skipped prefix and a
+    // previous compaction at the top of the resident window whose summary
+    // carries an evidence block to be carried forward.
+    let mut file = std::fs::File::create(&path).expect("create session");
+    let payload = "x".repeat(900);
+    let mut line = |value: serde_json::Value| {
+        writeln!(file, "{value}").expect("append line");
+    };
+    line(serde_json::json!({
+        "type": "session", "version": 3, "id": "11111111",
+        "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "C:\\repo",
+    }));
+    line(serde_json::json!({
+        "type": "model_change", "id": "m0", "parentId": null,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "provider": "mock", "modelId": "mock-model",
+    }));
+    // A previous compaction whose summary carries an evidence block.
+    line(serde_json::json!({
+        "type": "compaction", "id": "c_ev", "parentId": "m0",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "summary": "OLD SUMMARY\n\n## Evidence (deterministic)\n### Modified files\n- carried/old.rs\n\n## next section",
+        "firstKeptEntryId": "c_ev",
+        "tokensBefore": 1000, "fromHook": false,
+        "details": {"readFiles": [], "modifiedFiles": []},
+    }));
+    // The prefix: a read and a failed bash call.
+    line(serde_json::json!({
+        "type": "message", "id": "p_u0", "parentId": "c_ev",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": {
+            "role": "user", "timestamp": 0,
+            "content": [{"type": "text", "text": "apply the patch"}],
+        },
+    }));
+    line(serde_json::json!({
+        "type": "message", "id": "p_a0", "parentId": "p_u0",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": {
+            "role": "assistant", "timestamp": 0,
+            "api": "openai-completions", "provider": "mock", "model": "mock-model",
+            "stopReason": "toolUse",
+            "usage": {
+                "input": 10, "output": 1, "cacheRead": 0, "cacheWrite": 0,
+                "totalTokens": 11,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+            },
+            "content": [
+                {"type": "toolCall", "id": "call-ev-read",
+                 "name": "read", "arguments": {"path": "evidence/prefix.rs"}},
+                {"type": "toolCall", "id": "call-ev-bash",
+                 "name": "bash", "arguments": {"command": "cargo check"}},
+            ],
+        },
+    }));
+    line(serde_json::json!({
+        "type": "message", "id": "p_t0", "parentId": "p_a0",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": {
+            "role": "toolResult", "toolCallId": "call-ev-read",
+            "toolName": "read", "content": [{"type": "text", "text": "fn main() {}"}],
+            "isError": false, "timestamp": 0,
+        },
+    }));
+    line(serde_json::json!({
+        "type": "message", "id": "p_t1", "parentId": "p_t0",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "message": {
+            "role": "toolResult", "toolCallId": "call-ev-bash",
+            "toolName": "bash",
+            "content": [{"type": "text", "text": "error[E0425]: cannot find value `x`"}],
+            "details": {"exitCode": 101},
+            "isError": true, "timestamp": 0,
+        },
+    }));
+    // Tail exchanges so the cut lands in the resident window.
+    let mut parent = "p_t1".to_owned();
+    for index in 0..40 {
+        let user_id = format!("t_u{index:03}");
+        let assistant_id = format!("t_a{index:03}");
+        line(serde_json::json!({
+            "type": "message", "id": user_id, "parentId": parent,
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "message": {
+                "role": "user", "timestamp": 0,
+                "content": [{"type": "text", "text": format!("tail question {index}: {payload}")}],
+            },
+        }));
+        line(serde_json::json!({
+            "type": "message", "id": assistant_id, "parentId": user_id,
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "message": {
+                "role": "assistant", "timestamp": 0,
+                "api": "openai-completions", "provider": "mock", "model": "mock-model",
+                "stopReason": "stop",
+                "usage": {
+                    "input": 1_500_000, "output": 100, "cacheRead": 0, "cacheWrite": 0,
+                    "totalTokens": 1_500_100,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+                },
+                "content": [{"type": "text", "text": format!("tail answer {index}: {payload}")}],
+            },
+        }));
+        parent = assistant_id;
+    }
+    drop(file);
+
+    let session = SessionManager::open_paged(&path, 8 * 1024, 16).expect("paged open");
+    assert!(session.is_paged(), "the fixture must stay paged");
+    assert!(
+        !session
+            .resident_entries()
+            .iter()
+            .any(|entry| matches!(entry.as_ref(), FileEntry::Message(inner)
+                if inner.id == "p_a0" || inner.id == "p_t0" || inner.id == "p_t1")),
+        "the evidence messages must live in the skipped prefix"
+    );
+    let model = test_model(4_000);
+    let config = CompactionConfig {
+        enabled: true,
+        reserve_tokens: 512,
+        keep_recent_tokens: 100,
+    };
+    let paged = compact_paged(
+        &session,
+        &model,
+        &config,
+        recording_summarizer(Arc::new(Mutex::new(Vec::new()))),
+        None,
+        PagedRequestPrompt::default(),
+    )
+    .await
+    .expect("paged compaction");
+    let summary = &paged.result.summary;
+    assert!(
+        summary.contains("## Evidence (deterministic)"),
+        "summary must carry an evidence block: {summary}"
+    );
+    assert!(
+        summary.contains("evidence/prefix.rs"),
+        "the streamed prefix's read must be in the evidence block: {summary}"
+    );
+    assert!(
+        summary.contains("cargo check"),
+        "the streamed prefix's command must be in the evidence block: {summary}"
+    );
+    assert!(
+        summary.contains("### Failed checks\n- cargo check: exit 101"),
+        "the failed command must be recorded with its exit code: {summary}"
+    );
+    assert!(
+        summary.contains("carried/old.rs"),
+        "the previous compaction's evidence must carry forward: {summary}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

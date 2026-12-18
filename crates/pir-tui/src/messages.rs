@@ -1433,6 +1433,9 @@ pub enum ToolPhase {
     Pending,
     Success,
     Error,
+    /// A plugin gate blocked the call before dispatch (awaiting a decision):
+    /// painted on the amber `toolBlockedBg`, never on the error red.
+    Blocked,
 }
 
 // ---------------------------------------------------------------------------
@@ -3170,7 +3173,12 @@ fn edit_result_section(
         if error_text.is_empty() || Some(error_text) == preview_error {
             return None;
         }
-        return Some(with_theme(|theme| theme.fg(ThemeColor::Error, error_text)));
+        let tone = if state.blocked {
+            ThemeColor::Warning
+        } else {
+            ThemeColor::Error
+        };
+        return Some(with_theme(|theme| theme.fg(tone, error_text)));
     }
     let result_diff = state
         .details
@@ -3232,6 +3240,8 @@ fn render_edit_block(state: &mut ToolState, width: usize, expanded: bool, out: &
         }
     } else if state.pending {
         ThemeColor::ToolPendingBg
+    } else if state.blocked {
+        ThemeColor::ToolBlockedBg
     } else if state.is_error {
         ThemeColor::ToolErrorBg
     } else {
@@ -3613,6 +3623,7 @@ fn ensure_call_rows(state: &mut ToolState, expanded: bool, content_width: usize)
     // text answers for a width-only move.
     let key_hit = state.call_rows.as_ref().is_some_and(|cache| {
         cache.expanded == expanded
+            && cache.blocked == state.blocked
             && cache.theme_generation == theme_generation
             && cache.env_generation == env_generation
             && Arc::ptr_eq(&cache.args, &state.args)
@@ -3628,12 +3639,17 @@ fn ensure_call_rows(state: &mut ToolState, expanded: bool, content_width: usize)
         }
     }
     bump_memo_work!(call_text_formats);
-    let text = format_block_call_text(
+    let mut text = format_block_call_text(
         &state.tool_name,
         &state.args,
         expanded,
         &mut state.write_preview,
     );
+    if state.blocked {
+        text.push_str(&with_theme(|theme| {
+            theme.fg(ThemeColor::Warning, " · blocked")
+        }));
+    }
     // The formatters interpolate args (and, for `write`, file content) with
     // trusted SGR only; a raw OSC/CSI from the model must not survive the
     // formatting step.
@@ -3644,6 +3660,7 @@ fn ensure_call_rows(state: &mut ToolState, expanded: bool, content_width: usize)
     state.call_rows = Some(CallRowsCache {
         args: Arc::clone(&state.args),
         expanded,
+        blocked: state.blocked,
         theme_generation,
         env_generation,
         width: content_width,
@@ -4189,6 +4206,8 @@ struct ToolState {
     args: Arc<serde_json::Value>,
     output: Arc<str>,
     is_error: bool,
+    /// A plugin gate blocked the call (the tool never ran).
+    blocked: bool,
     /// Monotonic `durationMs` from `tool_execution_end`.
     duration_ms: Option<u64>,
     /// Still running (upstream `isPartial`): pending background, call only.
@@ -4469,6 +4488,7 @@ fn store_shared_result_rows(key: ResultSharedKey, rows: Arc<Vec<String>>) {
 struct CallRowsCache {
     args: Arc<serde_json::Value>,
     expanded: bool,
+    blocked: bool,
     theme_generation: u64,
     /// [`call_line_env_generation`] the text was formatted under.
     env_generation: u64,
@@ -4759,6 +4779,7 @@ impl ToolExecutionComponent {
                 args,
                 output: Arc::from(""),
                 is_error: false,
+                blocked: false,
                 duration_ms: None,
                 pending: true,
                 details: None,
@@ -4842,6 +4863,19 @@ impl ToolExecutionComponent {
     /// Upstream `updateResult`: the block leaves the pending phase; the
     /// background flips to success/error and the duration is recorded.
     pub fn update_result(&self, output: Arc<str>, is_error: bool, duration_ms: Option<u64>) {
+        self.update_result_with_phase(output, is_error, false, duration_ms);
+    }
+
+    /// [`Self::update_result`] with the gate-blocked flag: a blocked call
+    /// renders on the amber `toolBlockedBg` (awaiting a decision), not as an
+    /// error.
+    pub fn update_result_with_phase(
+        &self,
+        output: Arc<str>,
+        is_error: bool,
+        blocked: bool,
+        duration_ms: Option<u64>,
+    ) {
         // Tool stdout/stderr is untrusted (commands, MCP responses, file
         // contents) and is painted line-by-line by every result renderer.
         // Sanitize once here; clean output keeps its original `Arc`.
@@ -4855,6 +4889,7 @@ impl ToolExecutionComponent {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.output = output;
         state.is_error = is_error;
+        state.blocked = blocked;
         state.duration_ms = duration_ms;
         state.pending = false;
     }
@@ -4878,6 +4913,8 @@ impl ToolExecutionComponent {
     fn phase(&self, state: &ToolState) -> ToolPhase {
         if state.pending {
             ToolPhase::Pending
+        } else if state.blocked {
+            ToolPhase::Blocked
         } else if state.is_error {
             ToolPhase::Error
         } else {
@@ -4890,6 +4927,7 @@ impl ToolExecutionComponent {
             ToolPhase::Pending => ThemeColor::ToolPendingBg,
             ToolPhase::Success => ThemeColor::ToolSuccessBg,
             ToolPhase::Error => ThemeColor::ToolErrorBg,
+            ToolPhase::Blocked => ThemeColor::ToolBlockedBg,
         }
     }
 }
@@ -5219,7 +5257,13 @@ fn subagent_total_usage(details: &serde_json::Value) -> Option<String> {
     let (mut input, mut output, mut cache_read, mut cache_write) = (0u64, 0u64, 0u64, 0u64);
     let (mut cost, mut turns) = (0.0f64, 0u64);
     for result in results {
-        let usage = result.get("usage")?;
+        // M31: a subagent result without a usage object (a failed child, an
+        // in-progress run, an older transcript) must be SKIPPED, not abort
+        // the whole total. `?` here returned None from the entire function,
+        // hiding the usage of every sibling that did report it.
+        let Some(usage) = result.get("usage") else {
+            continue;
+        };
         input += subagent_usage_count(usage, "input");
         output += subagent_usage_count(usage, "output");
         cache_read += subagent_usage_count(usage, "cacheRead");
@@ -5537,12 +5581,24 @@ fn render_result_section(state: &ToolState, ctx: &ResultSectionCtx<'_>, out: &mu
                 // `map(...).collect::<Vec<_>>().join("\n")` built a
                 // `Vec<String>` of styled lines plus a second full copy of
                 // the output for the join, on every frame.
+                // A blocked call is a one-line "awaiting a decision" row:
+                // keep the first line only when collapsed so the model-facing
+                // STOP instructions do not fill the box.
+                let blocked_output = state.blocked;
+                let tone = if blocked_output {
+                    ThemeColor::Warning
+                } else {
+                    ThemeColor::ToolOutput
+                };
                 let mut styled = String::with_capacity(output.len());
                 for (index, line) in output.lines().enumerate() {
+                    if blocked_output && !expanded && index > 0 {
+                        break;
+                    }
                     if index > 0 {
                         styled.push('\n');
                     }
-                    styled.push_str(&with_theme(|theme| theme.fg(ThemeColor::ToolOutput, line)));
+                    styled.push_str(&with_theme(|theme| theme.fg(tone, line)));
                 }
                 let visual = wrap_text_with_ansi(&styled, content_width);
                 if expanded {
@@ -5661,6 +5717,10 @@ fn render_result_section(state: &ToolState, ctx: &ResultSectionCtx<'_>, out: &mu
                         let total = output.lines().count();
                         let max = if expanded {
                             total
+                        } else if state.blocked {
+                            // A blocked call collapses to its first line: a
+                            // one-line "awaiting a decision" summary.
+                            1
                         } else {
                             FALLBACK_PREVIEW_LINES
                         };
@@ -5676,13 +5736,23 @@ fn render_result_section(state: &ToolState, ctx: &ResultSectionCtx<'_>, out: &mu
                                 .map(|line| line.len() + 1)
                                 .sum(),
                         );
+                        let style_line = |line: &str| {
+                            with_theme(|theme| {
+                                theme.fg(
+                                    if state.blocked {
+                                        ThemeColor::Warning
+                                    } else {
+                                        ThemeColor::ToolOutput
+                                    },
+                                    line,
+                                )
+                            })
+                        };
                         for (index, line) in output.lines().take(kept_len).enumerate() {
                             if index > 0 {
                                 styled.push('\n');
                             }
-                            styled.push_str(&with_theme(|theme| {
-                                theme.fg(ThemeColor::ToolOutput, line)
-                            }));
+                            styled.push_str(&style_line(line));
                         }
                         if remaining > 0 {
                             styled.push('\n');

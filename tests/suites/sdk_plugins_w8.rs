@@ -630,6 +630,11 @@ async fn native_tool_call_gate_walks_the_hosts_ordered_plugin_list() {
         "the block reason rides the synthesized result: {:?}",
         gated.blocked[0].result.content
     );
+    assert!(
+        gated.blocked[0].result.blocked && gated.blocked[0].result.is_error,
+        "a gate block is an error for the model AND marked blocked for the UI: {:?}",
+        gated.blocked[0].result
+    );
 }
 
 // ---------------------------------------------------------------------------

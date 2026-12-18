@@ -631,3 +631,226 @@ fn agent_tool_replay_metadata_matches_the_upstream_wire_names() {
         ToolReplay::Safe
     );
 }
+
+// ---------------------------------------------------------------------------
+// M24: nested outcomes report PER-CALL usage
+// ---------------------------------------------------------------------------
+
+/// An `after` hook that reports a distinct usage per nested call, so two
+/// calls in a row can tell a per-call value from the running total.
+fn per_call_usage_hook() -> Arc<ToolHooks> {
+    Arc::new(ToolHooks {
+        before: None,
+        after: Some(Box::new(|call, _result, _context| {
+            let call_id = call.call_id.clone();
+            Box::pin(async move {
+                // `<caller>/<n>`: nth nested call reports input n+1.
+                let n: u64 = call_id
+                    .rsplit('/')
+                    .next()
+                    .and_then(|suffix| suffix.parse().ok())
+                    .unwrap_or(0);
+                AfterToolCallResult {
+                    usage: Some(Usage {
+                        input: n + 1,
+                        output: 1,
+                        total_tokens: n + 2,
+                        ..Usage::default()
+                    }),
+                    ..AfterToolCallResult::default()
+                }
+            })
+        })),
+    })
+}
+
+/// A parent tool that issues two nested `echo` calls in sequence and returns
+/// both outcomes' reported usage, rendered as `in/out` pairs.
+struct TwoNestedCallsTool;
+
+impl AgentTool for TwoNestedCallsTool {
+    fn name(&self) -> &'static str {
+        "two_nested"
+    }
+    fn description(&self) -> &'static str {
+        "issues two nested echo calls and reports their usage"
+    }
+    fn run(&self, _args: &Value, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
+        let nested = ctx.nested.clone().expect("nested executor in scope");
+        Box::pin(async move {
+            let mut reported = Vec::new();
+            for _ in 0..2 {
+                let outcome = nested.execute("echo", serde_json::json!({})).await;
+                match outcome.usage {
+                    Some(usage) => reported.push(format!("{}/{}", usage.input, usage.output)),
+                    None => reported.push("none".to_owned()),
+                }
+            }
+            ToolResult::ok(reported.join(","))
+        })
+    }
+}
+
+/// M24: each `NestedToolOutcome.usage` is THIS call's usage.
+///
+/// The outcome used to re-read the recorder's running total, so the second
+/// call reported the sum of both (and a caller summing the outcomes
+/// double-counted). The recorder still folds the calls for the summary —
+/// that fold is the ONLY place the combination belongs.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_outcomes_report_per_call_usage_while_the_summary_folds_it() {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(EchoTool));
+    registry.register(Arc::new(TwoNestedCallsTool));
+    let sink: pir::agent::nested_tool_calls::NestedEventSink =
+        Arc::new(|_event| Box::pin(async {}));
+    let shared = pir::agent::nested_tool_calls::NestedShared::new(
+        pir::agent::nested_tool_calls::NestedSharedConfig {
+            registry: Arc::new(registry.clone()),
+            scheduler: ToolScheduler::new(ToolSchedulerConfig::default()),
+            hooks: Some(per_call_usage_hook()),
+            extensions: None,
+            cwd: std::path::PathBuf::from("."),
+            signal: None,
+            sequential: false,
+            sink,
+            session_env: None,
+            callable: None,
+        },
+    );
+    let context = ToolContext {
+        nested: Some(Arc::new(
+            pir::agent::nested_tool_calls::NestedToolExecutor::root(Arc::clone(&shared)),
+        )),
+        ..ToolContext::new(".")
+    };
+    let scheduler = ToolScheduler::new(ToolSchedulerConfig::default());
+    let outcome = scheduler
+        .execute_batch(
+            vec![AgentToolCall::new(
+                0,
+                "call-parent",
+                "two_nested",
+                serde_json::json!({}),
+            )],
+            &registry,
+            &context,
+            None,
+        )
+        .await;
+    assert_eq!(outcome.results.len(), 1);
+    assert!(
+        !outcome.results[0].is_error(),
+        "the parent ran: {}",
+        outcome.results[0].result.content
+    );
+    assert_eq!(
+        outcome.results[0].result.content, "1/1,2/1",
+        "the second outcome reports its OWN usage (2/1), not the running total (3/2)"
+    );
+
+    let summary = shared
+        .take_record("call-parent")
+        .expect("nested call summary recorded");
+    let usage = summary.usage.expect("the recorder folds the calls");
+    assert_eq!(usage.input, 3, "1 + 2 folded once");
+    assert_eq!(usage.output, 2, "1 + 1 folded once");
+}
+
+// ---------------------------------------------------------------------------
+// M74: `parentToolCallId` — explicit stamp first, numeric suffix second
+// ---------------------------------------------------------------------------
+
+/// M74: an explicit `parentToolCallId` stamp wins over the `/`-split guess.
+///
+/// The projection used to derive the parent unconditionally from
+/// `rsplit_once('/')`, so a payload that already named its caller (the
+/// authoritative value) was overwritten by a prefix guess — wrong whenever a
+/// provider id itself contains `/`.
+#[test]
+fn explicit_parent_tool_call_id_wins_over_the_nested_id_split() {
+    let partial = serde_json::json!({
+        "content": [],
+        "toolCallId": "provider/segment/0",
+        "parentToolCallId": "call-real-parent",
+        "toolName": "grep",
+        "args": {}
+    });
+    let borrowed = tool_update_payload(&partial);
+    assert_eq!(borrowed["toolCallId"], "provider/segment/0");
+    assert_eq!(
+        borrowed["parentToolCallId"], "call-real-parent",
+        "the explicit stamp is authoritative: {borrowed}"
+    );
+
+    let owned = tool_update_payload_owned(partial.clone());
+    assert_eq!(
+        owned["parentToolCallId"], "call-real-parent",
+        "the owned projection agrees: {owned}"
+    );
+    assert_eq!(owned["toolCallId"], "provider/segment/0");
+
+    let parts = tool_update_parts(&owned);
+    assert_eq!(parts.parent_call_id.as_deref(), Some("call-real-parent"));
+    let parts = tool_update_parts_owned(owned);
+    assert_eq!(parts.parent_call_id.as_deref(), Some("call-real-parent"));
+}
+
+/// M74: a call id whose `/` suffix is not a child ordinal is NOT nested — it
+/// must not fabricate a parent.
+#[test]
+fn a_non_numeric_slash_suffix_is_not_a_nested_id() {
+    assert_eq!(
+        pir::agent::tool_execution::nested_parent_call_id("call-abc/xyz"),
+        None
+    );
+    assert_eq!(
+        pir::agent::tool_execution::nested_parent_call_id("call-abc/"),
+        None,
+        "an empty suffix is not an ordinal"
+    );
+    assert_eq!(
+        pir::agent::tool_execution::nested_parent_call_id("call-abc"),
+        None
+    );
+    assert_eq!(
+        pir::agent::tool_execution::nested_parent_call_id("call-abc/2"),
+        Some("call-abc".to_owned())
+    );
+
+    let partial = serde_json::json!({
+        "content": [],
+        "toolCallId": "openai/call_abc",
+        "toolName": "grep",
+        "args": {}
+    });
+    let payload = tool_update_payload(&partial);
+    assert!(
+        payload.get("parentToolCallId").is_none(),
+        "a provider id containing `/` is not a nested call: {payload}"
+    );
+    // The owned front matches.
+    let owned = tool_update_payload_owned(partial);
+    assert!(owned.get("parentToolCallId").is_none(), "{owned}");
+}
+
+/// The stamped `ToolUpdateParts` path reports the same parent for both fronts
+/// (it reads the explicit field first and falls back to the nested shape).
+#[test]
+fn tool_update_parts_reports_the_same_parent_as_the_wire_projection() {
+    let nested = tool_update_payload(&serde_json::json!({
+        "content": [],
+        "toolCallId": "call-parent/3",
+        "toolName": "read",
+        "args": {}
+    }));
+    assert_eq!(nested["parentToolCallId"], "call-parent");
+    assert_eq!(
+        tool_update_parts(&nested).parent_call_id.as_deref(),
+        Some("call-parent")
+    );
+    assert_eq!(
+        tool_update_parts_owned(nested).parent_call_id.as_deref(),
+        Some("call-parent")
+    );
+}

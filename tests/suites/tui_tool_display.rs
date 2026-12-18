@@ -384,6 +384,7 @@ fn raw_tool(lines: &[&str], shell: Option<ToolRenderShell>, pending: bool) -> Ch
             args: Arc::new(serde_json::json!({})),
             output: Arc::from("out"),
             is_error: false,
+            blocked: false,
             details: None,
             expanded: false,
             width: WIDTH,

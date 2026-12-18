@@ -2306,18 +2306,25 @@ fn intl_format_entry<'js>(
     }
 }
 
-/// Grouped decimal; `None` when `String(n)` would use exponent notation
-/// (JS switches below 1e-6 / at 1e21) — the caller falls back to JS there.
+/// Grouped decimal in `Intl.NumberFormat`'s (default, en) shape.
+///
+/// M25: the digits must come from a plain decimal rendering, NOT from
+/// [`js_number_str`] — that helper mirrors Node's ERROR-message formatter and
+/// inserts `_` above 2^32, so `format(5_000_000_000)` became
+/// `5,_00,0_0,00_,000`. And `Intl` never switches to exponent notation:
+/// `format(1e21)` is `1,000,000,000,000,000,000,000` and `format(1e-7)` rounds
+/// to `0` at the default 3 fraction digits. The old range bail (`None` below
+/// 1e-6 / at 1e21) pushed those into a JS fallback that grouped the exponent
+/// string itself (`1e,+21`, `1,e-7`). Rust's `Display` for f64 renders the
+/// full decimal form, which is exactly the digit source `Intl` needs; the
+/// fraction is truncated to `max_frac` and trailing zeros beyond `min_frac`
+/// are trimmed, so a rounded-to-zero value prints `0`, not `0.000`.
 fn intl_format_number(n: f64, min_frac: f64, max_frac: f64) -> Option<String> {
     if !n.is_finite() {
         return Some(js_number_str(n));
     }
-    let abs = n.abs();
-    if n != 0.0 && !(1e-6..1e21).contains(&abs) {
-        return None;
-    }
     let negative = n < 0.0;
-    let mut text = js_number_str(abs);
+    let mut text = format!("{}", n.abs());
     let min_frac = min_frac.clamp(0.0, 100.0) as usize;
     let max_frac = max_frac.clamp(0.0, 100.0).max(min_frac as f64) as usize;
     // Split in place: the integer digits stay in `text`'s buffer, where the
@@ -2333,6 +2340,11 @@ fn intl_format_number(n: f64, min_frac: f64, max_frac: f64) -> Option<String> {
     };
     if fraction.len() > max_frac {
         fraction.truncate(max_frac);
+    }
+    // `Intl` prints the minimum digits only; zero padding past the value's
+    // own precision is not shown at `min_frac == 0` (1e-7 => "0").
+    while fraction.len() > min_frac && fraction.ends_with('0') {
+        fraction.pop();
     }
     while fraction.len() < min_frac {
         fraction.push('0');
@@ -2360,7 +2372,12 @@ fn intl_format_number(n: f64, min_frac: f64, max_frac: f64) -> Option<String> {
 /// UTC `YYYY-MM-DD HH:mm:ss` (the Intl pad's documented approximation);
 /// `None` reproduces the JS `RangeError("Invalid time value")` path.
 fn intl_format_date_time(ms: f64) -> Option<String> {
-    if !ms.is_finite() {
+    // L30: ECMAScript TimeClip caps a valid Date at ±8.64e15 ms. Without this
+    // check `(ms as i64)` happily formatted year ~287396 values that JS
+    // rejects as `Invalid Date` (the native fast path returned a string where
+    // DateTimeFormat.format must throw RangeError).
+    const MAX_TIME_MS: f64 = 8.64e15;
+    if !ms.is_finite() || ms.abs() > MAX_TIME_MS {
         return None;
     }
     let secs = (ms as i64).div_euclid(1000);

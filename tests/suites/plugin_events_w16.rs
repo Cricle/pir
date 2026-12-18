@@ -434,6 +434,9 @@ fn expected_builtin_events() -> Vec<(&'static str, EventInterest)> {
                 "tool_execution_start".to_owned(),
                 "tool_execution_end".to_owned(),
                 "agent_before_settle".to_owned(),
+                // Main-agent usage for the panel's Usage line and the delivery
+                // report; only governed sessions book it (`handles_event_now`).
+                "message_end".to_owned(),
             ]),
         ),
         // The two mode plugins are a definition plus their own tool/command

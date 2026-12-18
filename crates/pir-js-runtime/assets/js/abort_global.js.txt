@@ -163,17 +163,30 @@
       static any(signals) {
         const combined = new AbortSignal(kInternal);
         const list = Array.isArray(signals) ? signals : [];
+        // M38: when the combined signal settles, every listener installed on
+        // a source signal is removed. Without this, a long-lived source (a
+        // session-wide shutdown signal) accumulates one listener per
+        // `AbortSignal.any` call and leaks the combined signal's closure.
+        const cleanups = [];
+        const cleanup = () => {
+          while (cleanups.length > 0) cleanups.pop()();
+        };
         for (let i = 0; i < list.length; i++) {
           const source = list[i];
           if (!source || typeof source.addEventListener !== "function") continue;
           if (source.aborted) {
+            cleanup();
             signalAbort(combined, source.reason);
             return combined;
           }
-          source.addEventListener("abort", function () {
+          const onAbort = () => {
+            cleanup();
             if (!combined.aborted) signalAbort(combined, source.reason);
-          });
+          };
+          source.addEventListener("abort", onAbort);
+          cleanups.push(() => source.removeEventListener("abort", onAbort));
         }
+        combined.addEventListener("abort", cleanup, { once: true });
         return combined;
       }
     }

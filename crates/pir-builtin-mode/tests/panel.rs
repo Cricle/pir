@@ -35,6 +35,10 @@ fn snapshot() -> ForemanSnapshot {
         accepts_plans: false,
         contract: false,
         plan: None,
+        workers: Vec::new(),
+        usage: Default::default(),
+        report: None,
+        delegates: true,
     }
 }
 
@@ -263,7 +267,7 @@ fn every_panel_row_fits_a_narrow_terminal() {
     ));
     for line in panel_lines(&snapshot, 40) {
         assert!(
-            line.chars().count() <= 40,
+            pir_builtin_mode::panel::clip_width(&line) <= 40,
             "row overflows the width: {line:?}"
         );
     }
@@ -553,7 +557,7 @@ fn every_plan_row_fits_a_narrow_terminal() {
     }
     for line in panel_lines(&snapshot, 40) {
         assert!(
-            line.chars().count() <= 40,
+            pir_builtin_mode::panel::clip_width(&line) <= 40,
             "row overflows the width: {line:?}"
         );
     }
@@ -680,6 +684,7 @@ fn normal_snapshot() -> ForemanSnapshot {
     let mut snapshot = snapshot();
     snapshot.mode = Some(ModeId::normal());
     snapshot.phase = None;
+    snapshot.delegates = false;
     snapshot
 }
 
@@ -851,4 +856,330 @@ fn a_contract_without_a_sidecar_still_points_at_the_plan_panel() {
     let line = normal_band(&snapshot, 160).expect("a contract grows the band");
     assert!(line.ends_with("ctrl+shift+n"), "{line}");
     assert!(!line.contains("ctrl+shift+m"), "{line}");
+}
+
+// ---------------------------------------------------------------------------
+// Live worker rows, usage, action banner and last delivery
+// ---------------------------------------------------------------------------
+
+fn worker_line(agent: &str, state: &str, tokens: u64) -> pir_builtin_mode::panel::WorkerLine {
+    pir_builtin_mode::panel::WorkerLine {
+        agent: agent.to_owned(),
+        task: "write the file".to_owned(),
+        state: state.to_owned(),
+        elapsed_ms: 12_300,
+        turns: 3,
+        tokens,
+        input: tokens / 2,
+        output: tokens / 4,
+        cache_read: tokens / 4,
+        cost: 0.02,
+        last: "edited src/a.rs".to_owned(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_panel_lists_workers_with_what_they_are_doing() {
+    let mut snapshot = snapshot();
+    snapshot.workers = vec![
+        worker_line("worker", "running", 4_200),
+        worker_line("reviewer", "done", 1_800),
+    ];
+    snapshot.usage.worker_tokens = 6_000;
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(
+        joined.contains("Workers: 2 total (1 running · 1 done)"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(
+            "◐ worker · write the file · running · 12.3s · 3 turns · 4.2k tok · edited src/a.rs"
+        ),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("✓ reviewer · write the file · done · 12.3s · 3 turns · 1.8k tok"),
+        "{joined}"
+    );
+    // The band carries the same pulse in its compressed vocabulary.
+    let band = status_band(&snapshot, 400).unwrap_or_default();
+    assert!(band.contains("workers 1 running · 1 done"), "{band}");
+    assert!(band.contains("6.0k tok"), "{band}");
+}
+
+#[test]
+fn the_worker_list_is_capped_to_the_newest_rows() {
+    let mut snapshot = snapshot();
+    // Distinguishable tasks: with 11 runs the cap must keep the NEWEST eight
+    // (the activity board appends), not the oldest.
+    snapshot.workers = (0..11)
+        .map(|index| {
+            let mut worker = worker_line("worker", "done", 100 * (index + 1));
+            worker.task = format!("task {index}");
+            worker
+        })
+        .collect();
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(joined.contains("… +3 more"), "{joined}");
+    assert_eq!(joined.matches("✓ worker").count(), 8, "{joined}");
+    assert!(joined.contains("task 10"), "{joined}");
+    assert!(!joined.contains("task 0 ·"), "{joined}");
+}
+
+#[test]
+fn the_usage_line_splits_main_and_workers_and_shows_cache_context() {
+    use pir_builtin_mode::panel::UsageLine;
+    let mut snapshot = snapshot();
+    snapshot.usage = UsageLine {
+        main_tokens: 42_000,
+        worker_tokens: 86_000,
+        input: 60_000,
+        output: 12_000,
+        cache_read: 56_000,
+        // Large enough that including cache_write in the denominator changes
+        // the rounded answer (46% vs 48%): pins the denominator definition.
+        cache_write: 5_000,
+        cost: 0.42,
+        turns: 7,
+        context_tokens: Some(34_000),
+        context_window: Some(100_000),
+    };
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(
+        joined.contains(
+            "Usage: 128k tok (main 42k · workers 86k · cache 46% · 7 turns · $0.42) · context 34%"
+        ),
+        "{joined}"
+    );
+    let band = status_band(&snapshot, 400).unwrap_or_default();
+    assert!(band.contains("128k tok"), "{band}");
+}
+
+#[test]
+fn a_pending_approval_keeps_its_band_segment_before_token_stats() {
+    let mut snapshot = snapshot();
+    snapshot.pending.push(ApprovalRecord::requested(
+        "w1".to_owned(),
+        "call".to_owned(),
+        "delegate a worker".to_owned(),
+    ));
+    snapshot.workers = vec![worker_line("worker", "running", 123_456)];
+    snapshot.usage = pir_builtin_mode::panel::UsageLine {
+        main_tokens: 64_000,
+        worker_tokens: 64_000,
+        ..Default::default()
+    };
+    // A mid-width row fits mode + workers + `/approvals` but not the token
+    // stat: the action must survive, the number may fall off.
+    let band = status_band(&snapshot, 72).unwrap_or_default();
+    assert!(band.contains("/approvals"), "{band}");
+    assert!(!band.contains("128k tok"), "{band}");
+}
+
+#[test]
+fn the_action_banner_names_the_next_step_for_each_state() {
+    // A pending approval leads: approve/deny/feedback.
+    let mut pending = snapshot();
+    pending.pending.push(ApprovalRecord::requested(
+        "w1".to_owned(),
+        "call".to_owned(),
+        "delegate a worker".to_owned(),
+    ));
+    let joined = panel_lines(&pending, 400).join("\n");
+    assert!(
+        joined.contains("Action needed: 1 approval waiting — decide with /approvals"),
+        "{joined}"
+    );
+
+    // Interactive panel: same banner, with the keys.
+    let interactive =
+        pir_builtin_mode::panel::panel_lines_with_selection(&pending, 400, Some(0)).join("\n");
+    assert!(
+        interactive.contains(
+            "Action needed: 1 approval waiting — a approve · d deny · r deny with feedback"
+        ),
+        "{interactive}"
+    );
+
+    // Verified WITH a report: done, report ready.
+    let mut verified = snapshot();
+    verified.phase = Some(Phase::Verified);
+    verified.report = Some(pir_builtin_mode::panel::ReportLine {
+        verdict: "verified".to_owned(),
+        changed_files: vec!["src/a.rs".to_owned()],
+        reason: None,
+    });
+    let joined = panel_lines(&verified, 400).join("\n");
+    assert!(
+        joined.contains("Done — delivery report ready (/foreman report)"),
+        "{joined}"
+    );
+
+    // Verified without one (an approved plan's contract completes in Normal
+    // mode): do not promise `/foreman report` has something.
+    let mut verified_plan = normal_snapshot();
+    verified_plan.phase = Some(Phase::Verified);
+    verified_plan.contract = true;
+    let joined = panel_lines(&verified_plan, 400).join("\n");
+    assert!(joined.contains("Done — verified"), "{joined}");
+    assert!(!joined.contains("delivery report ready"), "{joined}");
+
+    // Unverified with a report: point at it for the reason.
+    let mut unverified = snapshot();
+    unverified.phase = Some(Phase::Unverified);
+    unverified.report = Some(pir_builtin_mode::panel::ReportLine {
+        verdict: "unverified".to_owned(),
+        changed_files: Vec::new(),
+        reason: Some("no reviewer PASS".to_owned()),
+    });
+    let joined = panel_lines(&unverified, 400).join("\n");
+    assert!(
+        joined.contains("Action needed: result UNVERIFIED"),
+        "{joined}"
+    );
+    assert!(joined.contains("/foreman report shows why"), "{joined}");
+
+    // Unverified without one (a Normal contract): no dangling report pointer.
+    let mut unverified_contract = normal_snapshot();
+    unverified_contract.phase = Some(Phase::Unverified);
+    unverified_contract.contract = true;
+    let joined = panel_lines(&unverified_contract, 400).join("\n");
+    assert!(
+        joined.contains("Action needed: result UNVERIFIED — send a new task or /mode normal"),
+        "{joined}"
+    );
+    assert!(!joined.contains("/foreman report shows why"), "{joined}");
+
+    // Working: no action needed.
+    let joined = panel_lines(&snapshot(), 400).join("\n");
+    assert!(
+        joined.contains("No action needed — foreman is working"),
+        "{joined}"
+    );
+
+    // Idle foreman: ready for a task.
+    let mut idle = snapshot();
+    idle.phase = Some(Phase::Idle);
+    let joined = panel_lines(&idle, 400).join("\n");
+    assert!(
+        joined.contains("Ready — type a task to delegate"),
+        "{joined}"
+    );
+
+    // Idle non-delegating mode: the prompt is capability-driven, not a
+    // hardcoded label match.
+    let mut idle_other = snapshot();
+    idle_other.mode = Some(ModeId::new("audit"));
+    idle_other.phase = Some(Phase::Idle);
+    idle_other.delegates = false;
+    let joined = panel_lines(&idle_other, 400).join("\n");
+    assert!(joined.contains("Ready — type a task to start"), "{joined}");
+    assert!(!joined.contains("to delegate"), "{joined}");
+}
+
+#[test]
+fn the_panel_points_at_the_last_delivery_report() {
+    use pir_builtin_mode::panel::ReportLine;
+    let mut snapshot = snapshot();
+    snapshot.report = Some(ReportLine {
+        verdict: "verified".to_owned(),
+        changed_files: vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()],
+        reason: None,
+    });
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(
+        joined.contains("Last delivery: VERIFIED · 2 files · /foreman report"),
+        "{joined}"
+    );
+    // An unverified report's reason is shown on the row, not dead data.
+    snapshot.report = Some(ReportLine {
+        verdict: "unverified".to_owned(),
+        changed_files: Vec::new(),
+        reason: Some("reviewer FAIL — missing test\nsecond line".to_owned()),
+    });
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(
+        joined
+            .contains("Last delivery: UNVERIFIED · reviewer FAIL — missing test · /foreman report"),
+        "{joined}"
+    );
+    // An empty verdict still renders a sane row.
+    let empty = ReportLine::default().summary();
+    assert_eq!(empty, "Last delivery: UNKNOWN · /foreman report");
+}
+
+#[test]
+fn every_worker_and_usage_row_fits_a_narrow_terminal() {
+    let mut snapshot = snapshot();
+    snapshot.workers = vec![worker_line("worker", "running", 123_456)];
+    snapshot.usage = pir_builtin_mode::panel::UsageLine {
+        main_tokens: 42_000,
+        worker_tokens: 86_000,
+        context_tokens: Some(34_000),
+        context_window: Some(100_000),
+        ..Default::default()
+    };
+    snapshot.report = Some(pir_builtin_mode::panel::ReportLine {
+        verdict: "unverified".to_owned(),
+        changed_files: vec!["a/very/long/path.rs".to_owned()],
+        reason: Some("no reviewer PASS".to_owned()),
+    });
+    // A CJK task is double-width: a row that passes a char count would still
+    // overflow the terminal, so the fixture exercises display columns.
+    snapshot.workers[0].task = "写一个很长的中文任务描述用来测试窄终端的折行与裁剪行为".to_owned();
+    snapshot.workers[0].last = "编辑了 src/很长的文件路径.rs".to_owned();
+    for line in panel_lines(&snapshot, 40) {
+        assert!(
+            pir_builtin_mode::panel::clip_width(&line) <= 40,
+            "row overflows the width: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn a_dropped_higher_priority_band_segment_is_not_replaced_by_a_lower_one() {
+    // `/approvals` outranks the token stat: at a width where the action does
+    // not fit, the shorter `128k tok` must not take its place.
+    let mut snapshot = snapshot();
+    snapshot.pending.push(ApprovalRecord::requested(
+        "w1".to_owned(),
+        "call".to_owned(),
+        "delegate a worker".to_owned(),
+    ));
+    snapshot.usage = pir_builtin_mode::panel::UsageLine {
+        main_tokens: 64_000,
+        worker_tokens: 64_000,
+        ..Default::default()
+    };
+    for width in 24..=90 {
+        let band = status_band(&snapshot, width).unwrap_or_default();
+        if band.contains("tok") && !band.contains("/approvals") {
+            panic!("width {width}: token stat replaced the approval action: {band:?}");
+        }
+    }
+}
+
+#[test]
+fn formatting_boundaries_roll_into_the_next_unit() {
+    use pir_builtin_mode::panel::{format_elapsed_ms, format_percent, format_tokens};
+    assert_eq!(format_elapsed_ms(59_949), "59.9s");
+    assert_eq!(format_elapsed_ms(59_950), "1m00s");
+    assert_eq!(format_tokens(9_999_999), "10M");
+    assert_eq!(format_tokens(9_949_999), "9.9M");
+    assert_eq!(format_percent(9.99), "10%");
+    assert_eq!(format_percent(5.4), "5.4%");
+    assert_eq!(format_percent(0.4), "0.4%");
+}
+
+#[test]
+fn the_context_only_usage_line_uses_the_shared_percent_precision() {
+    let mut snapshot = snapshot();
+    snapshot.usage = pir_builtin_mode::panel::UsageLine {
+        context_tokens: Some(5_400),
+        context_window: Some(100_000),
+        ..Default::default()
+    };
+    let joined = panel_lines(&snapshot, 400).join("\n");
+    assert!(joined.contains("Usage: context 5.4%"), "{joined}");
 }

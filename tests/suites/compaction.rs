@@ -18,14 +18,16 @@ use pir::compaction::algorithm::{
     should_compact_tokens, CompactionConfig, CutEntry, CutPointResult,
 };
 use pir::compaction::prompts::{
-    truncate_for_summary, COMPACTION_SUMMARY_PREFIX, SUMMARIZATION_PROMPT,
-    SUMMARIZATION_SYSTEM_PROMPT, TOOL_RESULT_MAX_CHARS, TURN_PREFIX_SUMMARIZATION_PROMPT,
+    truncate_for_summary, COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX,
+    SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT, TOOL_RESULT_MAX_CHARS,
+    TURN_PREFIX_SUMMARIZATION_PROMPT,
 };
 use pir::compaction::{
     calculate_context_tokens, compact_context, compaction_fn, prepare_compaction_refs_forced,
     prepare_compaction_refs_with_keep, recover_from_overflow, serialize_conversation,
     summarization_max_tokens, turn_prefix_max_tokens, CompleteFn, PathEntry,
 };
+use pir::session_manager::projection::user_text_message;
 
 // ---------------------------------------------------------------------------
 // Message / model helpers
@@ -2173,4 +2175,122 @@ fn p21_bin096_shared_branch_matches_owned_meta() {
     assert_eq!(pair.0, with_shared, "the fused estimate matches");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// M42: overflow recovery keeps the previous summary (and its evidence)
+// ---------------------------------------------------------------------------
+
+/// M42: a SECOND overflow recovery must extend the summary the first one
+/// produced, not replace it.
+///
+/// `recover_from_overflow` used to pass `previous_summary: None` to the
+/// compaction, so the retry's summary started from scratch: the goal,
+/// decisions and deterministic evidence the earlier compaction established
+/// vanished from the transcript on the second overflow — exactly when the
+/// session is long enough that they matter most. The summarizer must receive
+/// the head summary inside `<previous-summary>`, which is upstream's
+/// incremental `update` prompt.
+#[tokio::test]
+async fn overflow_recovery_carries_the_previous_summary_into_the_next_one() {
+    let model = test_model(36_384, 8192);
+    let config = compact_config();
+    let captured: CapturedContexts = Arc::new(Mutex::new(Vec::new()));
+
+    // An already-compacted context: the compaction summary heads the message
+    // list, followed by the retained tail and the failed attempt.
+    let mut conversation = vec![user_text_message(
+        &format!(
+            "{COMPACTION_SUMMARY_PREFIX}## Goal\n- keep the build green\n\
+             \n## Evidence (deterministic)\n### Modified files\n- src/lib.rs\n\
+             {COMPACTION_SUMMARY_SUFFIX}"
+        ),
+        1,
+    )];
+    conversation.extend(tool_turn_conversation());
+    conversation.push(assistant_msg(
+        vec![text_block("overflowed again")],
+        StopReason::Error,
+        Usage::default(),
+    ));
+
+    let recovered = recover_from_overflow(
+        context_of(conversation),
+        "prompt is too long: 40000 tokens > 36384 maximum",
+        &model,
+        Arc::new(fake_complete(
+            "## Goal\n- extended summary",
+            captured.clone(),
+        )),
+        &config,
+    )
+    .await
+    .expect("the second overflow recovery compacts");
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "one summarizer call: {captured:?}");
+    let prompt = prompt_text_of(&captured[0]);
+    assert!(
+        prompt.contains("<previous-summary>"),
+        "the previous summary block must be present: {prompt}"
+    );
+    assert!(
+        prompt.contains("keep the build green"),
+        "the earlier goal survives into the summarizer input: {prompt}"
+    );
+    assert!(
+        prompt.contains("## Evidence (deterministic)") && prompt.contains("- src/lib.rs"),
+        "the earlier deterministic evidence survives too: {prompt}"
+    );
+    // The incremental path uses the UPDATE prompt, not the from-scratch one.
+    assert!(
+        prompt.contains("NEW conversation messages to incorporate into the existing summary"),
+        "the update (not the from-scratch) instructions are used: {prompt}"
+    );
+    drop(captured);
+
+    // The replacement summary still leads the rebuilt context.
+    match recovered.messages.first() {
+        Some(Message::User(user)) => match &user.content[0] {
+            ContentBlock::Text(text) => {
+                assert!(text.text.starts_with(COMPACTION_SUMMARY_PREFIX));
+                assert!(text.text.contains("extended summary"));
+            }
+            other => panic!("expected text block, got {other:?}"),
+        },
+        other => panic!("expected the summary head, got {other:?}"),
+    }
+}
+
+/// M42 (negative): a context WITHOUT a leading compaction summary still uses
+/// the from-scratch prompt (the previous-summary path must not fire by
+/// accident on an uncompacted transcript).
+#[tokio::test]
+async fn overflow_recovery_without_a_prior_summary_uses_the_plain_prompt() {
+    let model = test_model(36_384, 8192);
+    let config = compact_config();
+    let captured: CapturedContexts = Arc::new(Mutex::new(Vec::new()));
+
+    let mut conversation = tool_turn_conversation();
+    conversation.push(assistant_msg(
+        vec![text_block("overflowed")],
+        StopReason::Error,
+        Usage::default(),
+    ));
+    recover_from_overflow(
+        context_of(conversation),
+        "overflow",
+        &model,
+        Arc::new(fake_complete("## Goal\n- first summary", captured.clone())),
+        &config,
+    )
+    .await
+    .expect("recovery compacts");
+
+    let captured = captured.lock().unwrap();
+    let prompt = prompt_text_of(&captured[0]);
+    assert!(
+        !prompt.contains("<previous-summary>"),
+        "an uncompacted context has no previous summary: {prompt}"
+    );
 }

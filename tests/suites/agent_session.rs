@@ -9772,3 +9772,265 @@ async fn appended_usage_sums_into_session_stats_like_the_runs_own_usage() {
         "usage entries add no context messages"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M73: ephemeral length recovery covers the length+tool-calls shape
+// ---------------------------------------------------------------------------
+
+/// M73: an EPHEMERAL run (no session) whose recoverable `length` terminal
+/// carries tool calls must still recover.
+///
+/// A length stop appends synthetic "was not executed" results AFTER its
+/// assistant, so the transcript tail is assistant + results. The old gate
+/// tested `matches!(messages.last(), Assistant)`, which is false for exactly
+/// that shape: recovery was skipped entirely, the ephemeral history kept the
+/// orphaned results, and the next prompt re-overflowed. The gate now uses the
+/// same `trailing_attempt_ordinals` the session-backed path uses, and the
+/// recovery basis removes the WHOLE attempt (assistant + results), not just
+/// the assistant.
+#[tokio::test]
+async fn ephemeral_length_with_tool_calls_still_recovers_once() {
+    let temp = TempDir::new("ephemeral-length-tools");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_responder = calls.clone();
+    let registry = fake_registry(Arc::new(move |index, context| {
+        calls_for_responder.fetch_add(1, Ordering::SeqCst);
+        if context.system_prompt.as_deref()
+            == Some(pir::compaction::prompts::SUMMARIZATION_SYSTEM_PROMPT)
+        {
+            return assistant(vec![text("checkpoint summary")], StopReason::Stop);
+        }
+        match index {
+            // Setup turn that gives the recovery a cut point.
+            0 => assistant(vec![tool_call("setup", "big")], StopReason::ToolUse),
+            1 => assistant(vec![text("ready")], StopReason::Stop),
+            // The recoverable length terminal WITH tool calls: the run then
+            // appends synthetic error results for them.
+            2 => assistant(
+                vec![text("partial"), tool_call("call-a", "echo")],
+                StopReason::Length,
+            ),
+            _ => {
+                // The retry must see the compaction summary and no orphaned
+                // result from the failed attempt.
+                assert!(
+                    context.messages.iter().any(|message| matches!(message,
+                        Message::User(user)
+                            if user.content.iter().any(|block| matches!(block,
+                                ContentBlock::Text(text)
+                                    if text.text.starts_with(
+                                        pir::compaction::prompts::COMPACTION_SUMMARY_PREFIX
+                                    )
+                            ))
+                    )),
+                    "compaction summary missing from the retry request: {:?}",
+                    context.messages
+                );
+                assert!(
+                    !context.messages.iter().any(|message| matches!(message,
+                        Message::ToolResult(result) if result.tool_call_id == "call-a"
+                    )),
+                    "the orphaned result of the failed attempt leaked into the retry: {:?}",
+                    context.messages
+                );
+                assert!(
+                    !context.messages.iter().any(|message| matches!(message,
+                        Message::Assistant(assistant) if assistant.stop_reason == StopReason::Length
+                    )),
+                    "the failed assistant leaked into the retry: {:?}",
+                    context.messages
+                );
+                assistant(vec![text("recovered after compaction")], StopReason::Stop)
+            }
+        }
+    }));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(BigResultTool));
+    // A large window keeps the threshold compaction idle; the recovery cut
+    // comes from the keep-recent budget.
+    let mut model = fake_model();
+    model.context_window = 1_000_000;
+    let agent = Arc::new(AgentSession::new(AgentSessionConfig {
+        performance: Default::default(),
+        provider_registry: registry,
+        model,
+        api_key: None,
+        thinking: ThinkingLevel::Off,
+        tools,
+        session: None,
+        compaction: Some(pir::compaction::CompactionConfig {
+            keep_recent_tokens: 500,
+            ..pir::compaction::CompactionConfig::default()
+        }),
+        max_turns: 4,
+        system_prompt: None,
+        cwd: Some(temp.0.clone()),
+        event_stream: None,
+        extensions: None,
+        tool_selection: None,
+        phone_child: None,
+    }));
+
+    // A length turn WITH tool calls normally continues (the synthetic results
+    // invite a re-issue); end it explicitly so the run's trailing shape is
+    // assistant(length) -> result, exactly the shape this test is about.
+    agent.set_finish_turn(Some(Arc::new(|turn: FinishTurnContext| {
+        Box::pin(async move {
+            (turn.message.stop_reason == StopReason::Length).then_some(FinishTurnAction::End)
+        })
+    })));
+
+    agent
+        .prompt("setup", event_handler(EventLog::default()))
+        .await
+        .expect("setup prompt");
+    let terminal = agent
+        .prompt("hi", event_handler(EventLog::default()))
+        .await
+        .expect("the length-plus-tool-calls run must recover, not fail");
+
+    assert_eq!(
+        text_of_message(&Message::Assistant(terminal.clone())).as_deref(),
+        Some("recovered after compaction")
+    );
+    let transcript = agent.transcript().await;
+    assert!(
+        !transcript.iter().any(|message| matches!(message,
+            Message::ToolResult(result) if result.tool_call_id == "call-a"
+        )),
+        "the ephemeral history kept the failed attempt's result: {transcript:?}"
+    );
+    // Exactly one recovery: setup (2 calls) + failed attempt + summarizer +
+    // retry = 5.
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "one compact-and-retry, not a retry loop"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M1: a failed post-run batch still omits the persisted recovery attempt
+// ---------------------------------------------------------------------------
+
+/// M1: when the post-run persistence batch FAILS, the recovery omission must
+/// still run over what the per-message sink already committed.
+///
+/// The sink persists each message at its own `message_end`, so the failed
+/// overflow/length attempt can already be in storage when the batch (which
+/// only covers the unhandled remainder) errors. Bubbling the error up without
+/// the omission left a durable attempt whose derived results never became
+/// model-visible — the orphan-pair shape #11227 is about; the next open would
+/// replay it and providers reject unpaired `toolResult`s.
+#[tokio::test]
+async fn a_failed_post_run_batch_still_omits_the_attempt() {
+    let temp = TempDir::new("failed-batch-omission");
+    let session = SessionManager::create(".", &temp.0).expect("create session");
+    let session_path = session.path().to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_responder = calls.clone();
+    let registry = fake_registry(Arc::new(move |index, _context| {
+        calls_for_responder.fetch_add(1, Ordering::SeqCst);
+        match index {
+            0 => assistant(vec![tool_call("setup-big", "big")], StopReason::ToolUse),
+            1 => assistant(vec![text("ready")], StopReason::Stop),
+            // The recoverable length terminal with one tool call, ending the
+            // run right there (see `set_finish_turn` below).
+            _ => assistant(
+                vec![text("partial"), tool_call("call-a", "echo")],
+                StopReason::Length,
+            ),
+        }
+    }));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(BigResultTool));
+    tools.register(Arc::new(EchoTool));
+    let mut model = fake_model();
+    model.context_window = 1_000_000;
+    let agent = Arc::new(AgentSession::new(AgentSessionConfig {
+        performance: Default::default(),
+        provider_registry: registry,
+        model,
+        api_key: None,
+        thinking: ThinkingLevel::Off,
+        tools,
+        session: Some(session),
+        compaction: Some(pir::compaction::CompactionConfig {
+            keep_recent_tokens: 500,
+            ..pir::compaction::CompactionConfig::default()
+        }),
+        max_turns: 4,
+        system_prompt: None,
+        cwd: Some(temp.0.clone()),
+        event_stream: None,
+        extensions: None,
+        tool_selection: None,
+        phone_child: None,
+    }));
+    // End the length turn explicitly: the trailing shape is
+    // assistant(length) -> its synthetic result, which is what the omission
+    // must pair.
+    agent.set_finish_turn(Some(Arc::new(|turn: FinishTurnContext| {
+        Box::pin(async move {
+            (turn.message.stop_reason == StopReason::Length).then_some(FinishTurnAction::End)
+        })
+    })));
+
+    agent
+        .prompt("setup", event_handler(EventLog::default()))
+        .await
+        .expect("setup prompt");
+    // Fail the post-run batch. The sink still wrote the attempt's assistant at
+    // its `message_end`, so the attempt IS in storage when the batch errors
+    // (its failing row is the synthetic result, which the batch owns because
+    // the sink stops appending after its first failure... the sink's failure
+    // is what puts the batch in charge, so arm it BEFORE the prompt).
+    // Fail EVERY append from here on: prompt 2's starting message already
+    // landed (the arm happens after prompt 1), the attempt's own sink write is
+    // the first failure, and the post-run batch that takes over the tail fails
+    // too. That is the shape this regression is about: the attempt's assistant
+    // IS in storage, its derived result is not, and neither writer can fix it.
+    // Prompt 2's appends are: the starting user message, the length
+    // assistant (each via the per-message sink), then its synthetic result.
+    // Let the first TWO land and fail everything after: the attempt's
+    // assistant is in storage, its result is not, and the post-run batch that
+    // owns the result cannot write it either.
+    // Fail every TOOL-RESULT append from here on. Prompt 2's starting message
+    // and the attempt's assistant still land (their own sink writes), but the
+    // result row cannot be written by the sink OR by the post-run batch that
+    // takes over the tail. The recovery omission's `context_edit` rows are a
+    // different kind, so they still land — the fix's whole point: the
+    // assistant that DID reach storage must not stay model-visible without its
+    // pair.
+    let armed = agent
+        .with_session_manager(|manager| {
+            manager.fail_tool_result_appends_from_now_for_test(
+                pir::session_manager::AppendFailure::BeforeWrite,
+            );
+            manager.path().to_path_buf()
+        })
+        .await;
+    assert_eq!(armed.as_deref(), Some(session_path.as_path()));
+    let result = agent.prompt("hi", event_handler(EventLog::default())).await;
+    assert!(
+        result.is_err(),
+        "the run reports the persistence failure: {:?}",
+        result.map(|m| m.stop_reason)
+    );
+
+    // Whatever the run reported, storage must never hold a model-visible
+    // half-pair: every stored attempt entry is omitted by a context edit.
+    let reopened = SessionManager::open(&session_path).expect("reopen session");
+    let branch = reopened.branch_entries(None).expect("branch entries");
+    let attempt = stored_attempt_entry_ids(&branch);
+    let omitted = omitted_entry_ids(&branch);
+    for entry_id in &attempt {
+        assert!(
+            omitted.contains(entry_id),
+            "stored attempt entry {entry_id} is visible without its pair \
+             (attempt: {attempt:?}, omitted: {omitted:?})"
+        );
+    }
+    let projected = reopened.build_context_entries().expect("context entries");
+    assert_tool_pairs(&projected);
+}

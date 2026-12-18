@@ -3839,7 +3839,15 @@ fn rewrite_update_extension(mut args: Vec<String>) -> Vec<String> {
 /// clap. Returns the cleaned argv and the collected unknown-flag map.
 fn hoist_models_flag(mut args: Vec<String>) -> Vec<String> {
     // `pir update --models` reuses the long as a bool; never rewrite it.
-    if args.iter().any(|arg| arg == "update") {
+    //
+    // M7: the subcommand is recognised ONLY in the first position, exactly like
+    // `rewrite_update_extension` (upstream `const [rawCommand, ...rest] =
+    // args`). The pre-fix scan tested EVERY argument, so a prompt or a flag
+    // value that happened to be the word "update" (`pir --print "update the
+    // docs" --models a,b`) silently disabled the hoist — and because `--models`
+    // is deliberately NOT a global clap flag, the flag after a positional then
+    // failed to parse at all.
+    if args.first().map(String::as_str) == Some("update") {
         return args;
     }
     let mut index = 0;

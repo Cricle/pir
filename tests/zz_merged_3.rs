@@ -46,6 +46,8 @@ mod dry_convergence;
 mod durable_session_lane_e;
 #[path = "e2e_cli_agent_session.rs"]
 mod e2e_cli_agent_session;
+#[path = "ext_shim_h6_h9_h10_h11.rs"]
+mod ext_shim_h6_h9_h10_h11;
 #[path = "extension_background_preemption.rs"]
 mod extension_background_preemption;
 #[path = "g_extensions.rs"]

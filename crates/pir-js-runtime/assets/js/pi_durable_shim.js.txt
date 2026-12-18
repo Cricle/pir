@@ -11510,10 +11510,24 @@ class CodemodeCall {
 			// Harness. That decides nothing about the script: store nothing and end with this invocation, so a later attempt
 			// replays it.
 			if (!result.ok && result.error.kind === "aborted" && !this.controller.signal.aborted) {
-				await new Promise      ((resolve) => {
-					if (context.abortSignal === undefined || context.abortSignal.aborted) resolve();
-					else context.abortSignal.addEventListener("abort", () => resolve(), { once: true });
-				});
+				// The host may close the sandbox before it aborts the call's
+				// signal (shutdown order is not guaranteed). Wait briefly for
+				// that abort so the call reports the real reason, but never
+				// indefinitely: a host that closed the sandbox without ever
+				// aborting leaves a wait for the event hanging the call.
+				if (context.abortSignal !== undefined && !context.abortSignal.aborted) {
+					await new Promise      ((resolve) => {
+						const signal = context.abortSignal;
+						let timer;
+						const finish = () => {
+							if (timer !== undefined) clearTimeout(timer);
+							signal.removeEventListener("abort", finish);
+							resolve();
+						};
+						signal.addEventListener("abort", finish, { once: true });
+						timer = setTimeout(finish, 250);
+					});
+				}
 				context.abortSignal?.throwIfAborted();
 				throw new Error("The code mode sandbox was closed while the script ran");
 			}
@@ -12016,6 +12030,10 @@ class CodemodeCall {
 				}
 			}, this.context);
 		} catch (error) {
+			// L35: `committing` must never stay true. The catch used to
+			// return with the flag set, so a transient commit failure
+			// permanently wedged the journal (every later pump bailed).
+			this.committing = false;
 			this.fail(error);
 			return;
 		}

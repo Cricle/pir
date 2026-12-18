@@ -1917,6 +1917,16 @@ fn an_in_band_model_not_found_is_not_retryable_despite_a_503() {
         None,
         "no channel"
     ));
+    // L6: the spaced prose spelling is the same configuration error.
+    assert!(
+        !in_band_error_is_retryable(
+            Some(503),
+            None,
+            None,
+            "The requested model not found on this server"
+        ),
+        "the spaced 'model not found' spelling must be terminal too"
+    );
 }
 
 #[test]

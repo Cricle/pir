@@ -30,6 +30,8 @@ pub struct ToolOutputSource {
     pub output: String,
     /// Whether the call failed. Drives the title's tone, not the text.
     pub is_error: bool,
+    /// A plugin gate blocked the call (awaiting a decision).
+    pub blocked: bool,
     /// The call's argument summary (the same `bash: ls`-style line the block
     /// shows), so the viewer says which invocation it is showing.
     pub call_line: String,
@@ -211,18 +213,24 @@ impl ToolOutputOverlay {
     }
 
     fn title_line(&self) -> String {
-        let status = match self.source.exit {
-            Some(code) if self.source.is_error || code != 0 => format!(" · exit {code}"),
-            Some(_) => " · exit 0".to_owned(),
-            // An agent-side tool result carries no exit status at all (the
-            // bash tool only puts one in `details` when the output was
-            // truncated); a finished call must still read as finished, and
-            // "running" would be a lie about the block whose output this is.
-            None if self.source.is_error => " · failed".to_owned(),
-            None => " · done".to_owned(),
+        let status = if self.source.blocked && self.source.exit.is_none() {
+            " · blocked".to_owned()
+        } else {
+            match self.source.exit {
+                Some(code) if self.source.is_error || code != 0 => format!(" · exit {code}"),
+                Some(_) => " · exit 0".to_owned(),
+                // An agent-side tool result carries no exit status at all (the
+                // bash tool only puts one in `details` when the output was
+                // truncated); a finished call must still read as finished, and
+                // "running" would be a lie about the block whose output this is.
+                None if self.source.is_error => " · failed".to_owned(),
+                None => " · done".to_owned(),
+            }
         };
         with_theme(|theme| {
-            let tone = if self.source.is_error {
+            let tone = if self.source.blocked {
+                ThemeColor::Warning
+            } else if self.source.is_error {
                 ThemeColor::Error
             } else {
                 ThemeColor::Accent
@@ -307,6 +315,7 @@ pub fn latest_tool_output(entries: &[crate::app::ChatEntry]) -> Option<ToolOutpu
             tool_name,
             output,
             is_error,
+            blocked,
             pending,
             details,
             args,
@@ -334,6 +343,7 @@ pub fn latest_tool_output(entries: &[crate::app::ChatEntry]) -> Option<ToolOutpu
             exit,
             output: output.to_string(),
             is_error: *is_error,
+            blocked: *blocked,
             call_line,
         })
     })

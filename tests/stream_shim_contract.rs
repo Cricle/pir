@@ -264,6 +264,20 @@ export default (pi: any) => {
     // --- Web-streams interop ---------------------------------------------
     out.interop = [typeof (Duplex as any).fromWeb, typeof (Duplex as any).toWeb];
 
+    // --- async dispose with emitClose: false (M40) -----------------------
+    // `await using` must not hang for a stream that suppresses 'close'. The
+    // dispose settles from the destroy callback, not from the event.
+    out.hasAsyncDispose = typeof (Symbol as any).asyncDispose === "symbol";
+    if (out.hasAsyncDispose) {
+      const quiet = new Writable({ emitClose: false, write(_c: any, _e: any, cb: any) { cb(); } });
+      const settled = await Promise.race([
+        (quiet as any)[(Symbol as any).asyncDispose]().then(() => "settled"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 50)),
+      ]);
+      out.disposeSettled = settled;
+      out.disposeDestroyed = quiet.destroyed;
+    }
+
     globalThis.__streamShimContract = out;
   });
 };
@@ -407,4 +421,18 @@ async fn stream_shim_contract() {
 
     // Interop statics.
     assert_eq!(v["interop"], json!(["function", "function"]), "{v}");
+
+    // M40: emitClose:false must not hang async dispose.
+    assert_eq!(
+        v["hasAsyncDispose"], true,
+        "QuickJS must expose Symbol.asyncDispose for this test: {v}"
+    );
+    assert_eq!(
+        v["disposeSettled"], "settled",
+        "async dispose must settle with emitClose: false: {v}"
+    );
+    assert_eq!(
+        v["disposeDestroyed"], true,
+        "async dispose destroys the stream: {v}"
+    );
 }

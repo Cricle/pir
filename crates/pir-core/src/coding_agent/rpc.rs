@@ -2854,11 +2854,37 @@ fn source_info_value(info: &crate::extensions::SourceInfo) -> Value {
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// M6 seam: read one line from `bytes` with the production reader and report
+/// the outcome in a test-friendly form.
+///
+/// `Ok(Some(line))` for a decoded line, `Ok(None)` for a clean EOF, and the
+/// error variant name otherwise. Exercising the REAL reader (not a copy) is
+/// what pins the strict-UTF-8 contract.
+#[doc(hidden)]
+pub async fn read_json_line_for_test(bytes: &[u8]) -> Result<Option<String>, &'static str> {
+    let mut reader = tokio::io::BufReader::new(bytes);
+    match read_json_line(&mut reader, 1 << 20).await {
+        Ok(line) => Ok(line),
+        Err(LineReadError::Io(_)) => Err("io"),
+        Err(LineReadError::InvalidUtf8) => Err("invalid-utf8"),
+        Err(LineReadError::TooLong) => Err("too-long"),
+    }
+}
+
 /// Why reading one JSON line stopped.
 enum LineReadError {
-    /// Underlying I/O failure (including invalid UTF-8, matching the
-    /// previous `lines()` behavior of failing the read).
+    /// Underlying I/O failure.
     Io(std::io::Error),
+    /// The line's bytes are not valid UTF-8.
+    ///
+    /// M6: the decoder used to run `String::from_utf8_lossy`, silently
+    /// substituting U+FFFD for every bad byte. A mangled frame then either
+    /// parsed into something the peer never sent or produced a confusing JSON
+    /// error pointing at a valid-looking character, so the operator could not
+    /// tell corruption from a protocol mistake. This variant keeps the
+    /// previous `lines()` contract (invalid UTF-8 fails the read) and names the
+    /// real cause.
+    InvalidUtf8,
     /// More than the configured limit of bytes arrived without a newline.
     TooLong,
 }
@@ -2873,11 +2899,13 @@ async fn read_json_line<R: tokio::io::AsyncBufRead + Unpin>(
     limit: usize,
 ) -> Result<Option<String>, LineReadError> {
     let decode = |bytes: Vec<u8>| {
-        // Invalid UTF-8 is a parse error for THIS line, not a reason to tear
-        // down the whole RPC session: a malformed frame must get a `parse`
-        // response and the next command still works (the JSON parser rejects
-        // the replacement characters).
-        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        // M6: strict decoding. A lossy decode hid the corruption behind
+        // replacement characters, which either changed the JSON meaning or
+        // produced a parse error that pointed at a valid character.
+        match String::from_utf8(bytes) {
+            Ok(line) => Ok(Some(line)),
+            Err(_) => Err(LineReadError::InvalidUtf8),
+        }
     };
     let mut bytes: Vec<u8> = Vec::new();
     loop {
@@ -3223,6 +3251,28 @@ impl RpcServer {
                     Err(LineReadError::Io(error)) => {
                         eprintln!("pir rpc: stdin read failed: {error}");
                         break;
+                    }
+                    Err(LineReadError::InvalidUtf8) => {
+                        // M6: the bytes are not UTF-8, so there is no line to
+                        // parse. Report it as a parse failure (upstream's
+                        // "parse" command shape) and keep serving — the same
+                        // treatment a malformed JSON line gets below, which is
+                        // also why the connection is not torn down (the
+                        // remaining bytes may still be readable frames).
+                        eprintln!("pir rpc: stdin line is not valid UTF-8; ignoring it");
+                        if out
+                            .response(
+                                None,
+                                "parse",
+                                Err("Failed to parse command: line is not valid UTF-8".to_owned()),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            eprintln!("pir rpc: output writer closed; ending session");
+                            break;
+                        }
+                        continue;
                     }
                     Err(LineReadError::TooLong) => {
                         // An unterminated over-limit line cannot be skipped

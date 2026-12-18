@@ -3,12 +3,24 @@ use crate::{class::JsCell, function::Params, qjs, runtime::opaque::Opaque, Atom,
 use alloc::boxed::Box;
 use core::{any::TypeId, mem, panic::AssertUnwindSafe, ptr::NonNull};
 
+/// L43: user `JsClass` finalizers and tracers are safe Rust callbacks, so
+/// they can panic. A panic must never unwind across the `extern "C"` callback
+/// boundary into QuickJS — that is undefined behavior (and aborts on most
+/// toolchains). Run the vtable call under `catch_unwind` and swallow the
+/// panic; there is no JS frame to re-raise it in for GC callbacks.
+fn catch_ffi_panic<R>(f: impl FnOnce() -> R + core::panic::UnwindSafe) -> Option<R> {
+    match crate::util::catch_unwind(f) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+    }
+}
+
 /// FFI finalizer, destroying the object once it is delete by the Gc.
 pub(crate) unsafe extern "C" fn class_finalizer(rt: *mut qjs::JSRuntime, val: qjs::JSValue) {
     let class_id = Opaque::from_runtime_ptr(rt).get_class_id();
     let ptr = qjs::JS_GetOpaque(val, class_id);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
-    (ptr.as_ref().v_table.finalizer)(ptr);
+    let _ = catch_ffi_panic(AssertUnwindSafe(|| (ptr.as_ref().v_table.finalizer)(ptr)));
 }
 
 /// FFI finalizer, destroying the object once it is delete by the Gc.
@@ -16,7 +28,7 @@ pub(crate) unsafe extern "C" fn exotic_class_finalizer(rt: *mut qjs::JSRuntime, 
     let class_id = Opaque::from_runtime_ptr(rt).get_exotic_id();
     let ptr = qjs::JS_GetOpaque(val, class_id);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
-    (ptr.as_ref().v_table.finalizer)(ptr);
+    let _ = catch_ffi_panic(AssertUnwindSafe(|| (ptr.as_ref().v_table.finalizer)(ptr)));
 }
 
 /// FFI tracing function for non callable classes.
@@ -29,7 +41,9 @@ pub(crate) unsafe extern "C" fn class_trace(
     let ptr = qjs::JS_GetOpaque(val, class_id);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
     let tracer = Tracer::from_ffi(rt, mark_func);
-    (ptr.as_ref().v_table.trace)(ptr, tracer)
+    let _ = catch_ffi_panic(AssertUnwindSafe(|| {
+        (ptr.as_ref().v_table.trace)(ptr, tracer)
+    }));
 }
 
 /// FFI tracing function for non callable exotic classes.
@@ -42,7 +56,9 @@ pub(crate) unsafe extern "C" fn exotic_class_trace(
     let ptr = qjs::JS_GetOpaque(val, class_id);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
     let tracer = Tracer::from_ffi(rt, mark_func);
-    (ptr.as_ref().v_table.trace)(ptr, tracer)
+    let _ = catch_ffi_panic(AssertUnwindSafe(|| {
+        (ptr.as_ref().v_table.trace)(ptr, tracer)
+    }));
 }
 
 /// FFI finalizer, destroying the object once it is delete by the Gc.
@@ -50,7 +66,7 @@ pub(crate) unsafe extern "C" fn callable_finalizer(rt: *mut qjs::JSRuntime, val:
     let class_id = Opaque::from_runtime_ptr(rt).get_callable_id();
     let ptr = qjs::JS_GetOpaque(val, class_id);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
-    (ptr.as_ref().v_table.finalizer)(ptr)
+    let _ = catch_ffi_panic(AssertUnwindSafe(|| (ptr.as_ref().v_table.finalizer)(ptr)));
 }
 
 /// FFI tracing function for classes of type callable.
@@ -63,7 +79,9 @@ pub(crate) unsafe extern "C" fn callable_trace(
     let ptr = qjs::JS_GetOpaque(val, class_id);
     let ptr = NonNull::new(ptr).unwrap().cast::<ClassCell<()>>();
     let tracer = Tracer::from_ffi(rt, mark_func);
-    (ptr.as_ref().v_table.trace)(ptr, tracer)
+    let _ = catch_ffi_panic(AssertUnwindSafe(|| {
+        (ptr.as_ref().v_table.trace)(ptr, tracer)
+    }));
 }
 
 /// FFI calling function.

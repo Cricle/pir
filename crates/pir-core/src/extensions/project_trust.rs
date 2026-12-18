@@ -81,16 +81,29 @@ impl ProjectTrustDecision {
     }
 }
 
-/// Recorded decisions keyed by [`crate::config::trust::normalize_cwd`] output.
-static DECISIONS: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+/// One process-wide trust record: the decisions extensions made, plus the
+/// directories the startup gate pinned.
+///
+/// L17: both maps live under ONE mutex. They used to be separate locks and
+/// `pin_decision`/`record_decision` acquired them in opposite orders
+/// (DECISIONS→PINNED vs PINNED→DECISIONS), an ABBA deadlock window when an
+/// extension dispatch raced the startup pin. A single lock also makes
+/// "check the pin, then record" atomic.
+#[derive(Default)]
+struct TrustRecord {
+    /// Recorded decisions keyed by [`crate::config::trust::normalize_cwd`].
+    decisions: BTreeMap<PathBuf, bool>,
+    /// Directories whose decision was pinned by the current run's startup gate
+    /// ([`pin_decision`]). Later `project_trust` dispatches cannot overwrite
+    /// it: upstream emits the event once, before the store is consulted, and
+    /// the resolved `projectTrusted` then governs the run.
+    pinned: std::collections::BTreeSet<PathBuf>,
+}
 
-/// Directories whose decision was pinned by the current run's startup gate
-/// ([`pin_decision`]). Later `project_trust` dispatches (the final extension
-/// load after the trust is resolved, a reload) cannot overwrite it: upstream
-/// emits the event once, before the store is consulted, and the resolved
-/// `projectTrusted` then governs the run.
-static PINNED: Mutex<std::collections::BTreeSet<PathBuf>> =
-    Mutex::new(std::collections::BTreeSet::new());
+static TRUST_RECORD: Mutex<TrustRecord> = Mutex::new(TrustRecord {
+    decisions: BTreeMap::new(),
+    pinned: std::collections::BTreeSet::new(),
+});
 
 /// Record one decided result for `cwd` (a no-op for `Undecided`, and for a
 /// directory whose decision is already pinned by the run's startup gate).
@@ -99,17 +112,13 @@ pub fn record_decision(cwd: &Path, decision: ProjectTrustDecision) {
         return;
     };
     let key = crate::config::trust::normalize_cwd(cwd);
-    let pinned = PINNED
+    let mut record = TRUST_RECORD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&key);
-    if pinned {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if record.pinned.contains(&key) {
         return;
     }
-    DECISIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, trusted);
+    record.decisions.insert(key, trusted);
 }
 
 /// Pin `cwd` to this run's resolved trust decision and record it. Called by
@@ -120,21 +129,19 @@ pub fn record_decision(cwd: &Path, decision: ProjectTrustDecision) {
 /// reload — sees the same value, and a later extension load cannot change it.
 pub fn pin_decision(cwd: &Path, trusted: bool) {
     let key = crate::config::trust::normalize_cwd(cwd);
-    DECISIONS
+    let mut record = TRUST_RECORD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key.clone(), trusted);
-    PINNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    record.decisions.insert(key.clone(), trusted);
+    record.pinned.insert(key);
 }
 
 /// The recorded decision for `cwd`, when an extension made one.
 pub fn recorded_decision(cwd: &Path) -> Option<bool> {
-    DECISIONS
+    TRUST_RECORD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .decisions
         .get(&crate::config::trust::normalize_cwd(cwd))
         .copied()
 }
@@ -144,9 +151,10 @@ pub fn recorded_decision(cwd: &Path) -> Option<bool> {
 /// recorded value nor `remember: true` may change the decision the run
 /// already resolved.
 pub fn is_decision_pinned(cwd: &Path) -> bool {
-    PINNED
+    TRUST_RECORD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pinned
         .contains(&crate::config::trust::normalize_cwd(cwd))
 }
 
@@ -159,14 +167,11 @@ pub fn is_decision_pinned(cwd: &Path) -> bool {
 /// scenario) uses [`clear_recorded_decision`] instead.
 #[doc(hidden)]
 pub fn clear_recorded_decisions() {
-    DECISIONS
+    let mut record = TRUST_RECORD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
-    PINNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    record.decisions.clear();
+    record.pinned.clear();
 }
 
 /// Drop the recorded decision and pin for ONE `cwd`, leaving every other
@@ -174,14 +179,11 @@ pub fn clear_recorded_decisions() {
 #[doc(hidden)]
 pub fn clear_recorded_decision(cwd: &Path) {
     let key = crate::config::trust::normalize_cwd(cwd);
-    DECISIONS
+    let mut record = TRUST_RECORD
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&key);
-    PINNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&key);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    record.decisions.remove(&key);
+    record.pinned.remove(&key);
 }
 
 /// [`env_override_decision`] against an EXPLICIT raw environment value: only

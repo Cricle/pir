@@ -959,7 +959,11 @@ fn transition_table_matches_upstream() {
         ),
         (
             TaskStatus::Completed,
-            vec![TaskStatus::Completed, TaskStatus::Deleted],
+            vec![
+                TaskStatus::Completed,
+                TaskStatus::InProgress,
+                TaskStatus::Deleted,
+            ],
         ),
         (TaskStatus::Deleted, vec![TaskStatus::Deleted]),
     ] {
@@ -996,13 +1000,19 @@ fn illegal_transition_is_rejected_and_reported_verbatim() {
     let op = apply_mutation(
         &mut state,
         TaskAction::Update,
+        &params(json!({ "id": 1, "status": "pending" })),
+    );
+    assert_eq!(error_message(&op), "illegal transition completed → pending");
+    assert_eq!(state.tasks[0].status, TaskStatus::Completed);
+
+    // L20: a completed task can be reopened (review sends it back to work).
+    let op = apply_mutation(
+        &mut state,
+        TaskAction::Update,
         &params(json!({ "id": 1, "status": "in_progress" })),
     );
-    assert_eq!(
-        error_message(&op),
-        "illegal transition completed → in_progress"
-    );
-    assert_eq!(state.tasks[0].status, TaskStatus::Completed);
+    assert!(matches!(op, TodoOp::Update { changed: true, .. }));
+    assert_eq!(state.tasks[0].status, TaskStatus::InProgress);
 }
 
 #[test]

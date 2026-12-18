@@ -128,6 +128,8 @@ mod sdk_proxy_w13;
 mod sdk_units;
 #[path = "suites/session_commands.rs"]
 mod session_commands;
+#[path = "suites/session_commands_compact_ids.rs"]
+mod session_commands_compact_ids;
 #[path = "suites/session_compaction_w11.rs"]
 mod session_compaction_w11;
 #[path = "suites/session_ctx_units.rs"]

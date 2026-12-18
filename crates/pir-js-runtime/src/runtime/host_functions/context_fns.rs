@@ -217,6 +217,18 @@ pub(super) fn register_context_host_fns(
             explicit.unwrap_or_else(pir_agent_dir).display().to_string()
         });
     }
+    {
+        // H10: the running executable's absolute path. The coding-agent shim
+        // uses it to spawn child `pir` processes (session execs); without the
+        // host op the shim fell back to the bare name `pir`, which only works
+        // when it happens to be on PATH. `current_exe` is the only truthful
+        // source — `env::args` may be relative.
+        sync_fn!("getExecutablePath", move || -> Option<String> {
+            std::env::current_exe()
+                .ok()
+                .map(|path| path.display().to_string())
+        });
+    }
 
     // -- ctx facade ----------------------------------------------------------
 
@@ -481,7 +493,8 @@ pub(super) fn register_context_host_fns(
         let st = state.clone();
         sync_fn!("requestCompact", move |custom_instructions: Option<
             String,
-        >|
+        >,
+                                         request_id: Option<String>|
               -> bool {
             // Whether the host will even attempt the compaction: the
             // notification consumer ignores the request while a prompt run is
@@ -495,6 +508,7 @@ pub(super) fn register_context_host_fns(
             .0;
             lock_state(&st).push(Notification::CompactRequest {
                 custom_instructions,
+                request_id: request_id.filter(|id| !id.is_empty()),
             });
             !streaming
         });

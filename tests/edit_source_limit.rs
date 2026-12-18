@@ -63,8 +63,11 @@ fn temp_workspace(label: &str) -> PathBuf {
 
 #[tokio::test]
 async fn the_edit_source_cap_applies_to_the_bytes_a_backend_returns() {
-    // Set once for this binary (see the module docs).
-    std::env::set_var("PIR_TOOL_MAX_SOURCE_BYTES", "64");
+    // M43: pin via RAII instead of a bare `set_var`. The binary has one test
+    // today, but a future second test would otherwise inherit the cap (test
+    // threads run in one process), and a panic here would leak the variable
+    // into whatever runs next.
+    let _pin = crate::common::ProcessEnvPin::isolate(&[], &[("PIR_TOOL_MAX_SOURCE_BYTES", "64")]);
     let root = temp_workspace("cap");
 
     // Over the cap: refused, and the backend never sees a write.

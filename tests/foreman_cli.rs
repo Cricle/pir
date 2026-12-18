@@ -383,3 +383,67 @@ fn approving_a_plan_with_strict_commands_persists_the_contract() {
     assert!(text.contains("\"normal\""), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// M75/L25: a failed transcript write must leave the approval UNDECIDED.
+///
+/// `run_decision` used to call `decide_approval` first and append the
+/// `foreman_approval` transcript turn afterwards. If the append failed, the
+/// journal already held the decision but the resumed run had no turn telling
+/// the model about it — the approval was consumed invisibly and could not be
+/// retried. `decide_approval_with_transcript` now writes every transcript turn
+/// BEFORE it decides anything; this test injects the append failure directly
+/// (no OS permissions involved) and proves the journal is untouched.
+#[test]
+fn a_failed_transcript_write_leaves_the_approval_pending() {
+    let dir = temp_dir("transcript-order");
+    let session = dir.join("session.jsonl");
+    std::fs::write(&session, "").expect("session file");
+    let mut journal_path = session.as_os_str().to_owned();
+    journal_path.push(".foreman.jsonl");
+    std::fs::write(
+        PathBuf::from(&journal_path),
+        serde_json::to_string(&json!({
+            "v": 1,
+            "t": "snapshot",
+            "mode": "foreman",
+            "phase": "DELEGATING",
+            "generation": 1,
+            "reviewer": null,
+            "nudges": 0,
+            "settings": {"approvals": "manual", "router": "inline", "worktree": false},
+            "approvals": [{
+                "id": "a-append",
+                "call": "call-1",
+                "summary": "worker: write",
+                "state": "requested",
+                "createdAtMs": now_ms()
+            }],
+            "allow_next_worker": false
+        }))
+        .expect("journal json"),
+    )
+    .expect("write journal");
+
+    let mut attempted = Vec::new();
+    let error =
+        pir::foreman::decide_approval_with_transcript(&session, Some("a-append"), true, |record| {
+            attempted.push(record.id.clone());
+            Err("disk full".to_owned())
+        })
+        .expect_err("a failed transcript write must be reported");
+    assert_eq!(error, "disk full");
+    assert_eq!(attempted, ["a-append"], "the append runs for the target");
+
+    let status = pir::foreman::read_status(&session).expect("status");
+    assert_eq!(
+        status.pending.len(),
+        1,
+        "the approval must still be decidable after the failed transcript write"
+    );
+    assert_eq!(status.pending[0].id, "a-append");
+    assert!(
+        !status.allow_next_worker,
+        "no decision may leak the worker allowance"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

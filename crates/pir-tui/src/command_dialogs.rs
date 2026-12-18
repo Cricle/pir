@@ -705,6 +705,12 @@ impl AuthSelector {
                     // The Enter was consumed by the device-code action, not
                     // the provider row (upstream login-dialog.ts:301-315).
                     AuthOutcome::None
+                } else if state.providers.is_empty() {
+                    // L12: an empty selector has nothing to select. Returning
+                    // Select(0) on Enter handed the caller an index into an
+                    // empty list (a panic at its first `.get(0).unwrap()`);
+                    // cancel like Esc.
+                    AuthOutcome::Cancel
                 } else {
                     AuthOutcome::Select(state.selected)
                 }
@@ -970,7 +976,14 @@ impl AuthTypeSelector {
                 state.selected = (state.selected + 1).min(last);
                 AuthOutcome::None
             }
-            AuthKey::Enter => AuthOutcome::Select(state.selected),
+            AuthKey::Enter => {
+                // L12: empty selector -> cancel, never Select(0).
+                if state.choices.is_empty() {
+                    AuthOutcome::Cancel
+                } else {
+                    AuthOutcome::Select(state.selected)
+                }
+            }
             AuthKey::Esc => AuthOutcome::Cancel,
         }
     }

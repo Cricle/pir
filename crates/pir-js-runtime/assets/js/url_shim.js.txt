@@ -37,8 +37,12 @@ function pirPercentDecode(value) {
 }
 
 function pirFormEncode(value) {
+  // The form-urlencoded serializer leaves `*` literal (and alphanumerics,
+  // `-`, `.`, `_`), but percent-encodes `!`, `'`, `(`, `)`, `~` even though
+  // `encodeURIComponent` keeps them. Encoding `*` produced %2A where node
+  // writes `*`.
   return encodeURIComponent(String(value))
-    .replace(/[!'()*~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+    .replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase())
     .replace(/%20/g, "+");
 }
 

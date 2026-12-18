@@ -516,23 +516,33 @@ async fn generate_images_collect(
         })
         .collect();
     if inline.is_empty() {
-        let remote = result.output.iter().find_map(|block| match block {
-            ImagesContent::Text { text } if text.starts_with("http") => Some(text.clone()),
-            _ => None,
-        });
-        // A completed async task (and several OpenAI-compatible gateways) answers
-        // with a *link* rather than inline bytes. Fetching it here is what makes
-        // `generate_image` return an image in every case; the download carries no
-        // credential, so it is a plain GET of the provider's media URL.
-        if let Some(url) = remote {
-            let bytes = fetch_remote_image(&url, endpoint.timeout_ms).await?;
-            let mime_type = sniff_mime(&url, &bytes);
-            return Ok(vec![GeneratedImage {
-                bytes,
-                mime_type,
-                provider: result.provider,
-                model: result.model,
-            }]);
+        // M78: a batch of remote links must ALL be fetched, not just the first.
+        // `find_map` returned one URL and `vec![...]` collapsed the answer to a
+        // single image, so a provider that returns several links (the plural
+        // `generate_images` entry point) lost every image but the first.
+        // Collect every link and download each one; a failed download fails
+        // the batch (a partial image set would misreport the request).
+        let remotes: Vec<String> = result
+            .output
+            .iter()
+            .filter_map(|block| match block {
+                ImagesContent::Text { text } if text.starts_with("http") => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        if !remotes.is_empty() {
+            let mut images = Vec::with_capacity(remotes.len());
+            for url in remotes {
+                let bytes = fetch_remote_image(&url, endpoint.timeout_ms).await?;
+                let mime_type = sniff_mime(&url, &bytes);
+                images.push(GeneratedImage {
+                    bytes,
+                    mime_type,
+                    provider: result.provider.clone(),
+                    model: result.model.clone(),
+                });
+            }
+            return Ok(images);
         }
         return Err(match result.error_message {
             Some(message) => AiError::NonRetryable(message),

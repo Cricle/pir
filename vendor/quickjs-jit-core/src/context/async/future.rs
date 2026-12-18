@@ -117,6 +117,12 @@ where
                     // on a promise.
                 }
                 SchedularPoll::ShouldYield => {
+                    // L54: contexts whose `drop_context` could not take the
+                    // (contended) runtime lock are parked in `pending_free`.
+                    // We hold the lock here, so release them before yielding;
+                    // otherwise they stay parked until some later poll and, if
+                    // no further work arrives, leak until runtime teardown.
+                    lock.runtime.drain_pending_free();
                     this.state = WithFutureState::FutureCreated { future };
                     return Poll::Pending;
                 }
@@ -145,6 +151,9 @@ where
 
             // If no work could be done we should yield back.
             if !made_progress {
+                // L54: release parked contexts while the lock is held, before
+                // this poll returns `Pending` and gives the lock back.
+                lock.runtime.drain_pending_free();
                 this.state = WithFutureState::FutureCreated { future };
                 break Poll::Pending;
             }

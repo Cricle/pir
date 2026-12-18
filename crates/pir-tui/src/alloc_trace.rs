@@ -103,6 +103,24 @@ fn record_free(size: u64) {
     CURRENT.fetch_sub(size, Ordering::Relaxed);
 }
 
+/// L22: apply a `realloc`'s live-byte delta with ONE atomic RMW.
+///
+/// A load + store pair let two concurrent reallocs read the same baseline;
+/// the second store then erased the first adjustment, so the live counter
+/// drifted below reality until the next full allocation. Saturating on the
+/// down direction keeps an already-inconsistent counter from wrapping.
+#[doc(hidden)]
+pub fn apply_realloc_delta(old: u64, new: u64) {
+    if new >= old {
+        let previous = CURRENT.fetch_add(new - old, Ordering::Relaxed);
+        PEAK.fetch_max(previous.saturating_add(new - old), Ordering::Relaxed);
+    } else {
+        let _ = CURRENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_sub(old - new))
+        });
+    }
+}
+
 /// Dangling-but-aligned pointer for a zero-sized layout, the same
 /// representation `<System as GlobalAlloc>::alloc` would return for
 /// `size == 0` (`std/src/alloc.rs` `0 => dangling_ptr`).
@@ -166,10 +184,7 @@ unsafe impl GlobalAlloc for TracingAllocator {
             ALLOCATED.fetch_add(new, Ordering::Relaxed);
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             FREED.fetch_add(old, Ordering::Relaxed);
-            let current = CURRENT.load(Ordering::Relaxed);
-            let adjusted = current.saturating_sub(old).saturating_add(new);
-            CURRENT.store(adjusted, Ordering::Relaxed);
-            PEAK.fetch_max(adjusted, Ordering::Relaxed);
+            apply_realloc_delta(old, new);
         }
         new_ptr
     }

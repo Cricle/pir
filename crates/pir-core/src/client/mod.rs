@@ -534,6 +534,38 @@ impl Drop for PendingRequestGuard {
     }
 }
 
+/// Write the authentication preface under the request timeout (L21).
+///
+/// Split out of the handshake so the deadline is testable without a real
+/// socket: a peer that accepts the connection but never reads must not turn
+/// the first write into an unbounded wait (see `client_reconnect`'s
+/// `auth_preface_write_is_bounded_by_the_request_timeout`).
+#[doc(hidden)]
+pub async fn write_auth_preface<W>(
+    writer: &mut W,
+    token: &str,
+    deadline: Duration,
+) -> Result<(), ClientError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let preface = format!(
+        "PIR-AUTH {token}
+"
+    );
+    match timeout(deadline, async {
+        writer.write_all(preface.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    {
+        Ok(result) => result.map_err(ClientError::from),
+        Err(_) => Err(ClientError::Timeout {
+            operation: "auth preface",
+        }),
+    }
+}
+
 /// A connected remote protocol client.
 pub struct Client {
     /// Transport halves; `None` once the transport was torn down (broken
@@ -749,11 +781,12 @@ impl Client {
             next_listener: 0,
         };
         if let Some(token) = token {
+            // L21: the preface write is a network write like any other. A peer
+            // that accepts the connection but never reads (a full receive
+            // window) used to block `write_all` forever, bypassing every
+            // timeout in `ClientTimeouts`; bound it like the hello read.
             let writer = client.writer.as_mut().ok_or(ClientError::Disconnected)?;
-            writer
-                .write_all(format!("PIR-AUTH {token}\n").as_bytes())
-                .await?;
-            writer.flush().await?;
+            write_auth_preface(writer, token, timeouts.request).await?;
         }
         client
             .send(&ClientEnvelope::Hello(ClientHello {
@@ -1367,8 +1400,6 @@ impl Client {
 
     /// Cancel one subscription through the built-in control service.
     pub async fn unsubscribe(&mut self, subscription: &Subscription) -> Result<Value, ClientError> {
-        self.subscriptions
-            .retain(|registered| registered.subscription_id != subscription.subscription_id);
         let id = self.next_request_id();
         let call = ServiceCall {
             service_id: SERVICE_CONTROL_ID.to_owned(),
@@ -1376,9 +1407,31 @@ impl Client {
             args: vec![Value::from(subscription.subscription_id.clone())],
             instance: None,
         };
-        self.send_request(id.clone(), RpcTarget::server(self.server_id()), call)
-            .await?;
-        self.await_response(&id).await
+        // M5: forget the subscription only once the server CONFIRMED it. The
+        // pre-fix order removed it locally first, so a failed request (a
+        // dropped connection, a server-side rejection) left the client's view
+        // diverged from the server's: it still received that subscription's
+        // updates but had no record of the subscription, and a retry was
+        // refused as "not subscribed". Restore the entry on every error path
+        // so a failed unsubscribe is a no-op locally.
+        let position = self
+            .subscriptions
+            .iter()
+            .position(|registered| registered.subscription_id == subscription.subscription_id);
+        let removed = position.map(|position| self.subscriptions.remove(position));
+        let result = match self
+            .send_request(id.clone(), RpcTarget::server(self.server_id()), call)
+            .await
+        {
+            Ok(()) => self.await_response(&id).await,
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            if let Some(previous) = removed {
+                self.subscriptions.insert(position.unwrap_or(0), previous);
+            }
+        }
+        result
     }
 
     /// Return the next `service_update` for a subscription.

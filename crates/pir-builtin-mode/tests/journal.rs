@@ -169,6 +169,9 @@ fn a_cli_deny_revokes_only_the_id_it_names() {
             allow_next_worker_id: Some("w-a".to_owned()),
             allow_next_worker_ids: vec!["w-a".to_owned()],
             submitted_plan: None,
+            main_usage: Default::default(),
+            last_report: None,
+            last_report_generation: None,
         }],
     );
 
@@ -215,6 +218,9 @@ fn a_cli_deny_all_still_clears_the_decided_workers_allowances() {
             allow_next_worker_id: Some("w-b".to_owned()),
             allow_next_worker_ids: vec!["w-a".to_owned(), "w-b".to_owned()],
             submitted_plan: None,
+            main_usage: Default::default(),
+            last_report: None,
+            last_report_generation: None,
         }],
     );
 

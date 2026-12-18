@@ -2037,7 +2037,10 @@ Object.defineProperty(StreamBase.prototype, "constructor", {
 });
 
 // `using` / `await using` support (node's Symbol.asyncDispose): destroy with
-// an AbortError and resolve once 'close' has been emitted.
+// an AbortError and resolve once the destroy completed. `'close'` is not a
+// reliable signal: with `emitClose: false` node still destroys the stream but
+// never emits the event, so waiting for it hung `await using` forever. The
+// destroy callback runs on every path (including that one).
 function pirAsyncDispose() {
   const stream = this;
   return new Promise((resolve) => {
@@ -2045,8 +2048,7 @@ function pirAsyncDispose() {
       resolve();
       return;
     }
-    stream.once("close", () => resolve());
-    stream.destroy(pirAbortError());
+    stream.destroy(pirAbortError(), () => resolve());
   });
 }
 function pirDefineAsyncDispose(prototype) {
@@ -3036,14 +3038,21 @@ async function pirConcurrentPredicate(source, fn, concurrency, callbackOptions, 
   let exhausted = false;
   let failure = null;
   let matchedValue;
-  let matched = false;
+  // H7: `settled` is the mode-specific short-circuit: some/find stop on the
+  // first TRUTHY result, every stops on the first FALSY one. Tracking a single
+  // truthy flag (and returning `!matched` for every) inverted every()'s
+  // answer and kept pulling the source after a failing element.
+  let settled = false;
 
   const startTask = (chunk) => {
     const promise = Promise.resolve().then(() => fn(chunk, callbackOptions)).then(
       (value) => {
         active.delete(promise);
-        if (failure === null && mode !== "forEach" && !matched && Boolean(value)) {
-          matched = true;
+        if (failure !== null || settled) return;
+        if (mode === "forEach") return;
+        const hit = mode === "every" ? !Boolean(value) : Boolean(value);
+        if (hit) {
+          settled = true;
           matchedValue = chunk;
         }
       },
@@ -3057,7 +3066,7 @@ async function pirConcurrentPredicate(source, fn, concurrency, callbackOptions, 
 
   try {
     while (true) {
-      while (!exhausted && failure === null && !matched && active.size < concurrency) {
+      while (!exhausted && failure === null && !settled && active.size < concurrency) {
         const result = await iterator.next();
         if (result.done) {
           exhausted = true;
@@ -3066,14 +3075,14 @@ async function pirConcurrentPredicate(source, fn, concurrency, callbackOptions, 
         startTask(result.value);
       }
       if (failure !== null) throw failure;
-      if (matched) break;
+      if (settled) break;
       if (active.size === 0 && exhausted) break;
       await Promise.race(Array.from(active)).catch(() => {});
     }
     if (failure !== null) throw failure;
-    if (mode === "every") return !matched;
-    if (mode === "find") return matched ? matchedValue : undefined;
-    if (mode === "some") return matched;
+    if (mode === "every") return !settled;
+    if (mode === "find") return settled ? matchedValue : undefined;
+    if (mode === "some") return settled;
     return undefined;
   } finally {
     try {

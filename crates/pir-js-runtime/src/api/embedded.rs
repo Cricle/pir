@@ -1,7 +1,7 @@
 //! Deterministic-deflate embedding for the extension-host JS shims.
 //!
 //! `scripts/gen_shims_deflate.py` writes `assets/shims/<name>.js.txt.deflate`
-//! beside the raw `src/extensions/api/js/*.js.txt` sources. The API modules
+//! beside the raw `assets/js/*.js.txt` sources. The API modules
 //! `include_bytes!` the blobs (not the sources) and expose each one as a
 //! [`Shim`]. [`Shim::source`] caches the inflation for the process (the
 //! prelude and the globals bundle are needed by every runtime construction),

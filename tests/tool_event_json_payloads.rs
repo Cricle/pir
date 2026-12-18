@@ -141,3 +141,17 @@ fn nested_end_frames_keep_the_parent_identity_and_result() {
         "a nested result is projected exactly like a root one"
     );
 }
+
+#[test]
+fn blocked_is_carried_only_when_set_and_keeps_is_error() {
+    let result = ToolResult::blocked("plan approval pending");
+    assert!(result.is_error, "a blocked call is an error for the model");
+    assert!(result.blocked, "the UI reads the blocked flag");
+    let wire = tool_result_event_json(&result);
+    assert_eq!(wire["blocked"], json!(true));
+    assert_eq!(wire["content"][0]["text"], "plan approval pending");
+
+    // A plain error never claims to be blocked.
+    let wire = tool_result_event_json(&ToolResult::error("boom"));
+    assert!(wire.get("blocked").is_none(), "{wire}");
+}

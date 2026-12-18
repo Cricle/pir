@@ -333,9 +333,19 @@ async fn agent_session_prompt_rejects_on_failed_and_aborted_turns() {
     // `current_exe()`, which here is the test harness, so the bridge needs the
     // packaged binary named explicitly. All three are inherited by the child
     // and none has an in-process equivalent (see the test's guard above).
-    std::env::set_var("PIR_EXECUTABLE", env!("CARGO_BIN_EXE_pir"));
-    std::env::set_var("PIR_AGENT_DIR", agent_dir.path());
-    std::env::set_var("TESTPROV_API_KEY", "test-key");
+    // L41: RAII pins, not bare set_var: the guard above is what makes this
+    // exclusive, but a panic still used to leak the values into this binary.
+    let _pinned = crate::common::ProcessEnvPin::isolate(
+        &[],
+        &[
+            ("PIR_EXECUTABLE", env!("CARGO_BIN_EXE_pir")),
+            (
+                "PIR_AGENT_DIR",
+                agent_dir.path().to_str().expect("agent dir is UTF-8"),
+            ),
+            ("TESTPROV_API_KEY", "test-key"),
+        ],
+    );
 
     let source = SDK_ERRORS_PROBE
         .replace(

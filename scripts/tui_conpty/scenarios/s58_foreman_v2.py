@@ -72,10 +72,14 @@ OPS = [
 ]
 CHECKS = [
     ("screen_contains", "s58_pending", "FOREMAN APPROVAL"),
-    ("screen_contains", "s58_pending", "Run /approvals"),
+    # The notice points at the one surface that decides (a/d/r) and keeps the
+    # typed fallback; both spellings are part of the copy.
+    ("screen_contains", "s58_pending", "Press ctrl+shift+m to decide (a/d/r), or"),
+    ("screen_contains", "s58_pending", "run /approvals"),
     # The band names the action, not the count: the number lives in the
-    # footer's `APPROVALS:` cell, one row below.
-    ("screen_contains", "s58_pending", "Foreman · planning · /approvals"),
+    # footer's `APPROVALS:` cell, one row below. The token segment sits
+    # between the activity and the action and is not pinned to a number.
+    ("screen_regex", "s58_pending", "Foreman · planning · [^\\n]*/approvals"),
     ("screen_contains", "s58_pending", "APPROVALS: 1"),
     # Non-default settings are the only ones the band spends columns on.
     ("screen_contains", "s58_pending", "approvals=manual"),
@@ -88,6 +92,8 @@ CHECKS = [
     ("screen_contains", "s58_verified", "APPROVAL_OK"),
     ("screen_contains", "s58_verified", "review PASS"),
     ("screen_contains", "s58_verified", "PHASE: VERIFIED"),
+    ("screen_contains", "s58_verified", "FOREMAN REPORT · VERIFIED"),
+    ("screen_contains", "s58_verified", "Next: review the diff"),
     ("screen_not_contains", "s58_verified", "FOREMAN APPROVALS"),
     ("screen_contains", "s58_normal", "Normal mode restored"),
     ("screen_not_contains", "s58_normal", "MODE: FOREMAN"),

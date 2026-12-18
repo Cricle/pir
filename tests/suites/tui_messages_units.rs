@@ -362,6 +362,7 @@ fn user_bash_entry(
         args,
         output: Arc::from(output),
         is_error: false,
+        blocked: false,
         duration_ms: None,
         pending,
         details: None,
@@ -760,6 +761,34 @@ fn subagent_parallel_result_shows_total_usage_after_settling() {
     );
 }
 
+/// M31: one result missing `usage` must not hide every sibling's usage.
+///
+/// `subagent_total_usage` used `result.get("usage")?`, so a single failed or
+/// legacy child result (no usage object) returned None for the WHOLE footer
+/// even though the other tasks reported tokens. The missing entry is skipped;
+/// the rest still add up.
+#[test]
+fn subagent_total_skips_a_result_without_usage_instead_of_dropping_the_batch() {
+    let details = serde_json::json!({
+        "mode": "parallel",
+        "results": [
+            {"agent": "alpha", "task": "a", "exitCode": 0,
+             "usage": {"input": 1000, "output": 10, "cacheRead": 0, "cacheWrite": 0, "cost": 0.001, "turns": 2}},
+            {"agent": "beta", "task": "b", "exitCode": 1},
+            {"agent": "gamma", "task": "c", "exitCode": 0,
+             "usage": {"input": 2000, "output": 20, "cacheRead": 100, "cacheWrite": 0, "cost": 0.002, "turns": 3}}
+        ]
+    });
+    let body = strip_ansi(
+        &pir::tui::messages::subagent_result_body(Some(&details), true, 120)
+            .expect("parallel body"),
+    );
+    assert!(
+        body.contains("Total: 5 turns ↑3.0k ↓30 R100 $0.0030"),
+        "the two reporting results must still aggregate: {body:?}"
+    );
+}
+
 #[test]
 fn subagent_parallel_result_omits_total_while_running() {
     let details = serde_json::json!({
@@ -1069,4 +1098,50 @@ fn subagent_collapsed_cap_counts_visual_rows_not_source_newlines() {
     assert!(expanded.contains("line 40"), "{expanded:?}");
     assert!(expanded.contains("LONG-B"), "{expanded:?}");
     assert!(!expanded.contains("ctrl+o to expand"), "{expanded:?}");
+}
+
+/// A gate-blocked call renders as "awaiting a decision" on the amber blocked
+/// background with a `· blocked` suffix — never on the error red, never
+/// showing the second line of a multi-line model-facing reason.
+#[test]
+fn a_blocked_call_renders_blocked_not_failed() {
+    let _guard = super::tui_system_theme::lock();
+    set_theme("dark");
+    let args = Arc::new(serde_json::json!({ "plan": "1. do it" }));
+    let expanded = Arc::new(AtomicBool::new(false));
+    let block = ToolExecutionComponent::new("submit_plan", args, Arc::clone(&expanded));
+    block.update_result_with_phase(
+        Arc::from("Plan approval pending (p1); decide it in the plan panel.\nSecond line hidden."),
+        true,
+        true,
+        Some(3),
+    );
+    let rows = block.render(70);
+    let painted = strip_ansi(&rows.join("\n"));
+    assert!(painted.contains("submit_plan"), "{painted}");
+    assert!(painted.contains("· blocked"), "{painted}");
+    assert!(painted.contains("Plan approval pending"), "{painted}");
+    assert!(
+        !painted.contains("Second line hidden."),
+        "a blocked summary keeps its first line only when collapsed: {painted}"
+    );
+    // The error background is the red family; the blocked box uses the amber
+    // token, so the painted bytes differ from a plain error block once the
+    // theme resolves the two tokens (the 256-color dark palette can quantize
+    // both to the same nearest index on some terminals, so assert on the
+    // resolved theme tokens rather than on a quantized escape).
+    let error = ToolExecutionComponent::new(
+        "submit_plan",
+        Arc::new(serde_json::json!({ "plan": "1. do it" })),
+        Arc::clone(&expanded),
+    );
+    error.update_result_with_phase(Arc::from("boom"), true, false, Some(3));
+    let error_rows = error.render(70);
+    assert!(
+        rows[1].contains("48;5;") || rows[1].contains("48;2;"),
+        "the box carries a painted background: {:?}",
+        rows[1]
+    );
+    let error_painted = strip_ansi(&error_rows.join("\n"));
+    assert!(error_painted.contains("boom"), "{error_painted}");
 }

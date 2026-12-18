@@ -104,8 +104,15 @@ pub struct CreateAgentSessionOptions {
     pub no_tools: bool,
     /// Existing session storage. Default: a fresh session file (or none with
     /// [`Self::no_session`]).
+    ///
+    /// M18: `no_session` WINS over an explicit manager. In-memory is a hard
+    /// mode ("no session file is ever created"), so silently switching to the
+    /// passed manager would contradict it; the explicit session is dropped
+    /// instead, mirroring [`crate::sdk::AgentBuilder::session`] where
+    /// `SessionMode::None` has no storage to override.
     pub session: Option<SessionManager>,
-    /// Keep the transcript in memory (no session file).
+    /// Keep the transcript in memory (no session file). When set, an explicit
+    /// [`Self::session`] is ignored.
     pub no_session: bool,
     /// Automatic compaction. Default: enabled with the upstream defaults;
     /// `Some(CompactionConfig { enabled: false, .. })` disables it.
@@ -557,10 +564,12 @@ fn resolve_services(
         }
     };
     // `session` was already consumed into the services, so the build half
-    // must not create a second one.
+    // must not create a second one. M18: `no_session` is checked FIRST — it
+    // is a hard "nothing is persisted" mode, so an explicit manager passed
+    // alongside it must not smuggle storage back in.
     let session = match options.session.take() {
+        _ if options.no_session => None,
         Some(session) => Some(session),
-        None if options.no_session => None,
         None => {
             let session_dir = default_session_dir(&agent_dir, &cwd);
             Some(
@@ -669,7 +678,13 @@ async fn build_from_services(
             registry
         }
     };
-    let session = services.session.or(options.session);
+    // M18: `no_session` is a hard in-memory mode here too — an explicit
+    // manager (from the services OR the options) must not smuggle storage in.
+    let session = if options.no_session {
+        None
+    } else {
+        services.session.or(options.session)
+    };
     let extensions = options.extensions.take();
     let host = AgentSession::build_plugin_host_in(
         extensions.as_ref(),

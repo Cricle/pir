@@ -168,6 +168,7 @@ export default (pi: any) => {
         hash: parsed.hash,
       },
       sp: { a: sp.get("a"), b: sp.get("b"), text: sp.toString(), has: sp.has("c") },
+      form: new SP([["k", "~!*'() -._"], ["a b", "c+d"], ["%", "%"]]).toString(),
     };
 
     const cbFn = (x: string, done: (err: any, value?: string) => void) => {
@@ -412,6 +413,13 @@ async fn node_module_shims_surface() {
         u["sp"],
         json!({ "a": "1", "b": "x y", "text": "a=1&b=x+y&c=3", "has": true }),
         "URLSearchParams mismatch: {v}"
+    );
+    // WHATWG form-urlencoded: `*` stays literal, while `!`, `'`, `(`, `)`,
+    // `~` are percent-encoded even though encodeURIComponent keeps them
+    // (node's `URLSearchParams.toString()`).
+    assert_eq!(
+        u["form"], "k=%7E%21*%27%28%29+-._&a+b=c%2Bd&%25=%25",
+        "URLSearchParams form serializer mismatch: {v}"
     );
 
     // --- util -------------------------------------------------------------
@@ -1478,6 +1486,12 @@ export default (pi: any) => {
 async fn child_process_stdin_write_and_end() {
     let reader = if cfg!(windows) { "findstr.exe" } else { "cat" };
     if !command_available(reader) {
+        // L50: explicit skip marker, not a silent return: a green run must
+        // not hide that the child-process stdin path was never exercised.
+        eprintln!(
+            "SKIP node_shims::child_process_stdin_write_and_end: `{reader}` is not \r
+             available on this host"
+        );
         return;
     }
     let rt = new_runtime().await;
@@ -3314,6 +3328,38 @@ async fn intl_segmenter_pad_segments_by_code_point() {
     assert_eq!(v["supported"], json!([]), "{v}");
 }
 
+/// M25: Intl.NumberFormat decimal boundaries.
+///
+/// The native formatter used `js_number_str` (the ERROR-message renderer,
+/// which groups magnitudes above 2^32 with `_`) as its decimal source, and
+/// bailed out to the JS fallback below 1e-6 / at 1e21 — where `String(n)`
+/// is exponential and the fallback's digit grouping corrupts it. Expected
+/// values are real Node `new Intl.NumberFormat().format(...)` output.
+#[tokio::test(flavor = "current_thread")]
+async fn intl_number_format_decimal_boundaries() {
+    let rt = new_runtime().await;
+    let ts = r#"
+export default (pi: any) => {
+  pi.on("session_start", () => {
+    const format = (n: any) => new Intl.NumberFormat().format(n);
+    globalThis.__intlNumberBoundaries = {
+      fiveBillion: format(5000000000),
+      oneE21: format(1e21),
+      oneENeg7: format(1e-7),
+      negative: format(-1234567.891),
+      quarter: format(0.25),
+    };
+  });
+};
+"#;
+    let v = run_phase41_fixture(&rt, "intl-number-boundaries", ts, "__intlNumberBoundaries").await;
+    assert_eq!(v["fiveBillion"], "5,000,000,000", "{v}");
+    assert_eq!(v["oneE21"], "1,000,000,000,000,000,000,000", "{v}");
+    assert_eq!(v["oneENeg7"], "0", "{v}");
+    assert_eq!(v["negative"], "-1,234,567.891", "{v}");
+    assert_eq!(v["quarter"], "0.25", "{v}");
+}
+
 /// Phase 4c fs policy: extension data dirs under the pi config root
 /// (`agent_dir`'s parent, i.e. `~/.pi/<ext>` — context-mode mkdirs
 /// `~/.pi/context-mode/sessions`) are writable through the fs shim (the
@@ -3326,14 +3372,14 @@ async fn fs_policy_allows_pi_config_root_data_dirs() {
     let agent_dir = pir::ai::providers::agent_dir();
     let Some(pi_root) = agent_dir.parent().map(Path::to_path_buf) else {
         eprintln!(
-            "[node_shims] agent dir `{}` has no parent; skipping pi-root fs case",
+            "SKIP node_shims::fs_policy_allows_pi_config_root_data_dirs: agent dir `{}` has no parent",
             agent_dir.display()
         );
         return;
     };
     if !pi_root.is_absolute() {
         eprintln!(
-            "[node_shims] agent dir `{}` is not absolute; skipping pi-root fs case",
+            "SKIP node_shims::fs_policy_allows_pi_config_root_data_dirs: agent dir `{}` is not absolute",
             agent_dir.display()
         );
         return;
@@ -3628,7 +3674,9 @@ async fn phase4e_net_dns_async_hooks_stubs_and_pbkdf2() {
 
     // --- dns lookup: either a real localhost resolution or a guarded skip ---
     if let Some(error) = v["dnsError"].as_str() {
-        eprintln!("[node_shims] dns lookup guard failed ({error}); skipping localhost assertions");
+        eprintln!(
+            "SKIP node_shims::dns_and_net_localhost_contract: dns lookup guard failed ({error})"
+        );
     } else {
         let address = v["dns"]["address"].as_str().unwrap_or_default();
         assert!(
@@ -4497,4 +4545,57 @@ async fn util_inspect_matches_node_24_corpus() {
             .unwrap_or_else(|| panic!("missing inspect case {label}: {actual:?}"));
         assert_eq!(got, want, "util.inspect parity for case {label}");
     }
+}
+
+/// L30: ECMAScript TimeClip. A Date beyond ±8.64e15 ms is `Invalid Date`;
+/// `Intl.DateTimeFormat.format` must throw `RangeError: Invalid time value`.
+/// The native fast path used the raw `f64 as i64` and happily formatted
+/// year ~287396, so the shim's fallback check never ran.
+
+#[tokio::test(flavor = "current_thread")]
+async fn intl_date_format_rejects_out_of_range_dates() {
+    let rt = new_runtime().await;
+    let ts = r#"
+export default (pi: any) => {
+  pi.on("session_start", () => {
+    const fmt = new Intl.DateTimeFormat();
+    const capture = (value: any) => {
+      try {
+        fmt.format(value);
+        return "formatted";
+      } catch (error: any) {
+        return String(error && error.name) + ": " + String(error && error.message);
+      }
+    };
+    globalThis.__intlDateRange = {
+      past: capture(-8640000000000001),
+      future: capture(8640000000000001),
+      edge: fmt.format(8640000000000000),
+      minEdge: fmt.format(-8640000000000000),
+      nan: capture(NaN),
+    };
+  });
+};
+"#;
+    let v = run_phase41_fixture(&rt, "intl-date-range", ts, "__intlDateRange").await;
+    assert_eq!(
+        v["past"], "RangeError: Invalid time value",
+        "one ms past the lower TimeClip bound must throw: {v}"
+    );
+    assert_eq!(
+        v["future"], "RangeError: Invalid time value",
+        "one ms past the upper TimeClip bound must throw: {v}"
+    );
+    assert_eq!(
+        v["edge"], "275760-09-13 00:00:00",
+        "the upper bound itself is valid: {v}"
+    );
+    assert_eq!(
+        v["minEdge"], "-271821-04-20 00:00:00",
+        "the lower bound itself is valid: {v}"
+    );
+    assert_eq!(
+        v["nan"], "RangeError: Invalid time value",
+        "NaN is an invalid time: {v}"
+    );
 }

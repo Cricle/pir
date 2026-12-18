@@ -173,6 +173,34 @@ pub fn completion_response_is_current(before: &str, response_prefix: &str) -> bo
     before == response_prefix || argument == response_prefix
 }
 
+/// L11: the same check, plus the COMMAND token for argument replies.
+///
+/// An argument reply carries only the text after `/command `, so the basic
+/// check accepts it whenever that text still matches — even if the user
+/// retyped a DIFFERENT command in front of it (`/deploy api` →
+/// `/destroy api`). The reply then populates the popup for the wrong
+/// command. The token that produced the reply must still be the one in front
+/// of the cursor.
+pub fn completion_response_is_current_for(
+    request_before: &str,
+    before: &str,
+    response_prefix: &str,
+) -> bool {
+    if !completion_response_is_current(before, response_prefix) {
+        return false;
+    }
+    if before == response_prefix {
+        return true;
+    }
+    fn command_of(text: &str) -> Option<&str> {
+        text.split_once(' ').map(|(command, _)| command)
+    }
+    match (command_of(request_before), command_of(before)) {
+        (Some(requested), Some(current)) => requested == current,
+        _ => true,
+    }
+}
+
 /// A slash command (upstream `SlashCommand`, minus the async
 /// `getArgumentCompletions` hook — pir does not yet complete arguments).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

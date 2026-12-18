@@ -92,6 +92,10 @@ pub struct ToolResult {
     pub structured_content: Option<serde_json::Value>,
     /// Whether this execution is treated as an error.
     pub is_error: bool,
+    /// Whether a plugin gate refused to dispatch this call (`is_error` is also
+    /// set so the model knows the tool never ran). The UI renders a blocked
+    /// call as "waiting for a decision" instead of a failure.
+    pub blocked: bool,
     /// Hint that the agent should stop after this batch; only stops when
     /// every finalized result in the batch sets this to true.
     pub terminate: bool,
@@ -106,6 +110,7 @@ impl ToolResult {
             details: None,
             structured_content: None,
             is_error: false,
+            blocked: false,
             terminate: false,
         }
     }
@@ -118,6 +123,7 @@ impl ToolResult {
             details: None,
             structured_content: None,
             is_error: true,
+            blocked: false,
             terminate: false,
         }
     }
@@ -130,7 +136,22 @@ impl ToolResult {
             details: None,
             structured_content: None,
             is_error: true,
+            blocked: false,
             terminate: true,
+        }
+    }
+
+    /// A result for a call a plugin gate blocked before dispatch: an error for
+    /// the model (the tool did not run), rendered as "blocked" by the UI.
+    pub fn blocked(message: impl Into<String>) -> Self {
+        Self {
+            content: message.into(),
+            images: Vec::new(),
+            details: None,
+            structured_content: None,
+            is_error: true,
+            blocked: true,
+            terminate: false,
         }
     }
 }

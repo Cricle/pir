@@ -83,6 +83,15 @@ fn settings_schema_preserves_upstream_guidance() {
         properties["queueMode"]["description"],
         "Legacy setting migrated to steeringMode."
     );
+    // M76/L26: the description must match the runtime default (0.3), not the
+    // stale 1.0 — a schema reader would configure a threshold four times the
+    // effective one.
+    let memory = &properties["memory"]["properties"]["autoRecallMinScore"];
+    assert_eq!(
+        memory["description"],
+        "Minimum top BM25 score for automatic recall when no frame exists. Default 0.3."
+    );
+    assert_eq!(memory["default"], serde_json::json!(0.3));
     // D31 (`cea257439`): the share destination carries the upstream
     // description, `auto` default and three-value domain.
     let share = &properties["sessionShareDestination"];

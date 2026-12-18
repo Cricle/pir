@@ -556,8 +556,11 @@ impl ExtensionRuntime {
             // because `makePi` runs per loaded extension and script mode loads
             // none — not because the file is skipped.
             if std::env::var_os("PIR_EXT_SKIP_PRELUDE").is_none() {
+                // `dev_override_source` honors `PIR_EXT_SHIM_SRC=1`; reading
+                // `HOST_PRELUDE.source()` directly would always evaluate the
+                // embedded blob and make the switch a no-op for the prelude.
                 eval_shim_precompiled(&ctx, HOST_PRELUDE.name(), || {
-                    HOST_PRELUDE.source().to_owned()
+                    crate::api::node_shims::dev_override_source(&HOST_PRELUDE).into_owned()
                 })?;
             }
             // Pre-import every shimmed builtin into `__pirNodeModules` so the

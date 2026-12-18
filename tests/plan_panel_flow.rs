@@ -257,6 +257,10 @@ impl EventService for FakeBus {
 struct RecordingUi {
     notices: Mutex<Vec<String>>,
     editor_text: Mutex<Option<String>>,
+    custom_opens: Mutex<u32>,
+    /// When set, `custom` stays pending (the panel is still open) instead of
+    /// resolving immediately like a dismissed overlay.
+    hold_custom: std::sync::atomic::AtomicBool,
 }
 
 impl UiService for RecordingUi {
@@ -273,6 +277,10 @@ impl UiService for RecordingUi {
         _factory: Arc<dyn pir::plugins::services::OverlayComponentFactory>,
         _options: DialogOptions,
     ) -> ServiceFuture<'static, ServiceResult<Option<Value>>> {
+        *self.custom_opens.lock().unwrap() += 1;
+        if self.hold_custom.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(std::future::pending::<ServiceResult<Option<Value>>>());
+        }
         Box::pin(async { Ok(None) })
     }
 }
@@ -433,6 +441,73 @@ async fn deny_with_feedback_carries_it_to_the_revision_message() {
         .find(|text| text.contains("PLAN DENIED"))
         .unwrap_or_else(|| panic!("{sent:?}"));
     assert!(denied.contains("make the second step smaller"), "{denied}");
+
+    let _ = std::fs::remove_dir_all(bound.session.parent().unwrap());
+}
+
+/// The submit_plan gate publishes `plan_panel_open` with the new approval id,
+/// and the plan plugin (subscribed on bind) answers by opening the panel — no
+/// chord, no `/plan panel`. The gate also asks for a UI: a headless host has
+/// no panel to show and must not count as opened.
+#[tokio::test]
+async fn submitting_a_plan_opens_the_plan_panel_automatically() {
+    let bound = bound_host("auto-open");
+    // Keep the panel open (the production `ui.custom` resolves only when the
+    // panel closes) so the duplicate-id guard is observable.
+    bound
+        .ui
+        .hold_custom
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = submit_plan_in_mode(&bound.host, &bound.session).await;
+    // The open spawns on the current runtime; give it a turn to run.
+    tokio::task::yield_now().await;
+    for _ in 0..50 {
+        if *bound.ui.custom_opens.lock().unwrap() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        *bound.ui.custom_opens.lock().unwrap() >= 1,
+        "submit_plan must open the plan panel immediately (id {id})"
+    );
+    // The notice points at the panel and keeps the typed fallbacks.
+    let notices = bound.ui.notices.lock().unwrap().clone();
+    let notice = notices
+        .iter()
+        .find(|text| text.contains("PLAN APPROVAL"))
+        .unwrap_or_else(|| panic!("no plan approval notice: {notices:?}"));
+    assert!(notice.contains("Decide in the plan panel"), "{notice}");
+    assert!(notice.contains("/approvals"), "{notice}");
+
+    // A duplicate notification for the same id is ignored while the panel is
+    // open (dedupe); emitting directly proves the guard lives in the plan
+    // plugin, not only in the mode host's `created` check.
+    bound.bus.emit(
+        pir::plugins::builtin::plan::PLAN_PANEL_OPEN_CHANNEL,
+        json!({ "id": id, "source": "submit_plan" }),
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(
+        *bound.ui.custom_opens.lock().unwrap(),
+        1,
+        "the same approval id must open the panel once"
+    );
+
+    let _ = std::fs::remove_dir_all(bound.session.parent().unwrap());
+}
+
+/// A source other than `submit_plan` (a future explicit open request) does not
+/// trigger the auto-open path.
+#[tokio::test]
+async fn only_the_submit_plan_source_auto_opens_the_panel() {
+    let bound = bound_host("source");
+    bound.bus.emit(
+        pir::plugins::builtin::plan::PLAN_PANEL_OPEN_CHANNEL,
+        json!({ "id": "p0000000000000001", "source": "something_else" }),
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(*bound.ui.custom_opens.lock().unwrap(), 0);
 
     let _ = std::fs::remove_dir_all(bound.session.parent().unwrap());
 }

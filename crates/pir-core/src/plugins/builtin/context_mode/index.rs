@@ -2831,6 +2831,7 @@ of reading it into context; retrieve sections later with ctx_search"
                             details: None,
                             structured_content: Some(value),
                             is_error: false,
+                            blocked: false,
                             terminate: false,
                         }
                     }
@@ -2893,6 +2894,7 @@ of reading it into context; retrieve sections later with ctx_search"
                         details: None,
                         structured_content: Some(value),
                         is_error: false,
+                        blocked: false,
                         terminate: false,
                     }
                 }
@@ -3073,6 +3075,7 @@ BM25-ranked sections with line hints"
                         details: None,
                         structured_content: Some(value),
                         is_error: false,
+                        blocked: false,
                         terminate: false,
                     }
                 }
@@ -3186,6 +3189,7 @@ chunk/source counts, database size"
                 details: None,
                 structured_content: Some(value),
                 is_error: false,
+                blocked: false,
                 terminate: false,
             }
         })
@@ -3341,6 +3345,7 @@ project base); destructive, needs confirm: true"
                 details: None,
                 structured_content: Some(value),
                 is_error: false,
+                blocked: false,
                 terminate: false,
             }
         })
@@ -3488,6 +3493,7 @@ database size, hook settings and last error"
                 details: None,
                 structured_content: Some(value),
                 is_error: false,
+                blocked: false,
                 terminate: false,
             }
         })

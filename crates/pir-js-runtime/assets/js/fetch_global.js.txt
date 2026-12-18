@@ -507,7 +507,7 @@
     }
   }
 
-  function pirMakeBodyReader(id, signal, stash) {
+  function pirMakeBodyReader(id, signal, stash, detach) {
     let doneSeen = false;
     return new ReadableStream({
       pull: function (controller) {
@@ -528,20 +528,24 @@
             state = pirPollOnce(id);
           }
         } catch (error) {
+          detach();
           controller.error(pirFetchFailure(error));
           return;
         }
         if (state.error) {
+          detach();
           controller.error(pirFetchFailure(state.error));
           return;
         }
         if (state.aborted) {
+          detach();
           controller.error(pirAbortFailure(signal ? signal.reason : undefined));
           return;
         }
         if (state.truncated) {
           // The host dropped bytes of this response body: fail loudly instead
           // of handing the consumer a silently short body.
+          detach();
           controller.error(pirTruncatedFailure());
           return;
         }
@@ -549,6 +553,7 @@
         if (chunk.length > 0) controller.enqueue(chunk);
         if (state.done) doneSeen = true;
         if (doneSeen && stash.length === 0) {
+          detach();
           controller.close();
           try {
             globalThis.__pir_host.http("fetchEnd", JSON.stringify({ id: id }));
@@ -567,6 +572,7 @@
         if (chunk.length === 0) return pirDelay(0);
       },
       cancel: function () {
+        detach();
         try {
           globalThis.__pir_host.http("fetchAbort", JSON.stringify({ id: id }));
         } catch (error) {}
@@ -620,12 +626,19 @@
       } catch (error) {}
     };
     if (signal) signal.addEventListener("abort", onAbort);
+    // L31: the listener lives only as long as this fetch. A long-lived
+    // AbortSignal (one per app session is a normal shape) otherwise grew a
+    // listener per request: every completed, failed or cancelled fetch kept
+    // its closure and request id alive until the signal was collected.
+    const detach = function () {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
 
     try {
       const stash = [];
       const state = await pirPollHeaders(id, signal, stash);
       const headers = new Headers(state.headers || []);
-      const bodyStream = pirMakeBodyReader(id, signal, stash);
+      const bodyStream = pirMakeBodyReader(id, signal, stash, detach);
       responseReady = true;
       const response = new Response(bodyStream, {
         status: state.status,
@@ -642,6 +655,7 @@
         host.http("fetchAbort", JSON.stringify({ id: id }));
         host.http("fetchEnd", JSON.stringify({ id: id }));
       } catch (cleanupError) {}
+      detach();
       throw error;
     }
   }

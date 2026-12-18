@@ -110,6 +110,23 @@ impl AgentSession {
             .map(|(result, _)| result)
     }
 
+    /// [`Self::compact`] carrying the JS `ctx.compact` correlation id
+    /// (H12/H13): the id is echoed on the `session_compact` /
+    /// `session_compact_failed` payloads so the prelude settler resolves
+    /// exactly the callbacks registered by THIS request.
+    ///
+    /// `request_id == None` keeps the historical behavior byte-for-byte (no
+    /// extra payload field).
+    pub async fn compact_with_request_id(
+        &self,
+        custom_instructions: Option<&str>,
+        request_id: Option<&str>,
+    ) -> crate::Result<CompactionResult> {
+        self.compact_with_estimated_tokens_and_request_id(custom_instructions, request_id)
+            .await
+            .map(|(result, _)| result)
+    }
+
     /// Cancel an in-progress compaction (upstream `abortCompaction`,
     /// agent-session.ts:2978) — manual AND automatic.
     ///
@@ -155,6 +172,19 @@ impl AgentSession {
         &self,
         custom_instructions: Option<&str>,
     ) -> crate::Result<(CompactionResult, u64)> {
+        self.compact_with_estimated_tokens_and_request_id(custom_instructions, None)
+            .await
+    }
+
+    /// [`Self::compact_with_estimated_tokens`] with the optional
+    /// `ctx.compact` correlation id (H12/H13). The id rides
+    /// [`Self::compact_inner`] and is attached to the terminal extension
+    /// events of THIS compaction only; `None` leaves the payloads unchanged.
+    pub async fn compact_with_estimated_tokens_and_request_id(
+        &self,
+        custom_instructions: Option<&str>,
+        request_id: Option<&str>,
+    ) -> crate::Result<(CompactionResult, u64)> {
         // Upstream `compact()` opens with `await this.abort()`: a manual
         // `/compact` issued while the model is streaming STOPS the response
         // and then compacts. The claim below then waits for the settling run
@@ -196,7 +226,7 @@ impl AgentSession {
         );
         match compaction::with_summarization_retry(
             retry_observer,
-            self.compact_inner(custom_instructions, compaction_signal.clone()),
+            self.compact_inner(custom_instructions, request_id, compaction_signal.clone()),
         )
         .await
         {
@@ -241,6 +271,7 @@ impl AgentSession {
                     failure.error_message,
                     failure.aborted,
                     failure.from_extension,
+                    request_id,
                 )
                 .await;
                 run.end_emitted();
@@ -337,6 +368,7 @@ impl AgentSession {
     async fn compact_inner(
         &self,
         custom_instructions: Option<&str>,
+        request_id: Option<&str>,
         compaction_signal: AbortSignal,
     ) -> Result<(CompactionResult, u64), CompactFailure> {
         // Storage-swap isolation (P2-03): bind this compaction to the
@@ -661,6 +693,13 @@ impl AgentSession {
                 compaction_entry_wire(self.session.as_ref(), appended_entry_id.as_deref()).await
             {
                 payload["compactionEntry"] = entry;
+            }
+            // H12/H13: the `ctx.compact` correlation id rides only when the
+            // request carried one; an id-less request keeps the historical
+            // payload (the JS settler falls back to settling every pending
+            // callback, the pre-fix behavior).
+            if let Some(request_id) = request_id {
+                payload["requestId"] = JsonValue::String(request_id.to_owned());
             }
             emit_plugin_event(plugins, "session_compact", payload).await;
         }

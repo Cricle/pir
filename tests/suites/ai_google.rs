@@ -1078,6 +1078,31 @@ fn google_sse_fixture_maps_thoughts_text_tools_usage() {
     assert_eq!(message.usage.total_tokens, 24);
 }
 
+/// L7: a cached count ABOVE the prompt count is clamped before the
+/// subtraction, so `cache_read` never exceeds the prompt and `input` stays
+/// the real prompt size instead of 0.
+#[test]
+fn google_sse_clamps_cached_tokens_before_subtracting() {
+    let model = google_model("gemini-2.5-flash", GOOGLE_BASE_URL);
+    let body = r#"data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"cachedContentTokenCount":9,"totalTokenCount":7}}
+
+"#;
+    let events = parse_google_sse(body.as_bytes(), &model).unwrap();
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            AssistantMessageEvent::Done { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("done event");
+    assert_eq!(
+        message.usage.cache_read, 5,
+        "cache_read must clamp to prompt"
+    );
+    assert_eq!(message.usage.input, 0, "input cannot go negative");
+    assert_eq!(message.usage.output, 2);
+}
+
 #[test]
 fn google_sse_incremental_matches_batch() {
     let model = google_model("gemini-2.5-flash", GOOGLE_BASE_URL);

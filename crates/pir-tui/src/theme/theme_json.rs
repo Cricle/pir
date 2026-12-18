@@ -61,7 +61,8 @@ pub struct ThemeJson {
 }
 
 /// Color keys that may be omitted (upstream `Type.Optional` entries).
-const OPTIONAL_COLOR_KEYS: [&str; 5] = [
+const OPTIONAL_COLOR_KEYS: [&str; 6] = [
+    "toolBlockedBg",
     "scrollbarTrack",
     "scrollbarThumb",
     "searchMatchBg",

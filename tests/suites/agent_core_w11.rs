@@ -868,6 +868,12 @@ fn bash_drop_session(
 async fn dropping_the_execute_bash_future_kills_the_whole_process_tree() {
     let agent_dir = HermeticAgentDir::new("bash-drop");
     if !bash_available() {
+        // L42: name the skip. Without a POSIX bash the whole process-tree
+        // kill path is untested, and a silent return made a green shard look
+        // like coverage.
+        eprintln!(
+            "SKIP agent_core_w11::dropping_the_execute_bash_future_kills_the_whole_process_tree:              no POSIX bash available on this host"
+        );
         return;
     }
     let fixture = ProbeFixture::new("bash-drop");

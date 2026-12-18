@@ -1027,6 +1027,7 @@ async fn execute_batch(
         details: None,
         structured_content: Some(value),
         is_error: false,
+        blocked: false,
         terminate: false,
     }
 }

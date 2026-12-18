@@ -18,8 +18,13 @@ pub struct AgentOutcome {
     pub message: AssistantMessage,
     /// Tool-result messages appended during the run, in source order.
     pub tool_results: Vec<ToolResultMessage>,
-    /// Every message the run appended (assistant + tool results), in append
-    /// order (upstream `AgentEvent["agent_end"].messages`). The terminal
+    /// The run's transcript slice for `agent_end.messages`: its STARTING
+    /// messages (the user prompt / custom input handed to the loop, after any
+    /// `message_end` replacement) followed by everything it produced
+    /// (assistant + tool results), in append order — the same merge
+    /// [`crate::sdk::SdkEvent::AgentEnd`] carries. M17: this used to be
+    /// produced-only, so an embedder reading the outcome could not reconstruct
+    /// the upstream payload (the starting prompt was missing). The terminal
     /// message is its last element for a run that produced one.
     pub messages: Vec<Message>,
     /// Usage reported by the TERMINAL assistant message only. The usage of
@@ -40,11 +45,26 @@ impl AgentOutcome {
     /// outcome keeps are cloned here. This is the SDK's only terminal-state
     /// construction path (there is no intermediate per-run struct).
     pub(crate) fn from_loop_result(result: &crate::agent::agent_loop::LoopResult) -> Self {
+        // M17: upstream `agent_end.messages` is `newMessages`, seeded with the
+        // run's starting messages (agent-loop.ts:119-122). pir keeps
+        // `LoopResult::new_messages` produced-only, so the merge happens here
+        // exactly like the `SdkEvent::AgentEnd` projection: leading produced
+        // system declarations, then the starting messages, then the rest.
+        let leading_system = result
+            .new_messages
+            .iter()
+            .take_while(|message| matches!(message, Message::System(_)))
+            .count();
+        let mut messages =
+            Vec::with_capacity(result.new_messages.len() + result.start_messages.len());
+        messages.extend_from_slice(&result.new_messages[..leading_system]);
+        messages.extend_from_slice(&result.start_messages);
+        messages.extend_from_slice(&result.new_messages[leading_system..]);
         Self {
             usage: result.terminal.usage,
             message: result.terminal.clone(),
             tool_results: result.tool_results.clone(),
-            messages: result.new_messages.clone(),
+            messages,
             turns: result.turns,
             aborted: result.aborted,
         }

@@ -1362,8 +1362,10 @@ async fn exec_inherit_env_decides_which_variables_the_command_sees() {
     );
 
     // With `inheritEnv`, a variable the test process exports reaches the
-    // remote command through the daemon's environment.
-    std::env::set_var("W11H_INHERITED", "from-parent");
+    // remote command through the daemon's environment. M46: RAII pin so a
+    // failure (or a second test in this binary) cannot inherit the value.
+    let _inherited =
+        crate::common::ProcessEnvPin::isolate(&[], &[("W11H_INHERITED", "from-parent")]);
     let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let sink = std::sync::Arc::clone(&output);
     let result = environment
@@ -1391,7 +1393,7 @@ async fn exec_inherit_env_decides_which_variables_the_command_sees() {
         "from-parent",
         "the daemon inherits the host environment"
     );
-    std::env::remove_var("W11H_INHERITED");
+    drop(_inherited); // restore before the connection teardown
     environment.connection.close();
 }
 

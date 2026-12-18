@@ -52,6 +52,12 @@ fn disabled_env_check_does_not_consume_gate() {
     // below meaningless; a claimed gate here means the environment ran a
     // real query, so skip rather than report a false failure.
     if osc11_query_gate_claimed() {
+        // L40: a named skip, not a silent green pass. The gate is a
+        // process-global one-shot; another test consuming it first is a
+        // legitimate environment condition, not this test's success.
+        eprintln!(
+            "SKIP theme_once_semantics::disabled_env_check_does_not_consume_gate:              the one-shot terminal query gate was already claimed in this process"
+        );
         return;
     }
     std::env::set_var("PIR_DISABLE_TERMINAL_QUERY", "1");
@@ -77,6 +83,10 @@ fn non_tty_check_does_not_consume_gate() {
     if osc11_query_gate_claimed() {
         // A real query was initiated: this environment has TTY stdin and
         // stdout, and consuming the budget there is correct behavior.
+        // L40: say so explicitly — this branch cannot assert the non-TTY path.
+        eprintln!(
+            "SKIP theme_once_semantics::non_tty_check_does_not_consume_gate:              a real terminal query ran, so this host is a TTY environment"
+        );
         let _ = (first, second);
         return;
     }

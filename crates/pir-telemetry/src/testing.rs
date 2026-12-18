@@ -507,19 +507,37 @@ impl TelemetryRecorder for TestTelemetry {
         }
         let boundaries = options.boundaries.to_vec();
         let mut state = lock(&self.state);
-        state
-            .metrics
-            .histograms
-            .entry(name.to_owned())
-            .or_insert_with(|| HistogramData {
-                description: options.description.clone(),
-                unit: options.unit.clone(),
-                boundaries: boundaries.clone(),
-                counts: vec![0; boundaries.len() + 1],
-                sum: 0.0,
-                count: 0,
-                points: Vec::new(),
-            });
+        // M21: one instrument name has ONE boundary set. The entry was
+        // inserted-or-kept, so a second `histogram(name, other boundaries)`
+        // silently recorded into the FIRST set's buckets: every value went to
+        // the wrong bucket while the snapshot claimed the caller's own
+        // boundaries. OpenTelemetry treats a conflicting re-registration as a
+        // conflict; refuse it (the sink records NOTHING) so the numbers are
+        // never wrong.
+        match state.metrics.histograms.get(name) {
+            Some(existing) if existing.boundaries != boundaries => {
+                // No logging dependency in this crate: the refusal IS the
+                // signal (the meter goes noop), and callers can compare the
+                // snapshot's boundaries against what they asked for.
+                drop(state);
+                return Histogram::noop();
+            }
+            Some(_) => {}
+            None => {
+                state.metrics.histograms.insert(
+                    name.to_owned(),
+                    HistogramData {
+                        description: options.description.clone(),
+                        unit: options.unit.clone(),
+                        boundaries: boundaries.clone(),
+                        counts: vec![0; boundaries.len() + 1],
+                        sum: 0.0,
+                        count: 0,
+                        points: Vec::new(),
+                    },
+                );
+            }
+        }
         drop(state);
         Histogram::new(
             Arc::new(TestHistogramSink {
@@ -596,19 +614,25 @@ impl TelemetrySpan for TestSpan {
 
     fn end(&self) {
         let mut state = lock(&self.state);
+        // M79: the sequence is allocated ONLY when this call actually ends the
+        // span. It used to increment even for a span that was already ended
+        // (or whose recorder had evicted it), so the numbers developed gaps
+        // and a consumer deriving end ORDER from them saw phantom ends
+        // interleaved with the real ones.
         let sequence = state.next_end_sequence;
-        if let Some(span) = state
+        let Some(span) = state
             .spans
             .iter_mut()
             .find(|span| span.span_id == self.span_id)
-        {
-            if span.ended {
-                return;
-            }
-            span.ended = true;
-            span.ended_at = Some(SystemTime::now());
-            span.end_sequence = Some(sequence);
+        else {
+            return;
+        };
+        if span.ended {
+            return;
         }
+        span.ended = true;
+        span.ended_at = Some(SystemTime::now());
+        span.end_sequence = Some(sequence);
         state.next_end_sequence = sequence + 1;
     }
 

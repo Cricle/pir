@@ -767,14 +767,16 @@ impl AgentSession {
         if !plugins.has_non_js_plugins() {
             return;
         }
-        // A native-only host (no JS runtime) still has listeners for the
-        // notification-shaped events; only a JS runtime with its own UI drain
-        // owns them. The old `js_handle() == None` return dropped every
-        // `extension_ui_request` for native-only hosts.
-        if let Some(js) = plugins.js_handle() {
-            if js.config().has_ui {
-                return;
-            }
+        // A UI host owns the presentation queue: its own drain renders
+        // `ctx.ui.notify` notices and widgets. `js_handle()` filters out a
+        // plan-only handle (a builtin-only plan has no QuickJS face), but
+        // that handle still carries the session's `has_ui` config — the
+        // TUI's normal case. Gating on `has_ui` keeps the queue for the UI
+        // drain instead of treating the session as headless and swallowing
+        // its notices (a foreman delivery report delivered at a settle
+        // boundary vanished exactly this way).
+        if plugins.has_ui() {
+            return;
         }
         let Some(host) = self.plugins.as_ref() else {
             return;
@@ -931,23 +933,25 @@ impl AgentSession {
         error_message: Option<String>,
         aborted: bool,
         from_extension: bool,
+        request_id: Option<&str>,
     ) {
         let Some(plugins) = &self.plugins else {
             return;
         };
-        emit_plugin_event(
-            plugins,
-            "session_compact_failed",
-            serde_json::json!({
-                "type": "session_compact_failed",
-                "reason": reason,
-                "errorMessage": error_message,
-                "aborted": aborted,
-                "willRetry": false,
-                "fromExtension": from_extension,
-            }),
-        )
-        .await;
+        let mut payload = serde_json::json!({
+            "type": "session_compact_failed",
+            "reason": reason,
+            "errorMessage": error_message,
+            "aborted": aborted,
+            "willRetry": false,
+            "fromExtension": from_extension,
+        });
+        // H12/H13: echo the `ctx.compact` correlation id when the request had
+        // one; aborted/overflow failures keep their payload otherwise.
+        if let Some(request_id) = request_id {
+            payload["requestId"] = JsonValue::String(request_id.to_owned());
+        }
+        emit_plugin_event(plugins, "session_compact_failed", payload).await;
     }
 
     /// Deliver the one-time `session_start` lifecycle (and the notifications
@@ -1104,6 +1108,7 @@ impl AgentSession {
                 }
                 Notification::CompactRequest {
                     custom_instructions,
+                    request_id,
                 } => {
                     // Serialize compactions explicitly: a request during a run
                     // is deferred to the settle drain, and one during another
@@ -1119,7 +1124,16 @@ impl AgentSession {
                         );
                         continue;
                     }
-                    if let Err(error) = self.compact(custom_instructions.as_deref()).await {
+                    // H12/H13: the JS-side correlation id rides the whole
+                    // compaction and comes back on the terminal event, so the
+                    // prelude settles exactly this request's callbacks.
+                    if let Err(error) = self
+                        .compact_with_request_id(
+                            custom_instructions.as_deref(),
+                            request_id.as_deref(),
+                        )
+                        .await
+                    {
                         crate::ext_diag!("[ext] ctx.compact failed: {error}");
                     }
                 }

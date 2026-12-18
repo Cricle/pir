@@ -461,6 +461,7 @@ fn tool_error(message: &str) -> ToolResult {
         details: None,
         structured_content: None,
         is_error: true,
+        blocked: false,
         terminate: false,
     }
 }
@@ -498,6 +499,7 @@ fn loaded_result(loaded: &[(String, String)]) -> ToolResult {
         })),
         structured_content: None,
         is_error: false,
+        blocked: false,
         terminate: false,
     }
 }

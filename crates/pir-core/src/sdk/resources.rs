@@ -221,7 +221,14 @@ impl DefaultResourceLoader {
         if !new_theme_files.is_empty() {
             diagnostics.extend(register_theme_files(&new_theme_files));
         }
-        self.extension_diagnostics = diagnostics.clone();
+        // M77: diagnostics ACCUMULATE across `resources_discover` dispatches.
+        // Assigning the latest batch (`= diagnostics`) discarded every earlier
+        // contribution's collisions/load errors — an extension that extended
+        // cleanly after a colliding one erased the collision from the
+        // session's startup report. `diagnostics()` returns the whole history
+        // plus the current discovery's.
+        self.extension_diagnostics
+            .extend(diagnostics.iter().cloned());
         self.loaded = None;
         diagnostics
     }

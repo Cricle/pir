@@ -1851,8 +1851,9 @@ fn ranges_overlap(a: &GrammarRange, b: &GrammarRange) -> bool {
 
 /// `selectCandidates` (`:1043-1059`): sort by start, longer first, then keep a
 /// candidate unless it overlaps an already-selected one. Identical ranges are
-/// *not* duplicates (the DSML multi-invoke case keeps every call from one
-/// block).
+/// kept only when the calls differ — the DSML multi-invoke case keeps every
+/// call from one block, while the same bare JSON object parsed by two enabled
+/// grammars (`mistral` + `llama`) yields one call, not two.
 fn select_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_by(|a, b| {
         a.range
@@ -1866,7 +1867,13 @@ fn select_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
         let duplicate = selected.iter().any(|existing| {
             let same_range = existing.range.start == candidate.range.start
                 && existing.range.end == candidate.range.end;
-            !same_range && ranges_overlap(&existing.range, &candidate.range)
+            if same_range {
+                existing.name == candidate.name
+                    && existing.arguments == candidate.arguments
+                    && existing.strip_only == candidate.strip_only
+            } else {
+                ranges_overlap(&existing.range, &candidate.range)
+            }
         });
         if !duplicate {
             selected.push(candidate);
@@ -2135,8 +2142,15 @@ pub fn repair_message_grammar_leaks(
                         Candidate { name, ..candidate }
                     }
                 })
+                // M32: the known-tool gate decides RECOVERY, not stripping.
+                // A name-bearing leak is stripped whether or not the registry
+                // knows the tool -- otherwise raw grammar markup stays in the
+                // visible transcript. The one exception is an EMPTY registry
+                // with `requireKnownTool`: it cannot judge any name at all, so
+                // the whole pass stays out (upstream `knownTools.size > 0`).
+                // `strip_only` markers carry no name and always pass.
                 .filter(|candidate| {
-                    candidate.strip_only || is_allowed_tool(&candidate.name, config, known_tools)
+                    candidate.strip_only || !config.require_known_tool || !known_tools.is_empty()
                 })
                 .collect();
 
@@ -2149,6 +2163,11 @@ pub fn repair_message_grammar_leaks(
 
         for candidate in &candidates {
             if candidate.strip_only {
+                continue;
+            }
+            // Recovery is what the known-tool gate guards; the range above is
+            // already marked for stripping.
+            if !is_allowed_tool(&candidate.name, config, known_tools) {
                 continue;
             }
             // Safety (`:226-238`): an empty argument object is almost always a

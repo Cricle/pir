@@ -62,6 +62,7 @@
         "toolPendingBg",
         "toolSuccessBg",
         "toolErrorBg",
+        "toolBlockedBg",
         "toolTitle",
         "toolOutput",
         "mdHeading",
@@ -190,6 +191,10 @@
         "toolErrorBg": {
           "$ref": "#/$defs/ColorValue",
           "description": "Tool execution box (error state)"
+        },
+        "toolBlockedBg": {
+          "$ref": "#/$defs/ColorValue",
+          "description": "Tool execution box (blocked, awaiting approval state)"
         },
         "toolTitle": {
           "$ref": "#/$defs/ColorValue",

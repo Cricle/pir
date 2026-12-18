@@ -21,9 +21,17 @@ class Readline {
     this._pending = [];
   }
   _run(write) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       globalThis.__pirMicrotask(() => {
-        write();
+        // A throwing writer (a closed stdout, a bad column) must reject the
+        // returned promise; previously the exception escaped the microtask
+        // and the caller waited forever.
+        try {
+          write();
+        } catch (error) {
+          reject(error);
+          return;
+        }
         resolve(undefined);
       });
     });

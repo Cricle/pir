@@ -333,6 +333,12 @@ fn app_dirty_blocks_and_inbox_keep_latest_state_only() {
     let batch = chat.take_dirty_blocks();
     assert_eq!(batch.blocks, vec![0], "only the live tail entry is dirty");
     assert!(!batch.overflow);
+    // L15: taking the batch drains it; the next interval starts empty and a
+    // second take does not resurrect the painted block.
+    assert!(
+        chat.take_dirty_blocks().blocks.is_empty(),
+        "take must clear the pending blocks"
+    );
     assert_eq!(
         chat.dirty_block_coalesced(),
         chat.dirty_block_pushes() - 1,

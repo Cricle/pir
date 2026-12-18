@@ -938,7 +938,9 @@ fn theme_schema_colors_match_the_color_table() {
         rest = &rest[row_end + 2..];
     }
 
-    assert_eq!(names.len(), 56, "THEME_COLORS declares 56 color rows");
+    // 57 rows: the 56 original tokens plus `toolBlockedBg` (blocked tool
+    // execution state).
+    assert_eq!(names.len(), 57, "THEME_COLORS declares 57 color rows");
     let colors = &schema["properties"]["colors"];
     assert_eq!(
         keys_of(&colors["properties"]),

@@ -437,13 +437,19 @@ async fn project_flag_overrides_global() {
         r#"{ "mcpServers": {}, "builtinTools": true }"#,
     )
     .expect("write project mcp.json");
-    std::env::set_var("PIR_TRUST_PROJECT", "1");
-
+    // H15: the trust decision is pinned for THIS scratch cwd through the
+    // explicit per-directory seam instead of the process-global
+    // `PIR_TRUST_PROJECT` variable. `pin_decision` is exactly what the CLI
+    // startup host does with the run's resolved decision, so the plugin's
+    // `resolve_cwd_trust` observes the same value a real trusted run would —
+    // with no process state a sibling test in this binary could race for.
+    pir::extensions::project_trust::pin_decision(&cwd.0, true);
     let (plugin, _host) = build_plugin(&agent.0, &cwd.0);
+    let trusted = plugin.builtin_tools();
+    plugin.manager().shutdown().await;
+    pir::extensions::project_trust::clear_recorded_decision(&cwd.0);
     assert!(
-        plugin.builtin_tools(),
+        trusted,
         "the trusted project value overrides the global one"
     );
-    plugin.manager().shutdown().await;
-    std::env::remove_var("PIR_TRUST_PROJECT");
 }

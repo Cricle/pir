@@ -529,6 +529,98 @@ fn opt_cfg_entry_provenance(
 }
 
 #[cfg(test)]
+mod numeric_constant_mode_tests {
+    use super::{numeric_constant_mode_for, numeric_constant_push_is_certified};
+    use crate::ir::ScalarNumericMode;
+
+    /// L56: the array-facts re-entry predicate must use the certified mode, the
+    /// same one the scalar proof and the lowering consult. In an int32 frame a
+    /// Float64 constant sits in `numeric_constants` but cannot be lowered, so
+    /// treating it as a safe push hoisted loads across a push the function
+    /// rejects. The pre-fix predicate (`numeric_constants.contains_key`) returns
+    /// `true` here.
+    #[test]
+    fn array_facts_treat_float64_constants_in_int32_frames_as_opaque() {
+        let mut constants = std::collections::BTreeMap::new();
+        constants.insert(
+            7u32,
+            crate::ir::TaggedValue::new(0, i64::from(rquickjs_core::qjs::JS_TAG_FLOAT64)),
+        );
+        assert!(
+            !numeric_constant_push_is_certified(Some(7), &constants, true),
+            "a Float64 constant in an int32 frame must not be certified as a safe push"
+        );
+        assert!(
+            numeric_constant_push_is_certified(Some(7), &constants, false),
+            "the generator frame can lower the same constant"
+        );
+
+        constants.insert(
+            8u32,
+            crate::ir::TaggedValue::new(1, i64::from(rquickjs_core::qjs::JS_TAG_INT)),
+        );
+        assert!(numeric_constant_push_is_certified(
+            Some(8),
+            &constants,
+            true
+        ));
+        assert!(
+            !numeric_constant_push_is_certified(Some(9), &constants, true),
+            "an index outside the constant pool is never certified"
+        );
+        assert!(!numeric_constant_push_is_certified(None, &constants, true));
+    }
+
+    /// V1: an int32 frame certifies ONLY Int32-tagged constants. The pre-fix
+    /// mode admitted Float64 too, and the lowering then pushed a 64-bit
+    /// payload into the frame's `I32` slot.
+    #[test]
+    fn int32_frames_certify_only_int32_constants() {
+        assert_eq!(
+            numeric_constant_mode_for(i64::from(rquickjs_core::qjs::JS_TAG_INT), true),
+            Some(ScalarNumericMode::Int32),
+            "an Int32 constant is representable in an int32 frame"
+        );
+        assert_eq!(
+            numeric_constant_mode_for(i64::from(rquickjs_core::qjs::JS_TAG_FLOAT64), true),
+            None,
+            "a Float64 constant cannot ride an I32 stack slot: it must not be certified"
+        );
+        assert_eq!(
+            numeric_constant_mode_for(i64::from(rquickjs_core::qjs::JS_TAG_STRING), true),
+            None,
+            "non-numeric tags are never certified"
+        );
+    }
+
+    /// The generator frame keeps the full 64-bit word, so both numeric tags
+    /// certify and other tags still do not.
+    #[test]
+    fn generator_frames_certify_both_numeric_tags() {
+        assert_eq!(
+            numeric_constant_mode_for(i64::from(rquickjs_core::qjs::JS_TAG_INT), false),
+            Some(ScalarNumericMode::Int32)
+        );
+        assert_eq!(
+            numeric_constant_mode_for(i64::from(rquickjs_core::qjs::JS_TAG_FLOAT64), false),
+            Some(ScalarNumericMode::Float64)
+        );
+        for tag in [
+            rquickjs_core::qjs::JS_TAG_STRING,
+            rquickjs_core::qjs::JS_TAG_OBJECT,
+            rquickjs_core::qjs::JS_TAG_BOOL,
+            rquickjs_core::qjs::JS_TAG_NULL,
+        ] {
+            assert_eq!(
+                numeric_constant_mode_for(i64::from(tag), false),
+                None,
+                "tag {tag} is not a numeric constant"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod provenance_merge_tests {
     use super::{
         merge_opt_provenance, resolve_opt_phi_provenance, CompileControl, CompileFailure,
@@ -1355,14 +1447,17 @@ fn lower_optimized_machine(
         && ir.blocks().iter().any(|block| block.is_loop_header());
     // Tier 2 lowers `push_const*` only for numeric constant-pool entries, as
     // literal Int32/Float64 immediates, and otherwise rejects the function.
+    //
+    // V1: the certified mode must match what the LOWERING can emit. In an
+    // int32 loop every stack slot is declared `I32` (the payload type below),
+    // so a Float64 constant cannot ride it at all: only an Int32-tagged entry
+    // is certified there, and the emission rejects anything else. Before this
+    // gate the proof seeded a Float64 constant as numeric and the emission
+    // pushed its 64-bit payload into the I32 slot.
     let numeric_constant_mode = |id: u32| {
         let index = opt_push_const_index(ir.nodes().get(id as usize)?)?;
         let constant = specialization.numeric_constants.get(&index)?;
-        match i32::try_from(constant.tag).ok()? {
-            qjs::JS_TAG_INT => Some(crate::ir::ScalarNumericMode::Int32),
-            qjs::JS_TAG_FLOAT64 => Some(crate::ir::ScalarNumericMode::Float64),
-            _ => None,
-        }
+        numeric_constant_mode_for(constant.tag, int32_loop)
     };
     let scalar_numeric = if side_path.is_none() {
         ir.scalar_graph().proven_numeric_values_with_constants(
@@ -1710,11 +1805,17 @@ fn lower_optimized_machine(
     };
     // Lowering materializes only numeric constant-pool entries, as immediates
     // (any other constant fails compilation). Such a push cannot reenter.
+    // L56: use the SAME certified mode as the scalar proof instead of testing
+    // `numeric_constants` directly. That map also holds Float64-tagged entries
+    // in an int32 frame; the lowering rejects those (V1), but treating them as
+    // safe here let the array facts hoist a load across a push the function
+    // cannot actually lower. `None` keeps the node opaque.
     let numeric_constant_push = |id: u32| {
-        ir.nodes()
-            .get(id as usize)
-            .and_then(opt_push_const_index)
-            .is_some_and(|index| specialization.numeric_constants.contains_key(&index))
+        numeric_constant_push_is_certified(
+            ir.nodes().get(id as usize).and_then(opt_push_const_index),
+            &specialization.numeric_constants,
+            int32_loop,
+        )
     };
     let array_loops = crate::ir::LoopAnalysis::analyze(ir, array_work);
     let assumed_array_sites = ir
@@ -2792,10 +2893,26 @@ fn lower_optimized_machine(
                                     .get(&constant)
                                     .copied()
                                     .ok_or(CompileFailure::UnsupportedOpcode)?;
-                                let pair = OptPair {
-                                    payload: builder
+                                // V1: the payload word's width follows the
+                                // stack frame: an int32 loop declares every
+                                // slot `I32`, so the literal must be reduced
+                                // (and only Int32-tagged entries are admitted
+                                // there — see `numeric_constant_mode`). The
+                                // generator frame keeps the full I64 word.
+                                let payload = if int32_loop {
+                                    if i32::try_from(constant.tag).ok() != Some(qjs::JS_TAG_INT) {
+                                        return Err(CompileFailure::UnsupportedOpcode);
+                                    }
+                                    // The Int32 tag carries the value in its
+                                    // low word; the high half is padding.
+                                    builder
                                         .ins()
-                                        .iconst(types::I64, constant.payload as i64),
+                                        .iconst(types::I32, constant.payload as i32 as i64)
+                                } else {
+                                    builder.ins().iconst(types::I64, constant.payload as i64)
+                                };
+                                let pair = OptPair {
+                                    payload,
                                     tag: builder.ins().iconst(types::I64, constant.tag),
                                 };
                                 opt_define(&mut builder, stack[depth], pair);
@@ -4998,6 +5115,26 @@ pub(crate) fn lower_direct_call_machine(
     {
         return lower_direct_bool_leaf(isa, function, signature, control);
     }
+    // L63: the scalar leaf below walks the instruction stream linearly and
+    // emits one fall-through block; it has no block map, no branch lowering
+    // and no exception landing pads. It used to rely on the per-instruction
+    // catch-all to reject a branch only after emitting the prefix before it,
+    // which silently succeeded for the prefix and failed only when the first
+    // control transfer was reached. Require the exact straight-line shape up
+    // front so every scalar direct entry is a proven single basic block. (The
+    // Bool leaf above lowers forward-only branches itself; the HeapRef leaf
+    // validates its own shape in `tagged_call_link`.)
+    let cfg = function.control_flow_graph();
+    if !function.snapshot().exception_map().is_empty()
+        || function.has_exception_regions()
+        || cfg.blocks().len() != 1
+        || cfg
+            .blocks()
+            .iter()
+            .any(|block| !block.successors().is_empty())
+    {
+        return Err(CompileFailure::UnsupportedOpcode);
+    }
     let representation = signature.result();
     if signature
         .arguments()
@@ -6758,6 +6895,26 @@ fn opt_array_receiver_provenance(receiver: array_cache::ArrayReceiver) -> OptPro
     }
 }
 
+/// Scalar mode a numeric constant-pool entry is certified with in a frame of
+/// the given width (V1).
+///
+/// `int32_loop` frames declare every stack slot `I32`, so a Float64 entry
+/// cannot be represented there at all: the caller certifies only Int32-tagged
+/// entries, and the lowering rejects a certified-but-unrepresentable value.
+/// A generator frame keeps the full 64-bit word and admits both tags.
+/// `None` means "not certified numeric": the scalar proof must not seed it
+/// (the value then stays opaque and any consumer requiring a proof rejects).
+#[cfg_attr(not(test), allow(dead_code))]
+fn numeric_constant_mode_for(tag: i64, int32_loop: bool) -> Option<crate::ir::ScalarNumericMode> {
+    match i32::try_from(tag).ok()? {
+        rquickjs_core::qjs::JS_TAG_INT => Some(crate::ir::ScalarNumericMode::Int32),
+        rquickjs_core::qjs::JS_TAG_FLOAT64 if !int32_loop => {
+            Some(crate::ir::ScalarNumericMode::Float64)
+        }
+        _ => None,
+    }
+}
+
 /// Constant-pool index of a `push_const`/`push_const8` node.
 fn opt_push_const_index(node: &crate::ir::OptimizedNode) -> Option<u32> {
     let crate::ir::OptimizedNodeKind::Bytecode { opcode } = node.kind() else {
@@ -6768,6 +6925,22 @@ fn opt_push_const_index(node: &crate::ir::OptimizedNode) -> Option<u32> {
         "push_const" => Some(u32::from_le_bytes(node.bytes().get(1..5)?.try_into().ok()?)),
         _ => None,
     }
+}
+
+/// L56: whether a `push_const*` node may be treated as re-entry-free by the
+/// array facts. The pre-fix site tested `numeric_constants` directly, which
+/// also contains Float64-tagged entries in an int32 frame where the lowering
+/// rejects them (V1); a hoisted load could then be moved across a push the
+/// function cannot lower. The certified mode is the one source of truth.
+#[cfg_attr(not(test), allow(dead_code))]
+fn numeric_constant_push_is_certified(
+    constant_index: Option<u32>,
+    numeric_constants: &std::collections::BTreeMap<u32, crate::ir::TaggedValue>,
+    int32_loop: bool,
+) -> bool {
+    constant_index
+        .and_then(|index| numeric_constants.get(&index))
+        .is_some_and(|constant| numeric_constant_mode_for(constant.tag, int32_loop).is_some())
 }
 
 /// The current borrowed value of the frame slot that keys guarded metadata.
@@ -8117,6 +8290,158 @@ fn emit_opt_element_put(
     Ok(object_index)
 }
 
+/// M61: the guarded property leaf reads or writes the receiver's own property
+/// table at a feedback-recorded offset, with no helper call and no re-entry.
+/// Every observation must therefore prove exactly that shape of access:
+///
+/// - a live shape identity and generation, so the guard compares real tokens;
+/// - no prototype token: a prototype hit means the value is NOT in the
+///   receiver's table (the receiver's shape alone cannot validate it);
+/// - no ACCESSOR attribute: an accessor must run user code, which a leaf that
+///   never crosses the helper boundary cannot do;
+/// - for a store, WRITABLE: a non-writable own property must throw or be
+///   ignored instead of overwritten;
+/// - one observation per shape identity: duplicates would let the first
+///   matching compare select a stale slot.
+///
+/// `from_feedback` applies the same filter when it builds the site, and
+/// `ir::eligible_property_observation` is the IR planner's copy. The leaf
+/// revalidates here because it receives observations as plain data and must
+/// fail closed on its own contract rather than trust the producer. The shape
+/// token covers the property flags and slot layout, so an exact live-shape
+/// match is also the class/instance check: any object carrying this shape
+/// uses this property table.
+fn guarded_property_observations_are_eligible(
+    properties: &[crate::runtime::ShapeObservation],
+    store: bool,
+) -> bool {
+    if properties.is_empty() || properties.len() > crate::runtime::POLYMORPHIC_PROPERTY_LIMIT {
+        return false;
+    }
+    properties.iter().enumerate().all(|(index, property)| {
+        property.shape().identity() != 0
+            && property.shape().generation() != 0
+            && property.prototype().identity() == 0
+            && property.prototype().generation() == 0
+            && !property
+                .attributes()
+                .contains(crate::runtime::PropertyAttributes::ACCESSOR)
+            && (!store
+                || property
+                    .attributes()
+                    .contains(crate::runtime::PropertyAttributes::WRITABLE))
+            && !properties[..index]
+                .iter()
+                .any(|prior| prior.shape().identity() == property.shape().identity())
+    })
+}
+
+#[cfg(test)]
+mod guarded_property_observation_tests {
+    use super::guarded_property_observations_are_eligible;
+    use crate::runtime::{
+        ObservedType, PropertyAttributes, PrototypeDependencyToken, ShapeObservation, ShapeToken,
+    };
+
+    fn observation(
+        shape: u64,
+        prototype: PrototypeDependencyToken,
+        attributes: PropertyAttributes,
+    ) -> ShapeObservation {
+        ShapeObservation::new(
+            ShapeToken::new(shape, 7),
+            prototype,
+            3,
+            attributes,
+            ObservedType::Int32,
+        )
+    }
+
+    const WRITABLE: PropertyAttributes = PropertyAttributes::WRITABLE;
+
+    /// M61: the leaf reads the receiver's own property table directly, so a
+    /// prototype hit (identity or generation), an accessor, a missing shape
+    /// token, or a non-writable store target must fail closed before any code
+    /// is generated.
+    #[test]
+    fn guarded_property_leaf_rejects_prototype_accessor_and_readonly_store_observations() {
+        let own_data = observation(0x1000, PrototypeDependencyToken::new(0, 0), WRITABLE);
+        assert!(guarded_property_observations_are_eligible(
+            &[own_data],
+            false
+        ));
+        assert!(guarded_property_observations_are_eligible(
+            &[own_data],
+            true
+        ));
+
+        // A value found on the prototype carries that owner's token; the
+        // receiver's shape cannot validate the slot.
+        let prototype_hit = observation(0x1000, PrototypeDependencyToken::new(0x2000, 5), WRITABLE);
+        assert!(!guarded_property_observations_are_eligible(
+            &[prototype_hit],
+            false
+        ));
+        // The identity alone being zero is equally invalid.
+        let prototype_identity_zero =
+            observation(0x1000, PrototypeDependencyToken::new(0, 5), WRITABLE);
+        assert!(!guarded_property_observations_are_eligible(
+            &[prototype_identity_zero],
+            false
+        ));
+
+        let accessor = observation(
+            0x1000,
+            PrototypeDependencyToken::new(0, 0),
+            PropertyAttributes::ACCESSOR | WRITABLE,
+        );
+        assert!(!guarded_property_observations_are_eligible(
+            &[accessor],
+            false
+        ));
+
+        let readonly = observation(
+            0x1000,
+            PrototypeDependencyToken::new(0, 0),
+            PropertyAttributes::NONE,
+        );
+        assert!(
+            guarded_property_observations_are_eligible(&[readonly], false),
+            "a non-writable own data property is still a valid load"
+        );
+        assert!(
+            !guarded_property_observations_are_eligible(&[readonly], true),
+            "a store into a non-writable property must not be lowered to a direct write"
+        );
+
+        // Duplicate shape identities would let the first matching guard pick a
+        // stale slot from an earlier observation.
+        let duplicate = observation(0x1000, PrototypeDependencyToken::new(0, 0), WRITABLE);
+        assert!(!guarded_property_observations_are_eligible(
+            &[own_data, duplicate],
+            false
+        ));
+    }
+
+    /// A shape identity without a generation cannot be guarded: the runtime's
+    /// SHAPE_GUARD helper rejects `generation == 0` as a miss, so a compiled
+    /// guard could never fire once and would only add cold deopt traffic.
+    #[test]
+    fn guarded_property_leaf_requires_live_shape_generations() {
+        let zero_generation = ShapeObservation::new(
+            ShapeToken::new(0x1000, 0),
+            PrototypeDependencyToken::new(0, 0),
+            3,
+            WRITABLE,
+            ObservedType::Int32,
+        );
+        assert!(!guarded_property_observations_are_eligible(
+            &[zero_generation],
+            false
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_opt_guarded_property(
     builder: &mut cranelift_frontend::FunctionBuilder<'_>,
@@ -8200,17 +8525,8 @@ fn emit_opt_guarded_property(
     if properties.is_empty() || properties.len() > crate::runtime::POLYMORPHIC_PROPERTY_LIMIT {
         return Err(CompileFailure::InvalidArtifact);
     }
-    for (index, property) in properties.iter().enumerate() {
-        // Feedback retains one observation per shape identity; a duplicate
-        // would make the first matching compare select a stale slot.
-        if property.shape().identity() == 0
-            || property.shape().generation() == 0
-            || properties[..index]
-                .iter()
-                .any(|prior| prior.shape().identity() == property.shape().identity())
-        {
-            return Err(CompileFailure::InvalidArtifact);
-        }
+    if !guarded_property_observations_are_eligible(properties, store) {
+        return Err(CompileFailure::InvalidArtifact);
     }
     let property_layout = crate::abi::AbiInfo::linked()
         .map_err(|_| CompileFailure::InvalidArtifact)?
@@ -9144,6 +9460,15 @@ fn emit_opt_specialized_call(
         layout,
     )?;
     let result = opt_load(builder, stack_base, output_index);
+    // M70: the CALL helper wrote its owned result into the output slot; the
+    // reference is moved to `base` immediately below. While the operand FREE
+    // helpers run, the published stack range is `free_depth`, so a FREE-helper
+    // exception exits with `stack_top = free_depth` and the interpreter frees
+    // every slot below it. Leaving the same owned reference in both the output
+    // slot and `base` would then release it twice. Drop the duplicate bits
+    // (never the value) before any cleanup helper can fail; the later clear
+    // loop still rewrites the slot as part of its normal bookkeeping.
+    opt_store(builder, stack_base, output_index, undefined);
     let displaced_index = if has_this {
         output_index + 1
     } else {
@@ -11197,6 +11522,244 @@ mod diagnostic_scope_tests {
         }
         assert_eq!(TIER2_DIAGNOSTIC_RUNTIME.get(), initial);
     }
+
+    /// L66: `runtime_detach` purges a runtime's rows, so a later runtime that
+    /// happens to reuse its id cannot observe stale dispositions or deopt
+    /// sites. Rows owned by other runtimes must be untouched.
+    #[test]
+    fn detaching_a_runtime_clears_only_its_own_diagnostic_rows() {
+        use super::{clear_tier2_diagnostics, tier2_compile_dispositions, tier2_deopt_sites};
+        use crate::runtime::FunctionKey;
+
+        let runtime = u64::MAX - 71;
+        let key = FunctionKey::new(11, 3);
+        tier2_compile_dispositions().lock().unwrap().insert(
+            (runtime, key),
+            super::Tier2CompileDisposition {
+                stage: super::Tier2CompileStage::Complete,
+                failure: None,
+            },
+        );
+        tier2_deopt_sites()
+            .lock()
+            .unwrap()
+            .insert((runtime, key, 7), (9, 0x10));
+        // A different runtime's row must survive.
+        let other = u64::MAX - 72;
+        tier2_compile_dispositions().lock().unwrap().insert(
+            (other, key),
+            super::Tier2CompileDisposition {
+                stage: super::Tier2CompileStage::Complete,
+                failure: None,
+            },
+        );
+
+        clear_tier2_diagnostics(runtime);
+
+        let dispositions = tier2_compile_dispositions().lock().unwrap();
+        assert!(
+            !dispositions.keys().any(|(owner, _)| *owner == runtime),
+            "detached runtime rows survive"
+        );
+        assert!(
+            dispositions.keys().any(|(owner, _)| *owner == other),
+            "unrelated runtime rows must not be cleared"
+        );
+        drop(dispositions);
+        assert!(
+            !tier2_deopt_sites()
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(owner, _, _)| *owner == runtime),
+            "detached runtime deopt rows survive"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+mod direct_scalar_leaf_shape_tests {
+    use super::Tier2Compiler;
+    use crate::{
+        bytecode::VerifyLimits,
+        runtime::{BinaryFeedbackFlags, FeedbackTable, FunctionKey, ObservedType},
+        test_support::SnapshotFixture,
+    };
+
+    fn signature_and_feedback(
+        source: &str,
+    ) -> (
+        SnapshotFixture,
+        crate::bytecode::VerifiedFunction,
+        FunctionKey,
+        crate::runtime::FeedbackSnapshot,
+    ) {
+        let fixture = SnapshotFixture::compile(source);
+        let verified = fixture
+            .snapshot()
+            .verify(VerifyLimits::default())
+            .expect("verified scalar leaf");
+        let key = FunctionKey::new(
+            verified.snapshot().function_id(),
+            verified.snapshot().generation(),
+        );
+        let mut feedback = FeedbackTable::new(32, 2);
+        for _ in 0..32 {
+            feedback.observe_call(key, &[ObservedType::Int32]);
+            feedback.observe_return(
+                key,
+                verified
+                    .instructions()
+                    .iter()
+                    .find(|instruction| instruction.opcode().name() == "return")
+                    .expect("return")
+                    .pc(),
+                ObservedType::Int32,
+            );
+            for instruction in verified.instructions() {
+                if matches!(
+                    instruction.opcode().name(),
+                    "add" | "sub" | "mul" | "lt" | "lte" | "gt" | "gte"
+                ) {
+                    feedback.observe_binary(
+                        key,
+                        instruction.pc(),
+                        ObservedType::Int32,
+                        ObservedType::Int32,
+                        ObservedType::Int32,
+                        BinaryFeedbackFlags::NONE,
+                    );
+                }
+            }
+        }
+        let snapshot = feedback.snapshot(17);
+        (fixture, verified, key, snapshot)
+    }
+
+    /// L63: the scalar direct leaf lowers one straight-line block and returns
+    /// at the first `return`; it has no block map, branch lowering or
+    /// exception landing pads. QuickJS drops unreachable code after a return,
+    /// so a plain `return x; y;` fixture collapses to one block; the CFG
+    /// contract still covers every retained multi-block shape. A reachable
+    /// branch is refused up front, before any code is emitted, instead of
+    /// relying on the per-instruction catch-all to hit the branch opcode
+    /// after already lowering the prefix.
+    #[test]
+    fn direct_scalar_leaf_rejects_a_branching_function() {
+        let (_fixture, verified, key, feedback) =
+            signature_and_feedback("(function(value){ if (value > 0) { return 1 } return 2 })");
+        assert!(
+            verified.control_flow_graph().blocks().len() > 1,
+            "fixture must have a branch"
+        );
+        let compiler = Tier2Compiler::host(0);
+        let result = compiler.execute_direct_i32_for_test(&verified, key, &feedback, &[5]);
+        assert_eq!(
+            result,
+            Err(crate::compiler::CompileFailure::UnsupportedOpcode)
+        );
+    }
+
+    /// The straight-line sibling still compiles and executes through the same
+    /// path, proving the guard is about shape, not an accidental blanket
+    /// rejection of scalar leaves.
+    #[test]
+    fn direct_scalar_leaf_accepts_a_straight_line_function() {
+        let (_fixture, verified, key, feedback) =
+            signature_and_feedback("(function(value){return value+1})");
+        let compiler = Tier2Compiler::host(0);
+        assert_eq!(
+            compiler.execute_direct_i32_for_test(&verified, key, &feedback, &[41]),
+            Ok((0, 42))
+        );
+    }
+}
+
+/// M70: a generic CALL's exception exit publishes `stack_top = free_depth`
+/// (the consumed operand range plus the displaced owner) so the interpreter
+/// frees everything in it. The owned result must appear exactly once in that
+/// range: in `base`. The pre-fix lowering copied the output slot into `base`
+/// and left the output slot's bits intact; a later FREE-helper exception then
+/// published the same owner twice.
+///
+/// This inspects the generated CLIF for the invariant. The fixture
+/// `(function(o){ let r = o.m(); return r; })` has a method CALL with two
+/// operands, so the output slot is stack index 2 (byte offset 32 from a
+/// 16-byte `JSValue`) and `base` is index 0. Between the CALL helper call and
+/// the move of the result into `base`, the output slot must already hold the
+/// cleared pair — a store to offsets +32 and +40 that the unfixed code lacks.
+#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+mod generic_call_exit_ownership_tests {
+    use super::Tier2Compiler;
+    use crate::{
+        bytecode::VerifyLimits,
+        runtime::{FeedbackTable, FunctionKey, ObservedType},
+        test_support::SnapshotFixture,
+    };
+
+    fn lower_method_call() -> String {
+        let fixture = SnapshotFixture::compile("(function(o){ let r = o.m(); return r; })");
+        let verified = fixture.snapshot().verify(VerifyLimits::default()).unwrap();
+        let key = FunctionKey::new(
+            verified.snapshot().function_id(),
+            verified.snapshot().generation(),
+        );
+        let mut feedback = FeedbackTable::new(32, 2);
+        for _ in 0..32 {
+            feedback.observe_call(key, &[ObservedType::Object]);
+            feedback.observe_return(
+                key,
+                verified
+                    .instructions()
+                    .iter()
+                    .find(|instruction| instruction.opcode().name() == "return")
+                    .unwrap()
+                    .pc(),
+                ObservedType::Int32,
+            );
+        }
+        let snapshot = feedback.snapshot(5);
+        Tier2Compiler::host(0)
+            .lower_with_feedback_for_test(&verified, key, &snapshot)
+            .expect("generic-call function lowers")
+    }
+
+    #[test]
+    fn generic_call_clears_the_result_output_slot_before_operand_cleanup() {
+        let clif = lower_method_call();
+        let lines: Vec<&str> = clif.lines().collect();
+        // The generic CALL helper is the only indirect call with the
+        // six-operand `sig11`; the scalar arithmetic leaves use smaller
+        // signatures. Find it, then the move of its result into `base`
+        // (`store vN, v4`, stack index 0).
+        let call = lines
+            .iter()
+            .position(|line| line.contains("call_indirect sig11"))
+            .unwrap_or_else(|| panic!("no generic CALL helper in CLIF:\n{clif}"));
+        let base_store = lines[call..]
+            .iter()
+            .position(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("store v") && trimmed.ends_with(", v4")
+            })
+            .map(|index| call + index)
+            .unwrap_or_else(|| panic!("no CALL result move in CLIF:\n{clif}"));
+        let window = lines[call..base_store].join("\n");
+        // The cleared pair is two stores to the output slot (payload + tag).
+        // Merely *loading* v4+32/v4+40 (reading the helper result) must not
+        // satisfy this: only a store overwrites the duplicate owner.
+        let stores_to = |offset: &str| {
+            window.lines().any(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("store") && trimmed.contains(offset)
+            })
+        };
+        assert!(
+            stores_to("v4+32") && stores_to("v4+40"),
+            "the result output slot (stack index 2) must be cleared before the \
+             operand cleanup helpers run:\n{window}"
+        );
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -11219,6 +11782,25 @@ fn tier2_deopt_sites() -> &'static std::sync::Mutex<Tier2DeoptSites> {
     static SITES: std::sync::OnceLock<std::sync::Mutex<Tier2DeoptSites>> =
         std::sync::OnceLock::new();
     SITES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// L66: diagnostics are process-global (a `OnceLock` per table), while the
+/// runtime ids they are keyed by are not: a test can attach, compile, drop
+/// its runtime, and a later runtime may reuse the id. Purge every row owned
+/// by a detaching runtime so a new runtime never observes a previous one's
+/// dispositions or deopt sites. Called from `runtime_detach`; rows are also
+/// replaced per (runtime, key) on each compile, so this is only about
+/// lifetime, not freshness.
+#[cfg(feature = "test-support")]
+pub(crate) fn clear_tier2_diagnostics(runtime: u64) {
+    tier2_compile_dispositions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(owner, _), _| *owner != runtime);
+    tier2_deopt_sites()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(owner, _, _), _| *owner != runtime);
 }
 
 #[cfg(feature = "test-support")]

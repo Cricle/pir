@@ -192,7 +192,7 @@ import {
   DEFAULT_MAX_LINES, VIRTUAL_MODEL_STATE_ENTRY, buildSessionContext, calculateContextTokens,
   defineTool, estimateTokens, formatSize, getAgentDir, isToolCallEventType, isToolResult,
   keyText, parseFrontmatter, serializeConversation, shouldCompact, stripFrontmatter,
-  truncateTail, withFileMutationQueue,
+  truncateHead, truncateTail, withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 
 export default (pi: any) => {
@@ -233,6 +233,45 @@ export default (pi: any) => {
     out.formatSizeKb = formatSize(2048);
 
     out.truncateSmall = truncateTail("a\nb\nc", { maxLines: 2, maxBytes: 1024 }).truncated;
+
+    // L45: lone surrogates must count as their own 3-byte unit. A trailing
+    // lone high surrogate used to count 4 and, with a following ASCII char,
+    // swallowed it; the truncation used the same wrong arithmetic.
+    out.loneHighBytes = truncateHead("\ud83d", { maxLines: 10, maxBytes: 3 }).truncated;
+    out.highThenAsciiBytes = truncateHead("\ud83dx", { maxLines: 10, maxBytes: 3 }).truncated;
+    out.pairBytes = truncateHead("\ud83d\ude00", { maxLines: 10, maxBytes: 3 }).truncated;
+    out.pairHead = truncateHead("\ud83d\ude00", { maxLines: 10, maxBytes: 4 });
+    out.tailLoneLow = truncateTail("\udc00", { maxLines: 10, maxBytes: 3 }).truncated;
+    out.tailPair = truncateTail("ok\ud83d\ude00", { maxLines: 10, maxBytes: 4 }).content;
+
+    // L46: AbortSignal.any must detach every source listener once one fires.
+    // Count through the public add/remove pair (the live global signal is an
+    // EventTarget, so there is no internal listener array to read).
+    const anySources: any[] = [];
+    const controllers: any[] = [];
+    for (let i = 0; i < 3; i++) {
+      const c = new AbortController();
+      controllers.push(c);
+      const signal: any = c.signal;
+      signal.__live = 0;
+      const add = signal.addEventListener.bind(signal);
+      const remove = signal.removeEventListener.bind(signal);
+      signal.addEventListener = (type: string, fn: any, opts?: any) => {
+        if (type === "abort") signal.__live += 1;
+        return add(type, fn, opts);
+      };
+      signal.removeEventListener = (type: string, fn: any, opts?: any) => {
+        if (type === "abort") signal.__live -= 1;
+        return remove(type, fn, opts);
+      };
+      anySources.push(signal);
+    }
+    const combined = AbortSignal.any(anySources);
+    out.anyListenersBefore = anySources.map((s: any) => s.__live);
+    controllers[1].abort(new Error("second"));
+    out.anyAborted = combined.aborted;
+    out.anyReason = combined.reason && combined.reason.message;
+    out.anyListenersAfter = anySources.map((s: any) => s.__live);
 
     out.keyTextUnknown = keyText("no-such-binding");
     out.agentDirType = typeof getAgentDir();
@@ -293,6 +332,39 @@ async fn coding_agent_shims_behaviour_probes() {
     assert_eq!(v["formatSizeKb"], "2.0KB", "{v}");
 
     assert_eq!(v["truncateSmall"], true, "{v}");
+    assert_eq!(
+        v["loneHighBytes"], false,
+        "a lone high surrogate is 3 bytes, so maxBytes=3 fits: {v}"
+    );
+    assert_eq!(
+        v["highThenAsciiBytes"], true,
+        "high surrogate + ASCII is 4 bytes (3+1), so maxBytes=3 truncates: {v}"
+    );
+    assert_eq!(v["pairBytes"], true, "a real pair is 4 bytes: {v}");
+    assert_eq!(
+        v["pairHead"]["content"], "\u{1F600}",
+        "maxBytes=4 keeps the whole pair: {v}"
+    );
+    assert_eq!(
+        v["tailLoneLow"], false,
+        "a lone low surrogate is 3 bytes, so maxBytes=3 fits without truncation: {v}"
+    );
+    assert_eq!(
+        v["tailPair"], "\u{1F600}",
+        "the tail slice keeps the pair whole: {v}"
+    );
+    assert_eq!(
+        v["anyListenersBefore"],
+        json!([1, 1, 1]),
+        "one listener per source before any abort: {v}"
+    );
+    assert_eq!(v["anyAborted"], true, "{v}");
+    assert_eq!(v["anyReason"], "second", "{v}");
+    assert_eq!(
+        v["anyListenersAfter"],
+        json!([0, 0, 0]),
+        "every source listener is removed once the combined signal fires: {v}"
+    );
     assert_eq!(v["keyTextUnknown"], "", "{v}");
     assert_eq!(v["agentDirType"], "string", "{v}");
 

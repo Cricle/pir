@@ -1017,13 +1017,13 @@ impl NestedToolExecutor {
         let is_error = finalized.is_error();
         let duration_ms = finalized.duration_ms;
         let tool_name = finalized.tool_name.clone();
-        let usage = {
-            let recorder = self
-                .recorder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            recorder.usage
-        };
+        // M24: the outcome reports THIS call's usage, not the recorder's
+        // running total. Re-reading `recorder.usage` here made the second and
+        // later calls of a batch report the accumulated sum of every call so
+        // far (the recorder exists to fold them for the SUMMARY), so a caller
+        // that summed the outcomes double-counted. `call_usage` is `None` for
+        // a detached call and for one that reported none.
+        let usage = call_usage;
         (self.shared.sink)(NestedToolEvent::End {
             call_id: child_id.clone(),
             tool_name: tool_name.clone(),

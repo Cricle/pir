@@ -111,6 +111,13 @@ CHECKS = [
     ("screen_contains", "s57_gate", "FOREMAN GATE"),
     ("screen_contains", "s57_reviewer", "review PASS"),
     ("screen_contains", "s57_reviewer", "PHASE: VERIFIED"),
+    # The delivery report is posted as a presentation notice at the settle
+    # boundary. A plan-only (builtin-only) extension handle still owns a UI
+    # queue; the headless mirror must not swallow the notice before the TUI
+    # can render it (this scenario caught exactly that regression).
+    ("screen_contains", "s57_reviewer", "FOREMAN REPORT · VERIFIED"),
+    ("screen_contains", "s57_reviewer", "Verification: reviewer PASS"),
+    ("screen_contains", "s57_reviewer", "Next: review the diff"),
     ("screen_contains", "s57_normal", "Normal mode restored"),
     ("screen_not_contains", "s57_normal", "MODE: FOREMAN"),
     ("screen_not_contains", "s57_normal", "PHASE:"),

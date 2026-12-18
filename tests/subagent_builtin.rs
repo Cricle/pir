@@ -3435,6 +3435,96 @@ fn subagent_activity_notifies_through_the_ui_service() {
 }
 
 #[test]
+fn subagent_activity_publishes_progress_rows_with_usage_breakdown() {
+    use pir::plugins::services::{EventCallback, EventService, Subscription};
+    use serde_json::Value;
+
+    #[derive(Default)]
+    struct Bus {
+        published: Mutex<Vec<(String, Value)>>,
+    }
+    impl EventService for Bus {
+        fn emit(&self, channel: &str, data: Value) {
+            self.published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((channel.to_owned(), data));
+        }
+        fn subscribe(&self, _channel: &str, _callback: EventCallback) -> Subscription {
+            Subscription::noop()
+        }
+    }
+
+    let activity = SubagentActivity::new();
+    let bus = Arc::new(Bus::default());
+    let events: Arc<dyn EventService> = bus.clone();
+    activity.bind_events(Some(events));
+    let handle = activity.begin("worker", "do work", "single", None);
+    activity.update(handle.id, &activity_result("worker", "do work", true, None));
+    activity.finish(
+        handle.id,
+        &activity_result("worker", "do work", false, Some("stop")),
+    );
+
+    let published = bus
+        .published
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    // `begin` and `finish` are state transitions and always publish; an
+    // `update` inside the throttle window coalesces (the progress bus has its
+    // own 250 ms clock, matching the widget's cadence).
+    assert!(
+        published.len() >= 2,
+        "begin and finish each publish: {}",
+        published.len()
+    );
+    assert!(
+        published
+            .iter()
+            .all(|(channel, _)| channel == pir::plugins::subagent::SUBAGENTS_PROGRESS_CHANNEL),
+        "every row rides the progress channel: {:?}",
+        published.iter().map(|(c, _)| c).collect::<Vec<_>>()
+    );
+    let last = &published.last().expect("finish published").1;
+    let workers = last["workers"].as_array().expect("workers array");
+    assert_eq!(workers.len(), 1, "{last}");
+    let row = &workers[0];
+    assert_eq!(row["agent"], "worker");
+    assert_eq!(row["state"], "done");
+    assert_eq!(row["turns"], 3);
+    assert_eq!(row["tokens"], 175, "100 + 50 + 25");
+    assert_eq!(row["input"], 100);
+    assert_eq!(row["output_tokens"], 50);
+    assert_eq!(row["cache_read"], 25);
+    assert_eq!(row["cost"], 0.0);
+    assert!(
+        row.get("messages").is_none(),
+        "progress rows are compact: {row}"
+    );
+    assert!(
+        row.get("chat").is_none(),
+        "progress rows are compact: {row}"
+    );
+
+    // A cleared board publishes an empty list, so a stale row cannot linger.
+    activity.clear();
+    let last = bus
+        .published
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last()
+        .cloned()
+        .expect("clear published");
+    assert_eq!(last.0, pir::plugins::subagent::SUBAGENTS_PROGRESS_CHANNEL);
+    assert_eq!(
+        last.1["workers"].as_array().map(Vec::len),
+        Some(0),
+        "{last:?}"
+    );
+}
+
+#[test]
 fn subagent_activity_caps_retained_previews() {
     assert_eq!(cap_text_for_tests("short", 20), "short");
     let long = "x".repeat(200);

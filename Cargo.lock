@@ -7313,6 +7313,7 @@ dependencies = [
  "pir-plugin-api",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "unicode-width 0.2.2",
 ]
 

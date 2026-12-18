@@ -2298,10 +2298,16 @@ impl Agent {
         self.inner.session.set_follow_up_mode(mode);
     }
 
-    /// Wait until no prompt run is in flight (upstream `agent.waitForIdle`).
-    /// Returns immediately when the agent is already idle.
+    /// Wait until the agent is idle (upstream `AgentSession.waitForIdle`).
+    ///
+    /// M13: upstream `isIdle` is `!isAgentRunActive && !isCompacting`, and
+    /// `waitForIdle` awaits that predicate. Waiting only on `is_streaming()`
+    /// let the call resolve while a MANUAL compaction still owned the session
+    /// (`compact()` claims it without setting the streaming flag), so a caller
+    /// that waited before switching sessions or reading usage could race the
+    /// compaction's transcript append. Returns immediately when already idle.
     pub async fn wait_for_idle(&self) {
-        while self.is_streaming() {
+        while self.is_streaming() || self.is_compacting() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }

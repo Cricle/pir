@@ -174,6 +174,7 @@ fn token_family_name(token: &str) -> Option<&'static str> {
         "toolPendingBg" => "neutral",
         "toolSuccessBg" => "green",
         "toolErrorBg" => "red",
+        "toolBlockedBg" => "yellow",
 
         "text" | "userMessageText" | "customMessageText" | "toolTitle" | "syntaxOperator"
         | "syntaxPunctuation" | "muted" | "dim" | "thinkingText" | "toolOutput" | "mdLinkUrl"
@@ -563,11 +564,12 @@ impl Surface {
 /// The theme background tokens, in upstream `PANELS` order
 /// (system-theme.ts:261-269). These never take a `""`/index value: they are
 /// generated colors, or the background itself when set to `""`.
-const PANEL_NAMES: [&str; 7] = [
+const PANEL_NAMES: [&str; 8] = [
     "userMessageBg",
     "toolPendingBg",
     "toolSuccessBg",
     "toolErrorBg",
+    "toolBlockedBg",
     "selectedBg",
     "searchMatchBg",
     "customMessageBg",
@@ -578,6 +580,7 @@ const TOOL_PANELS: &[Surface] = &[
     Surface::Panel("toolPendingBg"),
     Surface::Panel("toolSuccessBg"),
     Surface::Panel("toolErrorBg"),
+    Surface::Panel("toolBlockedBg"),
 ];
 const ON_BG_SELECTED_TOOLS: &[Surface] = &[
     Surface::Background,
@@ -585,6 +588,7 @@ const ON_BG_SELECTED_TOOLS: &[Surface] = &[
     Surface::Panel("toolPendingBg"),
     Surface::Panel("toolSuccessBg"),
     Surface::Panel("toolErrorBg"),
+    Surface::Panel("toolBlockedBg"),
 ];
 const ON_BG_CUSTOM_SELECTED_TOOLS: &[Surface] = &[
     Surface::Background,
@@ -593,12 +597,14 @@ const ON_BG_CUSTOM_SELECTED_TOOLS: &[Surface] = &[
     Surface::Panel("toolPendingBg"),
     Surface::Panel("toolSuccessBg"),
     Surface::Panel("toolErrorBg"),
+    Surface::Panel("toolBlockedBg"),
 ];
 const ON_CUSTOM_MESSAGE_TOOLS: &[Surface] = &[
     Surface::Panel("customMessageBg"),
     Surface::Panel("toolPendingBg"),
     Surface::Panel("toolSuccessBg"),
     Surface::Panel("toolErrorBg"),
+    Surface::Panel("toolBlockedBg"),
 ];
 const ON_BG_MESSAGES: &[Surface] = &[
     Surface::Background,
@@ -612,12 +618,14 @@ const ON_BG_MESSAGES_TOOLS: &[Surface] = &[
     Surface::Panel("toolPendingBg"),
     Surface::Panel("toolSuccessBg"),
     Surface::Panel("toolErrorBg"),
+    Surface::Panel("toolBlockedBg"),
 ];
 const ON_BG_TOOLS: &[Surface] = &[
     Surface::Background,
     Surface::Panel("toolPendingBg"),
     Surface::Panel("toolSuccessBg"),
     Surface::Panel("toolErrorBg"),
+    Surface::Panel("toolBlockedBg"),
 ];
 const ON_SEARCH_MATCH_BG: &[Surface] = &[Surface::Panel("searchMatchBg")];
 const ON_SCROLLBAR_TRACK: &[Surface] = &[Surface::ScrollbarTrack];

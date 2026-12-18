@@ -15,8 +15,8 @@ use serde_json::Value as JsonValue;
 
 use super::results::{is_failed, SingleResult, UsageTotals};
 use crate::plugins::services::{
-    DialogOptions, FactoryRenderContext, NotifyLevel, OverlayComponent, OverlayComponentFactory,
-    OverlayDone, UiService, WidgetFactory, WidgetPlacement,
+    DialogOptions, EventService, FactoryRenderContext, NotifyLevel, OverlayComponent,
+    OverlayComponentFactory, OverlayDone, UiService, WidgetFactory, WidgetPlacement,
 };
 use pir_ai_types::AbortSignal;
 
@@ -34,6 +34,13 @@ const MAX_ERROR_CHARS: usize = 4 * 1024;
 const MAX_LAST_CHARS: usize = 240;
 /// Widget key (the TUI factory registry slot).
 pub const WIDGET_KEY: &str = "subagents";
+/// Bus channel the activity board publishes its per-run progress rows on.
+///
+/// A whole snapshot on every publish (`{workers: [run rows]}`), so a lost
+/// message cannot make a consumer drift; the row shape is
+/// [`RunSnapshot::to_progress_row`] (no transcripts). The mode host subscribes
+/// to show what each worker is doing in the band and the foreman panel.
+pub const SUBAGENTS_PROGRESS_CHANNEL: &str = "subagents_progress";
 /// Overlay command/shortcut.
 pub const COMMAND_NAME: &str = "subagents";
 pub const SHORTCUT: &str = "ctrl+shift+a";
@@ -77,7 +84,13 @@ pub struct RunSnapshot {
     pub elapsed: Duration,
     pub finished: Option<Instant>,
     pub turns: u64,
+    /// input + output + cache_read (the headline token count).
     pub tokens: u64,
+    pub input: u64,
+    pub output_tokens: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
     pub model: Option<String>,
     pub last: String,
     pub output: String,
@@ -140,6 +153,11 @@ impl RunEntry {
                 .input
                 .saturating_add(self.usage.output)
                 .saturating_add(self.usage.cache_read),
+            input: self.usage.input,
+            output_tokens: self.usage.output,
+            cache_read: self.usage.cache_read,
+            cache_write: self.usage.cache_write,
+            cost: self.usage.cost,
             model: self.model.clone(),
             last: self.last.clone(),
             output: self.output.clone(),
@@ -177,12 +195,44 @@ impl RunSnapshot {
             "finished": self.finished.is_some(),
             "turns": self.turns,
             "tokens": self.tokens,
+            "input": self.input,
+            "output_tokens": self.output_tokens,
+            "output": self.output,
+            "cache_read": self.cache_read,
+            "cache_write": self.cache_write,
+            "cost": self.cost,
             "model": self.model,
             "last": self.last,
-            "output": self.output,
             "error": self.error,
             "messages": self.messages.as_ref(),
             "chat": self.chat.as_ref(),
+        })
+    }
+
+    /// Project one run into the compact progress row published on
+    /// [`SUBAGENTS_PROGRESS_CHANNEL`]: the fields a progress view (band,
+    /// foreman panel) reads, without the bounded transcript or chat thread.
+    pub fn to_progress_row(&self) -> JsonValue {
+        serde_json::json!({
+            "id": self.id,
+            "agent": self.agent,
+            "task": self.task,
+            "mode": self.mode,
+            "step": self.step,
+            "state": self.state.label(),
+            "elapsed_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+            "finished": self.finished.is_some(),
+            "turns": self.turns,
+            "tokens": self.tokens,
+            "input": self.input,
+            "output_tokens": self.output_tokens,
+            "output": self.output,
+            "cache_read": self.cache_read,
+            "cache_write": self.cache_write,
+            "cost": self.cost,
+            "model": self.model,
+            "last": self.last,
+            "error": self.error,
         })
     }
 }
@@ -258,6 +308,61 @@ impl ActivityData {
         snapshots.sort_by_key(|snapshot| snapshot.id);
         snapshots
     }
+
+    /// Project the compact progress rows directly from the runs.
+    ///
+    /// [`RunEntry::snapshot`] clones each run's bounded transcript (`chat`)
+    /// and retained output so the full agent view can be handed out; the
+    /// progress bus drops both. Building a snapshot here made every
+    /// begin/update/finish pay that copy for rows the consumer never reads.
+    /// Take the runs lock once and project only the progress fields.
+    fn progress_rows(&self) -> Vec<JsonValue> {
+        let runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<(u64, JsonValue)> = runs
+            .iter()
+            .map(|run| {
+                (
+                    run.id,
+                    serde_json::json!({
+                        "id": run.id,
+                        "agent": run.agent,
+                        "task": run.task,
+                        "mode": run.mode,
+                        "step": run.step,
+                        "state": run.state.label(),
+                        "elapsed_ms": u64::try_from(
+                            run.finished
+                                .unwrap_or_else(Instant::now)
+                                .saturating_duration_since(run.started)
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX),
+                        "finished": run.finished.is_some(),
+                        "turns": run.usage.turns,
+                        "tokens": run
+                            .usage
+                            .input
+                            .saturating_add(run.usage.output)
+                            .saturating_add(run.usage.cache_read),
+                        "input": run.usage.input,
+                        "output_tokens": run.usage.output,
+                        "output": run.output,
+                        "cache_read": run.usage.cache_read,
+                        "cache_write": run.usage.cache_write,
+                        "cost": run.usage.cost,
+                        "model": run.model,
+                        "last": run.last,
+                        "error": run.error,
+                    }),
+                )
+            })
+            .collect();
+        rows.sort_by_key(|(id, _)| *id);
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
 }
 
 /// Shared activity board. One instance belongs to the `subagent` builtin and
@@ -266,8 +371,17 @@ pub struct SubagentActivity {
     data: Arc<ActivityData>,
     next_id: AtomicU64,
     ui: RwLock<Option<Arc<dyn UiService>>>,
+    /// Session event bus the progress snapshot is published on (bound from
+    /// `SubagentPlugin::on_context`), so a consumer like the mode host can
+    /// observe per-run progress without polling the board.
+    events: RwLock<Option<Arc<dyn EventService>>>,
     /// Last widget registration instant, for the partial-update throttle.
     last_widget_repaint: Mutex<Option<Instant>>,
+    /// Last progress-bus publish instant, throttled independently of the
+    /// widget. A headless host (no UI) never updates `last_widget_repaint`,
+    /// so sharing it made every partial publish unthrottled there; a UI host
+    /// dropped bus rows inside the widget's own 250 ms window.
+    last_publish: Mutex<Option<Instant>>,
 }
 
 impl Default for SubagentActivity {
@@ -285,7 +399,9 @@ impl SubagentActivity {
             }),
             next_id: AtomicU64::new(1),
             ui: RwLock::new(None),
+            events: RwLock::new(None),
             last_widget_repaint: Mutex::new(None),
+            last_publish: Mutex::new(None),
         }
     }
 
@@ -395,6 +511,46 @@ impl SubagentActivity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.repaint();
+    }
+
+    /// Bind the session event bus the progress snapshot is published on
+    /// (called from `SubagentPlugin::on_context`). `None` unbinds: a headless
+    /// host with no bus still keeps the board for `subagent_run_rows`.
+    pub fn bind_events(&self, events: Option<Arc<dyn EventService>>) {
+        *self
+            .events
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
+        // A rebind with live or finished runs must not leave a subscriber
+        // (the foreman band/panel) blind until the next board mutation: emit
+        // the current rows now. An empty board publishes nothing here.
+        let has_runs = !self
+            .data
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        if has_runs {
+            self.publish_progress();
+        }
+    }
+
+    /// Publish the whole progress snapshot (`{workers: [...]}`) on
+    /// [`SUBAGENTS_PROGRESS_CHANNEL`]. No-op without a bound bus.
+    fn publish_progress(&self) {
+        let Some(events) = self
+            .events
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let workers = self.data.progress_rows();
+        events.emit(
+            SUBAGENTS_PROGRESS_CHANNEL,
+            serde_json::json!({ "workers": workers }),
+        );
     }
 
     fn ui(&self) -> Option<Arc<dyn UiService>> {
@@ -625,6 +781,7 @@ impl SubagentActivity {
         }
         runs.clear();
         drop(runs);
+        self.publish_progress();
         if let Some(ui) = self.ui() {
             ui.clear_widget(WIDGET_KEY);
         }
@@ -641,6 +798,21 @@ impl SubagentActivity {
     /// running/done summary. The widget paints empty once no run is running
     /// and the last finish is older than [`RECENT_WINDOW`].
     fn repaint(&self) {
+        // Progress first and regardless of the UI: a headless host has no
+        // widget, but a bus subscriber (the mode host's band/panel) still
+        // observes the run list.
+        self.publish_progress();
+        *self
+            .last_publish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        self.repaint_widget();
+    }
+
+    /// Register the status widget and stamp the widget clock. [`Self::repaint`]
+    /// publishes progress first; the throttled path publishes on its own
+    /// cadence and then calls this.
+    fn repaint_widget(&self) {
         let Some(ui) = self.ui() else {
             return;
         };
@@ -662,6 +834,24 @@ impl SubagentActivity {
     /// directly so state transitions are never delayed.
     fn repaint_throttled(&self) {
         let now = Instant::now();
+        // The progress bus has its own clock: a headless host never touches
+        // the widget clock, so sharing it published every partial unthrottled
+        // there while a UI host dropped bus rows inside each widget window.
+        let publish_due = {
+            let mut last = self
+                .last_publish
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let due = last
+                .is_none_or(|last| now.saturating_duration_since(last) >= WIDGET_REPAINT_INTERVAL);
+            if due {
+                *last = Some(now);
+            }
+            due
+        };
+        if publish_due {
+            self.publish_progress();
+        }
         let last = *self
             .last_widget_repaint
             .lock()
@@ -669,7 +859,7 @@ impl SubagentActivity {
         if last.is_some_and(|last| now.saturating_duration_since(last) < WIDGET_REPAINT_INTERVAL) {
             return;
         }
-        self.repaint();
+        self.repaint_widget();
     }
 
     /// Open the keyboard-selectable overlay. Returns `false` when the session

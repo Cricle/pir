@@ -375,6 +375,70 @@ fn static_and_removal_paths_retire_the_factory() {
     assert!(outcome.is_unhandled(), "{outcome:?}");
 }
 
+/// M41: every path that retires a factory-backed widget disposes the
+/// component the factory built — removal (`setWidget(key, undefined)`), a
+/// static replacement, and a factory-over-factory replacement. Upstream
+/// `setWidget` disposes the previous component; leaking it left timers or
+/// watchers from the old component running after the widget was gone.
+#[test]
+fn retiring_a_factory_disposes_its_component() {
+    let temp = TempDir::new("dispose");
+    let handle = start_handle(&temp.0);
+    load_extension(
+        &handle,
+        &temp.0,
+        "dispose.ts",
+        r#"
+        export default function (pi) {
+          pi.on("session_start", (_event, ctx) => {
+            globalThis.__ctx = ctx;
+            globalThis.__disposed = [];
+            const component = (name) => ({
+              render: () => [name],
+              dispose: () => globalThis.__disposed.push(name),
+            });
+            // Render each once so its component exists before retirement.
+            ctx.ui.setWidget("static-takeover", () => component("static-takeover"));
+            ctx.ui.setWidget("factory-takeover", () => component("factory-takeover"));
+            ctx.ui.setWidget("removed", () => component("removed"));
+          });
+        }
+        "#,
+    );
+    emit_session_start(&handle);
+    let _ = handle.drain_notifications();
+
+    let handle = Arc::new(handle);
+    let invoker = ExtensionRendererInvoker::new(handle.clone());
+    for key in ["static-takeover", "factory-takeover", "removed"] {
+        let outcome = invoke_widget(&invoker, key, 40).expect("initial render");
+        assert!(outcome.lines.is_some(), "{key} must render: {outcome:?}");
+    }
+
+    // A static registration retires the factory and disposes its component.
+    eval_sync(
+        &handle,
+        "JSON.stringify((globalThis.__ctx.ui.setWidget(\"static-takeover\", [\"text\"]), null))",
+    );
+    // A new factory replaces the old one and disposes the old component.
+    eval_sync(
+        &handle,
+        "JSON.stringify((globalThis.__ctx.ui.setWidget(\"factory-takeover\", () => ({ render: () => [\"new\"] })), null))",
+    );
+    // Removal disposes the component of the removed widget.
+    eval_sync(
+        &handle,
+        "JSON.stringify((globalThis.__ctx.ui.setWidget(\"removed\", undefined), null))",
+    );
+
+    let disposed = eval_sync(&handle, "JSON.stringify(globalThis.__disposed)");
+    assert_eq!(
+        disposed,
+        json!(["static-takeover", "factory-takeover", "removed"]),
+        "every retirement path disposes its previous component: {disposed}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The Rust factory-widget registry (the TUI-side consumption)
 // ---------------------------------------------------------------------------

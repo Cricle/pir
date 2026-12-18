@@ -545,10 +545,16 @@ pub fn bounded_messages_json(messages: &[JsonValue]) -> (JsonValue, usize) {
     let mut total: usize = sizes.iter().sum::<usize>() + retained.len().saturating_sub(1);
     let mut dropped = 0usize;
     let mut drop_at = 0usize;
-    while total > PER_TASK_OUTPUT_CAP && retained.len() - dropped > 1 {
-        if drop_at >= retained.len() {
-            break;
-        }
+    // M12: the guard is "a droppable message OUTSIDE the final one remains".
+    // The pre-fix condition counted `retained.len() - dropped` while
+    // `retained` was already SHRINKING by every drop, subtracting each
+    // removal twice and stopping one message early (two retained instead of
+    // one) whenever the cap was hit. `len() > 1` alone would over-correct:
+    // when the oversized tail follows a system message, it would drop the
+    // tail too (the final message must never be dropped). So the last index
+    // is excluded explicitly, and a system/developer message is skipped but
+    // still counts as "not droppable".
+    while total > PER_TASK_OUTPUT_CAP && drop_at + 1 < retained.len() {
         let is_system = retained[drop_at]
             .get("role")
             .and_then(JsonValue::as_str)

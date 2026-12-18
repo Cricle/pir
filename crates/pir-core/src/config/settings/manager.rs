@@ -790,6 +790,13 @@ impl SettingsManager {
     /// Stable installation id, created on first use and persisted to the
     /// global scope only, so a committed project settings file cannot give
     /// every clone the same id (upstream `getOrCreateDeviceId`).
+    ///
+    /// M33: the write's outcome is observed. A refused/failed write push a
+    /// global-scope [`SettingsError`] (visible through [`Self::drain_errors`]`)
+    /// and the id is still remembered in memory — a device id must stay STABLE
+    /// for the life of this process even when settings.json is read-only;
+    /// regenerating a fresh uuid on every call would silently defeat the one
+    /// invariant the id exists for.
     pub fn get_or_create_device_id(&mut self) -> String {
         // GLOBAL scope only: a project settings file must never supply an id
         // shared by every clone (the same rule as `trackingId`).
@@ -797,7 +804,15 @@ impl SettingsManager {
             return id.to_owned();
         }
         let id = uuid::Uuid::new_v4().to_string();
-        self.set_global_field("deviceId", Value::String(id.clone()));
+        let written = self.set_global_fields(&[("deviceId", Value::String(id.clone()))]);
+        if !written {
+            // `persist_writes` already recorded the concrete error; make sure
+            // the in-memory snapshot still answers this id for the rest of the
+            // process.
+            if let Some(map) = self.global_raw.as_object_mut() {
+                map.insert("deviceId".to_string(), Value::String(id.clone()));
+            }
+        }
         id
     }
 

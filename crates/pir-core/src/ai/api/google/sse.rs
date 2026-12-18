@@ -488,9 +488,12 @@ fn google_error_message(error: &Value) -> String {
 fn parse_google_usage(value: &Value) -> Usage {
     let field = |name: &str| value.get(name).and_then(Value::as_u64).unwrap_or(0);
     let prompt = field("promptTokenCount");
-    let cached = field("cachedContentTokenCount");
     let candidates = field("candidatesTokenCount");
     let thoughts = field("thoughtsTokenCount");
+    // L7: clamp BEFORE subtracting. A cached count above the prompt count
+    // (a provider quirk after an aborted request) otherwise reported
+    // cache_read > prompt and input = 0, under-counting the real input.
+    let cached = field("cachedContentTokenCount").min(prompt);
     let input = prompt.saturating_sub(cached);
     let output = candidates.saturating_add(thoughts);
     Usage {

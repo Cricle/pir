@@ -23,6 +23,18 @@ pub mod runtime;
 #[path = "../tests/support/mod.rs"]
 pub mod test_support;
 
+/// Upstream sibling-crate alias used by the in-crate test modules.
+///
+/// The umbrella `quickjs-jit` crate (the upstream workspace's `rquickjs`
+/// package) is not a dependency of this vendored crate — `tests/support`
+/// re-exports exactly the engine surface these tests use through
+/// `rquickjs_core`. The alias keeps the upstream test bodies (`rquickjs::Value`,
+/// `rquickjs::Context`, …) compiling unmodified in this standalone workspace.
+#[cfg(test)]
+mod rquickjs {
+    pub use rquickjs_core::{Context, Runtime, Value};
+}
+
 use core::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -577,13 +589,172 @@ impl Jit {
         let _ = compiler::native_call::interpreter_frame_bytes();
 
         let metrics = Arc::new(Mutex::new(JitMetrics::disabled()));
-        let backend = ProductionBackend::new(
-            runtime_id,
-            &info,
-            config.clone(),
-            Arc::clone(&metrics),
-        )?;
+        // V3: the async path must fall back exactly like the sync
+        // `attach_with_info` does. `ProductionBackend` exists only under
+        // `compiler` AND a supported OS/arch triple; gating this body on the
+        // feature alone made the crate fail to COMPILE on every other target
+        // (the type is not in scope there) instead of attaching the no-op
+        // backend and letting the interpreter run. Both branches are spelled
+        // out so the async and sync entry points cannot drift again.
+        #[cfg(all(
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
+        let backend =
+            ProductionBackend::new(runtime_id, &info, config.clone(), Arc::clone(&metrics))?;
+        #[cfg(not(all(
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )))]
+        let backend = NoopBackend {
+            _config: config.clone(),
+        };
+        #[cfg(all(
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
         let fast_entry = Arc::clone(&backend.fast_entry);
+        #[cfg(not(all(
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )))]
+        let fast_entry = Arc::new(FastEntryShared::new(0));
+        // M68: capture the backend's live test handles BEFORE the backend
+        // moves into `attach_jit_backend`. The async path used to build fresh
+        // `None`/empty cells here, so `test_artifact_environment()` panicked
+        // ("has not received eligible work") even after work was compiled, and
+        // the last-key/completion accessors always read empty. Clone them
+        // while `backend` is still in scope, exactly like the sync path.
+        #[cfg(all(
+            feature = "test-support",
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
+        let test_environment = Arc::clone(&backend.environment);
+        #[cfg(all(
+            feature = "test-support",
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
+        let test_last_acquired_key = Arc::clone(&backend.test_last_acquired_key);
+        #[cfg(all(
+            feature = "test-support",
+            feature = "compiler",
+            any(
+                all(
+                    target_os = "macos",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "windows",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                all(
+                    target_os = "linux",
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        ))]
+        let test_completion_dispositions = backend.coordinator.test_completion_dispositions();
         let guard = match runtime.attach_jit_backend(backend).await {
             Ok(guard) => guard,
             Err(_) => {
@@ -599,13 +770,152 @@ impl Jit {
             #[cfg(all(feature = "test-support", feature = "compiler"))]
             test_runtime_id: runtime_id,
             #[cfg(feature = "test-support")]
-            test_environment: Arc::new(Mutex::new(None)),
+            test_environment: {
+                #[cfg(all(
+                    feature = "compiler",
+                    any(
+                        all(
+                            target_os = "macos",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "windows",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "linux",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )
+                ))]
+                {
+                    test_environment
+                }
+                #[cfg(not(all(
+                    feature = "compiler",
+                    any(
+                        all(
+                            target_os = "macos",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "windows",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "linux",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )
+                )))]
+                {
+                    Arc::new(Mutex::new(None))
+                }
+            },
             #[cfg(feature = "test-support")]
-            test_last_acquired_key: Arc::new(Mutex::new(None)),
+            test_last_acquired_key: {
+                #[cfg(all(
+                    feature = "compiler",
+                    any(
+                        all(
+                            target_os = "macos",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "windows",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "linux",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )
+                ))]
+                {
+                    test_last_acquired_key
+                }
+                #[cfg(not(all(
+                    feature = "compiler",
+                    any(
+                        all(
+                            target_os = "macos",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "windows",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "linux",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )
+                )))]
+                {
+                    Arc::new(Mutex::new(None))
+                }
+            },
             #[cfg(feature = "test-support")]
-            test_completion_dispositions: Arc::new(Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            test_completion_dispositions: {
+                #[cfg(all(
+                    feature = "compiler",
+                    any(
+                        all(
+                            target_os = "macos",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "windows",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "linux",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )
+                ))]
+                {
+                    test_completion_dispositions
+                }
+                #[cfg(not(all(
+                    feature = "compiler",
+                    any(
+                        all(
+                            target_os = "macos",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "windows",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ),
+                        all(
+                            target_os = "linux",
+                            target_endian = "little",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    )
+                )))]
+                {
+                    Arc::new(Mutex::new(std::collections::HashMap::new()))
+                }
+            },
         })
     }
 
@@ -1276,10 +1586,7 @@ fn has_call(verified: &bytecode::VerifiedFunction) -> bool {
 /// and leaves wrappers and accessors interpreted, which is what they are fastest
 /// at.
 #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
-fn unprofitable_leaf_for_tier1(
-    config: &JitConfig,
-    verified: &bytecode::VerifiedFunction,
-) -> bool {
+fn unprofitable_leaf_for_tier1(config: &JitConfig, verified: &bytecode::VerifiedFunction) -> bool {
     #[cfg(feature = "test-support")]
     if config.force_optimized() {
         return false;
@@ -1937,6 +2244,29 @@ unsafe extern "C" fn production_entry_trampoline(
             }
         }
     }
+    // L62: validate a Baseline DEOPT BEFORE the shared side-path accounting.
+    // A validated baseline guard exit is this tier's side-path entry: the
+    // native fast path rejected the frame and resumed in the interpreter, the
+    // analogue of the optimized compiler's matched side-path guard. Mark it so
+    // the accounting below clears the flag and counts the entry. The earlier
+    // code validated AFTER that block, so a flag set here could never be
+    // consumed and `side_path_entries` missed every Baseline guard exit.
+    if exit.kind == qjs::JSJitExitKind_JS_JIT_EXIT_DEOPT
+        && pin.execution.artifact().key().tier == runtime::Tier::Baseline
+    {
+        if !validated_baseline_deopt(
+            &exit,
+            frame,
+            validated_bytecode_start,
+            validated_arg_buf,
+            validated_var_buf,
+            validated_stack_base,
+            validated_stack_capacity,
+        ) {
+            return unsafe { reject_native_deopt(validated_ctx) };
+        }
+        frame.flags |= qjs::JS_JIT_FRAME_SIDE_PATH_HIT;
+    }
     if frame.flags & qjs::JS_JIT_FRAME_SIDE_PATH_HIT != 0 {
         frame.flags &= !qjs::JS_JIT_FRAME_SIDE_PATH_HIT;
         pin.validation
@@ -1955,18 +2285,8 @@ unsafe extern "C" fn production_entry_trampoline(
         return exit;
     }
     if pin.execution.artifact().key().tier == runtime::Tier::Baseline {
-        if validated_baseline_deopt(
-            &exit,
-            frame,
-            validated_bytecode_start,
-            validated_arg_buf,
-            validated_var_buf,
-            validated_stack_base,
-            validated_stack_capacity,
-        ) {
-            return exit;
-        }
-        return unsafe { reject_native_deopt(validated_ctx) };
+        // Already validated and flagged above.
+        return exit;
     }
     // The pinned artifact outlives this entry, so its deopt table is read in
     // place instead of being copied on every native entry.
@@ -2411,6 +2731,87 @@ mod production_osr_validation_tests {
         corrupted = frame;
         corrupted.stack_capacity = frame.stack_top;
         assert!(!valid(&exit, &corrupted));
+    }
+
+    #[test]
+    fn baseline_deopt_counts_as_a_side_path_entry() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            use runtime::{FunctionKey, Tier};
+            unsafe extern "C" fn native_baseline_deopt(
+                frame: *mut qjs::JSJitExecFrame,
+            ) -> qjs::JSJitExit {
+                let frame = unsafe { &mut *frame };
+                qjs::JSJitExit {
+                    kind: qjs::JSJitExitKind_JS_JIT_EXIT_DEOPT,
+                    reserved: 0,
+                    resume_pc: frame.pc,
+                    resume_stack_top: core::ptr::null_mut(),
+                }
+            }
+            let artifact_key = code_cache::ArtifactKey {
+                runtime_id: 11,
+                function_id: 7,
+                generation: 3,
+                tier: Tier::Baseline,
+                target_isa: 0,
+                cpu_features: 0,
+                abi_fingerprint: 0,
+                source_revision: 0,
+                opcode_fingerprint: 0,
+                config_fingerprint: 0,
+                specialization_fingerprint: 0,
+            };
+            let mut cache = code_cache::CodeCache::new(1 << 20);
+            cache
+                .insert(code_cache::CompiledArtifact::empty(artifact_key))
+                .unwrap();
+            let pin = ProductionEntryPin {
+                execution: cache.pin(artifact_key).unwrap(),
+                native: native_baseline_deopt as *const u8,
+                runtime_id: 11,
+                key: FunctionKey::new(7, 3),
+                pc: 0,
+                stack_map_count: 0,
+                osr: None,
+                frame_counts: None,
+                validation: Arc::new(OsrValidationMetrics::default()),
+                #[cfg(feature = "test-support")]
+                stress_gc: false,
+            };
+            let mut bytecode = [0_u8; 8];
+            let mut arguments = [qjs::JS_UNDEFINED];
+            let mut locals = [qjs::JS_UNDEFINED];
+            let mut stack = [qjs::JS_UNDEFINED];
+            let mut frame: qjs::JSJitExecFrame = unsafe { core::mem::zeroed() };
+            frame.struct_size = core::mem::size_of::<qjs::JSJitExecFrame>() as u32;
+            frame.ctx = ctx.as_raw().as_ptr();
+            frame.rt = unsafe { qjs::JS_GetRuntime(frame.ctx) };
+            frame.runtime_id = 11;
+            frame.function_id = 7;
+            frame.generation = 3;
+            frame.frame_cookie = 9;
+            frame.runtime_api = core::ptr::NonNull::dangling().as_ptr();
+            frame.arg_buf = arguments.as_mut_ptr();
+            frame.var_buf = locals.as_mut_ptr();
+            frame.stack_base = stack.as_mut_ptr();
+            frame.stack_top = unsafe { stack.as_mut_ptr().add(1) };
+            frame.stack_capacity = frame.stack_top;
+            frame.bytecode_start = bytecode.as_mut_ptr();
+            frame.pc = bytecode.as_mut_ptr();
+            frame.result = qjs::JS_UNDEFINED;
+            frame.entry.pin = (&pin as *const ProductionEntryPin).cast_mut().cast();
+            frame.entry.helper_abi_version = qjs::QJSJIT_HELPER_ABI_VERSION;
+            let exit = unsafe { production_entry_trampoline(&mut frame) };
+            assert_eq!(exit.kind, qjs::JSJitExitKind_JS_JIT_EXIT_DEOPT);
+            assert_eq!(exit.reserved, 0);
+            assert_eq!(
+                pin.validation.side_path_entries.load(Ordering::Acquire),
+                1,
+                "a validated Baseline guard exit is a side-path entry"
+            );
+        });
     }
 
     #[test]
@@ -2913,8 +3314,7 @@ impl ProductionBackend {
             .filter(|(_, profile)| {
                 profile.baseline_executions >= ENTRY_DOMINATED_MIN_EXECUTIONS
                     && profile.baseline_ns
-                        < ENTRY_DOMINATED_BASELINE_NS
-                            .saturating_mul(profile.baseline_executions)
+                        < ENTRY_DOMINATED_BASELINE_NS.saturating_mul(profile.baseline_executions)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -4326,8 +4726,16 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
     }
 
     fn entry_cache_epoch(&self) -> u64 {
-        if self.coordinator.has_pending_work()
-            || self.feedback.version() != self.last_scan_feedback_version
+        // L61: only admission-relevant signals withdraw the cached-entry epoch.
+        // A worker completion may install or demote an artifact, so it must be
+        // drained through maintenance before an old handle is reused. Feedback
+        // version changes and code-cache reclamation do NOT make an already-
+        // published entry inadmissible: feedback only affects future compile
+        // candidates, and a reclamation candidate cannot be evicted while the
+        // cached handle pins it. Withdrawing on those signals forced a full
+        // maintenance pass on the next call to any cached function for every
+        // unrelated observation or eviction candidate.
+        if self.coordinator.has_pending_admission_work()
             || self.coordinator.installed_count() != self.last_scan_installed
         {
             // Force acquisition through maintenance when the admission inputs
@@ -4382,7 +4790,12 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
         grant: &mut rquickjs_core::qjs::JSJitFastEntryGrant,
     ) {
         let key = runtime::FunctionKey::new(id, generation);
-        if self.entry_cache_epoch == 0 {
+        // L59: consult the accessor, not the raw counter. The raw value is
+        // nonzero even while an admission-relevant input has moved and the
+        // accessor answers 0 to force reacquisition through maintenance; a
+        // grant issued then would let QuickJS keep executing a cached handle
+        // the epoch protocol said to discard.
+        if self.entry_cache_epoch() == 0 {
             return;
         }
         let Some(tier) = self.fast_entry_steady(key) else {
@@ -4562,6 +4975,21 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
         self.optimized_vocabulary.remove(&key);
         self.baseline_property_refreshed.remove(&key);
         self.entry_tiers.remove(&key);
+        // M69: the remaining per-(id, generation) tables. A retired key can
+        // never be seen again (the VM issues a fresh generation for new
+        // bytecode), so leaving these entries behind grows one map per
+        // generation of every redefined function, forever:
+        // - `direct_refresh_probes` memoizes the last refresh scan input;
+        // - `profitability_backoff`/`profitability_blacklisted` are the
+        //   measured-benefit verdicts for THIS generation's code;
+        // - `feedback_disabled` is the probe shutdown flag set on this
+        //   generation's bytecode object.
+        // (`execution_profiles` is deliberately NOT removed: active native
+        // frames keep their timing records through retirement.)
+        self.direct_refresh_probes.remove(&key);
+        self.profitability_backoff.remove(&key);
+        self.profitability_blacklisted.remove(&key);
+        self.feedback_disabled.remove(&key);
         self.feedback.forget_function(key);
         self.coordinator.retire(key);
         self.maintenance();
@@ -4573,6 +5001,14 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
         self.workers.shutdown(&mut self.coordinator);
         self.coordinator.shutdown();
         self.maintenance();
+        // L66: purge this runtime's rows from the process-global Tier-2
+        // diagnostic tables. The tables are static `OnceLock`s, so without
+        // this every attached runtime leaks its compile dispositions and
+        // deopt-site rows for the life of the process; test suites attach
+        // and detach many runtimes and would eventually observe each other's
+        // leftovers under a reused runtime id.
+        #[cfg(feature = "test-support")]
+        compiler::optimized::clear_tier2_diagnostics(self.runtime_id);
     }
 
     fn memory_used(&self) -> usize {
@@ -4919,6 +5355,36 @@ mod production_environment_tests {
     }
 
     #[test]
+    fn function_retire_clears_every_per_generation_table() {
+        use rquickjs_core::runtime::JitBackend;
+        use runtime::{FunctionKey, Tier};
+        let mut backend = ProductionBackend::new(
+            1,
+            &abi::AbiInfo::linked().unwrap(),
+            JitConfig::default(),
+            Arc::new(Mutex::new(JitMetrics::default())),
+        )
+        .unwrap();
+        let key = FunctionKey::new(7, 3);
+        // Populate every per-generation table the retire path must clear.
+        backend.direct_refresh_probes.insert(key, (11, 22));
+        backend.profitability_backoff.insert(key, (2, 99));
+        backend.profitability_blacklisted.insert(key);
+        backend.feedback_disabled.insert(key);
+        backend.entry_tiers.insert(key, Tier::Baseline);
+        backend.tier2_untranslatable.insert(key);
+        backend.function_retire(7, 3);
+
+        assert!(backend.direct_refresh_probes.is_empty(), "refresh memo");
+        assert!(backend.profitability_backoff.is_empty(), "backoff");
+        assert!(backend.profitability_blacklisted.is_empty(), "blacklist");
+        assert!(backend.feedback_disabled.is_empty(), "probe shutdown flag");
+        assert!(backend.entry_tiers.is_empty(), "entry tier");
+        assert!(backend.tier2_untranslatable.is_empty(), "untranslatable");
+        backend.runtime_detach();
+    }
+
+    #[test]
     fn unmatched_native_exit_does_not_consume_another_active_timer() {
         use rquickjs_core::{qjs, runtime::JitBackend};
         use runtime::FunctionKey;
@@ -5046,6 +5512,172 @@ mod production_environment_tests {
         assert_eq!(backend.coordinator.metrics().optimized_demotions, 1);
         assert_eq!(backend.hot_ticks_since_maintenance, 2);
         assert_ne!(backend.entry_cache_epoch(), epoch);
+        backend.runtime_detach();
+    }
+
+    fn install_fake_baseline(backend: &mut ProductionBackend, key: runtime::FunctionKey) {
+        use runtime::Tier;
+        let verified = bytecode::CompileSnapshot::from_untrusted_bytecode(
+            vec![bytecode::opcode::RETURN_UNDEF],
+            0,
+            0,
+            0,
+            0,
+        )
+        .verify(bytecode::VerifyLimits::default())
+        .unwrap();
+        backend
+            .coordinator
+            .queue(key, Tier::Baseline, verified)
+            .unwrap();
+        let request = backend.coordinator.begin_next().unwrap();
+        backend.coordinator.complete(runtime::CompileCompletion {
+            key,
+            requested_tier: Tier::Baseline,
+            artifact_key: request.artifact_key(),
+            attempt_id: request.attempt_id(),
+            result: Ok(code_cache::CompiledArtifact::fake(Tier::Baseline)
+                .bind_fake(request.artifact_key())),
+        });
+    }
+
+    #[test]
+    fn entry_cache_epoch_ignores_feedback_and_reclamation_but_not_admission_work() {
+        use rquickjs_core::runtime::JitBackend;
+        use runtime::{FunctionKey, Tier};
+        let mut backend = ProductionBackend::new(
+            1,
+            &abi::AbiInfo::linked().unwrap(),
+            JitConfig::default(),
+            Arc::new(Mutex::new(JitMetrics::default())),
+        )
+        .unwrap();
+        backend.maintenance();
+        let epoch = backend.entry_cache_epoch();
+        assert_ne!(epoch, 0);
+
+        // L61: a feedback observation only feeds future compile candidates;
+        // it cannot make an already-published entry inadmissible.
+        backend.feedback.observe_type(
+            FunctionKey::new(1, 1),
+            0,
+            runtime::FeedbackKind::Value,
+            runtime::ObservedType::Int32,
+        );
+        assert_ne!(
+            backend.feedback.version(),
+            backend.last_scan_feedback_version
+        );
+        assert_eq!(backend.entry_cache_epoch(), epoch, "feedback moved");
+
+        // L61: a reclamation request alone is not admission work. Retiring an
+        // installed generation marks its artifact reclaimable but leaves the
+        // published entry set unchanged until maintenance drains it.
+        let key = FunctionKey::new(7, 3);
+        install_fake_baseline(&mut backend, key);
+        backend.maintenance();
+        let epoch = backend.entry_cache_epoch();
+        assert_ne!(epoch, 0);
+        backend.coordinator.retire(key);
+        assert!(backend.coordinator.has_pending_work());
+        assert!(!backend.coordinator.has_pending_admission_work());
+        assert_eq!(backend.entry_cache_epoch(), epoch, "reclamation only");
+
+        // A worker completion may install or demote, so it DOES withdraw the
+        // cached-entry epoch until maintenance drains it.
+        let pending_key = FunctionKey::new(9, 1);
+        let verified = bytecode::CompileSnapshot::from_untrusted_bytecode(
+            vec![bytecode::opcode::RETURN_UNDEF],
+            0,
+            0,
+            0,
+            0,
+        )
+        .verify(bytecode::VerifyLimits::default())
+        .unwrap();
+        backend
+            .coordinator
+            .queue(pending_key, Tier::Baseline, verified)
+            .unwrap();
+        let request = backend.coordinator.begin_next().unwrap();
+        backend
+            .coordinator
+            .completion_sender()
+            .try_send(runtime::CompileCompletion {
+                key: pending_key,
+                requested_tier: Tier::Baseline,
+                artifact_key: request.artifact_key(),
+                attempt_id: request.attempt_id(),
+                result: Ok(code_cache::CompiledArtifact::fake(Tier::Baseline)
+                    .bind_fake(request.artifact_key())),
+            })
+            .unwrap();
+        assert!(backend.coordinator.has_pending_admission_work());
+        assert_eq!(backend.entry_cache_epoch(), 0, "pending completion");
+        backend.runtime_detach();
+    }
+
+    #[test]
+    fn entry_fast_grant_uses_the_admission_aware_epoch() {
+        use rquickjs_core::runtime::JitBackend;
+        use runtime::{FunctionKey, Tier};
+        let mut backend = ProductionBackend::new(
+            1,
+            &abi::AbiInfo::linked().unwrap(),
+            JitConfig::default(),
+            Arc::new(Mutex::new(JitMetrics::default())),
+        )
+        .unwrap();
+        let key = FunctionKey::new(7, 3);
+        install_fake_baseline(&mut backend, key);
+        backend.coordinator.reject_tier1(
+            key,
+            Tier::Optimizing,
+            bytecode::FallbackReason::UnsupportedOpcode,
+        );
+        backend.entry_tiers.insert(key, Tier::Baseline);
+        backend.maintenance();
+        assert_ne!(backend.entry_cache_epoch(), 0);
+
+        let mut grant: rquickjs_core::qjs::JSJitFastEntryGrant = unsafe { core::mem::zeroed() };
+        backend.entry_fast_grant(7, 3, &mut grant);
+        assert_eq!(grant.budget, FAST_ENTRY_BUDGET, "steady state grants");
+
+        // L59: with admission work pending the accessor withdraws the epoch;
+        // the raw counter stays nonzero. The grant must follow the accessor.
+        let pending_key = FunctionKey::new(9, 1);
+        let verified = bytecode::CompileSnapshot::from_untrusted_bytecode(
+            vec![bytecode::opcode::RETURN_UNDEF],
+            0,
+            0,
+            0,
+            0,
+        )
+        .verify(bytecode::VerifyLimits::default())
+        .unwrap();
+        backend
+            .coordinator
+            .queue(pending_key, Tier::Baseline, verified)
+            .unwrap();
+        let request = backend.coordinator.begin_next().unwrap();
+        backend
+            .coordinator
+            .completion_sender()
+            .try_send(runtime::CompileCompletion {
+                key: pending_key,
+                requested_tier: Tier::Baseline,
+                artifact_key: request.artifact_key(),
+                attempt_id: request.attempt_id(),
+                result: Ok(code_cache::CompiledArtifact::fake(Tier::Baseline)
+                    .bind_fake(request.artifact_key())),
+            })
+            .unwrap();
+        assert_ne!(backend.entry_cache_epoch, 0);
+        assert_eq!(backend.entry_cache_epoch(), 0);
+        let mut blocked: rquickjs_core::qjs::JSJitFastEntryGrant = unsafe { core::mem::zeroed() };
+        backend.entry_fast_grant(7, 3, &mut blocked);
+        assert_eq!(blocked.budget, 0, "pending admission work blocks the grant");
+        assert!(blocked.state.is_null());
         backend.runtime_detach();
     }
 

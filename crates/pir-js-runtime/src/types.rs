@@ -936,8 +936,17 @@ pub enum Notification {
     SetThinkingLevel(String),
     /// `ctx.compact(options)` —the session host runs manual compaction after
     /// the in-flight run settles (upstream triggers it without awaiting).
+    ///
+    /// `request_id` is the JS-side correlation handle for THIS request
+    /// (H12/H13): the prelude mints one per `ctx.compact` call that carries
+    /// callbacks and the host echoes it on the `session_compact` /
+    /// `session_compact_failed` payload, so the settler resolves exactly the
+    /// callbacks of the request that settled instead of every pending entry.
+    /// `None` (a host fn call from an older prelude snapshot, or a
+    /// programmatic request) keeps the legacy "settle everything" behavior.
     CompactRequest {
         custom_instructions: Option<String>,
+        request_id: Option<String>,
     },
     /// `ctx.shutdown()` —graceful shutdown request; headless hosts log it,
     /// TUI hosts exit the main loop.

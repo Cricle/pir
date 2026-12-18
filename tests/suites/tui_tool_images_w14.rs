@@ -123,6 +123,7 @@ fn tool_execution_entries_carry_their_image_blocks() {
         args: Arc::new(serde_json::json!({ "path": "shot.png" })),
         output: Arc::from("entry result"),
         is_error: false,
+        blocked: false,
         duration_ms: Some(4),
         pending: false,
         details: None,

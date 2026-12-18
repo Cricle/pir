@@ -2545,6 +2545,20 @@ pub struct SessionManager {
     /// Injected failure for the NEXT append (test seam; always `None` in
     /// production).
     append_failure: Option<AppendFailure>,
+    /// How many appends to let pass before `append_failure` fires (test seam;
+    /// `0` fails the next one). Lets a test target the SECOND append of a
+    /// multi-append sequence, which is what `append_startup_state` needs.
+    append_failure_after: usize,
+    /// Keep failing every append once `append_failure` has fired, instead of
+    /// consuming the seam on the first failure (test seam; always `false` in
+    /// production). The per-message sink and the post-run batch are two
+    /// different writers, so a test proving the BATCH path needs both to fail.
+    append_failure_persistent: bool,
+    /// Restrict the armed failure to tool-result message rows (test seam; the
+    /// only production value is "no filter"). A real transient failure can hit
+    /// one writer's row while the recovery omission's `context_edit` rows still
+    /// land, which is the shape `a_failed_post_run_batch` needs.
+    append_failure_only_tool_results: bool,
     /// Injected stall for the NEXT append (test/profiling seam; always `None`
     /// in production). Executed where the file write happens, so an off-thread
     /// append proves the async runtime is not blocked.
@@ -2742,6 +2756,9 @@ impl SessionManager {
             label_timestamps_by_id: BTreeMap::new(),
             leaf_id: None,
             append_failure: None,
+            append_failure_after: 0,
+            append_failure_persistent: false,
+            append_failure_only_tool_results: false,
             append_stall: None,
             widen_stall: None,
             projection_builds: AtomicU64::new(0),
@@ -2791,6 +2808,9 @@ impl SessionManager {
             label_timestamps_by_id: BTreeMap::new(),
             leaf_id: None,
             append_failure: None,
+            append_failure_after: 0,
+            append_failure_persistent: false,
+            append_failure_only_tool_results: false,
             append_stall: None,
             widen_stall: None,
             projection_builds: AtomicU64::new(0),
@@ -3011,6 +3031,13 @@ impl SessionManager {
         {
             self.page_cache = None;
         }
+        // M26: the tail-window state describes the OLD file. Leaving it set
+        // after a switch kept a fully loaded replacement "paged": whole-file
+        // rewrites were refused, `has_system_message` answered from the stale
+        // skip flag, and the next prompt tried to widen a window that no
+        // longer names anything. Every armed tail window belongs to the
+        // outgoing transcript.
+        self.paged = None;
         self.live_trimmed = false;
         self.resident_anchor_id = None;
         self.session_file = Some(path.to_path_buf());
@@ -3452,6 +3479,13 @@ impl SessionManager {
         self.append_identity = None;
     }
 
+    /// [`Self::clear_append_handle`] as a test seam: force the next append
+    /// through the reopen path without having to fake an external writer.
+    #[doc(hidden)]
+    pub fn drop_append_handle_for_test(&mut self) {
+        self.clear_append_handle();
+    }
+
     /// Whether the cached append handle still names the CURRENT file at
     /// `path`.
     ///
@@ -3515,7 +3549,29 @@ impl SessionManager {
         self.ensure_writer_lock();
         // Consumed even on the file-creation path so a seam armed before the
         // first conversation append cannot fire on a later unrelated append.
-        let failure = self.append_failure.take();
+        // The seam may be armed to fire after N appends (a multi-append
+        // sequence like `append_startup_state` needs its SECOND append). In
+        // persistent mode the armed failure survives its own firing, so every
+        // later append keeps failing too.
+        let scoped_out = self.append_failure_only_tool_results
+            && !matches!(
+                entry.as_ref(),
+                FileEntry::Message(message)
+                    if matches!(
+                        message.message.role(),
+                        "toolResult" | "tool_result" | "tool-result"
+                    )
+            );
+        let failure = if scoped_out {
+            None
+        } else if self.append_failure_after > 0 {
+            self.append_failure_after -= 1;
+            None
+        } else if self.append_failure_persistent {
+            self.append_failure
+        } else {
+            self.append_failure.take()
+        };
         // Test/profiling seam: sleep where the blocking write happens. The
         // async entry point runs this on the blocking pool, so the runtime
         // stays responsive; a synchronous caller would block its own thread.
@@ -3591,6 +3647,15 @@ impl SessionManager {
             self.clear_append_handle();
         }
         if self.append_file.is_none() {
+            // L1: the reopen path is documented as repairing a torn tail (see
+            // the failed-append warn above). A crash between a row's bytes and
+            // its newline - or a rollback that could not truncate - leaves an
+            // unterminated line; appending JSON straight onto it would join
+            // two records and make both unreadable on every later load.
+            #[cfg(feature = "session")]
+            repair_missing_trailing_newline(&path).map_err(|error| {
+                anyhow::anyhow!("cannot append to session {}: {error}", path.display())
+            })?;
             let opened = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&path)
@@ -3694,6 +3759,52 @@ impl SessionManager {
     #[doc(hidden)]
     pub fn fail_next_append_for_test(&mut self, failure: AppendFailure) {
         self.append_failure = Some(failure);
+        self.append_failure_after = 0;
+        self.append_failure_persistent = false;
+    }
+
+    /// Arm a PERSISTENT append failure (test seam): every append from now on
+    /// fails, including the ones the post-run batch performs after the sink's
+    /// first failure. Proves the recovery omission still runs when the batch
+    /// itself cannot write.
+    #[doc(hidden)]
+    pub fn fail_appends_from_now_for_test(&mut self, failure: AppendFailure) {
+        self.append_failure = Some(failure);
+        self.append_failure_after = 0;
+        self.append_failure_persistent = true;
+    }
+
+    /// [`Self::fail_appends_from_now_for_test`] armed after `skip` successful
+    /// appends: the first `skip` writes land and every one after fails. A test
+    /// proving "the attempt's assistant was persisted, its result was not, and
+    /// the batch could not write it either" needs exactly this window.
+    #[doc(hidden)]
+    pub fn fail_appends_after_for_test(&mut self, skip: usize, failure: AppendFailure) {
+        self.append_failure = Some(failure);
+        self.append_failure_after = skip;
+        self.append_failure_persistent = true;
+        self.append_failure_only_tool_results = false;
+    }
+
+    /// Fail every append of a TOOL-RESULT message row from now on (test
+    /// seam): the recovery omission's `context_edit` rows still land, which
+    /// models the real "one writer's row could not be written" case.
+    #[doc(hidden)]
+    pub fn fail_tool_result_appends_from_now_for_test(&mut self, failure: AppendFailure) {
+        self.append_failure = Some(failure);
+        self.append_failure_after = 0;
+        self.append_failure_persistent = true;
+        self.append_failure_only_tool_results = true;
+    }
+
+    /// Arm [`Self::fail_next_append_for_test`] on the append AFTER `skip`
+    /// successful ones (test seam): `skip == 0` is the next append, `skip == 1`
+    /// the one after it.
+    #[doc(hidden)]
+    pub fn fail_append_after_for_test(&mut self, skip: usize, failure: AppendFailure) {
+        self.append_failure = Some(failure);
+        self.append_failure_after = skip;
+        self.append_failure_persistent = false;
     }
 
     /// Inject a deterministic stall into the next append (test/profiling
@@ -5735,9 +5846,113 @@ impl SessionManager {
         if !fresh {
             return Ok(false);
         }
-        self.append_model_change(provider, model_id)?;
-        self.append_thinking_level_change(thinking_level)?;
+        // M35: the pair is one startup state. When the second append fails the
+        // first must not survive as a lone `model_change` root — a later open
+        // would read it as "the startup rows are already recorded", and the
+        // transcript would permanently lack its thinking-level row. Roll the
+        // first append (persisted line included) back on failure.
+        //
+        // The rollback anchors on the file's length BEFORE the pair. The
+        // cached `append_len` is not sufficient on its own: a manager that
+        // just opened/rewrote the file may hold a stale counter (the seam
+        // shows this — `append_len` was 0 for a header already on disk), and
+        // truncating to it would delete the header. So the anchor is the
+        // larger of the counter and the live file size, read BEFORE the first
+        // append and then reduced by that row's own line length (measured the
+        // same way `persist_entry` accounts for it).
+        let previous_leaf = self.leaf_id.clone();
+        let previous_entry_count = self.file_entries.len();
+        let on_disk_len = self
+            .session_file
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let previous_append_len = self.append_len.max(on_disk_len);
+        let model_id_row = self.append_model_change(provider, model_id)?;
+        if let Err(error) = self.append_thinking_level_change(thinking_level) {
+            // The anchor IS the pre-pair file length: the second append's own
+            // failure path already cut its partial line back to
+            // `anchor + first_row`, so truncating to `anchor` removes exactly
+            // the first row and nothing else.
+            self.rollback_startup_row(
+                &model_id_row,
+                previous_leaf,
+                previous_entry_count,
+                previous_append_len,
+            );
+            return Err(error);
+        }
         Ok(true)
+    }
+
+    /// Undo the first startup row of a failed [`Self::append_startup_state`]
+    /// pair (M35): memory state returns to the pre-append shape and the
+    /// persisted line is truncated away, so the next attempt sees a fresh
+    /// session again. Best-effort on the file side — a truncation failure is
+    /// diagnosed rather than replacing the original append error.
+    fn rollback_startup_row(
+        &mut self,
+        entry_id: &str,
+        previous_leaf: Option<String>,
+        previous_entry_count: usize,
+        previous_append_len: u64,
+    ) {
+        self.by_id.remove(entry_id);
+        self.entry_positions.remove(entry_id);
+        if self.file_entries.len() > previous_entry_count {
+            self.file_entries.truncate(previous_entry_count);
+        }
+        // The removed row was last, so a surviving id can never be at or past
+        // the truncated position; rebuilding keeps the index consistent with
+        // the shortened list regardless of which invariants the caller broke.
+        self.entry_positions.clear();
+        for (position, entry) in self.file_entries.iter().enumerate() {
+            self.entry_positions
+                .insert(entry.entry_id().to_owned(), position);
+        }
+        self.leaf_id = previous_leaf;
+        self.truncate_to_recorded_length(previous_append_len);
+    }
+
+    /// Cut the transcript back to a recorded length after its last row's
+    /// memory state was undone (M35's file half).
+    ///
+    /// `previous_len` is the `append_len` from before the row was written, so
+    /// this truncates exactly that row's line. A manager that has not created
+    /// its file yet has nothing to cut.
+    fn truncate_to_recorded_length(&mut self, previous_len: u64) {
+        if !self.flushed {
+            return;
+        }
+        let Some(path) = self.session_file.clone() else {
+            return;
+        };
+        // A cached handle that no longer names this path (external replace)
+        // must not be truncated: it would cut the WRONG file.
+        let truncated = self
+            .append_file
+            .as_mut()
+            .is_some_and(|file| file.set_len(previous_len).is_ok());
+        let truncated = truncated
+            || std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_len(previous_len))
+                .is_ok();
+        if !truncated {
+            tracing::warn!(
+                path = %path.display(),
+                previous_len,
+                "could not truncate the orphaned startup entry line; the next open \
+                 will still see it"
+            );
+        }
+        // Drop the cached handle: the Windows handle position sits past the
+        // new end, and reopening re-reads the real length.
+        self.append_file = None;
+        self.append_len = previous_len;
+        self.append_identity = None;
     }
 
     /// Whether the transcript records a system message entry.

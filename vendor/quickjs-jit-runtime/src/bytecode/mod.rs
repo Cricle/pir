@@ -211,6 +211,12 @@ impl VerifierMetadata {
 
 #[derive(Clone, Debug)]
 struct SnapshotData {
+    /// Whether `function_id`/`generation` came from a REAL VM capture.
+    /// Synthetic snapshots (`from_untrusted_bytecode`) carry 0/0 because no
+    /// function exists yet; M67 uses this flag — not `generation == 0` — to
+    /// decide whether the identity check applies, because a real function's
+    /// first generation legitimately IS 0.
+    identified: bool,
     function_id: u64,
     generation: u64,
     source_revision: u64,
@@ -241,6 +247,23 @@ impl CompileSnapshot {
 
     pub fn function_id(&self) -> u64 {
         self.data.function_id
+    }
+
+    /// Whether the snapshot's `function_id`/`generation` are real VM values
+    /// (M67; synthetic snapshots carry 0/0 as "unidentified").
+    pub fn is_identified(&self) -> bool {
+        self.data.identified
+    }
+
+    /// Test seam: stamp a real capture identity onto a synthetic snapshot
+    /// (M67 regression coverage for the generation-0 path).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_test_identity(&mut self, function_id: u64, generation: u64) {
+        let data = std::sync::Arc::make_mut(&mut self.data);
+        data.identified = true;
+        data.function_id = function_id;
+        data.generation = generation;
     }
 
     pub fn generation(&self) -> u64 {
@@ -387,6 +410,7 @@ impl CompileSnapshot {
     ) -> Self {
         Self {
             data: Arc::new(SnapshotData {
+                identified: false,
                 function_id: 0,
                 generation: 0,
                 source_revision: crate::abi::SOURCE_REVISION,
@@ -486,6 +510,7 @@ impl CompileSnapshot {
             .collect();
         Ok(Self {
             data: Arc::new(SnapshotData {
+                identified: true,
                 function_id: raw.function.id,
                 generation: raw.function.generation,
                 source_revision: raw.source_revision,

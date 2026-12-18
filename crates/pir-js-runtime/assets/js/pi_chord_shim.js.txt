@@ -6517,7 +6517,11 @@ class reloadReload {
 			await this.waitForRetirement();
 			this.load();
 			this.checkProviders();
-			await this.prepareAll();
+			// H6: both passes are deadline-bounded. The first one can await
+			// `record.ready` of records already activating (started by an
+			// earlier reload or by user code); a record that never settles
+			// must fail the reload instead of hanging it outside any deadline.
+			await this.withDeadline(this.prepareAll(), "activations in flight did not finish");
 			// From here new records of changed types are rejected (upgrade_conflict, retryable) until commit or abort,
 			// so the candidate set is final once the activations already in flight have been prepared.
 			this.host.gating = this.changed;
@@ -7194,30 +7198,35 @@ async function runClusterReload(
 	const reload = await beginReload(host, plugins, options, epoch);
 	const id = ++reloadSeq;
 	const deadline = options.voteDeadline ?? (options.gateDeadline ?? 5000) + (options.retireDeadline ?? 5000) + 5000;
-	const votes = participants.map((connection) => {
-		const name = connection.name ?? "child";
-		const vote = awaitVote(connection, id, deadline);
-		connection.send({
-			t: "prepare",
-			reload: id,
-			epoch,
-			plugins: modulesFor(options.remote, name),
-			options: {
-				remove: modulesFor(options.remoteRemove, name),
-				gateDeadline: options.gateDeadline,
-				retireDeadline: options.retireDeadline,
-			},
-		});
-		return vote.then(
-			(report) => [name, report                            ]         ,
-			(error         ) => {
-				const cause = reloadError(error);
-				throw new ChordError(cause.code, `${name}: ${cause.message}`, { cause, reason: cause.reason });
-			},
-		);
-	});
 	let local = false;
 	try {
+		// L36: build the votes INSIDE the try. `connection.send` throws when a
+		// child link closes between the participant filter above and this
+		// loop; outside the try that throw skipped `endReload`, leaving
+		// `host.reloading` true forever (every later reload rejected as
+		// "a reload is already running").
+		const votes = participants.map((connection) => {
+			const name = connection.name ?? "child";
+			const vote = awaitVote(connection, id, deadline);
+			connection.send({
+				t: "prepare",
+				reload: id,
+				epoch,
+				plugins: modulesFor(options.remote, name),
+				options: {
+					remove: modulesFor(options.remoteRemove, name),
+					gateDeadline: options.gateDeadline,
+					retireDeadline: options.retireDeadline,
+				},
+			});
+			return vote.then(
+				(report) => [name, report                            ]         ,
+				(error         ) => {
+					const cause = reloadError(error);
+					throw new ChordError(cause.code, `${name}: ${cause.message}`, { cause, reason: cause.reason });
+				},
+			);
+		});
 		const results = await Promise.allSettled([
 			reload.prepare().then(() => {
 				local = true;

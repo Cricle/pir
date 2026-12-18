@@ -85,16 +85,18 @@ impl GrammarRepairConfig {
         let defaults = Self::default();
         let grammars = match raw.get("grammars").and_then(JsonValue::as_array) {
             Some(names) => {
-                let known: Vec<&'static str> = names
+                // M20: an EXPLICIT `grammars: []` (or a list of only unknown
+                // names) means "no grammar family", which is how a user turns
+                // the grammars off while leaving `enabled` on for `strip`.
+                // Collapsing an empty result to the package default turned that
+                // request into "ALL families" — the opposite of what was
+                // written. Absent (`None`) still falls back per the upstream
+                // partial-config rule.
+                names
                     .iter()
                     .filter_map(JsonValue::as_str)
                     .filter_map(|name| GRAMMAR_NAMES.iter().find(|known| **known == name).copied())
-                    .collect();
-                if known.is_empty() {
-                    defaults.grammars.clone()
-                } else {
-                    known
-                }
+                    .collect()
             }
             None => defaults.grammars.clone(),
         };

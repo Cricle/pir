@@ -1272,17 +1272,33 @@ async function runCommand(
 	return await new Promise((resolve) => {
 		let stdout = "";
 		let child                          ;
+		// H11/M49: one settlement latch. The timeout path kills the process
+		// tree; the subsequent `close` is not guaranteed (a kill can fail, a
+		// detached grandchild can keep the pipe open, or the platform stub may
+		// throw), so the timeout also resolves the promise instead of leaving
+		// the caller waiting forever.
+		let settled = false;
+		const settle = (status        ) => {
+			if (settled) return;
+			settled = true;
+			resolve({ stdout, status });
+		};
 		try {
 			child = spawn(command, args, {
 				stdio: ["ignore", "pipe", "ignore"],
 				windowsHide: true,
 			});
 		} catch {
-			resolve({ stdout: "", status: null });
+			settle(null);
 			return;
 		}
 		const timeout = setTimeout(() => {
-			if (child.pid) killProcessTree(child.pid);
+			try {
+				if (child.pid) killProcessTree(child.pid);
+			} catch {
+				// The kill is best-effort; the latch below still settles.
+			}
+			settle(null);
 		}, timeoutMs);
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk        ) => {
@@ -1290,11 +1306,11 @@ async function runCommand(
 		});
 		child.on("error", () => {
 			clearTimeout(timeout);
-			resolve({ stdout: "", status: null });
+			settle(null);
 		});
 		child.on("close", (status) => {
 			clearTimeout(timeout);
-			resolve({ stdout, status });
+			settle(status);
 		});
 	});
 }

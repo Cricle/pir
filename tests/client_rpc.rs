@@ -220,6 +220,22 @@ async fn jsonl_client_round_trips_commands_events_and_close() {
         Err(RpcClientError::Closed) => {}
         other => panic!("send after close must be Closed, got {other:?}"),
     }
+    // H1: an event receiver subscribed before close must observe `Closed`
+    // instead of hanging on a wake channel nobody signals.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(_) => continue,
+                Err(error) => break error,
+            }
+        }
+    })
+    .await
+    .expect("events.recv() must resolve after close");
+    assert!(
+        matches!(closed, pir::client::rpc::RpcEventRecvError::Closed),
+        "expected Closed, got {closed:?}"
+    );
     // close is idempotent.
     client.close().await.expect("second close");
     // Join the server as well: a spawned `serve` task that outlives the test

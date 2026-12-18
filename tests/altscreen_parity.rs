@@ -7,8 +7,9 @@
 //! `layout.ts::getScrollbarGeometry` is tested here.
 
 use pir::tui::altscreen_search::{
-    find_search_matches, match_key, max_scroll_offset, normalize_query, refresh_search,
-    slice_columns, splice_columns, AltScreenState, SearchState, SelectionSpan,
+    find_search_matches, match_key, max_scroll_offset, normalize_query, plan_search_walk,
+    refresh_search, slice_columns, splice_columns, AltScreenState, SearchState, SearchWalkOutcome,
+    SelectionSpan,
 };
 use pir::tui::wheel_scroll::{WheelScrollAccelerator, WheelScrollLines};
 
@@ -365,6 +366,39 @@ fn splice_columns_handles_plain_lines() {
 fn splice_columns_with_no_ranges_is_identity() {
     let line = "\x1b[2mdim\x1b[22m";
     assert_eq!(splice_columns(line, &[]), line);
+}
+
+/// L13: a zero-width cluster must advance the splice/slice column by ZERO,
+/// matching `ansi::visible_width` and `osc8_link_at_column`. The old
+/// `.max(1)` clamp shifted every column after such a cluster, so the painted
+/// highlight disagreed with where the same text reported its cells.
+#[test]
+fn zero_width_clusters_do_not_shift_columns() {
+    // U+200B ZERO WIDTH SPACE: a grapheme cluster with width 0.
+    let line = "a\u{200b}bc";
+    assert_eq!(pir::tui::visible_width(line), 3);
+    // Columns 0..1 cover 'a'; the zero-width space stays in the run before
+    // 'b' (column 1) only if it did NOT consume a cell.
+    let sliced = slice_columns(line, 1, 2);
+    assert!(
+        sliced.trim_start_matches('\u{200b}') == "b",
+        "the zero-width cluster must not occupy a column: {sliced:?}"
+    );
+    // A highlight covering [1, 2) paints exactly 'b' (plus the zero-width
+    // cluster that rides before it without a cell).
+    let painted = splice_columns(line, &[(1, 2, "\x1b[4m", "\x1b[24m")]);
+    assert_eq!(
+        pir::tui::visible_width(&painted),
+        pir::tui::visible_width(line)
+    );
+    // The highlight range [1, 2) opens after 'a' (column 1) and closes after
+    // 'b': the zero-width cluster rides inside the paint without consuming a
+    // column, and 'c' (column 2) stays outside. A `.max(1)` clamp would have
+    // pushed the close past 'c'.
+    assert_eq!(
+        painted, "a\u{1b}[4m\u{200b}b\u{1b}[24mc",
+        "the highlight must cover exactly the [1,2) cells"
+    );
 }
 
 #[test]
@@ -3381,5 +3415,70 @@ fn incremental_corpus_matches_one_shot_across_band_slides() {
     assert_eq!(
         state.search.matches,
         find_search_matches(&changed, "straße 日本語 needle")
+    );
+}
+
+/// M28: a settled `Found` walk must re-arm once its matches leave the band.
+///
+/// The walk settles the moment the band holds matches. Scrolling the found
+/// page out (windowed) unmaterializes them; the next plan then saw an empty
+/// `matches` but a *stopped* walk, so it did nothing and `result_text` fell
+/// through to "No matches" — a whole-session claim made without searching the
+/// region the user had just scrolled back to. A `Found` walk is only valid
+/// for the band it settled on; `Exhausted`/`Capped` are real verdicts and
+/// must stay stopped.
+#[test]
+fn a_found_search_walk_rearms_when_the_band_loses_its_matches() {
+    let mut state = SearchState {
+        active: true,
+        query: "needle".to_string(),
+        ..SearchState::default()
+    };
+    state.walk.start("needle");
+
+    // The band holds matches: the walk settles as Found.
+    state.matches = vec![pir::tui::altscreen_search::SearchMatch {
+        segments: vec![pir::tui::altscreen_search::SearchSegment {
+            row: 0,
+            start_col: 0,
+            end_col: 6,
+        }],
+    }];
+    assert!(matches!(
+        plan_search_walk(&mut state, true, 0, None, false),
+        pir::tui::altscreen_search::SearchWalkPlan::Idle
+    ));
+    assert_eq!(state.walk.outcome(), Some(SearchWalkOutcome::Found));
+
+    // The user scrolls the page away: the band no longer holds the match.
+    state.matches.clear();
+    assert!(
+        state.walk.outcome() == Some(SearchWalkOutcome::Found),
+        "precondition: the walk is still in its settled Found state"
+    );
+    // Planning again must re-arm the walk (not leave it stopped): with
+    // resident entries above the band, the re-armed walk asks to probe.
+    assert_eq!(
+        plan_search_walk(&mut state, true, 3, None, false),
+        pir::tui::altscreen_search::SearchWalkPlan::ProbeResident,
+        "a Found walk whose matches left the band must start searching again"
+    );
+    assert!(state.walk.is_walking());
+
+    // Exhausted is a whole-session verdict: an empty band must NOT re-arm it.
+    state.matches.clear();
+    state.walk.stop(SearchWalkOutcome::Exhausted);
+    assert_eq!(
+        plan_search_walk(&mut state, true, 3, None, false),
+        pir::tui::altscreen_search::SearchWalkPlan::Idle
+    );
+    assert_eq!(state.walk.outcome(), Some(SearchWalkOutcome::Exhausted));
+
+    // Capped (the walk hit its bound) applies to the query, not the band:
+    // it stays stopped too rather than re-searching the same bound.
+    state.walk.stop(SearchWalkOutcome::Capped);
+    assert_eq!(
+        plan_search_walk(&mut state, true, 3, None, false),
+        pir::tui::altscreen_search::SearchWalkPlan::Idle
     );
 }

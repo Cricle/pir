@@ -190,6 +190,7 @@ impl AgentTool for SendToAgentTool {
                 })),
                 structured_content: None,
                 is_error: false,
+                blocked: false,
                 terminate: false,
             }
         })
@@ -316,6 +317,7 @@ impl AgentTool for SendToParentTool {
                 })),
                 structured_content: None,
                 is_error: false,
+                blocked: false,
                 terminate: false,
             }
         })

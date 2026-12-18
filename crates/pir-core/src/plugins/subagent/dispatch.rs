@@ -76,6 +76,7 @@ pub(super) fn ok_with_details(content: String, details: JsonValue) -> ToolResult
         details: Some(details),
         structured_content: None,
         is_error: false,
+        blocked: false,
         terminate: false,
     }
 }
@@ -87,6 +88,7 @@ pub(super) fn error_with_details(content: String, details: JsonValue) -> ToolRes
         details: Some(details),
         structured_content: None,
         is_error: true,
+        blocked: false,
         terminate: false,
     }
 }

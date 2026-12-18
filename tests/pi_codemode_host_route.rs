@@ -275,6 +275,26 @@ async function runProbe(name) {
       return summarize(await new CodemodeSandboxBase({}).execute("return 'base';"));
     }
 
+    case "codemode_registry_probe": {
+      // Drive the raw host protocol: the probe starts a host run directly (no
+      // JS poll loop), so the Rust side can observe the registry entry, then
+      // detaches it twice. The detach must REMOVE the entry (H4): the pre-fix
+      // detach cloned the session and left it behind, leaking one slot per
+      // abandoned run.
+      const host = __pir_host;
+      const started = JSON.parse(host.codemodeStart(JSON.stringify({
+        mode: "execute",
+        code: "return 1;",
+        tools: [],
+        globals: [],
+        store: {},
+      })));
+      const runId = String(started.id);
+      const first = JSON.parse(host.codemodeDetach(runId));
+      const second = JSON.parse(host.codemodeDetach(runId));
+      return { runId, first, second };
+    }
+
     case "start_deterministic": {
       const calls = [];
       const idles = [];
@@ -655,6 +675,49 @@ async fn sandbox_close_rejects_new_runs() {
 }
 
 // ---------------------------------------------------------------------------
+// c2) an abandoned run's registry entry is RECLAIMED (H4)
+// ---------------------------------------------------------------------------
+
+/// `detach_extension_run` must REMOVE the host registry entry: a run whose JS
+/// promise chain died can never poll its terminal `done` event, so the entry
+/// (and its sandbox session) would otherwise leak for the process lifetime.
+#[tokio::test(flavor = "current_thread")]
+async fn abandoned_run_detach_reclaims_the_registry_entry() {
+    use pir::plugins::codemode::{extension_run_active, extension_run_registry_len};
+
+    let (handle, _dir) = probe_handle("detach").await;
+    let baseline = extension_run_registry_len();
+    let out = probe(&handle, "call-detach", "codemode_registry_probe").await;
+    let run_id: u64 = out["runId"]
+        .as_str()
+        .unwrap_or_default()
+        .parse()
+        .unwrap_or_else(|error| panic!("run id in {out}: {error}"));
+
+    assert_eq!(
+        out["first"],
+        json!({ "ok": true }),
+        "the first detach finds the run: {out}"
+    );
+    assert!(
+        !extension_run_active(run_id),
+        "detach must REMOVE the registry entry (pre-fix it cloned the session and left it): {out}"
+    );
+    // The registry is PROCESS-global and this harness runs the codemode tests
+    // in parallel, so its LENGTH races every sibling's own run and cannot be
+    // asserted (an earlier version compared exact counts and failed only when
+    // the timing interleaved). The ownership claim is per-run and exact:
+    // `extension_run_active` above proves THIS run's entry was removed, and a
+    // detached entry can never be reactivated (the second detach reports it
+    // gone below).
+    assert_eq!(
+        out["second"],
+        json!({ "error": format!("codemode run {run_id} is not active") }),
+        "a second detach reports the run gone instead of finding a leaked clone: {out}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // d) the remote / wasm faces keep throwing (unified text + code)
 // ---------------------------------------------------------------------------
 
@@ -695,4 +758,46 @@ async fn sandbox_call_queue_bounds_without_losing_calls() {
         json!(44850),
         "0 + 1 + ... + 299 ({out})"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M29: a full event queue must never drop a request the JS side awaits
+// ---------------------------------------------------------------------------
+
+/// M29: `call`/`session` requests bypass the queue bound.
+///
+/// A `call` event is the JS-side half of a host tool invocation: the sandbox
+/// thread is parked on the response. Dropping it on a full queue (what every
+/// non-lifecycle event did pre-fix) left the script awaiting a promise that
+/// could never settle, so the run hung until its deadline. Notifications stay
+/// droppable — they are what the bound exists for.
+#[test]
+fn a_full_event_queue_never_drops_an_awaited_request() {
+    use pir::plugins::codemode::{event_is_awaited_request, event_survives_a_full_queue};
+    let call = r#"{"type":"call","id":1}"#;
+    let session = r#"{"type":"session","id":1}"#;
+    let console = r#"{"type":"console","line":"noise"}"#;
+    let idle = r#"{"type":"idle","seq":1}"#;
+    assert!(event_is_awaited_request(call));
+    assert!(event_is_awaited_request(session));
+    assert!(!event_is_awaited_request(console));
+    assert!(!event_is_awaited_request(idle));
+
+    assert!(
+        event_survives_a_full_queue(call),
+        "an awaited call request must be admitted past the bound"
+    );
+    assert!(
+        event_survives_a_full_queue(session),
+        "an awaited session request must be admitted past the bound"
+    );
+    assert!(
+        !event_survives_a_full_queue(console),
+        "a notification stays droppable: the bound exists for these"
+    );
+    assert!(
+        !event_survives_a_full_queue(idle),
+        "idle notices are coalesced, never exempt"
+    );
+    assert!(event_survives_a_full_queue(r#"{"type":"done"}"#));
 }

@@ -77,6 +77,7 @@ fn tool_entry(args: &Arc<serde_json::Value>, output: &str, pending: bool) -> Cha
         args: Arc::clone(args),
         output: Arc::from(output),
         is_error: false,
+        blocked: false,
         duration_ms: Some(12),
         pending,
         details: None,

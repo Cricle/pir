@@ -65,7 +65,9 @@ OPS = [
 ]
 CHECKS = [
     ("screen_contains", "s64_pending", "FOREMAN APPROVAL"),
-    ("screen_contains", "s64_pending", "Run /approvals"),
+    # The notice points at the panel chord and keeps the typed fallback.
+    ("screen_contains", "s64_pending", "Press ctrl+shift+m to decide (a/d/r), or"),
+    ("screen_contains", "s64_pending", "run /approvals"),
     # The panel: the mode's own title, the live worker record under the
     # cursor, and the decision keys spelled out.
     ("screen_contains", "s64_panel", "Mode panel · Foreman · planning"),

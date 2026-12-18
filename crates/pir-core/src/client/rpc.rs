@@ -621,6 +621,10 @@ impl RpcInner {
     /// `rejectPendingRequests`). Idempotent.
     fn close_with(&self, error: RpcClientError, close_writer: bool) {
         self.closed.store(true, Ordering::SeqCst);
+        // End the event stream on every teardown path (explicit `close` and
+        // transport death): receivers drain what is retained, then observe
+        // `Closed` instead of waiting on a wake channel nobody will signal.
+        self.events.close();
         let pending = {
             let mut pending = self
                 .pending

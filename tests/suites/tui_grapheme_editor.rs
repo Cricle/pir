@@ -484,3 +484,38 @@ fn selection_paint_wraps_whole_clusters() {
         "\x1b[7m\u{6F22}\u{5B57}\x1b[27mx"
     );
 }
+
+/// M14: a grapheme wider than the whole line must terminate the wrap.
+///
+/// `word_wrap_line` recurses to split an over-wide atomic unit. Its base case
+/// checked `max_width == 0`, but the recursive call passes `&[]` as the valid
+/// marker ids, so a paste-marker-shaped unit can be re-segmented into plain
+/// clusters — one of which is STILL wider than `max_width`. The recursion then
+/// calls itself with the same `(unit, max_width)` forever (stack overflow), or
+/// at best spins. A terminal width below a wide cluster's cell count must
+/// yield chunks, not recurse.
+#[test]
+fn word_wrap_of_a_grapheme_wider_than_the_line_terminates() {
+    let editor = Editor::new();
+    // Width 3: a two-cell cluster with padding plus the ZWJ family (8 cells)
+    // is wider than the whole line.
+    editor.set_text("ab\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}cd");
+    let (lines, _, _) = editor.render_with_cursor_rows(3, 4);
+    assert!(!lines.is_empty(), "the render must terminate with rows");
+    // A single grapheme is atomic: it cannot be split below its own cell
+    // width, so the ONE row carrying the family may exceed the requested
+    // width (the terminal will clip it) — but it must appear exactly once
+    // and every other row must stay within the width. The regression is
+    // the unbounded recursion, not the physical minimum width.
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+    let mut family_rows = 0;
+    for line in &lines {
+        let text = strip_ansi(line);
+        if text.contains(family) {
+            family_rows += 1;
+        } else {
+            assert!(visible_width(line) <= 3, "row exceeds the width: {line:?}");
+        }
+    }
+    assert_eq!(family_rows, 1, "the family renders once: {lines:?}");
+}

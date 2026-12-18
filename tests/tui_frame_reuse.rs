@@ -673,6 +673,7 @@ fn chat_fixture() -> SharedTranscript {
             args: Arc::new(serde_json::json!({ "path": "src/lib.rs" })),
             output: Arc::from("file body line one\nfile body line two"),
             is_error: false,
+            blocked: false,
             duration_ms: Some(12),
             pending: false,
             details: None,
@@ -1735,8 +1736,8 @@ fn footer_canvas_path_drops_the_per_frame_row_vec() {
 /// `steady_frame_allocations_do_not_grow_with_the_transcript` pins): the
 /// uncached footer build cost 176 events before the fix and 81 after it
 /// (measured by a scratch probe linked against this tree, debug build, same
-/// fixture as `footer_memo_allocates_only_the_env_read_on_a_steady_state_frame`),
-/// while the memo-hit frame still pays only the `HOME` read the test measures
+/// fixture as `footer_memo_allocates_no_more_than_the_env_read_plus_one`),
+/// while the memo-hit frame stays within one allocation of the `HOME` read the test measures
 /// in place. The floor remains an order of magnitude below the miss and well
 /// above the hit, so it still fails if the builder stops building or the memo
 /// stops saving it.
@@ -1887,7 +1888,7 @@ fn live_header_line_memo_rebuilds_on_theme_swap_and_width_change() {
 /// The built-in footer: a memo hit leaves only the per-frame
 /// `HOME`/`USERPROFILE` read its pwd line shortens against.
 #[test]
-fn footer_memo_allocates_only_the_env_read_on_a_steady_state_frame() {
+fn footer_memo_allocates_no_more_than_the_env_read_plus_one() {
     let _guard = test_lock();
     warm_theme();
     let width = 80;
@@ -2934,6 +2935,7 @@ fn steady_frame_allocations_do_not_grow_with_the_transcript() {
                 args: Arc::new(serde_json::json!({ "command": format!("printf block-{index}") })),
                 output: Arc::from(format!("block {index} line one\nblock {index} line two")),
                 is_error: false,
+                blocked: false,
                 duration_ms: Some(1200),
                 pending: false,
                 details: None,
@@ -4432,7 +4434,18 @@ fn assistant_image_block_steady_frame_serves_memoized_rows() {
     warm_theme();
     // Deterministic posture: no inline-image protocol, so the block renders
     // the documented `[Image: <mime> <WxH>]` fallback line.
-    let previous = resolved_capabilities();
+    // M51/L51: restore through a Drop guard. The global capability cell was
+    // restored only on the success path, so a panic left every later test in
+    // this binary rendering with the probe's fixed capabilities.
+    struct RestoreCapabilities(Option<TerminalCapabilities>);
+    impl Drop for RestoreCapabilities {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                set_resolved_capabilities(previous);
+            }
+        }
+    }
+    let _restore = RestoreCapabilities(Some(resolved_capabilities()));
     set_resolved_capabilities(TerminalCapabilities {
         images: None,
         true_color: true,
@@ -4504,8 +4517,6 @@ z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         render_into_pool(&component, 24, &mut pool);
     });
     assert_eq!(settled, 0, "the rebuilt rows must settle again");
-
-    set_resolved_capabilities(previous);
 }
 
 // ---------------------------------------------------------------------------
@@ -5234,5 +5245,45 @@ fn write_path_trims_terminal_wide_padding_of_a_zwj_row() {
     assert!(
         written.contains(&plain),
         "plain rows keep their model padding: {written:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M3: user input and aborts are never dropped by a full worker queue
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worker_queue_may_only_drop_coalescing_control_commands() {
+    use pir::tui::terminal::worker_command_kind_may_be_dropped;
+    for kind in [
+        "prompt",
+        "steer",
+        "follow_up",
+        "bash",
+        "abort",
+        "abort_bash",
+    ] {
+        assert_eq!(
+            worker_command_kind_may_be_dropped(kind),
+            Some(false),
+            "{kind} carries user intent and must not be droppable"
+        );
+    }
+    // A retry abort is the same user cancellation.
+    assert_eq!(
+        worker_command_kind_may_be_dropped("abort_retry"),
+        Some(false)
+    );
+    for kind in ["tree_list", "session_info"] {
+        assert_eq!(
+            worker_command_kind_may_be_dropped(kind),
+            Some(true),
+            "{kind} is a coalescing control command"
+        );
+    }
+    assert_eq!(
+        worker_command_kind_may_be_dropped("not-a-command"),
+        None,
+        "the probe reports unknown kinds instead of guessing"
     );
 }

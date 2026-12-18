@@ -198,9 +198,10 @@ row below) and names `/approvals` instead of a count (the footer's `APPROVALS:` 
 counts appear here too: the band is the one surface that stays put across `/mode` switches, so a checklist
 recorded under foreman must not vanish while the work runs. A setting appears only when it is not the default,
 so a default session's band is just the mode, its activity and the key. The full-screen panel lists the same
-state under `Now:` and puts `Settings:` last, because configuration is reference rather than activity.
-`ctrl+shift+m` opens the foreman panel, `ctrl+shift+n` the plan panel, and the band's hint follows the active
-mode.
+state under `Now:`, adds the live `Workers:`/`Usage:`/`Last delivery:` rows and an `Action needed:` banner, and
+puts `Settings:` last, because configuration is reference rather than activity.
+`ctrl+shift+m` (or a bare `/foreman`) opens the foreman panel, `ctrl+shift+n` the plan panel, and the band's
+hint follows the active mode.
 
 - **`/mode foreman`** — the main agent becomes a read-only foreman/router. It plans, delegates every workspace
   mutation or command to the existing `subagent` tool, inspects results with read-only tools, and must get an
@@ -216,9 +217,13 @@ mode.
   (a program, script, or page), at least one command should execute the delivered artifact's startup and first
   execution cycle; a parser, grep, or source inspection alone is not sufficient. That tool is blocked at the gate
   and creates a plan approval. Approving switches the session to normal mode and sends the approved plan back as
-  a follow-up so it is executed with the full tool surface. `alt+m` toggles plan mode from any mode, and the plan
-  panel decides an approval in place (`a` approve, `d` deny, `r` request changes); `/plan approve [id]` and
-  `/plan deny [id] [feedback]` are the typed equivalents, and `/approvals` still works.
+  a follow-up so it is executed with the full tool surface. The plan panel opens automatically the moment a new
+  plan is submitted (same surface as `ctrl+shift+n`; skipped without a UI) and decides an approval in place
+  (`a` approve, `d` deny, `r` request changes); `alt+m` toggles plan mode from any mode, `/plan approve [id]` and
+  `/plan deny [id] [feedback]` are the typed equivalents, and `/approvals` still works. A call the gate blocks —
+  `submit_plan` awaiting approval, a direct mutation in plan/foreman mode, a pending worker delegation — renders
+  on the amber `toolBlockedBg` background with a `· blocked` suffix and only its first summary line when
+  collapsed (`ToolPhase::Blocked`), never on the error red.
   The verification commands become an execution contract: the run may settle normally only after a successful
   tool call for one of the declared commands (zero exit status, no error). Otherwise the host injects an
   `EXECUTION CONTRACT` nudge, up to 3 times, then settles as `PHASE: UNVERIFIED`. The first success retires the
@@ -263,20 +268,38 @@ mode.
 - **`/mode normal`** — clears the mode, gate state, pending approvals, and phase, and restores the baseline
   prompt, tools, and status line.
 - **`/mode`** — prints the current mode.
-- **`/foreman`** — foreman-only settings. `/foreman status` shows the phase and pending approvals;
-  `/foreman worktree on|off` requires a clean git repository, `/foreman router inline|process` selects the
-  execution backend, `/foreman approvals auto|manual` selects the approval policy, and `/foreman clean` removes
-  retained worktrees.
+- **`/foreman`** — the foreman panel and settings. With a UI attached, a bare `/foreman` opens the panel;
+  `/foreman panel` does the same explicitly, and `/foreman status` prints the phase, settings and pending
+  approvals as text (a UI-less host gets that text for a bare `/foreman`). `/foreman report` prints the last
+  delivery report. `/foreman worktree on|off` requires a clean git repository, `/foreman router
+  inline|process` selects the execution backend, `/foreman approvals auto|manual` selects the approval policy,
+  and `/foreman clean` removes retained worktrees.
+- **Live workers, usage and the report** — the subagent activity board publishes its runs on the
+  `subagents_progress` bus channel; the band adds `workers 1 running · 2 done` and `84k tok` segments from
+  those rows plus the main agent's `message_end` usage, and the panel lists one row per worker under
+  `Workers:` (`◐ worker · task · running · 12.3s · 3 turns · 4.2k tok · last line`) and a `Usage:` line
+  (`128k tok (main 42k · workers 86k · cache 46% · 7 turns · $0.42) · context 34%`). An `Action needed:` /
+  `No action needed` banner heads the panel (pending approvals, an UNVERIFIED result, a ready report, or the
+  foreman working). When a foreman run settles Verified or Unverified, one delivery report per
+  (worker generation, verdict) is posted and kept for `/foreman report`: `FOREMAN REPORT · VERIFIED|UNVERIFIED`, `Changed:`
+  files (from the workers' `write`/`edit`/`apply_patch` calls), `Verification:` reviewer verdict and evidence,
+  `Checks:`, `Worktree:` branch outcomes, `Workers:`/`Main:`/`Total:` token, cache, cost and context lines,
+  and `Next:`; the UNVERIFIED variant opens with `Reason:`. The gate notices (`foreman_gate`,
+  `verification_gate`, `foreman_report`) render through native message renderers as titled wrapped cards
+  instead of `[customType]` JSON dumps. While the panel is interactive, `j`/`k`/arrows move the marker, `a`
+  approves, `d` denies and `r` denies with feedback — for worker delegations as well as plans.
 - **`/approvals`** — lists pending worker delegations and opens the approve/deny dialogs when a UI is attached.
   The picker's first row is `Cancel (Esc)`: opening it to look and pressing Enter used to approve a delegation,
-  the one irreversible default in the surface. A plan row also offers `Deny … with feedback…`, which opens the
-  editor first and delivers the text to the model with the denial (a cancelled editor leaves the request queued;
-  a bare denial still works). Worker rows name the directory the delegation will run in.
+  the one irreversible default in the surface. Plan and worker rows both offer `Deny … with feedback…`, which
+  opens the editor first and delivers the text to the model with the denial (a cancelled editor leaves the
+  request queued; a bare denial still works). Worker rows name the directory the delegation will run in.
   Manual approvals block the worker at `tool_call` with a stable approval id; approving sends a trigger-turn
-  custom message so the foreman retries the delegation. Denied calls do not create a worker generation.
+  custom message so the foreman retries the delegation. Denied calls do not create a worker generation; a
+  denial with feedback reaches the foreman as a `User feedback:` block.
 - **Durable journal** — `<session>.foreman.jsonl` stores the mode, phase, generation, reviewer call id, nudge
-  count, settings, and approvals. It is replayed on resume/reload and preferred over transcript scanning; a
-  missing journal falls back to `<session>.mode.json` plus transcript reconstruction.
+  count, settings, approvals, main-agent usage and the last delivery report. It is replayed on resume/reload
+  and preferred over transcript scanning; a missing journal falls back to `<session>.mode.json` plus
+  transcript reconstruction.
 - **Worktrees** — with `worktree on`, each worker runs in a clean git worktree; successful changes are committed
   and merged back, conflicts keep the worktree and fail the task. Reviewer calls run against the merged workspace;
   FAIL is fix-forward, not an automatic rollback.
@@ -435,12 +458,12 @@ skipped; collisions resolve first-wins.
 | `export` | no | the three background colors used by HTML export |
 
 Colors accept `oklch()`, `okhsl()`, hex, and plain names; a role may name a
-`vars` entry. Unknown fields are rejected (fail-closed). Five roles may be
+`vars` entry. Unknown fields are rejected (fail-closed). Six roles may be
 omitted and inherit their default: `scrollbarTrack`, `scrollbarThumb`,
-`searchMatchBg`, `searchMatchText`, `thinkingMax`.
+`searchMatchBg`, `searchMatchText`, `thinkingMax`, `toolBlockedBg`.
 
 Role families: surfaces and text (`pageBg`, `cardBg`, `text`, `muted`, `dim`),
-messages, tools (`toolPendingBg`, `toolSuccessBg`, `toolErrorBg`, `toolTitle`,
+messages, tools (`toolPendingBg`, `toolSuccessBg`, `toolErrorBg`, `toolBlockedBg`, `toolTitle`,
 `toolOutput`, diff colors), markdown (`mdHeading`, `mdLink`, `mdCode`, …),
 syntax highlighting, one role per thinking level, and chrome (`accent`,
 `error`, `scrollbar*`, `searchMatch*`).

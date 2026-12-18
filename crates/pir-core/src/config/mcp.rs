@@ -763,11 +763,30 @@ pub fn has_configured_servers(agent_dir: &Path, cwd: &Path, project_trusted: boo
         paths.push(project_mcp_path(cwd));
     }
     paths.iter().any(|path| {
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            return false;
-        };
-        let (servers, errors) = parse_mcp_config(&contents);
-        !servers.is_empty() || !errors.is_empty()
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                let (servers, errors) = parse_mcp_config(&contents);
+                !servers.is_empty() || !errors.is_empty()
+            }
+            Err(error) => {
+                // M19: a file that EXISTS but cannot be read (permissions, a
+                // sharing violation, an invalid UTF-8 byte) is CONFIGURED — the
+                // user wrote one. Reporting `false` hid the failure behind
+                // "no MCP servers configured", so the session silently ran
+                // without the tools the user expects instead of surfacing the
+                // access problem. `NotFound` stays the only "not configured"
+                // answer; every other error is diagnosed and counted.
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return false;
+                }
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "MCP config exists but could not be read; treating it as configured"
+                );
+                true
+            }
+        }
     })
 }
 

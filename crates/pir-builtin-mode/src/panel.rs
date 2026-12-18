@@ -84,6 +84,341 @@ pub struct ForemanSnapshot {
     /// and the panel renders exactly the routing/approval view it always did.
     #[serde(default)]
     pub plan: Option<PlanView>,
+    /// Live worker runs, newest last, as reported by the subagent activity
+    /// board over its progress bus. Empty until the subagent builtin publishes.
+    #[serde(default)]
+    pub workers: Vec<WorkerLine>,
+    /// Token/cost/context usage for the session: main agent plus workers.
+    #[serde(default)]
+    pub usage: UsageLine,
+    /// The last delivery report emitted when a run settled verified or
+    /// unverified.
+    #[serde(default)]
+    pub report: Option<ReportLine>,
+    /// Whether the active mode delegates work to subagents (its definition's
+    /// [`SubagentPolicy`] is `Delegate`). The panel's idle prompt says
+    /// "type a task to delegate" only for such a mode, never by matching a
+    /// mode label.
+    #[serde(default)]
+    pub delegates: bool,
+}
+
+/// One live or settled worker run, as the band and panel render it.
+///
+/// A pure projection of the subagent activity board's progress row, so a
+/// front end compiles without the subagent feature.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerLine {
+    /// The agent name (`worker`, `reviewer`, ...).
+    #[serde(default)]
+    pub agent: String,
+    /// The task brief (already truncated by the activity board).
+    #[serde(default)]
+    pub task: String,
+    /// `running` / `done` / `failed` / `aborted`.
+    #[serde(default)]
+    pub state: String,
+    /// Wall clock so far (or total when settled).
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub turns: u64,
+    /// Headline tokens: input + output + cache_read.
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The worker's most recent output line (a preview, not the transcript).
+    #[serde(default)]
+    pub last: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl WorkerLine {
+    /// The glyph the panel shows for the run state.
+    pub fn glyph(&self) -> &'static str {
+        match self.state.as_str() {
+            "running" => "◐",
+            "done" => "✓",
+            "failed" => "✗",
+            "aborted" => "⊘",
+            _ => "·",
+        }
+    }
+
+    /// The single-line summary the panel renders for this worker.
+    ///
+    /// The task brief and the latest output are each clipped; the caller clips
+    /// the whole row to the panel width.
+    pub fn summary(&self) -> String {
+        let task = first_line(&self.task);
+        let mut parts: Vec<String> = vec![
+            self.agent.clone(),
+            clip(task, 60),
+            self.state.clone(),
+            format_elapsed_ms(self.elapsed_ms),
+            format!(
+                "{} turn{}",
+                self.turns,
+                if self.turns == 1 { "" } else { "s" }
+            ),
+            format!("{} tok", format_tokens(self.tokens)),
+        ];
+        if let Some(error) = self
+            .error
+            .as_deref()
+            .map(first_line)
+            .filter(|e| !e.is_empty())
+        {
+            parts.push(format!("error: {}", clip(error, 80)));
+        } else if !self.last.is_empty() {
+            parts.push(clip(first_line(&self.last), 60));
+        }
+        format!("{} {}", self.glyph(), parts.join(" · "))
+    }
+}
+
+/// Token/cost/context usage shown in the panel and the delivery report.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLine {
+    /// Headline tokens the main agent spent (`input + output + cache_read`).
+    #[serde(default)]
+    pub main_tokens: u64,
+    /// Headline tokens the workers spent (`input + output + cache_read`).
+    #[serde(default)]
+    pub worker_tokens: u64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub turns: u64,
+    /// The session's current context size, when the host reports one.
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    /// The current model's context window, when known.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+impl UsageLine {
+    /// Total headline tokens (main + workers).
+    pub fn total_tokens(&self) -> u64 {
+        self.main_tokens.saturating_add(self.worker_tokens)
+    }
+
+    /// Share of input tokens served from cache, as a percentage.
+    ///
+    /// `None` before any input has been counted. The denominator includes
+    /// cache writes: they are input tokens the turn paid to store, so leaving
+    /// them out inflates the hit rate on a write-heavy turn. This is the same
+    /// definition the footer and `/session` use
+    /// (`cacheRead / (input + cacheRead + cacheWrite)`).
+    pub fn cache_hit_percent(&self) -> Option<f64> {
+        let looked_up = self
+            .input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
+        if looked_up == 0 {
+            return None;
+        }
+        Some((self.cache_read as f64) * 100.0 / (looked_up as f64))
+    }
+
+    /// Context-window usage as a percentage, when both numbers are known.
+    ///
+    /// Zero tokens is "not measured" rather than "0% used": the host reports
+    /// `(0, window)` before the first request of a session (and for hosts
+    /// that never update the snapshot), and printing `context 0%` there reads
+    /// as a real measurement.
+    pub fn context_percent(&self) -> Option<f64> {
+        let tokens = self.context_tokens?;
+        let window = self.context_window?;
+        if window == 0 || tokens == 0 {
+            return None;
+        }
+        Some((tokens as f64) * 100.0 / (window as f64))
+    }
+
+    /// Whether there is anything worth printing.
+    pub fn is_visible(&self) -> bool {
+        self.total_tokens() > 0 || self.context_percent().is_some()
+    }
+
+    /// The one-line usage summary for the panel and `/foreman status`.
+    pub fn summary(&self) -> Option<String> {
+        if !self.is_visible() {
+            return None;
+        }
+        if self.total_tokens() == 0 {
+            return self
+                .context_percent()
+                .map(|percent| format!("context {}", format_percent(percent)));
+        }
+        let mut details: Vec<String> = Vec::new();
+        if self.main_tokens > 0 {
+            details.push(format!("main {}", format_tokens(self.main_tokens)));
+        }
+        if self.worker_tokens > 0 {
+            details.push(format!("workers {}", format_tokens(self.worker_tokens)));
+        }
+        if self.cache_read > 0 {
+            if let Some(percent) = self.cache_hit_percent() {
+                details.push(format!("cache {}", format_percent(percent)));
+            }
+        }
+        if self.turns > 0 {
+            details.push(format!(
+                "{} turn{}",
+                self.turns,
+                if self.turns == 1 { "" } else { "s" }
+            ));
+        }
+        if self.cost > 0.0 {
+            details.push(format!("${:.2}", self.cost));
+        }
+        let mut line = if details.is_empty() {
+            format!("{} tok", format_tokens(self.total_tokens()))
+        } else {
+            format!(
+                "{} tok ({})",
+                format_tokens(self.total_tokens()),
+                details.join(" · ")
+            )
+        };
+        if let Some(percent) = self.context_percent() {
+            line.push_str(&format!(" · context {}", format_percent(percent)));
+        }
+        Some(line)
+    }
+}
+
+/// The panel's one-line pointer at the last delivery report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportLine {
+    /// `verified` or `unverified`.
+    #[serde(default)]
+    pub verdict: String,
+    /// Files the workers reported writing/editing.
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    /// Why the run did not verify (only on `unverified`).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl ReportLine {
+    /// The one-line summary the panel prints.
+    pub fn summary(&self) -> String {
+        let verdict = self.verdict.trim().to_ascii_uppercase();
+        let verdict = if verdict.is_empty() {
+            "UNKNOWN"
+        } else {
+            &verdict
+        };
+        let mut text = format!("Last delivery: {verdict}");
+        if !self.changed_files.is_empty() {
+            text.push_str(&format!(
+                " · {} file{}",
+                self.changed_files.len(),
+                if self.changed_files.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+        }
+        if let Some(reason) = self
+            .reason
+            .as_deref()
+            .map(first_line)
+            .filter(|r| !r.is_empty())
+        {
+            text.push_str(&format!(" · {reason}"));
+        }
+        text.push_str(" · /foreman report");
+        text
+    }
+}
+
+/// First non-empty line of `text`, trimmed.
+pub fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+/// Format a wall-clock duration in milliseconds: `<60s` as `12.3s`, minutes as
+/// `m:ss`.
+pub fn format_elapsed_ms(ms: u64) -> String {
+    // Round to tenths first so 59_950ms rolls into `1m00s` instead of printing
+    // `60.0s`.
+    let tenths = (ms as f64 / 100.0).round() as u64;
+    if tenths < 600 {
+        format!("{:.1}s", tenths as f64 / 10.0)
+    } else {
+        let total = tenths / 10;
+        format!("{}m{:02}s", total / 60, total % 60)
+    }
+}
+
+/// A percentage with enough precision to be useful at both ends of the
+/// scale: whole numbers for ordinary readings, one decimal below 10% so a
+/// small cache hit is not flattened to `0%`.
+pub fn format_percent(percent: f64) -> String {
+    // Check the rounded value, not the raw one: 9.99 rounds to `10%`, not
+    // `10.0%`.
+    let rounded = (percent * 10.0).round() / 10.0;
+    if rounded > 0.0 && rounded < 10.0 {
+        format!("{rounded:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+/// Compact token counts (`930`, `12.4k`, `1.2M`).
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let millions = tokens as f64 / 1_000_000.0;
+        if millions >= 9.95 {
+            format!("{millions:.0}M")
+        } else {
+            format!("{millions:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        let thousands = tokens as f64 / 1_000.0;
+        if thousands >= 999.5 {
+            // `{:.0}k` would print `1000k`; promote to the next unit instead.
+            format!("{:.1}M", tokens as f64 / 1_000_000.0)
+        } else if thousands >= 9.95 {
+            format!("{thousands:.0}k")
+        } else {
+            format!("{thousands:.1}k")
+        }
+    } else {
+        tokens.to_string()
+    }
 }
 
 /// The plan of record as display data.
@@ -549,6 +884,64 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
             .to_owned(),
         );
     }
+    // The pending decision is an ACTION: it outranks every informational
+    // segment below, because a dropped `tok` line costs a number while a
+    // dropped `/approvals` leaves the user with no visible next step.
+    // Suppress it only when the band's own `awaiting approval` already named
+    // *every* queued decision. With a plan and a worker both waiting, the
+    // plan record is the one `awaiting approval` describes, so the worker
+    // decision still needs the action segment; dropping it left the band
+    // silent about a second decision the user has to make.
+    let only_the_plan_is_queued = plan_awaiting
+        && snapshot
+            .pending
+            .iter()
+            .all(|record| record.kind == ApprovalKind::Plan);
+    if !snapshot.pending.is_empty() && !only_the_plan_is_queued {
+        optional.push("/approvals".to_owned());
+    }
+    // Live worker counts and the session's token spend: the band is the one
+    // row that stays visible while the workers run, so it carries the pulse
+    // (`1 running · 2 done`, `84k tok`) in addition to the reviewer verdict.
+    // Both segments are optional and fit-checked below, so a narrow terminal
+    // drops them before the mode or the panel hint.
+    if !snapshot.workers.is_empty() {
+        let running = snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.state == "running")
+            .count();
+        let done = snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.state == "done")
+            .count();
+        let failed = snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.state == "failed" || worker.state == "aborted")
+            .count();
+        let mut bits: Vec<String> = Vec::new();
+        if running > 0 {
+            bits.push(format!("{running} running"));
+        }
+        if done > 0 {
+            bits.push(format!("{done} done"));
+        }
+        if failed > 0 {
+            bits.push(format!("{failed} failed"));
+        }
+        if bits.is_empty() {
+            bits.push(format!("{} total", snapshot.workers.len()));
+        }
+        optional.push(format!("workers {}", bits.join(" · ")));
+    }
+    if snapshot.usage.total_tokens() > 0 {
+        optional.push(format!(
+            "{} tok",
+            format_tokens(snapshot.usage.total_tokens())
+        ));
+    }
     if let Some(lane) = &snapshot.lane {
         optional.push(format!("lane {}", lane.size));
     }
@@ -561,19 +954,6 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
     if let Some(todo) = snapshot.todo.filter(TodoLine::is_visible) {
         optional.push(format!("todos {}/{}", todo.done, todo.total));
     }
-    // Suppress `/approvals` only when the band's own `awaiting approval`
-    // already named *every* queued decision. With a plan and a worker both
-    // waiting, the plan record is the one `awaiting approval` describes, so
-    // the worker decision still needs the action segment; dropping it left the
-    // band silent about a second decision the user has to make.
-    let only_the_plan_is_queued = plan_awaiting
-        && snapshot
-            .pending
-            .iter()
-            .all(|record| record.kind == ApprovalKind::Plan);
-    if !snapshot.pending.is_empty() && !only_the_plan_is_queued {
-        optional.push("/approvals".to_owned());
-    }
     optional.extend(snapshot.non_default_settings());
 
     let mut parts = core.clone();
@@ -582,6 +962,12 @@ pub fn status_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
         candidate.push(segment);
         if fits_with_hint(&candidate) {
             parts = candidate;
+        } else {
+            // Priority order: once a segment does not fit, every segment after
+            // it is lower priority and must not take its place. Without this,
+            // a dropped `/approvals` could be followed by a shorter `128k tok`
+            // that still fit — the action vanished while the number stayed.
+            break;
         }
     }
     // The hint was reserved by every check above, so this can only overflow
@@ -692,6 +1078,10 @@ pub fn normal_band(snapshot: &ForemanSnapshot, width: usize) -> Option<String> {
         candidate.push(segment);
         if fits(&candidate) {
             parts = candidate;
+        } else {
+            // Priority order: a segment that does not fit ends the row; a
+            // lower-priority segment must not fill the gap it left.
+            break;
         }
     }
     if parts.is_empty() {
@@ -790,7 +1180,10 @@ pub fn panel_lines_with_selection(
     let mut lines: Vec<String> = Vec::new();
     let activity = snapshot.activity().unwrap_or("idle");
     lines.push(clip(&format!("Mode panel · {mode} · {activity}"), width));
-    lines.push(String::new());
+    // The first row answers "do I need to do anything?" before the user has
+    // to parse the queue. It is a banner, not a section: it disappears into
+    // `No action needed` when the foreman is working on its own.
+    lines.push(clip(&action_line(snapshot, selected.is_some()), width));
 
     // Now: what the mode is doing this second. This is the row the user opened
     // the panel for; settings come last because they answer "how was this
@@ -801,6 +1194,20 @@ pub fn panel_lines_with_selection(
     // foreman that finished a turn drops back to `Idle`, and hiding the
     // configuration then made the panel disagree with the band, which still
     // prints those segments.
+    // One blank after the banner, and only when a section actually follows:
+    // an idle panel with no setup rows would otherwise end on a dangling
+    // separator between the banner and the approvals block.
+    let has_setup_rows = snapshot.activity_sentence().is_some()
+        || snapshot.lane.is_some()
+        || snapshot.worker_generation > 0
+        || !snapshot.checks.is_empty()
+        || !snapshot.workers.is_empty()
+        || snapshot.usage.is_visible()
+        || snapshot.report.is_some()
+        || snapshot.plan.is_some();
+    if has_setup_rows {
+        lines.push(String::new());
+    }
     if let Some(sentence) = snapshot.activity_sentence() {
         lines.push(clip(&format!("Now: {sentence}"), width));
     }
@@ -845,6 +1252,73 @@ pub fn panel_lines_with_selection(
             ),
             width,
         ));
+    }
+    // The workers the subagent activity board is running for this session.
+    // Each row is what that worker is doing right now (task, state, elapsed,
+    // turns, tokens, latest output); the section is capped so a wide fan-out
+    // cannot push the approval queue and settings out of the panel.
+    if !snapshot.workers.is_empty() {
+        if lines.last().is_some_and(|line| !line.is_empty()) {
+            lines.push(String::new());
+        }
+        let running = snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.state == "running")
+            .count();
+        let done = snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.state == "done")
+            .count();
+        let failed = snapshot
+            .workers
+            .iter()
+            .filter(|worker| worker.state == "failed" || worker.state == "aborted")
+            .count();
+        let mut bits: Vec<String> = Vec::new();
+        if running > 0 {
+            bits.push(format!("{running} running"));
+        }
+        if done > 0 {
+            bits.push(format!("{done} done"));
+        }
+        if failed > 0 {
+            bits.push(format!("{failed} failed"));
+        }
+        let header = if bits.is_empty() {
+            format!("Workers: {}", snapshot.workers.len())
+        } else {
+            format!(
+                "Workers: {} total ({})",
+                snapshot.workers.len(),
+                bits.join(" · ")
+            )
+        };
+        lines.push(clip(&header, width));
+        // `workers` is documented newest-last (the activity board appends), so
+        // the cap keeps the NEWEST rows: a fan-out past the cap must not hide
+        // the runs that just started or are still running.
+        let start = snapshot.workers.len().saturating_sub(MAX_WORKER_ROWS);
+        if start > 0 {
+            lines.push(clip(&format!("  … +{start} more"), width));
+        }
+        for worker in snapshot.workers.iter().skip(start) {
+            lines.push(clip(&format!("  {}", worker.summary()), width));
+        }
+    }
+    let usage_line = snapshot.usage.summary();
+    let report_line = snapshot.report.as_ref().map(ReportLine::summary);
+    if usage_line.is_some() || report_line.is_some() {
+        if lines.last().is_some_and(|line| !line.is_empty()) {
+            lines.push(String::new());
+        }
+        if let Some(usage) = usage_line {
+            lines.push(clip(&format!("Usage: {usage}"), width));
+        }
+        if let Some(report) = report_line {
+            lines.push(clip(&report, width));
+        }
     }
     if let Some(plan) = &snapshot.plan {
         // A blank separator only when something came before the plan: with an
@@ -912,7 +1386,7 @@ pub fn panel_lines_with_selection(
         }
         if selected.is_some() {
             lines.push(clip(
-                "  ↑/↓ select · a approve · d deny · r request changes (plan)",
+                "  ↑/↓ select · a approve · d deny · r deny with feedback",
                 width,
             ));
         } else {
@@ -941,13 +1415,60 @@ pub fn panel_lines_with_selection(
     lines.push(String::new());
     lines.push(clip(
         if selected.is_some() {
-            "Esc closes · a/d decide · r requests changes · /mode picks the mode"
+            "Esc closes · a/d decide · r deny with feedback · /mode picks the mode"
         } else {
             "Esc closes · /approvals decides · /mode picks the mode"
         },
         width,
     ));
     lines
+}
+
+/// Maximum worker rows the panel prints before collapsing the rest.
+const MAX_WORKER_ROWS: usize = 8;
+
+/// The panel's top banner: whether the user has to act, and how.
+fn action_line(snapshot: &ForemanSnapshot, interactive: bool) -> String {
+    if !snapshot.pending.is_empty() {
+        let count = snapshot.pending.len();
+        let noun = if count == 1 { "approval" } else { "approvals" };
+        if interactive {
+            format!(
+                "Action needed: {count} {noun} waiting — a approve · d deny · r deny with feedback"
+            )
+        } else {
+            format!("Action needed: {count} {noun} waiting — decide with /approvals")
+        }
+    } else if snapshot.phase == Some(Phase::Unverified) {
+        // Only promise a report when one was actually stored (a plan contract
+        // completing in Normal mode has no foreman delivery report).
+        if snapshot.report.is_some() {
+            "Action needed: result UNVERIFIED — /foreman report shows why; send a new task or /mode normal"
+                .to_owned()
+        } else {
+            "Action needed: result UNVERIFIED — send a new task or /mode normal".to_owned()
+        }
+    } else if snapshot.phase == Some(Phase::Verified) {
+        // A verified plan contract (Normal mode) reaches this phase without a
+        // foreman delivery report; only claim one is ready when it exists.
+        if snapshot.report.is_some() {
+            "Done — delivery report ready (/foreman report)".to_owned()
+        } else {
+            "Done — verified".to_owned()
+        }
+    } else if snapshot.phase.is_none() || snapshot.phase == Some(Phase::Idle) {
+        if snapshot.delegates {
+            "Ready — type a task to delegate".to_owned()
+        } else {
+            "Ready — type a task to start".to_owned()
+        }
+    } else {
+        let label = snapshot
+            .mode()
+            .map(|mode| mode.label().to_owned())
+            .unwrap_or_else(|| "mode".to_owned());
+        format!("No action needed — {label} is working")
+    }
 }
 
 /// The NORMAL session panel (`ctrl+shift+m` when no mode is active).
@@ -1057,7 +1578,7 @@ fn normal_panel_lines_with_selection(
             ));
         }
         lines.push(clip(
-            "  ↑/↓ select · a approve · d deny · r request changes (plan)",
+            "  ↑/↓ select · a approve · d deny · r deny with feedback",
             width,
         ));
     }

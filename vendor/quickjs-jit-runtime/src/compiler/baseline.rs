@@ -7741,6 +7741,19 @@ fn lower_call(
         // argument slot still owns the original reference. GetArgument added
         // precisely one duplicate, so dropping that duplicate can never run a
         // finalizer and is the exact non-finalizing JS_FreeValue fast path.
+        //
+        // L58: except under stress GC, where every ownership transition must
+        // cross a helper boundary so the collection at that point is
+        // observable exactly as in the interpreter. The inline decrement
+        // skipped JS_FreeValue's stress hook entirely. Branch to the exact
+        // FREE helper in stress frames, mirroring every other release site.
+        let no_stress =
+            super::refcount::emit_no_stress(builder, helpers.frame, helpers.layout.flags);
+        let inline_release = builder.create_block();
+        builder
+            .ins()
+            .brif(no_stress, inline_release, &[], free, &[]);
+        builder.switch_to_block(inline_release);
         let function = use_pair(builder, helpers.stack[displaced_index]);
         let ref_count = builder.ins().load(
             types::I32,
@@ -9536,5 +9549,160 @@ mod post_lowering_tests {
         let text = function.display().to_string();
         assert!(text.contains("fadd v0, v0"), "{text}");
         assert!(text.contains("return v4, v1"), "{text}");
+    }
+}
+
+#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+mod direct_call_stress_release_tests {
+    use super::BaselineCompiler;
+    use crate::{
+        bytecode::VerifyLimits,
+        runtime::{BinaryFeedbackFlags, FeedbackTable, FunctionKey, ObservedType},
+        test_support::SnapshotFixture,
+    };
+
+    /// L58: the direct-call fast path releases the duplicate function
+    /// reference with an inline refcount decrement. Under stress GC every
+    /// ownership transition must instead cross the FREE helper so the
+    /// collection at that point is observable, exactly as the interpreter's
+    /// JS_FreeValue does. The generated CLIF must therefore load the frame
+    /// flags and branch to the helper when STRESS_GC is set. Before the fix
+    /// it decremented unconditionally.
+    #[test]
+    fn direct_call_release_branches_to_the_helper_under_stress_gc() {
+        let fixture =
+            SnapshotFixture::compile("(function(f, value){ let r = f(value); return r; })");
+        let verified = fixture.snapshot().verify(VerifyLimits::default()).unwrap();
+        let key = FunctionKey::new(
+            verified.snapshot().function_id(),
+            verified.snapshot().generation(),
+        );
+        let call_pc = verified
+            .instructions()
+            .iter()
+            .find(|instruction| instruction.opcode().name().starts_with("call"))
+            .expect("call opcode")
+            .pc();
+        let callee = FunctionKey::new(9001, 4);
+        let mut feedback = FeedbackTable::new(32, 2);
+        for _ in 0..32 {
+            feedback.observe_call_signature_with_identity(
+                key,
+                call_pc,
+                callee,
+                0x1234_5678,
+                0x2234_5678,
+                &[ObservedType::Int32],
+                ObservedType::Int32,
+            );
+            feedback.observe_call(key, &[ObservedType::Object, ObservedType::Int32]);
+            feedback.observe_binary(
+                key,
+                verified
+                    .instructions()
+                    .iter()
+                    .find(|instruction| instruction.opcode().name() == "add")
+                    .map_or(call_pc, |instruction| instruction.pc()),
+                ObservedType::Int32,
+                ObservedType::Int32,
+                ObservedType::Int32,
+                BinaryFeedbackFlags::NONE,
+            );
+        }
+        let snapshot = feedback.snapshot(41);
+        let call = snapshot
+            .call_specialization_at(key, call_pc)
+            .expect("monomorphic call");
+        let clif = BaselineCompiler::host()
+            .lower_with_direct_target_for_test(&verified, call_pc, call, 0x4000)
+            .expect("direct-call baseline lowers");
+        // The direct-hit flag is the sole `i8` block parameter: the guard
+        // chain jumps to `block37` with `v220 = 0` on a miss and with
+        // `v185 = 1` on a hit, and `block37` branches on it. The hit arm is
+        // where the duplicate reference is released. With L58 the hit arm
+        // must first test the frame's STRESS_GC flag; without it the arm
+        // immediately decrements the refcount inline.
+        struct ClifBlock {
+            header: String,
+            body: Vec<String>,
+        }
+        let mut blocks: Vec<ClifBlock> = Vec::new();
+        for line in clif.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("block") && trimmed.ends_with(':') {
+                blocks.push(ClifBlock {
+                    header: trimmed.to_string(),
+                    body: Vec::new(),
+                });
+            } else if !trimmed.is_empty() {
+                if let Some(block) = blocks.last_mut() {
+                    block.body.push(trimmed.to_string());
+                }
+            }
+        }
+        let flag_param = blocks
+            .iter()
+            .filter_map(|block| {
+                let params = block.header.split_once('(')?.1.strip_suffix("):")?;
+                params.split(',').find_map(|param| {
+                    let (name, ty) = param.trim().split_once(':')?;
+                    (ty.trim() == "i8").then(|| name.trim().to_string())
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            flag_param.len(),
+            1,
+            "expected exactly one i8 block parameter (the direct-hit flag), got {flag_param:?}"
+        );
+        let flag_param = &flag_param[0];
+        let mut hit_arms = Vec::new();
+        for block in &blocks {
+            for line in &block.body {
+                if let Some(rest) = line.strip_prefix(&format!("brif {flag_param}, ")) {
+                    let target = rest
+                        .split(',')
+                        .next()
+                        .expect("brif target")
+                        .trim()
+                        .to_string();
+                    hit_arms.push(target);
+                }
+            }
+        }
+        assert_eq!(
+            hit_arms.len(),
+            1,
+            "expected one direct-hit branch on {flag_param}, got {hit_arms:?}"
+        );
+        let hit_arm = blocks
+            .iter()
+            .find(|block| {
+                block.header.starts_with(&format!("{}(", hit_arms[0]))
+                    || block.header == format!("{}:", hit_arms[0])
+            })
+            .expect("direct-hit arm block");
+        let stress_guard = hit_arm
+            .body
+            .iter()
+            .position(|line| line.contains("band_imm") && line.trim_end().ends_with(", 2"));
+        let decrement = hit_arm
+            .body
+            .iter()
+            .position(|line| line.contains("iadd_imm") && line.trim_end().ends_with("-1"));
+        match (stress_guard, decrement) {
+            (Some(guard), Some(decrement)) => assert!(
+                guard < decrement,
+                "the direct-call duplicate release decrements the refcount before \
+                 testing the stress-GC flag: {}",
+                hit_arm.body.join(" | ")
+            ),
+            (Some(_), None) => {}
+            (None, _) => panic!(
+                "the direct-call duplicate release is not guarded by a stress-GC flag test; \
+                 direct-hit arm: {}",
+                hit_arm.body.join(" | ")
+            ),
+        }
     }
 }

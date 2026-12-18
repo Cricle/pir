@@ -20,9 +20,11 @@
 //!   `pir` processes cannot observe a partial blob.
 //! - A blob that QuickJS refuses to load is evicted and the caller falls back
 //!   to `Module::declare`; the cache is always best-effort and never gate.
-//! - The directory is pruned once per process to at most 1024 files / 64 MiB
-//!   (oldest mtime first), far above any real extension set, so stale
-//!   revisions cannot grow without bound.
+//! - The directory is pruned on the first write and then every
+//!   [`PRUNE_INTERVAL_PUTS`] writes to at most 1024 files / 64 MiB (oldest
+//!   mtime first), far above any real extension set, so stale revisions cannot
+//!   grow without bound. (A once-per-process check let a long-lived host that
+//!   hot-reloads extensions exceed both caps indefinitely.)
 //! - `PIR_EXT_BYTECODE_CACHE=0` (also `false`/`off`) disables reads and
 //!   writes; deleting the directory is always safe.
 //! - Sources below [`MIN_CACHE_SOURCE_BYTES`] are not cached. A blob carries
@@ -44,7 +46,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
@@ -263,10 +265,21 @@ pub fn evict(key: &str) {
     }
 }
 
-/// Enforce the directory caps once per process.
+/// How many `put()` calls one process may make between directory prunes.
+///
+/// L16: the caps used to be checked a single time per process, so a long-lived
+/// host compiling extensions repeatedly (every hot-reload writes new keys)
+/// grew the cache past both caps without ever pruning again. The periodic
+/// window costs one directory walk every [`PRUNE_INTERVAL_PUTS`] writes.
+const PRUNE_INTERVAL_PUTS: u64 = 64;
+
+/// Enforce the directory caps every [`PRUNE_INTERVAL_PUTS`] writes (and once
+/// on the first write, so a pre-existing oversized directory shrinks
+/// immediately).
 fn prune_once() {
-    static PRUNED: AtomicBool = AtomicBool::new(false);
-    if PRUNED.swap(true, Ordering::Relaxed) {
+    static PUTS: AtomicU64 = AtomicU64::new(0);
+    let puts = PUTS.fetch_add(1, Ordering::Relaxed);
+    if !puts.is_multiple_of(PRUNE_INTERVAL_PUTS) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(cache_dir()) else {

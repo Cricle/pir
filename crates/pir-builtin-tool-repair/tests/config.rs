@@ -50,10 +50,28 @@ fn missing_or_ill_typed_fields_fall_back_to_the_package_defaults() {
     }));
     assert_eq!(config, defaults);
 
-    // All-unknown grammar names count as "no valid names" and keep the
-    // defaults rather than disabling the pass.
+    // M20: an EXPLICIT empty/unknown-only list selects NO family.
+    //
+    // `grams` is the list of families the pass may touch; writing `[]` (or
+    // names that do not exist) is how a user disables grammar handling while
+    // keeping `enabled` on for `strip` mode. Collapsing that to the package
+    // default ran EVERY family — the opposite request. This old assertion
+    // pinned the wrong behavior.
     let unknown = GrammarRepairConfig::from_json(&json!({"grammars": ["nope"]}));
-    assert_eq!(unknown.grammars, GRAMMAR_NAMES.to_vec());
+    assert!(
+        unknown.grammars.is_empty(),
+        "an all-unknown list selects no family, got {:?}",
+        unknown.grammars
+    );
+    let empty = GrammarRepairConfig::from_json(&json!({"grammars": []}));
+    assert!(
+        empty.grammars.is_empty(),
+        "an explicit empty list disables every family, got {:?}",
+        empty.grammars
+    );
+    // ABSENT keeps the package default (the upstream partial-config rule).
+    let absent = GrammarRepairConfig::from_json(&json!({"enabled": true}));
+    assert_eq!(absent.grammars, GRAMMAR_NAMES.to_vec());
 }
 
 #[test]

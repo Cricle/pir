@@ -310,7 +310,7 @@ mod worktree;
 #[doc(hidden)]
 pub use activity::{
     cap_text_for_tests, overlay_component_for_tests, widget_lines_for_tests, RunSnapshot, RunState,
-    SubagentActivity,
+    SubagentActivity, SUBAGENTS_PROGRESS_CHANNEL,
 };
 pub use discovery::{
     discover_agents, find_nearest_project_agents_dir, load_agents_from_dir, parse_agent_markdown,
@@ -843,6 +843,7 @@ impl AgentPlugin for SubagentPlugin {
 
     fn on_context(&self, ctx: &PluginContext) {
         self.activity.bind_ui(ctx.ui_arc());
+        self.activity.bind_events(ctx.events_arc());
     }
 
     fn on_shutdown(&self) -> PluginFuture<'_, anyhow::Result<()>> {

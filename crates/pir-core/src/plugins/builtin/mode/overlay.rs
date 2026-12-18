@@ -113,15 +113,15 @@ impl ForemanPanel {
     ///
     /// A decision closes the panel: the queue is the panel's one action, and
     /// leaving it open on a queue that just changed forces a second Esc for
-    /// no reason. `r` is plan-only — a worker has no plan to revise.
+    /// no reason. `r` (deny with feedback) applies to both kinds: a denied
+    /// plan is revised, a denied worker delegation is refused with the same
+    /// feedback so the foreman can pick a different approach instead of
+    /// retrying the one the user rejected.
     fn decide_selected(&self, approved: bool, request_changes: bool) {
         let snapshot = (self.source)();
         let Some(record) = self.selected_record(&snapshot) else {
             return;
         };
-        if request_changes && record.kind != pir_builtin_mode::ApprovalKind::Plan {
-            return;
-        }
         let Some(sink) = self.decide.as_ref() else {
             return;
         };

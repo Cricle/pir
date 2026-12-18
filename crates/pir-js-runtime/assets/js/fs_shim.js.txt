@@ -2768,6 +2768,15 @@ class FSWatcher extends EventEmitter {
         recursive: Boolean(opts.recursive),
       });
     } catch (error) {
+      // L32: no watcher thread was started, so nothing may keep a reference
+      // to this watcher: the abort listener would otherwise leak on a
+      // long-lived signal (and `close()` never runs because construction
+      // returned without `_id`).
+      this._id = 0;
+      if (this._signal !== undefined && this._onAbort !== undefined) {
+        try { this._signal.removeEventListener("abort", this._onAbort); } catch { /* noop */ }
+        this._onAbort = undefined;
+      }
       // Host start failure surfaces async like Node's watcher error path.
       const self = this;
       globalThis.setTimeout(function () {

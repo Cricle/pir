@@ -63,6 +63,7 @@ fn tool_provenance(width: usize, theme_generation: u64, expanded: bool) -> RawRe
         args: Arc::new(serde_json::json!({ "path": "src/lib.rs" })),
         output: Arc::from("body"),
         is_error: false,
+        blocked: false,
         details: None,
         expanded,
         width,

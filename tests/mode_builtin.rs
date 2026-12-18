@@ -830,11 +830,18 @@ fn mode_builtin_registers_a_command_not_a_tool() {
             "tool_execution_start".to_owned(),
             "tool_execution_end".to_owned(),
             "agent_before_settle".to_owned(),
+            // Main-agent usage for the panel's Usage line and the delivery
+            // report; only a governed session books it.
+            "message_end".to_owned(),
         ])
     );
     assert!(
         !plugin.handles_event_now("agent_before_settle"),
         "normal mode must keep the settle fast path"
+    );
+    assert!(
+        !plugin.handles_event_now("message_end"),
+        "a plain normal session must not build message_end payloads for usage"
     );
 }
 
@@ -2463,12 +2470,22 @@ async fn settle_gate_stops_after_three_nudges_and_marks_unverified() {
     assert_eq!(
         ui.notices()
             .iter()
-            .filter(|notice| notice.contains("UNVERIFIED"))
+            .filter(|notice| notice.contains("FOREMAN UNVERIFIED"))
             .count(),
         1,
         "the cap warning must be visible exactly once: {:?}",
         ui.notices()
     );
+    // The gate exhaustion also emits the delivery report with the reason and
+    // the next step, so the user does not have to read the transcript.
+    let report = ui
+        .notices()
+        .into_iter()
+        .find(|notice| notice.contains("FOREMAN REPORT · UNVERIFIED"))
+        .unwrap_or_else(|| panic!("expected an UNVERIFIED delivery report: {:?}", ui.notices()));
+    assert!(report.contains("Reason: "), "{report}");
+    assert!(report.contains("Next: "), "{report}");
+    assert!(report.contains("Verification: not verified"), "{report}");
 }
 
 fn mode_sidecar(path: &std::path::Path) -> PathBuf {
@@ -2726,6 +2743,34 @@ async fn plan_submission_blocks_and_journals_a_plan_approval() {
     assert!(journal.contains("read src/lib.rs"), "{journal}");
     let id = plan_approval_id_from_journal(&path);
     assert!(id.starts_with('p'), "{id}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A headless host has no plan panel to open: the submit gate still blocks
+/// and journals, but the plan plugin must not count an overlay as opened.
+#[tokio::test(flavor = "current_thread")]
+async fn plan_submission_without_a_ui_does_not_open_a_panel() {
+    let dir = plan_dir("submit-no-ui");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan",
+        submit_plan_input_with_verification("1. read src/lib.rs", "cargo test"),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+    let reason = outcome["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("Plan approval pending"), "{reason}");
+    // The reason still tells the model to stop and wait for the follow-up.
+    assert!(reason.contains("STOP"), "{reason}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4772,7 +4817,9 @@ async fn an_explicit_check_replaces_the_planned_source() {
 // because one end-to-end run cannot show which of them the gate consumed.
 // ---------------------------------------------------------------------------
 
-use pir::plugins::builtin::mode::{reviewer_passed_for_tests, worker_failed_for_tests};
+use pir::plugins::builtin::mode::{
+    reviewer_evidence_for_tests, reviewer_passed_for_tests, worker_failed_for_tests,
+};
 
 /// The synchronous result the model sees when a `subagent` call goes to the
 /// background: no `details.results`, only a pointer to the call id.
@@ -4818,6 +4865,35 @@ fn background_result(call_id: &str, verdict: &str) -> serde_json::Value {
 
 fn gate_payload(messages: Vec<serde_json::Value>) -> serde_json::Value {
     json!({"context": {"llmMessages": messages, "contextEntries": []}})
+}
+
+#[test]
+fn a_plain_pass_report_quotes_the_reviewers_evidence_line() {
+    // The gate's contract accepts a plain verdict line; the delivery report
+    // must not then print `Verification: reviewer PASS — "PASS"`, which tells
+    // the human nothing. The explicit evidence line wins.
+    let (pass, evidence, visual) = reviewer_evidence_for_tests(
+        "PASS
+Evidence: worker.txt contains WORKER_OK.",
+    );
+    assert!(pass);
+    assert_eq!(evidence, "worker.txt contains WORKER_OK.");
+    assert!(visual.is_empty());
+
+    // A plain verdict with no evidence line falls back to the verdict itself.
+    let (pass, evidence, _) = reviewer_evidence_for_tests("FAIL: missing regression test");
+    assert!(!pass);
+    assert_eq!(evidence, "FAIL: missing regression test");
+
+    // A fenced JSON verdict keeps its structured evidence and visual.
+    let (pass, evidence, visual) = reviewer_evidence_for_tests(
+        "```json
+{\"verdict\":\"PASS\",\"evidence\":\"cargo test passed\",\"visual\":true}
+```",
+    );
+    assert!(pass);
+    assert_eq!(evidence, "cargo test passed");
+    assert_eq!(visual, "verified");
 }
 
 #[test]
@@ -5012,6 +5088,465 @@ fn render(component: &Arc<dyn OverlayComponent>, width: usize) -> String {
             request_render: None,
         })
         .join("\n")
+}
+
+/// The subagent activity board publishes worker rows on
+/// `subagents_progress`; the foreman band and panel render them without
+/// reaching into the subagent plugin.
+#[tokio::test(flavor = "current_thread")]
+async fn the_foreman_band_and_panel_show_live_workers_and_usage() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let bus: Arc<FakeBus> = Arc::new(FakeBus::default());
+    let plugins = mode_plugins();
+    let mode_plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let event_service: Arc<dyn EventService> = bus.clone();
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .with_events(event_service)
+            .build(),
+    );
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enter foreman");
+
+    bus.emit(
+        pir::plugins::subagent::SUBAGENTS_PROGRESS_CHANNEL,
+        json!({
+            "workers": [
+                {
+                    "id": 1,
+                    "agent": "worker",
+                    "task": "write the file",
+                    "state": "running",
+                    "elapsed_ms": 12_300,
+                    "turns": 3,
+                    "tokens": 4_200,
+                    "input": 2_100,
+                    "output_tokens": 1_050,
+                    "cache_read": 1_050,
+                    "cache_write": 0,
+                    "cost": 0.02,
+                    "last": "edited src/a.rs"
+                },
+                {
+                    "id": 2,
+                    "agent": "reviewer",
+                    "task": "review the result",
+                    "state": "done",
+                    "elapsed_ms": 4_000,
+                    "turns": 1,
+                    "tokens": 1_800,
+                    "input": 900,
+                    "output_tokens": 450,
+                    "cache_read": 450,
+                    "cache_write": 0,
+                    "cost": 0.01,
+                    "last": "PASS"
+                }
+            ]
+        }),
+    );
+
+    let band = ui
+        .widget_at("foreman_band", 200)
+        .expect("the band is repainted for the workers")
+        .join("\n");
+    assert!(band.contains("workers 1 running · 1 done"), "{band}");
+    assert!(band.contains("6.0k tok"), "{band}");
+
+    // The PRODUCTION snapshot: the same bus rows through
+    // `parse_worker_lines`/`usage_line_from`, not a hand-built fixture. A
+    // wrong wire key (`output` vs `output_tokens`) or a broken usage sum
+    // fails here.
+    let snapshot = pir::plugins::builtin::mode::foreman_snapshot_for_tests(&*mode_plugin)
+        .expect("mode plugin snapshot");
+    assert_eq!(snapshot.workers.len(), 2);
+    let worker = &snapshot.workers[0];
+    assert_eq!(worker.agent, "worker");
+    assert_eq!(
+        worker.output, 1_050,
+        "the token breakdown must land numeric"
+    );
+    assert_eq!(worker.input, 2_100);
+    assert_eq!(worker.tokens, 4_200);
+    assert!((worker.cost - 0.02).abs() < f64::EPSILON);
+    assert_eq!(snapshot.usage.worker_tokens, 6_000);
+    let lines = pir::plugins::builtin::mode::panel::panel_lines(&snapshot, 200).join(
+        "
+",
+    );
+    assert!(
+        lines.contains(
+            "◐ worker · write the file · running · 12.3s · 3 turns · 4.2k tok · edited src/a.rs"
+        ),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("✓ reviewer · review the result · done · 4.0s · 1 turn · 1.8k tok"),
+        "{lines}"
+    );
+    assert!(lines.contains("Usage: 6.0k tok (workers 6.0k"), "{lines}");
+}
+
+/// A plugin host reused for another session (new_session / switch) must not
+/// carry the previous session's worker board, usage ledger or delivery report
+/// into the new one's band and panel.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebind_to_a_new_session_clears_the_previous_foreman_surface() {
+    let dir = plan_dir("rebind-surface");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let bus: Arc<FakeBus> = Arc::new(FakeBus::default());
+    let plugins = mode_plugins();
+    let mode_plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
+    let status_service: Arc<dyn StatusService> = status.clone();
+    let ui_service: Arc<dyn UiService> = ui.clone();
+    let event_service: Arc<dyn EventService> = bus.clone();
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status_service)
+            .with_ui(ui_service)
+            .with_events(event_service)
+            .build(),
+    );
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enter foreman");
+    bus.emit(
+        pir::plugins::subagent::SUBAGENTS_PROGRESS_CHANNEL,
+        json!({
+            "workers": [{
+                "id": 1,
+                "agent": "worker",
+                "task": "write the file",
+                "state": "running",
+                "elapsed_ms": 1_000,
+                "turns": 1,
+                "tokens": 1_000,
+                "input": 500,
+                "output_tokens": 500,
+                "last": "working"
+            }]
+        }),
+    );
+    let mut message_payload = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "done" }],
+            "stopReason": "stop",
+            "usage": {
+                "input": 1_000,
+                "output": 500,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 1_500,
+                "cost": { "total": 0.02 }
+            }
+        }
+    });
+    host.emit("message_end", &mut message_payload)
+        .await
+        .expect("emit message_end");
+    let before = pir::plugins::builtin::mode::foreman_snapshot_for_tests(&*mode_plugin)
+        .expect("mode snapshot");
+    assert_eq!(before.workers.len(), 1);
+    assert!(before.usage.total_tokens() > 0);
+
+    // Rebind the same host to a fresh session with no journal.
+    let next_dir = plan_dir("rebind-surface-next");
+    let next_session =
+        FakeSession::with_path(true, &["subagent", "read"], next_dir.join("s.jsonl"));
+    host.bind_context(
+        PluginServices::new()
+            .with_session(next_session)
+            .with_status(status.clone() as Arc<dyn StatusService>)
+            .with_ui(ui.clone() as Arc<dyn UiService>)
+            .with_events(bus.clone() as Arc<dyn EventService>)
+            .build(),
+    );
+    let after = pir::plugins::builtin::mode::foreman_snapshot_for_tests(&*mode_plugin)
+        .expect("mode snapshot");
+    assert!(after.workers.is_empty(), "{:?}", after.workers);
+    assert_eq!(after.usage.total_tokens(), 0, "{:?}", after.usage);
+    assert!(after.report.is_none(), "{:?}", after.report);
+    let outcome = host
+        .dispatch_command("foreman", "report")
+        .await
+        .expect("report command");
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("No delivery report yet")),
+        "{:?}",
+        outcome.error
+    );
+}
+
+/// A verified foreman run emits one delivery report: changed files, reviewer
+/// evidence, worktree outcome and usage; `/foreman report` returns the same
+/// text after the notice has scrolled away.
+#[tokio::test(flavor = "current_thread")]
+async fn a_verified_run_delivers_one_report_with_changes_evidence_and_usage() {
+    let dir = plan_dir("delivery-report");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+
+    // The main agent's own usage arrives on `message_end`.
+    let mut message_payload = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "done" }],
+            "stopReason": "stop",
+            "usage": {
+                "input": 1_000,
+                "output": 500,
+                "cacheRead": 500,
+                "cacheWrite": 0,
+                "totalTokens": 2_000,
+                "cost": { "total": 0.05 }
+            }
+        }
+    });
+    let outcome = host
+        .emit("message_end", &mut message_payload)
+        .await
+        .expect("emit message_end");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+
+    let worker_result = json!({
+        "role": "toolResult",
+        "toolCallId": "call-worker",
+        "toolName": "subagent",
+        "isError": false,
+        "content": [{ "type": "text", "text": "worker finished" }],
+        "details": {
+            "mode": "single",
+            "agentScope": "user",
+            "projectAgentsDir": null,
+            "results": [{
+                "agent": "worker",
+                "agentSource": "builtin",
+                "task": "write the file",
+                "exitCode": 0,
+                "messages": [
+                    { "role": "user", "content": [{ "type": "text", "text": "write the file" }] },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            { "type": "text", "text": "wrote the file" },
+                            {
+                                "type": "toolCall",
+                                "id": "tc-1",
+                                "name": "write",
+                                "arguments": { "path": "src/a.rs", "content": "fn a() {}" }
+                            }
+                        ]
+                    }
+                ],
+                "usage": {
+                    "input": 5_000,
+                    "output": 1_000,
+                    "cacheRead": 2_000,
+                    "cacheWrite": 500,
+                    "cost": 0.12,
+                    "turns": 2
+                },
+                "stderr": null,
+                "stopReason": "stop",
+                "worktree": {
+                    "repo": "/repo",
+                    "path": "/tmp/foreman-wt",
+                    "branch": "foreman/worker-1",
+                    "base": "abc123",
+                    "merged": true,
+                    "cleaned": true,
+                    "error": null
+                }
+            }]
+        }
+    });
+    let verdict = r#"{"verdict":"PASS","evidence":"cargo test passed, the panel renders","visual":"verified"}"#;
+    let messages = completed_turn(vec![
+        worker_result,
+        reviewer_tool_result("call-review", verdict),
+    ]);
+    let result = emit_settle(&host, messages).await;
+    assert_ne!(result["continue"], true, "{result}");
+
+    let notices = ui.notices();
+    let reports: Vec<&String> = notices
+        .iter()
+        .filter(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "exactly one report per generation: {notices:?}"
+    );
+    let report = reports[0];
+    assert!(report.contains("Changed: 1 file — src/a.rs"), "{report}");
+    assert!(
+        report.contains(
+            "Verification: reviewer PASS — \"cargo test passed, the panel renders\" (visual: verified)"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("Worktree: branch foreman/worker-1 merged, worktree cleaned"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Workers: 2 workers · 2 turns · 8.0k tok"),
+        "{report}"
+    );
+    assert!(
+        report.contains("in 5.0k / out 1.0k / cache 2.0k / write 500 / $0.12"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Main: 1 turn · 2.0k tok · $0.05"),
+        "{report}"
+    );
+    // Total = main + delegated (worker + reviewer): the same sum the band
+    // and panel show, so the three surfaces agree.
+    assert!(
+        report.contains("Total: 10k tok · cache 28% · $0.17"),
+        "{report}"
+    );
+    assert!(report.contains("Next: review the diff"), "{report}");
+
+    // `/foreman report` returns the same text after the notice is gone.
+    let outcome = host
+        .dispatch_command("foreman", "report")
+        .await
+        .expect("report command");
+    assert_eq!(outcome.error.as_deref(), Some(report.as_str()));
+
+    // A second settle of the same generation must not duplicate the report.
+    let _ = emit_settle(&host, completed_turn(Vec::new())).await;
+    let again = ui
+        .notices()
+        .into_iter()
+        .filter(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+        .count();
+    assert_eq!(again, 1, "the report is per worker generation");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/foreman` with no argument opens the panel when a UI is attached, and
+/// falls back to the text status without one.
+#[tokio::test(flavor = "current_thread")]
+async fn bare_foreman_opens_the_panel_when_a_ui_exists() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    host.dispatch_command("foreman", "")
+        .await
+        .expect("bare foreman");
+    assert_eq!(ui.custom_opens(), 1, "bare /foreman opens the panel");
+
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+    let outcome = host
+        .dispatch_command("foreman", "")
+        .await
+        .expect("bare foreman, no ui");
+    let text = outcome.error.unwrap_or_default();
+    assert!(text.contains("Foreman settings:"), "{text}");
+}
+
+/// The gate notices render as readable cards through the native
+/// `MessageRenderer` the mode builtin registers, not as `[foreman_gate]` JSON.
+#[test]
+fn the_gate_renderer_prints_a_titled_card() {
+    #[derive(Default)]
+    struct Renderers {
+        messages: Mutex<Vec<(String, Arc<dyn pir::plugins::services::MessageRenderer>)>>,
+    }
+    impl pir::plugins::services::RendererService for Renderers {
+        fn register_message(
+            &self,
+            custom_type: &str,
+            renderer: Arc<dyn pir::plugins::services::MessageRenderer>,
+        ) {
+            self.messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((custom_type.to_owned(), renderer));
+        }
+    }
+    let renderers = Arc::new(Renderers::default());
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let host = PluginHost::build(None, mode_plugins());
+    let service: Arc<dyn pir::plugins::services::RendererService> = renderers.clone();
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status)
+            .with_renderers(service)
+            .build(),
+    );
+    let registered = renderers
+        .messages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let gate = registered
+        .iter()
+        .find(|(custom_type, _)| custom_type == "foreman_gate")
+        .map(|(_, renderer)| Arc::clone(renderer))
+        .unwrap_or_else(|| panic!("foreman_gate renderer registered"));
+    let outcome = gate.render(
+        &json!({
+            "customType": "foreman_gate",
+            "content": [
+                { "type": "text", "text": "FOREMAN GATE: the latest worker has not passed an independent reviewer. Call the `subagent` tool with agent \"reviewer\"." }
+            ]
+        }),
+        60,
+    );
+    let lines = outcome.lines.unwrap_or_default();
+    let text = lines.join("\n");
+    assert!(text.contains("Foreman gate · reviewer required"), "{text}");
+    assert!(text.contains("the latest worker has not passed"), "{text}");
+    assert!(!text.contains("[foreman_gate]"), "{text}");
+    assert!(!text.contains("\"customType\""), "{text}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| pir_builtin_mode::panel::clip_width(line) <= 60),
+        "rows are wrapped to the width: {lines:?}"
+    );
 }
 
 #[test]
@@ -5779,20 +6314,18 @@ fn the_panel_d_key_denies_without_feedback() {
 }
 
 #[test]
-fn the_panel_r_key_requests_changes_only_for_a_plan() {
-    // A worker record: `r` is a plans-only affordance and must neither decide
-    // nor close.
+fn the_panel_r_key_requests_changes_for_a_worker_and_a_plan() {
+    // A worker record: `r` denies the delegation with feedback, so the foreman
+    // is steered to a different approach instead of retrying the rejected one.
     let (_snapshot, decided, closes, component) =
         decidable_panel(vec![("w1", worker_record("w1"))]);
     component.handle_input("r");
-    assert!(
-        decided
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty(),
-        "r on a worker is a no-op"
-    );
-    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    let recorded = decided
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(recorded, vec![("w1".to_owned(), false, true)]);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
 
     // A plan record: `r` reports a denial with the request-changes flag.
     let (_snapshot, decided, closes, component) = decidable_panel(vec![("p1", plan_record("p1"))]);
@@ -5947,6 +6480,67 @@ async fn a_cancelled_feedback_editor_leaves_the_plan_queued() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_worker_denial_can_carry_the_users_feedback() {
+    // `/approvals` offers the same deny-with-feedback row for a worker that
+    // the panel's `r` key opens; the editor text reaches the foreman as a
+    // `User feedback:` block so it picks a different approach.
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("deny_feedback");
+    *ui.editor_reply.lock().unwrap() = Some("use the process router".to_owned());
+    let messages = Arc::new(FakeMessages::default());
+    let (host, _plugin) = host_with_plan(session, status, ui.clone(), messages.clone());
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enter foreman");
+    host.dispatch_command("foreman", "approvals manual")
+        .await
+        .expect("manual approvals");
+    let mut payload = json!({
+        "type": "tool_call",
+        "toolCallId": "call-worker",
+        "toolName": "subagent",
+        "input": worker_input(),
+    });
+    let outcome = host
+        .emit("tool_call", &mut payload)
+        .await
+        .expect("tool_call");
+    assert_eq!(outcome.result["block"], true, "{outcome:?}");
+    let result = host
+        .dispatch_command("approvals", "")
+        .await
+        .expect("approvals command");
+    let text = result.error.unwrap_or_default();
+    assert!(text.contains("with feedback"), "{text}");
+    let editor_titles: Vec<String> = ui
+        .editor_requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(title, _)| title.clone())
+        .collect();
+    assert!(
+        editor_titles
+            .iter()
+            .any(|title| title.starts_with("Deny worker ")),
+        "{editor_titles:?}"
+    );
+    let sent = messages.sent();
+    let joined = sent
+        .iter()
+        .map(|(message, _)| message.as_str())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    assert!(joined.contains("FOREMAN APPROVAL DENIED"), "{joined}");
+    assert!(joined.contains("User feedback:"), "{joined}");
+    assert!(joined.contains("use the process router"), "{joined}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_worker_approval_is_offered_after_cancel() {
     // The worker queue obeys the same safe default as the plan one: the first
     // row is Cancel, and the approve/deny rows exist behind it.
@@ -5989,9 +6583,10 @@ async fn a_worker_approval_is_offered_after_cancel() {
         values.iter().any(|value| value.starts_with("deny:")),
         "{values:?}"
     );
-    // No `deny_feedback` row for a worker: there is no plan to revise.
+    // A worker denial with feedback is offered too: the same affordance the
+    // panel's `r` key gives, steering the foreman off the rejected approach.
     assert!(
-        !values
+        values
             .iter()
             .any(|value| value.starts_with("deny_feedback:")),
         "{values:?}"
@@ -6436,4 +7031,510 @@ async fn a_session_rebind_drops_the_previous_contract_and_approvals() {
 
     let _ = std::fs::remove_dir_all(&first_dir);
     let _ = std::fs::remove_dir_all(&second_dir);
+}
+
+/// The `message_end` usage ledger must not book turns for an ordinary Normal
+/// session, even when another subscriber forces the dispatch to walk the mode
+/// plugin (the loop's `has_native_handlers` check is skipped on the hosted
+/// seam and by any other `message_end` subscriber).
+#[tokio::test(flavor = "current_thread")]
+async fn message_end_usage_is_ignored_in_a_plain_normal_session() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, mode_plugin) = host_with(session, status);
+    host.dispatch_command("mode", "normal")
+        .await
+        .expect("normal");
+    let mut payload = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "done" }],
+            "stopReason": "stop",
+            "usage": {
+                "input": 1_000,
+                "output": 500,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 1_500,
+                "cost": { "total": 0.02 }
+            }
+        }
+    });
+    let outcome = host.emit("message_end", &mut payload).await.expect("emit");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let snapshot = pir::plugins::builtin::mode::foreman_snapshot_for_tests(&*mode_plugin)
+        .expect("mode snapshot");
+    assert_eq!(
+        snapshot.usage.total_tokens(),
+        0,
+        "plain normal must not book usage: {:?}",
+        snapshot.usage
+    );
+}
+
+/// A synthetic assistant stop injected at a budget/degenerate-loop exit has
+/// all-zero usage; it must not add a phantom turn to `Main:`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_zero_usage_synthetic_message_does_not_book_a_turn() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, mode_plugin) = host_with(session, status);
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("foreman");
+    let mut payload = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "stopped" }],
+            "stopReason": "error",
+            "usage": {
+                "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                "totalTokens": 0, "cost": { "total": 0.0 }
+            }
+        }
+    });
+    host.emit("message_end", &mut payload).await.expect("emit");
+    let snapshot = pir::plugins::builtin::mode::foreman_snapshot_for_tests(&*mode_plugin)
+        .expect("mode snapshot");
+    assert_eq!(
+        snapshot.usage.turns, 0,
+        "zero-usage stop must not book a turn: {:?}",
+        snapshot.usage
+    );
+}
+
+/// A failed write tool call inside a worker transcript must not land in the
+/// report's Changed list.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_worker_write_is_not_reported_as_changed() {
+    let dir = plan_dir("failed-write");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    let worker_result = json!({
+        "role": "toolResult",
+        "toolCallId": "call-worker",
+        "toolName": "subagent",
+        "isError": false,
+        "content": [{ "type": "text", "text": "worker finished" }],
+        "details": {
+            "mode": "single",
+            "results": [{
+                "agent": "worker",
+                "task": "write the file",
+                "exitCode": 0,
+                "messages": [
+                    { "role": "assistant", "content": [
+                        { "type": "toolCall", "id": "tc-ok", "name": "write",
+                          "arguments": { "path": "src/ok.rs", "content": "ok" } },
+                        { "type": "toolCall", "id": "tc-bad", "name": "edit",
+                          "arguments": { "path": "src/bad.rs", "content": "bad" } }
+                    ] },
+                    { "role": "toolResult", "toolCallId": "tc-ok", "toolName": "write",
+                      "isError": false, "content": [{ "type": "text", "text": "ok" }] },
+                    { "role": "toolResult", "toolCallId": "tc-bad", "toolName": "edit",
+                      "isError": true, "content": [{ "type": "text", "text": "no match" }] }
+                ],
+                "usage": { "input": 1_000, "output": 500, "cacheRead": 0, "cacheWrite": 0, "cost": 0.01, "turns": 1 },
+                "stderr": null,
+                "stopReason": "stop"
+            }]
+        }
+    });
+    let verdict = "PASS\nEvidence: ok.rs written.";
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![
+            worker_result,
+            reviewer_tool_result("call-review", verdict),
+        ]),
+    )
+    .await;
+    assert_ne!(result["continue"], true, "{result}");
+    let report = ui
+        .notices()
+        .into_iter()
+        .find(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+        .expect("report");
+    assert!(report.contains("src/ok.rs"), "{report}");
+    assert!(!report.contains("src/bad.rs"), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The delivery report dedupes per (generation, verdict): an UNVERIFIED report
+/// followed by a re-review PASS for the same generation still delivers the
+/// VERIFIED report, and a second settle of the same verdict does not duplicate.
+#[tokio::test(flavor = "current_thread")]
+async fn a_report_is_deduped_per_generation_and_verdict() {
+    let dir = plan_dir("report-dedupe");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    // Exhaust the gate: 3 nudges then UNVERIFIED.
+    for _ in 0..3 {
+        let result = emit_settle(&host, completed_turn(Vec::new())).await;
+        assert_eq!(result["continue"], true, "{result}");
+    }
+    let result = emit_settle(&host, completed_turn(Vec::new())).await;
+    assert_ne!(result["continue"], true, "{result}");
+    let unverified_count = |ui: &FakeUi| {
+        ui.notices()
+            .into_iter()
+            .filter(|notice| notice.contains("FOREMAN REPORT · UNVERIFIED"))
+            .count()
+    };
+    assert_eq!(unverified_count(&ui), 1, "{:?}", ui.notices());
+    // A repeated settle in the same UNVERIFIED state must not duplicate.
+    let _ = emit_settle(&host, completed_turn(Vec::new())).await;
+    assert_eq!(unverified_count(&ui), 1, "{:?}", ui.notices());
+
+    // A late reviewer PASS for the same generation still delivers the
+    // VERIFIED report (the verdict is part of the dedupe key).
+    emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![reviewer_tool_result(
+            "call-review",
+            "PASS\nEvidence: ok",
+        )]),
+    )
+    .await;
+    assert_ne!(result["continue"], true, "{result}");
+    let verified = ui
+        .notices()
+        .into_iter()
+        .filter(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+        .count();
+    assert_eq!(verified, 1, "{:?}", ui.notices());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A resumed session that already emitted a report for its generation must not
+/// emit it again on the next settle (the dedupe key is persisted in the
+/// journal snapshot).
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_settle_does_not_duplicate_the_last_report() {
+    let dir = plan_dir("report-resume");
+    let path = dir.join("session.jsonl");
+
+    let session1 = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status1 = Arc::new(FakeStatus::default());
+    let ui1 = Arc::new(FakeUi::default());
+    let (host1, _plugin1) = host_with_ui(session1, status1, Arc::clone(&ui1));
+    host1
+        .dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host1, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host1, "subagent", "call-review", reviewer_input()).await;
+    let result = emit_settle(
+        &host1,
+        completed_turn(vec![reviewer_tool_result(
+            "call-review",
+            "PASS\nEvidence: ok",
+        )]),
+    )
+    .await;
+    assert_ne!(result["continue"], true, "{result}");
+    assert_eq!(
+        ui1.notices()
+            .into_iter()
+            .filter(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+            .count(),
+        1,
+        "{:?}",
+        ui1.notices()
+    );
+
+    // Resume: same session path, fresh plugin/host.
+    let session2 = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status2 = Arc::new(FakeStatus::default());
+    let ui2 = Arc::new(FakeUi::default());
+    let (host2, _plugin2) = host_with_ui(session2, status2, Arc::clone(&ui2));
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    host2
+        .emit("session_start", &mut start)
+        .await
+        .expect("start");
+    let result = emit_settle(&host2, completed_turn(Vec::new())).await;
+    assert_ne!(result["continue"], true, "{result}");
+    assert_eq!(
+        ui2.notices()
+            .into_iter()
+            .filter(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+            .count(),
+        0,
+        "resume must not re-emit the same generation's report: {:?}",
+        ui2.notices()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A worker that writes then fails verification still keeps its changed file
+/// in the UNVERIFIED report, and the report carries the failure reason.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unverified_report_keeps_changed_files_and_the_reason() {
+    let dir = plan_dir("unverified-files");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, status, Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    let worker_result = json!({
+        "role": "toolResult",
+        "toolCallId": "call-worker",
+        "toolName": "subagent",
+        "isError": false,
+        "content": [{ "type": "text", "text": "worker finished" }],
+        "details": {
+            "mode": "single",
+            "results": [{
+                "agent": "worker",
+                "task": "write the file",
+                "exitCode": 0,
+                "messages": [
+                    { "role": "assistant", "content": [
+                        { "type": "text", "text": "done" },
+                        { "type": "toolCall", "id": "tc-1", "name": "write",
+                          "arguments": { "path": "src/a.rs", "content": "fn a() {}" } }
+                    ] }
+                ],
+                "usage": { "input": 1_000, "output": 500, "cacheRead": 0, "cacheWrite": 0, "cost": 0.01, "turns": 1 },
+                "stderr": null,
+                "stopReason": "stop"
+            }]
+        }
+    });
+    for _ in 0..4 {
+        let _ = emit_settle(&host, completed_turn(vec![worker_result.clone()])).await;
+    }
+    let report = ui
+        .notices()
+        .into_iter()
+        .find(|notice| notice.contains("FOREMAN REPORT · UNVERIFIED"))
+        .expect("report");
+    assert!(report.contains("Changed: 1 file — src/a.rs"), "{report}");
+    assert!(report.contains("Reason: "), "{report}");
+    assert!(report.contains("Next: "), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A parallel subagent call's worker rows keep the order the foreman asked
+/// for, and the newest reviewer verdict wins across calls.
+#[test]
+fn report_evidence_keeps_parallel_call_order_and_newest_reviewer() {
+    let payload = json!({
+        "type": "agent_before_settle",
+        "context": {
+            "contextEntries": [],
+            "llmMessages": [
+                {
+                    "role": "toolResult",
+                    "toolCallId": "call-old",
+                    "toolName": "subagent",
+                    "isError": false,
+                    "details": { "results": [
+                        { "agent": "worker", "task": "first", "exitCode": 0, "messages": [], "usage": {}, "stopReason": "stop" },
+                        { "agent": "worker", "task": "second", "exitCode": 0, "messages": [], "usage": {}, "stopReason": "stop" }
+                    ] }
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "call-review-old",
+                    "toolName": "subagent",
+                    "isError": false,
+                    "details": { "results": [
+                        { "agent": "reviewer", "task": "review old", "exitCode": 0,
+                          "messages": [{ "role": "assistant", "content": [{ "type": "text", "text": "PASS\nEvidence: old pass" }] }],
+                          "usage": {}, "stopReason": "stop" }
+                    ] }
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "call-new",
+                    "toolName": "subagent",
+                    "isError": false,
+                    "details": { "results": [
+                        { "agent": "worker", "task": "third", "exitCode": 0, "messages": [], "usage": {}, "stopReason": "stop" },
+                        { "agent": "worker", "task": "fourth", "exitCode": 0, "messages": [], "usage": {}, "stopReason": "stop" }
+                    ] }
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "call-review-new",
+                    "toolName": "subagent",
+                    "isError": false,
+                    "details": { "results": [
+                        { "agent": "reviewer", "task": "review new", "exitCode": 0,
+                          "messages": [{ "role": "assistant", "content": [{ "type": "text", "text": "FAIL\nEvidence: new fail" }] }],
+                          "usage": {}, "stopReason": "stop" }
+                    ] }
+                }
+            ]
+        }
+    });
+    let (workers, reviewer, _checks) =
+        pir::plugins::builtin::mode::report_evidence_for_tests(&payload, &[], None);
+    assert_eq!(
+        workers,
+        vec![
+            "worker:first",
+            "worker:second",
+            "reviewer:review old",
+            "worker:third",
+            "worker:fourth",
+            "reviewer:review new"
+        ],
+        "call order must be oldest-first with within-call order preserved"
+    );
+    let (pass, evidence) = reviewer.expect("newest reviewer");
+    assert!(!pass, "the newest reviewer FAIL must win");
+    assert_eq!(evidence, "new fail");
+}
+
+fn check_call(id: &str, command: &str) -> Value {
+    json!({
+        "role": "assistant",
+        "content": [{
+            "type": "toolCall",
+            "id": id,
+            "name": "bash",
+            "arguments": { "command": command }
+        }]
+    })
+}
+
+fn check_result(id: &str, text: &str, structured_exit: i64, is_error: bool) -> Value {
+    json!({
+        "role": "toolResult",
+        "toolCallId": id,
+        "toolName": "bash",
+        "isError": is_error,
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": { "exit_code": structured_exit }
+    })
+}
+
+/// A check that passed before a later workspace mutation is not reported as
+/// passed; a check after the mutation is.
+#[test]
+fn report_checks_ignore_a_pass_before_a_later_edit() {
+    let payload = json!({
+        "context": { "llmMessages": [
+            check_call("c-early", "cargo test"),
+            check_result("c-early", "ok", 0, false),
+            { "role": "assistant", "content": [
+                { "type": "toolCall", "id": "w1", "name": "edit", "arguments": { "path": "src/a.rs" } }
+            ] }
+        ] }
+    });
+    let commands = vec!["cargo test".to_owned()];
+    let (_, _, checks) =
+        pir::plugins::builtin::mode::report_evidence_for_tests(&payload, &commands, None);
+    assert_eq!(
+        checks,
+        vec![("cargo test".to_owned(), "not_run".to_owned())],
+        "a pass before a later edit proves nothing about the delivered code"
+    );
+}
+
+/// The structured `exit_code` is authoritative over the text status line: a
+/// failed run whose output mentions `command exited with code 0` is failed.
+#[test]
+fn report_checks_read_the_structured_exit_code_before_the_text() {
+    let payload = json!({
+        "context": { "llmMessages": [
+            check_call("c-1", "cargo test"),
+            check_result("c-1", "log line says command exited with code 0", 7, false),
+            check_call("c-2", "cargo clippy"),
+            check_result("c-2", "ok", 0, false)
+        ] }
+    });
+    let commands = vec!["cargo test".to_owned(), "cargo clippy".to_owned()];
+    let (_, _, checks) =
+        pir::plugins::builtin::mode::report_evidence_for_tests(&payload, &commands, None);
+    assert_eq!(
+        checks,
+        vec![
+            ("cargo test".to_owned(), "failed".to_owned()),
+            ("cargo clippy".to_owned(), "passed".to_owned())
+        ]
+    );
+}
+
+/// A check whose call id predates the contract approval (its hash is in the
+/// baseline) is investigation evidence, not execution evidence.
+#[test]
+fn report_checks_respect_the_contract_baseline() {
+    let payload = json!({
+        "context": { "llmMessages": [
+            check_call("c-1", "cargo test"),
+            check_result("c-1", "ok", 0, false)
+        ] }
+    });
+    let commands = vec!["cargo test".to_owned()];
+    let baseline = vec![pir_builtin_mode::journal::call_id_hash("c-1")];
+    let (_, _, checks) = pir::plugins::builtin::mode::report_evidence_for_tests(
+        &payload,
+        &commands,
+        Some(&baseline),
+    );
+    assert_eq!(
+        checks,
+        vec![("cargo test".to_owned(), "not_run".to_owned())]
+    );
+}
+
+/// `report_line_from_text` rebuilds the panel's `Last delivery:` row from the
+/// journaled report text: the file names are parsed back (not empty
+/// placeholders), the `… +N more` tail is not mistaken for a name, and the
+/// reason survives.
+#[test]
+fn a_restored_report_line_keeps_file_names_reason_and_skips_the_tail_count() {
+    let text = "FOREMAN REPORT · VERIFIED\n\
+                Changed: 2 files — src/a.rs, src/b.rs\n\
+                Verification: reviewer PASS — \"ok\" (visual: not_checked)\n\
+                Next: review the diff\n";
+    let line = pir::plugins::builtin::mode::report_line_from_text_for_tests(text)
+        .expect("verified report");
+    assert_eq!(line.verdict, "verified");
+    assert_eq!(line.changed_files, vec!["src/a.rs", "src/b.rs"]);
+    assert_eq!(
+        line.summary(),
+        "Last delivery: VERIFIED · 2 files · /foreman report"
+    );
+
+    let capped = "FOREMAN REPORT · UNVERIFIED\n\
+                  Reason: reviewer FAIL — missing test\n\
+                  Changed: 9 files — f0.rs, f1.rs, f2.rs, f3.rs, f4.rs, f5.rs, … +3 more\n";
+    let line = pir::plugins::builtin::mode::report_line_from_text_for_tests(capped)
+        .expect("unverified report");
+    assert_eq!(line.verdict, "unverified");
+    assert_eq!(line.changed_files.len(), 9);
+    assert_eq!(line.changed_files[0], "f0.rs");
+    assert!(
+        !line.changed_files.iter().any(|name| name.contains('…')),
+        "the tail marker is not a file name: {:?}",
+        line.changed_files
+    );
+    assert_eq!(line.reason.as_deref(), Some("reviewer FAIL — missing test"));
 }

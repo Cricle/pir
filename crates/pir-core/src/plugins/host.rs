@@ -594,6 +594,16 @@ impl Iterator for DispatchIndices<'_> {
 /// [`PluginHost::set_session_event_flush`]).
 pub type SessionEventFlush = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
+/// Shared nesting state for native `ui_prompt_start` / `ui_prompt_end`:
+/// depth, the outermost prompt's `(kind, title)`, and whether that prompt's
+/// start actually reached the native face.
+#[derive(Default)]
+struct UiPromptScopeState {
+    depth: usize,
+    active: Option<(String, String)>,
+    start_emitted: bool,
+}
+
 /// Unified plugin host: ordered plugin list + shared registry + event
 /// dispatch.
 pub struct PluginHost {
@@ -626,7 +636,7 @@ pub struct PluginHost {
     /// `ui_prompt_start` / `ui_prompt_end` pair, for the outermost prompt's
     /// kind/title. The JS face keeps its own prelude counter (its events are
     /// delivered to JS handlers only).
-    ui_prompt: Mutex<(usize, Option<(String, String)>)>,
+    ui_prompt: Mutex<UiPromptScopeState>,
     /// Native `ctx.ui.onTerminalInput` subscriptions (raw terminal input).
     terminal_input: Arc<TerminalInputRegistry>,
     /// Whether a non-JS plugin declared `terminal_input` interest at build
@@ -745,6 +755,11 @@ pub struct PluginHost {
     /// One-shot guard for [`PluginHost::run_init_hooks`]: `on_init` runs once
     /// per host, before the first dispatched event.
     init_hooks_run: AtomicBool,
+    /// Serializes [`PluginHost::run_init_hooks`] (M9). The atomic is the
+    /// fast-path answer, but two concurrent FIRST callers both read it false
+    /// and each ran every `on_init`; the mutex makes the second caller wait
+    /// and then observe the completed pass.
+    init_hooks_lock: tokio::sync::Mutex<()>,
     /// Optional barrier into the session's ordered `SessionEvent` queue.
     ///
     /// `compaction_start`/`compaction_end` reach the plugin faces through
@@ -1408,7 +1423,7 @@ impl PluginHost {
             js_event_dispatch: AtomicBool::new(true),
             native_dialogs: Arc::new(NativeDialogCell::default()),
             native_notifications: Mutex::new(VecDeque::new()),
-            ui_prompt: Mutex::new((0, None)),
+            ui_prompt: Mutex::new(UiPromptScopeState::default()),
             terminal_input: Arc::new(TerminalInputRegistry::default()),
             native_terminal_input,
             native_call_timeout_ms: AtomicU64::new(
@@ -1431,6 +1446,7 @@ impl PluginHost {
             context_epoch: Arc::new(AtomicU64::new(0)),
             registration_failures: RwLock::new(registration_failures),
             init_hooks_run: AtomicBool::new(false),
+            init_hooks_lock: tokio::sync::Mutex::new(()),
             session_event_flush: Mutex::new(None),
         };
         // Builtin instantiation + the one registration pass over every plugin.
@@ -1968,6 +1984,16 @@ impl PluginHost {
         if self.init_hooks_run.load(Ordering::SeqCst) {
             return Vec::new();
         }
+        // M9: the atomic alone was a check-then-act race. Two callers arriving
+        // on the first dispatch (the run's `emit` and a host that awaits the
+        // pass itself) both saw `false` and each executed every plugin's
+        // `on_init`, so a plugin with side effects (a listener registration, a
+        // file write) did it twice. Serialize; the loser re-reads the flag
+        // below and returns empty.
+        let _pass = self.init_hooks_lock.lock().await;
+        if self.init_hooks_run.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let mut failures: Vec<(String, String)> = Vec::new();
         for plugin in &self.plugins {
             match self.run_lifecycle_hook(plugin.on_init()).await {
@@ -2013,6 +2039,21 @@ impl PluginHost {
     /// reported: it has no JS registrations and no JS event face.
     pub fn js_handle(&self) -> Option<&ExtensionHandle> {
         self.js.as_ref().filter(|handle| handle.has_js_runtime())
+    }
+
+    /// Whether this session's extension handle reports a presentation sink
+    /// (`ExtensionConfig::has_ui`).
+    ///
+    /// Unlike [`Self::js_handle`], this also answers for a plan-only handle
+    /// (builtin-only plan): such a handle has no QuickJS face, but it still
+    /// carries the host's UI posture. The presentation queue belongs to the
+    /// UI host in both cases, so consumers deciding whether to mirror
+    /// `ctx.ui.*` notifications for a headless fan-out must read this, not
+    /// "is there a JS runtime".
+    pub fn has_ui(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|handle| handle.config().has_ui)
     }
 
     /// Mark this host as a borrower of another session's JS runtime: its
@@ -3277,30 +3318,60 @@ impl PluginHost {
             .ui_prompt
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.0 = state.0.saturating_add(1);
-        if state.0 == 1 {
-            state.1 = Some((kind.to_owned(), title.to_owned()));
+        state.depth = state.depth.saturating_add(1);
+        if state.depth == 1 {
+            state.active = Some((kind.to_owned(), title.to_owned()));
+            // M27: the start flag belongs to the SCOPE, not to the dialog
+            // handle that emitted it: the outer dialog can be cancelled before
+            // the nested one closes the depth, and the end must still fire.
+            state.start_emitted = false;
             true
         } else {
             false
         }
     }
 
-    /// Leave one native UI prompt; `Some((kind, title))` when this was the
-    /// outermost prompt, whose identity the single `ui_prompt_end` carries
-    /// (upstream's `finish()` reads `activeUIPrompt`, not the closing inner
-    /// dialog's fields). An unbalanced call is a no-op (`None`).
+    /// Record that the outermost prompt's `ui_prompt_start` reached the
+    /// native face. Until this is called the scope has no start for an end to
+    /// balance (a drop during the start emit must not fabricate one).
+    pub fn note_ui_prompt_start_emitted(&self) {
+        let mut state = self
+            .ui_prompt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.depth > 0 {
+            state.start_emitted = true;
+        }
+    }
+
+    /// Leave one native UI prompt; `Some((kind, title))` when this closes the
+    /// OUTERMOST prompt whose start was emitted, whose identity the single
+    /// `ui_prompt_end` carries (upstream's `finish()` reads
+    /// `activeUIPrompt`, not the closing inner dialog's fields). An unbalanced
+    /// call — or a scope whose start never reached the native face — is a
+    /// no-op (`None`).
+    ///
+    /// M27: the decision is made from the SHARED scope state. A nested dialog
+    /// that finishes last returns the active (outer) identity even though IT
+    /// never emitted the start; gating that on the dialog's own flag dropped
+    /// the end event whenever the outer dialog was cancelled first.
     pub fn end_ui_prompt(&self) -> Option<(String, String)> {
         let mut state = self
             .ui_prompt
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.0 == 0 {
+        if state.depth == 0 {
             return None;
         }
-        state.0 -= 1;
-        if state.0 == 0 {
-            state.1.take()
+        state.depth -= 1;
+        if state.depth == 0 {
+            let active = state.active.take();
+            let start_emitted = std::mem::replace(&mut state.start_emitted, false);
+            if start_emitted {
+                active
+            } else {
+                None
+            }
         } else {
             None
         }

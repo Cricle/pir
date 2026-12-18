@@ -17,6 +17,7 @@ pub mod journal;
 pub mod mode;
 pub mod panel;
 pub mod plan_file;
+pub mod report;
 pub mod settings;
 pub mod size;
 
@@ -36,9 +37,10 @@ pub use journal::{
 pub use mode::{ModeId, Phase, NORMAL_LABEL};
 pub use panel::{
     panel_lines, plan_outcome, status_band, ForemanSnapshot, LaneLine, PlanOutcome, PlanTaskLine,
-    PlanView,
+    PlanView, ReportLine, UsageLine, WorkerLine,
 };
 pub use plan_file::{plan_path, PlanFile, PlanTask, PlanTaskStatus, PLAN_SUFFIX, PLAN_VERSION};
+pub use report::{CheckLine, DeliveryReport, ReviewerLine, Verdict, WorktreeLine};
 pub use settings::{ApprovalMode, ModeSettings, RouterMode};
 pub use size::{size_task, PromptShape, TaskInputs, TaskSize};
 

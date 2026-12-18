@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Regenerate the deterministic zlib blobs embedded for the extension JS shims.
 
-The raw `crates/pir-core/src/extensions/api/js/*.js.txt` files remain the
+The raw `crates/pir-js-runtime/assets/js/*.js.txt` files remain the
 checked-in source of truth (tests and the SDK-surface auditors read them). The
-Rust extension host embeds `crates/pir-core/assets/shims/<name>.js.txt.deflate`
+Rust extension host embeds `crates/pir-js-runtime/assets/shims/<name>.js.txt.deflate`
 via `include_bytes!` and inflates each blob once per process on first use
-(`crates/pir-core/src/extensions/api/embedded.rs`).
+(`crates/pir-js-runtime/src/api/embedded.rs`).
 
 Why the blobs live outside `src/`: the source-hygiene gate
 (`tests/suites/source_hygiene.rs`) reads *every* file under `src/` as UTF-8

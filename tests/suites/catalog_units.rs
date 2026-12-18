@@ -194,7 +194,17 @@ fn catalog_structure_hash_and_fingerprint_are_stable_hex() {
         format!("{fingerprint:016x}"),
         "version is the fingerprint in lowercase hex"
     );
-    assert_eq!(builtin_catalog_version(), builtin_catalog_version());
+    // M44: this used to compare the getter with ITSELF (a tautology that
+    // could never fail). The meaningful contract is the shape: 16 lowercase
+    // hex digits, exactly the fingerprint image above.
+    let version = builtin_catalog_version();
+    assert_eq!(version.len(), 16, "version is 16 hex digits: {version}");
+    assert!(
+        version
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
+        "version is lowercase hex: {version}"
+    );
 }
 
 #[test]

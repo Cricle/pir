@@ -423,9 +423,19 @@ impl PartialEq for FooterState {
     }
 }
 
-/// Sanitize a status line (upstream `sanitizeStatusText`).
+/// Sanitize a status line (upstream `sanitizeStatusText` plus the escape
+/// policy every TUI text sink needs).
+///
+/// Upstream only collapses `[\r\n\t]` (the three literals), which assumes
+/// the string is already text: a status fed from a session file, an
+/// extension or a user-set name can carry OSC (window title / clipboard),
+/// CSI (erase) or C0 controls that a terminal would EXECUTE. Strip them
+/// with `sanitize_plain_text` first (no escape or control byte survives -
+/// the footer renderer applies its own palette after this pass), then
+/// collapse whitespace so the row stays single-line.
 fn sanitize_status_text(text: &str) -> String {
-    let collapsed: String = text
+    let clean = pir_core::text::sanitize_plain_text(text);
+    let collapsed: String = clean
         .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -460,10 +470,13 @@ pub fn render_footer_into(width: usize, state: &FooterState, out: &mut Rows<'_>)
         pwd = format!("{pwd} ({branch})");
     }
     if let Some(name) = &state.session_name {
-        pwd = format!("{pwd} • {name}");
+        // M15: the session name can come from replayed session files / a
+        // user `/name`, i.e. untrusted text. Collapsing controls to spaces is
+        // not enough: a raw OSC/CSI payload would still reach the terminal.
+        pwd = format!("{pwd} • {}", sanitize_status_text(name));
     }
     if let Some(tab) = &state.session_tab {
-        pwd = format!("{pwd} • {tab}");
+        pwd = format!("{pwd} • {}", sanitize_status_text(tab));
     }
 
     let mut stats_parts: Vec<String> = Vec::new();
@@ -1225,8 +1238,18 @@ impl DirtyBlockLog {
 
     /// Swap the pending blocks out; counters stay for the next interval.
     pub fn take(&mut self) -> DirtyBlockBatch {
+        // L15: drain the map, not just its keys. Leaving the entries behind
+        // meant every block seen once stayed "pending" forever: the next
+        // take() re-reported it, and `is_empty()` never went true (the repaint
+        // scheduler kept a dirty batch alive after painting it).
+        // L15: drain the map, not just its keys. Leaving the entries behind
+        // meant every block seen once stayed "pending" forever: the next
+        // take() re-reported it, and `is_empty()` never went true (the repaint
+        // scheduler kept a dirty batch alive after painting it).
+        let blocks = self.pending.keys().copied().collect();
+        self.pending.clear();
         DirtyBlockBatch {
-            blocks: self.pending.keys().copied().collect(),
+            blocks,
             overflow: std::mem::take(&mut self.overflow),
         }
     }
@@ -1267,6 +1290,10 @@ pub enum ChatEntry {
         args: Arc<serde_json::Value>,
         output: Arc<str>,
         is_error: bool,
+        /// A plugin gate refused the call (the tool never ran): rendered as
+        /// "waiting for a decision" on the blocked background, never as a
+        /// plain failure.
+        blocked: bool,
         /// Monotonic `durationMs` from `tool_execution_end` (drives the bash
         /// `Took Xs` tail, renderers/bash.ts:104-106).
         duration_ms: Option<u64>,
@@ -1347,6 +1374,9 @@ pub struct RawToolRender {
     pub args: Arc<serde_json::Value>,
     pub output: Arc<str>,
     pub is_error: bool,
+    /// A plugin gate refused the call: the default shell paints the blocked
+    /// background instead of `toolErrorBg`.
+    pub blocked: bool,
     pub details: Option<Arc<serde_json::Value>>,
     pub expanded: bool,
     pub width: usize,
@@ -1610,6 +1640,7 @@ struct ToolTag {
     output: TextTag,
     details: usize,
     is_error: bool,
+    blocked: bool,
     duration_ms: Option<u64>,
     pending: bool,
     started_at: Option<Instant>,
@@ -1665,6 +1696,7 @@ impl EntryTag {
                 args,
                 output,
                 is_error,
+                blocked,
                 duration_ms,
                 pending,
                 details,
@@ -1681,6 +1713,7 @@ impl EntryTag {
                     .as_ref()
                     .map_or(0, |details| Arc::as_ptr(details) as usize),
                 is_error: *is_error,
+                blocked: *blocked,
                 duration_ms: *duration_ms,
                 pending: *pending,
                 started_at: *started_at,
@@ -2226,6 +2259,7 @@ impl ChatContainer {
                 args,
                 output,
                 is_error,
+                blocked,
                 duration_ms,
                 pending,
                 details,
@@ -2266,7 +2300,12 @@ impl ChatContainer {
                 tool.set_meta(details.clone(), *started_at, preview.clone());
                 tool.set_images(Arc::clone(images));
                 if !*pending {
-                    tool.update_result(Arc::clone(output), *is_error, *duration_ms);
+                    tool.update_result_with_phase(
+                        Arc::clone(output),
+                        *is_error,
+                        *blocked,
+                        *duration_ms,
+                    );
                 } else {
                     tool.set_output(Arc::clone(output));
                 }
@@ -2391,6 +2430,7 @@ impl ChatContainer {
                 args,
                 output,
                 is_error,
+                blocked,
                 duration_ms,
                 pending,
                 details,
@@ -2407,7 +2447,12 @@ impl ChatContainer {
                 component.set_meta(details.clone(), *started_at, preview.clone());
                 component.set_images(Arc::clone(images));
                 if !pending {
-                    component.update_result(Arc::clone(output), *is_error, *duration_ms);
+                    component.update_result_with_phase(
+                        Arc::clone(output),
+                        *is_error,
+                        *blocked,
+                        *duration_ms,
+                    );
                 } else {
                     // A pending block can already carry streamed partial
                     // output (`tool_execution_update`); `update_result` would
@@ -2451,6 +2496,8 @@ impl ChatContainer {
                 children.push(Box::new(Spacer::new(1)));
                 let color = if tool.pending {
                     ThemeColor::ToolPendingBg
+                } else if tool.blocked {
+                    ThemeColor::ToolBlockedBg
                 } else if tool.is_error {
                     ThemeColor::ToolErrorBg
                 } else {
@@ -2778,13 +2825,23 @@ pub fn apply_queue_snapshot(
 }
 
 /// Terminal title (upstream `updateTerminalTitle`).
+///
+/// M15: both the session name and the cwd basename are untrusted (a session
+/// file can carry any name; a directory can be named with escape bytes).
+/// Writing them into an OSC title without stripping turns the title update
+/// into an escape-injection primitive — an `ESC ] 0 ; … BEL` inside the name
+/// would terminate the title early and execute the remainder.
 pub fn terminal_title(session_name: Option<&str>, cwd: &str) -> String {
     let cwd_basename = std::path::Path::new(cwd)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_string());
+    let cwd_basename = pir_core::text::sanitize_plain_text(&cwd_basename);
     match session_name {
-        Some(name) => format!("{APP_TITLE} - {name} - {cwd_basename}"),
+        Some(name) => format!(
+            "{APP_TITLE} - {} - {cwd_basename}",
+            pir_core::text::sanitize_plain_text(name)
+        ),
         None => format!("{APP_TITLE} - {cwd_basename}"),
     }
 }

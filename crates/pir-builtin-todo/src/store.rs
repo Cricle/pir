@@ -74,6 +74,12 @@ struct SessionSlot {
     /// Fingerprint of the entries this slot was replayed from; `None` = never
     /// replayed (or invalidated by `session_start` / `/reload`).
     fingerprint: Option<u64>,
+    /// M4: the next entries push was declared authoritative by
+    /// [`TodoStore::invalidate_replay_cache`] (a `/reload` or a session
+    /// switch). An authoritative push must replace the state even when the
+    /// entries contain no todo snapshot at all; a push that follows a live
+    /// tool mutation but was NOT declared authoritative must not.
+    replay_authoritative: bool,
     /// LRU stamp.
     touched: u64,
 }
@@ -166,6 +172,7 @@ impl TodoStore {
             .or_insert_with(|| SessionSlot {
                 state: TodoState::empty(),
                 fingerprint: None,
+                replay_authoritative: false,
                 touched: stamp,
             });
         entry.state = state;
@@ -183,6 +190,7 @@ impl TodoStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = sessions.get_mut(&active) {
             slot.fingerprint = None;
+            slot.replay_authoritative = true;
         }
     }
 
@@ -237,6 +245,7 @@ impl TodoStore {
             .or_insert_with(|| SessionSlot {
                 state: TodoState::empty(),
                 fingerprint: None,
+                replay_authoritative: false,
                 touched: stamp,
             });
         slot.touched = stamp;
@@ -250,7 +259,37 @@ impl TodoStore {
         self.stats
             .deserializations
             .fetch_add(deserializations, Ordering::Relaxed);
-        slot.state = state.unwrap_or_default();
+        // M4: a push with no todo snapshot at all is NOT an instruction to
+        // reset the slot to empty — that is the model-only/host-mirror shape
+        // (an empty or unrelated transcript), and treating it as a reset
+        // wiped live state a tool call had just created without any entry
+        // describing it. Keep the live state. Two cases still reset:
+        // * the slot already has a replay fingerprint: the transcript IS the
+        //   authority here, so a push that no longer contains a snapshot is a
+        //   real truncation (compaction dropped the last todo result) and
+        //   must clear it;
+        // * there was no prior state to lose anyway.
+        let Some(state) = state else {
+            let authoritative = std::mem::replace(&mut slot.replay_authoritative, false);
+            // M4: an empty push with NO prior replay fingerprint and NO
+            // authoritative marker but WITH live state means a tool call just
+            // created tasks and the host is mirroring an entries list that
+            // does not carry the todo tool result (yet). Keep the live state;
+            // a later push with the snapshot replaces it.
+            let has_live_state = slot.fingerprint.is_none() && slot.state != TodoState::empty();
+            if !authoritative && has_live_state {
+                return false;
+            }
+            // Otherwise this push IS authoritative for the transcript (first
+            // push, an invalidated cache, or a truncation that dropped the
+            // last snapshot): install the empty state.
+            slot.state = TodoState::empty();
+            slot.fingerprint = Some(index.fingerprint);
+            self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        slot.replay_authoritative = false;
+        slot.state = state;
         // More than one attempt means the last shape-valid snapshot failed to
         // deserialize and an earlier one won; that fallback is outside the
         // last-only fingerprint, so never cache it.
@@ -277,6 +316,7 @@ impl TodoStore {
         let slot = sessions.entry(session).or_insert_with(|| SessionSlot {
             state: TodoState::empty(),
             fingerprint: None,
+            replay_authoritative: false,
             touched: stamp,
         });
         slot.touched = stamp;
@@ -302,6 +342,7 @@ impl TodoStore {
         let slot = sessions.entry(session).or_insert_with(|| SessionSlot {
             state: TodoState::empty(),
             fingerprint: None,
+            replay_authoritative: false,
             touched: stamp,
         });
         slot.touched = stamp;

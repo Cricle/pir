@@ -782,7 +782,7 @@
         "autoRecallMinScore": {
           "type": "number",
           "minimum": 0,
-          "description": "Minimum top BM25 score for automatic recall when no frame exists. Default 1.0.",
+          "description": "Minimum top BM25 score for automatic recall when no frame exists. Default 0.3.",
           "default": 0.3
         },
         "autoRecallMinPromptChars": {
@@ -875,7 +875,7 @@
         "idle"
       ],
       "description": "Cache-warming profile. \"idle\" also warms between agent runs. Global only because each refresh costs money.",
-      "default": "streaming"
+      "default": "idle"
     },
     "websocketConnectTimeoutMs": {
       "anyOf": [

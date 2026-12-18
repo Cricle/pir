@@ -239,6 +239,60 @@ impl AbiInfo {
         }
     }
 
+    /// L57: validate the element layout before code generation consumes it.
+    ///
+    /// `element_layout()` copies `u32` fields into signed offsets that are
+    /// added to a real object pointer; a raw value above `i32::MAX` silently
+    /// becomes negative and the generated accessor reads before the object.
+    /// `validate_main` only checks the struct size and fingerprint, and the
+    /// fingerprint is computed over field OFFSETS, not their values, so a
+    /// linked runtime with a corrupt descriptor (or a forged one) would pass.
+    /// Every offset must fit a plausible object/array/buffer body and be
+    /// 4-byte aligned (all these fields are `u32` or pointers); the class ids
+    /// must be nonzero and distinct so the guard chain cannot alias two
+    /// layouts. Fail closed before any artifact exists.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn validate_element_layout(&self) -> Result<(), AbiError> {
+        let raw = self.raw.element_layout;
+        // QuickJS object bodies are far below this; it only needs to reject
+        // values that would wrap the signed offset arithmetic in lowering.
+        // Byte-sized fields (`array_buffer_detached/immutable`) live at
+        // arbitrary offsets, so this is a bounds check, not an alignment one.
+        const MAX_FIELD_OFFSET: u32 = 4096;
+        let valid_offset = |offset: u32| offset < MAX_FIELD_OFFSET;
+        let invalid = ![
+            raw.object_class_id_offset,
+            raw.object_flags_offset,
+            raw.object_union_offset,
+            raw.array_count_offset,
+            raw.array_data_offset,
+            raw.typed_array_ptr_offset,
+            raw.typed_array_buffer_offset,
+            raw.typed_array_track_rab_offset,
+            raw.array_buffer_data_offset,
+            raw.array_buffer_detached_offset,
+            raw.array_buffer_immutable_offset,
+        ]
+        .into_iter()
+        .all(valid_offset);
+        let class_ids = [
+            raw.array_class_id,
+            raw.int32_array_class_id,
+            raw.float64_array_class_id,
+        ];
+        if invalid
+            || class_ids.contains(&0)
+            || class_ids[0] == class_ids[1]
+            || class_ids[0] == class_ids[2]
+            || class_ids[1] == class_ids[2]
+        {
+            return Err(AbiError::Incompatible(AbiMismatch::StructureLayout(
+                AbiStructure::ElementLayout,
+            )));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "compiler")]
     pub(crate) fn property_layout(&self) -> PropertyLayout {
         let raw = self.raw.property_layout;
@@ -277,6 +331,8 @@ impl AbiInfo {
 
     pub(crate) fn validate(&self) -> Result<(), AbiError> {
         self.validate_main()?;
+        #[cfg(feature = "compiler")]
+        self.validate_element_layout()?;
         validate_inline_api(self.inline_api())?;
         validate_array_api(&self.array_api)?;
         validate_iterator_api(&self.iterator_api)?;
@@ -1398,5 +1454,44 @@ mod property_layout_tests {
                 )))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod element_layout_tests {
+    use super::*;
+
+    /// L57: a linked descriptor with a plausible fingerprint can still carry
+    /// field values that wrap the signed offset arithmetic in lowering. The
+    /// layout validation must reject those before any code is generated.
+    #[test]
+    fn element_layout_rejects_out_of_range_and_colliding_fields() {
+        let valid = AbiInfo::linked().unwrap();
+        assert!(valid.validate_element_layout().is_ok());
+
+        let mut invalid = valid;
+        invalid.raw.element_layout.object_class_id_offset = u32::MAX;
+        assert_eq!(
+            invalid.validate(),
+            Err(AbiError::Incompatible(AbiMismatch::StructureLayout(
+                AbiStructure::ElementLayout
+            )))
+        );
+
+        let mut invalid = valid;
+        invalid.raw.element_layout.array_data_offset = 4096;
+        assert!(invalid.validate_element_layout().is_err());
+
+        let mut invalid = valid;
+        invalid.raw.element_layout.typed_array_buffer_offset = u32::MAX;
+        assert!(invalid.validate_element_layout().is_err());
+
+        let mut invalid = valid;
+        invalid.raw.element_layout.array_class_id = 0;
+        assert!(invalid.validate_element_layout().is_err());
+
+        let mut invalid = valid;
+        invalid.raw.element_layout.int32_array_class_id = invalid.raw.element_layout.array_class_id;
+        assert!(invalid.validate_element_layout().is_err());
     }
 }

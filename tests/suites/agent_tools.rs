@@ -45,9 +45,16 @@ impl AgentTool for ProbeTool {
     }
 }
 
-/// Mutation tool whose declared path is "tmp.txt" and that detects overlap
+/// Mutation tool whose declared path is `path` and that detects overlap
 /// through a shared busy flag (two concurrent same-path runs would overlap).
+///
+/// H14: the registry is keyed by tool NAME, so two probe instances must carry
+/// distinct names — registering `a.txt` and `b.txt` under one name let the
+/// second upsert REPLACE the first, and the "different files run concurrently"
+/// test then ran the same tool twice (its zero-overlap assertion was a false
+/// positive).
 struct MutationProbeTool {
+    name: &'static str,
     path: &'static str,
     busy: Arc<AtomicBool>,
     overlaps: Arc<AtomicUsize>,
@@ -55,7 +62,7 @@ struct MutationProbeTool {
 
 impl AgentTool for MutationProbeTool {
     fn name(&self) -> &'static str {
-        "mutation_probe"
+        self.name
     }
     fn description(&self) -> &'static str {
         "mutation probe"
@@ -248,6 +255,7 @@ async fn same_file_mutations_are_serialized() {
     let busy = Arc::new(AtomicBool::new(false));
     let overlaps = Arc::new(AtomicUsize::new(0));
     let tool = Arc::new(MutationProbeTool {
+        name: "mutation_probe",
         path: "tmp.txt",
         busy: busy.clone(),
         overlaps: overlaps.clone(),
@@ -276,11 +284,13 @@ async fn different_file_mutations_run_concurrently() {
     let busy = Arc::new(AtomicBool::new(false));
     let overlaps = Arc::new(AtomicUsize::new(0));
     let tool_a = Arc::new(MutationProbeTool {
+        name: "mutation_a",
         path: "a.txt",
         busy: busy.clone(),
         overlaps: overlaps.clone(),
     });
     let tool_b = Arc::new(MutationProbeTool {
+        name: "mutation_b",
         path: "b.txt",
         busy: busy.clone(),
         overlaps: overlaps.clone(),
@@ -288,21 +298,44 @@ async fn different_file_mutations_run_concurrently() {
     let mut registry = ToolRegistry::new();
     registry.register(tool_a);
     registry.register(tool_b);
+    let names = |name: &str| registry.get(name).map(|tool| tool.name().to_owned());
+    assert_eq!(
+        names("mutation_a").as_deref(),
+        Some("mutation_a"),
+        "the first tool must survive the second registration (H14: distinct names)"
+    );
+    assert_eq!(
+        names("mutation_b").as_deref(),
+        Some("mutation_b"),
+        "the second tool keeps its own registry row"
+    );
     let scheduler = ToolScheduler::new(ToolSchedulerConfig::default());
     let outcome = scheduler
         .execute_batch(
-            probe_calls(&["mutation_probe", "mutation_probe"]),
+            probe_calls(&["mutation_a", "mutation_b"]),
             &registry,
             &default_context(),
             None,
         )
         .await;
-    assert_eq!(
-        overlaps.load(Ordering::SeqCst),
-        0,
-        "same busy flag with different files should not overlap"
+    // The shared busy flag observes CONCURRENCY: two different-file mutations
+    // are allowed to run at the same time, so the flag must be observed held
+    // twice. (Pre-H14 the name collision made both calls the same tool with
+    // the same path, which the scheduler serialized — the old `== 0`
+    // assertion was the serialization signature, not concurrency, i.e. the
+    // opposite of the test's own name.)
+    assert!(
+        overlaps.load(Ordering::SeqCst) >= 1,
+        "two distinct-file mutations must run concurrently (shared busy flag observed held)"
     );
     assert_eq!(outcome.results.len(), 2);
+    assert!(
+        outcome
+            .results
+            .iter()
+            .all(|result| !result.result.content.is_empty()),
+        "both calls produced results: {outcome:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -798,8 +798,12 @@ function startHostRun(options) {
 
   // A failure anywhere in the loop that no branch classified still settles
   // the run (upstream `receive()`'s catch-all: `Sandbox host failed: ...`).
+  // The JS promise chain is gone, so no `codemodePoll` will ever drain the
+  // host run: detach it so the sandbox thread fails its pending calls and the
+  // run is reclaimed instead of leaking forever.
   loop.catch((error) => {
     settle(failureResult("sandbox", "Sandbox host failed: " + errorMessage(error)));
+    try { host.codemodeDetach(runId); } catch { /* the run is already gone */ }
   });
   return {
     ok: true,

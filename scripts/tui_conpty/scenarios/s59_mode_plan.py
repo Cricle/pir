@@ -38,17 +38,17 @@ OPS = [
     ("send", b"make a plan\r"),
     ("wait", 3.0),
     ("snap", "s59_blocked"),
-    ("log", "wait for the plan submission to settle with a pending approval"),
+    ("log", "wait for the plan submission to settle; the plan panel opens on its own"),
     ("wait_quiet", 3),
-    ("snap", "s59_pending"),
-    ("log", "approve the submitted plan"),
-    ("send", b"/approvals\r"),
+    # The panel open is spawned from the submit gate; give it a tick to paint
+    # before the screenshot (it was a race against the quiet-settle snap).
     ("wait", 1.5),
-    ("snap", "s59_dialog"),
-    # Cancel leads the picker; one Down reaches `Approve plan #…`.
-    ("send", b"\x1b[B"),
-    ("wait", 0.4),
-    ("send", b"\r"),
+    ("snap", "s59_pending"),
+    # The submit_plan tool call is marked blocked and awaits a decision; it
+    # must not look like a failed tool.
+    ("log", "the auto-opened plan panel is awaiting approval"),
+    ("log", "approve the submitted plan in the panel"),
+    ("send", b"a"),
     ("wait", 1.5),
     ("snap", "s59_approved"),
     ("log", "read the plan back: the decision must read `approved`, not a bare id"),
@@ -70,28 +70,29 @@ CHECKS = [
     # — `ctrl+shift+n`, not the foreman panel's `ctrl+shift+m`.
     ("screen_contains", "s59_plan_on", "Plan · planning"),
     ("screen_contains", "s59_plan_on", "ctrl+shift+n"),
-    ("screen_contains", "s59_pending", "PLAN APPROVAL"),
-    ("screen_contains", "s59_pending", "Run /approvals"),
     # The submitted plan's progress rides the band, and its acceptance
     # commands are the checks segment (`(plan)`), not a second count.
     ("screen_contains", "s59_pending", "2 steps"),
-    ("screen_contains", "s59_pending", "awaiting approval"),
     ("screen_contains", "s59_pending", "1 check (plan)"),
-    ("screen_contains", "s59_dialog", "Plan & approvals"),
-    ("screen_contains", "s59_dialog", "plan"),
+    ("screen_contains", "s59_pending", "a approve · d deny · r request changes"),
+    ("screen_contains", "s59_pending", "submit_plan"),
+    ("screen_contains", "s59_pending", "blocked"),
+    ("screen_contains", "s59_approved", "Implement this plan now."),
+    ("screen_not_contains", "s59_approved", "MODE: PLAN"),
     # The approved contract is LIVE in normal mode: the band carries the plan's
     # step progress, its single `(plan)` check segment and the plan panel's
-    # chord, and MODE: PLAN is gone. (The one-line `Approved plan …` notice is
-    # a transient row that the taller editor + session band can scroll off on
-    # a 40-row screen — this assertion holds at any viewport height.)
-    ("screen_contains", "s59_approved", "0/2 steps"),
-    ("screen_contains", "s59_approved", "1 check (plan)"),
-    ("screen_contains", "s59_approved", "ctrl+shift+n"),
-    ("screen_not_contains", "s59_approved", "MODE: PLAN"),
+    # chord (checked on the settled snapshot so a repaint race cannot hide the
+    # band row).
+    ("screen_contains", "s59_status", "0/2 steps"),
+    ("screen_contains", "s59_status", "1 check (plan)"),
+    ("screen_contains", "s59_status", "ctrl+shift+n"),
     # The sidecar keeps the submission-time id, so `/plan status` has to say
     # how the journal decided. A bare `approval <id>` was indistinguishable from
     # a denial (a deny only clears the in-memory submission).
-    ("screen_contains", "s59_status", "approved pa"),
+    # `approved <id>`: the id is random per submission, so the check must
+    # not hardcode its leading characters (the old "approved pa" literal
+    # only matched when the id happened to begin with "pa").
+    ("screen_regex", "s59_status", r"Steps: 0/2 done · approved p[0-9a-f]+"),
     ("screen_not_contains", "s59_status", "· approval "),
     ("screen_contains", "s59_implemented", "THE_PLAN_OK"),
     ("screen_not_contains", "s59_implemented", "MODE: PLAN"),

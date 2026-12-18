@@ -16,6 +16,10 @@ pub fn is_transition_valid(from: TaskStatus, to: TaskStatus) -> bool {
             | (TaskStatus::InProgress, TaskStatus::Pending)
             | (TaskStatus::InProgress, TaskStatus::Completed)
             | (TaskStatus::InProgress, TaskStatus::Deleted)
+            // L20: reopening a finished task is a normal workflow (a review
+            // sends it back to work); without this the model had to delete and
+            // recreate the task, losing its id and history.
+            | (TaskStatus::Completed, TaskStatus::InProgress)
             | (TaskStatus::Completed, TaskStatus::Deleted)
     )
 }

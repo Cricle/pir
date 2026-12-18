@@ -1988,3 +1988,36 @@ fn has_configured_servers_matches_the_plugin_discovery_rules() {
         "a trusted project's mcp.json counts"
     );
 }
+
+/// M19: an mcp.json that EXISTS but cannot be READ is configured.
+///
+/// The probe used `read_to_string` and mapped every error — permissions, a
+/// sharing violation, invalid UTF-8 — to `false`, so the session reported "no
+/// MCP servers configured" and ran without the user's tools. `NotFound` is the
+/// only real "not configured" answer; a file the user wrote that the probe
+/// cannot decode still has to bring MCP up so the failure is visible.
+#[test]
+fn an_unreadable_mcp_json_still_counts_as_configured() {
+    let tree = Tree::new("mcp-unreadable");
+    let agent = tree.0.join("agent");
+    let project = tree.0.join("project");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    std::fs::create_dir_all(&project).expect("project dir");
+
+    assert!(
+        !pir::config::mcp::has_configured_servers(&agent, &project, false),
+        "a MISSING file is the one not-configured answer"
+    );
+
+    // A file the probe cannot decode as UTF-8: the user clearly wrote an
+    // mcp.json, so MCP must load and report the real problem.
+    std::fs::write(
+        agent.join("mcp.json"),
+        b"{\"mcpServers\": {\"\xFF\xFE\": {}}}",
+    )
+    .expect("write a non-utf8 mcp.json");
+    assert!(
+        pir::config::mcp::has_configured_servers(&agent, &project, false),
+        "an existing but undecodable mcp.json must count as configured"
+    );
+}

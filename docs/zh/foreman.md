@@ -32,21 +32,49 @@ Foreman 是一套不同的运行制度——worktree 隔离、reviewer 闸门、
   设置项只在非默认时出现（`worktree=on`、`router=process`、`approvals=manual`），
   所以默认会话这一行只有模式、活动与快捷键。按优先级构建，窄终端先丢细节，
   但模式与快捷键最后才丢。normal 会话不增加任何行。
-- **面板**。`ctrl+shift+m`（或 `/foreman panel`）打开整屏视图，按「用户为什么
-  打开它」排序：先是 `Now:` 一句话加上 lane、worker 代数与 checks；然后是模式
-  保留的 `Plan`；然后是审批队列（每条待决审批的 id 与摘要）；`Settings` 放在
-  最后，因为配置是参考信息而不是活动。`Esc` 关闭。无 UI 的宿主会被告知改用
+- **面板**。`ctrl+shift+m`、`/foreman panel`，或交互会话中不带参数的 `/foreman`
+  打开整屏视图，按「用户为什么打开它」排序：先是 `Action needed:` /
+  `No action needed` 提示条；然后是 `Now:` 一句话加上 lane、worker 代数与
+  checks；接着是 `Workers:` 段，每个活着的 worker 一行（`◐ worker · task ·
+  running · 12.3s · 3 turns · 4.2k tok · 最近一行输出`，失败显示 `error: …`）；
+  然后 `Usage:` 一行拆分主会话与 worker 的 token、缓存命中率、轮次、成本与
+  上下文百分比；`Last delivery:` 一行指向 `/foreman report`；然后是模式保留的
+  `Plan`；然后是审批队列（每条待决审批的 id 与摘要）；`Settings` 放在最后，
+  因为配置是参考信息而不是活动。`Esc` 关闭。无 UI 的宿主会被告知改用
   `/foreman status`，它以文本打印同样状态。
+- **实时 worker 与用量**。subagent 活动板通过 `subagents_progress` 总线通道
+  发布运行中的任务；mode 宿主把这些行变成状态带的 `workers 1 running · 1 done`
+  与 `84k tok` 段，以及面板的 `Workers:`/`Usage:` 行。主会话自己的花费只在
+  模式（或已批准计划的契约）接管会话时从每条 assistant `message_end` 记账，
+  普通 normal 会话不为此付出任何开销。
+- **在面板里做决定**。由 UI 打开时面板是可交互的：`j`/`k` 或 `↑`/`↓` 移动标记，
+  `a` 批准，`d` 拒绝，`r` 带反馈拒绝。`r` 同时适用于 worker 委派与计划：编辑器
+  标题会写明类型（`Deny worker <id> with feedback`），foreman 收到同样的
+  `FOREMAN APPROVAL DENIED` 跟进消息并附带 `User feedback:` 段，从而换一种
+  做法而不是重试。`/approvals` 也提供同样的 `Deny worker #<id> with feedback…` 行。
+- **交付报告**。foreman 运行以 `Verified` 或 `Unverified` 结束时，mode 会按
+  （worker 代数, 判定）只发一份报告并保留给 `/foreman report`（同时写入
+  journal，resume 后仍在且不会重复发同一代数的报告）。报告列出 worker 写/改过的文件（来自 `write`/`edit`/`apply_patch`
+  工具调用）、reviewer 的判定与证据（`Verification: reviewer PASS — "…"
+  (visual: …)`）、声明检查的结果、worktree 分支去向（`merged, worktree cleaned`
+  / `kept at …` / `merge failed: …`）、委派（worker + reviewer）与主会话用量拆分、
+  总量与缓存命中率及成本，以及 `Next:` 下一步。`UNVERIFIED` 报告用 `Reason:`（worker 失败、
+  reviewer FAIL 证据或闸门耗尽）与 `Verification: not verified` 替换标题行。
+  闸门消息本身（`foreman_gate`、`verification_gate`、`foreman_report`）注册了
+  原生 message renderer，任何把这类消息作为 custom message 展示的宿主会看到
+  带标题的折行卡片，而不是 `[customType]` 加 JSON dump。实时 TUI 里第一次
+  reviewer 闸门提示会以折行的 warning notice（`FOREMAN GATE: …`）进入 transcript；
+  后续提示和边界草稿留在 session 文件里。
 
-两者每次重绘都读取实时状态，阶段变化或新入队的审批无需重新打开。
-面板是只读的：决定仍走 `/approvals`，审批对话框归它所有。待决数量只有一个家
-——页脚的 `APPROVALS:` 单元格——所以编辑器上方不会再长出第二个徽标行。
+两个界面每次重绘都读取实时状态，阶段变化、新 worker 行或新入队的审批无需重新打开。
+待决数量只有一个家——页脚的 `APPROVALS:` 单元格——所以编辑器上方不会再长出第二个
+徽标行。
 
 ## 命令
 
 ```text
 /mode foreman | normal | plan | auto
-/foreman [panel|status|clean]
+/foreman [panel|status|report|clean]
 /foreman [worktree on|off] [router inline|process] [approvals auto|manual]
 /approvals
 
@@ -255,6 +283,12 @@ Plan 模式就是 `builtin:plan` —— 一个注册了 `ModeDefinition` 与
 
 界面：
 
+- **立即审批。** 新的计划提交（该审批 id 首次创建时）会在插件总线上发出
+  `plan_panel_open`，`builtin:plan` 随即自行打开待审批面板——不需要快捷键或命令。
+  宿主没有 UI 或没有 transcript 时跳过；同一审批 id 在面板显示期间不会重复打开。
+  提交闸门的阻断理由精简为“Plan approval pending (<id>); decide it in the plan
+  panel or with /approvals”并保留停止等待指令，transcript 把这次被阻断的调用渲染成
+  琥珀色 `· blocked` 等待审批卡片，而不是红色失败。
 - **状态带**在 plan 模式激活时加上 `3/7 steps`，而 `awaiting approval` 只在确实
   有决定在排队时出现：侧车里的 `approval` 是提交时写下的 id，所以状态带与面板都
   从 journal 的待决记录判断“还在等”，而不是读那个 id。checks 段读作

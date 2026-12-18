@@ -99,6 +99,50 @@ pub struct ExecutionContract {
     pub tasks: Vec<crate::plan_file::PlanTask>,
 }
 
+/// Main-agent usage accumulated since the mode was entered, persisted for the
+/// delivery report (`/foreman report` after a resume). Workers' usage travels
+/// in the subagent result payload; this is only the routing agent's own spend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MainUsage {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub turns: u64,
+}
+
+impl MainUsage {
+    /// Headline tokens: input + output + cache_read (same rule as the workers).
+    pub fn tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+    }
+
+    /// Fold one assistant turn's usage into the running total.
+    pub fn add(&mut self, input: u64, output: u64, cache_read: u64, cache_write: u64, cost: f64) {
+        self.input = self.input.saturating_add(input);
+        self.output = self.output.saturating_add(output);
+        self.cache_read = self.cache_read.saturating_add(cache_read);
+        self.cache_write = self.cache_write.saturating_add(cache_write);
+        self.cost += cost;
+        self.turns = self.turns.saturating_add(1);
+    }
+
+    /// Whether anything has been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.tokens() == 0 && self.turns == 0
+    }
+}
+
 /// Replayed foreman state.
 #[derive(Debug, Clone)]
 pub struct JournalState {
@@ -131,6 +175,14 @@ pub struct JournalState {
     pub allow_next_worker_ids: Vec<String>,
     /// The most recently submitted plan text (plan mode).
     pub submitted_plan: Option<String>,
+    /// Main-agent usage accumulated since the mode was entered.
+    pub main_usage: MainUsage,
+    /// The text of the last delivery report (verified or unverified), kept so
+    /// `/foreman report` works after a resume.
+    pub last_report: Option<String>,
+    /// Worker generation whose delivery report was already emitted. Persisted
+    /// so a resume + settle of the same generation does not post a duplicate.
+    pub last_report_generation: Option<u32>,
 }
 
 impl Default for JournalState {
@@ -152,6 +204,9 @@ impl Default for JournalState {
             allow_next_worker_id: None,
             allow_next_worker_ids: Vec::new(),
             submitted_plan: None,
+            main_usage: MainUsage::default(),
+            last_report: None,
+            last_report_generation: None,
         }
     }
 }
@@ -176,6 +231,9 @@ impl JournalState {
                 allow_next_worker_id,
                 allow_next_worker_ids,
                 submitted_plan,
+                main_usage,
+                last_report,
+                last_report_generation,
             } => {
                 self.mode = ModeId::from_label(&mode);
                 self.phase = Phase::from_label(&phase).unwrap_or(Phase::Idle);
@@ -200,6 +258,9 @@ impl JournalState {
                 self.allow_next_worker =
                     !self.allow_next_worker_ids.is_empty() || allow_next_worker;
                 self.submitted_plan = submitted_plan;
+                self.main_usage = main_usage;
+                self.last_report = last_report;
+                self.last_report_generation = last_report_generation;
             }
             JournalEvent::Mode { mode, settings } => {
                 self.mode = ModeId::from_label(&mode);
@@ -387,6 +448,23 @@ impl JournalState {
                     self.allow_next_worker_id = self.allow_next_worker_ids.last().cloned();
                 }
             }
+            JournalEvent::Report {
+                generation,
+                text,
+                main_usage,
+                ..
+            } => {
+                self.last_report = Some(text);
+                self.last_report_generation = Some(generation);
+                // The report carries the absolute main usage it was built
+                // from; replays overwrite instead of double-counting.
+                self.main_usage = main_usage;
+            }
+            JournalEvent::Usage { main_usage } => {
+                // Absolute running total: a replay of several Usage lines in
+                // one session keeps the newest value, never the sum.
+                self.main_usage = main_usage;
+            }
             JournalEvent::Worktree { .. } => {}
             JournalEvent::PlanSubmitted { plan, .. } => {
                 self.submitted_plan = Some(plan);
@@ -481,6 +559,15 @@ pub enum JournalEvent {
         verification_passed_id: Option<String>,
         #[serde(default)]
         verified_call: Option<String>,
+        /// Main-agent usage accumulated since the mode was entered.
+        #[serde(default)]
+        main_usage: MainUsage,
+        /// Text of the last delivery report.
+        #[serde(default)]
+        last_report: Option<String>,
+        /// Worker generation whose delivery report was already emitted.
+        #[serde(default)]
+        last_report_generation: Option<u32>,
     },
     Mode {
         mode: String,
@@ -578,6 +665,21 @@ pub enum JournalEvent {
         /// The tool-call id that satisfied the contract.
         #[serde(default)]
         call: Option<String>,
+    },
+    /// A delivery report was emitted when the run settled verified/unverified.
+    Report {
+        generation: u32,
+        /// `verified` or `unverified`.
+        verdict: String,
+        /// The rendered report text (the same string `/foreman report` prints).
+        text: String,
+        #[serde(default)]
+        main_usage: MainUsage,
+    },
+    /// Main-agent usage running total (absolute, not a delta).
+    Usage {
+        #[serde(default)]
+        main_usage: MainUsage,
     },
     Worktree {
         state: String,
@@ -708,6 +810,9 @@ impl ForemanJournal {
                 active_contract: state.active_contract.clone(),
                 verification_passed_id: state.verification_passed_id.clone(),
                 verified_call: state.verified_call.clone(),
+                main_usage: state.main_usage,
+                last_report: state.last_report.clone(),
+                last_report_generation: state.last_report_generation,
             },
         };
         let mut bytes = serde_json::to_vec(&line).map_err(std::io::Error::other)?;

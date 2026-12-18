@@ -278,7 +278,7 @@ const PROBE_MJS: &str = r####"// durable shim probe: upstream-derived cases for 
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
 import { Type } from "typebox";
 import {
   CODEMODE_MODULE_VERSION,
@@ -674,6 +674,61 @@ function resultText(result) {
   return result.output.map((item) => item.text).join("\n");
 }
 
+/** A sandbox whose run reports "aborted" without this call aborting it — the host-closed case (M37). */
+function closedSandbox() {
+  return {
+    start(_code, options) {
+      options.onStarted("scripted-fingerprint");
+      return {
+        result: Promise.resolve({
+          ok: false,
+          error: { kind: "aborted" },
+          during: { seq: 0, issued: 0 },
+        }),
+        finished: true,
+        deliver() {},
+      };
+    },
+  };
+}
+
+/** One codemode execution whose context has an abort signal that will never fire. */
+async function runClosedCodemode() {
+  const docs = new Map();
+  const api = {
+    ...makeApi(undefined),
+    taskId: "task-closed",
+    conversationId: ROOT_CONVERSATION_ID,
+    agent: async () => ({ callable: [], deferred: [] }),
+    commit: async (change) =>
+      change({
+        doc: async (token, key) => {
+          const id = token.definition.kind + ":" + key;
+          if (!docs.has(id)) docs.set(id, token.definition.initial());
+          return docs.get(id);
+        },
+      }),
+  };
+  const { context } = withCancel(BACKGROUND_CONTEXT);
+  const tool = createCodemodeTool({ sandbox: closedSandbox(), namespaces: [] });
+  return await tool.execute({ code: "return 1;" }, api, context);
+}
+
+addCase("codemode.test.ts: a host-closed sandbox settles with an error instead of waiting forever (M37)", async () => {
+  const started = Date.now();
+  let thrown;
+  try {
+    await runClosedCodemode();
+  } catch (error) {
+    thrown = error;
+  }
+  const elapsed = Date.now() - started;
+  assert(thrown !== undefined, "the closed sandbox must end the call with an error");
+  assert(String(thrown.message).includes("closed while the script ran"), "the error names the close: " + String(thrown.message));
+  assert(elapsed < 5000, "the call must settle even though the abort signal never fires (took " + elapsed + "ms)");
+});
+
+
 addCase("codemode-describe.test.ts: describeNamespace finds a namespace by its alias through the start data", async () => {
   const callable = [
     { name: "mcp__docs__read", description: "Read a doc" },
@@ -1042,7 +1097,7 @@ async fn durable_shim_upstream_cases_pass() {
         total,
         "passed must equal total: {report}"
     );
-    assert_eq!(total, 25, "the case list must not shrink: {report}");
+    assert_eq!(total, 26, "the case list must not shrink: {report}");
 }
 
 /// The registration table: the kernel and `/env` modules carry exactly their

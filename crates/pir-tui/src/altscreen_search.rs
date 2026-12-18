@@ -1490,7 +1490,12 @@ pub fn splice_columns(line: &str, ranges: &[(usize, usize, &'static str, &'stati
             } else {
                 ansi::grapheme_width(cluster)
             };
-            col += width.max(1);
+            // L13: no `.max(1)` clamp. `ansi::visible_width` (the frame's layout
+            // truth, and `osc8_link_at_column`'s walk) gives a zero-width
+            // cluster 0 cells; clamping here shifted every later column by
+            // one, so a match/selection painted one cell to the right of the
+            // cell the same line reported for clicks.
+            col += width;
         }
     }
     // A range extending past the line end stays painted to the end.
@@ -2095,7 +2100,8 @@ pub fn plan_search_walk(
     request_in_flight: bool,
 ) -> SearchWalkPlan {
     let active = search.active;
-    let query_empty = normalize_query(&search.query).is_empty();
+    let query = search.query.clone();
+    let query_empty = normalize_query(&query).is_empty();
     let has_matches = !search.matches.is_empty();
     let walk = &mut search.walk;
     if !active || query_empty {
@@ -2109,6 +2115,15 @@ pub fn plan_search_walk(
         // an earlier reveal): the walk is done.
         walk.settle();
         return SearchWalkPlan::Idle;
+    }
+    if windowed && !walk.is_walking() && walk.outcome() == Some(SearchWalkOutcome::Found) {
+        // M28: a `Found` walk only means its matches were in the band when it
+        // settled. Scrolling them out (or the live tail replacing them)
+        // leaves `matches` empty again, and a stopped walk never resumes — the
+        // box then claimed "No matches" from a state that no longer held.
+        // Re-arm the walk for the current band instead; `Exhausted`/`Capped`
+        // are genuine whole-walk verdicts and stay stopped.
+        walk.start(&query);
     }
     if !windowed || !walk.is_walking() || walk.is_completing() {
         // A regular session has nothing unmaterialized to search; a stopped
@@ -3944,7 +3959,12 @@ fn slice_from_column(line: &str, skip: usize) -> String {
             if col >= skip {
                 out.push_str(cluster);
             }
-            col += width.max(1);
+            // L13: no `.max(1)` clamp. `ansi::visible_width` (the frame's layout
+            // truth, and `osc8_link_at_column`'s walk) gives a zero-width
+            // cluster 0 cells; clamping here shifted every later column by
+            // one, so a match/selection painted one cell to the right of the
+            // cell the same line reported for clicks.
+            col += width;
         }
     }
     out

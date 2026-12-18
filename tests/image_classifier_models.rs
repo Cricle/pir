@@ -162,6 +162,75 @@ async fn spawn_json_server(body: &'static str) -> (String, Arc<Mutex<Vec<String>
     (format!("http://{address}"), requests)
 }
 
+/// A tiny image gateway for M78: POST `<base>/v1/images/generations` answers
+/// with TWO remote links (both on this server), and `GET /a.png` / `/b.png`
+/// answer PNG-shaped byte payloads. Lets the test drive the real
+/// `generate_many` download path without any external network.
+async fn spawn_two_remote_links_server() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("local addr");
+    let base = format!("http://{address}");
+    let body = format!(r#"{{"data":[{{"url":"{base}/a.png"}},{{"url":"{base}/b.png"}}]}}"#);
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                if let Some(index) = find_subsequence(&buffer, b"\r\n\r\n") {
+                    break index + 4;
+                }
+                match tokio::io::AsyncReadExt::read(&mut socket, &mut chunk).await {
+                    Ok(0) | Err(_) => break buffer.len(),
+                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                }
+            };
+            let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while buffer.len() < header_end + content_length {
+                match tokio::io::AsyncReadExt::read(&mut socket, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let (content_type, payload): (&str, Vec<u8>) = if path.contains("/images/generations") {
+                ("application/json", body.clone().into_bytes())
+            } else if path.starts_with("/a.png") {
+                ("image/png", b"\x89PNG\r\n\x1a\nAAA".to_vec())
+            } else {
+                ("image/png", b"\x89PNG\r\n\x1a\nBBB".to_vec())
+            };
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ =
+                tokio::io::AsyncWriteExt::write_all(&mut socket, response_head.as_bytes()).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &payload).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut socket).await;
+        }
+    });
+    base
+}
+
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -1801,4 +1870,28 @@ fn generated_image_extension_follows_the_mime_type() {
             "mime {mime:?}"
         );
     }
+}
+
+/// M78: a provider that returns SEVERAL remote links must yield every image.
+///
+/// `generate_images_collect` used `find_map` (one URL) and wrapped it in a
+/// single-element vec, so a batch response with two links returned exactly one
+/// downloaded image — the plural entry point silently dropped the rest.
+#[tokio::test]
+async fn generate_many_downloads_every_remote_link() {
+    let base = spawn_two_remote_links_server().await;
+    let endpoint = pir::sdk::ImageEndpoint::new(
+        format!("{base}/v1"),
+        pir::sdk::ImageApi::OpenAiImages,
+        "image-model",
+    )
+    .with_api_key("test-key");
+    let images = pir::sdk::generate_many(&endpoint, "two links", 2)
+        .await
+        .expect("both links download");
+    assert_eq!(images.len(), 2, "every remote link must become an image");
+    assert_eq!(images[0].bytes, b"\x89PNG\r\n\x1a\nAAA");
+    assert_eq!(images[1].bytes, b"\x89PNG\r\n\x1a\nBBB");
+    assert_eq!(images[0].mime_type, "image/png");
+    assert_eq!(images[1].mime_type, "image/png");
 }

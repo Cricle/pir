@@ -30,8 +30,8 @@ use pir::plugins::plugin::services::{
 use pir::plugins::plugin::PluginContext;
 use pir::plugins::{AgentPlugin, PluginInfo};
 use pir::tui::autocomplete::{
-    autocomplete_item_from_service, completion_response_is_current, merge_suggestion_items,
-    AutocompleteItem as TuiItem,
+    autocomplete_item_from_service, completion_response_is_current,
+    completion_response_is_current_for, merge_suggestion_items, AutocompleteItem as TuiItem,
 };
 use pir::tui::renderers::{native_message_lines, native_tool_lines};
 
@@ -423,6 +423,23 @@ async fn native_suggestions_merge_once_and_stale_responses_are_dropped() {
     // still holds the requested prefix and dropped once it moved on.
     assert!(completion_response_is_current("fo", "fo"));
     assert!(!completion_response_is_current("foo", "fo"));
+    // L11: an ARGUMENT reply is also dropped when the command token changed
+    // after the request was issued.
+    assert!(completion_response_is_current_for(
+        "/deploy api",
+        "/deploy api",
+        "api"
+    ));
+    assert!(
+        !completion_response_is_current_for("/deploy api", "/destroy api", "api"),
+        "a reply requested for /deploy must not populate /destroy's popup"
+    );
+    // A suggester reply (whole-prefix match) is unaffected by the token check.
+    assert!(completion_response_is_current_for(
+        "/deploy ap",
+        "/deploy ap",
+        "/deploy ap"
+    ));
 
     drop(session);
 }

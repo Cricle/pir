@@ -260,6 +260,7 @@ fn ok_json(value: Value) -> ToolResult {
         details: None,
         structured_content: Some(value),
         is_error: false,
+        blocked: false,
         terminate: false,
     }
 }

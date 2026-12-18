@@ -739,6 +739,9 @@ impl Editor {
     }
 
     pub fn set_text(&self, text: &str) {
+        // Upstream `setText` exits history browsing before anything else
+        // (editor.ts:1093-1097).
+        self.exit_history_browsing();
         // Programmatic changes are undoable when the content actually
         // differs (upstream `setText`, `editor.ts:1115-1127`).
         if self.get_text() != text {
@@ -1450,6 +1453,9 @@ impl Editor {
             return;
         }
         self.end_paste_burst();
+        // Upstream `insertTextAtCursor` exits history browsing
+        // (editor.ts:1114).
+        self.exit_history_browsing();
         self.push_undo_snapshot();
         self.set_last_action(None);
         self.insert_text_inner(text);
@@ -1565,6 +1571,9 @@ impl Editor {
     /// captures the state before itself (so undo removes the space plus the
     /// word typed after it together).
     pub fn insert_char(&self, c: char) {
+        // Upstream `insertCharacter` exits history browsing
+        // (editor.ts:1177).
+        self.exit_history_browsing();
         // BASHMODE: a real key event `!` typed into an EMPTY composer is the
         // mode switch. Paste paths never reach `insert_char` (they call
         // `paste_text`/`insert_text_burst`), so a pasted `!…` stays plain
@@ -1723,6 +1732,8 @@ impl Editor {
 
     pub fn backspace(&self) {
         self.set_last_action(None);
+        // Upstream `handleBackspace` exits history browsing (editor.ts:1601).
+        self.exit_history_browsing();
         let mut state = self
             .state
             .lock()
@@ -2378,6 +2389,8 @@ impl Editor {
     /// the Delete key). Deletes the whole grapheme cluster under the cursor.
     pub fn delete_char_forward(&self) {
         self.set_last_action(None);
+        // Upstream `handleForwardDelete` exits history browsing (editor.ts:2096).
+        self.exit_history_browsing();
         let mut state = self
             .state
             .lock()
@@ -2422,6 +2435,8 @@ impl Editor {
     /// previous line is merged in and the `\n` enters the kill ring
     /// (upstream `deleteWordBackwards`, `editor.ts:1698-1711`).
     pub fn delete_word_backward(&self) {
+        // Upstream kill/delete paths exit history browsing.
+        self.exit_history_browsing();
         let mut merged = false;
         let mut target = 0usize;
         {
@@ -2473,6 +2488,8 @@ impl Editor {
     /// the next line is merged in and the `\n` enters the kill ring
     /// (upstream `deleteWordForward`, `editor.ts:1743-1754`).
     pub fn delete_word_forward(&self) {
+        // Upstream kill/delete paths exit history browsing.
+        self.exit_history_browsing();
         let mut merged = false;
         let mut target = 0usize;
         {
@@ -2521,6 +2538,8 @@ impl Editor {
     /// a line the previous line is merged in and the `\n` enters the kill
     /// ring (upstream `editor.ts:1641-1653`).
     pub fn delete_to_line_start(&self) {
+        // Upstream kill/delete paths exit history browsing.
+        self.exit_history_browsing();
         let mut merged = false;
         {
             let mut state = self
@@ -2564,6 +2583,8 @@ impl Editor {
     /// is merged in and the `\n` enters the kill ring (upstream
     /// `editor.ts:1675-1685`).
     pub fn delete_to_line_end(&self) {
+        // Upstream kill/delete paths exit history browsing.
+        self.exit_history_browsing();
         let mut merged = false;
         {
             let mut state = self
@@ -2720,6 +2741,25 @@ impl Editor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
+    }
+
+    /// Leave history browsing (upstream `exitHistoryBrowsing`,
+    /// `editor.ts:494-497`): drop both the index and the captured draft.
+    ///
+    /// Every edit path calls this before touching the buffer. Without it a
+    /// user who browsed Up and then typed kept `historyIndex` set: the next
+    /// Down restored the stale draft over what they had just typed, and a
+    /// later Up jumped to an arbitrary entry of the old walk instead of
+    /// starting from the edited text.
+    fn exit_history_browsing(&self) {
+        *self
+            .history_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .history_draft
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Browse history — port of upstream `navigateHistory`
@@ -2962,6 +3002,8 @@ impl Editor {
         let Some(text) = text else {
             return;
         };
+        // Upstream `insertYankedText` exits history browsing (editor.ts:2011).
+        self.exit_history_browsing();
         self.push_undo_snapshot();
         self.insert_text_inner(&text);
         self.set_last_action(Some(LastAction::Yank));
@@ -3177,6 +3219,11 @@ impl Editor {
         }
         state.cursor_line = line;
         state.cursor_col = col.min(state.lines[line].chars().count());
+        drop(state);
+        // M8/L14: a click/keyboard move is an edit intent; upstream's cursor
+        // placement calls `exitHistoryBrowsing` (editor.ts:697). Without it a
+        // later Down restored the pre-browse draft over the moved cursor.
+        self.exit_history_browsing();
         true
     }
 
@@ -4037,6 +4084,23 @@ fn find_current_visual_line(visual_lines: &[VisualLine], state: &EditorState) ->
 /// atomic (they only break visually when wider than `max_width`), and no
 /// chunk ever splits a grapheme cluster.
 fn word_wrap_line(line: &str, max_width: usize, valid_ids: &[usize]) -> Vec<TextChunk> {
+    word_wrap_line_inner(line, max_width, valid_ids, true)
+}
+
+/// [`word_wrap_line`] with a one-shot recursion flag.
+///
+/// An over-wide atomic unit is re-wrapped once at cluster granularity. If the
+/// result is STILL a single over-wide cluster (a grapheme wider than the whole
+/// terminal line — a ZWJ family at width 3), recursing again would repeat the
+/// identical call forever: M14 saw a stack overflow. The second pass therefore
+/// accepts the overflow and emits the cluster as one chunk (a terminal cannot
+/// render any narrower than one grapheme anyway).
+fn word_wrap_line_inner(
+    line: &str,
+    max_width: usize,
+    valid_ids: &[usize],
+    allow_recurse: bool,
+) -> Vec<TextChunk> {
     if line.is_empty() || max_width == 0 {
         return vec![TextChunk { start: 0, end: 0 }];
     }
@@ -4100,12 +4164,28 @@ fn word_wrap_line(line: &str, max_width: usize, valid_ids: &[usize]) -> Vec<Text
             wrap_opp_index = None;
         }
 
+        if unit_width > max_width && !allow_recurse {
+            // Already re-wrapped at cluster granularity and still over-wide:
+            // the unit IS one grapheme taller/wider than the terminal line.
+            // Emit it whole (the only renderable form) and never recurse.
+            if chunk_start < char_index + unit_len {
+                chunks.push(TextChunk {
+                    start: chunk_start,
+                    end: char_index + unit_len,
+                });
+                chunk_start = char_index + unit_len;
+                current_width = 0;
+            }
+            wrap_opp_index = None;
+            continue;
+        }
+
         if unit_width > max_width {
             // Single atomic unit wider than `max_width` (e.g. a paste marker
             // in a narrow terminal): re-wrap it at cluster granularity. The
             // split is purely visual — the unit stays atomic for cursor
             // movement and editing (upstream `editor.ts:173-189`).
-            let sub_chunks = word_wrap_line(&unit, max_width, &[]);
+            let sub_chunks = word_wrap_line_inner(&unit, max_width, &[], false);
             for sub in &sub_chunks[..sub_chunks.len().saturating_sub(1)] {
                 chunks.push(TextChunk {
                     start: char_index + sub.start,

@@ -52,6 +52,8 @@ mod phone_session_unit;
 mod process_beforeexit;
 #[path = "qjs_pool_alloc.rs"]
 mod qjs_pool_alloc;
+#[path = "stream_pipe_through_h7_h8.rs"]
+mod stream_pipe_through_h7_h8;
 #[path = "stream_shim_contract.rs"]
 mod stream_shim_contract;
 #[path = "subagents_parent_launch.rs"]

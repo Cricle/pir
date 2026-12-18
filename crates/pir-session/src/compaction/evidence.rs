@@ -95,6 +95,120 @@ pub fn collect_evidence(messages: &[Message]) -> EvidenceBlock {
     collect_evidence_refs(&refs)
 }
 
+/// Incremental evidence collector for the streamed (paged) compaction: the
+/// span never becomes resident, so each message is folded in as it streams.
+/// Tool-call metadata is remembered per call id so a shell result matches the
+/// command its assistant message issued.
+#[derive(Debug, Default)]
+pub struct EvidenceCollector {
+    block: EvidenceBlock,
+    calls: BTreeMap<String, (String, Option<String>)>,
+}
+
+impl EvidenceCollector {
+    /// Fold one streamed message into the accumulator.
+    pub fn push(&mut self, message: &Message) {
+        match message {
+            Message::Assistant(assistant) => {
+                for item in &assistant.content {
+                    if let ContentBlock::ToolCall(call) = item {
+                        let command = call
+                            .arguments
+                            .get("command")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned);
+                        self.calls
+                            .insert(call.id.clone(), (call.name.clone(), command));
+                    }
+                }
+            }
+            Message::ToolResult(result) => {
+                if is_shell_tool(&result.tool_name) {
+                    let (call_name, call_command) = self
+                        .calls
+                        .get(&result.tool_call_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let tool_name = if call_name.is_empty() {
+                        result.tool_name.clone()
+                    } else {
+                        call_name
+                    };
+                    if is_shell_tool(&tool_name) {
+                        let text = content_text(&result.content);
+                        if let Some(command) = call_command.or_else(|| {
+                            result
+                                .details
+                                .as_ref()
+                                .and_then(|details| details.get("command"))
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned)
+                        }) {
+                            let exit_code = parse_exit_code(&text).or_else(|| {
+                                result
+                                    .details
+                                    .as_ref()
+                                    .and_then(|details| details.get("exitCode"))
+                                    .and_then(JsonValue::as_i64)
+                                    .and_then(|code| i32::try_from(code).ok())
+                            });
+                            let failed = result.is_error
+                                || exit_code.is_some_and(|code| code != 0)
+                                || looks_failed(&text);
+                            let last_line = last_meaningful_line(&text);
+                            let command_evidence = CommandEvidence {
+                                command,
+                                exit_code,
+                                last_line,
+                                failed,
+                            };
+                            if failed {
+                                let exit = command_evidence
+                                    .exit_code
+                                    .map(|code| code.to_string())
+                                    .unwrap_or_else(|| "?".to_owned());
+                                self.block
+                                    .failures
+                                    .push(format!("{}: exit {exit}", command_evidence.command));
+                            }
+                            if !self.block.commands.contains(&command_evidence) {
+                                self.block.commands.push(command_evidence);
+                            }
+                        }
+                    }
+                }
+                // File operations: reuse the exact parser/rule used by the
+                // summary file lists (`read`/`write`/`edit` tool calls plus
+                // codemode nested calls).
+                self.merge_file_ops(message);
+            }
+            _ => self.merge_file_ops(message),
+        }
+    }
+
+    fn merge_file_ops(&mut self, message: &Message) {
+        let mut ops = super::FileOperations::default();
+        super::extract_file_ops_from_message(message, &mut ops);
+        let (read_files, modified_files) = super::compute_file_lists(&ops);
+        self.block.merge(EvidenceBlock {
+            modified_files,
+            read_files,
+            ..EvidenceBlock::default()
+        });
+    }
+
+    /// Merge an already-collected block (the previous summary's evidence, or
+    /// the split-turn prefix scanned in the resident window).
+    pub fn merge(&mut self, other: EvidenceBlock) {
+        self.block.merge(other);
+    }
+
+    /// The accumulated evidence block.
+    pub fn finish(self) -> EvidenceBlock {
+        self.block
+    }
+}
+
 /// [`collect_evidence`] over borrowed messages (used by the compaction path,
 /// which holds `&[&Message]` spans).
 pub fn collect_evidence_refs(messages: &[&Message]) -> EvidenceBlock {

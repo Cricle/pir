@@ -13,6 +13,7 @@ pub mod promise;
 pub mod proxy;
 mod string;
 mod symbol;
+pub(crate) mod wtf8;
 
 pub use array::Array;
 pub use atom::Atom;

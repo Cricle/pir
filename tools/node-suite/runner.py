@@ -150,7 +150,10 @@ def shim_mode(env: dict[str, str]) -> tuple[str, bool]:
 
 def shim_tree_metadata(pir_root: Path) -> dict | None:
     """Sample the live shim source tree from pir's compile-time checkout."""
-    shim_dir = pir_root / "src" / "extensions" / "api" / "js"
+    # The shim sources moved to the runtime crate (`crates/pir-js-runtime`)
+    # with the workspace split; the old `src/extensions/api/js` spelling here
+    # hashed an empty directory, so a "stable" run could not see shim edits.
+    shim_dir = pir_root / "crates" / "pir-js-runtime" / "assets" / "js"
     digest = hashlib.sha256()
     newest = 0.0
     count = 0

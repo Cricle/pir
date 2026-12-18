@@ -48,7 +48,9 @@ impl<T: ?Sized> Mut<T> {
             // correct behaviour: fall back to the interpreter instead of
             // aborting a host that had nothing to do with the bug. Measured
             // before this fix: `jit` exit 101 where the interpreter exits 0.
-            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
     }
 

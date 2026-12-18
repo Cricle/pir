@@ -5088,6 +5088,10 @@ pub async fn run_print_with_environment(
         // so the declaration keeps its upstream `message_start`/`message_end`
         // pair, ahead of the starting/injected messages.
         let mut initial_declaration: Option<(String, pir_ai_types::Message)> = None;
+        // L3: the entry id of this prompt's appended user row, captured by the
+        // projection block below so a `message_end` replacement can persist a
+        // `context_edit` against it.
+        let mut projected_user_entry_id: Option<String> = None;
         // `--no-session`: there is no storage row, so the leading system
         // declaration is announced from memory instead (upstream builds it as
         // part of the prompt, independent of persistence).
@@ -5169,7 +5173,8 @@ pub async fn run_print_with_environment(
                             }
                         }
                     }
-                    session.append_message(user.clone())?;
+                    let starting_entry_id = session.append_message(user.clone())?;
+                    projected_user_entry_id = Some(starting_entry_id);
                     let paged_context = if widening && prefer_paged_prompt_context {
                         session.build_paged_prompt_context()?
                     } else {
@@ -5517,6 +5522,28 @@ pub async fn run_print_with_environment(
                 append: true,
                 persist: None,
             });
+        }
+        // L3: a `message_end` replacement of the starting user message must
+        // also land in storage (a resumed session would otherwise replay the
+        // pre-replacement text). The host appended the row above; the sink
+        // writes a `context_edit` against its entry id.
+        let mut starting_preamble = starting_preamble;
+        if let Some(entry_id) = projected_user_entry_id {
+            let session = Arc::clone(&session);
+            starting_preamble.persist = Some(Arc::new(move |message: Message| {
+                let session = Arc::clone(&session);
+                let entry_id = entry_id.clone();
+                Box::pin(async move {
+                    let mut guard = session.lock().await;
+                    let Some(session) = guard.as_mut() else {
+                        return Ok(());
+                    };
+                    let wire = serde_json::to_value(&message).unwrap_or(serde_json::Value::Null);
+                    let content = wire.get("content").cloned().unwrap_or(JsonValue::Null);
+                    session.append_context_edit(&entry_id, Some(content))?;
+                    Ok(())
+                })
+            }));
         }
         run_preamble.push(starting_preamble);
         run_preamble.extend(

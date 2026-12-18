@@ -270,3 +270,46 @@ fn task_budget_boundary_and_uncapped_forms() {
         u64::MAX,
     ));
 }
+
+// ---------------------------------------------------------------------------
+// M6: the RPC line reader is strict about UTF-8
+// ---------------------------------------------------------------------------
+
+/// M6: `read_json_line` decoded with `String::from_utf8_lossy`, replacing every
+/// invalid byte with U+FFFD. A corrupted frame either parsed into something the
+/// client never sent or failed with a JSON error pointing at a valid-looking
+/// character, so corruption was indistinguishable from a protocol mistake. The
+/// reader now fails the line and reports the real cause.
+#[tokio::test]
+async fn rpc_line_reader_rejects_invalid_utf8_instead_of_coercing_it() {
+    use pir::coding_agent::rpc::read_json_line_for_test;
+
+    // Well-formed ASCII and multi-byte UTF-8 both decode unchanged.
+    assert_eq!(
+        read_json_line_for_test(b"{\"type\":\"prompt\"}\n").await,
+        Ok(Some("{\"type\":\"prompt\"}".to_owned()))
+    );
+    assert_eq!(
+        read_json_line_for_test("{\"text\":\"héllo 世界\"}\n".as_bytes()).await,
+        Ok(Some("{\"text\":\"héllo 世界\"}".to_owned()))
+    );
+    // A final unterminated line is still delivered; an empty stream is EOF.
+    assert_eq!(
+        read_json_line_for_test(b"tail").await,
+        Ok(Some("tail".to_owned()))
+    );
+    assert_eq!(read_json_line_for_test(b"").await, Ok(None));
+
+    // A lone 0xFF is not valid UTF-8: the line is refused, not lossily
+    // decoded into U+FFFD.
+    assert_eq!(
+        read_json_line_for_test(b"{\"text\":\"a\xFFb\"}\n").await,
+        Err("invalid-utf8"),
+        "invalid UTF-8 must fail the line, not be replaced with U+FFFD"
+    );
+    // A truncated multi-byte sequence is equally invalid.
+    assert_eq!(
+        read_json_line_for_test(b"\xE4\xB8\n").await,
+        Err("invalid-utf8")
+    );
+}

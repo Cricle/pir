@@ -68,6 +68,13 @@ pub const PLAN_PROGRESS_CHANNEL: &str = "plan_progress";
 /// pressed the toggle. Payload: `{}` — the mode host decides enter vs leave
 /// from its own current mode.
 pub const PLAN_TOGGLE_CHANNEL: &str = "plan_toggle";
+/// Bus channel asking the plan panel to open, so a submitted plan is
+/// reviewed immediately instead of waiting for `ctrl+shift+n`.
+///
+/// Payload: `{id, source}`. The mode host emits this right after a new plan
+/// approval is created; this plugin owns the panel and opens it (no-op
+/// without a UI or a transcript). Subscribers ignore ids they already show.
+pub const PLAN_PANEL_OPEN_CHANNEL: &str = "plan_panel_open";
 /// Bus channel an abandoned execution contract is cancelled on.
 ///
 /// The contract lives in the mode host; abandoning it is that host's state
@@ -170,6 +177,11 @@ pub struct PlanPlugin {
     /// that builds the plugin directly leaves this empty and `/plan` reports
     /// "no session handle" instead of panicking.
     weak_self: std::sync::Weak<PlanPlugin>,
+    /// Subscription to [`PLAN_PANEL_OPEN_CHANNEL`] (set on context bind).
+    panel_open_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    /// Approval id whose panel an auto-open request already spawned; cleared
+    /// when that panel closes so a later submission can open again.
+    panel_open_id: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl PlanPlugin {
@@ -181,6 +193,8 @@ impl PlanPlugin {
             info,
             context: std::sync::RwLock::new(None),
             weak_self: std::sync::Weak::new(),
+            panel_open_bus: std::sync::Mutex::new(None),
+            panel_open_id: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -192,6 +206,8 @@ impl PlanPlugin {
             info,
             context: std::sync::RwLock::new(None),
             weak_self: weak_self.clone(),
+            panel_open_bus: std::sync::Mutex::new(None),
+            panel_open_id: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -271,6 +287,86 @@ impl PlanPlugin {
             }),
         );
         true
+    }
+}
+
+impl PlanPlugin {
+    /// Listen for [`PLAN_PANEL_OPEN_CHANNEL`] and open the plan panel for a
+    /// newly submitted plan. A rebind must replace the previous session's
+    /// callback, or a stale weak/context would open panels twice.
+    fn subscribe_panel_open(&self, ctx: &PluginContext) {
+        let Some(events) = ctx.events_arc() else {
+            return;
+        };
+        if let Some(old) = self
+            .panel_open_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            old.cancel();
+        }
+        let weak = self.weak_self.clone();
+        let opened = Arc::clone(&self.panel_open_id);
+        let subscription = events.subscribe(
+            PLAN_PANEL_OPEN_CHANNEL,
+            Arc::new(move |data| {
+                let Some(id) = data.get("id").and_then(JsonValue::as_str) else {
+                    return;
+                };
+                if data.get("source").and_then(JsonValue::as_str) != Some("submit_plan") {
+                    return;
+                }
+                let Some(plugin) = weak.upgrade() else {
+                    return;
+                };
+                // A host without a UI or without the mode plugin has nothing
+                // to show: the notification's chord path still works later.
+                let Some(context) = plugin.context() else {
+                    return;
+                };
+                if context.ui_arc().is_none() {
+                    return;
+                }
+                {
+                    let mut slot = opened
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.as_deref() == Some(id) {
+                        return;
+                    }
+                    *slot = Some(id.to_owned());
+                }
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    *opened
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    return;
+                };
+                let id = id.to_owned();
+                let opened = Arc::clone(&opened);
+                handle.spawn(async move {
+                    // `ui.custom` resolves only when the panel closes, so it
+                    // cannot run inline in the synchronous bus callback.
+                    let result = open_plan_panel(&plugin).await;
+                    {
+                        let mut slot = opened
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.as_deref() == Some(id.as_str()) {
+                            *slot = None;
+                        }
+                    }
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "plan panel auto-open failed");
+                    }
+                });
+            }),
+        );
+        *self
+            .panel_open_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(subscription);
     }
 }
 
@@ -377,6 +473,7 @@ impl AgentPlugin for PlanPlugin {
             .context
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+        self.subscribe_panel_open(ctx);
     }
 }
 

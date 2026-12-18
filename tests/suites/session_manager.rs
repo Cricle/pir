@@ -110,7 +110,10 @@ fn lines_of(path: &std::path::Path) -> Vec<serde_json::Value> {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "resolves a Windows drive path relative to cwd on POSIX (Path::is_absolute is false there), so the recorded cwd differs"
+)]
 fn golden_record_serialization_matches_upstream_shapes() {
     let dir = temp_dir("golden");
     let mut session = SessionManager::create("C:/repo", &dir).unwrap();
@@ -620,7 +623,10 @@ fn branched_session_copies_path_and_preserves_self_retaining_compaction() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "resolves a Windows drive path relative to cwd on POSIX (Path::is_absolute is false there), so the recorded cwd differs"
+)]
 fn fork_from_source_copies_history_with_parent_session() {
     let dir = temp_dir("fork-src");
     let target_dir = temp_dir("fork-dst");
@@ -654,7 +660,10 @@ fn fork_from_source_copies_history_with_parent_session() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "resolves a Windows drive path relative to cwd on POSIX (Path::is_absolute is false there), so the recorded cwd differs"
+)]
 fn session_directory_layout_matches_upstream_encoding() {
     // Upstream `getDefaultSessionDirPath`: `--` + resolved cwd with / \ :
     // replaced by '-' + `--`, under <agent-dir>/sessions.
@@ -692,7 +701,10 @@ fn session_files_use_upstream_names() {
 }
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "resolves a Windows drive path relative to cwd on POSIX (Path::is_absolute is false there), so the recorded cwd differs"
+)]
 fn list_sessions_walks_layout_and_skips_old_format_files() {
     let dir = temp_dir("listing");
     // Two upstream sessions for different cwds.
@@ -959,9 +971,17 @@ fn fork_from_source_carries_raw_text_for_unparseable_lines() {
 /// and writes the resolved path into `parentSession`. A relative argument must
 /// therefore produce an absolute `parentSession` that a consumer can open
 /// after changing cwd.
+///
+/// M52: process-cwd mutation is process-global. This test changes cwd twice, so
+/// it must own the process: under plain `cargo test` it skips with a clear
+/// marker instead of silently racing every sibling suite in this binary.
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
 fn fork_from_relative_source_records_absolute_parent_session() {
+    if crate::common::skip_without_nextest(
+        "session_manager::fork_from_relative_source_records_absolute_parent_session",
+    ) {
+        return;
+    }
     struct CwdGuard(PathBuf);
     impl Drop for CwdGuard {
         fn drop(&mut self) {
@@ -1090,7 +1110,10 @@ fn invalid_utf8_is_tolerated_lossily_without_losing_entries() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "resolves a Windows drive path relative to cwd on POSIX (Path::is_absolute is false there), so the recorded cwd differs"
+)]
 fn unc_paths_resolve_and_encode_like_upstream() {
     use pir::session_manager::{encode_cwd_dir_name, resolve_path_str_with};
     use std::path::Path;
@@ -1192,7 +1215,8 @@ fn open_empty_file_uses_process_cwd_not_file_dir() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[cfg_attr(target_os = "linux", ignore = "asserts Windows path encoding")]
+// M53: no platform gate. This test never resolves a path: `cwd()` echoes the
+// header's `cwd` verbatim, so a POSIX run asserts the same string.
 fn header_detection_searches_the_whole_entry_list() {
     let dir = temp_dir("header-search");
     let path = dir.join("header-late.jsonl");
@@ -2986,6 +3010,55 @@ fn paged_open_repairs_a_torn_trailing_line_before_appending() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// L1: the manager's own REOPEN path (a cached append handle that was dropped
+/// or invalidated) must repair a torn tail before appending. The documented
+/// behavior lived only on the full-open and paged-open loaders, so a manager
+/// that had already dropped its handle could glue a fresh row onto an
+/// unterminated one.
+#[test]
+fn reopen_repairs_a_torn_trailing_line_before_appending() {
+    let dir = temp_dir("reopen-torn-tail");
+    let mut session = SessionManager::create("C:/repo", &dir).unwrap();
+    session.append_message(user_message("before")).unwrap();
+    let path = session.path().to_path_buf();
+    // Drop the cached handle so the next append takes the reopen path, then
+    // tear the tail by one byte (the crash window the repair covers).
+    session.drop_append_handle_for_test();
+    let length = std::fs::metadata(&path).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(length - 1)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap().last(),
+        Some(&b'}'),
+        "the fixture must end on a complete record without its newline"
+    );
+    session
+        .append_message(user_message("after-reopen"))
+        .expect("append through the reopen path");
+    drop(session);
+
+    let full = SessionManager::open(&path).expect("full open");
+    let texts: Vec<String> = full
+        .build_context_entries()
+        .expect("context")
+        .iter()
+        .map(text_of)
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "before"),
+        "the torn entry must survive: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "after-reopen"),
+        "the appended entry must parse: {texts:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---------------------------------------------------------------------------
 // D10: directory disk usage is metadata-only
 // ---------------------------------------------------------------------------
@@ -3535,17 +3608,20 @@ fn session_entry_element_sizes_stay_small() {
         size_of::<CompactionEntry>()
     );
     println!("size_of(Message) = {}", size_of::<Message>());
-    // Guard rails, not exact pins: the loader's reserve multiplies these by
-    // the estimated entry count, and Arc<FileEntry> multiplies them by every
-    // resident entry.
+    // M60: the bounds now MATCH the sizes documented above (528/408). They
+    // used to allow 560/440 while the doc claimed 528/408, so a regression of
+    // 32 B per entry passed silently - exactly what this test exists to stop.
+    // The loader's reserve multiplies these by the entry count and
+    // Arc<FileEntry> by every resident entry, so per-entry growth compounds.
     assert!(
-        file_entry <= 560,
-        "FileEntry grew to {file_entry} B; box the dominant variant payload \
-         instead of re-inflating every per-entry allocation"
+        file_entry <= 528,
+        "FileEntry grew to {file_entry} B (documented max 528); box the \
+         dominant variant payload instead of re-inflating every allocation"
     );
     assert!(
-        stored <= 440,
-        "StoredMessage grew to {stored} B; box the dominant variant payload"
+        stored <= 408,
+        "StoredMessage grew to {stored} B (documented max 408); box the \
+         dominant variant payload"
     );
 }
 
@@ -3929,7 +4005,7 @@ fn the_file_streamed_walk_matches_the_resident_walk_across_a_damaged_row() {
 /// 1..=total, partial publishes only at the first / every
 /// `SESSION_LIST_PUBLISH_INTERVAL` / last file).
 #[test]
-fn list_sessions_scales_to_2000_files_with_stable_order_and_a_budget() {
+fn list_sessions_scales_to_2000_files_with_stable_order() {
     use std::io::Write as _;
 
     const COUNT: usize = 2000;
@@ -4019,9 +4095,14 @@ fn list_sessions_scales_to_2000_files_with_stable_order_and_a_budget() {
     assert_eq!(newest.message_count, 1);
     assert_eq!(newest.first_message, format!("scale {:04}", expected[0]));
     assert!(newest.name.is_none());
+    // M59: no wall-clock throughput gate. A 5s "budget" on a 2000-file
+    // listing measured the CI machine, not the code: it flaked under load and
+    // said nothing about the ORDER contract this test exists for. Keep only a
+    // hang detector, far outside any plausible runtime; throughput changes
+    // need a dedicated benchmark, not a correctness suite.
     assert!(
-        elapsed < Duration::from_secs(5),
-        "listing 2000 sessions took {elapsed:?} (budget 5s, warm directory)"
+        elapsed < Duration::from_secs(120),
+        "listing 2000 sessions must terminate (took {elapsed:?})"
     );
 
     let mut progress_calls = 0usize;
@@ -4684,7 +4765,10 @@ fn windowed_readers_pin_the_flag_and_widening_restores_the_bridge() {
 #[test]
 fn listing_and_continue_recent_order_by_in_file_activity() {
     let dir = temp_dir("activity-order");
-    let cwd = "C:\repo";
+    // L52: the old literal was "C:\repo", which Rust parses as "C:" + CR
+    // + "epo" (a carriage return, not a backslash). A raw string spells the
+    // intended Windows path.
+    let cwd = r"C:\repo";
     // B first (older activity), then A (newer activity).
     let mut b = SessionManager::create_with_id(cwd, &dir, "0192f100-2222-4222-8222-222222222222")
         .expect("create B");
@@ -4887,4 +4971,195 @@ fn appended_usage_counts_in_stats_and_the_per_model_breakdown() {
     // The same re-summed components are what `AgentSession::session_stats`
     // folds (`usage-totals.ts:22-28` adds components, never `totalTokens`);
     // that aggregate is asserted in `agent_session_accounting.rs`.
+}
+
+// ---------------------------------------------------------------------------
+// M26: switching files drops the outgoing tail-window state
+// ---------------------------------------------------------------------------
+
+/// M26: `set_session_file` must clear the paged tail window.
+///
+/// The window describes the OUTGOING file. Keeping it made the replacement
+/// transcript answer `is_paged() == true` forever: whole-file rewrites were
+/// refused as "paged cannot rewrite", `has_system_message` reported the stale
+/// skip flag, and the next prompt tried to widen a window that no longer named
+/// anything.
+#[test]
+fn switching_session_files_clears_the_paged_window() {
+    let dir = temp_dir("page-switch");
+    // A large paged source: > 4 KiB so `open_paged` keeps a tail window.
+    let mut source = SessionManager::create("C:/repo", &dir).unwrap();
+    source
+        .append_message(user_message(&"x".repeat(6_000)))
+        .unwrap();
+    source
+        .append_message(assistant_message("done", StopReason::Stop))
+        .unwrap();
+    let source_path = source.path().to_path_buf();
+
+    let mut paged = SessionManager::open_paged(&source_path, 512, 1).unwrap();
+    assert!(
+        paged.is_paged(),
+        "the fixture must arm a tail window (file: {} bytes)",
+        std::fs::metadata(&source_path).unwrap().len()
+    );
+
+    // A second, small session to switch to.
+    let mut target = SessionManager::create("C:/repo", &dir).unwrap();
+    target.append_message(user_message("small")).unwrap();
+    let target_path = target.path().to_path_buf();
+
+    paged.set_session_file(&target_path, None).unwrap();
+    assert!(
+        !paged.is_paged(),
+        "the tail window belongs to the outgoing file and must be dropped"
+    );
+    assert!(paged.paged_window().is_none());
+    // The switch is fully usable: the replacement transcript is whole-resident.
+    assert_eq!(
+        paged.build_session_messages().len(),
+        1,
+        "the switched manager addresses the replacement transcript"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M35: a failed startup pair never leaves a lone `model_change` root
+// ---------------------------------------------------------------------------
+
+/// M35: when the SECOND startup row fails, the FIRST is rolled back — memory
+/// AND bytes.
+///
+/// The pair is one startup state. A surviving lone `model_change` root made a
+/// later open read "the startup rows are already recorded", so the transcript
+/// permanently lacked its thinking-level row. The test also pins the byte
+/// side: the orphaned line must be truncated, or the next append would glue a
+/// second row onto a file that already claims one.
+///
+/// The fixture opens a HEADER-ONLY file — the shape where startup rows
+/// actually reach disk (`append_startup_state` is otherwise a memory-only
+/// leading-rows list until the first conversation message creates the file) —
+/// and arms the seam on the SECOND append, i.e. the pair's thinking-level row.
+fn header_only_session(dir: &Path, label: &str) -> SessionManager {
+    let path = dir.join(format!("{label}.jsonl"));
+    std::fs::write(&path, "").expect("create empty session file");
+    let session = SessionManager::open(&path).expect("open normalizes it to a header");
+    // (`entries()` hides the header, so a header-only manager reports none.)
+    assert!(session.entries().is_empty(), "header only");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap().lines().count(),
+        1,
+        "the header line is on disk"
+    );
+    session
+}
+
+#[test]
+fn a_failed_startup_pair_rolls_back_the_first_row() {
+    let dir = temp_dir("startup-rollback");
+    let mut session = header_only_session(&dir, "startup");
+    let path = session.path().to_path_buf();
+    let before = std::fs::read_to_string(&path).expect("header bytes");
+
+    // Let the pair's first append (model_change) land; fail the second.
+    session.fail_append_after_for_test(1, AppendFailure::BeforeWrite);
+    assert!(
+        session
+            .append_startup_state("anthropic", "claude-sonnet-4-5", "high")
+            .is_err(),
+        "the pair reports the injected failure"
+    );
+
+    // Memory state: the first row is gone again, so the transcript is a fresh
+    // session (nothing but the header).
+    assert!(
+        session.entries().is_empty(),
+        "the rolled-back pair left no rows: {:?}",
+        session.entries()
+    );
+
+    // Byte state: the orphaned model_change line was truncated, so the file is
+    // the header alone again (an orphan would make the next open see
+    // "already recorded" and drop the thinking-level row forever).
+    session.sync_now().ok();
+    let after = std::fs::read_to_string(&path).expect("after rollback");
+    assert_eq!(
+        after, before,
+        "the orphaned model_change line must be truncated away"
+    );
+}
+
+/// M35 (retry): after the rollback the same pair can be appended again, and
+/// the reopened transcript carries BOTH rows in order.
+#[test]
+fn startup_state_can_be_retried_after_a_failed_pair() {
+    let dir = temp_dir("startup-retry");
+    let mut session = header_only_session(&dir, "retry");
+
+    session.fail_append_after_for_test(1, AppendFailure::BeforeWrite);
+    assert!(
+        session
+            .append_startup_state("anthropic", "claude-sonnet-4-5", "high")
+            .is_err(),
+        "the first attempt fails on its second row"
+    );
+    assert!(
+        session
+            .append_startup_state("anthropic", "claude-sonnet-4-5", "high")
+            .unwrap(),
+        "the retry must see a fresh session and append both rows"
+    );
+
+    let path = session.path().to_path_buf();
+    session.sync_now().unwrap();
+    let lines = lines_of(&path);
+    let model_rows = lines
+        .iter()
+        .filter(|line| line["type"] == "model_change")
+        .count();
+    let thinking_rows = lines
+        .iter()
+        .filter(|line| line["type"] == "thinking_level_change")
+        .count();
+    assert_eq!(model_rows, 1, "exactly one model_change line: {lines:#?}");
+    assert_eq!(
+        thinking_rows, 1,
+        "the retry's thinking-level row landed: {lines:#?}"
+    );
+    // The file is valid JSONL: reopening sees both rows and no orphan.
+    let reopened = SessionManager::open(&path).unwrap();
+    let types: Vec<&str> = reopened
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            FileEntry::ModelChange(_) => Some("model_change"),
+            FileEntry::ThinkingLevelChange(_) => Some("thinking_level"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        types,
+        vec!["model_change", "thinking_level"],
+        "reopen order"
+    );
+}
+
+/// Seam self-check: the "fail from append N on" window must fail the Nth
+/// append and every later one, while earlier appends land.
+#[test]
+fn persistent_append_seam_fails_from_the_armed_index_on() {
+    let dir = temp_dir("seam-check");
+    let mut session = SessionManager::create("C:/repo", &dir).unwrap();
+    session.append_message(user_message("first")).unwrap();
+    session.fail_appends_after_for_test(1, AppendFailure::BeforeWrite);
+    // Append 2 (skip=1 -> one more passes) lands.
+    session.append_message(user_message("second")).unwrap();
+    // Appends 3 and 4 fail, and the seam does not consume itself.
+    assert!(session.append_message(user_message("third")).is_err());
+    assert!(session.append_message(user_message("fourth")).is_err());
+    assert_eq!(
+        session.entries().len(),
+        2,
+        "only the two pre-seam appends are stored"
+    );
 }

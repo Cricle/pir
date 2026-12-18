@@ -8,7 +8,7 @@ fn transition_table_matches_upstream() {
     for (from, allowed) in [
         (Pending, vec![Pending, InProgress, Completed, Deleted]),
         (InProgress, vec![InProgress, Pending, Completed, Deleted]),
-        (Completed, vec![Completed, Deleted]),
+        (Completed, vec![Completed, InProgress, Deleted]),
         (Deleted, vec![Deleted]),
     ] {
         for to in TaskStatus::ALL {

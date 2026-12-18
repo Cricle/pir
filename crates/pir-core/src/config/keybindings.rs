@@ -306,6 +306,13 @@ pub fn default_keys_for(action_id: &str) -> Option<Vec<String>> {
 pub struct LoadedKeybindings {
     /// Action id -> chord strings. Invalid chords are dropped.
     pub bindings: BTreeMap<String, Vec<String>>,
+    /// Post-migration RAW entries (legacy ids renamed, every value kept
+    /// verbatim). The startup rewrite uses this, not `bindings`: upstream
+    /// `migrateKeybindingsConfigFile` rewrites `migrateKeybindingsConfig`'s
+    /// `config`, which keeps invalid values (validation is the LOAD path's
+    /// `toKeybindingsConfig`, not the migration's), so a malformed entry must
+    /// survive the file rewrite for the user to see and fix.
+    pub raw: BTreeMap<String, Value>,
     /// Non-fatal problems (unparseable chords, invalid values).
     pub errors: Vec<String>,
     /// Whether a legacy action id was migrated (upstream `migrated`).
@@ -419,6 +426,9 @@ pub fn parse_keybindings(contents: &str) -> LoadedKeybindings {
         if name == "$schema" {
             continue;
         }
+        // The migration rewrite keeps every entry (invalid values included);
+        // only `bindings` below is filtered by validation.
+        loaded.raw.insert(name.clone(), value.clone());
         // An EXPLICIT empty list is an override that turns the id's default
         // chords off (upstream `rebuild`: `userKeys === undefined ? defaults :
         // normalizeKeys(userKeys)`), so it is kept even though it yields no
@@ -471,15 +481,8 @@ pub fn load_keybindings_file(agent_dir: &Path) -> LoadedKeybindings {
             "$schema".to_string(),
             Value::String(crate::config::schema::SCHEMA_BASE_URL_KEYBINDINGS.to_string()),
         );
-        for (name, chords) in &loaded.bindings {
-            out.insert(
-                name.clone(),
-                if chords.len() == 1 {
-                    Value::String(chords[0].clone())
-                } else {
-                    serde_json::to_value(chords).unwrap_or(Value::Null)
-                },
-            );
+        for (name, value) in &loaded.raw {
+            out.insert(name.clone(), value.clone());
         }
         if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(out)) {
             // Atomic: a crash mid-migration must not leave a truncated

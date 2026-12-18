@@ -299,15 +299,31 @@ pub async fn compact_paged_inputs(
     };
 
     let framing = SpanFraming::History;
+    // The model must never see (and therefore never paraphrase or duplicate)
+    // the deterministic evidence block; it is rebuilt from the messages.
+    let previous_summary_clean = previous_summary
+        .as_deref()
+        .map(super::evidence::strip_evidence_block);
     let mut chunker = StreamingChunker::new(
         model,
         config.reserve_tokens,
         framing,
-        previous_summary.as_deref(),
+        previous_summary_clean.as_deref(),
         Arc::clone(&complete),
     )
     .with_custom_instructions(custom_instructions);
     stats.chunk_cap_chars = chunker.budget_chars();
+    // Deterministic evidence: carried from the previous summary (parsed from
+    // its evidence section, which the summarizer never sees) plus everything
+    // visible in the streamed span and the split-turn prefix. Collected as the
+    // span streams so the prefix never becomes resident.
+    let mut evidence = super::evidence::EvidenceCollector::default();
+    evidence.merge(
+        previous_summary
+            .as_deref()
+            .and_then(super::evidence::parse_evidence_block)
+            .unwrap_or_default(),
+    );
 
     // The streamed span: the prefix (from the newest prefix compaction's cut
     // point, or the file start, to the resident window) followed by the
@@ -321,6 +337,7 @@ pub async fn compact_paged_inputs(
             limit,
             &mut chunker,
             &mut file_ops,
+            &mut evidence,
             &mut stats,
         )
         .await?;
@@ -331,11 +348,13 @@ pub async fn compact_paged_inputs(
             paged.page_start,
             &mut chunker,
             &mut file_ops,
+            &mut evidence,
             &mut stats,
         )
         .await?;
     }
     for message in preparation.messages_to_summarize.iter() {
+        evidence.push(message);
         chunker
             .push(message)
             .await
@@ -360,6 +379,9 @@ pub async fn compact_paged_inputs(
     // The split-turn prefix lives in the resident window: summarize it with the
     // resident (bounded) path and merge, exactly like the resident compaction.
     if preparation.is_split_turn && !preparation.turn_prefix_messages.is_empty() {
+        for message in preparation.turn_prefix_messages.iter() {
+            evidence.push(message);
+        }
         let (turn_prefix_text, turn_prefix_usage) = super::run_turn_prefix_summary(
             preparation.turn_prefix_messages.as_slice(),
             custom_instructions,
@@ -378,6 +400,7 @@ pub async fn compact_paged_inputs(
     // accounting and the streamed prefix added its tool calls on top; no
     // second extraction of the window span (the plan already did it).
     let (read_files, modified_files) = compute_file_lists(&file_ops);
+    summary.push_str(&super::evidence::format_evidence_block(&evidence.finish()));
     summary.push_str(&format_file_operations(&read_files, &modified_files));
 
     Ok(PagedCompaction {
@@ -788,6 +811,7 @@ async fn stream_span_into_chunker(
     limit: u64,
     chunker: &mut StreamingChunker<'_>,
     file_ops: &mut FileOperations,
+    evidence: &mut super::evidence::EvidenceCollector,
     stats: &mut PagedCompactionStats,
 ) -> Result<usize, PagedCompactionError> {
     let mut pushed = 0usize;
@@ -869,6 +893,7 @@ async fn stream_span_into_chunker(
                 {
                     let refs = [&message];
                     extract_file_ops_from_message_refs(refs.as_slice(), file_ops);
+                    evidence.push(&message);
                 }
                 // The message was parsed for this entry only: move it into the
                 // chunk window instead of cloning tool-result file contents.

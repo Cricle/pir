@@ -1101,6 +1101,71 @@ async fn dropped_native_dialog_emits_end_once() {
 /// A JS-face dialog keeps its prelude pair on the JS face: the native
 /// recorder must not observe a second copy, and the native dialog path must
 /// not invoke the JS handlers either.
+/// M27: a nested dialog that finishes last must still close the outer
+/// prompt's event pair when the outer dialog was cancelled first.
+///
+/// Upstream `withUIPrompt` keeps the start/end decision on the shared depth
+/// counter: the OUTERMOST dialog emits the start, and whichever dialog closes
+/// depth 0 emits the end. The native guard used to gate the end on the
+/// CLOSING dialog's own `start_emitted` flag, so if the outer dialog was
+/// cancelled while a nested one was still open, the nested dialog saw
+/// `start_emitted == false` and the `ui_prompt_end` was never dispatched —
+/// listeners stayed in the "a UI prompt is open" state forever.
+#[tokio::test(flavor = "current_thread")]
+async fn nested_dialog_cancelled_outer_still_emits_the_end_once() {
+    let fixture = NativeDialogFixture::new("dialog-nested-cancel-outer");
+    let ui = fixture.ui();
+
+    // Outer dialog: drive it to its wait so its `ui_prompt_start` fires.
+    let mut outer = Box::pin(ui.select(
+        "Outer",
+        &[SelectOption::new("First", "a")],
+        DialogOptions::default(),
+    ));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(matches!(outer.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(event_count(&fixture.events, "ui_prompt_start"), 1);
+
+    // Nested dialog: same scope, no second start (depth 2).
+    let mut inner = Box::pin(ui.confirm("Inner", "sure?", DialogOptions::default()));
+    assert!(matches!(inner.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(
+        event_count(&fixture.events, "ui_prompt_start"),
+        1,
+        "only the outermost prompt starts the pair"
+    );
+
+    // Cancel the OUTER dialog first.
+    drop(outer);
+
+    // Finish the nested dialog: this closes depth 0 and must emit the end.
+    let requests = fixture.requests();
+    let confirm_id = requests
+        .iter()
+        .find(|(_, kind, _)| kind == "confirm")
+        .map(|(id, _, _)| *id)
+        .expect("the nested confirm request");
+    assert!(fixture.respond(confirm_id, Value::Null));
+    assert_eq!(
+        inner.await.expect("the nested confirm resolves"),
+        None,
+        "cancel maps to None"
+    );
+
+    wait_for_count(&fixture.events, "ui_prompt_end", 1).await;
+    assert_eq!(
+        event_count(&fixture.events, "ui_prompt_end"),
+        1,
+        "exactly one end closes the outer scope"
+    );
+    assert_eq!(
+        payloads(&fixture.events, "ui_prompt_end")[0]["kind"],
+        json!("select"),
+        "the end carries the OUTER prompt's identity, not the nested one's"
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn js_dialogs_are_not_double_emitted() {
     let temp = TempDir::new("js-dialog");
@@ -2619,5 +2684,84 @@ async fn terminal_input_reaches_the_native_fan_out_exactly_once() {
         terminal[0].1,
         json!({ "data": "!" }),
         "the native payload is the canonical raw chunk"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M9: concurrent FIRST init-hook passes run exactly once
+// ---------------------------------------------------------------------------
+
+/// M9: `run_init_hooks` was a check-then-act race on the `init_hooks_run`
+/// atomic: two callers arriving on the first dispatch both observed `false`
+/// and each ran every plugin's `on_init`, so a side-effecting hook (listener
+/// registration, a file write) executed twice. The pass is serialized now; the
+/// loser observes the completed flag and returns empty.
+///
+/// The hook is async and waits on a channel whose sender the test drops only
+/// after both callers are inside `run_init_hooks`, so pre-fix both pass the
+/// guard before either finishes. The assertion is on the observable side
+/// effect count, not on timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_first_init_hook_passes_run_exactly_once() {
+    use tokio::sync::Notify;
+
+    struct SlowInit {
+        info: PluginInfo,
+        runs: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl AgentPlugin for SlowInit {
+        fn info(&self) -> &PluginInfo {
+            &self.info
+        }
+
+        fn on_init(&self) -> PluginFuture<'_, anyhow::Result<()>> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                // Announce that a pass is RUNNING, then hold until released.
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        }
+    }
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let host = Arc::new(PluginHost::build(
+        None,
+        vec![Arc::new(SlowInit {
+            info: PluginInfo::inline("m9-slow-init"),
+            runs: Arc::clone(&runs),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }) as Arc<dyn AgentPlugin>],
+    ));
+
+    let first = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.run_init_hooks().await }
+    });
+    // Let the first pass reach the hook before starting the second caller.
+    entered.notified().await;
+    let second = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.run_init_hooks().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // Release the first pass; a serialized second caller then observes the
+    // completed flag instead of starting its own.
+    release.notify_waiters();
+    let (a, b) = (first.await.expect("first"), second.await.expect("second"));
+
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "on_init must run once across concurrent first callers (a={a:?}, b={b:?})"
     );
 }

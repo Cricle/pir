@@ -66,7 +66,12 @@ pub mod settings_defaults {
     pub const EDITOR_PADDING_X: u32 = 0;
     pub const OUTPUT_PAD: u8 = 1;
     pub const AUTOCOMPLETE_MAX_VISIBLE: u32 = 5;
-    pub const CACHE_WARMING: &str = "streaming";
+    /// M16: `SettingsManager::cache_warming_mode` falls back to
+    /// `CacheWarmingMode::Idle` when the key is absent, but the schema
+    /// advertised "streaming" — a settings UI built from the schema showed one
+    /// default and the runtime used another. The published default now names
+    /// what the runtime actually does.
+    pub const CACHE_WARMING: &str = "idle";
     pub const TUI_MODE: &str = "fullscreen";
     pub const FULLSCREEN_EXIT_OUTPUT: &str = "transcript";
     /// `auto` shows the scrollbar only on overflow; no effect in regular TUI mode.

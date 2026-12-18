@@ -34,6 +34,11 @@ half = { version = "2.7.1", optional = true }
 bytes = { version = "1", optional = true, default-features = false }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt-multi-thread"] }
 
+[dev-dependencies]
+# Used exclusively by the in-crate unit tests (geometry/float comparisons).
+approx = "0.5"
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+
 [features]
 default = ["std"]
 

@@ -732,7 +732,7 @@ mod shim_deflate {
     const GOLDEN: [(&str, &str); 90] = [
         (
             "abort_global.js.txt",
-            "ab7be26a59e5f548630e45cba5636c649b5b352b1cf9a1cbd96217bf7d49458c",
+            "a45511320868e56edbd4a1c6e58ef3f70e6b374a6af6e927afa2e89565c85fd3",
         ),
         (
             "assert_shim.js.txt",
@@ -804,7 +804,7 @@ mod shim_deflate {
         ),
         (
             "fetch_global.js.txt",
-            "c5345944297059fa5397b42cb4deffc2ad3f3732fe1d140e1cfef97d5e58cf9f",
+            "690b6c4237f56dbb3eca98a6baf26abffab0523c43a730c2545a32940589ba2f",
         ),
         (
             "fs_promises_shim.js.txt",
@@ -812,7 +812,7 @@ mod shim_deflate {
         ),
         (
             "fs_shim.js.txt",
-            "1ab592fa56956c308b484a08d6227629679559e0e421b68c218a91dd48a9e26a",
+            "1f71f1e7b4f56fb4c0d49a8d6207878f18829987e56b340d5c2db50779fc9f0f",
         ),
         (
             "http2_shim.js.txt",
@@ -840,7 +840,7 @@ mod shim_deflate {
         ),
         (
             "http_shim.js.txt",
-            "5fa0b1cbf72d97e4d9fbef18e01379dbf5e3d3c305a2ccd33e54b730346300b9",
+            "f2d8d8dc1b044aa66e04e132636bf2450980ba498c9921a60463ef24f456d2ff",
         ),
         (
             "https_shim.js.txt",
@@ -856,7 +856,7 @@ mod shim_deflate {
         ),
         (
             "intl_pad.js.txt",
-            "1139016f3ad9f4487a3b4a0ab73bb7e98fa54b95d05075cb2c9a257a14e5218f",
+            "dceb86b35f6ad0026195f4d6460a090fc12b96ea77f2b0572d281f404e68805f",
         ),
         (
             "module_shim.js.txt",
@@ -904,23 +904,23 @@ mod shim_deflate {
         ),
         (
             "pi_chord_shim.js.txt",
-            "82fb8263d03592c6cba0bc6427baf1e520d4fc327f7f7c4b39a8b9b400bf802e",
+            "3e5de3aa59940e23ea5066e971b96ae2892cee2da822410c2b8e5a355639cbb5",
         ),
         (
             "pi_codemode_shim.js.txt",
-            "fd434eb9cb832ea37713e80257a0771f87c4739d899cbbae1eb352fa781452b9",
+            "77e41271c33b4aa15994b118557e0a6ae8da24f675f4e9fbda294ba7a1b22de9",
         ),
         (
             "pi_coding_agent_shim.js.txt",
-            "ef98c53b34d23d9871ab5583efe4f714ebc776a211dc259614dff3221fe32f90",
+            "ca59fb55fc2c99d3d9f4a53ee6c1e0a881db0bad4e70e679f9e28e25108206b4",
         ),
         (
             "pi_durable_env_shim.js.txt",
-            "a09d5fa2b344054645da84540c900f129feb728485ee6bd1f8b3439ec7684f13",
+            "9c5e5f88b448b48914cc6109c6aa13b172002cebbf01a64c8fc89d86f66b1c5f",
         ),
         (
             "pi_durable_shim.js.txt",
-            "86ab7ec512902e7106cd06b462874ffc99c78a6e2eaf49c28755af0aebb0b8ec",
+            "930fc662e7ea31f91cf35843983dfc69b94ccfdc26c19f6209d99b2f151b2076",
         ),
         (
             "pi_durable_throws_shim.js.txt",
@@ -980,7 +980,7 @@ mod shim_deflate {
             // are published on `globalThis`.
             // PIR-BIN-158: `registerCommand` now rejects a handler-less
             // command at registration time (upstream `loader.ts`).
-            "564a3ccd420c60d335cd72344c0117ef0822af5c36fc011732bec5c495eadac0",
+            "564a537a9325c8e7c62060ca2d2d571d86959dc85015e773636779830b4d2682",
         ),
         (
             "process_global_stub.js.txt",
@@ -1000,7 +1000,7 @@ mod shim_deflate {
         ),
         (
             "readline_promises_shim.js.txt",
-            "93fd6b57c124a60523dfc50d6227b716179358034f16975c4c5a00dc0d1c03aa",
+            "4b8e83374178b41c1ac03fde8b255b2888e18d06859eb92b9cfd6ad8b05dba19",
         ),
         (
             "readline_shim.js.txt",
@@ -1040,7 +1040,7 @@ mod shim_deflate {
         ),
         (
             "stream_shim.js.txt",
-            "ae3d9c38ecdd30378b8cad02175dcd38bc3d7047aacabd2b0131f91b4cddb43a",
+            "1be00c449547808c1d6bb0846283d60df5a1aedef928d9f93173bc979b939fc1",
         ),
         (
             "stream_web_shim.js.txt",
@@ -1092,7 +1092,7 @@ mod shim_deflate {
         ),
         (
             "url_shim.js.txt",
-            "e140aa3883ec3d75ab9e9879fb8c77b2a2bebfca6ef3a3d337b057bf14192ab3",
+            "6592aee54114bae55ef28b7bf3aa5e61be9a4a6a9fcc7721d72ba421745b5b6c",
         ),
         (
             "util_shim.js.txt",
@@ -1116,7 +1116,7 @@ mod shim_deflate {
         ),
         (
             "web_streams.js.txt",
-            "b8b7c8ebb76f834464407d190517b899b884873ceb58c46b5115b6df8275920f",
+            "5d0ce9a25734e3e0c3f37ce77671c9f89affc03a35c76c90f75edbf2858132eb",
         ),
         (
             "webcompat_globals.js.txt",
@@ -1200,6 +1200,40 @@ mod shim_deflate {
         for (name, _) in GOLDEN {
             assert!(seen.contains(name), "{name} is not embedded by the crate");
         }
+    }
+
+    /// `PIR_EXT_SHIM_SRC=1` is the edit-test loop the node suite relies on (it
+    /// runs with the switch enabled by default). After the runtime-crate split
+    /// the override still resolved `src/extensions/api/js/<name>` — a path that
+    /// no longer exists — so every lookup fell back to the embedded blob and
+    /// the switch silently did nothing. Pin the on-disk path for every shim.
+    #[test]
+    fn dev_shim_source_override_resolves_every_shim_on_disk() {
+        use pir::extensions::api::node_shims;
+
+        let mut missing = Vec::new();
+        for (name, _) in pir::extensions::api::all_shims() {
+            let path = node_shims::dev_shim_path(name);
+            if !path.is_file() {
+                missing.push(format!("{} ({})", name, path.display()));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "PIR_EXT_SHIM_SRC would silently fall back to the embedded blob \
+             for these shims: {missing:?}"
+        );
+
+        // The prelude goes through `dev_override_source`, not `Shim::source`
+        // (the boot path used to read the cache directly and ignore the
+        // switch). With the variable unset the helper must return the exact
+        // embedded bytes, so the switch cannot change production behavior.
+        let prelude = pir::extensions::api::HOST_PRELUDE.source().to_owned();
+        assert_eq!(
+            node_shims::dev_override_source(&pir::extensions::api::HOST_PRELUDE),
+            prelude,
+            "with PIR_EXT_SHIM_SRC unset the override must be byte-identical"
+        );
     }
 
     /// AOT bytecode: every virtual module has a blob compiled under its
@@ -1517,6 +1551,75 @@ mod shim_deflate {
             eprintln!("[regen] {out}: {} -> {} bytes", source.len(), blob.len());
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// (url) the pure-JS form encoder (M36)
+// ---------------------------------------------------------------------------
+
+/// `URLSearchParams.toString` in a bare engine (no host `__pirUrl*` entries)
+/// must use the WHATWG form-urlencoded set: `*` stays literal while `! ' ( )
+/// ~` are percent-encoded (`encodeURIComponent` keeps all five). The native
+/// Rust encoder already matches node; this locks the JS fallback, which only
+/// runs when the host fast path is absent.
+#[test]
+fn url_searchparams_js_form_encoder_leaves_star_literal() {
+    use pir::extensions::api::node_shims;
+
+    struct ShimResolver;
+    impl rquickjs::loader::Resolver for ShimResolver {
+        fn resolve<'js>(
+            &mut self,
+            _ctx: &rquickjs::Ctx<'js>,
+            _base: &str,
+            name: &str,
+            _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+        ) -> rquickjs::Result<String> {
+            Ok(name.to_owned())
+        }
+    }
+
+    struct ShimLoader;
+    impl rquickjs::loader::Loader for ShimLoader {
+        fn load<'js>(
+            &mut self,
+            ctx: &rquickjs::Ctx<'js>,
+            name: &str,
+            _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+        ) -> rquickjs::Result<rquickjs::Module<'js, rquickjs::module::Declared>> {
+            // Only the shims this probe imports need real sources.
+            let source = match name {
+                "@node/url" | "@node/path" | "@node/querystring" => node_shims::source_for(name)
+                    .unwrap_or_else(|| panic!("{name}: no embedded shim source")),
+                _ => "export default undefined;".to_owned(),
+            };
+            rquickjs::Module::declare(ctx.clone(), name, source)
+        }
+    }
+
+    let rt = rquickjs::Runtime::new().expect("runtime");
+    rt.set_loader(ShimResolver, ShimLoader);
+    let ctx = rquickjs::Context::full(&rt).expect("context");
+    ctx.with(|ctx| {
+        // Bare engine: no host URL entries, so the shim uses its JS encoder.
+        let module = rquickjs::Module::declare(
+            ctx.clone(),
+            "@node/url",
+            node_shims::source_for("@node/url").expect("url shim source"),
+        )
+        .expect("declare url shim");
+        let (_, promise) = module.eval().expect("evaluate url shim");
+        promise.finish::<()>().expect("url shim resolves");
+        let text: String = ctx
+            .eval::<String, _>(
+                r#"new URLSearchParams([["k", "~!*'() -._"], ["a b", "c+d"], ["%", "%"]]).toString()"#,
+            )
+            .expect("URLSearchParams eval");
+        assert_eq!(
+            text, "k=%7E%21*%27%28%29+-._&a+b=c%2Bd&%25=%25",
+            "the bare-engine form encoder must match node"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------

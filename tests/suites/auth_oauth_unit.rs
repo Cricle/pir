@@ -368,12 +368,39 @@ fn oauth_provider_list_matches_flow_registry() {
     assert!(oauth_flow_for("made-up", None).is_none());
 }
 
+/// M2: the caller's window is honored exactly; it is not floored at five
+/// minutes.
+///
+/// The old body applied `.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS)`, so an
+/// explicit `0` — "refresh only once the token has genuinely expired" — was
+/// silently raised to five minutes, and this very test asserted that wrong
+/// behavior (a token with 4 minutes left had to count as expired). A negative
+/// value is the documented "use the default" spelling.
 #[test]
-fn oauth_expiry_window_includes_five_minutes() {
-    let credential = OAuthCredential::new("a", "r", pir::ai::util::now_ms() as i64 + 4 * 60 * 1000);
-    assert!(oauth_expires_soon(&credential, 0));
-    let fresh = OAuthCredential::new("a", "r", pir::ai::util::now_ms() as i64 + 60 * 60 * 1000);
-    assert!(!oauth_expires_soon(&fresh, 0));
+fn oauth_expiry_window_is_the_callers_exact_margin() {
+    let now = pir::ai::util::now_ms() as i64;
+    let four_minutes_left = OAuthCredential::new("a", "r", now + 4 * 60 * 1000);
+    // Explicit zero: still valid, so no refresh.
+    assert!(
+        !oauth_expires_soon(&four_minutes_left, 0),
+        "a token with 4 minutes left is NOT expired under a 0ms window"
+    );
+    // A one-minute window still leaves it valid; a five-minute window does not.
+    assert!(!oauth_expires_soon(&four_minutes_left, 60 * 1000));
+    assert!(oauth_expires_soon(&four_minutes_left, 5 * 60 * 1000));
+
+    // An already-expired token reports expired under every non-negative window.
+    let expired = OAuthCredential::new("a", "r", now - 1000);
+    assert!(oauth_expires_soon(&expired, 0));
+    assert!(oauth_expires_soon(&expired, 60 * 1000));
+
+    // Negative = "unspecified": the upstream five-minute default applies.
+    assert!(
+        oauth_expires_soon(&four_minutes_left, -1),
+        "a negative margin falls back to the upstream default window"
+    );
+    let fresh = OAuthCredential::new("a", "r", now + 60 * 60 * 1000);
+    assert!(!oauth_expires_soon(&fresh, -1));
 }
 
 // ---------------------------------------------------------------------------

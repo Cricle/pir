@@ -907,6 +907,111 @@ async fn builtin_only_session_delivers_session_level_events_once() {
     assert_eq!(ui["message"], json!("Continue?"));
 }
 
+/// The TUI's normal shape is a builtin-only plan (plan-only handle) WITH a
+/// presentation sink. Its `ctx.ui.notify` notices must stay in the shared
+/// queue for the TUI's own per-tick drain: the headless mirror used to treat
+/// "no JS runtime" as "no UI" and swallowed the queued notices at run
+/// boundaries (a foreman delivery report posted at settle vanished).
+#[tokio::test]
+async fn a_plan_only_handle_with_ui_keeps_its_presentation_queue() {
+    let temp = TempDir::new("plan-only-ui");
+    let (recorder, _recorded) = RecordingPlugin::new();
+
+    let mut config = extension_config(&temp.0);
+    config.mode = "interactive".to_owned();
+    config.has_ui = true;
+    let handle = ExtensionHandle::start_plan_only(config);
+    assert!(!handle.has_js_runtime(), "the plan is builtin-only");
+
+    let session = AgentSession::new_with_plugins(
+        AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: Arc::new(ProviderRegistry::default()),
+            model: fake_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: heartbeat_registry(),
+            session: None,
+            compaction: None,
+            max_turns: 4,
+            system_prompt: Some("plan-only ui test".into()),
+            cwd: Some(temp.0.clone()),
+            event_stream: Some(shared_scripted_stream()),
+            extensions: Some(handle.clone()),
+            tool_selection: None,
+            phone_child: None,
+        },
+        vec![Arc::new(recorder)],
+    );
+
+    // The host sees the TUI's posture even though it has no JS face.
+    let host = session.plugin_host().expect("plugin host");
+    assert!(host.has_ui(), "a plan-only handle still carries `has_ui`");
+    assert!(host.js_handle().is_none(), "no QuickJS face");
+
+    // A notify queued through the live UI service is NOT consumed by the
+    // session's headless notification mirror.
+    session.apply_pending_extension_notifications().await;
+    let ui = host.context().expect("bound context").ui_arc().expect("ui");
+    ui.notify(pir::plugins::services::NotifyLevel::Info, "delivery report");
+    session.apply_pending_extension_notifications().await;
+
+    let notices: Vec<String> = handle
+        .take_notifications(|notification| matches!(notification, Notification::Notify { .. }))
+        .into_iter()
+        .filter_map(|notification| match notification {
+            Notification::Notify { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        vec!["delivery report".to_owned()],
+        "the UI host owns its presentation queue; the headless mirror must not steal it"
+    );
+
+    // The same handle without `has_ui` still mirrors (the headless contract).
+    let headless = ExtensionHandle::start_plan_only(extension_config(&temp.0));
+    let session = AgentSession::new_with_plugins(
+        AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: Arc::new(ProviderRegistry::default()),
+            model: fake_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: heartbeat_registry(),
+            session: None,
+            compaction: None,
+            max_turns: 4,
+            system_prompt: Some("headless test".into()),
+            cwd: Some(temp.0.clone()),
+            event_stream: Some(shared_scripted_stream()),
+            extensions: Some(headless.clone()),
+            tool_selection: None,
+            phone_child: None,
+        },
+        vec![Arc::new(RecordingPlugin::new().0)],
+    );
+    session.apply_pending_extension_notifications().await;
+    let ui = session
+        .plugin_host()
+        .expect("plugin host")
+        .context()
+        .expect("bound context")
+        .ui_arc()
+        .expect("ui");
+    ui.notify(pir::plugins::services::NotifyLevel::Info, "headless notice");
+    session.apply_pending_extension_notifications().await;
+    assert!(
+        headless
+            .take_notifications(|notification| {
+                matches!(notification, Notification::Notify { .. })
+            })
+            .is_empty(),
+        "a headless presentation queue is still mirrored to the native fan-out"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 4. Session-level events: one copy per face with a JS runtime
 // ---------------------------------------------------------------------------

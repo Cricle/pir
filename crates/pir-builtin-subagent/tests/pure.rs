@@ -155,3 +155,83 @@ fn truncation_is_utf8_safe() {
 fn plugin_identity() {
     assert_eq!(SubagentPlugin::new().info().path, "builtin:subagent");
 }
+
+/// Serialized size of a retained transcript as the budget loop accounts for
+/// it: the messages plus one separator between each pair.
+fn retained_budget_bytes(retained: &serde_json::Value) -> usize {
+    let rows = retained.as_array().expect("array");
+    let message_bytes: usize = rows
+        .iter()
+        .map(|row| {
+            serde_json::to_string(row)
+                .map(|text| text.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    message_bytes + rows.len().saturating_sub(1)
+}
+
+/// M12: the trim loop must actually bring the transcript UNDER the budget.
+///
+/// The pre-fix guard compared `retained.len() - dropped` while `retained` was
+/// already shrinking by every removal, so each drop was subtracted twice and
+/// the loop quit after roughly half the needed removals — leaving the details
+/// payload well above `PER_TASK_OUTPUT_CAP` whenever the transcript was long.
+#[test]
+fn budget_trim_brings_a_long_transcript_under_the_cap() {
+    use pir_builtin_subagent::{bounded_messages_json, PER_TASK_OUTPUT_CAP};
+    let mut messages = vec![json!({"role": "system", "content": [{"type": "text", "text": "s"}]})];
+    for index in 0..40 {
+        // Non-final text is capped to 8 KiB, so 40 of them are ~320 KiB: the
+        // loop has to remove most of them.
+        messages.push(json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "x".repeat(8 * 1024)}],
+            "index": index,
+        }));
+    }
+    let (retained, dropped) = bounded_messages_json(&messages);
+    let rows = retained.as_array().expect("array");
+    assert_eq!(rows[0]["role"], "system", "system message survives");
+    assert_eq!(
+        rows.len(),
+        41 - dropped,
+        "every reported drop removed exactly one message"
+    );
+    assert!(
+        retired_within_budget(&retained, PER_TASK_OUTPUT_CAP),
+        "the retained transcript is {} bytes, over the {PER_TASK_OUTPUT_CAP}-byte cap:          {dropped} messages dropped, {} retained",
+        retained_budget_bytes(&retained),
+        rows.len()
+    );
+}
+
+fn retired_within_budget(retained: &serde_json::Value, cap: usize) -> bool {
+    let rows = retained.as_array().expect("array");
+    rows.len() == 1 || retained_budget_bytes(retained) <= cap
+}
+
+/// M12: the final message is NEVER dropped, even when it alone exceeds the
+/// budget and follows only a system message.
+#[test]
+fn budget_trim_never_drops_the_final_message() {
+    use pir_builtin_subagent::{bounded_messages_json, PER_TASK_OUTPUT_CAP};
+    let huge = "y".repeat(PER_TASK_OUTPUT_CAP * 2);
+    let messages = vec![
+        json!({"role": "system", "content": [{"type": "text", "text": "s"}]}),
+        // The last assistant message keeps its full text, so this tail alone
+        // is over the cap; the loop must leave it alone.
+        json!({"role": "assistant", "content": [{"type": "text", "text": huge}]}),
+    ];
+    let (retained, dropped) = bounded_messages_json(&messages);
+    let rows = retained.as_array().expect("array");
+    assert_eq!(rows.len(), 2, "nothing was dropped: {rows:#?}");
+    assert_eq!(dropped, 0);
+    assert_eq!(rows[1]["role"], "assistant");
+    assert!(
+        rows[1]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.len() > PER_TASK_OUTPUT_CAP),
+        "the oversized final message is retained whole"
+    );
+}

@@ -1235,7 +1235,7 @@ pub fn settings_schema() -> Value {
                 "autoRecallMinScore": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Minimum top BM25 score for automatic recall when no frame exists. Default 1.0.",
+                    "description": "Minimum top BM25 score for automatic recall when no frame exists. Default 0.3.",
                     "default": 0.3,
                 },
                 "autoRecallMinPromptChars": {
@@ -1957,6 +1957,7 @@ const THEME_COLORS: &[(&str, &str, bool)] = &[
     ("toolPendingBg", "Tool execution box (pending state)", true),
     ("toolSuccessBg", "Tool execution box (success state)", true),
     ("toolErrorBg", "Tool execution box (error state)", true),
+    ("toolBlockedBg", "Tool execution box (blocked, awaiting approval state)", true),
     ("toolTitle", "Tool execution box title color", true),
     ("toolOutput", "Tool execution box output text color", true),
     ("mdHeading", "Markdown heading text", true),

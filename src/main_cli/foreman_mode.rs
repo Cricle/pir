@@ -271,6 +271,53 @@ async fn run_logs(jobs: &pir::jobs::JobStore, job: &str, follow: bool) -> pir::R
     }
 }
 
+/// The transcript turn one decided approval writes (the live plugin's
+/// `send_approval_message` text, detached-CLI form).
+fn decision_text(record: &pir::foreman::ForemanApproval, approved: bool) -> String {
+    if record.kind == "plan" && approved {
+        let mut text = format!(
+            "PLAN APPROVED: `{}` ({}).
+
+{}
+
+Implement this plan now and verify the result.",
+            record.id,
+            record.summary,
+            record.plan.as_deref().unwrap_or("(see session transcript)")
+        );
+        if let Some(verification) = record
+            .verification
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            text.push_str(
+                "
+
+Execution verification criteria (a real tool result must show success):
+",
+            );
+            text.push_str(verification);
+        }
+        text
+    } else if record.kind == "plan" {
+        format!(
+            "PLAN DENIED: `{}` ({}). Revise the plan and submit it again, or ask a clarifying question.",
+            record.id, record.summary
+        )
+    } else if approved {
+        format!(
+            "FOREMAN APPROVAL APPROVED: `{}` ({}). Retry that worker delegation now, then              run the independent reviewer before finishing.",
+            record.id, record.summary
+        )
+    } else {
+        format!(
+            "FOREMAN APPROVAL DENIED: `{}` ({}). Do not retry; choose another approach.",
+            record.id, record.summary
+        )
+    }
+}
+
 async fn run_decision(
     jobs: &pir::jobs::JobStore,
     session_dir: &Path,
@@ -318,10 +365,25 @@ async fn run_decision(
     // TUI's next snapshot to overwrite the external decision.
     let mut manager = SessionManager::open(&session_path)?;
     manager.ensure_exclusive_writer()?;
-    let decisions = pir::foreman::decide_approval(
+    // M75/L25: the transcript turn is written BEFORE the decision consumes
+    // it. A failed append leaves the request pending and the command retryable
+    // (see `decide_approval_with_transcript`).
+    let decisions = pir::foreman::decide_approval_with_transcript(
         &session_path,
         if all { None } else { id.as_deref() },
         approved,
+        |record| {
+            let text = decision_text(record, approved);
+            manager
+                .append_custom_message_entry(
+                    "foreman_approval",
+                    json!(text),
+                    true,
+                    Some(json!({"id": record.id, "state": if approved { "approved" } else { "denied" }, "kind": record.kind})),
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
     )
     .map_err(anyhow::Error::msg)?;
     if decisions.is_empty() {
@@ -334,50 +396,6 @@ async fn run_decision(
             ),
             None => "no pending approvals to decide".to_owned(),
         });
-    }
-    for record in &decisions {
-        let text = if record.kind == "plan" && approved {
-            let mut text = format!(
-                "PLAN APPROVED: `{}` ({}).\n\n{}\n\nImplement this plan now and verify the result.",
-                record.id,
-                record.summary,
-                record.plan.as_deref().unwrap_or("(see session transcript)")
-            );
-            if let Some(verification) = record
-                .verification
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                text.push_str(
-                    "\n\nExecution verification criteria (a real tool result must show success):\n",
-                );
-                text.push_str(verification);
-            }
-            text
-        } else if record.kind == "plan" {
-            format!(
-                "PLAN DENIED: `{}` ({}). Revise the plan and submit it again, or ask a clarifying question.",
-                record.id, record.summary
-            )
-        } else if approved {
-            format!(
-                "FOREMAN APPROVAL APPROVED: `{}` ({}). Retry that worker delegation now, then \
-                 run the independent reviewer before finishing.",
-                record.id, record.summary
-            )
-        } else {
-            format!(
-                "FOREMAN APPROVAL DENIED: `{}` ({}). Do not retry; choose another approach.",
-                record.id, record.summary
-            )
-        };
-        manager.append_custom_message_entry(
-            "foreman_approval",
-            json!(text),
-            true,
-            Some(json!({"id": record.id, "state": record.state, "kind": record.kind})),
-        )?;
     }
     let cwd = manager.cwd().to_owned();
     drop(manager);

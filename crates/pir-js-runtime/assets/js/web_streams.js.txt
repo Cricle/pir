@@ -115,9 +115,13 @@
   function pirCancelStream(stream, reason) {
     if (stream.__closed) return Promise.resolve();
     stream.__closed = true;
+    // WHATWG ReadableStreamCancel closes the stream: every pending read
+    // request resolves `{value: undefined, done: true}`. Rejecting them left
+    // `await reader.read()` throwing on a cancelled-but-not-errored stream,
+    // where node resolves done.
     const pending = stream.__pendingReads;
     while (pending.length > 0) {
-      pending.shift().fail(new TypeError("Reader was cancelled"));
+      pending.shift().done();
     }
     const source = stream.__source;
     if (source && typeof source.cancel === "function") {
@@ -254,8 +258,22 @@
       });
     }
     pipeThrough(transform) {
-      this.pipeTo(transform.writable);
-      return transform.readable;
+      // H8: `pipeTo` returns a promise that rejects when the source read or
+      // a destination write fails. Swallowing it left the caller with a
+      // readable that never errors nor closes (a hung pipeline); on failure
+      // error the transform's readable side and re-throw through the
+      // returned promise's cancellation path.
+      const readable = transform.readable;
+      const piped = this.pipeTo(transform.writable);
+      if (piped && typeof piped.catch === "function") {
+        piped.catch((error) => {
+          try {
+            const controller = readable.__controller;
+            if (controller) controller.error(error);
+          } catch { /* already closed */ }
+        });
+      }
+      return readable;
     }
     tee() {
       throw new TypeError("ReadableStream.tee is not supported by the pir extension runtime");

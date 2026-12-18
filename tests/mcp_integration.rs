@@ -883,15 +883,16 @@ async fn stdio_slow_call_does_not_block_a_concurrent_ping() {
             .call_tool("slow", &json!({ "text": "first" }))
             .await
     });
-    let start = std::time::Instant::now();
     client
         .ping()
         .await
         .expect("ping resolves while a call is pending");
-    let elapsed = start.elapsed();
+    // L48: the signal is "the slow call is STILL in flight when the ping
+    // returns", not a wall-clock budget. The mock holds the slow response for
+    // 500ms; a 400ms elapsed bound raced the scheduler on a loaded box.
     assert!(
-        elapsed < Duration::from_millis(400),
-        "ping blocked behind the slow call for {elapsed:?}"
+        !slow.is_finished(),
+        "ping must resolve while the slow call is still pending"
     );
     // The slow call still gets its own (delayed) response.
     let slow = slow.await.expect("join").expect("slow call");

@@ -408,8 +408,13 @@ impl RawRuntime {
         let status = unsafe {
             qjs::JS_SetJitBackend(self.rt.as_ptr(), core::ptr::null(), core::ptr::null_mut())
         };
+        // L55: whether or not QuickJS accepts the detach, the backend allocation
+        // must be released before `JS_FreeRuntime` destroys the engine state it
+        // was attached to. Keeping it in `self` would drop it after the runtime
+        // has already been freed, which can call back into a freed engine.
+        let backend = self.jit_backend.take();
+        drop(backend);
         if status == qjs::JS_JIT_BACKEND_OK {
-            drop(self.jit_backend.take());
             Ok(())
         } else {
             Err(super::JitBackendAttachError::EngineRejected)

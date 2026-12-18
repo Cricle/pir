@@ -47,7 +47,9 @@ OPS = [
     ("wait", 3.0),
     ("wait_quiet", 4),
     ("snap", "s71_pending"),
-    ("log", "approve: the contract starts in normal mode"),
+    ("log", "dismiss the auto-opened plan panel, then approve via /plan approve"),
+    ("send", b"\x1b"),
+    ("wait", 1.0),
     ("send", b"/plan approve\r"),
     ("wait", 3.0),
     ("wait_quiet", 4),
@@ -65,7 +67,7 @@ OPS = [
     ("snap", "s71_closed"),
 ]
 CHECKS = [
-    ("screen_contains", "s71_pending", "PLAN APPROVAL"),
+    ("screen_contains", "s71_pending", "awaiting approval"),
     # After approval the band carries the contract's step progress and the
     # plan's check, all on ONE row with the panel chord.
     ("screen_contains", "s71_running", "steps"),

@@ -2598,6 +2598,68 @@ async fn client_write_timeout_drops_transport_and_never_reuses_half_frame() {
 }
 
 // ---------------------------------------------------------------------------
+// L21: the AUTH preface write is bounded by the request timeout
+// ---------------------------------------------------------------------------
+
+/// A duplex pipe with a tiny capacity stands in for a socket whose peer never
+/// reads: the preface cannot fit, so the write can only end through the
+/// deadline. The old code awaited the write with no deadline at all, so the
+/// handshake hung on a connection that looked healthy (the hello read's own
+/// timeout never got a chance to run).
+#[tokio::test]
+async fn auth_preface_write_is_bounded_by_the_request_timeout() {
+    use pir::client::write_auth_preface;
+
+    // Never read from `peer`: capacity 1 means the first byte fills the pipe
+    // and `write_all` of the rest blocks forever without the deadline.
+    let (mut client_half, peer) = tokio::io::duplex(1);
+    let token = "t".repeat(4096);
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        write_auth_preface(&mut client_half, &token, Duration::from_millis(100)),
+    )
+    .await;
+    let result = outcome.expect("the preface write must not hang forever");
+    match result {
+        Err(ClientError::Timeout { operation }) => {
+            assert_eq!(
+                operation, "auth preface",
+                "the preface write itself must be the bounded step"
+            );
+        }
+        other => panic!("expected the auth preface timeout, got {other:?}"),
+    }
+    // Coarse sanity: it ends near the configured budget, not at the outer
+    // guard (an exact-duration assertion would race the scheduler).
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the bound must follow the configured request budget, elapsed {:?}",
+        started.elapsed()
+    );
+    drop(peer);
+}
+
+/// The happy path still writes the exact wire shape and resolves.
+#[tokio::test]
+async fn auth_preface_writes_the_wire_line() {
+    use pir::client::write_auth_preface;
+
+    let (mut client_half, mut peer) = tokio::io::duplex(1024);
+    let write = write_auth_preface(&mut client_half, "secret", Duration::from_secs(1));
+    let read = async {
+        let mut buffer = vec![0_u8; 64];
+        let read = tokio::io::AsyncReadExt::read(&mut peer, &mut buffer)
+            .await
+            .expect("read preface");
+        String::from_utf8(buffer[..read].to_vec()).expect("utf8 preface")
+    };
+    let (written, line) = tokio::join!(write, read);
+    written.expect("the preface write resolves");
+    assert_eq!(line, "PIR-AUTH secret\n", "exact wire shape");
+}
+
+// ---------------------------------------------------------------------------
 // R1-L2-012: connect falls back to every resolved address
 // ---------------------------------------------------------------------------
 
@@ -2629,4 +2691,140 @@ async fn connect_tries_every_resolved_address() {
         "the address that accepted the connection is kept for reconnect"
     );
     fixture.abort();
+}
+
+// ---------------------------------------------------------------------------
+// M5: a failed unsubscribe leaves the local subscription set intact
+// ---------------------------------------------------------------------------
+
+/// Scripted peer that ACCEPTS `subscribe` and REJECTS `unsubscribe` with a
+/// server error, so the failure path is deterministic (no timing).
+async fn rejecting_unsubscribe_loop(listener: TcpListener, server_id: String) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut decoder) = ClientMessageDecoder::new(FrameOptions::default()) else {
+            return;
+        };
+        let hello = ServerEnvelope::Hello(ServerHelloV8 {
+            type_: "hello".to_owned(),
+            version: PROTOCOL_VERSION,
+            server_id: server_id.clone(),
+        });
+        let Ok(frame) = encode_server_envelope(&hello, FrameOptions::default()) else {
+            return;
+        };
+        if stream.write_all(&frame).await.is_err() {
+            return;
+        }
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let Ok(read) = stream.read(&mut buffer).await else {
+                return;
+            };
+            if read == 0 {
+                break;
+            }
+            let Ok(messages) = decoder.push(&buffer[..read]) else {
+                return;
+            };
+            for value in messages {
+                if value.get("type").and_then(|t| t.as_str()) != Some("request") {
+                    continue;
+                }
+                let Some(id) = value.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let member = value
+                    .get("call")
+                    .and_then(|call| call.get("member"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if member == "unsubscribe" {
+                    // A server error response. `schemas::ProtocolError` is the
+                    // response payload type (`schemas::*` re-exports it; the
+                    // bare `protocol::ProtocolError` is the codec's error enum,
+                    // which shadows it at the crate root).
+                    let response = ServerEnvelope::Response(ResponseFrame {
+                        type_: "response".to_owned(),
+                        id: id.to_owned(),
+                        ok: false,
+                        result: None,
+                        error: Some(pir::protocol::schemas::ProtocolError {
+                            code: "forbidden".to_owned(),
+                            message: "unsubscribe rejected by the fixture".to_owned(),
+                            details: None,
+                        }),
+                    });
+                    let Ok(frame) = encode_server_envelope(&response, FrameOptions::default())
+                    else {
+                        return;
+                    };
+                    if stream.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let response = ServerEnvelope::Response(ResponseFrame {
+                    type_: "response".to_owned(),
+                    id: id.to_owned(),
+                    ok: true,
+                    result: Some(serde_json::json!({})),
+                    error: None,
+                });
+                let Ok(frame) = encode_server_envelope(&response, FrameOptions::default()) else {
+                    return;
+                };
+                if stream.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// M5: `unsubscribe` removed the subscription LOCALLY before awaiting the
+/// server's answer, so a rejected call left the client believing it was
+/// unsubscribed while the server kept pushing updates (and a retry was
+/// refused as unknown). The local set must change only on success.
+#[tokio::test]
+async fn a_rejected_unsubscribe_keeps_the_local_subscription() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture listener");
+    let address = listener.local_addr().expect("fixture address");
+    let _fixture = tokio::spawn(rejecting_unsubscribe_loop(
+        listener,
+        uuid::Uuid::new_v4().to_string(),
+    ));
+
+    let mut client = Client::connect_with_timeouts(address, short_timeouts())
+        .await
+        .expect("initial handshake");
+    let subscription = client
+        .subscribe(SESSION_SERVICE_ID)
+        .await
+        .expect("subscribe");
+    assert_eq!(client.subscriptions().len(), 1, "one active subscription");
+
+    let error = client
+        .unsubscribe(&subscription)
+        .await
+        .expect_err("the fixture rejects unsubscribe");
+    assert!(
+        matches!(error, ClientError::Server { .. }),
+        "the server error surfaces: {error:?}"
+    );
+    assert_eq!(
+        client.subscriptions().len(),
+        1,
+        "a failed unsubscribe must leave the subscription registered: {:?}",
+        client.subscriptions()
+    );
+    assert_eq!(
+        client.subscriptions()[0].subscription_id,
+        subscription.subscription_id
+    );
 }

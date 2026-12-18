@@ -93,8 +93,20 @@ impl<R: DropContext> Drop for ContextOwner<R> {
 #[cfg(feature = "parallel")]
 impl<R: DropContext> Drop for ContextOwner<R> {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.ctx) == 1 {
-            unsafe { self.rt.drop_context(self.ctx()) }
-        }
+        // M54: `Arc::strong_count` followed by a separate use is racy: another
+        // thread cloning the last surviving `Arc` between the count check and
+        // the `JS_FreeContext` call would free a still-referenced context.
+        // `Arc::get_mut` performs the same "am I the only owner" test
+        // atomically with respect to `Arc::clone`, and `Drop::drop` has
+        // exclusive access to this owner, so no clone of *this* handle can be
+        // made once it returns `Some`.
+        let ctx = match Arc::get_mut(&mut self.ctx) {
+            Some(ptr) => ptr.0,
+            None => return,
+        };
+        // `CtxPtr` has no `Drop` impl: dropping the now-unique `Arc` after
+        // this function returns does not touch QuickJS, so the context is
+        // released exactly once, here.
+        unsafe { self.rt.drop_context(ctx) }
     }
 }

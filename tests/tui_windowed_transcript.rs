@@ -143,6 +143,7 @@ fn tool_entry(index: usize) -> ChatEntry {
         args: Arc::new(serde_json::json!({ "command": format!("printf entry-{index}") })),
         output: Arc::from(output),
         is_error: false,
+        blocked: false,
         duration_ms: Some(1200),
         pending: false,
         details: None,

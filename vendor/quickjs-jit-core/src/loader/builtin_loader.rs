@@ -39,8 +39,12 @@ impl Loader for BuiltinLoader {
         path: &str,
         _attributes: Option<crate::loader::ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
-        match self.modules.remove(path) {
-            Some(source) => Module::declare(ctx.clone(), path, source),
+        // L65: load, don't remove. QuickJS may resolve and load the same module
+        // more than once (for example a repeated `import()` of a builtin, or a
+        // second context sharing this loader); `remove` made the second load
+        // fail as if the module did not exist.
+        match self.modules.get(path) {
+            Some(source) => Module::declare(ctx.clone(), path, source.clone()),
             _ => Err(Error::new_loading(path)),
         }
     }

@@ -449,7 +449,9 @@ fn dracula_generates_the_probed_dark_theme() {
         generated.dim.is_empty(),
         "a colored theme needs no dim tokens"
     );
-    assert_eq!(generated.colors.len(), 56, "every token is generated");
+    // 57 tokens: the 56 pre-existing ones plus `toolBlockedBg` (blocked tool
+    // execution state, added with the plan/foreman gate work).
+    assert_eq!(generated.colors.len(), 57, "every token is generated");
 
     // Body text uses the terminal's own foreground ("" = terminal default).
     assert_eq!(token(&input, "text"), "");
@@ -838,7 +840,7 @@ fn the_system_theme_is_a_known_theme_without_a_file() {
     // The extension snapshot surface resolves the generated colors.
     let snapshot = theme_snapshot(SYSTEM_THEME_NAME).expect("system snapshot");
     assert_eq!(snapshot.name, SYSTEM_THEME_NAME);
-    assert_eq!(snapshot.colors.len(), 56);
+    assert_eq!(snapshot.colors.len(), 57);
 }
 
 // ---------------------------------------------------------------------------

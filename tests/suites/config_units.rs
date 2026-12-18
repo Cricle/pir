@@ -79,6 +79,46 @@ fn legacy_name_is_skipped_when_modern_name_present() {
     );
 }
 
+/// M34: the startup migration rewrite must NOT drop invalid entries.
+///
+/// `load_keybindings_file` rewrote the file from the VALIDATED map, so a
+/// legacy file carrying one malformed value lost it from disk on the first
+/// launch — the user's broken entry silently vanished instead of staying
+/// visible for them to fix. The rewrite is the migration's raw config
+/// (legacy ids renamed, values verbatim); validation is the load path.
+#[test]
+fn migration_rewrite_keeps_invalid_entries_verbatim() {
+    let agent = std::env::temp_dir().join(format!(
+        "pir-keybindings-raw-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&agent).expect("create agent dir");
+    std::fs::write(
+        keybindings_path(&agent),
+        r#"{ "submit": "ctrl+j", "mystery": 42, "broken": "ctrl+not-a-key" }"#,
+    )
+    .expect("write legacy");
+
+    let loaded = load_keybindings_file(&agent);
+    assert!(loaded.migrated);
+    assert_eq!(loaded.errors.len(), 2, "both invalid entries are diagnosed");
+    assert!(!loaded.bindings.contains_key("mystery"));
+    assert!(!loaded.bindings.contains_key("broken"));
+
+    let rewritten: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(keybindings_path(&agent)).expect("read back"),
+    )
+    .expect("json");
+    assert_eq!(rewritten["tui.input.submit"], serde_json::json!("ctrl+j"));
+    assert_eq!(
+        rewritten["mystery"],
+        serde_json::json!(42),
+        "the invalid entry stays in the file for the user to fix"
+    );
+    assert_eq!(rewritten["broken"], serde_json::json!("ctrl+not-a-key"));
+    let _ = std::fs::remove_dir_all(&agent);
+}
+
 #[test]
 fn load_keybindings_file_handles_missing_and_migrated_files() {
     let agent = std::env::temp_dir().join(format!(
@@ -493,6 +533,42 @@ fn typed_accessors_apply_upstream_defaults() {
     let _ = fs::remove_dir_all(&with_overrides);
 }
 
+/// M33: a device id must stay stable even when its write is refused.
+///
+/// `get_or_create_device_id` used to ignore `set_global_field`'s outcome: on
+/// a corrupt/read-only settings.json every call minted a NEW uuid (the
+/// in-memory snapshot never held the id), silently changing the installation
+/// identity for the rest of the process. The failure must also be visible to
+/// the host (`drain_errors`), not swallowed.
+#[test]
+fn device_id_survives_a_refused_write_and_reports_it() {
+    let dir = temp_dir("device-id-refused");
+    // A non-object document aborts the write (persist_writes refuses to
+    // replace user content it cannot parse).
+    write_file(&dir.join("settings.json"), "[1, 2, 3]");
+    let mut manager = SettingsManager::load(&dir, &dir.join(".pi"), &dir, true);
+    manager.drain_errors();
+
+    let first = manager.get_or_create_device_id();
+    let second = manager.get_or_create_device_id();
+    assert_eq!(
+        first, second,
+        "a refused persistence must not mint a new id on every call"
+    );
+    assert!(
+        manager
+            .drain_errors()
+            .iter()
+            .any(|error| error.message.contains("settings.json") || error.message.contains("JSON")),
+        "the refused device-id write must surface as a settings error"
+    );
+    // The file was not replaced with a partial document.
+    assert_eq!(
+        fs::read_to_string(dir.join("settings.json")).expect("read back"),
+        "[1, 2, 3]"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
 #[test]
 fn device_id_is_created_once_and_persisted() {
     let dir = temp_dir("device-id");

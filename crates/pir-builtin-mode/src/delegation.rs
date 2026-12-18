@@ -4,9 +4,6 @@
 //! engine's `mode` plugin logic with the host seam removed: no session,
 //! service, or `pir-core` types.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
 use serde_json::Value;
 
 use crate::approvals::ApprovalRecord;
@@ -177,7 +174,13 @@ pub fn scan_subagent_calls(
 
 /// Stable approval id for a worker delegation input.
 pub fn approval_id(input: &Value) -> String {
-    let mut hasher = DefaultHasher::new();
+    // L19: a CRYPTOGRAPHIC digest, not `DefaultHasher`. The approval id is the
+    // authority token the user sees and the journal persists; `DefaultHasher`
+    // is documented as unspecified across Rust releases, so an id minted by
+    // one build could change meaning under another. SHA-256 truncated to 64
+    // bits keeps the historical 16-hex-digit shape.
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
     // Every authority-relevant field: a worker approved with a read-only tool
     // list, a different cwd, or a different isolation/executor must not reuse
     // that approval for a broader request.
@@ -195,11 +198,14 @@ pub fn approval_id(input: &Value) -> String {
         "confirmProjectAgents",
     ] {
         if let Some(value) = input.get(key) {
-            key.hash(&mut hasher);
-            value.to_string().hash(&mut hasher);
+            hasher.update(key.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(value.to_string().as_bytes());
+            hasher.update([0u8]);
         }
     }
-    format!("a{:016x}", hasher.finish())
+    let digest = hasher.finalize();
+    format!("a{}", hex16(&digest))
 }
 
 /// One-line human summary of a worker delegation input.
@@ -236,14 +242,32 @@ pub fn approval_summary(input: &Value) -> String {
 /// Stable approval id for a submitted plan. Changing the verification
 /// contract is a material change, so it produces a fresh id.
 pub fn plan_approval_id(plan: &str, verification: Option<&Verification>) -> String {
-    let mut hasher = DefaultHasher::new();
-    "plan".hash(&mut hasher);
-    plan.hash(&mut hasher);
+    // L19: SHA-256, same rationale as `approval_id`.
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    hasher.update(b"plan");
+    hasher.update([0u8]);
+    hasher.update(plan.as_bytes());
+    hasher.update([0u8]);
     if let Some(verification) = verification {
-        "verification".hash(&mut hasher);
-        verification.hash_key().hash(&mut hasher);
+        hasher.update(b"verification");
+        hasher.update([0u8]);
+        hasher.update(verification.hash_key().as_bytes());
+        hasher.update([0u8]);
     }
-    format!("p{:016x}", hasher.finish())
+    let digest = hasher.finalize();
+    format!("p{}", hex16(&digest))
+}
+
+/// The first 16 hex digits of a SHA-256 digest.
+fn hex16(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// One-line human summary of a submitted plan.
@@ -277,10 +301,10 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
 /// Block reason shown to the model while a plan approval is pending.
 pub fn plan_approval_block_reason(id: &str) -> String {
     format!(
-        "Plan approval pending ({id}). Run /approvals in the TUI, or `pir foreman approve {id}` \
-         for a detached session. STOP now and end your turn: do not sleep, poll, or keep working. \
-         The decision arrives as a follow-up message; after approval the session switches to \
-         normal mode and you will be asked to implement the plan."
+        "Plan approval pending ({id}); decide it in the plan panel or with /approvals. STOP now \
+         and end your turn: do not sleep, poll, or keep working. The decision arrives as a \
+         follow-up message; after approval the session switches to normal mode and you will be \
+         asked to implement the plan."
     )
 }
 

@@ -398,13 +398,21 @@ async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout
     }
     let pid_dir = TempDir::new("late-writer-pid");
     let pid_file = pid_dir.0.join("writer.pid");
+    let started_file = pid_dir.0.join("writer.started");
     let (is_error, content, elapsed) = run_bash_timed(
         r#"{ "shellPool": false }"#,
         "late-writer",
         serde_json::json!({
             "command": format!(
-                "(echo $$ > '{}'; for i in $(seq 1 400); do echo tick; sleep 0.05; done) & exit 0",
-                pid_file.to_string_lossy().replace('\\', "/")
+                // The shell must exit only after the descendant is ACTUALLY
+                // writing: if it exits first, a loaded machine can lose the
+                // first tick past the 500 ms quiet grace and the call would
+                // legitimately end as a success. The marker makes "exited
+                // while the descendant was writing" deterministic.
+                "(echo $$ > '{pid}'; echo tick; : > '{started}'; for i in $(seq 1 400); do echo tick; sleep 0.05; done) & \
+                 i=0; while [ ! -f '{started}' ] && [ $i -lt 100 ]; do sleep 0.01; i=$((i+1)); done; exit 0",
+                pid = pid_file.to_string_lossy().replace('\\', "/"),
+                started = started_file.to_string_lossy().replace('\\', "/")
             ),
             "timeout": 2
         }),

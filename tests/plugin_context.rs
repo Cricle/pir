@@ -219,6 +219,7 @@ impl ToolService for FakeTools {
                     details: None,
                     structured_content: None,
                     is_error: false,
+                    blocked: false,
                     terminate: false,
                 },
                 is_error: false,

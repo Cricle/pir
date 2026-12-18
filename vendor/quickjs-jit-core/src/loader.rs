@@ -652,4 +652,44 @@ mod test {
         assert!(keys.contains(&"type".to_string()));
         assert!(keys.contains(&"encoding".to_string()));
     }
+
+    /// L65: a builtin module registration survives repeated loads. Before the
+    /// fix `BuiltinLoader::load` used `HashMap::remove`, so the second load of
+    /// the same name failed as if the module had never been registered.
+    #[test]
+    fn builtin_loader_can_load_the_same_module_twice() {
+        let mut loader = super::BuiltinLoader::default();
+        loader.add_module("twice", "export default 7;");
+
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            for _ in 0..2 {
+                loader
+                    .load(&ctx, "twice", None)
+                    .expect("the builtin module loads on every attempt");
+            }
+        });
+    }
+
+    /// L65: native module registrations are function pointers, so loading one
+    /// must not consume the registration either.
+    #[test]
+    fn module_loader_can_load_the_same_module_twice() {
+        struct Twice;
+        impl crate::module::ModuleDef for Twice {}
+
+        let mut loader = super::ModuleLoader::default();
+        loader.add_module("native-twice", Twice);
+
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            for _ in 0..2 {
+                loader
+                    .load(&ctx, "native-twice", None)
+                    .expect("the native module loads on every attempt");
+            }
+        });
+    }
 }

@@ -544,3 +544,46 @@ fn number_formatters() {
     assert_eq!(pir::tui::slash::format_tokens(1_234_567), "1.2M");
     assert_eq!(pir::tui::slash::format_tokens(12_345_678), "12M");
 }
+
+// ---------------------------------------------------------------------------
+// M15: footer and terminal title sanitize untrusted text
+// ---------------------------------------------------------------------------
+
+/// M15: a session name (from a replayed file or `/name`) must never reach the
+/// footer with raw OSC/CSI sequences. The footer row is drawn as terminal
+/// text, so `ESC ] 0 ; X BEL` would retitle the window from inside a status
+/// line.
+#[test]
+fn footer_sanitizes_the_session_name_and_tab() {
+    let state = pir::tui::app::FooterState {
+        cwd: "/tmp/project".to_owned(),
+        session_name: Some("evil]0;pwnedname".to_owned()),
+        session_tab: Some("tab[2Jlabel".to_owned()),
+        ..Default::default()
+    };
+    let lines = pir::tui::app::render_footer(120, &state);
+    let text = lines.join(
+        "
+",
+    );
+    // The footer's OWN palette SGR is legitimate; what must never survive is
+    // a title/clipboard OSC or a screen-erase CSI from the untrusted text.
+    assert!(!text.contains("]"), "footer leaked an OSC: {text:?}");
+    assert!(
+        !text.contains("[2J"),
+        "footer leaked an erase CSI: {text:?}"
+    );
+    assert!(!text.contains(''), "footer leaked BEL: {text:?}");
+    assert!(text.contains("evilname"), "{text:?}");
+    assert!(text.contains("tablabel"), "{text:?}");
+}
+
+/// M15: the terminal title is written into an OSC sequence; a name or cwd
+/// carrying `BEL`/`ESC` would break out of it.
+#[test]
+fn terminal_title_strips_escape_sequences_from_name_and_cwd() {
+    let title = pir::tui::app::terminal_title(Some("x]2;y"), "/tmp/proj[31mect");
+    assert!(!title.contains(''), "title leaked an escape: {title:?}");
+    assert!(!title.contains(''), "title leaked BEL: {title:?}");
+    assert!(title.contains("project"), "{title:?}");
+}

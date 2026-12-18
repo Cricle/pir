@@ -1225,3 +1225,99 @@ async fn absent_or_estimate_zero_total_is_repriced_and_marked_false() {
     assert_eq!(message.usage.cost.total, 1.0);
     assert_eq!(message.usage.cost.total_from_provider, Some(false));
 }
+
+// ---------------------------------------------------------------------------
+// M21 / M79: conflicting histogram registrations and end-sequence gaps
+// ---------------------------------------------------------------------------
+
+/// M21: one instrument name has ONE boundary set. A second registration with
+/// different boundaries used to be inserted-or-kept, so the caller's values
+/// were counted into the FIRST set's buckets while the snapshot advertised the
+/// NEW boundaries — silently wrong numbers. The conflicting instrument is
+/// refused (nothing recorded) instead.
+#[test]
+fn a_conflicting_histogram_registration_is_refused() {
+    use std::borrow::Cow;
+
+    use pir::telemetry::testing::TestTelemetry;
+    use pir::telemetry::{HistogramOptions, Telemetry};
+
+    let recorder = TestTelemetry::new();
+    let telemetry = Telemetry::from_recorder(recorder.clone());
+    let bounds = |values: Vec<f64>| HistogramOptions {
+        description: None,
+        unit: None,
+        boundaries: Cow::Owned(values),
+    };
+
+    let first = telemetry.histogram("test.conflict", &bounds(vec![1.0, 2.0]));
+    first.record(0.5, &Default::default());
+    let second = telemetry.histogram("test.conflict", &bounds(vec![10.0, 20.0]));
+    second.record(15.0, &Default::default());
+
+    let snapshot = recorder
+        .histogram_snapshot("test.conflict")
+        .expect("the first registration stays visible");
+    assert_eq!(
+        snapshot.boundaries,
+        vec![1.0, 2.0],
+        "the snapshot keeps the FIRST boundaries"
+    );
+    assert_eq!(
+        snapshot.count, 1,
+        "the conflicting instrument recorded nothing (pre-fix its 15.0 landed in the first set's buckets)"
+    );
+    // Re-registering with the SAME boundaries remains fine.
+    let same = telemetry.histogram("test.conflict", &bounds(vec![1.0, 2.0]));
+    same.record(1.5, &Default::default());
+    assert_eq!(
+        recorder
+            .histogram_snapshot("test.conflict")
+            .expect("snapshot")
+            .count,
+        2,
+        "an identical re-registration keeps recording"
+    );
+}
+
+/// M79: `end_sequence` numbers only REAL span ends.
+///
+/// `end()` advanced the counter even when the span was no longer in the
+/// recorder (evicted by the `max_spans` cap, or never recorded) or was already
+/// ended, so the numbers developed GAPS: a consumer deriving end order from
+/// them saw phantom ends between the real ones. Only an actual transition
+/// consumes a sequence number.
+#[test]
+fn ending_an_unrecorded_span_does_not_consume_a_sequence_number() {
+    use pir::telemetry::{SpanOptions, Telemetry};
+
+    // Keep ONE span: starting `second` evicts `first` from the recorder.
+    let recorder = TestTelemetry::with_max_spans(1);
+    let telemetry = Telemetry::from_recorder(recorder.clone());
+    let parent = telemetry.start_span_named("agent.turn");
+    let parent_ctx = parent.trace_context().clone();
+
+    let first = telemetry.start_span(SpanOptions::new("evicted").with_parent(parent_ctx.clone()));
+    let second = telemetry.start_span(SpanOptions::new("kept").with_parent(parent_ctx));
+
+    // Ending the evicted span must not burn a number.
+    first.end();
+    second.end();
+
+    let end_sequence = recorder
+        .span("kept")
+        .and_then(|span| span.end_sequence)
+        .expect("the kept span ended with a sequence");
+    assert_eq!(
+        end_sequence, 0,
+        "the evicted span's end must not consume sequence 0 (pre-fix it did, so          the kept span started at 1 and the stream had a gap)"
+    );
+
+    // A second `end()` on the live span is equally inert.
+    second.end();
+    let again = recorder
+        .span("kept")
+        .and_then(|span| span.end_sequence)
+        .expect("still ended");
+    assert_eq!(again, 0, "a duplicate end consumes no number");
+}

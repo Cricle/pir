@@ -34,8 +34,8 @@ OPS = [
     ("wait", 3.0),
     ("wait_quiet", 4),
     ("snap", "s69_pending"),
-    ("log", "approve the plan so it starts executing under the contract"),
-    ("send", b"/plan approve\r"),
+    ("log", "the auto-opened plan panel: a approves so the contract starts executing"),
+    ("send", b"a"),
     ("wait", 2.0),
     ("snap", "s69_approved"),
     ("log", "plain clear refuses while the contract executes"),
@@ -53,8 +53,10 @@ OPS = [
     ("snap", "s69_after"),
 ]
 CHECKS = [
-    ("screen_contains", "s69_pending", "PLAN APPROVAL"),
-    ("screen_contains", "s69_approved", "Approved plan"),
+    ("screen_contains", "s69_pending", "Plan ·"),
+    ("screen_contains", "s69_pending", "awaiting approval"),
+    ("screen_contains", "s69_approved", "PLAN APPROVED"),
+    ("screen_contains", "s69_approved", "Implement this plan now."),
     # The refusal names the exit it has.
     ("screen_contains", "s69_refused", "was approved and is executing"),
     ("screen_contains", "s69_refused", "/plan clear --force"),

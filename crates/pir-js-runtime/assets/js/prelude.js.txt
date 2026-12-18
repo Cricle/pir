@@ -98,9 +98,14 @@ const state = {
   sessionCallbacks: {},
   nextSessionCallbackToken: 0,
   // Pending `ctx.compact({onComplete, onError})` callbacks (upstream
-  // CompactOptions, types.ts:314-318), resolved by the internal
-  // session_compact/session_compact_failed settler handlers.
+  // CompactOptions, types.ts:314-318), resolved when the compaction the
+  // REQUEST started settles: each entry carries the `requestId` the host
+  // echoes on `session_compact`/`session_compact_failed` (H12/H13), so a
+  // long-running compaction's terminal event cannot settle an unrelated
+  // later request's callbacks. An entry without an id (a host that does not
+  // thread it) falls back to the historical settle-all behavior.
   pendingCompactCallbacks: [],
+  nextCompactRequestId: 0,
   // In-flight one-shot provider OAuth operations (`__pir_providerOauthStart`):
   // callId -> {promise, events, done, result}. The host starts an op, then
   // polls it to completion with eval_json (the eval channel cannot await), so
@@ -615,8 +620,26 @@ async function withUIPrompt(kind, title, run) {
 }
 
 function parseHostJson(text) {
-  if (text == null) return undefined;
-  try { return JSON.parse(text); } catch { return undefined; }
+  if (text == null || text === "") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    // L44: a host payload that is not JSON is a PROTOCOL failure, not an
+    // absent value. Returning undefined silently made callers fall back to
+    // empty defaults ("no models", "no themes"), which looked exactly like a
+    // legitimately empty configuration. Report it through the host's fatal
+    // diagnostic channel once per payload (the router repeat-collapses) and
+    // keep the caller's fallback.
+    try {
+      const preview = (typeof text === "string" ? text : String(text)).slice(0, 200);
+      const reason = error instanceof Error ? error.message : String(error);
+      __pir_host.notify(
+        "invalid host JSON payload (" + reason + "): " + preview,
+        "error",
+      );
+    } catch { /* no host bridge (bare engine): nothing to report to */ }
+    return undefined;
+  }
 }
 
 // Context snapshot for a dispatch/tool call. The native tier returns a live
@@ -666,32 +689,49 @@ function resolveModelRef(ref) {
 
 // `ctx.compact` callback settling (upstream CompactOptions.onComplete /
 // onError, extensions/types.ts:314-318). The host's compaction events are the
-// settlement signal; the internal handlers exist only so the host's
-// `has_handlers` gate emits them for a session whose extensions registered no
-// listener of their own. They are registered once per extension and stay
-// (they resolve an empty pending list once none remain).
-function ensureCompactSettler(extId) {
-  const ext = extRecord(extId);
-  if (!ext || ext.compactSettler) return;
-  ext.compactSettler = true;
-  const step = (eventName) => async (payload) => {
-    settleCompactCallbacks(eventName, payload);
-    return undefined;
-  };
-  const compactHandler = step("session_compact");
-  const compactFailedHandler = step("session_compact_failed");
-  (ext.handlers["session_compact"] ??= []).push(compactHandler);
-  (ext.handlers["session_compact_failed"] ??= []).push(compactFailedHandler);
-  indexExtensionHandler(extId, "session_compact", compactHandler);
-  indexExtensionHandler(extId, "session_compact_failed", compactFailedHandler);
-  markHandlersDirty();
-}
-
+// settlement signal; `handlerCounts()` advertises a pending callback under
+// both event names so the host's `has_handlers` gate dispatches them even for
+// a session whose extensions registered no listener of their own (H13).
+// Settlement of `ctx.compact({onComplete, onError})` callbacks.
+//
+// Runs at the HEAD of every `session_compact` / `session_compact_failed`
+// dispatch, before the handler snapshot, so it settles even when the
+// extension that requested the compaction registered no handler for these
+// events (H13 — the host's `has_handlers` gate is opened by the synthetic
+// counts `handlerCounts()` publishes for pending callbacks). The host echoes
+// the request's `requestId` on the terminal payload (H12); an entry is
+// settled only by the event that names ITS request. A payload WITHOUT a
+// requestId settles only entries that never carried one (the pre-H12 entry
+// shape), so an unrelated threshold/overflow/RPC compaction can no longer
+// settle a pending `ctx.compact` callback with somebody else's result.
 function settleCompactCallbacks(eventName, payload) {
   if (state.pendingCompactCallbacks.length === 0) return;
-  const pending = state.pendingCompactCallbacks.splice(0);
+  const requestId =
+    payload && typeof payload.requestId === "string" ? payload.requestId : undefined;
+  const pending = [];
+  const settled = [];
+  for (const entry of state.pendingCompactCallbacks) {
+    // A payload WITH an id settles that exact request. A payload WITHOUT one
+    // settles only the entries that never carried an id (a host that does
+    // not thread it, i.e. the legacy settle-all shape): a pending id-carrying
+    // request must not be resolved by an unrelated compaction's event.
+    if (requestId === undefined) {
+      if (entry.requestId === undefined) settled.push(entry);
+      else pending.push(entry);
+    } else if (entry.requestId === requestId) {
+      settled.push(entry);
+    } else {
+      pending.push(entry);
+    }
+  }
+  if (settled.length === 0) return;
+  state.pendingCompactCallbacks = pending;
+  // The synthetic handler counts published for the remaining pending entries
+  // moved: a settlement that empties the list must retire its advertisement at
+  // the next refresh instead of leaving the gate open forever.
+  markHandlersDirty();
   const result = payload && (payload.compaction ?? payload.result);
-  for (const entry of pending) {
+  for (const entry of settled) {
     try {
       if (eventName === "session_compact") {
         if (typeof entry.onComplete === "function") entry.onComplete(result ?? {});
@@ -1010,8 +1050,12 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
     setWidget: (id, content, options) => {
       if (content == null) {
         // Removal also retires a factory-backed registration (upstream
-        // setWidget(key, undefined) removes the widget entirely).
-        if (state.rendererMeta.widgetRenderers[String(id)] !== undefined) {
+        // setWidget(key, undefined) removes the widget entirely). The
+        // component built for it is disposed first (upstream setWidget
+        // disposes the previous component on every replacement/removal).
+        const previous = state.rendererMeta.widgetRenderers[String(id)];
+        if (previous !== undefined) {
+          try { previous.component?.dispose?.(); } catch { /* dispose errors are isolated */ }
           delete state.rendererMeta.widgetRenderers[String(id)];
           markRegistryDirty();
         }
@@ -1042,6 +1086,13 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
           options?.placement === "belowEditor" || options?.placement === "below_transcript"
             ? "below_transcript"
             : "above_transcript";
+        // Replacing a factory-backed widget disposes the component built for
+        // the previous factory; the TUI would otherwise keep a stale renderer
+        // alive after its registration was overwritten.
+        const replaced = state.rendererMeta.widgetRenderers[String(id)];
+        if (replaced !== undefined) {
+          try { replaced.component?.dispose?.(); } catch { /* dispose errors are isolated */ }
+        }
         state.rendererMeta.widgetRenderers[String(id)] = {
           key: String(id),
           // The exported-defs registry check reads `customType` (the same
@@ -1076,8 +1127,11 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
         );
       }
       // A static (re-)registration replaces a factory-backed one: retire the
-      // JS factory so the TUI's static text wins.
-      if (state.rendererMeta.widgetRenderers[String(id)] !== undefined) {
+      // JS factory (and dispose the component it built) so the TUI's static
+      // text wins.
+      const factoryBacked = state.rendererMeta.widgetRenderers[String(id)];
+      if (factoryBacked !== undefined) {
+        try { factoryBacked.component?.dispose?.(); } catch { /* dispose errors are isolated */ }
         delete state.rendererMeta.widgetRenderers[String(id)];
         markRegistryDirty();
       }
@@ -2183,24 +2237,35 @@ function makeCtx(desc, getSystemPromptOverride, ownerExtId, commandName) {
     },
     // Upstream `ExtensionContext.compact(options)` (`types.ts:314-318`):
     // `onComplete`/`onError` fire when the compaction the request started
-    // settles. The callbacks stay in JS state; the internal settlers below
-    // observe the host's `session_compact` / `session_compact_failed` events
-    // (the same events every extension sees) and resolve the pending entries.
+    // settles. The callbacks stay in JS state keyed by a request id the host
+    // echoes on `session_compact` / `session_compact_failed` (H12: the id
+    // rides `requestCompact` and the compaction payload), and
+    // `settleCompactCallbacks` runs at the head of those dispatches — no
+    // extension has to register an internal handler, so the settlement works
+    // from a ctx whose extension owns no compact handler at all (H13).
     compact: (options) => {
       const onComplete = typeof options?.onComplete === "function" ? options.onComplete : null;
       const onError = typeof options?.onError === "function" ? options.onError : null;
+      let requestId;
       if (onComplete !== null || onError !== null) {
-        state.pendingCompactCallbacks.push({ extId: ownerExtId, onComplete, onError });
-        if (ownerExtId !== undefined) ensureCompactSettler(ownerExtId);
+        requestId = `compact-${++state.nextCompactRequestId}`;
+        state.pendingCompactCallbacks.push({ requestId, extId: ownerExtId, onComplete, onError });
+        // The runtime-level settler is this pending entry itself: advertise it
+        // to the host's `has_handlers` gate so the terminal event is
+        // dispatched even when no extension registered a handler and no owner
+        // extension exists to hang one off.
+        markHandlersDirty();
       }
       const accepted = __pir_host.requestCompact(
         options?.customInstructions == null ? null : String(options.customInstructions),
+        requestId ?? null,
       );
       if (accepted === false) {
         // The host refused (a prompt run is in flight; upstream's manual
         // compact cannot start while streaming). Resolve the callbacks now
         // instead of leaving them pending for a compaction that never ran.
         settleCompactCallbacks("session_compact_failed", {
+          requestId,
           errorMessage: "Cannot compact while the agent is streaming",
         });
       }
@@ -3364,8 +3429,14 @@ function makePi(extId) {
         return () => {
           if (removed) return;
           removed = true;
-          const idx = state.busSubs[channel]?.indexOf(sub);
-          if (idx !== undefined && idx >= 0) state.busSubs[channel].splice(idx, 1);
+          const subs = state.busSubs[channel];
+          if (subs === undefined) return;
+          const idx = subs.indexOf(sub);
+          if (idx >= 0) subs.splice(idx, 1);
+          // L37: drop the channel index itself when its last subscriber
+          // leaves. The array used to stay behind forever, so a long-lived
+          // session accumulated one dead key per channel name ever used.
+          if (subs.length === 0) delete state.busSubs[channel];
         };
       },
     },
@@ -5689,6 +5760,7 @@ globalThis.__pir_providerOauthStart = (providerId, op, payloadJson, callId) => {
     if (!hook) {
       state.providerOauthOps[callId] = {
         done: true,
+        events: [],
         result: { ok: false, error: `provider ${providerId} has no oauth hooks registered` },
       };
       return "null";
@@ -5785,7 +5857,11 @@ globalThis.__pir_providerOauthStart = (providerId, op, payloadJson, callId) => {
     })();
     return "null";
   } catch (error) {
-    state.providerOauthOps[callId] = { done: true, result: providerOauthError(op, error) };
+    state.providerOauthOps[callId] = {
+      done: true,
+      events: [],
+      result: providerOauthError(op, error),
+    };
     return "null";
   }
 };
@@ -5823,6 +5899,19 @@ function handlerCounts() {
   // the host's `has_handlers("terminal_input")` answers correctly.
   if (state.terminalInputHandlers.length > 0) {
     counts.terminal_input = (counts.terminal_input ?? 0) + state.terminalInputHandlers.length;
+  }
+  // Pending `ctx.compact` callbacks are a RUNTIME-level observer of the
+  // terminal compaction events (H13): they are settled by the dispatch itself
+  // (`settleCompactCallbacks` at its head), not by any extension handler. The
+  // host's `has_handlers` gate must still admit those dispatches — including
+  // from a ctx whose owning extension registered no handler and from a
+  // command ctx that has no owner at all — so a pending callback advertises
+  // itself under both event names. The count is one synthetic handler per
+  // event; `settleCompactCallbacks` and the per-event dispatch stay
+  // independent of it.
+  if (state.pendingCompactCallbacks.length > 0) {
+    counts.session_compact = (counts.session_compact ?? 0) + 1;
+    counts.session_compact_failed = (counts.session_compact_failed ?? 0) + 1;
   }
   return counts;
 }
@@ -6304,7 +6393,17 @@ const __pirTimerArm = (fn, ms, args, repeat) => {
           ) {
             proc.emit("uncaughtException", error, "uncaughtException");
           } else {
-            throw error; // rejects this closure -> host fatal path
+            // L38: `throw` here rejects this fire-and-forget closure, which
+            // the extension host only records as an unhandled rejection
+            // (never prints). Route it through the host fatal diagnostics
+            // channel instead: level "error" notifications are never
+            // repeat-collapsed and always carry the stack.
+            try {
+              const text = error instanceof Error
+                ? (error.stack ?? String(error))
+                : String(error);
+              __pir_host.notify(text, "error");
+            } catch { /* no host bridge (bare engine): nothing else to do */ }
           }
         }
       }

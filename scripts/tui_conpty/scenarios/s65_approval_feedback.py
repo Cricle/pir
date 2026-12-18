@@ -39,19 +39,11 @@ OPS = [
     ("wait", 3.0),
     ("wait_quiet", 4),
     ("snap", "s65_pending"),
-    ("log", "open the picker: Cancel leads, Approve second, Deny with feedback third"),
-    ("send", b"/approvals\r"),
-    ("wait", 1.5),
-    ("snap", "s65_picker"),
-    # Down twice: Cancel -> Approve -> Deny with feedback…
-    ("send", b"\x1b[B"),
-    ("wait", 0.3),
-    ("send", b"\x1b[B"),
-    ("wait", 0.3),
-    ("send", b"\r"),
-    ("wait", 1.2),
+    ("log", "the auto-opened plan panel: r requests changes and pre-fills the deny command"),
+    ("send", b"r"),
+    ("wait", 1.0),
     ("snap", "s65_editor"),
-    ("log", "type the reason and submit it"),
+    ("log", "type the reason and submit the pre-filled deny command"),
     ("send", _FEEDBACK.encode()),
     ("wait", 0.5),
     ("send", b"\r"),
@@ -60,13 +52,11 @@ OPS = [
     ("snap", "s65_denied"),
 ]
 CHECKS = [
-    ("screen_contains", "s65_pending", "PLAN APPROVAL"),
-    # The picker lists the feedback entry next to the plain denials.
-    ("screen_contains", "s65_picker", "Deny plan #"),
-    ("screen_contains", "s65_picker", "with feedback"),
-    # The editor asks for the reason, titled with the plan id.
-    ("screen_contains", "s65_editor", "Deny plan"),
-    ("screen_contains", "s65_editor", "with feedback"),
+    ("screen_contains", "s65_pending", "Plan ·"),
+    ("screen_contains", "s65_pending", "awaiting approval"),
+    ("screen_contains", "s65_pending", "Acceptance commands:"),
+    # The editor is pre-filled with the deny command for the plan's id.
+    ("editor_contains", "s65_editor", "/plan deny "),
     # The decision lands as a denial, and the feedback text reaches the
     # transcript (the follow-up message is rendered there).
     ("screen_contains", "s65_denied", "Denied plan"),

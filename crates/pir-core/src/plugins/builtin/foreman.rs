@@ -96,7 +96,8 @@ pub fn foreman_definition() -> ModeDefinition {
     .initial_phase(pir_builtin_mode::Phase::Planning)
     .switch_message(
         "Foreman mode enabled. Direct mutations are blocked; delegate via subagent and obtain an \
-         independent reviewer PASS before finishing.",
+         independent reviewer PASS before finishing. Type the task you want delegated; \
+         ctrl+shift+m shows workers, approvals and usage (or /foreman status for text).",
     )
 }
 

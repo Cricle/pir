@@ -98,25 +98,31 @@ fn illegal_transition_is_rejected_and_same_status_is_a_no_op() {
     let op = apply_mutation(
         &mut state,
         TaskAction::Update,
+        &params(json!({ "id": 1, "status": "pending" })),
+    );
+    assert_eq!(error_message(&op), "illegal transition completed → pending");
+    assert_eq!(state.tasks[0].status, TaskStatus::Completed);
+
+    // L20: reopening completed work is allowed (review sends it back).
+    let op = apply_mutation(
+        &mut state,
+        TaskAction::Update,
         &params(json!({ "id": 1, "status": "in_progress" })),
     );
-    assert_eq!(
-        error_message(&op),
-        "illegal transition completed → in_progress"
-    );
-    assert_eq!(state.tasks[0].status, TaskStatus::Completed);
+    assert!(matches!(op, TodoOp::Update { changed: true, .. }));
+    assert_eq!(state.tasks[0].status, TaskStatus::InProgress);
 
     let op = apply_mutation(
         &mut state,
         TaskAction::Update,
-        &params(json!({ "id": 1, "status": "completed" })),
+        &params(json!({ "id": 1, "status": "in_progress" })),
     );
     match op {
         TodoOp::Update {
             changed, from, to, ..
         } => {
             assert!(!changed);
-            assert_eq!((from, to), (TaskStatus::Completed, TaskStatus::Completed));
+            assert_eq!((from, to), (TaskStatus::InProgress, TaskStatus::InProgress));
         }
         other => panic!("expected update, got {other:?}"),
     }

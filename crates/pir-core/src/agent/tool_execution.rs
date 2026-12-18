@@ -576,8 +576,11 @@ pub fn tool_update_payload(partial: &serde_json::Value) -> serde_json::Value {
         .and_then(serde_json::Value::as_str)
     {
         payload["toolCallId"] = serde_json::Value::String(call_id.to_owned());
-        if let Some((parent, _)) = call_id.rsplit_once('/') {
-            payload["parentToolCallId"] = serde_json::Value::String(parent.to_owned());
+        // M74: an explicit `parentToolCallId` stamp wins; otherwise only a
+        // NUMERIC suffix proves the `<parent>/<n>` nested shape, so a provider
+        // id that merely contains `/` never fabricates a parent.
+        if let Some(parent) = explicit_or_nested_parent(partial, call_id) {
+            payload["parentToolCallId"] = serde_json::Value::String(parent);
         }
     }
     if let Some(tool_name) = partial.get("toolName").and_then(serde_json::Value::as_str) {
@@ -604,6 +607,11 @@ pub fn tool_update_payload_owned(partial: serde_json::Value) -> serde_json::Valu
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
     let args = partial.get("args").cloned();
+    // Read the explicit parent stamp BEFORE `partial` moves into the payload.
+    let explicit_parent = partial
+        .get("parentToolCallId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let mut payload = serde_json::Map::with_capacity(6);
     payload.insert(
         "type".to_owned(),
@@ -611,17 +619,17 @@ pub fn tool_update_payload_owned(partial: serde_json::Value) -> serde_json::Valu
     );
     payload.insert("partialResult".to_owned(), partial);
     if let Some(call_id) = call_id {
-        if let Some((parent, _)) = call_id.rsplit_once('/') {
-            payload.insert(
-                "toolCallId".to_owned(),
-                serde_json::Value::String(call_id.clone()),
-            );
+        payload.insert(
+            "toolCallId".to_owned(),
+            serde_json::Value::String(call_id.clone()),
+        );
+        // M74: an explicit stamp wins; otherwise only a numeric `<parent>/<n>`
+        // suffix proves the nested shape (see `nested_parent_call_id`).
+        if let Some(parent) = explicit_parent.or_else(|| nested_parent_call_id(&call_id)) {
             payload.insert(
                 "parentToolCallId".to_owned(),
-                serde_json::Value::String(parent.to_owned()),
+                serde_json::Value::String(parent),
             );
-        } else {
-            payload.insert("toolCallId".to_owned(), serde_json::Value::String(call_id));
         }
     }
     if let Some(tool_name) = tool_name {
@@ -654,6 +662,28 @@ struct ToolIdentity {
     args: serde_json::Value,
 }
 
+/// The parent of a nested `<parent>/<n>` call id, when the suffix is numeric.
+///
+/// M74: the single derivation shared by every update-payload front. A
+/// provider id that merely contains `/` is NOT a nested id, so it must never
+/// fabricate a `parentToolCallId`.
+pub fn nested_parent_call_id(call_id: &str) -> Option<String> {
+    call_id.rsplit_once('/').and_then(|(parent, suffix)| {
+        (!suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()))
+            .then(|| parent.to_owned())
+    })
+}
+
+/// The parent an update payload names: its explicit `parentToolCallId` stamp
+/// first (an execution that knows its caller), otherwise the nested-id shape.
+fn explicit_or_nested_parent(payload: &serde_json::Value, call_id: &str) -> Option<String> {
+    payload
+        .get("parentToolCallId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| nested_parent_call_id(call_id))
+}
+
 fn tool_identity(payload: &serde_json::Value) -> ToolIdentity {
     let call_id = payload
         .get("toolCallId")
@@ -669,14 +699,7 @@ fn tool_identity(payload: &serde_json::Value) -> ToolIdentity {
         .get("parentToolCallId")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
-        .or_else(|| {
-            call_id.rsplit_once('/').and_then(|(parent, suffix)| {
-                suffix
-                    .chars()
-                    .all(|ch| ch.is_ascii_digit())
-                    .then(|| parent.to_owned())
-            })
-        });
+        .or_else(|| nested_parent_call_id(&call_id));
     let args = payload
         .get("args")
         .cloned()
@@ -804,6 +827,11 @@ pub fn tool_result_event_json(result: &crate::agent::tool_batch::ToolResult) -> 
     // internal batch uses.
     if result.terminate {
         value["terminate"] = serde_json::Value::Bool(true);
+    }
+    // A gate-blocked call carries `isError` (it never ran) plus this flag so
+    // the UI can tell "waiting for a decision" apart from a failure.
+    if result.blocked {
+        value["blocked"] = serde_json::Value::Bool(true);
     }
     value
 }
@@ -2164,7 +2192,7 @@ pub async fn gate_tool_calls_with_host(
                     // a mixed batch keeps going). Record the hint on the
                     // synthesized blocked result so the agent-side batch
                     // decision sees it; the blocked call itself never runs.
-                    let mut result = ToolResult::error(reason);
+                    let mut result = ToolResult::blocked(reason);
                     result.terminate = decision.terminate;
                     gated
                         .blocked

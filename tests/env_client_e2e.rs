@@ -1574,13 +1574,17 @@ async fn an_idle_connection_still_pings_and_declares_a_stalled_daemon_lost() {
 
     // 2. A silent daemon: no ping and no reply. The writer's silence limit
     //    (test-sized here) must tear the session down and fail the request
-    //    instead of leaving it parked forever.
+    //    instead of leaving it parked forever. The limit has to clear the
+    //    handshake: it is measured from the last received frame, and under a
+    //    loaded full-suite run process startup alone can take longer than a
+    //    few hundred milliseconds. 1.5 s still proves "torn down instead of
+    //    parked forever" within the 10 s request timeout below.
     let stalled = Tree::new("silent-daemon");
     let connection = mock_env_connection(
         &stalled.0,
         "stall",
         Duration::from_millis(100),
-        Duration::from_millis(300),
+        Duration::from_millis(1500),
     );
     connection.info().await.expect("the mock handshake");
     let error = tokio::time::timeout(

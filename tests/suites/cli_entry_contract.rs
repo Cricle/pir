@@ -1319,3 +1319,82 @@ fn a_promptless_resume_without_the_switch_issues_no_request() {
         "the upstream no-prompt diagnostic still fires"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M7: only a LEADING `update` makes `--models` a boolean
+// ---------------------------------------------------------------------------
+
+/// M7: the `update` subcommand is recognised in the FIRST argument position
+/// only — the same anchoring `rewrite_update_extension` already uses (upstream
+/// `const [rawCommand, ...rest] = args`).
+///
+/// The pre-fix check scanned EVERY argument, so a prompt (or any later value)
+/// that happened to be the word "update" silently disabled the `--models`
+/// hoist. `--models` is deliberately NOT a global clap flag (the `update`
+/// subcommand reuses that long for its own bool), so it only parses after a
+/// positional prompt when the hoist moved it in front — the failing case is a
+/// real clap parse error, not a cosmetic argv difference.
+#[test]
+fn a_later_update_word_does_not_disable_the_models_hoist() {
+    // Leading `update`: `--models` is that subcommand's BOOLEAN and must stay
+    // where it is.
+    let (cleaned, _unknown) = preprocess_args(vec![
+        "pir".to_string(),
+        "update".to_string(),
+        "--models".to_string(),
+    ]);
+    assert_eq!(cleaned, vec!["pir", "update", "--models"]);
+    let cli = pir::coding_agent::cli::parse_cli(&cleaned).expect("update parses");
+    assert_eq!(
+        cli.resolve_update_plan()
+            .expect("the leading form resolves")
+            .map(|plan| plan.request),
+        Some(pir::coding_agent::cli::UpdateRequest::Models),
+        "the leading form stays the subcommand's boolean"
+    );
+
+    // A prompt placed BEFORE the flag: after `preprocess_args` the flag must
+    // sit ahead of the positional so clap accepts it.
+    // The prompt comes FIRST and `--models` after it (the shape the hoist
+    // exists for). The prompt IS the word "update": a user asking the agent to
+    // update something is the common case, and it is exactly the token the
+    // pre-fix scan mistook for the subcommand.
+    let raw = vec![
+        "pir".to_string(),
+        "--print".to_string(),
+        "update".to_string(),
+        "--models".to_string(),
+        "a,b".to_string(),
+    ];
+    let (cleaned, unknown) = preprocess_args(raw);
+    assert!(unknown.is_empty(), "no unknown flags: {cleaned:?}");
+    let models = cleaned
+        .iter()
+        .position(|arg| arg == "--models")
+        .expect("--models survives");
+    let prompt = cleaned
+        .iter()
+        .position(|arg| arg == "update")
+        .expect("the prompt survives");
+    assert!(
+        models < prompt,
+        "the hoist must move --models ahead of the prompt: {cleaned:?}"
+    );
+    assert_eq!(
+        cleaned
+            .iter()
+            .filter(|arg| arg.as_str() == "--models")
+            .count(),
+        1,
+        "the flag is moved, not duplicated: {cleaned:?}"
+    );
+    // The end-to-end proof: the preprocessed argv actually parses. (`--print`
+    // selects the print surface, so the parsed model list lives on that
+    // grammar; the argv-order assertion above is what pins the hoist.)
+    pir::coding_agent::cli::parse_cli(&cleaned).unwrap_or_else(|error| {
+        panic!(
+            "the hoisted argv must parse: {error}
+{cleaned:?}"
+        )
+    });
+}

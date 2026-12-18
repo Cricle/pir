@@ -166,14 +166,19 @@ pub(super) fn shim_source(shim: &Shim) -> Option<String> {
 }
 
 /// Development override: `PIR_EXT_SHIM_SRC=1` reads a virtual module's source
-/// from `src/extensions/api/js/<name>` on disk instead of the embedded deflate
-/// blob.
+/// from `assets/js/<name>` on disk instead of the embedded deflate blob.
 ///
 /// The blobs are `include_bytes!`-ed into the host, so without this switch
 /// every shim edit forces a full `pir-sdk` rebuild and relink (~3-5 minutes,
 /// and all test harnesses are 300MB+ binaries). With it, the edit-test loop
 /// for shims needs no build at all: run the existing binary with
 /// `PIR_EXT_SHIM_SRC=1 PIR_EXT_BYTECODE=0`.
+///
+/// The raw sources moved to `crates/pir-js-runtime/assets/js/` with the
+/// runtime-crate split; the pre-split `src/extensions/api/js/` path stayed
+/// behind in this function, so the switch silently did nothing (the reader
+/// fell back to the embedded blob). `tools/node-suite` runs with this switch
+/// on by default, which made every "source-shim" run really an embedded run.
 ///
 /// Only active when the checkout path recorded at compile time still contains
 /// the file; an installed binary (or a moved checkout) silently keeps using
@@ -190,13 +195,34 @@ fn dev_shim_source(name: &str) -> Option<String> {
     if !enabled {
         return None;
     }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("extensions")
-        .join("api")
+    std::fs::read_to_string(dev_shim_path(name)).ok()
+}
+
+/// The on-disk source path the `PIR_EXT_SHIM_SRC` override reads.
+///
+/// Split out so a test can assert the path actually exists: the pre-split
+/// `src/extensions/api/js/` spelling survived the crate move and silently
+/// turned the switch into a no-op for two releases.
+#[doc(hidden)]
+pub fn dev_shim_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
         .join("js")
-        .join(name);
-    std::fs::read_to_string(path).ok()
+        .join(name)
+}
+
+/// The full source of one embedded shim, honoring the `PIR_EXT_SHIM_SRC`
+/// development override. Use this instead of `Shim::source()` wherever a
+/// shim's text is evaluated at boot (the prelude, the globals bundle): those
+/// paths otherwise ignore the switch and always run the embedded bytes.
+///
+/// Borrows the cached embedded text when the switch is off, so the normal boot
+/// pays no copy per shim; only the enabled dev path allocates.
+pub fn dev_override_source(shim: &super::embedded::Shim) -> std::borrow::Cow<'_, str> {
+    match dev_shim_source(shim.name()) {
+        Some(source) => std::borrow::Cow::Owned(source),
+        None => std::borrow::Cow::Borrowed(shim.source()),
+    }
 }
 
 pub fn source_for(canonical: &str) -> Option<String> {
@@ -427,18 +453,34 @@ pub fn globals_source() -> String {
 /// Called separately from [`globals_constants_source`] so this entire text is
 /// compile-time static (and AOT-compiled); the arch placeholder is replaced by
 /// a read of the runtime-installed `globalThis.__pirNodeArch`.
+///
+/// Every piece is read through [`dev_override_source`], not the `Shim` Display
+/// impl: the bundle is assembled at runtime precisely so `PIR_EXT_SHIM_SRC=1`
+/// can pick up an edited `abort_global.js.txt`/`fetch_global.js.txt` without a
+/// rebuild. Using `Shim::source()` here would keep the embedded bytes for the
+/// whole bundle even in source mode.
 pub fn globals_bundle_source() -> String {
-    let stub = PROCESS_GLOBAL_STUB.replace("\"__PIR_NODE_ARCH__\"", "globalThis.__pirNodeArch");
+    let stub = dev_override_source(&PROCESS_GLOBAL_STUB)
+        .replace("\"__PIR_NODE_ARCH__\"", "globalThis.__pirNodeArch");
+    let node_call_helper = dev_override_source(&NODE_CALL_HELPER);
+    let node_cjs_runtime = dev_override_source(&NODE_CJS_RUNTIME);
+    let buffer_global = dev_override_source(&BUFFER_GLOBAL);
+    let intl_pad = dev_override_source(&INTL_PAD);
+    let abort_global = dev_override_source(&ABORT_GLOBAL);
+    let web_streams_global = dev_override_source(&WEB_STREAMS_GLOBAL);
+    let text_codec_global = dev_override_source(&TEXT_CODEC_GLOBAL);
+    let fetch_global = dev_override_source(&FETCH_GLOBAL);
+    let webcompat_global = dev_override_source(&WEBCOMPAT_GLOBAL);
     let names: Vec<String> = builtin_short_names()
         .iter()
         .map(|name| format!("\"{name}\""))
         .collect();
     format!(
-        "{NODE_CALL_HELPER}\n{NODE_CJS_RUNTIME}\n\
+        "{node_call_helper}\n{node_cjs_runtime}\n\
          globalThis.require ?? (globalThis.require = globalThis.__pirMakeRequire(\"\"));\n\
          globalThis.__pirBuiltinModuleNames = [{}];\n\
-         globalThis.__pirNodeModules = globalThis.__pirNodeModules || {{}};\n{BUFFER_GLOBAL}\n{INTL_PAD}\n{stub}\n\
-         {ABORT_GLOBAL}\n{WEB_STREAMS_GLOBAL}\n{TEXT_CODEC_GLOBAL}\n{FETCH_GLOBAL}\n{WEBCOMPAT_GLOBAL}",
+         globalThis.__pirNodeModules = globalThis.__pirNodeModules || {{}};\n{buffer_global}\n{intl_pad}\n{stub}\n\
+         {abort_global}\n{web_streams_global}\n{text_codec_global}\n{fetch_global}\n{webcompat_global}",
         names.join(", "),
     )
 }

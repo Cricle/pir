@@ -30,6 +30,19 @@ fn approval_id_is_stable_and_field_sensitive() {
 }
 
 #[test]
+fn approval_ids_are_sha256_not_default_hasher() {
+    // L19: pin the exact digest. `DefaultHasher` is documented as unspecified
+    // across Rust releases; if these bytes ever move, every persisted approval
+    // token has silently changed meaning.
+    let base = json!({"agent": "worker", "task": "fix it"});
+    assert_eq!(approval_id(&base), "ab83e422995de3ee5");
+    assert_eq!(
+        plan_approval_id("1. do the thing", None),
+        "p8ab0e4cfd81cd57c"
+    );
+}
+
+#[test]
 fn plan_id_changes_with_verification() {
     let plan = "1. do the thing";
     let a = plan_approval_id(plan, None);

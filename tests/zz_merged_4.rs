@@ -100,6 +100,8 @@ mod print_tool_update_json;
 mod provider_config_fixes;
 #[path = "read_before_edit.rs"]
 mod read_before_edit;
+#[path = "readline_shim.rs"]
+mod readline_shim;
 #[path = "renderer_parity.rs"]
 mod renderer_parity;
 #[path = "renderer_ui_guard.rs"]

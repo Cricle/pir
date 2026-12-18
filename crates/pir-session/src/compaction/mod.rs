@@ -2288,6 +2288,12 @@ pub fn compact_context(
 ///
 /// Returns `None` when there is no trailing assistant message to drop or the
 /// compaction fails; the caller then keeps the original context.
+///
+/// M42: a context that ALREADY carries a compaction summary re-summarizes with
+/// that summary as the previous one (upstream's `previousSummary` chain), so
+/// the recovery EXTENDS what the earlier compaction established instead of
+/// replacing it — a second overflow used to drop the first summary's
+/// goal/decisions (and the deterministic evidence block inside it).
 pub fn recover_from_overflow(
     context: Context,
     error_message: &str,
@@ -2300,6 +2306,8 @@ pub fn recover_from_overflow(
         return Box::pin(async { None });
     }
     context.messages.pop();
+    // Read the head summary BEFORE the compaction moves the context in.
+    let previous_summary = previous_compaction_summary(&context);
 
     let model = model.clone();
     let config = config.clone();
@@ -2310,7 +2318,7 @@ pub fn recover_from_overflow(
             &model,
             complete,
             &config,
-            None,
+            previous_summary.as_deref(),
             Some(&focus),
         )
         .await
@@ -2319,4 +2327,21 @@ pub fn recover_from_overflow(
             Err(_) => None,
         }
     })
+}
+
+/// The summary text of the compaction message heading `context`, when there is
+/// one (the projection places exactly one at the head after a compaction).
+fn previous_compaction_summary(context: &Context) -> Option<String> {
+    let Some(Message::User(user)) = context.messages.first() else {
+        return None;
+    };
+    let mut text = String::new();
+    for block in &user.content {
+        if let ContentBlock::Text(part) = block {
+            text.push_str(&part.text);
+        }
+    }
+    let rest = text.strip_prefix(prompts::COMPACTION_SUMMARY_PREFIX)?;
+    let summary = rest.strip_suffix(prompts::COMPACTION_SUMMARY_SUFFIX)?;
+    (!summary.trim().is_empty()).then(|| summary.to_owned())
 }

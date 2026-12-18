@@ -534,6 +534,15 @@ impl SidePathProfile {
         self.feedback_epoch
     }
     fn fingerprint(self) -> u64 {
+        // M65: a MIXED hash, not XOR of rotated fields. XOR is its own
+        // inverse: two observations that differ only by swapping two
+        // equal-bit-width fields (the guard and the pc, say) produced the
+        // same value, and `x ^ x = 0` erased duplicated contributions (e.g.
+        // a function observed at guard==pc). Mixing multiplies every field in
+        // order, so any change moves the result.
+        fn mix(state: u64, value: u64) -> u64 {
+            (state ^ value).wrapping_mul(0x100_0000_01b3)
+        }
         let observed = match self.observed {
             ObservedType::Int32 => 1,
             ObservedType::Float64 => 2,
@@ -546,12 +555,13 @@ impl SidePathProfile {
             ObservedType::BigInt => 9,
             ObservedType::Symbol => 10,
         };
-        self.function.id
-            ^ self.function.generation.rotate_left(7)
-            ^ u64::from(self.guard.0).rotate_left(13)
-            ^ u64::from(self.pc).rotate_left(29)
-            ^ observed
-            ^ self.feedback_epoch.rotate_left(41)
+        let mut state = 0xcbf2_9ce4_8422_2325;
+        state = mix(state, self.function.id);
+        state = mix(state, self.function.generation);
+        state = mix(state, u64::from(self.guard.0));
+        state = mix(state, u64::from(self.pc));
+        state = mix(state, observed);
+        mix(state, self.feedback_epoch)
     }
 
     fn signature_fingerprint(self) -> u64 {
@@ -1448,8 +1458,14 @@ impl Coordinator {
             _ => return Err(QueueError::NotReady),
         }
         let source = snapshot.snapshot();
-        if (source.function_id() != 0 && source.function_id() != key.id)
-            || (source.generation() != 0 && source.generation() != key.generation)
+        // M67: validate identity whenever the snapshot CAME FROM the VM.
+        // The old `generation != 0` guard used 0 as "unidentified", but 0 is
+        // also a real first-generation value: a live function whose snapshot
+        // said generation 0 skipped the check entirely (and function_id 0 with
+        // a real id pair slipped through the same way). Synthetic test
+        // snapshots are marked `!is_identified()` instead.
+        if source.is_identified()
+            && (source.function_id() != key.id || source.generation() != key.generation)
         {
             return Err(QueueError::SnapshotIdentity);
         }
@@ -1729,6 +1745,13 @@ impl Coordinator {
         }
     }
 
+    /// M66: retire one in-flight compile from the live gauge. Every terminal
+    /// path (completion accepted/rejected, compile failure, rollback, retire)
+    /// must call this; before the fix `compiling` only ever grew.
+    fn finish_compiling(&mut self) {
+        self.metrics.compiling = self.metrics.compiling.saturating_sub(1);
+    }
+
     pub(super) fn rollback_dispatch(&mut self, request: CompileRequest) {
         self.rollback(request, true);
     }
@@ -1742,6 +1765,7 @@ impl Coordinator {
             flight.attempt_id == request.attempt_id && flight.tier == request.tier
         }) {
             self.in_flight.remove(&request.key);
+            self.finish_compiling();
             if let Some(record) = self.functions.get_mut(&request.key) {
                 record.tier_mut(request.tier).state = CompileState::Queued(request.tier);
             }
@@ -1793,30 +1817,50 @@ impl Coordinator {
             Ok(artifact) if completion.artifact_key == artifact.key() => {
                 #[cfg(feature = "compiler")]
                 if completion.requested_tier == Tier::Optimizing {
-                    if let Some(metadata) = artifact.optimized_metadata() {
-                        let artifact_epoch = metadata.feedback_epoch();
-                        let latest = self.latest_feedback_epochs.get(&completion.key).copied();
-                        if artifact_epoch != expected.feedback_epoch
-                            || (!expected.side_path && latest != Some(expected.feedback_epoch))
-                        {
-                            #[cfg(feature = "test-support")]
-                            self.record_completion_disposition(
-                                completion.key,
-                                CompletionDisposition::FeedbackEpochMismatch {
-                                    expected: expected.feedback_epoch,
-                                    artifact: artifact_epoch,
-                                    latest,
-                                },
-                            );
-                            self.in_flight.remove(&completion.key);
-                            self.metrics.stale_results =
-                                self.metrics.stale_results.saturating_add(1);
-                            self.record_invalid_artifact(completion.key, completion.requested_tier);
-                            return;
-                        }
+                    // M62: an Optimizing artifact with NO metadata cannot
+                    // prove which feedback epoch it was compiled from, so it
+                    // must be treated as stale. The old `if let` silently
+                    // skipped the whole epoch check on None — a compiled
+                    // artifact for an outdated profile could be installed.
+                    let Some(metadata) = artifact.optimized_metadata() else {
+                        #[cfg(feature = "test-support")]
+                        self.record_completion_disposition(
+                            completion.key,
+                            CompletionDisposition::FeedbackEpochMismatch {
+                                expected: expected.feedback_epoch,
+                                artifact: u64::MAX,
+                                latest: self.latest_feedback_epochs.get(&completion.key).copied(),
+                            },
+                        );
+                        self.in_flight.remove(&completion.key);
+                        self.finish_compiling();
+                        self.metrics.stale_results = self.metrics.stale_results.saturating_add(1);
+                        self.record_invalid_artifact(completion.key, completion.requested_tier);
+                        return;
+                    };
+                    let artifact_epoch = metadata.feedback_epoch();
+                    let latest = self.latest_feedback_epochs.get(&completion.key).copied();
+                    if artifact_epoch != expected.feedback_epoch
+                        || (!expected.side_path && latest != Some(expected.feedback_epoch))
+                    {
+                        #[cfg(feature = "test-support")]
+                        self.record_completion_disposition(
+                            completion.key,
+                            CompletionDisposition::FeedbackEpochMismatch {
+                                expected: expected.feedback_epoch,
+                                artifact: artifact_epoch,
+                                latest,
+                            },
+                        );
+                        self.in_flight.remove(&completion.key);
+                        self.finish_compiling();
+                        self.metrics.stale_results = self.metrics.stale_results.saturating_add(1);
+                        self.record_invalid_artifact(completion.key, completion.requested_tier);
+                        return;
                     }
                 }
                 self.in_flight.remove(&completion.key);
+                self.finish_compiling();
                 if let Some(record) = self.functions.get_mut(&completion.key) {
                     record.tier_mut(completion.requested_tier).state =
                         CompileState::Ready(completion.requested_tier);
@@ -1869,6 +1913,7 @@ impl Coordinator {
                             },
                         );
                     }
+                    self.finish_compiling();
                     self.record_invalid_artifact(completion.key, completion.requested_tier);
                     return;
                 }
@@ -1915,8 +1960,15 @@ impl Coordinator {
                             }
                         }
                         if expected.side_path {
+                            // M63: same monotonic rule as queue time. A
+                            // side-path completion for an older epoch must
+                            // not move the recorded latest BACKWARDS.
                             self.latest_feedback_epochs
-                                .insert(completion.key, expected.feedback_epoch);
+                                .entry(completion.key)
+                                .and_modify(|epoch| {
+                                    *epoch = (*epoch).max(expected.feedback_epoch);
+                                })
+                                .or_insert(expected.feedback_epoch);
                         }
                         if let Some(record) = self.functions.get_mut(&completion.key) {
                             let tier_record = record.tier_mut(completion.requested_tier);
@@ -1946,13 +1998,24 @@ impl Coordinator {
                 }
             }
             Ok(_) => {
+                // V2: the artifact's key does not match the one the request
+                // was compiled for (stale envelope content). The in-flight
+                // slot, the per-tier `Compiling` state and the retry budget
+                // all belong to THIS attempt: leaving them behind wedged the
+                // function in `Compiling` forever (no further probe could
+                // acquire it, and `in_flight` kept the entry alive).
                 #[cfg(feature = "test-support")]
                 self.record_completion_disposition(
                     completion.key,
                     CompletionDisposition::ArtifactKeyMismatch,
                 );
-                self.metrics.invalid_artifacts = self.metrics.invalid_artifacts.saturating_add(1);
+                self.in_flight.remove(&completion.key);
+                self.finish_compiling();
                 self.metrics.stale_results = self.metrics.stale_results.saturating_add(1);
+                // `record_invalid_artifact` owns the invalid-artifact counter
+                // and the bounded-retry bookkeeping (V2): the rejected attempt
+                // consumes an attempt instead of leaving the tier `Compiling`.
+                self.record_invalid_artifact(completion.key, completion.requested_tier);
             }
             Err(failure) => {
                 #[cfg(feature = "test-support")]
@@ -1961,6 +2024,7 @@ impl Coordinator {
                     CompletionDisposition::CompileFailed(failure),
                 );
                 self.in_flight.remove(&completion.key);
+                self.finish_compiling();
                 self.record_compile_failure(completion.key, completion.requested_tier, failure);
             }
         }
@@ -2105,7 +2169,9 @@ impl Coordinator {
     fn retire_state(&mut self, key: FunctionKey) {
         self.last_benefit_target = None;
         self.queue.retain(|request| request.key != key);
-        self.in_flight.remove(&key);
+        if self.in_flight.remove(&key).is_some() {
+            self.finish_compiling();
+        }
         if let Some(retired) = self.in_flight_retired.remove(&key) {
             retired.store(true, Ordering::Release);
         }
@@ -2497,13 +2563,25 @@ impl Coordinator {
     ) -> SideExitAction {
         self.record_deopt(true);
         let observation_key = (key, guard);
-        let observation_changed = self
-            .side_exit_observations
-            .get(&observation_key)
-            .is_some_and(|prior| *prior != observed);
+        // M64: compare through the entry API. The old `get(...).is_some_and`
+        // treated a guard seen for the FIRST time (no prior entry) as
+        // "unchanged" even when `observed` was Some, so a first observation of
+        // a different type never triggered the instability path. `and_modify`
+        // marks a change on the first insert too, and `or_insert` avoids the
+        // second lookup.
+        let mut observation_changed = false;
         self.side_exit_observations
             .entry(observation_key)
-            .or_insert(observed);
+            .and_modify(|prior| {
+                if *prior != observed {
+                    observation_changed = true;
+                    *prior = observed;
+                }
+            })
+            .or_insert_with(|| {
+                observation_changed = observed.is_some();
+                observed
+            });
         let side_path_pending = self.functions.get(&key).is_some_and(|function| {
             matches!(
                 function.optimizing.state,
@@ -2614,6 +2692,15 @@ impl Coordinator {
             || self.cache.reclamation_requested()
     }
 
+    /// True when a worker completion may install, replace or demote an
+    /// artifact and has not been drained yet. This is the only pending work
+    /// that can change which entry is admissible, so the cached-entry epoch
+    /// only withdraws on it; code-cache reclamation cannot evict an artifact
+    /// that a cached entry handle pins.
+    pub fn has_pending_admission_work(&self) -> bool {
+        self.completion_signals.pending.load(Ordering::Acquire) != 0
+    }
+
     /// Number of installed artifacts without cloning the metrics snapshot.
     pub fn installed_count(&self) -> u64 {
         self.metrics.installed
@@ -2672,6 +2759,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    // The upstream test bodies name the umbrella crate; this standalone
+    // workspace has no such dependency, so the crate-local alias (see
+    // `crate::rquickjs`) stands in for it.
+    use crate::rquickjs;
     use crate::{
         bytecode::{opcode, CompileSnapshot, VerifyLimits},
         compiler::{mock::FakeCompiler, Compiler},
@@ -3135,12 +3226,48 @@ mod tests {
 
     #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
     #[test]
+    fn optimizing_artifact_without_metadata_is_stale() {
+        let (mut coordinator, request, _, _, _) = frame_inline_fixture(1, false);
+        let key = request.key();
+        // M62: no metadata means the artifact cannot prove its feedback epoch.
+        // Before the fix the epoch check was skipped entirely and the artifact
+        // was installed.
+        let artifact = CompiledArtifact::fake(Tier::Optimizing)
+            .bind_fake(request.artifact_key())
+            .without_optimized_metadata();
+        coordinator.complete(CompileCompletion {
+            key,
+            requested_tier: request.tier(),
+            artifact_key: request.artifact_key(),
+            attempt_id: request.attempt_id(),
+            result: Ok(artifact),
+        });
+        assert!(
+            coordinator.pin(key, Tier::Optimizing).is_none(),
+            "a metadata-less Optimizing artifact must never install: {:?}",
+            coordinator.metrics()
+        );
+        assert_eq!(coordinator.metrics().invalid_artifacts, 1);
+    }
+
+    #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+    #[test]
     fn frame_inline_retired_dependency_cannot_publish_in_flight_caller() {
         for retired in [false, true] {
             let (mut coordinator, request, callee, _, _) = frame_inline_fixture(1, false);
             let key = request.key();
+            // M62 made a metadata-less Optimizing artifact stale; this fixture
+            // queues WITH feedback (epoch 41), so the fake must carry the
+            // matching epoch to reach the dependency check this test exercises.
             let artifact = CompiledArtifact::fake(Tier::Optimizing)
                 .bind_fake(request.artifact_key())
+                .with_optimized_metadata(crate::code_cache::OptimizedArtifactMetadata::new(
+                    31,
+                    Vec::new(),
+                    0,
+                    0,
+                    0,
+                ))
                 .with_dependencies(vec![crate::code_cache::ArtifactDependency::new(callee)]);
             if retired {
                 coordinator.retire(callee);
@@ -3160,6 +3287,51 @@ mod tests {
                 coordinator.metrics()
             );
         }
+    }
+
+    #[test]
+    fn generation_zero_snapshot_is_still_identity_checked() {
+        // M67: generation 0 is a REAL VM generation, not a sentinel. A
+        // captured snapshot whose generation disagrees with the key must be
+        // rejected even when that generation is 0.
+        let mut coordinator = Coordinator::with_limits(4, 4, 4, 1 << 20);
+        let key = FunctionKey::new(51, 3);
+        let snapshot = snapshot();
+        // Replace the synthetic identity with a real capture identity of 0/0
+        // (what a first-generation function looks like).
+        let mut data = snapshot.snapshot().clone();
+        data.set_test_identity(51, 0);
+        let verified = data.verify(VerifyLimits::default()).unwrap();
+        let outcome = coordinator.queue(key, Tier::Baseline, verified);
+        assert!(
+            matches!(outcome, Err(QueueError::SnapshotIdentity)),
+            "a generation-0 capture for a generation-3 key must not queue: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn compiling_gauge_drops_back_to_zero_after_completion() {
+        // M66: `compiling` is a live gauge. The old counter only incremented,
+        // so after a successful compile it reported 1 forever.
+        let mut coordinator = Coordinator::with_limits(4, 4, 4, 1 << 20);
+        let key = FunctionKey::new(41, 1);
+        coordinator.queue(key, Tier::Baseline, snapshot()).unwrap();
+        let request = coordinator.begin_next().unwrap();
+        assert_eq!(coordinator.metrics().compiling, 1);
+        coordinator.complete(CompileCompletion {
+            key,
+            requested_tier: Tier::Baseline,
+            artifact_key: request.artifact_key(),
+            attempt_id: request.attempt_id(),
+            result: Ok(CompiledArtifact::fake(Tier::Baseline).bind_fake(request.artifact_key())),
+        });
+        assert_eq!(
+            coordinator.metrics().compiling,
+            0,
+            "a completed compile must leave the gauge: {:?}",
+            coordinator.metrics()
+        );
+        assert_eq!(coordinator.metrics().installed, 1);
     }
 
     #[test]
@@ -3418,6 +3590,63 @@ mod tests {
         }
     }
 
+    /// V2: a completion whose artifact key does not match the request's is a
+    /// STALE ENVELOPE, and the attempt it belonged to must be torn down like
+    /// any other rejected attempt. The pre-fix branch counted the metric and
+    /// returned: `in_flight` kept the key, the tier stayed `Compiling`, and no
+    /// retry budget was consumed, so the function could never be
+    /// re-acquired nor retired.
+    #[test]
+    fn artifact_key_mismatch_releases_in_flight_and_consumes_an_attempt() {
+        let mut coordinator = Coordinator::with_limits(1, 1, 4, 3);
+        let key = FunctionKey::new(1, 1);
+        coordinator.queue(key, Tier::Baseline, snapshot()).unwrap();
+        let request = coordinator.begin_next().unwrap();
+        assert_eq!(
+            coordinator.tier_state(key, Tier::Baseline),
+            CompileState::Compiling(Tier::Baseline)
+        );
+
+        // A well-formed artifact bound to a DIFFERENT key: take the request's
+        // own key and change its function id.
+        let mut foreign_key = request.artifact_key();
+        foreign_key.function_id = foreign_key.function_id.wrapping_add(1);
+        let foreign = CompiledArtifact::fake(Tier::Baseline).bind_fake(foreign_key);
+        coordinator.complete(CompileCompletion {
+            key,
+            requested_tier: Tier::Baseline,
+            artifact_key: request.artifact_key(),
+            attempt_id: request.attempt_id(),
+            result: Ok(foreign),
+        });
+
+        assert_eq!(
+            coordinator.tier_state(key, Tier::Baseline),
+            CompileState::Backoff {
+                attempts: 1,
+                retry_after: 1
+            },
+            "the rejected attempt must leave a retry backoff, not Compiling: {:?}",
+            coordinator.metrics()
+        );
+        assert_eq!(
+            coordinator.metrics().invalid_artifacts,
+            1,
+            "the mismatch is an invalid artifact, counted once"
+        );
+        #[cfg(feature = "test-support")]
+        {
+            let dispositions = coordinator.test_completion_dispositions();
+            let dispositions = dispositions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(dispositions.values().any(|disposition| matches!(
+                disposition,
+                CompletionDisposition::ArtifactKeyMismatch
+            )));
+        }
+    }
+
     #[test]
     fn compiler_panic_becomes_failure_completion_without_unwinding() {
         let mut coordinator = Coordinator::with_limits(1, 1, 4, 3);
@@ -3432,10 +3661,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(coordinator.drain_completions().drained(), 1);
-        assert!(matches!(
-            coordinator.state(key),
-            CompileState::Backoff { attempts: 1, .. }
-        ));
+        // A compiler panic is TERMINAL on the first attempt
+        // (`record_compile_failure`: "Terminally blacklist on the first
+        // panic"), so the visible state is `Blacklisted`, not a retry
+        // backoff. This assertion predates that change and never ran: the
+        // crate's lib-test target did not compile in this standalone
+        // workspace.
+        assert!(
+            matches!(coordinator.state(key), CompileState::Blacklisted),
+            "a compiler panic must be terminally blacklisted: {:?}",
+            coordinator.state(key)
+        );
         assert_eq!(coordinator.metrics().compile_failures, 1);
+        assert_eq!(coordinator.metrics().blacklisted, 1);
     }
 }

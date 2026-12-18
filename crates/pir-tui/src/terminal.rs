@@ -38,8 +38,9 @@ use super::app::{
 };
 use super::autocomplete::{
     autocomplete_item_from_json, autocomplete_item_from_service, autocomplete_item_to_json,
-    completion_response_is_current, merge_suggestion_items, AutocompleteItem, AutocompletePopup,
-    AutocompleteSuggestions, CombinedAutocompleteProvider, CommandProvider, SlashCommand,
+    completion_response_is_current_for, merge_suggestion_items, AutocompleteItem,
+    AutocompletePopup, AutocompleteSuggestions, CombinedAutocompleteProvider, CommandProvider,
+    SlashCommand,
 };
 use super::command_dialogs::{
     AuthKey, AuthMode, AuthOutcome, AuthProviderOption, AuthSelector, ConfirmDialog, ConfirmKey,
@@ -7194,6 +7195,7 @@ pub fn entry_render_revision(entry: &ChatEntry) -> u64 {
             args,
             output,
             is_error,
+            blocked,
             duration_ms,
             pending,
             details,
@@ -7202,6 +7204,7 @@ pub fn entry_render_revision(entry: &ChatEntry) -> u64 {
             images,
         } => {
             mix(3);
+            mix(*blocked as u64);
             mix_optional_string(&mut mix, call_id.as_ref());
             mix_text(&mut mix, tool_name);
             mix(tool_name.capacity() as u64);
@@ -11533,6 +11536,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     call_id,
                     tool_name,
                     is_error,
+                    blocked,
                     duration_ms,
                 } => {
                     // `tool_execution_end`: flip the block's background and
@@ -11545,12 +11549,14 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             // `ToolUpdate`; keep it and only refresh the cache.
                             if let Some(ChatEntry::ToolExecution {
                                 is_error: entry_error,
+                                blocked: entry_blocked,
                                 duration_ms: entry_duration,
                                 pending,
                                 ..
                             }) = entries.get_mut(index)
                             {
                                 *entry_error = is_error;
+                                *entry_blocked = blocked;
                                 *entry_duration = duration_ms.or(*entry_duration);
                                 *pending = false;
                             } else if let Some(ChatEntry::Raw {
@@ -11563,6 +11569,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                 // cached lines never change at execution end).
                                 tool.pending = false;
                                 tool.is_error = is_error;
+                                tool.blocked = blocked;
                             }
                             tool_entries.insert(call_id, index);
                             // The flip/duration above is an IN-PLACE render
@@ -11582,6 +11589,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                 args: Arc::new(serde_json::Value::Null),
                                 output: Arc::from(""),
                                 is_error,
+                                blocked,
                                 duration_ms,
                                 pending: false,
                                 details: None,
@@ -11600,6 +11608,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     args,
                     output,
                     is_error,
+                    blocked,
                     details,
                     images,
                     partial,
@@ -11669,6 +11678,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                 args: Arc::new(args),
                                 output: Arc::from(output),
                                 is_error,
+                                blocked: false,
                                 duration_ms: None,
                                 pending: false,
                                 details: None,
@@ -11707,6 +11717,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                     args: &args,
                                     output: &output,
                                     is_error,
+                                    blocked,
                                     details: details.as_ref(),
                                     images: &images,
                                     partial,
@@ -11729,6 +11740,26 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             tool_entries.insert(id, index);
                         } else {
                             ui_heartbeat.beat(UI_PHASE_EXTENSION_RENDER);
+                            // The run-settle replay (`AgentEnd` -> `ToolUpdate`)
+                            // does not carry the gate's `blocked` flag (the
+                            // stored `ToolResultMessage` has no such field), so
+                            // keep the phase the live `tool_execution_end`
+                            // already marked on this call's block.
+                            let prior_blocked = call_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    locate_tool_entry(&entries, &tool_entries, id)
+                                        .and_then(|index| entries.get(index))
+                                })
+                                .is_some_and(|entry| match entry {
+                                    ChatEntry::ToolExecution { blocked, .. } => *blocked,
+                                    ChatEntry::Raw {
+                                        render: Some(super::app::RawRender::Tool(tool)),
+                                        ..
+                                    } => tool.blocked,
+                                    _ => false,
+                                });
+                            let blocked = blocked || prior_blocked;
                             let mut entry = render_tool_entry(
                                 &app,
                                 ToolRenderPayload {
@@ -11737,6 +11768,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                     args: Arc::new(args),
                                     output: Arc::from(output),
                                     is_error,
+                                    blocked,
                                     details: details.map(Arc::new),
                                     images: Arc::new(images),
                                     pending: partial,
@@ -19002,9 +19034,11 @@ fn request_extension_completions(app: &App) {
 /// Merge arrived extension completions into the popup — only while the
 /// editor's current prefix still matches the request.
 fn apply_extension_completions(app: &App, prefix: &str, items: Vec<serde_json::Value>) {
-    *app.pending_completions
+    let requested = app
+        .pending_completions
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     let state = app.editor.state_snapshot();
     let Some(line) = state.lines.get(state.cursor_line) else {
         return;
@@ -19014,9 +19048,12 @@ fn apply_extension_completions(app: &App, prefix: &str, items: Vec<serde_json::V
     // after `/command ` — see the dispatcher's `AutocompleteItems`), while
     // a suggester reply carries the whole editor prefix. Accept while the
     // matching piece still precedes the cursor (`before` = "/deploy api",
-    // reply prefix = "api"). This drops the same stale response on the
-    // native and JS paths (they arrive merged from one dispatcher tick).
-    if !completion_response_is_current(&before, prefix) || items.is_empty() {
+    // reply prefix = "api"), AND — L11 — only while the COMMAND in front of
+    // the cursor is still the one the reply was requested for. Otherwise a
+    // reply for `/deploy api` would populate the popup after the user
+    // retyped `/destroy api`.
+    let requested = requested.as_deref().unwrap_or(&before);
+    if !completion_response_is_current_for(requested, &before, prefix) || items.is_empty() {
         return;
     }
     let converted: Vec<AutocompleteItem> = items
@@ -19726,6 +19763,7 @@ struct ToolRenderDigest<'a> {
     args: &'a serde_json::Value,
     output: &'a str,
     is_error: bool,
+    blocked: bool,
     details: Option<&'a serde_json::Value>,
     images: &'a [pir_core::ai::types::ImageContent],
     partial: bool,
@@ -19737,6 +19775,7 @@ fn tool_render_digest(app: &App, input: ToolRenderDigest<'_>) -> u64 {
         args,
         output,
         is_error,
+        blocked,
         details,
         images,
         partial,
@@ -19748,6 +19787,7 @@ fn tool_render_digest(app: &App, input: ToolRenderDigest<'_>) -> u64 {
     hash_json_into(args, &mut hasher);
     output.hash(&mut hasher);
     is_error.hash(&mut hasher);
+    blocked.hash(&mut hasher);
     details.is_some().hash(&mut hasher);
     if let Some(details) = details {
         hash_json_into(details, &mut hasher);
@@ -19847,6 +19887,7 @@ struct ToolRenderPayload {
     args: Arc<serde_json::Value>,
     output: Arc<str>,
     is_error: bool,
+    blocked: bool,
     details: Option<Arc<serde_json::Value>>,
     images: Arc<Vec<pir_core::ai::types::ImageContent>>,
     pending: bool,
@@ -19878,6 +19919,7 @@ fn render_tool_entry_shared(
         args,
         output,
         is_error,
+        blocked,
         details,
         images,
         pending,
@@ -19889,6 +19931,7 @@ fn render_tool_entry_shared(
         args: Arc::clone(&args),
         output: Arc::clone(&output),
         is_error,
+        blocked,
         duration_ms: None,
         pending: false,
         details: details.clone(),
@@ -19908,6 +19951,7 @@ fn render_tool_entry_shared(
             args: Arc::clone(&args),
             output: Arc::clone(&output),
             is_error,
+            blocked,
             details: details.clone(),
             expanded,
             width,
@@ -20049,6 +20093,7 @@ fn rerender_stale_raw_entries(app: &App, entries: &mut Vec<ChatEntry>) -> Option
                     args: Arc::clone(&tool.args),
                     output: Arc::clone(&tool.output),
                     is_error: tool.is_error,
+                    blocked: tool.blocked,
                     details: tool.details.clone(),
                     images: Arc::clone(&tool.images),
                     pending: tool.pending,
@@ -20142,6 +20187,7 @@ fn upsert_pending_tool_entry(
         args: Arc::new(args.unwrap_or(serde_json::Value::Null)),
         output: Arc::from(""),
         is_error: false,
+        blocked: false,
         duration_ms: None,
         pending: true,
         details: None,
@@ -23629,6 +23675,7 @@ fn handle_bash(command: &str, app: &mut App, worker: &WorkerHandle, entries: &mu
         })),
         output: Arc::from(""),
         is_error: false,
+        blocked: false,
         duration_ms: None,
         pending: true,
         details: None,
@@ -24620,6 +24667,12 @@ pub fn write_transcript_dump(out: &mut dyn Write, lines: &[String]) -> std::io::
 #[cfg(unix)]
 static TERMINATION_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// L10: dispositions replaced by [`install_termination_signal_handlers`], so
+/// [`restore_termination_signal_handlers`] can put them back.
+#[cfg(unix)]
+static PREVIOUS_SIGNAL_ACTIONS: std::sync::Mutex<Vec<(libc::c_int, libc::sigaction)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The signal number a handler recorded, or `0` when none arrived.
 #[cfg(unix)]
 fn termination_signal() -> i32 {
@@ -24647,6 +24700,13 @@ fn install_termination_signal_handlers() {
         // Async-signal-safe by construction: a relaxed atomic store.
         TERMINATION_SIGNAL.store(i32::from(signal as i16), Ordering::SeqCst);
     }
+    // L10: save the previous dispositions so `restore_termination_signal_
+    // handlers` can put them back. A host that installed its own SIGINT
+    // handler (an embedding process, a test harness) must get it back after
+    // the TUI exits; leaving ours installed swallowed its Ctrl-C forever.
+    let mut saved = PREVIOUS_SIGNAL_ACTIONS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         // SAFETY: `sigaction` with a handler that only stores into a static
         // atomic. `sa_sigaction` is not set (`SA_SIGINFO` off), the mask is
@@ -24660,10 +24720,36 @@ fn install_termination_signal_handlers() {
             action.sa_sigaction = record as *const () as usize;
             libc::sigemptyset(&mut action.sa_mask);
             action.sa_flags = 0;
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, &action, &mut previous) == 0 {
+                saved.push((signal, previous));
+            }
+        }
+    }
+}
+
+/// L10: restore the signal dispositions [`install_termination_signal_handlers`]
+/// replaced. Idempotent; a no-op where nothing was saved (non-Unix, or the
+/// install never ran).
+#[cfg(unix)]
+pub fn restore_termination_signal_handlers() {
+    let mut saved = PREVIOUS_SIGNAL_ACTIONS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for (signal, action) in saved.drain(..) {
+        // SAFETY: restoring a `sigaction` this process captured moments ago.
+        #[expect(
+            unsafe_code,
+            reason = "sigaction restores the previous termination disposition"
+        )]
+        unsafe {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
 }
+
+#[cfg(not(unix))]
+pub fn restore_termination_signal_handlers() {}
 
 #[cfg(not(unix))]
 fn install_termination_signal_handlers() {}
@@ -24705,6 +24791,8 @@ pub fn termination_exit_code() -> Option<i32> {
 pub fn cleanup_terminal() -> std::io::Result<()> {
     use crossterm::cursor::Show;
     TUI_OWNS_TERMINAL.with(|owns| owns.set(false));
+    // L10: give the host back the signal dispositions the TUI replaced.
+    restore_termination_signal_handlers();
     // Balance the startup `enable_windows_vt_input`, which the default startup
     // path no longer installs (it runs only behind the `PIR_TUI_VT_INPUT`
     // opt-in). With the opt-in off this is a pure no-op: `stdin_buffer`'s
@@ -25342,6 +25430,8 @@ enum WorkerEvent {
         args: serde_json::Value,
         output: String,
         is_error: bool,
+        /// A plugin gate refused the call: renders as "blocked", not failed.
+        blocked: bool,
         /// Final result `details` (truncation/diff); `None` on live partials.
         details: Option<serde_json::Value>,
         /// Result image blocks (`ContentBlock::Image`): the block renders them
@@ -25397,6 +25487,8 @@ enum WorkerEvent {
         call_id: String,
         tool_name: String,
         is_error: bool,
+        /// A plugin gate refused the call (the tool never ran).
+        blocked: bool,
         duration_ms: Option<u64>,
     },
     /// Snapshot of the session's in-flight background tool calls
@@ -25732,22 +25824,69 @@ fn report_run_diagnostics(
 /// considered stalled.
 ///
 /// The UI thread must never block on a wedged worker (it owns the frame loop),
-/// so the channel is bounded and sending is a non-blocking `try_send`: past
-/// this depth the NEWEST command is refused (logged once per
-/// [`WORKER_COMMAND_REPORT_EVERY`] refusals) instead of growing the queue
-/// without bound for the rest of a long session. Accepted commands keep their
-/// arrival order; 256 commands already mean the worker has not serviced the
-/// UI for minutes (prompts, aborts and one-shot control messages are
-/// keystroke-paced).
+/// so the channel is bounded and COALESCING commands are sent with a
+/// non-blocking `try_send`: past this depth the newest such command is refused
+/// (logged once per [`WORKER_COMMAND_REPORT_EVERY`] refusals) instead of
+/// growing the queue without bound. Accepted commands keep their arrival
+/// order; 256 commands already mean the worker has not serviced the UI for
+/// minutes.
 const WORKER_COMMAND_QUEUE_BOUND: usize = 256;
 /// Diagnostic cadence for refused commands (see
 /// [`WORKER_COMMAND_QUEUE_BOUND`]).
 const WORKER_COMMAND_REPORT_EVERY: u64 = 64;
 
-/// The UI side of the worker command channel: a bounded sender whose `send` is
-/// [`tokio::sync::mpsc::Sender::try_send`], so a stalled worker refuses the
-/// newest command (with a diagnostic) instead of making the UI's backlog
-/// unbounded.
+/// Whether losing this command is acceptable for the user.
+///
+/// M3: a full queue used to refuse the newest command REGARDLESS of kind, so a
+/// stalled worker silently ate the user's prompt, steering text, follow-up, an
+/// abort, or a `!` shell command — the one class of message the harness must
+/// never drop. Those ride [`WorkerCommandSender::send`], which WAITS for room.
+/// Everything else (control/refresh one-shots a later identical command
+/// supersedes) keeps the non-blocking path so the UI can still never park
+/// indefinitely in the common case.
+/// M3 probe: whether a command of this KIND may be dropped when the worker
+/// queue is full. Public under `#[doc(hidden)]` so the TUI regression can pin
+/// the classification without reaching the private enum (the payloads are
+/// irrelevant to the decision).
+#[doc(hidden)]
+pub fn worker_command_kind_may_be_dropped(kind: &str) -> Option<bool> {
+    let command = match kind {
+        "prompt" => WorkerCommand::Prompt(String::new()),
+        "steer" => WorkerCommand::Steer(String::new()),
+        "follow_up" => WorkerCommand::FollowUp(String::new()),
+        "bash" => WorkerCommand::Bash {
+            command_line: String::new(),
+            request_id: 0,
+        },
+        "abort" => WorkerCommand::Abort,
+        "abort_bash" => WorkerCommand::AbortBash,
+        "abort_retry" => WorkerCommand::AbortRetry,
+        // A representative coalescing control command.
+        "tree_list" => WorkerCommand::TreeList,
+        "session_info" => WorkerCommand::SessionInfo,
+        _ => return None,
+    };
+    Some(command_may_be_refused(&command))
+}
+
+fn command_may_be_refused(command: &WorkerCommand) -> bool {
+    !matches!(
+        command,
+        WorkerCommand::Prompt(_)
+            | WorkerCommand::Steer(_)
+            | WorkerCommand::FollowUp(_)
+            | WorkerCommand::Bash { .. }
+            | WorkerCommand::Abort
+            | WorkerCommand::AbortRetry
+            | WorkerCommand::AbortBash
+    )
+}
+
+/// The UI side of the worker command channel.
+///
+/// Two send paths: [`Self::send`] for user input and aborts (waits for room,
+/// never drops), [`Self::try_send`] for coalescing control commands (refuses
+/// the newest with a diagnostic so the UI can never back up without bound).
 struct WorkerCommandSender {
     sender: tokio::sync::mpsc::Sender<WorkerCommand>,
     refused: Arc<AtomicU64>,
@@ -25761,23 +25900,65 @@ impl WorkerCommandSender {
         }
     }
 
-    /// [`tokio::sync::mpsc::Sender::try_send`] with the refusal diagnostic.
-    fn send(
+    /// Non-blocking send for a command whose loss is acceptable (a newer one
+    /// supersedes it). Control/refresh messages only — user text and aborts go
+    /// through [`Self::send`].
+    fn try_send(
         &self,
         command: WorkerCommand,
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<WorkerCommand>> {
+        debug_assert!(
+            command_may_be_refused(&command),
+            "user input must not take the droppable path"
+        );
         let result = self.sender.try_send(command);
         if result.is_err() {
             let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
             if refused == 1 || refused.is_multiple_of(WORKER_COMMAND_REPORT_EVERY) {
                 pir_core::ext_diag!(
                     "[tui] worker command queue full (capacity \
-                     {WORKER_COMMAND_QUEUE_BOUND}); refused the newest command \
+                     {WORKER_COMMAND_QUEUE_BOUND}); refused the newest control command \
                      ({refused} total)"
                 );
             }
         }
         result
+    }
+
+    /// Send a command that must not be lost (M3).
+    ///
+    /// `reserve` grabs ONE slot without blocking when there is room; it only
+    /// fails when the receiver is gone (worker exited). When the queue is full
+    /// it WAITS for the worker to take one command rather than dropping the
+    /// user's text or abort. A wedged worker therefore freezes the UI, which is
+    /// a VISIBLE failure; a swallowed prompt or Ctrl+C is a silent one.
+    ///
+    /// `reserve()` is an async fn, but the UI thread is not a Tokio worker
+    /// thread, so an immediate disposition (it is `Ready` whenever a permit
+    /// exists) is the correct shape: callers that hit a full queue block on
+    /// the channel's own capacity wait, which the single consumer releases as
+    /// it services commands.
+    fn send(
+        &self,
+        command: WorkerCommand,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<WorkerCommand>> {
+        // `try_reserve`'s error payload is `()` (it reserves capacity, not a
+        // message), so the classification is by variant.
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                permit.send(command);
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                Err(tokio::sync::mpsc::error::SendError(command))
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                // Full: wait for room. `blocking_send` takes the command by
+                // value; the worker owns the single receiver, so this unblocks
+                // as soon as it services one command.
+                self.sender.blocking_send(command)
+            }
+        }
     }
 }
 
@@ -26213,7 +26394,7 @@ impl WorkerHandle {
 
     fn set_model(&self, provider: String, model_id: String, persist: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetModel {
+            let _ = tx.try_send(WorkerCommand::SetModel {
                 provider,
                 model_id,
                 persist,
@@ -26223,7 +26404,7 @@ impl WorkerHandle {
 
     fn set_thinking(&self, level: String, persist: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetThinking { level, persist });
+            let _ = tx.try_send(WorkerCommand::SetThinking { level, persist });
         }
     }
 
@@ -26235,7 +26416,7 @@ impl WorkerHandle {
 
     fn tree_list(&self) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::TreeList);
+            let _ = tx.try_send(WorkerCommand::TreeList);
         }
     }
 
@@ -26253,7 +26434,7 @@ impl WorkerHandle {
 
     fn debug_info(&self, request: super::slash::DebugArgument) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::DebugInfo(request));
+            let _ = tx.try_send(WorkerCommand::DebugInfo(request));
         }
     }
 
@@ -26280,19 +26461,21 @@ impl WorkerHandle {
 
     fn compact(&self, instructions: Option<String>) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::Compact(instructions));
+            let _ = tx.try_send(WorkerCommand::Compact(instructions));
         }
     }
 
     fn export(&self, output: Option<String>) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::Export(output));
+            let _ = tx.try_send(WorkerCommand::Export(output));
         }
     }
 
     fn new_session(&self, switch_epoch: u64) -> bool {
         if let Some(tx) = &self.submit_tx {
-            return tx.send(WorkerCommand::NewSession { switch_epoch }).is_ok();
+            return tx
+                .try_send(WorkerCommand::NewSession { switch_epoch })
+                .is_ok();
         }
         false
     }
@@ -26311,13 +26494,13 @@ impl WorkerHandle {
 
     fn set_session_name(&self, name: String) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetSessionName(name));
+            let _ = tx.try_send(WorkerCommand::SetSessionName(name));
         }
     }
 
     fn session_info(&self) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SessionInfo);
+            let _ = tx.try_send(WorkerCommand::SessionInfo);
         }
     }
 
@@ -26362,7 +26545,7 @@ impl WorkerHandle {
 
     fn share(&self) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::Share);
+            let _ = tx.try_send(WorkerCommand::Share);
         }
     }
 
@@ -26377,13 +26560,13 @@ impl WorkerHandle {
 
     fn set_scoped_models(&self, refs: Vec<String>) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetScopedModels { refs });
+            let _ = tx.try_send(WorkerCommand::SetScopedModels { refs });
         }
     }
 
     fn user_message_list(&self) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::UserMessageList);
+            let _ = tx.try_send(WorkerCommand::UserMessageList);
         }
     }
 
@@ -26391,7 +26574,7 @@ impl WorkerHandle {
     /// session file (see [`WorkerCommand::LoadOlder`]).
     fn load_older(&self, cursor: u64) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::LoadOlder { cursor });
+            let _ = tx.try_send(WorkerCommand::LoadOlder { cursor });
         }
     }
 
@@ -26399,7 +26582,7 @@ impl WorkerHandle {
     /// and cache it (see [`WorkerCommand::PrefetchOlder`]).
     fn prefetch_older(&self, cursor: u64) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::PrefetchOlder { cursor });
+            let _ = tx.try_send(WorkerCommand::PrefetchOlder { cursor });
         }
     }
 
@@ -26417,55 +26600,55 @@ impl WorkerHandle {
 
     fn set_auto_compaction(&self, enabled: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetAutoCompact { enabled });
+            let _ = tx.try_send(WorkerCommand::SetAutoCompact { enabled });
         }
     }
 
     fn set_steering_mode(&self, all: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetSteeringMode { all });
+            let _ = tx.try_send(WorkerCommand::SetSteeringMode { all });
         }
     }
 
     fn set_follow_up_mode(&self, all: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetFollowUpMode { all });
+            let _ = tx.try_send(WorkerCommand::SetFollowUpMode { all });
         }
     }
 
     fn set_label(&self, target_id: String, label: Option<String>) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetLabel { target_id, label });
+            let _ = tx.try_send(WorkerCommand::SetLabel { target_id, label });
         }
     }
 
     fn dequeue(&self) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::Dequeue);
+            let _ = tx.try_send(WorkerCommand::Dequeue);
         }
     }
 
     fn cycle_thinking(&self) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::CycleThinking);
+            let _ = tx.try_send(WorkerCommand::CycleThinking);
         }
     }
 
     fn cycle_model(&self, forward: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::CycleModel { forward });
+            let _ = tx.try_send(WorkerCommand::CycleModel { forward });
         }
     }
 
     fn set_default_model(&self, provider: String, model_id: String) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetDefaultModel { provider, model_id });
+            let _ = tx.try_send(WorkerCommand::SetDefaultModel { provider, model_id });
         }
     }
 
     fn set_default_thinking(&self, level: String) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::SetDefaultThinking { level });
+            let _ = tx.try_send(WorkerCommand::SetDefaultThinking { level });
         }
     }
 
@@ -26474,7 +26657,7 @@ impl WorkerHandle {
         resources: std::sync::Arc<pir_core::coding_agent::resources::DiscoveredResources>,
     ) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::ReloadResources { resources });
+            let _ = tx.try_send(WorkerCommand::ReloadResources { resources });
         }
     }
 
@@ -26500,7 +26683,7 @@ impl WorkerHandle {
 
     fn upload_bug_report(&self, hint: Option<String>, include_session: bool) {
         if let Some(tx) = &self.submit_tx {
-            let _ = tx.send(WorkerCommand::BugReportUpload {
+            let _ = tx.try_send(WorkerCommand::BugReportUpload {
                 hint,
                 include_session,
             });
@@ -26522,7 +26705,9 @@ impl WorkerHandle {
     /// worker thread is gone.
     fn invoke_plugin_shortcut(&self, key: String) -> bool {
         match &self.submit_tx {
-            Some(tx) => tx.send(WorkerCommand::InvokePluginShortcut { key }).is_ok(),
+            Some(tx) => tx
+                .try_send(WorkerCommand::InvokePluginShortcut { key })
+                .is_ok(),
             None => false,
         }
     }
@@ -27577,6 +27762,9 @@ pub fn transcript_entries_from_messages(
                         args: std::sync::Arc::new(args),
                         output,
                         is_error: terminated,
+                        // The transcript stores no blocked flag: a replayed
+                        // call renders as a plain failure.
+                        blocked: false,
                         duration_ms: None,
                         pending: !terminated,
                         details: None,
@@ -30428,6 +30616,7 @@ fn session_event_bridge(
                         call_id: call_id.clone(),
                         tool_name: tool_name.clone(),
                         is_error,
+                        blocked: false,
                         duration_ms,
                     });
                     let _ = events.send(WorkerEvent::ToolUpdate {
@@ -30442,6 +30631,7 @@ fn session_event_bridge(
                         args: serde_json::json!({ "background": true }),
                         output,
                         is_error,
+                        blocked: false,
                         details,
                         // The completion event carries the real result's image
                         // blocks (`SessionEvent::BackgroundToolEnd.images`): a
@@ -30932,6 +31122,7 @@ async fn worker_loop(
                 args,
                 output,
                 is_error,
+                blocked: false,
                 details,
                 images,
                 partial: true,
@@ -31596,6 +31787,7 @@ impl UserBashStreamSink {
             args: self.args.clone(),
             output,
             is_error: false,
+            blocked: false,
             details: None,
             images: Vec::new(),
             partial: true,
@@ -31779,6 +31971,7 @@ async fn run_user_bash(
         args,
         output,
         is_error: false,
+        blocked: false,
         details: None,
         images: Vec::new(),
         partial: false,
@@ -34007,10 +34200,15 @@ fn worker_event_handler_with_cache(
             } => {
                 if parent_call_id.is_none() {
                     // Upstream `tool_execution_end` (interactive-mode.ts:3642-3651).
+                    let blocked = result
+                        .get("blocked")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
                     let _ = events.send(WorkerEvent::ToolExecutionFinished {
                         call_id: call_id.clone(),
                         tool_name: tool_name.clone(),
                         is_error,
+                        blocked,
                         duration_ms,
                     });
                     // The turn continues after a tool: drop the tool-specific
@@ -34061,6 +34259,7 @@ fn worker_event_handler_with_cache(
                             args,
                             output,
                             is_error,
+                            blocked,
                             details,
                             images,
                             partial: false,
@@ -34125,6 +34324,7 @@ fn worker_event_handler_with_cache(
                         args,
                         output,
                         is_error: tool_result.is_error,
+                        blocked: false,
                         // The stored result's details (truncation/diff/…)
                         // feed the final block's warnings and diff body.
                         details: tool_result.details.clone(),

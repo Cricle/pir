@@ -608,6 +608,13 @@ impl CompiledArtifact {
         self
     }
 
+    /// Drop the optimized metadata (the M62 stale-artifact regression shape).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn without_optimized_metadata(mut self) -> Self {
+        self.optimized = None;
+        self
+    }
+
     pub fn benefit(&self) -> BenefitSnapshot {
         self.benefit.snapshot()
     }
@@ -807,7 +814,16 @@ impl CompiledArtifact {
             dependencies: Box::new([]),
             benefit: BenefitCounters::default(),
             #[cfg(feature = "compiler")]
-            optimized: None,
+            // M62: an Optimizing artifact always carries metadata in real
+            // builds; the fake one does too (epoch 0 matches the empty
+            // feedback snapshot the coordinator tests queue with), so a test
+            // that wants the metadata-less case calls
+            // `without_optimized_metadata` explicitly.
+            optimized: if tier == Tier::Optimizing {
+                Some(OptimizedArtifactMetadata::new(0, Vec::new(), 0, 0, 0))
+            } else {
+                None
+            },
             #[cfg(all(feature = "compiler", not(target_family = "wasm")))]
             relocatable: None,
             #[cfg(all(feature = "compiler", not(target_family = "wasm")))]

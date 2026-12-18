@@ -325,3 +325,67 @@ fn provider_id_containing_a_slash_resolves() {
         }
     }
 }
+
+/// M30: the known-provider fallback iterates upstream DECLARATION order.
+///
+/// The defaults live in a `BTreeMap`, whose iteration is alphabetical, while
+/// upstream iterates `Object.keys(defaultModelPerProvider)` (insertion
+/// order). With two authenticated providers whose defaults both exist in the
+/// catalog, the wrong order picks a different model. `zai` is declared before
+/// `mistral` upstream; alphabetically `mistral` sorts first — but neither id
+/// is in `catalog()`, so this test builds a catalog that contains both
+/// defaults and asserts `zai` wins.
+#[test]
+fn known_provider_fallback_uses_upstream_declaration_order() {
+    use pir::ai::providers::resolution::DEFAULT_MODEL_PER_PROVIDER_ORDER;
+
+    // Pin the order itself: mistral is declared after zai.
+    let zai = DEFAULT_MODEL_PER_PROVIDER_ORDER
+        .iter()
+        .position(|(provider, _)| *provider == "zai")
+        .expect("zai in the table");
+    let mistral = DEFAULT_MODEL_PER_PROVIDER_ORDER
+        .iter()
+        .position(|(provider, _)| *provider == "mistral")
+        .expect("mistral in the table");
+    assert!(
+        zai < mistral,
+        "upstream declares zai before mistral (model-resolver.ts)"
+    );
+
+    let models = vec![
+        model(ModelSpec {
+            provider: "mistral",
+            id: "devstral-medium-latest",
+            name: "Devstral",
+            api: "mistral-conversations",
+            base_url: "https://api.mistral.ai",
+            context_window: 128_000,
+            max_tokens: 16_384,
+            input: vec!["text"],
+        }),
+        model(ModelSpec {
+            provider: "zai",
+            id: "glm-5.3",
+            name: "GLM",
+            api: "openai-completions",
+            base_url: "https://open.bigmodel.cn/api/paas/v4",
+            context_window: 200_000,
+            max_tokens: 16_384,
+            input: vec!["text"],
+        }),
+    ];
+    let empty_scope: Vec<ScopedModel> = Vec::new();
+    let result = find_initial_model(InitialModelOptions {
+        scoped_models: &empty_scope,
+        models: &models,
+        has_auth: &always_auth,
+        ..InitialModelOptions::default()
+    })
+    .expect("resolve");
+    assert_eq!(
+        result.model.expect("model").provider,
+        "zai",
+        "declaration order picks zai; alphabetical order would pick mistral"
+    );
+}

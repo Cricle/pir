@@ -815,19 +815,9 @@ async fn tool_progress_args_are_materialized_only_for_subscribers() {
         tool_name: "echo".to_owned(),
         parent_call_id: None,
     };
-    let inputs = std::collections::HashMap::new();
-
     // No host handler, no extension host: the args are never constructed.
-    let materialized = emit_tool_progress_for_test(
-        &None,
-        &LoopDeps::default(),
-        1,
-        &inputs,
-        &message,
-        start(),
-        None,
-    )
-    .await;
+    let materialized =
+        emit_tool_progress_for_test(&None, &LoopDeps::default(), 1, &message, start(), None).await;
     assert!(
         !materialized,
         "an observer-free run must not construct/clone the call's args"
@@ -843,7 +833,6 @@ async fn tool_progress_args_are_materialized_only_for_subscribers() {
         &Some(handler),
         &LoopDeps::default(),
         2,
-        &inputs,
         &message,
         start(),
         None,
@@ -870,37 +859,9 @@ async fn tool_progress_args_are_materialized_only_for_subscribers() {
         }
     }
 
-    // A `tool_call` gate's post-rewrite input wins over the message fallback,
-    // and both faces observe the same rewritten args.
-    let rewritten = std::collections::HashMap::from([(
-        "call-args".to_owned(),
-        serde_json::json!({ "path": "rewritten.md" }),
-    )]);
-    let events: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let events_for_handler = Arc::clone(&events);
-    let handler: EventHandler = Arc::new(move |event| {
-        events_for_handler.lock().unwrap().push(event);
-    });
-    let materialized = emit_tool_progress_for_test(
-        &Some(handler),
-        &LoopDeps::default(),
-        3,
-        &rewritten,
-        &message,
-        start(),
-        None,
-    )
-    .await;
-    assert!(materialized);
-    let captured = events.lock().unwrap();
-    match &captured[0] {
-        AgentEvent::ToolExecutionStart { args, .. } => assert_eq!(
-            args,
-            &serde_json::json!({ "path": "rewritten.md" }),
-            "the gate's rewritten args are what the frame carries"
-        ),
-        other => panic!("expected a tool start event, got {other:?}"),
-    }
+    // L5: the former `inputs` map was always empty and every start frame
+    // already resolved its args from the assistant message; there is no
+    // rewritten-input override left in this path.
 }
 
 // ---------------------------------------------------------------------------
@@ -4544,6 +4505,121 @@ async fn identical_tool_execution_loop_is_stopped() {
     );
 }
 
+/// M23: the degenerate-loop stop is a COMPLETED turn, so it runs the same
+/// `finish_turn` -> `turn_end` sequence as every other turn.
+///
+/// Before the fix the branch emitted `turn_end` alone: the last hook call
+/// happened on the nudge trip, so a host tracking turns (budget checks,
+/// session boundary drafts, completion records) never saw the turn that ended
+/// the run, and `turn_end` carried an empty tool-result slice for a turn whose
+/// tool DID run.
+#[tokio::test]
+async fn degenerate_stop_runs_finish_turn_with_the_ending_turns_results() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_stream = Arc::clone(&calls);
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    // `(turn_index, tool_results.len(), message.error_message)` per hook call.
+    let observed: Arc<Mutex<Vec<(usize, usize, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let observed_for_hook = Arc::clone(&observed);
+    let deps = LoopDeps {
+        stream: Box::new(move |_request| {
+            calls_for_stream.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { assistant(vec![tool_call()], StopReason::ToolUse) })
+        }),
+        tools: Arc::new(tools),
+        scheduler: ToolScheduler::new(ToolSchedulerConfig::default()),
+        max_turns: 100,
+        finish_turn: Some(Arc::new(move |context: FinishTurnContext| {
+            observed_for_hook.lock().unwrap().push((
+                context.turn_index,
+                context.tool_results.len(),
+                context.message.error_message.clone(),
+            ));
+            Box::pin(async { None })
+        })),
+        ..LoopDeps::default()
+    };
+
+    let result = run_with_options(deps, Context::default(), None, LoopOptions::default()).await;
+
+    assert_eq!(result.turns, 40, "nudge at 20, stop on the second trip");
+    let observed = observed.lock().unwrap();
+    let turns: Vec<usize> = observed.iter().map(|entry| entry.0).collect();
+    assert_eq!(
+        *turns,
+        (0..40).collect::<Vec<_>>(),
+        "one hook call per completed turn, the degenerate stop included: {observed:?}"
+    );
+    let (_, last_results, last_error) = &observed[39];
+    assert_eq!(
+        *last_results, 1,
+        "the ending turn's own tool result is in the snapshot: {observed:?}"
+    );
+    assert!(
+        last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("identical tool calls"),
+        "the snapshot carries the stop terminal: {last_error:?}"
+    );
+}
+
+/// M23: the `turn_end` event for the degenerate stop carries this turn's tool
+/// results too (it used to be `Arc::from([])` while `AgentEnd.tool_results`
+/// held all 40).
+#[tokio::test]
+async fn degenerate_stop_turn_end_carries_its_tool_results() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_stream = Arc::clone(&calls);
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(EchoTool));
+    let turn_ends: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let turn_ends_for_handler = Arc::clone(&turn_ends);
+    let deps = LoopDeps {
+        stream: Box::new(move |_request| {
+            calls_for_stream.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { assistant(vec![tool_call()], StopReason::ToolUse) })
+        }),
+        tools: Arc::new(tools),
+        scheduler: ToolScheduler::new(ToolSchedulerConfig::default()),
+        max_turns: 100,
+        ..LoopDeps::default()
+    };
+    let options = LoopOptions {
+        events: Some(Arc::new(move |event| {
+            if let AgentEvent::TurnEnd {
+                turn, tool_results, ..
+            } = event
+            {
+                turn_ends_for_handler
+                    .lock()
+                    .unwrap()
+                    .push((turn, tool_results.len()));
+            }
+        })),
+        ..LoopOptions::default()
+    };
+
+    let result = run_with_options(deps, Context::default(), None, options).await;
+
+    assert_eq!(result.turns, 40);
+    let turn_ends = turn_ends.lock().unwrap();
+    assert_eq!(
+        turn_ends.len(),
+        40,
+        "every completed turn emits exactly one turn_end: {:?}",
+        turn_ends
+    );
+    for (turn, count) in turn_ends.iter() {
+        assert_eq!(
+            *count, 1,
+            "turn {turn} ran one tool, so its turn_end carries one result: {turn_ends:?}"
+        );
+    }
+}
+
 /// A nudge that WORKS ends the run normally: the model changes approach after
 /// the first trip (a final text answer), so no stop terminal is produced.
 #[tokio::test]
@@ -5520,6 +5596,30 @@ async fn a_pre_start_request_failure_emits_a_carrier_free_message_start() {
         1,
         "exactly one fallback message_start is emitted"
     );
+    // L4: the fallback start precedes the terminal message_update.
+    {
+        let frames = frames.lock().unwrap();
+        let start_index = frames
+            .iter()
+            .position(|event| matches!(event, AgentEvent::StreamStart { .. }))
+            .expect("a fallback StreamStart frame");
+        let terminal_update = frames
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    AgentEvent::StreamEvent {
+                        event: AssistantMessageEvent::Error { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("the terminal message_update frame");
+        assert!(
+            start_index < terminal_update,
+            "the fallback message_start must precede the terminal message_update: {frames:?}"
+        );
+    }
     let start = &starts[0];
     assert_eq!(
         start.error_message.as_deref(),

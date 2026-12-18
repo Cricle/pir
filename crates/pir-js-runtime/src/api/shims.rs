@@ -380,7 +380,7 @@ pub fn shim_for(canonical: &str) -> Option<&'static Shim> {
 ///
 /// `PIR_EXT_BYTECODE=0` (also `false`/`off`) forces every shim through the
 /// source path. Development aid: the guard header records the payload, not the
-/// source, so editing a `src/extensions/api/js/*.js.txt` shim without
+/// source, so editing an `assets/js/*.js.txt` shim without
 /// regenerating the blobs would otherwise load stale code.
 pub fn bytecode_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

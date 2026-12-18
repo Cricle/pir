@@ -30,12 +30,22 @@ const DEFAULT_OAUTH_MINIMUM_VALIDITY_MS: i64 = 5 * 60 * 1000;
 const DEFAULT_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Whether a credential needs a refresh (upstream's `expiresSoon`).
+///
+/// M2: `minimum_validity_ms` is the CALLER's window. The old body applied
+/// `.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS)`, so an explicit 0 ("refresh only
+/// once genuinely expired") or a 60s window was silently raised to five
+/// minutes — a caller could never ask for a shorter margin. A NEGATIVE value is
+/// the only "unspecified" spelling here (callers resolve their own default
+/// before calling), so it falls back to the upstream default.
 pub fn oauth_expires_soon(credential: &OAuthCredential, minimum_validity_ms: i64) -> bool {
+    let margin = if minimum_validity_ms < 0 {
+        DEFAULT_OAUTH_MINIMUM_VALIDITY_MS
+    } else {
+        minimum_validity_ms
+    };
     // Saturating: `expires` and the caller-supplied margin are both i64 and
     // the addition must not overflow on an absurd stored expiry.
-    (pir_ai_types::util::now_ms() as i64)
-        .saturating_add(minimum_validity_ms.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS))
-        >= credential.expires
+    (pir_ai_types::util::now_ms() as i64).saturating_add(margin) >= credential.expires
 }
 
 /// Refresh a stored OAuth credential under the credential-store lock and

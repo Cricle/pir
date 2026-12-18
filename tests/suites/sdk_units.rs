@@ -552,6 +552,90 @@ fn default_resource_loader_discovers_and_merges_contributed_paths() {
         .is_some_and(|template| template.description == "Greeting"));
 }
 
+/// M77: `extend_resources` diagnostics accumulate across dispatches.
+///
+/// The loader kept only the LATEST batch's diagnostics, so a second clean
+/// `resources_discover` erased the first one's collision report from
+/// `diagnostics()` — the startup warning vanished exactly when a later
+/// extension behaved.
+#[test]
+fn resource_diagnostics_accumulate_across_extension_dispatches() {
+    let dir = TempDir::new("resource-diagnostics-accumulate");
+    let agent_dir = dir.0.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let home = dir.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Baseline skill: `greet`.
+    let base = dir.0.join("base");
+    std::fs::create_dir_all(base.join("greet")).unwrap();
+    std::fs::write(
+        base.join("greet/SKILL.md"),
+        "---
+name: greet
+description: Greeting
+---
+Hello
+",
+    )
+    .unwrap();
+
+    let mut loader = DefaultResourceLoader::new(&dir.0, &agent_dir)
+        .with_project_trusted(false)
+        .with_home(&home)
+        .with_skill_paths([base]);
+    loader.reload();
+
+    // First extension: a colliding `greet` -> diagnostics.
+    let first = dir.0.join("first");
+    std::fs::create_dir_all(first.join("greet")).unwrap();
+    std::fs::write(
+        first.join("greet/SKILL.md"),
+        "---
+name: greet
+description: Shadowed
+---
+Nope
+",
+    )
+    .unwrap();
+    let first_diagnostics = loader.extend_resources(&pir::sdk::ExtensionResourcePaths {
+        skill_paths: vec![first],
+        prompt_paths: Vec::new(),
+        theme_paths: Vec::new(),
+    });
+    assert!(first_diagnostics.iter().any(|d| d.contains("collision")));
+
+    // Second extension: no collision at all.
+    let second = dir.0.join("second");
+    std::fs::create_dir_all(second.join("extra")).unwrap();
+    std::fs::write(
+        second.join("extra/SKILL.md"),
+        "---
+name: extra
+description: Extra
+---
+Body
+",
+    )
+    .unwrap();
+    let second_diagnostics = loader.extend_resources(&pir::sdk::ExtensionResourcePaths {
+        skill_paths: vec![second],
+        prompt_paths: Vec::new(),
+        theme_paths: Vec::new(),
+    });
+    assert!(
+        second_diagnostics.is_empty(),
+        "the second batch itself has nothing to report: {second_diagnostics:?}"
+    );
+
+    let all = loader.diagnostics();
+    assert!(
+        all.iter().any(|d| d.contains("collision")),
+        "the first batch's collision must survive a later clean dispatch: {all:?}"
+    );
+}
+
 #[test]
 fn model_registry_and_package_manager_wrap_the_core_managers() {
     let dir = TempDir::new("registry-packages");
@@ -637,6 +721,43 @@ async fn create_agent_session_builds_a_hermetic_session_and_runtime() {
 
 /// `create_agent_session_from_services` documents that the SERVICES win for
 /// the stored session; a session carried on the options value must not replace
+/// M18: `no_session` must win over an explicit `options.session`.
+///
+/// The two options contradict each other; `no_session` is the documented hard
+/// mode ("no session file is ever created"), so the explicit manager is
+/// ignored rather than silently persisted into. Before the fix `Some(session)`
+/// matched first and the build returned a durable session despite
+/// `no_session: true`.
+#[tokio::test(flavor = "current_thread")]
+async fn no_session_wins_over_an_explicit_options_session() {
+    let cwd = TempDir::new("no-session-wins");
+    let agent_dir = TempDir::new("no-session-wins-agent");
+    let session_dir = TempDir::new("no-session-wins-session");
+
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(IdleProvider));
+    let explicit = SessionManager::create(&session_dir.0.display().to_string(), &session_dir.0)
+        .expect("create the explicit session");
+
+    let created = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd.0.clone()),
+        agent_dir: Some(agent_dir.0.clone()),
+        model: Some(test_model()),
+        thinking_level: Some(ThinkingLevel::Off),
+        no_tools: true,
+        session: Some(explicit),
+        no_session: true,
+        ..Default::default()
+    })
+    .await
+    .expect("build with both options");
+    assert_eq!(
+        created.session.session_path(),
+        None,
+        "no_session must ignore the explicit manager instead of persisting"
+    );
+}
+
 /// it.
 #[tokio::test(flavor = "current_thread")]
 async fn from_services_prefers_the_services_session_over_the_options_session() {

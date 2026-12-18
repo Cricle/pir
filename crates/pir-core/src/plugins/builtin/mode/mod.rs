@@ -43,15 +43,18 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{Map, Value};
 
+use pir_builtin_mode::report as delivery_report;
+
 use crate::extensions::CommandOutcome;
+use crate::extensions::RendererOutcome;
 use crate::plugins::mode_registry::SubagentPolicy;
 use crate::plugins::plugin::{
     AgentPlugin, CommandBackend, CommandHandler, EventInterest, PluginContext, PluginEvent,
     PluginEventOutcome, PluginFuture, RegistrationContext,
 };
 use crate::plugins::services::{
-    DeliverAs, DialogOptions, NotifyLevel, SelectOption, SendUserMessageOptions, UserContent,
-    WidgetPlacement,
+    DeliverAs, DialogOptions, MessageRenderer, NotifyLevel, SelectOption, SendUserMessageOptions,
+    UserContent, WidgetPlacement,
 };
 use crate::plugins::source::PluginInfo;
 use crate::plugins::ShortcutBackend;
@@ -81,6 +84,21 @@ pub use overlay::foreman_panel_decider_for_tests;
 #[doc(hidden)]
 pub use overlay::foreman_panel_for_tests;
 
+/// The live [`ForemanSnapshot`](panel::ForemanSnapshot) the band and panel
+/// render, read from the plugin the host bound.
+///
+/// A test seam: integration tests must assert the PRODUCTION path
+/// (`subagents_progress` → `parse_worker_lines` → `usage_line_from`), not a
+/// hand-built snapshot, or a field-name mismatch in the parser passes the
+/// test. Returns `None` for a plugin that is not the mode builtin.
+#[doc(hidden)]
+pub fn foreman_snapshot_for_tests(plugin: &dyn AgentPlugin) -> Option<panel::ForemanSnapshot> {
+    plugin
+        .as_any()?
+        .downcast_ref::<ModePlugin>()
+        .map(|plugin| plugin.state.foreman_snapshot())
+}
+
 /// Whether the boundary payload holds a passing reviewer verdict for `call_id`.
 ///
 /// A test seam: the two accepted payload shapes (the synchronous shell and the
@@ -101,6 +119,54 @@ pub fn reviewer_passed_for_tests(payload: &Value, call_id: &str) -> bool {
 #[doc(hidden)]
 pub fn worker_failed_for_tests(payload: &Value, call_id: &str) -> bool {
     worker_failed(payload, call_id)
+}
+
+/// The reviewer line a delivery report derives from a verdict text.
+///
+/// A test seam: plain-text reviewers put their evidence on an `Evidence:`
+/// line after the verdict, and a report that echoes only `"PASS"` makes the
+/// evidence clause useless. The JSON verdict shape is exercised by the
+/// end-to-end report test; this pins the plain shape.
+#[doc(hidden)]
+pub fn reviewer_evidence_for_tests(text: &str) -> (bool, String, String) {
+    let line = reviewer_evidence(text);
+    (line.pass, line.evidence, line.visual)
+}
+
+/// The report evidence a settle payload yields: worker order, newest reviewer
+/// verdict, and `(command, result)` checks.
+#[doc(hidden)]
+pub type ReportEvidenceForTests = (Vec<String>, Option<(bool, String)>, Vec<(String, String)>);
+
+/// The report evidence a settle payload yields, as `(worker agent:task
+/// order, newest reviewer verdict, checks)`.
+///
+/// A test seam: the report's ordering and verdict selection read the
+/// transcript projection directly, and both the parallel-call order and the
+/// "newest reviewer wins" rule are easy to regress without an end-to-end run.
+/// Checks are returned as `(command, result)` pairs.
+#[doc(hidden)]
+pub fn report_evidence_for_tests(
+    payload: &Value,
+    commands: &[String],
+    baseline: Option<&[u64]>,
+) -> ReportEvidenceForTests {
+    let collected = collect_report_evidence(payload, commands, baseline);
+    (
+        collected
+            .workers
+            .iter()
+            .map(|worker| format!("{}:{}", worker.agent, worker.task))
+            .collect(),
+        collected
+            .reviewer
+            .map(|reviewer| (reviewer.pass, reviewer.evidence)),
+        collected
+            .checks
+            .iter()
+            .map(|check| (check.command.clone(), check.result.clone()))
+            .collect(),
+    )
 }
 
 pub(crate) use journal::decide_approval_for_session;
@@ -240,6 +306,8 @@ pub const UNVERIFIED_MESSAGE: &str = "FOREMAN UNVERIFIED: the reviewer gate reac
 
 /// Custom-message type for the plan execution-contract verification gate.
 pub const VERIFICATION_GATE_CUSTOM_TYPE: &str = "verification_gate";
+/// Custom-message type the delivery report may be persisted under.
+pub const REPORT_CUSTOM_TYPE: &str = "foreman_report";
 /// Model-facing nudge when an approved plan has no successful verification tool
 /// result yet. Domain-neutral: it asks for a real command, not a specific check.
 pub const VERIFICATION_GATE_MESSAGE: &str = "EXECUTION CONTRACT: the approved plan is not verified yet. Run a real verification command with the available tools and confirm it succeeded (zero exit status) before reporting done. Reasoning or claiming 'verified' does not count; a successful tool result is required. Fix any failure and run it again.";
@@ -321,6 +389,13 @@ use pir_builtin_mode::size;
 
 const BUSY_MESSAGE: &str =
     "Cannot switch mode while a run is in progress; finish it, abort it, or use /mode normal --force.";
+
+/// Cached plan sidecar read: `(path, (mtime, len), file)`.
+type PlanCacheEntry = (
+    PathBuf,
+    (Option<std::time::SystemTime>, u64),
+    Option<pir_builtin_mode::PlanFile>,
+);
 
 /// The `/mode` usage line, built from the modes this host actually loaded.
 ///
@@ -411,6 +486,9 @@ struct ModeState {
     verification_passed_id: RwLock<Option<String>>,
     /// Tool-call id whose successful result completed the contract.
     verified_call: RwLock<Option<String>>,
+    /// Cached plan sidecar read: `(path, (mtime, len), file)` for the band and
+    /// panel snapshots, so a worker progress tick does not re-read disk.
+    plan_cache: RwLock<Option<PlanCacheEntry>>,
     /// The band's latest snapshot, shared with the registered
     /// [`ForemanBandWidget`] so it re-renders at the host's real width without
     /// the plugin having to reach an `Arc<Self>`.
@@ -450,6 +528,22 @@ struct ModeState {
     /// command has a name even after the editor border scrolls away. Paired
     /// with the call id so an out-of-order end only clears its own call.
     running_tool: RwLock<Option<(String, String)>>,
+    /// Live worker runs, pushed by the subagent builtin's activity board over
+    /// `subagents_progress`. The band and the panel render them as the
+    /// per-worker progress rows.
+    workers: RwLock<Vec<panel::WorkerLine>>,
+    /// Main-agent usage accumulated since the mode was entered, from each
+    /// assistant `message_end`.
+    main_usage: RwLock<journal::MainUsage>,
+    /// The last delivery report text (also journaled), for `/foreman report`.
+    last_report: RwLock<Option<String>>,
+    /// The panel's one-line `Last delivery:` view of the last report.
+    last_report_line: RwLock<Option<panel::ReportLine>>,
+    /// Worker generation and verdict whose delivery report has already been
+    /// emitted, so repeated settles of the same generation never duplicate it
+    /// while a later verdict for the same generation (UNVERIFIED, then a
+    /// re-review PASS) still reports.
+    report_generation: RwLock<Option<(u32, delivery_report::Verdict)>>,
     journal: RwLock<Option<journal::ForemanJournal>>,
 }
 
@@ -593,6 +687,12 @@ impl ModeState {
             user_chose_mode: AtomicBool::new(false),
             todo_progress: RwLock::new(None),
             running_tool: RwLock::new(None),
+            workers: RwLock::new(Vec::new()),
+            main_usage: RwLock::new(journal::MainUsage::default()),
+            last_report: RwLock::new(None),
+            last_report_line: RwLock::new(None),
+            report_generation: RwLock::new(None),
+            plan_cache: RwLock::new(None),
             journal: RwLock::new(None),
         }
     }
@@ -709,6 +809,7 @@ impl ModeState {
                 path.display()
             );
         }
+        self.invalidate_plan_cache();
     }
 
     /// `<session>.plan.json`, when this session has a transcript path.
@@ -718,6 +819,57 @@ impl ModeState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|path| pir_builtin_mode::plan_path(path))
+    }
+
+    /// Read the plan sidecar with a small (path, mtime, len) cache.
+    ///
+    /// The band refreshes on every worker progress tick and the panel re-reads
+    /// its snapshot on every frame; neither should hit the filesystem for the
+    /// same unchanged plan file. The mtime + length pair invalidates on any
+    /// rewrite (submission, revision, approval id); a freshly written file
+    /// with the same length and same coarse mtime is the one miss the panel's
+    /// own explicit re-read after submit/revise/approve covers via
+    /// [`Self::invalidate_plan_cache`].
+    fn read_plan_file_cached(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Option<pir_builtin_mode::PlanFile>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => Some((meta.modified().ok(), meta.len())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let Some(key) = meta else {
+            *self
+                .plan_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return Ok(None);
+        };
+        if let Some((cached_path, cached_key, file)) = self
+            .plan_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            if cached_path == path && *cached_key == key {
+                return Ok(file.clone());
+            }
+        }
+        let file = pir_builtin_mode::PlanFile::read(path)?;
+        *self
+            .plan_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((path.to_path_buf(), key, file.clone()));
+        Ok(file)
+    }
+
+    fn invalidate_plan_cache(&self) {
+        *self
+            .plan_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The plan of record as display data, read from the sidecar.
@@ -730,7 +882,7 @@ impl ModeState {
     /// section, which made an empty plan mode look like a normal session.
     fn plan_view(&self) -> Option<panel::PlanView> {
         let path = self.plan_file_path()?;
-        let file = match pir_builtin_mode::PlanFile::read(&path) {
+        let file = match self.read_plan_file_cached(&path) {
             Ok(file) => file,
             Err(error) => {
                 // Surface the read failure instead of pretending no plan
@@ -1169,6 +1321,7 @@ impl ModeState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.journal_append(JournalEvent::PlanRevision, true);
+        self.invalidate_plan_cache();
     }
 
     /// Install the approved plan as the active execution contract in memory.
@@ -1929,6 +2082,78 @@ impl ModeState {
         consumed
     }
 
+    /// Add one assistant turn's usage to the main-agent ledger and journal the
+    /// absolute total (a replay keeps the newest instead of double-counting).
+    fn add_main_usage(
+        &self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        cost: f64,
+    ) {
+        let total = {
+            let mut usage = self
+                .main_usage
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            usage.add(input, output, cache_read, cache_write, cost);
+            *usage
+        };
+        self.journal_append(JournalEvent::Usage { main_usage: total }, false);
+    }
+
+    fn main_usage(&self) -> journal::MainUsage {
+        *self
+            .main_usage
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn workers(&self) -> Vec<panel::WorkerLine> {
+        self.workers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn last_report(&self) -> Option<String> {
+        self.last_report
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn last_report_line(&self) -> Option<panel::ReportLine> {
+        self.last_report_line
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The session's context usage, when the host reports one.
+    fn context_usage(&self) -> (Option<u64>, Option<u64>) {
+        let Some(context) = self.context() else {
+            return (None, None);
+        };
+        let Some(session) = context.session() else {
+            return (None, None);
+        };
+        let Some(snapshot) = session.snapshot() else {
+            return (None, None);
+        };
+        (snapshot.context_tokens, snapshot.context_window)
+    }
+
+    /// The token/cost/context usage line the panel and report show: workers
+    /// (from the live activity board) plus the main agent's own spend.
+    fn usage_line(&self) -> panel::UsageLine {
+        let workers = self.workers();
+        let main = self.main_usage();
+        let (context_tokens, context_window) = self.context_usage();
+        usage_line_from(&workers, main, context_tokens, context_window)
+    }
+
     fn journal_state(&self) -> JournalState {
         JournalState {
             mode: self.mode(),
@@ -1987,6 +2212,13 @@ impl ModeState {
             active_contract: self.active_contract(),
             verification_passed_id: self.verification_passed_id(),
             verified_call: self.verified_call(),
+            main_usage: self.main_usage(),
+            last_report: self.last_report(),
+            last_report_generation: self
+                .report_generation
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|(generation, _)| generation),
         }
     }
 
@@ -2084,6 +2316,30 @@ impl ModeState {
             .verified_call
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state.verified_call;
+        *self
+            .main_usage
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state.main_usage;
+        *self
+            .last_report_line
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            state.last_report.as_deref().and_then(report_line_from_text);
+        *self
+            .report_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            state.last_report_generation.and_then(|generation| {
+                state
+                    .last_report
+                    .as_deref()
+                    .and_then(report_verdict_from_text)
+                    .map(|verdict| (generation, verdict))
+            });
+        *self
+            .last_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state.last_report;
     }
 
     fn refresh_approval_status(&self) {
@@ -2109,6 +2365,12 @@ impl ModeState {
     fn reset_gate(&self) {
         self.worker_generation.store(0, Ordering::SeqCst);
         self.gate_nudges.store(0, Ordering::SeqCst);
+        // A reset starts a new gate; a report deduped against generation 0
+        // from the previous run must not suppress this one.
+        *self
+            .report_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .last_worker_call_id
             .write()
@@ -2153,6 +2415,10 @@ impl ModeState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             *self
                 .last_reviewer_call_id
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *self
+                .report_generation
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.set_phase(Phase::Delegating);
@@ -2231,6 +2497,7 @@ impl ModeState {
             .is_some_and(|call_id| worker_failed(payload, call_id))
         {
             return self.gate_nudge(
+                payload,
                 WORKER_FAILURE_GATE_MESSAGE,
                 GATE_CUSTOM_TYPE,
                 UNVERIFIED_MESSAGE,
@@ -2277,9 +2544,10 @@ impl ModeState {
                 false,
             );
             self.journal_snapshot(false);
+            self.emit_delivery_report(payload, delivery_report::Verdict::Verified, None);
             return None;
         }
-        self.gate_nudge(GATE_MESSAGE, GATE_CUSTOM_TYPE, UNVERIFIED_MESSAGE)
+        self.gate_nudge(payload, GATE_MESSAGE, GATE_CUSTOM_TYPE, UNVERIFIED_MESSAGE)
     }
 
     /// Execution-contract verification gate for Normal runs carrying an
@@ -2310,6 +2578,7 @@ impl ModeState {
         // command whose provenance we cannot prove.
         let Some(baseline) = contract.evidence_baseline.as_deref() else {
             return self.gate_nudge(
+                payload,
                 gate_message,
                 VERIFICATION_GATE_CUSTOM_TYPE,
                 unverified_message,
@@ -2403,6 +2672,7 @@ impl ModeState {
             return None;
         }
         self.gate_nudge(
+            payload,
             gate_message,
             VERIFICATION_GATE_CUSTOM_TYPE,
             unverified_message,
@@ -2413,6 +2683,7 @@ impl ModeState {
     /// capped below the host's continuation cap.
     fn gate_nudge(
         &self,
+        payload: &Value,
         message: &str,
         custom_type: &str,
         unverified_message: &str,
@@ -2431,6 +2702,24 @@ impl ModeState {
                     true,
                 );
                 self.notify_level(NotifyLevel::Warning, unverified_message);
+            }
+            // The reviewer gate is the foreman mode's promise; a foreman run
+            // that exhausted it gets the delivery report with the reason and
+            // the next step. `emit_delivery_report` dedupes per (generation,
+            // verdict), so a repeated settle or a resumed already-Unverified
+            // run does not duplicate it, while a run that never got its report
+            // (e.g. the process died between the phase write and the report)
+            // still emits it here.
+            if self
+                .active_definition()
+                .is_some_and(|definition| definition.wants_settle_handler)
+            {
+                let reason = self.unverified_reason(payload);
+                self.emit_delivery_report(
+                    payload,
+                    delivery_report::Verdict::Unverified,
+                    Some(reason),
+                );
             }
             return None;
         }
@@ -2543,6 +2832,31 @@ impl ModeState {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = panel::ForemanSnapshot::default();
         self.band_registered.store(false, Ordering::SeqCst);
+        // The worker board, usage ledger and last delivery are per-session
+        // surfaces too. A host reused across `new_session`/`switch` would
+        // otherwise show the previous session's `Workers:`/`Usage:`/
+        // `Last delivery:` rows until the next board mutation, and its next
+        // report could even dedupe against the old generation.
+        *self
+            .workers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Vec::new();
+        *self
+            .main_usage
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = journal::MainUsage::default();
+        *self
+            .last_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .last_report_line
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .report_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // A rebind means another session: a tool name from the previous one
         // says nothing about this one's run (a live run reports again).
         *self
@@ -2794,6 +3108,12 @@ impl ModeState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_some(),
+            workers: self.workers(),
+            usage: self.usage_line(),
+            report: self.last_report_line(),
+            delegates: self
+                .active_definition()
+                .is_some_and(|definition| definition.subagent == SubagentPolicy::Delegate),
         }
     }
 
@@ -2913,6 +3233,976 @@ impl ModeState {
         };
         status.set_status(VERIFICATION_NOTE_STATUS_KEY, Some(note));
     }
+
+    /// The commands the delivery report checks its evidence against: the
+    /// session's declared checks, or an active plan contract's verification
+    /// commands when the foreman runs under one.
+    /// The commands the delivery report checks its evidence against: an
+    /// active contract's verification commands when the run is gated by one
+    /// (that is what the gate actually verified), else the session's declared
+    /// checks.
+    fn report_checks(&self) -> Vec<String> {
+        if let Some(commands) = self
+            .active_contract()
+            .and_then(|contract| contract.verification)
+            .map(|verification| verification.commands().to_vec())
+            .filter(|commands| !commands.is_empty())
+        {
+            return commands;
+        }
+        self.declared_checks()
+    }
+
+    /// The evidence baseline of the active contract (call-id hashes that
+    /// predate approval), when one is armed.
+    fn report_baseline(&self) -> Option<Vec<u64>> {
+        self.active_contract()
+            .and_then(|contract| contract.evidence_baseline)
+    }
+
+    /// Why a foreman run ended UNVERIFIED, as one short sentence.
+    fn unverified_reason(&self, payload: &Value) -> String {
+        let generation = self.worker_generation.load(Ordering::SeqCst);
+        let worker_call = self
+            .last_worker_call_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(call_id) = worker_call.as_deref() {
+            if worker_failed(payload, call_id) {
+                return match worker_failure_detail(payload, call_id) {
+                    Some(detail) => format!("worker failed: {detail}"),
+                    None => "worker failed or was aborted".to_owned(),
+                };
+            }
+        }
+        let reviewer_call = self
+            .last_reviewer_call_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(call_id) = reviewer_call.as_deref() {
+            if let Some(text) = reviewer_text(payload, call_id) {
+                if !verdict_is_pass(&text) {
+                    let evidence = reviewer_evidence(&text).evidence;
+                    return if evidence.is_empty() {
+                        "reviewer did not PASS".to_owned()
+                    } else {
+                        format!("reviewer FAIL — {evidence}")
+                    };
+                }
+            }
+        }
+        if reviewer_call.is_none() {
+            return format!(
+                "no independent reviewer PASS after {} nudges (worker generation {generation})",
+                self.gate_nudges.load(Ordering::SeqCst)
+            );
+        }
+        if self.gate_nudges.load(Ordering::SeqCst) >= MAX_GATE_NUDGES {
+            return format!(
+                "reviewer gate exhausted after {MAX_GATE_NUDGES} nudges — no independent reviewer \
+                 PASS"
+            );
+        }
+        format!("no independent reviewer PASS (worker generation {generation})")
+    }
+
+    /// Build and publish the delivery report once per worker generation.
+    ///
+    /// The report is computed from the settle payload (tool results, changed
+    /// files, reviewer verdict/evidence, declared checks) plus the live
+    /// usage ledger. It is stored for `/foreman report`, journaled so a resume
+    /// still has it, and posted as a notice for an interactive host.
+    fn emit_delivery_report(
+        &self,
+        payload: &Value,
+        verdict: delivery_report::Verdict,
+        reason: Option<String>,
+    ) {
+        let generation = self.worker_generation.load(Ordering::SeqCst);
+        if generation == 0 {
+            // No delegated worker: there is nothing to report on (a contract
+            // completion in Normal mode has its own verification record).
+            return;
+        }
+        {
+            let mut last = self
+                .report_generation
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last == Some((generation, verdict)) {
+                return;
+            }
+            *last = Some((generation, verdict));
+        }
+        let commands = self.report_checks();
+        let baseline = self.report_baseline();
+        let collected = collect_report_evidence(payload, &commands, baseline.as_deref());
+        let workers = if collected.workers.is_empty() {
+            self.workers()
+        } else {
+            collected.workers
+        };
+        let main = self.main_usage();
+        let (context_tokens, context_window) = self.context_usage();
+        let usage = usage_line_from(&workers, main, context_tokens, context_window);
+        let reason = match verdict {
+            delivery_report::Verdict::Unverified => {
+                Some(reason.unwrap_or_else(|| "the run did not verify".to_owned()))
+            }
+            delivery_report::Verdict::Verified => None,
+        };
+        let report = delivery_report::DeliveryReport {
+            verdict,
+            changed_files: collected.changed_files,
+            reviewer: collected.reviewer,
+            checks: collected.checks,
+            worktrees: collected.worktrees,
+            workers,
+            usage,
+            reason,
+            next_step: delivery_report::DeliveryReport::default_next_step(verdict).to_owned(),
+        };
+        let text = report.render();
+        *self
+            .last_report
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.clone());
+        *self
+            .last_report_line
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(delivery_report::report_line(&report));
+        self.journal_append(
+            JournalEvent::Report {
+                generation,
+                verdict: verdict.as_str().to_owned(),
+                text: text.clone(),
+                main_usage: main,
+            },
+            false,
+        );
+        self.notify_level(NotifyLevel::Info, &text);
+        self.refresh_status();
+    }
+}
+
+/// Build a [`panel::UsageLine`] from the worker rows and the main-agent ledger.
+fn usage_line_from(
+    workers: &[panel::WorkerLine],
+    main: journal::MainUsage,
+    context_tokens: Option<u64>,
+    context_window: Option<u64>,
+) -> panel::UsageLine {
+    let mut line = panel::UsageLine {
+        main_tokens: main.tokens(),
+        context_tokens,
+        context_window,
+        ..panel::UsageLine::default()
+    };
+    line.input = main.input;
+    line.output = main.output;
+    line.cache_read = main.cache_read;
+    line.cache_write = main.cache_write;
+    line.cost = main.cost;
+    line.turns = main.turns;
+    for worker in workers {
+        line.worker_tokens = line.worker_tokens.saturating_add(worker.tokens);
+        line.input = line.input.saturating_add(worker.input);
+        line.output = line.output.saturating_add(worker.output);
+        line.cache_read = line.cache_read.saturating_add(worker.cache_read);
+        line.cache_write = line.cache_write.saturating_add(worker.cache_write);
+        line.cost += worker.cost;
+        line.turns = line.turns.saturating_add(worker.turns);
+    }
+    line
+}
+
+/// The subagent activity board's progress rows (`{workers: [...]}`), parsed
+/// into the pure [`panel::WorkerLine`] shape.
+fn parse_worker_lines(data: &Value) -> Vec<panel::WorkerLine> {
+    let Some(rows) = data.get("workers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|row| panel::WorkerLine {
+            agent: row
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            task: row
+                .get("task")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            state: row
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            elapsed_ms: row.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+            turns: row.get("turns").and_then(Value::as_u64).unwrap_or(0),
+            tokens: row.get("tokens").and_then(Value::as_u64).unwrap_or(0),
+            input: row.get("input").and_then(Value::as_u64).unwrap_or(0),
+            output: row
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cache_read: row.get("cache_read").and_then(Value::as_u64).unwrap_or(0),
+            cache_write: row.get("cache_write").and_then(Value::as_u64).unwrap_or(0),
+            cost: row.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+            model: row.get("model").and_then(Value::as_str).map(str::to_owned),
+            last: row
+                .get("last")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            error: row.get("error").and_then(Value::as_str).map(str::to_owned),
+        })
+        .collect()
+}
+
+/// The usage block of an assistant `message_end` payload:
+/// `(input, output, cache_read, cache_write, cost_total)`.
+fn assistant_usage(payload: &Value) -> Option<(u64, u64, u64, u64, f64)> {
+    let message = payload.get("message")?;
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let usage = message.get("usage")?;
+    let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write = usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let cost = usage
+        .pointer("/cost/total")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    // Synthetic assistant messages (a stop injected at a budget/turn cap or a
+    // degenerate-loop exit) carry `AssistantMessage::default()` usage: all
+    // zeros. Booking them would add a phantom turn to `Main: N turns`.
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && cost == 0.0 {
+        return None;
+    }
+    Some((input, output, cache_read, cache_write, cost))
+}
+
+/// The verdict of a rendered report's headline (`FOREMAN REPORT · VERIFIED`),
+/// used to restore the report dedupe key from the journal.
+fn report_verdict_from_text(text: &str) -> Option<delivery_report::Verdict> {
+    let first = text.lines().next()?.trim();
+    let label = first.rsplit('·').next()?.trim();
+    delivery_report::Verdict::from_label(label)
+}
+
+/// Rebuild the panel's `Last delivery:` view from a journal-restored report
+/// text.
+#[doc(hidden)]
+pub fn report_line_from_text_for_tests(text: &str) -> Option<panel::ReportLine> {
+    report_line_from_text(text)
+}
+
+/// Rebuild the panel's one-line `Last delivery:` view from a report text (used
+/// when a journal restore brings back `last_report`).
+fn report_line_from_text(text: &str) -> Option<panel::ReportLine> {
+    let first = text.lines().next()?.trim();
+    let verdict = first.rsplit('·').next()?.trim().to_ascii_lowercase();
+    if verdict != "verified" && verdict != "unverified" {
+        return None;
+    }
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut reason: Option<String> = None;
+    for line in text.lines().skip(1) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Changed: ") {
+            if rest.starts_with("no worker") {
+                continue;
+            }
+            changed_files = parse_changed_files(rest);
+        } else if let Some(rest) = line.strip_prefix("Reason: ") {
+            reason = Some(rest.to_owned());
+        }
+    }
+    Some(panel::ReportLine {
+        verdict,
+        changed_files,
+        reason,
+    })
+}
+
+/// Parse the `Changed:` row back into file names from the rendered report:
+/// `3 files — src/a.rs, src/b.rs, tests/x.rs` / `1 file — src/a.rs` /
+/// `9 files — f0, f1, … +3 more` (the tail count stays a count, not a name).
+fn parse_changed_files(rest: &str) -> Vec<String> {
+    let count = rest
+        .split_whitespace()
+        .next()
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(0);
+    let names: Vec<String> = rest
+        .split_once('—')
+        .map(|(_, names)| {
+            names
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                // The `… +N more` tail is a count, not a path.
+                .filter(|name| !name.starts_with('…') && !name.starts_with("+"))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.len() >= count {
+        names
+    } else {
+        // A row clipped by a narrow width: keep what was visible and pad the
+        // unknown rest with empty placeholders so the count stays right.
+        let mut files = names;
+        files.resize(count, String::new());
+        files
+    }
+}
+
+/// The deliverable evidence gathered from a settle payload.
+#[derive(Default)]
+struct CollectedReport {
+    changed_files: Vec<String>,
+    reviewer: Option<delivery_report::ReviewerLine>,
+    worktrees: Vec<delivery_report::WorktreeLine>,
+    workers: Vec<panel::WorkerLine>,
+    checks: Vec<delivery_report::CheckLine>,
+}
+
+/// Scan the settle payload for every `subagent` result row, grouped by call,
+/// newest call first and rows within one call in their original order.
+///
+/// `contextEntries` is tried before `llmMessages` because only the former
+/// keeps the structured `details.results` of a background call; the same call
+/// seen in both lists is counted once.
+fn all_subagent_result_calls<'a>(payload: &'a Value) -> Vec<Vec<&'a Value>> {
+    let mut calls: Vec<Vec<&'a Value>> = Vec::new();
+    let mut seen_calls: HashSet<String> = HashSet::new();
+    for pointer in ["/context/contextEntries", "/context/llmMessages"] {
+        let Some(entries) = payload.pointer(pointer).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries.iter().rev() {
+            let tool = entry
+                .pointer("/details/toolName")
+                .or_else(|| entry.get("toolName"))
+                .or_else(|| entry.pointer("/sourceEntry/details/toolName"))
+                .or_else(|| entry.pointer("/sourceEntry/message/toolName"))
+                .and_then(Value::as_str);
+            if tool != Some("subagent") {
+                continue;
+            }
+            let call = entry
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .or_else(|| entry.pointer("/details/callId").and_then(Value::as_str))
+                .or_else(|| {
+                    entry
+                        .pointer("/sourceEntry/details/callId")
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| {
+                    entry
+                        .pointer("/sourceEntry/message/toolCallId")
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or_default()
+                .to_owned();
+            let found = [
+                "/details/details/results",
+                "/sourceEntry/details/details/results",
+                "/details/results",
+                "/sourceEntry/details/results",
+                "/sourceEntry/message/details/details/results",
+                "/sourceEntry/message/details/results",
+            ]
+            .iter()
+            .find_map(|pointer| entry.pointer(pointer).and_then(Value::as_array));
+            let Some(list) = found else {
+                continue;
+            };
+            if list.is_empty() {
+                continue;
+            }
+            if !call.is_empty() && !seen_calls.insert(call) {
+                continue;
+            }
+            calls.push(list.iter().collect());
+        }
+    }
+    calls
+}
+
+/// One result row's failure fact, matching `worker_failed`'s per-child rules.
+fn result_row_failed(row: &Value) -> bool {
+    row.get("exitCode")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+        || matches!(
+            row.get("stopReason").and_then(Value::as_str),
+            Some("error" | "aborted" | "length")
+        )
+        || row.get("stderr").is_some_and(|value| !value.is_null())
+        || row
+            .get("errorMessage")
+            .is_some_and(|value| !value.is_null())
+}
+
+fn push_unique(list: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() || list.iter().any(|existing| existing == value) {
+        return;
+    }
+    if list.len() < 64 {
+        list.push(value.to_owned());
+    }
+}
+
+/// Tool-call arguments as a JSON object, accepting the map wire shape and a
+/// stringified object.
+fn tool_call_arguments(block: &Value) -> Option<Value> {
+    match block.get("arguments") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+        Some(value @ Value::Object(_)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Files one worker result row wrote or edited (`write` / `edit` /
+/// `apply_patch` tool calls in its child transcript).
+fn collect_changed_files(row: &Value, files: &mut Vec<String>) {
+    let Some(messages) = row.get("messages").and_then(Value::as_array) else {
+        return;
+    };
+    // A write/edit that errored (a refused path, a mismatched edit) did not
+    // change the file; pair the call id with its result's error flag.
+    let mut failed_calls: HashSet<&str> = HashSet::new();
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) == Some("toolResult")
+            && message.get("isError").and_then(Value::as_bool) == Some(true)
+        {
+            if let Some(id) = message.get("toolCallId").and_then(Value::as_str) {
+                failed_calls.insert(id);
+            }
+        }
+    }
+    for message in messages {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("toolCall") {
+                continue;
+            }
+            if block
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| failed_calls.contains(id))
+            {
+                continue;
+            }
+            let name = block
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(arguments) = tool_call_arguments(block) else {
+                continue;
+            };
+            match name {
+                "write" | "edit" => {
+                    if let Some(path) = arguments
+                        .get("path")
+                        .or_else(|| arguments.get("file_path"))
+                        .and_then(Value::as_str)
+                    {
+                        push_unique(files, path);
+                    }
+                }
+                "apply_patch" => {
+                    let text = arguments
+                        .get("patch")
+                        .or_else(|| arguments.get("input"))
+                        .or_else(|| arguments.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        for prefix in [
+                            "*** Add File: ",
+                            "*** Update File: ",
+                            "*** Delete File: ",
+                            "*** Move to: ",
+                        ] {
+                            if let Some(path) = trimmed.strip_prefix(prefix) {
+                                push_unique(files, path);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The usage block of one result row (`SingleResult.usage`).
+fn result_row_usage(row: &Value) -> (u64, u64, u64, u64, f64, u64) {
+    let Some(usage) = row.get("usage") else {
+        return (0, 0, 0, 0, 0.0, 0);
+    };
+    let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write = usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let cost = usage.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+    let turns = usage.get("turns").and_then(Value::as_u64).unwrap_or(0);
+    (input, output, cache_read, cache_write, cost, turns)
+}
+
+/// Build the worker rows, changed files and worktree outcomes from the
+/// payload's subagent result rows.
+fn collect_report_evidence(
+    payload: &Value,
+    commands: &[String],
+    baseline: Option<&[u64]>,
+) -> CollectedReport {
+    let mut collected = CollectedReport::default();
+    let calls = all_subagent_result_calls(payload);
+    // Flatten to call order (oldest call first, rows inside a call in their
+    // original order) so a parallel batch keeps the order the foreman asked
+    // for. The reviewer verdict is read from the newest call that had one.
+    let rows: Vec<&Value> = calls.iter().rev().flatten().copied().collect();
+    for row in &rows {
+        let agent = row.get("agent").and_then(Value::as_str).unwrap_or_default();
+        if agent != "reviewer" {
+            continue;
+        }
+        let text = final_assistant_text(row.get("messages")).unwrap_or_default();
+        let verdict = reviewer_evidence(&text);
+        // A failed reviewer call is a FAIL even if its text looked like a
+        // pass; the gate never treats an errored reviewer as evidence.
+        let pass = verdict.pass && !result_row_failed(row);
+        // `rows` is call-order (oldest first), so the newest reviewer verdict
+        // wins by overwriting on each reviewer row.
+        collected.reviewer = Some(delivery_report::ReviewerLine {
+            pass,
+            evidence: verdict.evidence,
+            visual: verdict.visual,
+        });
+    }
+    for row in rows {
+        let agent = row
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or("worker")
+            .to_owned();
+        let task = row
+            .get("task")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let failed = result_row_failed(row);
+        let pending = row.get("pending").and_then(Value::as_bool) == Some(true);
+        let state = if pending {
+            // A parallel placeholder is still running; its `exitCode: -1` is
+            // the upstream sentinel, not a failure. Only an explicit error on
+            // the row makes it failed.
+            if row
+                .get("errorMessage")
+                .is_some_and(|value| !value.is_null())
+                || row.get("stderr").is_some_and(|value| !value.is_null())
+                || matches!(
+                    row.get("stopReason").and_then(Value::as_str),
+                    Some("error" | "aborted" | "length")
+                )
+            {
+                "failed"
+            } else {
+                "running"
+            }
+        } else if failed {
+            "failed"
+        } else {
+            "done"
+        };
+        let (input, output, cache_read, cache_write, cost, turns) = result_row_usage(row);
+        let output_text = final_assistant_text(row.get("messages")).unwrap_or_default();
+        let error = row
+            .get("errorMessage")
+            .or_else(|| row.get("stderr"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        collect_changed_files(row, &mut collected.changed_files);
+        if let Some(worktree) = row.get("worktree") {
+            if !worktree.is_null() {
+                collected.worktrees.push(delivery_report::WorktreeLine {
+                    branch: worktree
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    path: worktree
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    base: worktree
+                        .get("base")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    merged: worktree.get("merged").and_then(Value::as_bool) == Some(true),
+                    cleaned: worktree.get("cleaned").and_then(Value::as_bool) == Some(true),
+                    error: worktree
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+        }
+        collected.workers.push(panel::WorkerLine {
+            agent,
+            task,
+            state: state.to_owned(),
+            elapsed_ms: 0,
+            turns,
+            tokens: input.saturating_add(output).saturating_add(cache_read),
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cost,
+            model: row.get("model").and_then(Value::as_str).map(str::to_owned),
+            last: panel::first_line(&output_text).to_owned(),
+            error,
+        });
+    }
+    collected.checks = collect_checks(payload, commands, baseline);
+    collected
+}
+
+/// Match declared verification commands against successful/failed shell tool
+/// results in the payload's model transcript.
+///
+/// Only evidence after the last workspace mutation (and after the contract's
+/// approval baseline, when one exists) counts: a check that passed before a
+/// later edit says nothing about the delivered code, the same rule the gate
+/// applies in `verification_evidence_passed`.
+fn collect_checks(
+    payload: &Value,
+    commands: &[String],
+    baseline: Option<&[u64]>,
+) -> Vec<delivery_report::CheckLine> {
+    if commands.is_empty() {
+        return Vec::new();
+    }
+    let Some(messages) = payload
+        .pointer("/context/llmMessages")
+        .or_else(|| payload.pointer("/context/contextMessages"))
+        .and_then(Value::as_array)
+    else {
+        return commands
+            .iter()
+            .map(|command| delivery_report::CheckLine {
+                command: command.clone(),
+                result: "not_run".to_owned(),
+            })
+            .collect();
+    };
+    let mut call_commands: HashMap<String, String> = HashMap::new();
+    let mut last_mutation: Option<usize> = None;
+    for (index, message) in messages.iter().enumerate() {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("toolCall") {
+                continue;
+            }
+            let name = block
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(name, "bash" | "shell" | "powershell" | "sh") {
+                let Some(arguments) = tool_call_arguments(block) else {
+                    continue;
+                };
+                let (Some(id), Some(command)) = (
+                    block.get("id").and_then(Value::as_str),
+                    arguments.get("command").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let command = command.trim().to_owned();
+                let is_declared = commands.iter().any(|declared| declared.trim() == command);
+                if !is_declared {
+                    last_mutation = Some(index);
+                }
+                call_commands.insert(id.to_owned(), command);
+            } else if matches!(name, "write" | "edit" | "apply_patch") {
+                last_mutation = Some(index);
+            } else if name == "subagent" {
+                let agents = block
+                    .get("arguments")
+                    .map(subagent_agents)
+                    .unwrap_or_default();
+                if pir_builtin_mode::has_worker(&agents) {
+                    last_mutation = Some(index);
+                }
+            }
+        }
+    }
+    let mut outcomes: HashMap<String, bool> = HashMap::new();
+    for (position, message) in messages.iter().enumerate() {
+        if last_mutation.is_some_and(|mutation| mutation > position) {
+            continue;
+        }
+        if let Some(baseline) = baseline {
+            if message
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| baseline.contains(&journal::call_id_hash(id)))
+            {
+                continue;
+            }
+        }
+        let command = message
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .and_then(|id| call_commands.get(id).cloned())
+            .or_else(|| {
+                message
+                    .pointer("/details/command")
+                    .and_then(Value::as_str)
+                    .map(|command| command.trim().to_owned())
+            });
+        let Some(command) = command else {
+            continue;
+        };
+        if !commands.iter().any(|declared| declared.trim() == command) {
+            continue;
+        }
+        // Prefer the machine-readable exit status (bash `structuredContent`
+        // and legacy `details.exitCode`); fall back to the text status line
+        // only when neither is present.
+        let structured_exit = message
+            .pointer("/structuredContent/exit_code")
+            .and_then(Value::as_i64)
+            .or_else(|| message.pointer("/details/exitCode").and_then(Value::as_i64));
+        let text = text_content(message.get("content")).to_ascii_lowercase();
+        let failed = message.get("isError").and_then(Value::as_bool) == Some(true)
+            || structured_exit.is_some_and(|code| code != 0)
+            || ["command failed", "command aborted", "command timed out"]
+                .iter()
+                .any(|marker| text.contains(marker))
+            || (structured_exit.is_none()
+                && text.contains("command exited with code ")
+                && !text.contains("command exited with code 0"));
+        outcomes.insert(command, !failed);
+    }
+    commands
+        .iter()
+        .map(|command| delivery_report::CheckLine {
+            command: command.clone(),
+            result: match outcomes.get(command.trim()) {
+                Some(true) => "passed",
+                Some(false) => "failed",
+                None => "not_run",
+            }
+            .to_owned(),
+        })
+        .collect()
+}
+
+/// First-line JSON verdict object (`{"verdict":...}`) when the reviewer used
+/// the structured contract, matching `structured_verdict`'s fence handling.
+fn first_verdict_json(text: &str) -> Option<Value> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .map(|line| {
+            line.trim_start_matches(|character: char| {
+                matches!(character, '*' | '#' | '`' | '_' | '>' | '-') || character.is_whitespace()
+            })
+        })
+        .map(|line| line.trim_start_matches("json").trim())
+        .find(|line| !line.is_empty())?;
+    let start = line.find('{')?;
+    let end = line.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&line[start..=end]).ok()
+}
+
+/// The reviewer's verdict, evidence and visual tag from its final text.
+fn reviewer_evidence(text: &str) -> delivery_report::ReviewerLine {
+    if let Some(value) = first_verdict_json(text) {
+        let verdict = value
+            .get("verdict")
+            .and_then(Value::as_str)
+            .map(|verdict| verdict.trim().to_ascii_uppercase());
+        if matches!(verdict.as_deref(), Some("PASS") | Some("FAIL")) {
+            let evidence = value
+                .get("evidence")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("summary").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned();
+            let visual = match value.get("visual") {
+                Some(Value::Bool(true)) => "verified".to_owned(),
+                Some(Value::Bool(false)) => "failed".to_owned(),
+                Some(Value::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            return delivery_report::ReviewerLine {
+                pass: verdict.as_deref() == Some("PASS"),
+                evidence,
+                visual,
+            };
+        }
+    }
+    let pass = verdict_is_pass(text);
+    // A plain-text reviewer names its verdict on the first line and puts the
+    // supporting fact on an `Evidence:` line. Reporting only the verdict
+    // (`"PASS"`) makes the delivery report's evidence clause redundant; use
+    // the explicit evidence line when one is present.
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or("");
+    let evidence = lines
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower
+                .strip_prefix("evidence:")
+                .map(|_| line[9..].trim().to_owned())
+        })
+        .filter(|evidence| !evidence.is_empty())
+        .unwrap_or_else(|| first.to_owned());
+    delivery_report::ReviewerLine {
+        pass,
+        evidence,
+        visual: String::new(),
+    }
+}
+
+/// The reviewer's final assistant text for `call_id`, when the payload has it.
+fn reviewer_text(payload: &Value, call_id: &str) -> Option<String> {
+    let result = subagent_result(payload, call_id)?;
+    if result.is_error
+        || result
+            .status
+            .is_some_and(|status| !status.eq_ignore_ascii_case("ok"))
+    {
+        return None;
+    }
+    match result.results {
+        Some(results) => {
+            let reviewer = results
+                .iter()
+                .rev()
+                .find(|entry| entry.get("agent").and_then(Value::as_str) == Some("reviewer"))?;
+            if result_row_failed(reviewer) {
+                return None;
+            }
+            final_assistant_text(reviewer.get("messages"))
+        }
+        None => Some(text_content(result.content)),
+    }
+}
+
+/// A short failure reason from a failed worker call's result row.
+fn worker_failure_detail(payload: &Value, call_id: &str) -> Option<String> {
+    let result = subagent_result(payload, call_id)?;
+    if let Some(results) = result.results {
+        for entry in results
+            .iter()
+            .filter(|entry| entry.get("agent").and_then(Value::as_str) != Some("reviewer"))
+        {
+            if let Some(error) = entry
+                .get("errorMessage")
+                .or_else(|| entry.get("stderr"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|error| !error.is_empty())
+            {
+                return Some(panel::clip(error, 200));
+            }
+            if let Some(reason) = entry.get("stopReason").and_then(Value::as_str) {
+                if matches!(reason, "error" | "aborted" | "length") {
+                    return Some(format!("worker stopped: {reason}"));
+                }
+            }
+            if let Some(code) = entry
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .filter(|code| *code != 0)
+            {
+                return Some(format!("worker exited with code {code}"));
+            }
+        }
+    }
+    let content = text_content(result.content);
+    let text = panel::first_line(&content);
+    (!text.is_empty()).then(|| panel::clip(text, 200).to_owned())
+}
+
+/// The text body of a custom message (string or `{type:"text"}` blocks).
+fn custom_message_body(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Renders a foreman gate / verification gate / report custom message as a
+/// readable card: a titled rule followed by wrapped body text, instead of the
+/// default `[customType]` label plus a JSON dump.
+struct GateMessageRenderer {
+    fallback_title: &'static str,
+}
+
+impl MessageRenderer for GateMessageRenderer {
+    fn render(&self, message: &Value, width: usize) -> RendererOutcome {
+        let width = width.max(24);
+        let title = match message.get("customType").and_then(Value::as_str) {
+            Some(GATE_CUSTOM_TYPE) => "Foreman gate · reviewer required".to_owned(),
+            Some(VERIFICATION_GATE_CUSTOM_TYPE) => {
+                "Execution contract · verification required".to_owned()
+            }
+            Some(REPORT_CUSTOM_TYPE) => "Foreman delivery report".to_owned(),
+            _ => self.fallback_title.to_owned(),
+        };
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(panel::clip(&format!("── {title} ──"), width));
+        let body = custom_message_body(message);
+        let body = body.trim();
+        if !body.is_empty() {
+            // Drop the leading shout prefix when the title already says it:
+            // `FOREMAN GATE: the latest worker…` reads as the message itself.
+            let body = body
+                .strip_prefix("FOREMAN GATE: ")
+                .or_else(|| body.strip_prefix("EXECUTION CONTRACT: "))
+                .or_else(|| body.strip_prefix("DECLARED CHECK: "))
+                .unwrap_or(body);
+            lines.push(String::new());
+            lines.extend(panel::wrap_display(body, width, 200));
+        }
+        RendererOutcome {
+            lines: Some(lines),
+            text: None,
+        }
+    }
 }
 
 /// The dedicated foreman status band: one line under the editor.
@@ -2975,6 +4265,9 @@ pub struct ModePlugin {
     /// The plan plugin's `plan_cancel` subscription (`/plan clear --force`).
     #[cfg(feature = "plan")]
     plan_cancel_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
+    /// The subagent activity board's `subagents_progress` subscription.
+    /// `mode` is compiled only with the `subagent` feature, so no cfg gate.
+    subagent_bus: std::sync::Mutex<Option<crate::plugins::services::Subscription>>,
 }
 
 impl ModePlugin {
@@ -2992,7 +4285,79 @@ impl ModePlugin {
             todo_bus: std::sync::Mutex::new(None),
             #[cfg(feature = "plan")]
             plan_cancel_bus: std::sync::Mutex::new(None),
+            subagent_bus: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Subscribe to the subagent activity board's progress channel.
+    ///
+    /// The board owns the live runs; the foreman band and panel are a second
+    /// view of the same rows. Re-subscribing on every bind replaces the old
+    /// session's callback (same rule as the plan/todo buses).
+    fn subscribe_subagent_bus(&self, ctx: &PluginContext) {
+        let Some(events) = ctx.events_arc() else {
+            return;
+        };
+        if let Some(old) = self
+            .subagent_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            old.cancel();
+        }
+        let state = Arc::clone(&self.state);
+        let subscription = events.subscribe(
+            crate::plugins::subagent::SUBAGENTS_PROGRESS_CHANNEL,
+            Arc::new(move |data| {
+                let workers = parse_worker_lines(data);
+                let changed = {
+                    let mut current = state
+                        .workers
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *current == workers {
+                        false
+                    } else {
+                        *current = workers;
+                        true
+                    }
+                };
+                if changed {
+                    state.refresh_status();
+                }
+            }),
+        );
+        *self
+            .subagent_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(subscription);
+    }
+
+    /// Register native message renderers for the gate notices, so a live TUI
+    /// shows a readable card instead of `[foreman_gate]` plus a JSON dump.
+    fn register_message_renderers(&self, ctx: &PluginContext) {
+        let Some(renderers) = ctx.renderers_arc() else {
+            return;
+        };
+        renderers.register_message(
+            GATE_CUSTOM_TYPE,
+            Arc::new(GateMessageRenderer {
+                fallback_title: "Foreman gate",
+            }),
+        );
+        renderers.register_message(
+            VERIFICATION_GATE_CUSTOM_TYPE,
+            Arc::new(GateMessageRenderer {
+                fallback_title: "Execution contract",
+            }),
+        );
+        renderers.register_message(
+            REPORT_CUSTOM_TYPE,
+            Arc::new(GateMessageRenderer {
+                fallback_title: "Foreman report",
+            }),
+        );
     }
 
     /// Subscribe to the plan plugin's bus channels.
@@ -3219,8 +4584,9 @@ impl AgentPlugin for ModePlugin {
         ctx.register_command(
             FOREMAN_COMMAND_NAME,
             Some(
-                "Foreman settings: /foreman [panel|status|clean] or /foreman worktree on|off, \
-                 /foreman router inline|process, /foreman approvals auto|manual",
+                "Foreman panel and settings: /foreman [panel|status|report|clean] or \
+                 /foreman worktree on|off, /foreman router inline|process, \
+                 /foreman approvals auto|manual",
             ),
             Some(CommandBackend::Rust(settings_handler)),
         );
@@ -3292,6 +4658,9 @@ impl AgentPlugin for ModePlugin {
             "tool_execution_start".to_owned(),
             "tool_execution_end".to_owned(),
             "agent_before_settle".to_owned(),
+            // Main-agent usage for the panel's Usage line and the delivery
+            // report. Only a governed session (a mode or a contract) books it.
+            "message_end".to_owned(),
         ])
     }
 
@@ -3300,6 +4669,9 @@ impl AgentPlugin for ModePlugin {
         // handlers run. Only foreman and Normal runs carrying an approved
         // execution contract have a settle handler; ordinary normal/plan
         // sessions keep the no-handler fast path.
+        if event == "message_end" {
+            return !self.state.mode().is_normal() || self.state.active_contract().is_some();
+        }
         event != "agent_before_settle"
             || self
                 .state
@@ -3722,13 +5094,29 @@ impl AgentPlugin for ModePlugin {
                         let (id, created) =
                             self.state.submit_plan(&call_id, &plan, verification, tasks);
                         if created {
+                            // Open the plan panel immediately so the user can
+                            // decide without hunting for a chord. The plan
+                            // plugin owns the panel and ignores this when the
+                            // host has no UI.
+                            #[cfg(feature = "plan")]
+                            if let Some(events) = self
+                                .state
+                                .context()
+                                .and_then(|context| context.events_arc())
+                            {
+                                events.emit(
+                                    crate::plugins::builtin::plan::PLAN_PANEL_OPEN_CHANNEL,
+                                    serde_json::json!({ "id": id, "source": "submit_plan" }),
+                                );
+                            }
                             self.state.notify_level(
                                 NotifyLevel::Warning,
                                 &format!(
-                                    "PLAN APPROVAL: plan `{id}` is waiting. Press ctrl+shift+n to \
-                                     review and decide it, or run /plan approve {id} / \
-                                     /plan deny {id} <feedback>. End your turn now; the decision \
-                                     arrives as a follow-up (no sleeping/polling)."
+                                    "PLAN APPROVAL: plan `{id}` is waiting. Decide in the plan \
+                                     panel (a approve / d deny / r request changes), or run \
+                                     /approvals / /plan approve {id} / /plan deny {id} <feedback>. \
+                                     End your turn now; the decision arrives as a follow-up (no \
+                                     sleeping/polling)."
                                 ),
                             );
                         }
@@ -3818,8 +5206,9 @@ impl AgentPlugin for ModePlugin {
                                     NotifyLevel::Warning,
                                     &format!(
                                         "FOREMAN APPROVAL: worker delegation `{id}` is waiting. \
-                                         Run /approvals to approve or deny it. End your turn now; \
-                                         the decision arrives as a follow-up (no sleeping/polling)."
+                                         Press ctrl+shift+m to decide (a/d/r), or run /approvals. \
+                                         End your turn now; the decision arrives as a follow-up (no \
+                                         sleeping/polling)."
                                     ),
                                 );
                             }
@@ -3894,6 +5283,25 @@ impl AgentPlugin for ModePlugin {
                     Some(result) => PluginEventOutcome::Generic(result),
                     None => PluginEventOutcome::None,
                 },
+                "message_end" => {
+                    // Book the main agent's usage for the panel and report.
+                    // `handles_event_now` is consulted by the loop's
+                    // `has_native_handlers` check, but a dispatch path that
+                    // walks every subscriber (the hosted/tool seam, or another
+                    // plugin subscribing to `message_end`) reaches this arm
+                    // anyway; guard here so a normal session without a contract
+                    // never books usage.
+                    if self.state.mode().is_normal() && self.state.active_contract().is_none() {
+                        return PluginEventOutcome::None;
+                    }
+                    if let Some(usage) = assistant_usage(event.payload) {
+                        let (input, output, cache_read, cache_write, cost) = usage;
+                        self.state
+                            .add_main_usage(input, output, cache_read, cache_write, cost);
+                        self.state.refresh_status();
+                    }
+                    PluginEventOutcome::None
+                }
                 _ => PluginEventOutcome::None,
             }
         })
@@ -3929,6 +5337,8 @@ impl AgentPlugin for ModePlugin {
         self.subscribe_plan_bus(ctx);
         #[cfg(feature = "todo")]
         self.subscribe_todo_bus(ctx);
+        self.subscribe_subagent_bus(ctx);
+        self.register_message_renderers(ctx);
         self.state.refresh_status();
         self.state.refresh_approval_status();
     }
@@ -5537,9 +6947,15 @@ async fn open_foreman_panel(state: &Arc<ModeState>) -> CommandOutcome {
         // blocks the render loop on a dialog.
         tokio::spawn(async move {
             let feedback = if request_changes {
+                let label = state
+                    .pending_approvals()
+                    .iter()
+                    .find(|record| record.id == id)
+                    .map(|record| record.kind.label())
+                    .unwrap_or("plan");
                 match ui
                     .editor(
-                        &format!("Deny plan {id} with feedback"),
+                        &format!("Deny {label} {id} with feedback"),
                         Some(""),
                         DialogOptions::default(),
                     )
@@ -5587,6 +7003,28 @@ async fn handle_foreman_command(state: &Arc<ModeState>, args: &str) -> CommandOu
     let args = args.trim().to_ascii_lowercase();
     if args == "panel" {
         return open_foreman_panel(state).await;
+    }
+    // `/foreman` with no argument is the front door: in an interactive session
+    // it opens the panel (workers, approvals, usage, last delivery); a
+    // UI-less host still gets the text status below.
+    if args.is_empty()
+        && state
+            .context()
+            .and_then(|context| context.ui_arc())
+            .is_some()
+    {
+        return open_foreman_panel(state).await;
+    }
+    if args == "report" {
+        return CommandOutcome {
+            ok: true,
+            error: Some(match state.last_report() {
+                Some(report) => report,
+                None => "No delivery report yet. Delegate a task in foreman mode; the report \
+                         appears when the run settles verified or unverified."
+                    .to_owned(),
+            }),
+        };
     }
     if args.is_empty() || args == "status" {
         let settings = state.settings();
@@ -5662,7 +7100,7 @@ async fn handle_foreman_command(state: &Arc<ModeState>, args: &str) -> CommandOu
         };
     } else {
         return command_error(
-            "Usage: /foreman [status|clean] or /foreman worktree on|off, \
+            "Usage: /foreman [panel|status|report|clean] or /foreman worktree on|off, \
              /foreman router inline|process, /foreman approvals auto|manual",
         );
     }
@@ -6036,6 +7474,13 @@ async fn run_approval_ui(
                     format!("review:{}", approval.id),
                 ));
             } else {
+                // A worker denial with feedback steers the foreman to a
+                // different approach instead of retrying the rejected one —
+                // the same affordance the panel's `r` key offers.
+                options.push(SelectOption::new(
+                    format!("Deny worker #{} with feedback… — {detail}", approval.id),
+                    format!("deny_feedback:{}", approval.id),
+                ));
                 options.push(SelectOption::new(
                     format!("Deny {label} #{} — {detail}", approval.id),
                     format!("deny:{}", approval.id),
@@ -6119,9 +7564,14 @@ async fn run_approval_ui(
         // the same "no decision" as an error.
         let mut feedback: Option<String> = None;
         if decision == "deny_feedback" {
+            let label = pending
+                .iter()
+                .find(|record| record.id == id)
+                .map(|record| record.kind.label())
+                .unwrap_or("plan");
             match ui
                 .editor(
-                    &format!("Deny plan {id} with feedback"),
+                    &format!("Deny {label} {id} with feedback"),
                     Some(""),
                     DialogOptions::default(),
                 )
@@ -6160,6 +7610,9 @@ async fn run_approval_ui(
                     record.id
                 ),
                 (false, true) => format!("Approved worker {}.", record.id),
+                (false, false) if feedback.is_some() => {
+                    format!("Denied worker {} with feedback.", record.id)
+                }
                 (false, false) => format!("Denied worker {}.", record.id),
             };
         }
@@ -6421,11 +7874,16 @@ fn send_approval_message(
             record.id, record.summary
         )
     } else {
-        format!(
+        let mut content = format!(
             "FOREMAN APPROVAL DENIED: `{}` ({}). Do not retry this delegation; choose a \
              different approach or report the blocker to the user.",
             record.id, record.summary
-        )
+        );
+        if let Some(feedback) = feedback.map(str::trim).filter(|text| !text.is_empty()) {
+            content.push_str("\n\nUser feedback:\n");
+            content.push_str(feedback);
+        }
+        content
     };
     messages.send_user_message(
         UserContent::Text(content),

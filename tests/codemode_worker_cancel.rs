@@ -168,10 +168,24 @@ async fn read_event_line_rejects_oversized_frames() {
 // Sandbox thread lifecycle (E-2/E11)
 // ---------------------------------------------------------------------------
 
+/// `sandbox_threads_alive` is a process-wide gauge, so every test that starts
+/// an extension/sandbox run must serialize with the count-based lifecycle
+/// test below — otherwise the concurrent run's thread is counted in its
+/// baseline and the equality assertion fails under `cargo test`'s default
+/// parallelism.
+fn sandbox_lifecycle_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GUARD
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_sandbox_run_does_not_keep_its_thread_alive() {
     use pir::plugins::codemode::{run_sandbox_for_tests, sandbox_threads_alive};
 
+    let _serial = sandbox_lifecycle_guard();
     let baseline = sandbox_threads_alive();
     // An infinite script with a 120 s deadline: only cancellation can stop it.
     let mut run = Box::pin(run_sandbox_for_tests("while (true) {}", 120_000));
@@ -208,6 +222,53 @@ async fn a_cancelled_sandbox_run_does_not_keep_its_thread_alive() {
             Instant::now() < deadline,
             "a cancelled sandbox run kept its thread alive instead of \
              releasing it well before the 120 s script deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// L18: `Notify::notify_one` wakes exactly one waiter. Two concurrent
+/// `next_extension_event` calls used to park both on the same notification,
+/// leaving the second asleep forever (its event was consumed by the first).
+/// The second poll now fails loudly instead of hanging.
+#[tokio::test(flavor = "current_thread")]
+async fn a_second_concurrent_poll_is_refused_instead_of_parking() {
+    use pir::plugins::codemode::{
+        detach_extension_run, next_extension_event, sandbox_threads_alive, start_extension_run,
+    };
+
+    let _serial = sandbox_lifecycle_guard();
+    let baseline = sandbox_threads_alive();
+    // An infinite loop keeps the run alive (no `started` event exists for a
+    // non-deterministic run, and `done` only arrives when the script ends).
+    let start = start_extension_run(r#"{"code":"while (true) {}","timeoutMs":60000}"#, None);
+    let started: serde_json::Value = serde_json::from_str(&start).expect("start json");
+    let run_id = started["id"].as_u64().unwrap_or_else(|| {
+        panic!("codemode run id in {start}");
+    });
+
+    // Park the first poll.
+    let first = tokio::spawn(next_extension_event(run_id));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!first.is_finished(), "the first poll must still be parked");
+
+    let second = tokio::time::timeout(Duration::from_secs(2), next_extension_event(run_id))
+        .await
+        .expect("a second concurrent poll must be answered, not parked");
+    assert!(
+        second.contains("already has a poll in flight"),
+        "the refusal names the single-consumer rule: {second}"
+    );
+
+    first.abort();
+    let _ = detach_extension_run(run_id);
+    // Leave the process-wide gauge where the next lifecycle test expects it:
+    // the detached run's sandbox thread must be gone before the guard drops.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sandbox_threads_alive() > baseline {
+        assert!(
+            Instant::now() < deadline,
+            "a detached codemode run kept its sandbox thread alive"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

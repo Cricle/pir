@@ -318,8 +318,13 @@ pub fn in_band_error_is_retryable(
     let kind = kind.unwrap_or("").to_ascii_lowercase();
     let message = message.to_ascii_lowercase();
     // Checked before the status shortcut below: a gateway's 503 for a model it
-    // does not serve is not transient.
-    if code.contains("model_not_found") || message.contains("model_not_found") {
+    // does not serve is not transient. Both spellings are terminals: the
+    // underscored code and the spaced prose some gateways return
+    // ("model not found").
+    if code.contains("model_not_found")
+        || message.contains("model_not_found")
+        || message.contains("model not found")
+    {
         return false;
     }
     if let Some(status) = status {

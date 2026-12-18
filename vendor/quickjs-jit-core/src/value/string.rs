@@ -14,15 +14,24 @@ impl<'js> String<'js> {
             qjs::JS_ToCStringLen(self.0.ctx.as_ptr(), len.as_mut_ptr(), self.0.as_js_value())
         };
         if ptr.is_null() {
-            // Might not ever happen but I am not 100% sure
-            // so just incase check it.
+            // L47: `JS_ToCStringLen` reports failure by returning NULL with a
+            // pending exception. Returning an error without draining it would
+            // leave the exception armed, so the caller's next JS call would
+            // observe an unrelated failure. Convert it into the matching Rust
+            // error and clear the pending slot.
+            if self.0.ctx.has_exception() {
+                let _ = self.0.ctx.catch();
+                return Err(Error::Exception);
+            }
             return Err(Error::Unknown);
         }
         let len = unsafe { len.assume_init() };
         let bytes: &[u8] = unsafe { slice::from_raw_parts(ptr as _, len as _) };
-        let result = str::from_utf8(bytes).map(|s| s.into());
+        // M48: decode WTF-8/CESU-8 defensively; a JS string may contain lone
+        // surrogates which are not valid UTF-8.
+        let result = crate::value::wtf8::decode_lossy(bytes);
         unsafe { qjs::JS_FreeCString(self.0.ctx.as_ptr(), ptr) };
-        Ok(result?)
+        Ok(result)
     }
 
     /// Convert the Javascript string to a Javascript C string.
@@ -59,8 +68,11 @@ impl<'js> CString<'js> {
             qjs::JS_ToCStringLen(string.0.ctx.as_ptr(), len.as_mut_ptr(), string.as_raw())
         };
         if ptr.is_null() {
-            // Might not ever happen but I am not 100% sure
-            // so just incase check it.
+            // L47: drain any pending exception before reporting failure.
+            if string.0.ctx.has_exception() {
+                let _ = string.0.ctx.catch();
+                return Err(Error::Exception);
+            }
             return Err(Error::Unknown);
         }
         let len = unsafe { len.assume_init() };
@@ -144,6 +156,18 @@ impl<'js> core::hash::Hash for CString<'js> {
 #[cfg(test)]
 mod test {
     use crate::{prelude::*, *};
+
+    /// M48: a JS string containing a lone surrogate is encoded by QuickJS as
+    /// generalized UTF-8, which is not valid UTF-8. Reading it must not use
+    /// `from_utf8_unchecked`; the boundary conversion replaces the surrogate.
+    #[test]
+    fn lone_surrogate_converts_lossily_instead_of_reading_invalid_utf8() {
+        test_with(|ctx| {
+            let string: String = ctx.eval(r#" "a\uD800b" "#).unwrap();
+            assert_eq!(string.to_string().unwrap(), "a\u{FFFD}b");
+        });
+    }
+
     #[test]
     fn from_javascript() {
         test_with(|ctx| {

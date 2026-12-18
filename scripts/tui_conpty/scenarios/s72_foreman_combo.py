@@ -56,8 +56,11 @@ CHECKS = [
     ("screen_contains", "s72_pending", "Foreman · "),
     ("screen_contains", "s72_pending", "approvals=manual"),
     ("screen_contains", "s72_pending", "todos 0/2"),
-    ("screen_contains", "s72_pending", "ctrl+shift+m"),
-    ("screen_count", "s72_pending", "ctrl+shift+m", 1),
+    # The band row itself names the chord exactly once; the mode-switch notice
+    # and the approval notice also point at it, so a whole-screen count would
+    # measure the copy, not the dock.
+    ("screen_regex", "s72_pending", "Foreman · [^\n]*ctrl\\+shift\\+m"),
+    ("screen_not_regex", "s72_pending", "Foreman · [^\n]*ctrl\\+shift\\+m[^\n]*ctrl\\+shift\\+m"),
     # The panel lists the worker under the cursor.
     ("screen_contains", "s72_panel", "Mode panel · Foreman"),
     ("screen_contains", "s72_panel", "→ worker"),

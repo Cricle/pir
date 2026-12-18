@@ -57,7 +57,8 @@ use pir::ai::transport::{
 };
 use pir::ai::types::{
     AssistantMessage, ContentBlock, Context, Message, Model, ModelCost, ModelCostRates, StopReason,
-    StreamOptions, TerminalReason, TextContent, ThinkingLevel, ToolCall, Usage,
+    StreamOptions, TerminalReason, TextContent, ThinkingLevel, ToolCall, Usage, UserMessage,
+    UserRole,
 };
 use pir::plugins::{
     AgentPlugin, EventInterest, PluginEvent, PluginEventOutcome, PluginFuture, PluginInfo,
@@ -1669,13 +1670,13 @@ async fn sdk_event_payloads_carry_args_result_and_outcome() {
     assert_eq!(outcome.message_text().as_deref(), Some("done"));
     assert_eq!(outcome.tool_result_texts(), vec!["hi".to_owned()]);
 
-    // Upstream `agent_end.messages`: the run's PRODUCED transcript slice in
-    // append order. `message` alone is the terminal assistant message, so
+    // Upstream `agent_end.messages` is `newMessages`: the run's STARTING
+    // messages (the user prompt) followed by everything it produced
+    // (agent-loop.ts:119-122/329). M17: the outcome carries that same slice
+    // as `SdkEvent::AgentEnd`, so an embedder can reconstruct the payload from
+    // the outcome alone. `message` alone is the terminal assistant message, so
     // without this field the intermediate tool-calling assistant message
-    // would be unreachable from the outcome. pir keeps this list
-    // produced-only (the starting system declaration and the user prompt are
-    // the `SdkEvent::AgentEnd.messages` payload's job, PIR-BIN-047), so the
-    // slice is [assistant(toolCall), toolResult, assistant(final)].
+    // would be unreachable.
     let roles: Vec<&'static str> = outcome
         .messages
         .iter()
@@ -1683,19 +1684,30 @@ async fn sdk_event_payloads_carry_args_result_and_outcome() {
         .collect();
     assert_eq!(
         roles,
-        vec!["assistant", "toolResult", "assistant"],
+        vec!["system", "user", "assistant", "toolResult", "assistant"],
         "unexpected outcome message slice: {:?}",
         outcome.messages
     );
-    let Message::Assistant(first) = &outcome.messages[0] else {
-        panic!("first outcome message must be the tool-calling assistant message");
+    let Message::User(prompt) = &outcome.messages[1] else {
+        panic!("the slice must lead with the starting user prompt");
+    };
+    assert_eq!(
+        prompt.content,
+        vec![ContentBlock::Text(TextContent {
+            text: "go".into(),
+            text_signature: None,
+        })],
+        "the starting user prompt leads the slice"
+    );
+    let Message::Assistant(first) = &outcome.messages[2] else {
+        panic!("the tool-calling assistant message must follow the prompt");
     };
     assert!(matches!(
         first.content.first(),
         Some(ContentBlock::ToolCall(call))
             if call.id == "call-1" && call.name == "echo"
     ));
-    let Message::Assistant(last) = &outcome.messages[2] else {
+    let Message::Assistant(last) = &outcome.messages[4] else {
         panic!("last outcome message must be the terminal assistant message");
     };
     assert_eq!(

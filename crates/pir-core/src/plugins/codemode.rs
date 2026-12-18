@@ -204,6 +204,51 @@ pub fn sandbox_threads_alive() -> usize {
 static SANDBOX_THREADS_ALIVE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Number of extension-sandbox runs currently held in the host↔JS registry.
+///
+/// Test seam (H4): a run the JS side abandoned (its promise chain died) is
+/// detached — `detach_extension_run` must REMOVE the registry entry, because a
+/// detached run can never poll its terminal `done` event. The pre-fix detach
+/// cloned the session out and left the entry behind, so every abandoned run
+/// leaked one registry slot (and its sandbox session) for the process
+/// lifetime.
+/// M29 seam: classify one host→JS event line the way [`SandboxSession::push_event`]
+/// does, so a test can prove an awaited request is never in the droppable set.
+#[doc(hidden)]
+pub fn event_is_awaited_request(line: &str) -> bool {
+    is_awaited_request(line)
+}
+
+/// M29 seam: prove the queue-bound DECISION for one event line without
+/// building a sandbox run.
+///
+/// Returns `true` when a full queue would admit (not drop) the line. The whole
+/// fix is that an awaited `call`/`session` request is admitted while a plain
+/// notification is not; exercising the decision directly keeps this probe free
+/// of the real session's registry entry (an earlier version constructed one
+/// and leaked a slot into other tests' baselines).
+#[doc(hidden)]
+pub fn event_survives_a_full_queue(line: &str) -> bool {
+    is_lifecycle_event(line) || is_awaited_request(line)
+}
+
+#[doc(hidden)]
+pub fn extension_run_registry_len() -> usize {
+    extension_runs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
+/// Whether `run_id` is still held in the host↔JS registry (H4 seam).
+#[doc(hidden)]
+pub fn extension_run_active(run_id: u64) -> bool {
+    extension_runs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&run_id)
+}
+
 /// RAII marker for [`sandbox_threads_alive`]; lives inside the sandbox
 /// thread's closure.
 struct SandboxThreadAlive;
@@ -3028,6 +3073,13 @@ fn is_lifecycle_event(line: &str) -> bool {
     line.starts_with(r#"{"type":"started""#) || line.starts_with(r#"{"type":"done""#)
 }
 
+/// Wire test for a request the JS side AWAITS (`call` / `session`): dropping
+/// it leaves the script parked on a promise that can never settle, so a full
+/// queue must fail the waiting host call instead of losing the request (M29).
+fn is_awaited_request(line: &str) -> bool {
+    line.starts_with(r#"{"type":"call""#) || line.starts_with(r#"{"type":"session""#)
+}
+
 /// Wire test for the terminal `done` event. Popping it is what retires a run
 /// (see [`next_extension_event`]).
 fn is_done_event(line: &str) -> bool {
@@ -3052,6 +3104,11 @@ struct SandboxSession {
     /// The JS side stopped answering (its promise chain died): further calls
     /// fail instead of hanging.
     detached: std::sync::atomic::AtomicBool,
+    /// L18: set while one `next_extension_event` call is parked on `notify`.
+    /// `Notify::notify_one` wakes exactly one waiter, so a second concurrent
+    /// poll could never be woken by events meant for the first: refuse it
+    /// loudly instead of parking it forever.
+    poll_active: std::sync::atomic::AtomicBool,
 }
 
 impl SandboxSession {
@@ -3071,6 +3128,20 @@ impl SandboxSession {
             // single consumer is not parked yet, so a poll that starts after
             // the push drains immediately instead of waiting for the next
             // event (the consumer is the one JS `codemodePoll` loop).
+            self.notify.notify_one();
+            return;
+        }
+        // M29: a `call`/`session` request is not a notification — the JS
+        // side is awaiting its answer. There is at most one per outstanding
+        // host call, so admitting it cannot grow the queue without bound the
+        // way an unbounded notification stream could, and dropping it would
+        // hang the script forever. The alternative (refusing the call and
+        // settling the host side with an error) is what an UNRESPONSIVE
+        // consumer needs, but that consumer is the same thread that would
+        // have to deliver the refusal; admitting the request is the only
+        // route that can actually settle.
+        if is_awaited_request(&line) {
+            self.lock_events().push(line);
             self.notify.notify_one();
             return;
         }
@@ -3588,6 +3659,7 @@ pub fn start_extension_run(
         abort: AbortSignal::new(),
         finished: std::sync::atomic::AtomicBool::new(false),
         detached: std::sync::atomic::AtomicBool::new(false),
+        poll_active: std::sync::atomic::AtomicBool::new(false),
     });
     let id = next_extension_run_id();
     extension_runs()
@@ -3759,6 +3831,25 @@ pub async fn next_extension_event(run_id: u64) -> String {
         })
         .to_string();
     };
+    // L18: one consumer only. Registering the guard here (before any await)
+    // also covers a cancelled poll: the future's drop resets the flag.
+    if session
+        .poll_active
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return serde_json::json!({
+            "type": "error",
+            "message": format!("codemode run {run_id} already has a poll in flight"),
+        })
+        .to_string();
+    }
+    struct PollGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for PollGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _poll_guard = PollGuard(&session.poll_active);
     let line = session.next_event().await;
     // `done` is the last event the producer ever queues (the run task has
     // finished before pushing it), so the pop is the last read and the
@@ -3887,13 +3978,13 @@ pub fn abort_extension_run(run_id: u64) -> String {
 }
 
 /// The JS side is gone (its promise chain died): fail the run's pending calls
-/// instead of leaving the sandbox thread waiting forever.
+/// instead of leaving the sandbox thread waiting forever, and reclaim the
+/// registry entry so the detached run cannot leak.
 pub fn detach_extension_run(run_id: u64) -> String {
     let session = extension_runs()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&run_id)
-        .cloned();
+        .remove(&run_id);
     let Some(session) = session else {
         return serde_json::json!({
             "error": format!("codemode run {run_id} is not active"),
@@ -4018,9 +4109,19 @@ impl AgentTool for CodemodeTool {
     }
 
     fn prepare_loadout(&self, loadout: &ToolLoadout) -> Option<ToolLoadoutChanges> {
-        // Called only for declared (active, non-hidden) tools: this is the
-        // activation signal `run` gates on (see the struct field docs).
-        self.active.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The activation signal `run` gates on. M10: it is DERIVED from the
+        // current loadout, not latched. `prepare_loadout` is invoked for every
+        // declared tool, so an earlier `true` stored without a paired reset
+        // made `codemode` believe it was still exposed after the model stopped
+        // declaring it (a mode/`--tools` change), and `run` then executed a
+        // tool the session had removed. Re-derive on every build instead.
+        self.active.store(
+            loadout
+                .declared
+                .iter()
+                .any(|tool| tool.name() == self.name()),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         if self.config.mode != crate::config::settings::CodemodeMode::Only {
             return None;
         }

@@ -258,6 +258,13 @@ pub(super) async fn prepare_calls(
         // The capability probe keeps a tool without a shim on the allocation-
         // free preflight path.
         if tool.prepares_arguments() {
+            // M11: `mem::take` hands the payload to the shim, so a FAILING
+            // shim would leave `call.arguments` as `Null` and the failure
+            // event would report the tool as receiving `null` instead of the
+            // arguments the model actually sent. Keep the shim's input for the
+            // two failure branches only (the accepting path still moves the
+            // repaired payload back with no copy).
+            let original_arguments = call.arguments.clone();
             match tool
                 .prepare_arguments(std::mem::take(&mut call.arguments))
                 .await
@@ -269,7 +276,7 @@ pub(super) async fn prepare_calls(
                         progress,
                         faces,
                         parent_call_id.as_deref(),
-                        Some(&call.arguments),
+                        Some(&original_arguments),
                         true,
                         error_result(
                             &call,
@@ -285,7 +292,7 @@ pub(super) async fn prepare_calls(
                         progress,
                         faces,
                         parent_call_id.as_deref(),
-                        Some(&call.arguments),
+                        Some(&original_arguments),
                         true,
                         error_result(&call, message),
                     )
@@ -357,7 +364,7 @@ pub(super) async fn prepare_calls(
                     // only when EVERY finalized result in the batch carries
                     // it (ToolBatchOutcome::should_terminate's all() rule;
                     // a mixed batch keeps going).
-                    let mut result = ToolResult::error(reason);
+                    let mut result = ToolResult::blocked(reason);
                     result.terminate = decision.terminate;
                     // A gate-blocked call never ran: `afterToolCall`/
                     // `tool_result` runs only for executed calls.

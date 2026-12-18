@@ -487,3 +487,81 @@ fn an_edit_between_moves_invalidates_the_navigation_map() {
         "the move must land inside the first wrapped chunk: {state:?}"
     );
 }
+
+/// M8/L14: typing after a history browse exits browsing mode.
+///
+/// `history_index`/`history_draft` survived an edit, so the NEXT Down restored
+/// the pre-browse draft over what the user had just typed (and a later Up
+/// continued the stale walk from an index that no longer described the text).
+/// Upstream `insertCharacter`/`handleBackspace`/`setText` all call
+/// `exitHistoryBrowsing()` first.
+#[test]
+fn editing_after_a_history_browse_exits_browsing() {
+    let editor = Editor::new();
+    editor.set_text("older");
+    assert_eq!(editor.submit().as_deref(), Some("older"));
+    editor.set_text("newer");
+    assert_eq!(editor.submit().as_deref(), Some("newer"));
+
+    // Enter browsing: Up shows `newer`.
+    editor.set_text("draft");
+    editor.move_cursor_home();
+    editor.history_navigate(-1);
+    assert_eq!(editor.get_text(), "newer");
+    assert!(editor.is_browsing_history());
+
+    // Type: the edit exits browsing, and the text is what the user typed.
+    editor.insert_char('!');
+    assert!(
+        !editor.is_browsing_history(),
+        "typing must exit history browsing"
+    );
+    // History restore going Up puts the cursor at the START of the line
+    // (upstream placement "start"), so the typed character lands there.
+    assert_eq!(editor.get_text(), "!newer");
+
+    // Down no longer restores the captured draft.
+    editor.history_navigate(1);
+    assert_eq!(
+        editor.get_text(),
+        "!newer",
+        "a later Down must not overwrite the edit with the stale draft"
+    );
+
+    // The same for a click/keyboard cursor move after entering browsing.
+    editor.move_cursor_home();
+    editor.history_navigate(-1);
+    assert!(editor.is_browsing_history());
+    assert!(editor.set_cursor_position(0, 1));
+    assert!(
+        !editor.is_browsing_history(),
+        "a cursor placement must exit history browsing"
+    );
+}
+
+/// M8/L14: backspace and programmatic set_text also exit browsing.
+#[test]
+fn deletion_and_set_text_exit_history_browsing() {
+    let editor = Editor::new();
+    editor.set_text("old");
+    assert_eq!(editor.submit().as_deref(), Some("old"));
+
+    editor.set_text("draft");
+    editor.move_cursor_home();
+    editor.history_navigate(-1);
+    assert!(editor.is_browsing_history());
+    editor.backspace();
+    assert!(
+        !editor.is_browsing_history(),
+        "backspace must exit history browsing"
+    );
+
+    editor.move_cursor_home();
+    editor.history_navigate(-1);
+    assert!(editor.is_browsing_history());
+    editor.set_text("fresh");
+    assert!(
+        !editor.is_browsing_history(),
+        "set_text must exit history browsing"
+    );
+}

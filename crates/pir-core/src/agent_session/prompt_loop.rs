@@ -498,10 +498,14 @@ fn trailing_attempt_ordinals(messages: &[Message]) -> Option<Vec<usize>> {
 /// provider request ever sees an unpaired `toolResult` (#11227).
 ///
 /// Every target must resolve to a persisted entry before the first edit is
-/// written: omitting one side only would leave an assistant whose calls have
-/// no results (or a result with no call), which providers reject. The ledger
-/// is keyed by produced-message ordinal, so duplicate and empty `toolCallId`s
-/// cannot make two targets resolve to the same entry.
+/// written — but a partially persisted attempt is still an orphan: if the
+/// failed assistant landed and its result did not (the post-run batch could
+/// not write it), leaving the assistant visible is exactly the `tool_use`
+/// without `tool_result` a provider rejects. So the edit set is the RESOLVED
+/// subset: a target with no entry is skipped with a diagnostic, and every
+/// target that IS in storage is omitted. The ledger is keyed by
+/// produced-message ordinal, so duplicate and empty `toolCallId`s cannot make
+/// two targets resolve to the same entry.
 async fn omit_recovery_attempt_entries(
     session: &Arc<tokio::sync::Mutex<SessionManager>>,
     ledger: &PersistLedger,
@@ -511,16 +515,22 @@ async fn omit_recovery_attempt_entries(
         return;
     }
     let mut entry_ids = Vec::with_capacity(ordinals.len());
+    let mut missing = 0usize;
     for ordinal in ordinals {
         match ledger.entry_id(*ordinal) {
             Some(entry_id) => entry_ids.push(entry_id),
-            None => {
-                crate::ext_diag!(
-                    "[session] cannot omit the recovery attempt: message {ordinal} has no persisted entry"
-                );
-                return;
-            }
+            None => missing += 1,
         }
+    }
+    if missing > 0 {
+        crate::ext_diag!(
+            "[session] recovery omission covers {} of {} attempt messages: {missing} never reached storage",
+            entry_ids.len(),
+            ordinals.len()
+        );
+    }
+    if entry_ids.is_empty() {
+        return;
     }
     let expected_session_id = ledger.run_session_id();
     let mut session = session.lock().await;
@@ -2862,15 +2872,20 @@ impl AgentSession {
                     // without their assistant (#11227).
                     let failed_attempt_pending =
                         trailing_attempt_ordinals(&result.context.messages).is_some();
-                    let last_is_assistant =
-                        matches!(result.context.messages.last(), Some(Message::Assistant(_)));
+                    // M73: both branches key on `failed_attempt_pending`, not
+                    // on `matches!(last, Assistant)`. A length stop with tool
+                    // calls appends its synthetic "was not executed" results,
+                    // so the tail is assistant + results: the old
+                    // `last_is_assistant` test skipped recovery for exactly
+                    // that shape (the shape whose durable pair #11227 is
+                    // about).
                     if failed_attempt_pending && self.session.is_some() {
                         // Session-backed: fall through so the transcript
                         // below persists the whole run (including the failed
                         // attempt and its results), then the durable omission
                         // and overflow compaction run together.
                         overflow_session_retry = true;
-                    } else if last_is_assistant {
+                    } else if failed_attempt_pending {
                         // Ephemeral (no session): in-memory compact-and-retry.
                         // Overflow run bookkeeping (upstream
                         // `_runAutoCompaction("overflow")` session events).
@@ -2882,9 +2897,18 @@ impl AgentSession {
                         let config = self.compaction_config().unwrap_or_default();
                         // Recovery basis: the failed trailing attempt is
                         // dropped before the cut (upstream
-                        // `_omitRecoveryAttempt` + `prepareCompaction`).
+                        // `_omitRecoveryAttempt` + `prepareCompaction`). The
+                        // attempt is the assistant AND every result derived
+                        // from its calls, so the whole pair leaves the source
+                        // (popping the assistant alone would leave orphan
+                        // `toolResult`s in the context the retry reuses).
                         let mut recovery_source = (*result.context).clone();
-                        recovery_source.messages.pop();
+                        if let Some(ordinals) = trailing_attempt_ordinals(&recovery_source.messages)
+                        {
+                            for index in ordinals.iter().rev() {
+                                recovery_source.messages.remove(*index);
+                            }
+                        }
                         let focus = format!(
                             "Recover from a context-overflow error: {}",
                             result
@@ -2932,7 +2956,7 @@ impl AgentSession {
                                         will_retry: false,
                                         error_message: None,
                                     });
-                                    self.emit_compact_failed("overflow", None, true, false)
+                                    self.emit_compact_failed("overflow", None, true, false, None)
                                         .await;
                                     run.end_emitted();
                                     None
@@ -3023,6 +3047,7 @@ impl AgentSession {
                                             error_message,
                                             aborted,
                                             from_extension,
+                                            None,
                                         )
                                         .await;
                                         run.end_emitted();
@@ -3161,15 +3186,15 @@ impl AgentSession {
                             // by a storage swap would replay the old run's
                             // unhandled tail into the replacement transcript.
                             let expected_session_id = persist_ledger.run_session_id();
-                            let entry_ids = match super::settle::append_messages_if_session(
+                            let batch_result = super::settle::append_messages_if_session(
                                 session,
                                 expected_session_id.as_deref(),
                                 to_append,
                             )
-                            .await?
-                            {
-                                Some(entry_ids) => entry_ids,
-                                None => {
+                            .await;
+                            let entry_ids = match batch_result {
+                                Ok(Some(entry_ids)) => entry_ids,
+                                Ok(None) => {
                                     tracing::debug!(
                                         expected_session_id =
                                             expected_session_id.as_deref().unwrap_or("<unknown>"),
@@ -3180,6 +3205,29 @@ impl AgentSession {
                                     // old run's tail; nothing was written, so
                                     // there is no entry to dispatch either.
                                     Vec::new()
+                                }
+                                Err(error) => {
+                                    // M1: the overflow/length attempt may
+                                    // ALREADY be in storage — the per-message
+                                    // sink persists each message at its own
+                                    // `message_end`, and this batch only
+                                    // covers the unhandled remainder. Bubbling
+                                    // the failure up without the omission
+                                    // would leave exactly the durable orphan
+                                    // pair #11227 is about (an assistant whose
+                                    // calls have no model-visible results, or
+                                    // the reverse), so the omission runs over
+                                    // whatever the ledger already committed
+                                    // before the error surfaces.
+                                    if let Some(ordinals) = &omission_ordinals {
+                                        omit_recovery_attempt_entries(
+                                            session,
+                                            &persist_ledger,
+                                            ordinals,
+                                        )
+                                        .await;
+                                    }
+                                    return Err(error);
                                 }
                             };
                             // The recovery omission resolves its targets by
@@ -3357,8 +3405,10 @@ impl AgentSession {
                                             will_retry: false,
                                             error_message: None,
                                         });
-                                        self.emit_compact_failed("overflow", None, true, false)
-                                            .await;
+                                        self.emit_compact_failed(
+                                            "overflow", None, true, false, None,
+                                        )
+                                        .await;
                                         run.end_emitted();
                                         None
                                     }
@@ -3457,6 +3507,7 @@ impl AgentSession {
                                             error_message,
                                             aborted,
                                             from_extension,
+                                            None,
                                         )
                                         .await;
                                         run.end_emitted();
@@ -3497,6 +3548,7 @@ impl AgentSession {
                                             error_message,
                                             aborted,
                                             from_extension,
+                                            None,
                                         )
                                         .await;
                                         run.end_emitted();
@@ -3581,6 +3633,7 @@ impl AgentSession {
                                 error_message,
                                 aborted,
                                 from_extension,
+                                None,
                             )
                             .await;
                             run.end_emitted();

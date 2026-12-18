@@ -33,54 +33,65 @@ pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 /// price as 6.1 Sol) and deliberately left `github-copilot` on `gpt-6.1-sol`.
 /// `gpt-6.1-sol` stays in the catalog, and upstream ships NO settings
 /// migration for saved ids: a saved `gpt-6.1-sol` must keep resolving.
+///
+/// Provider defaults in upstream DECLARATION order (`model-resolver.ts`'s
+/// object literal). The fallback selection must iterate this order, not a
+/// sorted map: upstream's `Object.keys` preserves insertion order, and with
+/// more than one authenticated provider the two orders pick different
+/// defaults (e.g. `zai` is declared before `mistral`).
+pub const DEFAULT_MODEL_PER_PROVIDER_ORDER: &[(&str, &str)] = &[
+    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+    ("ant-ling", "Ring-2.6-1T"),
+    ("anthropic", "claude-opus-5-5"),
+    ("openai", "gpt-6.2-sol"),
+    ("azure", "gpt-6.2-sol"),
+    ("openai-codex", "gpt-6.2-sol"),
+    ("radius", "balanced"),
+    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    ("deepseek", "deepseek-v4-pro"),
+    ("google", "gemini-4-argon"),
+    ("google-vertex", "gemini-4-argon"),
+    ("github-copilot", "gpt-6.1-sol"),
+    ("openrouter", "moonshotai/kimi-k2.7-code"),
+    ("vercel-ai-gateway", "zai/glm-5.3"),
+    ("xai", "grok-4.7"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("cerebras", "gpt-oss-120b"),
+    ("zai", "glm-5.3"),
+    ("zai-coding-cn", "glm-5.3"),
+    ("mistral", "devstral-medium-latest"),
+    ("minimax", "MiniMax-M3"),
+    ("minimax-cn", "MiniMax-M3"),
+    ("moonshotai", "kimi-k2.7-code"),
+    ("moonshotai-cn", "kimi-k2.7-code"),
+    ("huggingface", "moonshotai/Kimi-K2.7-Code"),
+    ("fireworks", "accounts/fireworks/models/kimi-k3"),
+    ("together", "moonshotai/Kimi-K3"),
+    ("baseten", "zai-org/GLM-5.3"),
+    ("opencode", "kimi-k2.7-code"),
+    ("opencode-go", "kimi-k3.1-pro"),
+    ("kimi-coding", "kimi-for-coding"),
+    ("meta", "muse-spark-1.3"),
+    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
+    (
+        "cloudflare-ai-gateway",
+        "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+    ),
+    ("qwen-token-plan", "qwen3.8-max"),
+    ("qwen-token-plan-cn", "qwen3.8-max"),
+    ("qwen-token-plan-individual", "qwen3.8-max"),
+    ("qwen-token-plan-individual-cn", "qwen3.8-max"),
+    ("xiaomi", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
+];
+
+/// Default chat model ids per provider as a lookup map. Iteration order is
+/// NOT meaningful here (a `BTreeMap` sorts); use
+/// [`DEFAULT_MODEL_PER_PROVIDER_ORDER`] whenever selection order matters.
 pub fn default_model_per_provider() -> BTreeMap<&'static str, &'static str> {
-    BTreeMap::from([
-        ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
-        ("ant-ling", "Ring-2.6-1T"),
-        ("anthropic", "claude-opus-5-5"),
-        ("openai", "gpt-6.2-sol"),
-        ("azure", "gpt-6.2-sol"),
-        ("openai-codex", "gpt-6.2-sol"),
-        ("radius", "balanced"),
-        ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-        ("deepseek", "deepseek-v4-pro"),
-        ("google", "gemini-4-argon"),
-        ("google-vertex", "gemini-4-argon"),
-        ("github-copilot", "gpt-6.1-sol"),
-        ("openrouter", "moonshotai/kimi-k2.7-code"),
-        ("vercel-ai-gateway", "zai/glm-5.3"),
-        ("xai", "grok-4.7"),
-        ("groq", "openai/gpt-oss-120b"),
-        ("cerebras", "gpt-oss-120b"),
-        ("zai", "glm-5.3"),
-        ("zai-coding-cn", "glm-5.3"),
-        ("mistral", "devstral-medium-latest"),
-        ("minimax", "MiniMax-M3"),
-        ("minimax-cn", "MiniMax-M3"),
-        ("moonshotai", "kimi-k2.7-code"),
-        ("moonshotai-cn", "kimi-k2.7-code"),
-        ("huggingface", "moonshotai/Kimi-K2.7-Code"),
-        ("fireworks", "accounts/fireworks/models/kimi-k3"),
-        ("together", "moonshotai/Kimi-K3"),
-        ("baseten", "zai-org/GLM-5.3"),
-        ("opencode", "kimi-k2.7-code"),
-        ("opencode-go", "kimi-k3.1-pro"),
-        ("kimi-coding", "kimi-for-coding"),
-        ("meta", "muse-spark-1.3"),
-        ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
-        (
-            "cloudflare-ai-gateway",
-            "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-        ),
-        ("qwen-token-plan", "qwen3.8-max"),
-        ("qwen-token-plan-cn", "qwen3.8-max"),
-        ("qwen-token-plan-individual", "qwen3.8-max"),
-        ("qwen-token-plan-individual-cn", "qwen3.8-max"),
-        ("xiaomi", "mimo-v2.6-pro"),
-        ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
-        ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
-        ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
-    ])
+    DEFAULT_MODEL_PER_PROVIDER_ORDER.iter().copied().collect()
 }
 
 /// Whether a string is a valid thinking level (upstream
@@ -1151,11 +1162,10 @@ pub fn find_initial_model(options: InitialModelOptions<'_>) -> Result<InitialMod
         .filter(|model| has_auth(&model.provider))
         .cloned()
         .collect();
-    let defaults = default_model_per_provider();
-    for (provider, default_id) in &defaults {
+    for (provider, default_id) in DEFAULT_MODEL_PER_PROVIDER_ORDER {
         if let Some(matched) = available
             .iter()
-            .find(|model| &model.provider == provider && &model.id == default_id)
+            .find(|model| model.provider == *provider && model.id == *default_id)
         {
             return Ok(InitialModelResult {
                 model: Some(matched.clone()),

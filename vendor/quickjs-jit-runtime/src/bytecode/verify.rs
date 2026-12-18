@@ -457,7 +457,19 @@ pub(crate) fn verify(
             VerifyErrorKind::UnreachableInstruction,
         ));
     }
-    let tail = instructions.last().expect("CFG rejected empty bytecode");
+    // L60: the terminator belongs to the reachable program. QuickJS emits the
+    // enclosing loop's continuation after a finally block's `ret` even when
+    // every path leaves through the return points; that dead tail is legal
+    // only with subroutines present (checked above). Requiring the literal
+    // last instruction to be a terminator then rejected such functions even
+    // though the last REACHABLE instruction was `ret`. Verify the last
+    // reachable instruction instead; without subroutines every instruction is
+    // reachable, so both forms agree.
+    let tail = instructions
+        .iter()
+        .rev()
+        .find(|instruction| !unreachable.contains(&instruction.pc()))
+        .expect("CFG rejected empty bytecode");
     if !cfg::has_valid_exit(tail) {
         return Err(VerifyError::new(
             tail.pc(),
@@ -501,4 +513,73 @@ pub(crate) fn verify(
         unreachable,
         exception_regions,
     })
+}
+
+#[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
+mod tail_terminator_tests {
+    use super::{CompileSnapshot, VerifyErrorKind, VerifyLimits};
+    use crate::bytecode::linked_opcode_table;
+
+    /// L60: QuickJS leaves dead code after a finally block's `ret` when the
+    /// enclosing loop cannot fall through. The literal last instruction is
+    /// then not a terminator, but the last REACHABLE instruction still is.
+    /// The verifier must inspect the reachable tail, otherwise such a
+    /// function is rejected with `MissingTerminator` even though every
+    /// reachable path ends in `ret`.
+    #[test]
+    fn a_dead_instruction_after_a_finally_tail_does_not_hide_the_reachable_terminator() {
+        let fixture = crate::test_support::SnapshotFixture::compile(
+            "(function(){ for(let i=0;i<3;i++){ try { if(i) return i } finally { i|0 } } return 9 })",
+        );
+        let snapshot = fixture.snapshot();
+        let mut bytecode = snapshot.bytecode().to_vec();
+        // `drop` is a one-byte instruction. Appending it after the loop's
+        // continuation leaves an instruction with no predecessor: QuickJS
+        // emits exactly this shape for the dead tail of a finally in an
+        // infinite / never-falling-through loop.
+        let drop = linked_opcode_table()
+            .find(|opcode| opcode.name() == "drop")
+            .expect("drop opcode")
+            .id();
+        bytecode.push(drop);
+        let patched = CompileSnapshot::from_untrusted_bytecode(
+            bytecode,
+            snapshot.arg_count(),
+            snapshot.local_count(),
+            snapshot.closure_count(),
+            snapshot.constant_count(),
+        );
+        let verified = patched
+            .verify(VerifyLimits::default())
+            .expect("a dead tail must not hide the reachable terminator");
+        let last = verified
+            .instructions()
+            .last()
+            .expect("patched bytecode has instructions");
+        assert_eq!(last.opcode().id(), drop);
+        assert!(
+            !verified.is_reachable(last.pc()),
+            "the appended instruction must be unreachable"
+        );
+    }
+
+    /// The check still rejects a genuinely unterminated function: when the
+    /// last reachable instruction is not a terminator the verifier must
+    /// report `MissingTerminator` at that instruction.
+    #[test]
+    fn a_reachable_tail_without_a_terminator_is_still_rejected() {
+        let nop = linked_opcode_table()
+            .find(|opcode| opcode.name() == "nop")
+            .expect("nop opcode")
+            .id();
+        let patched = CompileSnapshot::from_untrusted_bytecode(vec![nop], 0, 0, 0, 0);
+        let error = patched
+            .verify(VerifyLimits::default())
+            .expect_err("a fall-through tail is not a valid exit");
+        assert!(
+            matches!(error.kind(), VerifyErrorKind::MissingTerminator),
+            "unexpected error: {:?}",
+            error.kind()
+        );
+    }
 }

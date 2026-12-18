@@ -44,9 +44,12 @@ impl Loader for ModuleLoader {
         path: &str,
         _attributes: Option<crate::loader::ImportAttributes<'js>>,
     ) -> Result<Module<'js>> {
-        let load = self
+        // L65: `LoadFn` is a plain function pointer (Copy), so hand out a copy
+        // instead of removing the registration. Repeated loads of the same
+        // native module must keep succeeding.
+        let load = *self
             .modules
-            .remove(path)
+            .get(path)
             .ok_or_else(|| Error::new_loading(path))?;
 
         (load)(ctx.clone(), Vec::from(path))

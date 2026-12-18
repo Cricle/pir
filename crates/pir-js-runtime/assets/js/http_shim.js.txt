@@ -1328,7 +1328,11 @@ class ServerResponse extends OutgoingMessage {
     try {
       pirHostCall("serverRespond", payload);
     } catch (error) {
+      // L33: the response never reached the wire. Report the failure and
+      // stop: emitting `finish` here claimed a successful completion that
+      // the client never saw (Node's `finish` means bytes were handed off).
       this.emit("error", error);
+      return;
     }
     this.emit("finish");
   }
@@ -1489,7 +1493,18 @@ class Server extends EventEmitter {
         } catch (error) {
           active = 0; // ESRCH: the host already released the entry
         }
-        if (active === 0 || Date.now() > deadline) {
+        if (active === 0) {
+          finish();
+          return;
+        }
+        if (Date.now() > deadline) {
+          // L34: the drain budget expired with handlers still running. The
+          // host listener entry must be released explicitly; `finish` only
+          // forgets the id, leaving the host entry (and its bound port)
+          // behind after `close()` resolved.
+          try {
+            pirHostCall("serverClose", { id: self._pirServerId });
+          } catch (error) {}
           finish();
           return;
         }

@@ -40,25 +40,60 @@ surface of its own instead of three abbreviations on the shared status line:
   is just the mode, its activity and the key. It is built in priority order, so
   a narrow terminal drops the details before the mode and the key. A normal session grows no
   row.
-- **The panel.** `ctrl+shift+m` (or `/foreman panel`) opens the full-screen
-  view, ordered by what a user opens it for: a `Now:` sentence with the lane,
-  worker round and checks; then the plan when the mode keeps one; then the
-  approval queue with each pending id and summary; and `Settings` last, because
-  configuration is reference rather than activity. `Esc` closes it. A host
-  without a UI is pointed at `/foreman status`, which prints the same state as
-  text.
+- **The panel.** `ctrl+shift+m`, `/foreman panel`, or a bare `/foreman` in an
+  interactive session opens the full-screen view, ordered by what a user opens
+  it for: an `Action needed:` / `No action needed` banner; a `Now:` sentence
+  with the lane, worker round and checks; a `Workers:` section with one row per
+  live worker (`◐ worker · task · running · 12.3s · 3 turns · 4.2k tok ·
+  last line`, failures showing `error: …`); a `Usage:` line splitting main and
+  worker tokens, cache hit, turns, cost and context percentage; a `Last
+  delivery:` line pointing at `/foreman report`; then the plan when the mode
+  keeps one; then the approval queue with each pending id and summary; and
+  `Settings` last, because configuration is reference rather than activity.
+  `Esc` closes it. A host without a UI is pointed at `/foreman status`, which
+  prints the same state as text.
+- **Live workers and usage.** The subagent activity board publishes its runs
+  on the `subagents_progress` bus channel; the mode host turns those rows into
+  the band's `workers 1 running · 1 done` and `84k tok` segments and the
+  panel's `Workers:`/`Usage:` rows. The main agent's own spend is booked from
+  each assistant `message_end` only while a mode (or an approved-plan contract)
+  governs the session, so an ordinary normal session pays nothing for it.
+- **Deciding from the panel.** The panel is interactive when a UI opens it:
+  `j`/`k` or `↑`/`↓` moves the marker, `a` approves, `d` denies, and `r` denies
+  with feedback. `r` applies to worker delegations as well as plans: the editor
+  title names the kind (`Deny worker <id> with feedback`), and the foreman
+  receives the same `FOREMAN APPROVAL DENIED` follow-up with a `User feedback:`
+  block so it picks a different approach instead of retrying. `/approvals`
+  offers the same `Deny worker #<id> with feedback…` row.
+- **The delivery report.** When a foreman run settles `Verified` or
+  `Unverified`, the mode emits one report per (worker generation, verdict) and
+  keeps it for `/foreman report` (also journaled, so it survives a resume
+  without re-emitting the same generation's report). It lists the
+  changed files the workers wrote/edited (from `write`/`edit`/`apply_patch`
+  tool calls), the reviewer verdict and evidence (`Verification: reviewer PASS
+  — "…" (visual: …)`), declared check results, worktree branch outcomes
+  (`merged, worktree cleaned` / `kept at …` / `merge failed: …`), delegated
+  (worker + reviewer) and main usage breakdowns, the total with cache-hit
+  percentage and cost, and a `Next:` step. An `UNVERIFIED` report replaces the headline with `Reason:`
+  (failed worker, reviewer FAIL evidence, or gate exhaustion) and
+  `Verification: not verified`. The gate messages themselves (`foreman_gate`,
+  `verification_gate`, `foreman_report`) have native message renderers, so any
+  host that surfaces them as custom messages shows a titled card with wrapped
+  text instead of a `[customType]` JSON dump. In the live TUI the first
+  reviewer-gate nudge is printed as a wrapped warning notice
+  (`FOREMAN GATE: …`), which is what puts the requirement in the transcript;
+  later nudges and the boundary drafts stay in the session file.
 
-Both read live state on every repaint, so a phase change or a newly queued
-worker approval appears without reopening anything. The panel is read-only:
-decisions still go through `/approvals`, which owns the approval dialog. The
-pending count has exactly one home — the footer's `APPROVALS:` cell — so there
-is no second badge row above the editor.
+Both surfaces read live state on every repaint, so a phase change, a new worker
+row or a newly queued approval appears without reopening anything. The pending
+count has exactly one home — the footer's `APPROVALS:` cell — so there is no
+second badge row above the editor.
 
 ## Commands
 
 ```text
 /mode foreman | normal | plan | auto
-/foreman [panel|status|clean]
+/foreman [panel|status|report|clean]
 /foreman [worktree on|off] [router inline|process] [approvals auto|manual]
 /approvals
 
@@ -286,6 +321,15 @@ first); a decided one lives on in its execution contract.
 
 The surface:
 
+- **Immediate approval.** A new plan submission (the first time that approval
+  id is created) emits `plan_panel_open` on the plugin bus, and `builtin:plan`
+  opens the pending plan panel itself — no chord, no command. The open is
+  skipped when the host has no UI or no transcript, and the same approval id
+  never opens twice while its panel is showing. The submit gate's block reason
+  is a short "Plan approval pending (<id>); decide it in the plan panel or
+  with /approvals" with the same stop-and-wait instruction, and the transcript
+  renders that blocked call as an amber `· blocked` awaiting-approval card
+  rather than a red failure.
 - **The band** adds `3/7 steps` while plan mode is active, and `awaiting
   approval` only while a decision is actually queued: the sidecar's `approval`
   id is written at submission, so the band and the panel both read "still

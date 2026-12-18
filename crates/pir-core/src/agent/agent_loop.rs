@@ -889,7 +889,9 @@ pub enum AgentEvent {
         message: Arc<AssistantMessage>,
         /// This turn's tool-result messages in assistant source order
         /// (upstream `turn_end.toolResults`); empty for a turn that issued no
-        /// tool calls and for synthetic terminal turns.
+        /// tool calls. A synthetic terminal turn carries the results of the
+        /// calls that ENDED the run (the degenerate-loop stop), not an empty
+        /// slice — `finish_turn` observes the same set.
         tool_results: Arc<[ToolResultMessage]>,
     },
     /// A NON-assistant message entered the transcript (upstream
@@ -3016,7 +3018,6 @@ async fn run_with_options_in_span_inner(
             // message's own call payload (upstream's start frame carries the
             // model's arguments; a `tool_call` handler rewrite happens later,
             // inside the scheduler's preflight).
-            let inputs = std::collections::HashMap::new();
             let outcome: ToolBatchOutcome = loop {
                 tokio::select! {
                     // Progress first: the scheduler yields after preflight, so
@@ -3027,15 +3028,8 @@ async fn run_with_options_in_span_inner(
                     item = progress_rx.recv() => {
                         match item {
                             Some(item) => {
-                                emit_tool_progress(
-                                    &options.events,
-                                    &deps,
-                                    turns,
-                                    &inputs,
-                                    &message,
-                                    item,
-                                )
-                                .await;
+                                emit_tool_progress(&options.events, &deps, turns, &message, item)
+                                    .await;
                             }
                             None => {
                                 // The batch future owns the only sender, so a
@@ -3058,7 +3052,7 @@ async fn run_with_options_in_span_inner(
             // event (and no end) is lost before the batch result is used.
             progress_rx.close();
             while let Some(item) = progress_rx.recv().await {
-                emit_tool_progress(&options.events, &deps, turns, &inputs, &message, item).await;
+                emit_tool_progress(&options.events, &deps, turns, &message, item).await;
             }
             // Per-call `tool_result` dispatch already happened inside the
             // scheduler (after each tool and its `after` hook, before that
@@ -3300,10 +3294,42 @@ async fn run_with_options_in_span_inner(
                         .push(Message::Assistant(stop.clone()));
                     Arc::make_mut(&mut new_messages).push(Message::Assistant(stop.clone()));
                     persist_message(&options, || Message::Assistant(stop.clone())).await;
+                    // M23: the synthetic terminal turn is still a completed
+                    // turn, so it runs the SAME `finish_turn` -> `turn_end`
+                    // sequence as every other one (upstream `finishTurn`
+                    // precedes the turn's `TurnEnd`). The pre-fix branch
+                    // emitted `turn_end` alone, so a host/plugin observing
+                    // `finish_turn` (session boundary drafts, completion
+                    // records, prompt-loop budget checks) never saw the turn
+                    // that actually ENDED the run. The tool results are this
+                    // turn's real ones, not an empty slice.
+                    let turn_message = Arc::new(stop.clone());
+                    let turn_results: Arc<[ToolResultMessage]> =
+                        Arc::from(&tool_results[turn_results_start..]);
+                    let _ = call_finish_turn(
+                        deps.finish_turn.as_ref(),
+                        turn_index,
+                        &turn_message,
+                        &turn_results,
+                        &context,
+                        &new_messages,
+                    )
+                    .await;
+                    record_completed_turn(
+                        options.prepare_next_turn.as_ref(),
+                        options.prepare_next_turn_needs_completed,
+                        &mut last_completed_turn,
+                        turn_index,
+                        &turn_message,
+                        &turn_results,
+                    );
                     emit_lazy(&options.events, || AgentEvent::TurnEnd {
                         turn: turns,
-                        message: Arc::new(stop.clone()),
-                        tool_results: Arc::from([]),
+                        message: Arc::clone(&turn_message),
+                        tool_results: turn_tool_results_event_shared(
+                            options.event_interest,
+                            &turn_results,
+                        ),
                     });
                     terminal = stop;
                     break;
@@ -3739,29 +3765,25 @@ struct ToolProgressItem {
 /// this ONLY when at least one observer exists: the whole point of
 /// [`emit_tool_progress`]'s subscriber check is that an observer-free run never
 /// pays for this clone.
-fn resolve_tool_start_args(
-    inputs: &std::collections::HashMap<String, JsonValue>,
-    message: &AssistantMessage,
-    call_id: &str,
-) -> JsonValue {
-    inputs.get(call_id).cloned().unwrap_or_else(|| {
-        // Without an extension gate (the common no-extension run) fall back to
-        // the assistant message's tool call, so the start frame still carries
-        // upstream's `args`.
-        message
-            .content
-            .iter()
-            .find_map(|block| match block {
-                ContentBlock::ToolCall(call) if call.id == call_id => Some(JsonValue::Object(
-                    call.arguments
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                )),
-                _ => None,
-            })
-            .unwrap_or(JsonValue::Null)
-    })
+fn resolve_tool_start_args(message: &AssistantMessage, call_id: &str) -> JsonValue {
+    // The assistant message's tool call is the single source of the start
+    // frame's `args` (upstream's start frame carries the model's arguments; a
+    // `tool_call` handler rewrite happens later, inside the scheduler's
+    // preflight). The former `inputs` map was never populated by any path, so
+    // it only added an empty lookup per start frame.
+    message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolCall(call) if call.id == call_id => Some(JsonValue::Object(
+                call.arguments
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .unwrap_or(JsonValue::Null)
 }
 
 /// Emit one streamed tool lifecycle event: the host `AgentEvent` first, then
@@ -3777,7 +3799,6 @@ async fn emit_tool_progress(
     events: &Option<EventHandler>,
     deps: &LoopDeps,
     turn: usize,
-    inputs: &std::collections::HashMap<String, JsonValue>,
     message: &AssistantMessage,
     item: ToolProgressItem,
 ) -> bool {
@@ -3798,7 +3819,7 @@ async fn emit_tool_progress(
             if !wants_host && !wants_extension {
                 return false;
             }
-            let mut args = resolve_tool_start_args(inputs, message, call_id);
+            let mut args = resolve_tool_start_args(message, call_id);
             if wants_host {
                 // A8: the `tool_execution_start` event payload must carry the
                 // SAME args the host event carries. Re-reading `inputs` here
@@ -3922,7 +3943,6 @@ pub async fn emit_tool_progress_for_test(
     events: &Option<EventHandler>,
     deps: &LoopDeps,
     turn: usize,
-    inputs: &std::collections::HashMap<String, JsonValue>,
     message: &AssistantMessage,
     event: crate::agent::tool_batch::ToolExecutionEvent,
     result: Option<JsonValue>,
@@ -3931,7 +3951,6 @@ pub async fn emit_tool_progress_for_test(
         events,
         deps,
         turn,
-        inputs,
         message,
         ToolProgressItem { event, result },
     )
@@ -4339,9 +4358,11 @@ async fn apply_preamble_message(
         }
     } else if finalized != original {
         // The host already appended/persisted this message: rewrite the
-        // transcript entry so later requests observe the replacement. The
-        // host's storage stays its own concern (print persists before the
-        // run).
+        // transcript entry so later requests observe the replacement. L3: the
+        // durable copy must follow too — otherwise a resumed session replays
+        // the pre-replacement text against the model. `persist` is the host's
+        // replacement sink (print passes one bound to the entry it wrote); a
+        // host without one keeps its historical storage responsibility.
         let Some(index) = context
             .messages
             .iter()
@@ -4353,6 +4374,9 @@ async fn apply_preamble_message(
             return Ok(finalized);
         };
         Arc::make_mut(context).messages[index] = finalized.clone();
+        if let Some(sink) = persist {
+            sink(finalized.clone()).await?;
+        }
     }
     Ok(finalized)
 }
@@ -5031,6 +5055,32 @@ async fn consume_stream(
         | AssistantMessageEvent::Error { error: message, .. } = &event
         {
             final_message = message.clone();
+            // L4: the fallback `message_start` (a stream that never emitted a
+            // start event) belongs BEFORE the terminal `message_update`, the
+            // same order a normal stream has. Emitting it after the loop put
+            // `message_update(Done)` ahead of `message_start` for providers
+            // whose first event is terminal.
+            if !message_start_emitted {
+                message_start_emitted = true;
+                let mut started = final_message.clone();
+                let _ = pir_ai_types::error::take_turn_retry_class(&mut started);
+                if event_interest.message_lifecycle {
+                    emit(
+                        handler,
+                        AgentEvent::StreamStart {
+                            turn,
+                            message: started.clone(),
+                        },
+                    );
+                }
+                emit_extension_lazy(deps, "message_start", || {
+                    serde_json::json!({
+                        "type": "message_start",
+                        "message": value_payload(&started),
+                    })
+                })
+                .await;
+            }
         }
         // The terminal event is ABOUT to be dispatched to every `message_update`
         // consumer: `--mode json`/RPC stdout, the session-event wire, and the
@@ -5360,6 +5410,7 @@ fn to_tool_result_message(
         details,
         structured_content,
         is_error,
+        blocked: _,
         terminate: _,
     } = result;
     let mut content_blocks = vec![ContentBlock::Text(TextContent {

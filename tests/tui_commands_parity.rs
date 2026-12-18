@@ -22,7 +22,7 @@ use pir::config::trust::{
 };
 use pir::tui::command_dialogs::{
     AuthKey, AuthMode, AuthOutcome, AuthProviderKind, AuthProviderOption, AuthSelector,
-    ConfirmDialog, ConfirmKey, ConfirmOutcome,
+    AuthTypeSelector, ConfirmDialog, ConfirmKey, ConfirmOutcome,
 };
 use pir::tui::selector::{
     tree_filter_mode_from_value, ForkSelector, TreeEntry, TreeEntryKind, TreeFilterMode,
@@ -692,6 +692,35 @@ fn auth_selector_device_code_confirm_is_one_shot_and_optional() {
     assert_eq!(selector.pending_device_code_hint(), None);
     // A repeated Enter is a normal provider selection again.
     assert_eq!(selector.handle_key(AuthKey::Enter), AuthOutcome::Select(0));
+}
+
+/// L12: an empty selector cancels on Enter instead of handing the caller an
+/// index into an empty list.
+#[test]
+fn empty_auth_selectors_cancel_on_enter() {
+    let logout = AuthSelector::logout(Vec::new());
+    assert!(
+        logout.providers().is_empty(),
+        "precondition: no stored credentials"
+    );
+    assert_eq!(
+        logout.handle_key(AuthKey::Enter),
+        AuthOutcome::Cancel,
+        "Enter on an empty provider list must cancel"
+    );
+    assert_eq!(
+        logout.handle_key(AuthKey::Esc),
+        AuthOutcome::Cancel,
+        "Esc stays cancel"
+    );
+
+    let no_types = AuthTypeSelector::for_provider("x", false, false, None);
+    assert!(no_types.labels().is_empty(), "precondition: no auth types");
+    assert_eq!(
+        no_types.handle_key(AuthKey::Enter),
+        AuthOutcome::Cancel,
+        "Enter on an empty auth-type list must cancel"
+    );
 }
 
 #[test]

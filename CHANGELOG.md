@@ -2,6 +2,81 @@
 
 ## Unreleased
 
+- **Plan mode submits a decision-ready panel and a blocked, not-failed, tool
+  call.** A new plan submission now opens the plan approval panel
+  immediately (`plan_panel_open` bus channel → `builtin:plan`, skipped without
+  a UI, once per approval id) instead of only posting a warning; the panel's
+  `a`/`d`/`r` keys decide it in place. Gate-blocked calls (pending
+  `submit_plan`, a direct mutation in plan/foreman mode, a pending worker
+  delegation) carry `blocked` through `ToolResult`, the event JSON,
+  `WorkerEvent` and the transcript, and render on a new amber `toolBlockedBg`
+  theme token with a `· blocked` call suffix and a collapsed one-line summary
+  (`ToolPhase::Blocked`) rather than the red error box; the system theme
+  family maps `toolBlockedBg` to yellow and the token is optional for custom
+  themes. The submit block reason was shortened to point at the plan panel
+  while keeping the stop-and-wait instruction.
+- **Foreman mode is visible and self-explaining in the TUI.** `/mode foreman`
+  now shows what each worker is doing and what the run cost, makes the
+  approval/verification path actionable from one place, and ends with a
+  delivery report. The subagent activity board publishes its runs on a
+  `subagents_progress` bus channel (with per-run input/output/cache tokens and
+  cost); the foreman band adds `workers 1 running · 2 done` and `84k tok`
+  segments and the `ctrl+shift+m` panel gains an `Action needed:` /
+  `No action needed` banner, a `Workers:` section (one row per worker with
+  state, elapsed, turns, tokens and latest line), a `Usage:` line splitting
+  main vs worker tokens with cache hit, turns, cost and context percentage,
+  and a `Last delivery:` pointer. `r` in the panel now denies with feedback for
+  worker delegations as well as plans (same `Deny … with feedback…` row in
+  `/approvals`), and the denial follow-up carries a `User feedback:` block. A
+  foreman run that settles Verified or Unverified emits one delivery report per
+  (worker generation, verdict) (`FOREMAN REPORT · VERIFIED|UNVERIFIED`, changed files,
+  reviewer verdict/evidence, checks, worktree outcomes, worker/main/total
+  usage, reason and next step), kept for `/foreman report` and journaled; the
+  main agent's own usage is booked from `message_end` only while a mode or
+  contract governs the session. Gate notices (`foreman_gate`,
+  `verification_gate`, `foreman_report`) render through native message
+  renderers as titled wrapped cards instead of `[customType]` JSON dumps. A
+  bare `/foreman` opens the panel when a UI is attached, and `/mode foreman`
+  points at `ctrl+shift+m`.
+- **Hardening pass across the audit: lifecycle, compaction, JS shims and the
+  vendored JIT.** A full pass over the issue list fixed the remaining
+  correctness and robustness findings. Session-level fixes: `RpcClient::close`
+  now closes its event receiver; paged compaction keeps evidence blocks across
+  rounds; `set_session_file` drops the paged state; startup state appends are
+  atomic and roll back on failure; overflow recovery persists its omission on
+  every exit path. Agent fixes: scheduler failures keep the original
+  arguments; degenerate turn endings run the normal finish path; nested tool
+  calls book per-call usage; the subagent budget no longer double-counts.
+  Extension/JS fixes: chord `prepareAll` runs under a deadline; stream
+  predicates give `every` its own falsy flag; `pipeThrough` settles on an
+  upstream rejection; durable `runCommand` settles after a timeout kill;
+  `write` rejections surface from `readline`; `url` form encoding leaves `*`
+  alone; abort listeners are removed on every settled path; the CodeMode shim
+  detaches its run on failure; and `__pir_host.getExecutablePath` is
+  registered. Vendored JIT (`quickjs-jit-core`): strings/atoms decode
+  WTF-8/CESU-8 at the boundary instead of assuming UTF-8; `ALL_PREDEFS`
+  covers every predefined atom; context owners release atomically under
+  `parallel`; class finalizer/trace callbacks cannot unwind into QuickJS;
+  failed C-string conversions drain their pending exception; `WithFuture`
+  drains parked contexts before `Pending`; a rejected JIT detach still drops
+  the backend; and builtin/native loaders allow repeated loads. Vendored JIT
+  (`quickjs-jit-runtime`): guarded property lowering validates own-data
+  observations; the generic CALL bridge clears the result output slot before
+  operand cleanup can throw; direct scalar calls reject branching bodies;
+  Tier-2 diagnostics are scoped per runtime; `element_layout` validates field
+  bounds and class ids; the baseline duplicate release honors stress GC; and
+  the verifier checks the last reachable instruction for the tail terminator.
+- **`PIR_EXT_SHIM_SRC` works again (and now covers the prelude).** The
+  development switch resolved shims from `crates/pir-core/src/extensions/api/js/`,
+  the pre-split location; after the runtime moved to `pir-js-runtime` the path
+  no longer existed, so every lookup silently fell back to the embedded blob.
+  `tools/node-suite` runs with the switch on by default, which meant its
+  "source-shim" runs were really embedded runs. The override now reads
+  `crates/pir-js-runtime/assets/js/`, and the prelude plus the assembled
+  globals bundle (`abort_global`, `fetch_global`, …) read through it too —
+  they used `Shim::source()` directly, so editing those files never affected a
+  running binary even before the move. `dev_shim_source_override_resolves_every_shim_on_disk`
+  pins every shim's on-disk path and the unset-variable byte identity.
 - **CI: the dhat heap-profiling tests no longer share `zz_merged_8`.** The
   merged harness 8 installed a `dhat::Alloc` global allocator at its crate
   root, so every ordinary test in that binary allocated through dhat's

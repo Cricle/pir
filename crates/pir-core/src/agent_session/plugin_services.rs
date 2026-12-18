@@ -1857,7 +1857,10 @@ impl NativeUiPrompt {
             self.host.emit_native("ui_prompt_start", &mut payload).await;
             // Only now is there a start for an end to balance. A drop while
             // the start emit was in flight balances the depth without
-            // fabricating an end.
+            // fabricating an end. M27: the fact is recorded on the SCOPE (not
+            // only on this handle): the dialog that closes the outermost
+            // depth may be a different, nested one.
+            self.host.note_ui_prompt_start_emitted();
             self.start_emitted = true;
         }
     }
@@ -1873,11 +1876,12 @@ impl NativeUiPrompt {
         if !self.depth_registered {
             return;
         }
+        // M27: `end_ui_prompt` returns the active identity ONLY when the
+        // scope's start was emitted, so no per-dialog gating here — the
+        // dialog closing the outermost depth can be a nested one.
         if let Some((kind, title)) = self.host.end_ui_prompt() {
-            if self.start_emitted {
-                let mut payload = ui_prompt_payload("ui_prompt_end", &kind, &title);
-                self.host.emit_native("ui_prompt_end", &mut payload).await;
-            }
+            let mut payload = ui_prompt_payload("ui_prompt_end", &kind, &title);
+            self.host.emit_native("ui_prompt_end", &mut payload).await;
         }
     }
 }
@@ -1895,9 +1899,11 @@ impl Drop for NativeUiPrompt {
         // no executor to deliver it (the dialog itself could not have run
         // either), so the drop is logged rather than fabricated.
         let host = Arc::clone(&self.host);
+        // M27: the shared scope decides whether a start exists to balance;
+        // this handle may be the outer one being cancelled (its drop runs
+        // FIRST) while a nested dialog still owns the depth.
         let end_payload = host
             .end_ui_prompt()
-            .filter(|_| self.start_emitted)
             .map(|(kind, title)| ui_prompt_payload("ui_prompt_end", &kind, &title));
         match (end_payload, tokio::runtime::Handle::try_current()) {
             (Some(mut payload), Ok(handle)) => {

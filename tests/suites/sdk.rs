@@ -2677,3 +2677,104 @@ async fn session_switches_are_rejected_while_a_manual_compaction_is_in_flight() 
     // The guard is not permanent: the switch works once the compaction ends.
     agent.new_session().await.expect("switch after compaction");
 }
+
+/// M13: `wait_for_idle` must also wait out a MANUAL compaction.
+///
+/// Upstream `isIdle` is `!isAgentRunActive && !isCompacting`, and
+/// `waitForIdle` awaits it. pir's wait loop checked only `is_streaming()`,
+/// which a manual compaction never sets — so an embedder that called
+/// `wait_for_idle` before reading usage/switching sessions could observe the
+/// compaction still appending.
+#[tokio::test(flavor = "current_thread")]
+async fn wait_for_idle_waits_for_a_manual_compaction() {
+    let dir = TempDir::new("compact-wait-idle");
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(AtomicUsize::new(0));
+
+    let mut storage =
+        SessionManager::create(&dir.0.display().to_string(), &dir.0).expect("create session");
+    for index in 0..2u64 {
+        storage
+            .append_message(Message::User(UserMessage {
+                role: UserRole::User,
+                content: vec![text(&format!("seed-{index}-{}", "x".repeat(400)))],
+                tools_added: None,
+                tools_removed: None,
+                timestamp: index + 1,
+                sections: None,
+            }))
+            .expect("seed user message");
+        storage
+            .append_message(Message::Assistant(assistant(
+                vec![text(&format!("reply-{index}-{}", "y".repeat(400)))],
+                StopReason::Stop,
+            )))
+            .expect("seed assistant message");
+    }
+    let path = storage.path().to_path_buf();
+    drop(storage);
+
+    let registry = fake_registry(Arc::new(|_index, context| {
+        if context.system_prompt.as_deref()
+            == Some(pir::compaction::prompts::SUMMARIZATION_SYSTEM_PROMPT)
+        {
+            return assistant(vec![text("COMPACT SUMMARY")], StopReason::Stop);
+        }
+        assistant(vec![text("unexpected")], StopReason::Stop)
+    }));
+    let agent = Arc::new(
+        AgentBuilder::new()
+            .with_registry(registry, fake_model())
+            .session(SessionMode::Existing(path))
+            .compaction(pir::compaction::CompactionConfig {
+                enabled: true,
+                reserve_tokens: 1,
+                keep_recent_tokens: 8,
+            })
+            .cwd(dir.0.clone())
+            .thinking_level(ThinkingLevel::Off)
+            .with_plugin(Arc::new(CompactGatePlugin {
+                info: pir::plugins::PluginInfo::inline("compact-gate"),
+                gate: gate_rx,
+                entered: Arc::clone(&entered),
+            }))
+            .build()
+            .await
+            .expect("build agent"),
+    );
+
+    let compact = tokio::spawn({
+        let agent = Arc::clone(&agent);
+        async move { agent.compact().await }
+    });
+    for _ in 0..2000 {
+        if entered.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(entered.load(Ordering::SeqCst) > 0, "compaction started");
+
+    let waiter = tokio::spawn({
+        let agent = Arc::clone(&agent);
+        async move { agent.wait_for_idle().await }
+    });
+    // The wait must NOT resolve while the compaction is still gated.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), waiter)
+            .await
+            .is_err(),
+        "wait_for_idle resolved while a manual compaction was in flight"
+    );
+    assert!(!agent.is_idle());
+
+    // Release the compaction; the (still pending) waiter resolves right after.
+    let _ = gate_tx.send(true);
+    compact.await.expect("compact join").expect("compaction");
+    // Give the wait loop its next poll, then confirm an immediate idle wait.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(agent.is_idle());
+    tokio::time::timeout(std::time::Duration::from_secs(2), agent.wait_for_idle())
+        .await
+        .expect("wait_for_idle resolves once idle");
+}

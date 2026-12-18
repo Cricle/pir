@@ -320,6 +320,23 @@ export default (pi: any) => {
     src.abort("via-any");
     out.any = combined.aborted && combined.reason === "via-any";
 
+    // M38: settling the combined signal removes every listener it installed
+    // on the source signals (the closure must not leak on a long-lived
+    // source). The fake source counts add/remove calls.
+    let sourceAdded = 0;
+    let sourceRemoved = 0;
+    const fakeSource: any = {
+      aborted: false,
+      reason: undefined,
+      addEventListener() { sourceAdded += 1; },
+      removeEventListener() { sourceRemoved += 1; },
+    };
+    const other = new AbortController();
+    const settleByOther = AbortSignal.any([fakeSource, other.signal]);
+    other.abort("settled-by-other");
+    out.anyCleansUp =
+      settleByOther.aborted && sourceAdded === 1 && sourceRemoved === 1;
+
     globalThis.__abortOut = out;
   });
 };
@@ -349,6 +366,10 @@ async fn event_target_and_abort_controller() {
     assert_eq!(v["staticAbort"], true, "AbortSignal.abort(): {v}");
     assert_eq!(v["timeout"], true, "AbortSignal.timeout: {v}");
     assert_eq!(v["any"], true, "AbortSignal.any: {v}");
+    assert_eq!(
+        v["anyCleansUp"], true,
+        "AbortSignal.any must remove its source listeners on settle: {v}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +422,19 @@ export default (pi: any) => {
     await cancellable.cancel("bye");
     out.cancel = cancelReason === "bye";
 
+    // M39: cancel resolves a parked read as done. WHATWG closes the stream;
+    // the old pad rejected it with "Reader was cancelled".
+    const parked = new ReadableStream({
+      cancel() {},
+    });
+    const parkedReader = parked.getReader();
+    const parkedRead = parkedReader.read().then(
+      (r: any) => r.done === true && r.value === undefined,
+      () => false,
+    );
+    await parked.cancel("stop");
+    out.cancelResolvesDone = await parkedRead;
+
     // TransformStream pipes writable -> readable.
     const transform = new TransformStream({
       transform(chunk: any, controller: any) {
@@ -440,6 +474,10 @@ async fn web_streams_minimal_surface() {
     assert_eq!(v["chunks"], "c1|c2|c3", "pull-driven chunk sequence: {v}");
     assert_eq!(v["queued"], "2:1:true", "queued chunks then done: {v}");
     assert_eq!(v["cancel"], true, "cancel reaches source.cancel: {v}");
+    assert_eq!(
+        v["cancelResolvesDone"], true,
+        "cancel resolves a parked read as {{done:true}}: {v}"
+    );
     assert_eq!(v["transformed"], "ABC", "TransformStream passthrough: {v}");
     assert_eq!(
         v["errorRejects"], true,
