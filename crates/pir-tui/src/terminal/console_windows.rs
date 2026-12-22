@@ -143,7 +143,7 @@ where
 /// both platforms); an idle wait keeps its single long `event::poll`, so idle
 /// wakeups are unchanged.
 #[cfg(not(windows))]
-fn wait_for_unix_input(
+pub(crate) fn wait_for_unix_input(
     timeout: Duration,
     wake: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<UnixWaitWake> {

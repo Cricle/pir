@@ -466,6 +466,11 @@ fn lock_sessions() -> std::sync::MutexGuard<'static, std::collections::HashMap<u
 }
 
 /// Release every session opened by a torn-down runtime generation.
+///
+/// Called through `release_host_generation`, which is only compiled with the
+/// extension runtime; the `allow` keeps a build without it from reading this as
+/// dead code.
+#[allow(dead_code)]
 pub fn release_generation(generation: u64) {
     if let Ok(mut table) = sessions().lock() {
         table.retain(|_, entry| entry.generation != generation);

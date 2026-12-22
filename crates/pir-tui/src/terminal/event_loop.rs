@@ -4248,7 +4248,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
 /// Windows upstream shows a status message and does nothing (no job-control
 /// equivalent) — pir mirrors that (Unix-only body).
 #[cfg(unix)]
-fn suspend_to_background(app: &mut App) {
+pub(crate) fn suspend_to_background(app: &mut App) {
     use crossterm::ExecutableCommand;
     // FIX-B18: `Terminal::write` only queues the frame; the `pir-tui-writer`
     // thread owns the actual stdout write. Drain the queue before the
