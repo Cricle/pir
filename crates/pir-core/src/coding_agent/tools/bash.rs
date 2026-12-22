@@ -2005,8 +2005,24 @@ pub(super) async fn drive_shell_to_exit(
             tree_kill.terminate();
             break;
         }
+        // A quiet pipe is only evidence that the call is done when nothing else
+        // can change the verdict:
+        //
+        // * With a deadline still ahead, staying quiet must NOT end the drain.
+        //   The shell has exited but a descendant inherited the write ends, and
+        //   whether it keeps writing decides between success and a timeout. A
+        //   slow MSYS start-up can leave well under a quiet window between the
+        //   shell's exit and the deadline, so exiting here reported the shell's
+        //   `0` as success while the descendant was still running.
+        // * Once the deadline is spent the loop above has already reported the
+        //   timeout, so a quiet pipe simply means the last chunk landed.
+        // * With no deadline at all, the quiet window is the only bound: nothing
+        //   can turn the call into a timeout, so a chatty daemon does not get to
+        //   extend it.
+        let deadline_still_ahead = deadline.is_some_and(|deadline| now < deadline);
         if now.duration_since(exit_at) >= EXIT_STDIO_ABSOLUTE_CAP
-            || now.duration_since(exit_at.max(last_data)) >= EXIT_STDIO_GRACE
+            || (!deadline_still_ahead
+                && now.duration_since(exit_at.max(last_data)) >= EXIT_STDIO_GRACE)
         {
             break;
         }
