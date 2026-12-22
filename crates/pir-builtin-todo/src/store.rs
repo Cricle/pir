@@ -71,6 +71,10 @@ impl TodoStats {
 #[derive(Debug, Clone)]
 struct SessionSlot {
     state: TodoState,
+    /// Monotonic revision, bumped whenever `state` actually changes. The open
+    /// overlay's `live_refresh` compares this instead of re-hashing every task
+    /// field on each TUI tick (it used to do that twice per 16 ms frame).
+    revision: u64,
     /// Fingerprint of the entries this slot was replayed from; `None` = never
     /// replayed (or invalidated by `session_start` / `/reload`).
     fingerprint: Option<u64>,
@@ -159,6 +163,35 @@ impl TodoStore {
             .map(|slot| f(&slot.state))
     }
 
+    /// Monotonic change counter of a session's task state: bumped whenever the
+    /// stored state actually changes. `None` when the session has no slot.
+    ///
+    /// The open todo overlay's `live_refresh` compares this per tick instead
+    /// of re-hashing every task field twice per frame.
+    pub fn revision(&self, session: &str) -> Option<u64> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session)
+            .map(|slot| slot.revision)
+    }
+
+    /// The state AND the revision it was read at, under ONE lock acquisition.
+    ///
+    /// A renderer that pins a revision MUST take both from here: reading
+    /// `state()` and then `revision()` separately lets a mutation land between
+    /// the two reads, so the frame paints the OLD state while pinning the NEW
+    /// revision — `live_refresh` then sees `pinned == revision` on every later
+    /// tick and never repaints for that mutation.
+    pub fn state_with_revision(&self, session: &str) -> (TodoState, Option<u64>) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session)
+            .map(|slot| (slot.state.clone(), Some(slot.revision)))
+            .unwrap_or_default()
+    }
+
     /// Commit a whole state (replay replacement or an embedder/test seam).
     pub fn replace_state(&self, session: &str, state: TodoState) {
         let stamp = self.lru.fetch_add(1, Ordering::Relaxed);
@@ -171,10 +204,14 @@ impl TodoStore {
             .entry(session.to_owned())
             .or_insert_with(|| SessionSlot {
                 state: TodoState::empty(),
+                revision: 0,
                 fingerprint: None,
                 replay_authoritative: false,
                 touched: stamp,
             });
+        if entry.state != state {
+            entry.revision = entry.revision.wrapping_add(1);
+        }
         entry.state = state;
         entry.touched = stamp;
         self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
@@ -244,6 +281,7 @@ impl TodoStore {
             .entry(session.to_owned())
             .or_insert_with(|| SessionSlot {
                 state: TodoState::empty(),
+                revision: 0,
                 fingerprint: None,
                 replay_authoritative: false,
                 touched: stamp,
@@ -283,12 +321,18 @@ impl TodoStore {
             // Otherwise this push IS authoritative for the transcript (first
             // push, an invalidated cache, or a truncation that dropped the
             // last snapshot): install the empty state.
+            if slot.state != TodoState::empty() {
+                slot.revision = slot.revision.wrapping_add(1);
+            }
             slot.state = TodoState::empty();
             slot.fingerprint = Some(index.fingerprint);
             self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
             return true;
         };
         slot.replay_authoritative = false;
+        if slot.state != state {
+            slot.revision = slot.revision.wrapping_add(1);
+        }
         slot.state = state;
         // More than one attempt means the last shape-valid snapshot failed to
         // deserialize and an earlier one won; that fallback is outside the
@@ -315,6 +359,7 @@ impl TodoStore {
         Self::evict_over_capacity(&mut sessions, &session);
         let slot = sessions.entry(session).or_insert_with(|| SessionSlot {
             state: TodoState::empty(),
+            revision: 0,
             fingerprint: None,
             replay_authoritative: false,
             touched: stamp,
@@ -322,6 +367,10 @@ impl TodoStore {
         slot.touched = stamp;
         let op = apply_mutation(&mut slot.state, action, params);
         if !op.is_error() {
+            // A successful mutation changed the state (an error op is
+            // no-touch), so bump the revision without cloning the state just
+            // to diff it.
+            slot.revision = slot.revision.wrapping_add(1);
             self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
         }
         // Serialize under the lock: one O(tasks) pass, no state clone.
@@ -341,6 +390,7 @@ impl TodoStore {
         Self::evict_over_capacity(&mut sessions, &session);
         let slot = sessions.entry(session).or_insert_with(|| SessionSlot {
             state: TodoState::empty(),
+            revision: 0,
             fingerprint: None,
             replay_authoritative: false,
             touched: stamp,
@@ -362,6 +412,7 @@ impl TodoStore {
                 );
             }
             self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
+            slot.revision = slot.revision.wrapping_add(1);
             return build_response(TaskAction::Batch.as_str(), args, &slot.state, &op);
         }
         // `slot.state` stays untouched until the whole batch succeeds, so the
@@ -382,6 +433,7 @@ impl TodoStore {
             ops.push(op);
         }
         slot.state = working;
+        slot.revision = slot.revision.wrapping_add(1);
         self.stats.state_touches.fetch_add(1, Ordering::Relaxed);
         build_response(
             TaskAction::Batch.as_str(),

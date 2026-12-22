@@ -1250,6 +1250,10 @@ export default (pi: any) => {
 
     // --- randomBytes digit grouping / randomUUID option validation ---------
     out.randomBytesHuge = grab(() => crypto.randomBytes(Number.MAX_SAFE_INTEGER));
+    // Node's own window allows up to 2^31-1, but the bytes are allocated on the
+    // RUST heap (outside the QuickJS memory cap). 256 MiB passes Node's range
+    // check and must still be refused, with the error naming `size`.
+    out.randomBytesOverHostBudget = grab(() => crypto.randomBytes(256 * 1024 * 1024));
     out.uuidBad = grab(() => crypto.randomUUID("bad"));
     out.uuidFlagBad = grab(() => crypto.randomUUID({ disableEntropyCache: 1 }));
     out.uuidNoCache = grab(() => crypto.randomUUID({ disableEntropyCache: true }).length);
@@ -1560,6 +1564,18 @@ async fn crypto_shim_random_int_and_rng_validation_parity() {
         v["randomBytesHuge"],
         out_of_range("The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received 9_007_199_254_740_991"),
         "{v}"
+    );
+    // The host budget is the tighter of the two bounds; the message names it.
+    let over = format!("{v}");
+    assert_eq!(
+        v["randomBytesOverHostBudget"]["code"], "ERR_OUT_OF_RANGE",
+        "a 256 MiB randomBytes request is refused: {over}"
+    );
+    assert!(
+        v["randomBytesOverHostBudget"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("67108864")),
+        "the error names the 64 MiB host budget: {over}"
     );
     assert_eq!(
         v["uuidBad"],

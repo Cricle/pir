@@ -842,7 +842,14 @@ fn read_entry_in(
         return Ok(None);
     };
     let mut upper_entry_id = i64::MAX;
+    // An ancestry that never reaches the entry's conversation (a cycle, or a
+    // parent link into an unrelated chain) must terminate: report "not
+    // visible" at the first repeated conversation.
+    let mut ancestry = super::super::Ancestry::new();
     while conversation.id != entry.entry.conversation_id {
+        if ancestry.first_repeat(conversation.id) {
+            return Ok(None);
+        }
         let Some(parent) = conversation.parent else {
             return Ok(None);
         };
@@ -869,7 +876,14 @@ fn read_latest_head_marker(
         ))));
     };
     let mut upper = at_or_before_entry_id.map(|id| id.as_i64());
+    // Parent links are assumed to form a chain, but nothing validates that on
+    // write: a corrupted (or hand-edited) row that points back into its own
+    // ancestry would spin here forever. Stop at the first repeat.
+    let mut ancestry = super::super::Ancestry::new();
     loop {
+        if ancestry.first_repeat(conversation.id) {
+            return Ok(None);
+        }
         let row: Option<String> = match upper {
             Some(upper) => connection
                 .query_row(
@@ -973,7 +987,12 @@ fn scan_entries_descending(
         upper = Some(upper.map_or(bound, |upper| upper.min(bound)));
     }
     let mut values: Vec<EntryRecord> = Vec::new();
+    // Cycle guard for the ancestry walk (see `read_entry_in`).
+    let mut ancestry = super::super::Ancestry::new();
     loop {
+        if ancestry.first_repeat(conversation.id) {
+            break;
+        }
         let mut clauses = vec!["conversation_id = ?".to_owned()];
         let mut binds: Vec<SqlValue> = vec![SqlValue::Integer(conversation.id.as_i64())];
         if let Some(min) = query.min_entry_id {
@@ -1031,7 +1050,12 @@ fn scan_entries_ascending(
     };
     let mut segments: Vec<(ConversationId, Option<i64>)> = Vec::new();
     let mut upper = query.max_entry_id.map(|id| id.as_i64());
+    // Cycle guard for the ancestry walk (see `read_entry_in`).
+    let mut ancestry = super::super::Ancestry::new();
     loop {
+        if ancestry.first_repeat(conversation.id) {
+            break;
+        }
         segments.push((conversation.id, upper));
         let Some(parent) = conversation.parent else {
             break;

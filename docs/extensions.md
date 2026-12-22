@@ -131,6 +131,323 @@ Load an extension with `-e <path>` (file or directory). Discovery also reads:
 `--no-extensions`: it loads only Rust builtins (plus explicitly named
 `builtin:<name>` entries), with no QuickJS runtime at all.
 
+## Runtime internals
+
+The sections above describe the contract an extension author sees. This one
+describes the machinery behind it, for people debugging a slow start, a stuck
+handler, a refused import or a memory cap. The code is split across
+`crates/pir-js-runtime/` (engine, Node surface, shims, bytecode cache, module
+resolution) and `crates/pir-core/src/extensions/` (the host adapter: actor
+mailbox, host functions that reach the agent, limits wiring); `pir-core`
+re-exports the runtime's types so `crate::extensions::…` keeps resolving.
+
+### Native value bridge
+
+Two bridges cross the Rust↔JS boundary, and the hot one no longer encodes
+JSON. `globalThis.__pir_native` exposes functions that take and return live
+QuickJS values (`Object`/`Array`/primitive) and convert them to and from
+`serde_json::Value` trees in-process (`runtime/native_bridge.rs`). The context
+snapshot, event dispatch, tool execution and the models/usage/tool/command
+snapshots cross as objects — no `JSON.stringify`/`JSON.parse` at the seam. The
+older `__pir_host` string table remains as the fallback: prelude call sites
+guard with `typeof __pir_native?.x === "function"`, so a boot path without the
+native tier degrades to the string bridge unchanged. Extension source files are
+not modified by any of this.
+
+The recursive JS→JSON walk is capped at 4096 levels: a pathologically nested
+value throws a JS error instead of overflowing the native stack. Setting an
+own key called `__proto__` goes through `Object.defineProperty`, because the
+ordinary `[[Set]]` path would either drop the value or re-point the prototype.
+
+### Node builtins in Rust
+
+The Node/npm surface an extension sees (`node:fs`, `node:crypto`,
+`child_process`, `zlib`, `http`/`net`, `worker_threads`, `node:sqlite`,
+`bcrypt`, `dns`, `path`, `os`, `process`, …) is implemented in Rust in
+`crates/pir-js-runtime/src/pir_node/`, over `serde_json::Value` and one
+`NodeError` shape (`{ok:false, code, message, syscall, path, errno}`, with
+Node's libuv `errno`). It does not depend on rquickjs; the single entry point
+`NodeRuntime::invoke(module, op, &Value)` dispatches `os`, `process`, `path`,
+`crypto`, `zlib`, `sqlite`, `bcrypt`, `child`, `fs_watch`, `fs`, `dns`, `npm`,
+`http`, `worker`. The JS side reaches it through one funnel,
+`globalThis.__pirNode.invoke(module, op, payload)`, which passes live values;
+the legacy `__pir_host.node`/`nodeExt` string entries stay as a wire-only
+transport that parses the JSON once and calls the same `NodeRuntime`, so the
+two transports cannot diverge.
+
+Byte-heavy calls skip the generic funnel: `__pirBufferCodec`, `__pirPath`, and
+the `__pirFsRead`/`__pirFsWrite`/`__pirCryptoDigest`/`__pirCryptoHmac`/
+`__pirCryptoRandom` kernels take live `Uint8Array`/string arguments and return
+live values, so a multi-MB read, write or digest never base64-encodes its
+payload on either leg. Every call site keeps the `__pirNode.invoke` or pure-JS
+branch as fallback; a host kernel failure after the shape was accepted is
+rethrown with the same `code`/`syscall`/`path`/`errno` shape instead of falling
+back, so a partially written append is never replayed. Metadata-shaped calls
+skip the funnel too: `__pirFsStat`, `__pirFsExists`, `__pirFsReaddir` and
+`__pirProcessCwd` answer the exact Node shape (and `process.cwd()` is memoized
+in the shim and cleared by `process.chdir`, whose host op updates the
+runtime-local cwd rather than the host process's). The same shape rules apply
+to `__pirUrlParse` and `__pirInspect`: a call whose argument shape they do not
+own answers `undefined` and the shim runs its own Node-exact implementation.
+
+`tests/perf_parity.rs` runs a 51-operation corpus through `pir js` and a real
+`node` and prints ns/op plus the share within 1x/2x/4x/10x (`#[ignore]`d
+because it needs Node on `PATH`; `PIR_PERF_THRESHOLD=0.8` enforces the target).
+The remaining gap is structural: `EventEmitter#emit`, `new URL`,
+`JSON.stringify`, `querystring.parse` and `path.join` are sub-microsecond
+builtins V8 inlines into the caller, while the embedded engine pays an
+interpreter dispatch plus a C-ABI crossing.
+
+### AOT shim bytecode
+
+The embedded JS shims are compiled to QuickJS module bytecode offline, so a
+runtime does not parse ~4 MB of shim source at boot. `cargo run --bin
+pir-gen-bytecode --features extensions` writes
+`crates/pir-js-runtime/assets/bytecode/`:
+
+- `prelude.js.txt.qc` — the script-boot shim evaluated per runtime
+  (`eval_shim_precompiled`);
+- `node_globals.js.txt.qc` and `node_modules_bootstrap.js.txt.qc` — the two
+  Node-compat boot bundles, compiled under synthetic names because their text
+  is assembled from many file-backed shims;
+- `v/*.qc` — every virtual module the loader can resolve, compiled under its
+  **canonical** name. QuickJS keys its module cache by the resolved name, so
+  the name inside the bytecode must match what the resolver returns; otherwise
+  every import would create a fresh module instance.
+
+Each blob is a 52-byte guard header —
+`magic("PIRQCJS\0", 8) | format_version=1 (u32 LE) | payload_len (u32 LE) |
+flags=0 (u32 LE) | sha256(payload) (32)` — followed by engine bytecode.
+`api::bytecode::payload` checks the magic, format version and length, and the
+manifests `manifest.txt`/`virtual-manifest.txt` pin the payload digests (checked
+with a `Module::load` smoke test for every blob). A stale or upgraded-engine
+blob falls back to the deflated-source path instead of loading. Bytecode is
+bound to the build's QuickJS version and endianness: regenerate after editing
+a shim, changing the shim registry, or upgrading the engine. The raw shim
+sources live in `crates/pir-js-runtime/assets/js/*.js.txt` and are embedded
+deflate-compressed (`scripts/gen_shims_deflate.py`, `--check` to verify) — the
+blobs must stay outside `src/` because the source-hygiene gate reads every
+file under `src/` as UTF-8 text.
+
+`PIR_EXT_BYTECODE=0` forces the source path; because the guard records the
+payload and not the source, editing a `.js.txt` without regenerating would
+otherwise silently keep running the old blob. `PIR_EXT_SHIM_SRC=1` reads a
+shim's source from the checkout's `assets/js/` instead of the embedded blob
+(dev only: an installed or moved binary keeps the blob; a missing file falls
+back to it too). The edit loop for a shim is `PIR_EXT_SHIM_SRC=1
+PIR_EXT_BYTECODE=0`.
+
+### Disk extension bytecode cache
+
+On-disk extension modules still have to be transpiled by SWC and compiled by
+QuickJS the first time a source revision is seen. `bytecode_cache` persists
+that compiled module and reloads it with `Module::load`, so the work happens
+once per source revision instead of once per start, worker runtime or reload:
+
+- The key is `sha256("pir-ext-bytecode-3" NUL module name NUL raw source
+  bytes)`, taken **before** SWC, so a hit skips both transpile and compile; an
+  edited file always misses. Bump `CACHE_SCHEMA` when transpiler output for
+  unchanged input changes; QuickJS encodes its own bytecode version, so an
+  engine upgrade fails `Module::load` and falls back rather than misreading an
+  old blob.
+- Files live at `<agent_dir>/cache/ext-bytecode/<key>.qc`; writes are
+  temp-file + rename so concurrent `pir` processes never read a partial blob.
+  The directory is pruned once per process and then every 64 writes to at most
+  1024 files / 64 MiB, oldest first, down to 768 files / 48 MiB. The
+  in-process cache is capped at 512 entries / 32 MiB and reads blobs up to
+  16 MiB.
+- Failure is always soft: a blob `Module::load` rejects is evicted and the
+  caller falls back to `Module::declare`; a read-only directory just means "no
+  cache". Blobs keep debug info (`strip_debug: false`) — without it QuickJS
+  rejects dynamic `import()` from a cached module.
+- Sources below `MIN_CACHE_SOURCE_BYTES` (1024) are never cached: a blob is
+  ~2x its source, so the extra file read costs more than recompiling a tiny
+  module.
+- `PIR_EXT_BYTECODE_CACHE=0` (also `false`/`off`) disables reads and writes;
+  deleting the directory is always safe.
+- The install-time warm pass (`warm.rs`, `PIR_EXT_WARM=0` to disable) compiles
+  a package's ESM modules and their relative imports into the cache ahead of
+  the first start: it compiles only (`Module::declare` never runs plugin code),
+  caps a pass at 512 files / 32 MiB of raw source, and never fails an install.
+  CJS/JSON interop wrappers keep the source path (they are tiny and only
+  reference the real module).
+
+### Module resolution and sandbox roots
+
+On-disk modules are authority-checked before they are read:
+
+- **Canonical containment.** Every resolved file is canonicalized and must
+  `starts_with` a registered canonical root, so symlinks and `..` are judged
+  by the real target, never the spelling.
+- **Entry gating.** `-e <dir>` registers that directory; `-e <file>` registers
+  its package entry root. Each discovered entry is re-checked before its source
+  is read and fails with `entry is outside the allowed extension roots or not a
+  real file` when it is outside.
+- **Relative, absolute and `file:` imports.** Relative imports resolve against
+  the importer's real directory and must stay under a root; `file:` URLs and
+  absolute paths are accepted, a non-local file URL or a path outside every
+  root is rejected with `outside the allowed extension roots`.
+- **Bare-package scope.** Bare ESM imports and `require` resolve through
+  `node_modules`/`package.json`; the resolved file must be under its package
+  root, and the package root is auto-registered only for a real installed
+  package (a `#`-alias or an externally linked tree cannot grant a new root).
+  Unknown `node:` builtins and native `.node` addons stay rejected.
+- **Identity.** A module's canonical path is encoded into a synthetic
+  `pir-ext:` name (`%`, `?` and `#` escaped); a `?query`/`#fragment` suffix
+  remains part of the id, so `./x.mjs` and `./x.mjs?v=1` are distinct modules
+  as in Node. Loading an id re-canonicalizes the path and refuses it if the
+  real file no longer matches that id.
+
+### Timing the extension startup
+
+`PI_TIMING=1` logs one `pir-timing: <phase>: <ms>ms` line per phase to stderr;
+no prompts, payloads or credentials ever reach the log. Phases include
+`ext.runtime.start` (actor + QuickJS + prelude), `ext.runtime.plan_only` (a
+plan-only handle for `--only-builtin`), `ext.runtime.load` (discovery + SWC +
+module evaluation), `plugins.host.build`, first `ext.event.<name>` dispatch,
+`ext.handler.<event>` (one handler invocation, with a sanitized identity and
+ok/error), `ext.host.<module>.<op>` (a blocking bridge call over 50 ms),
+`ext.background_job`, `loadout.first_build`, `prompt.system_prompt_build`,
+`provider.first_request_send` and `provider.first_stream_event`. Each phase
+label is emitted at most once per process (except per-handler/host/background
+lines, which repeat per occurrence); a `--only-builtin` run logs
+`ext.runtime.plan_only`, never `.start`/`.load`. With `PI_TIMING=1` a load also
+logs the resolved limits (`pir-ext: resolved limits: memory=… stack=… …`).
+
+### Event-dispatch budgets and actor responsiveness
+
+All extensions share one QuickJS actor thread, and four rules keep a stuck
+handler from holding the host:
+
+1. **Command budget.** `callTimeoutMs` is enforced both on the caller's
+   runtime and on the actor: the tokio wait and the QuickJS interrupt deadline
+   expire together, and the actor aborts JS execution.
+2. **Background preemption.** A promise continuation left by a finished
+   command (no command in flight) runs under the per-call budget and is
+   interrupted 100 ms after a host command is queued, so a prompt/tool/UI
+   action never waits behind background work; the runtime is recovered before
+   that command runs.
+3. **`before_agent_start` budget.** The shorter `beforeAgentStartTimeoutMs`
+   (default 10 s) applies; on expiry the run proceeds with a warning, the
+   reply is discarded, and side effects queued after the timeout are dropped
+   by dispatch epoch.
+4. **Manifest discovery cache.** `ManifestCache` keeps up to 128 parsed
+   `package.json` values, validated against the live file's length+mtime; a
+   changed manifest is re-read and `/reload` clears the cache.
+
+The same QuickJS interrupt handler also consults an external abort flag
+installed for worker runtimes, so a parent `terminate`/`/reload` stops a pure
+synchronous loop (`while (true) {}`) at the next bytecode boundary. The
+remaining limit: a host bridge call that blocks longer than the budget (a huge
+`readdir`/`readFile`, an uninterruptible OS call) cannot be interrupted by
+QuickJS — the caller's deadline returns but the actor stays in the call. Raise
+`extensionLimits.callTimeoutMs`/`beforeAgentStartTimeoutMs` for legitimate
+handlers.
+
+### When the heap cap trips
+
+The over-allocating call fails with a clear error, and the session and every
+other extension stay usable (the pending exception is cleared, the job queue
+drained, GC run):
+
+```
+tool `memoryHog` failed: extension exceeded its JS memory limit (512 MB);
+raise `extensionLimits.memoryMb` in ~/.pi/agent/settings.json or set
+PI_EXT_MEMORY_MB (0 = no limit)
+```
+
+Approaching the cap (≥ 80%) logs one warning per crossing:
+
+```
+pir-ext: JS heap at 430 MB of the 512 MB memory limit (83%); raise `extensionLimits.memoryMb` ...
+```
+
+The QuickJS allocator is the system allocator by default; `PIR_QJS_ALLOC=pool`
+selects a size-class pool (64 KiB slabs, small blocks from per-class free
+lists, larger blocks forwarded to the system allocator). Each runtime,
+including every worker runtime, owns its own pool. With the pool selected,
+`PIR_QJS_ALLOC_STATS=1` prints one
+`PIR_QJS_ALLOC stats allocs=… alloc_bytes=… frees=… large=… in_use_bytes=…`
+line when that runtime is torn down. Limits resolve in this order: an
+explicitly injected `ExtensionLimits` (SDK/embedders) wins verbatim, then
+`PI_EXT_*`, then global settings, then defaults; `/reload` re-applies them.
+`PI_EXT_STACK_MB` above 16 clamps to 16 — rquickjs reads any request above its
+`MAX_SANE` (16 MiB) as `0`, which would silently disable QuickJS's stack
+check instead of reporting an error, so the actor reserves twice the JS stack
+plus 8 MiB of native headroom.
+
+### Queue bounds
+
+Every host↔JS queue is bounded and the bound is visible. Where the source can
+pause, the producer waits (real backpressure: the OS pipe/socket stops being
+read); only where Node coalesces or truncates (watcher notifications, blocking
+`spawnSync`) does the queue drop, and every drop is counted via `ext_diag!`
+(repeat-collapsed by the logging router). The provider event stream
+(`pir-ai-types`) uses the same pattern (capacity 32 + producer backpressure).
+
+| Queue | Bound | When full | Observation |
+|---|---|---|---|
+| `fs.watch` events | 1024 events per watcher | drop oldest, keep delivering | `dropped` count in every poll + `ext_diag!` on first drop and every 1024 |
+| `fs.watch` watchers | 64 live per process | new `fs.watch` fails | — |
+| `child_process` async `spawn` output | 8 MiB per stream | reader parks; pipe fills, child blocks on write; no byte dropped | `ext_diag!` on first park and every 4096 waits |
+| `child_process.spawnSync` output | 8 MiB per stream | keep draining, drop oldest (`truncated: true`) | `truncated` field + `ext_diag!` |
+| `worker_threads` mailboxes | 8 MiB message text per direction | drop newest data message; `error`/`exit` control records exempt | `droppedCount`/`dropped` in each receive envelope + `ext_diag!` |
+| `worker_threads` registry | 64 workers (128 OS threads live across generations) | new worker fails | — |
+| `fetch` response body | 8 MiB window | reader parks; TCP window closes until drained | `truncated` only for a defensive single-chunk overflow |
+| `http.Server` pending requests | 256 parsed requests (64 connections, 1 MiB request-body window, 16 MiB body cap) | connection thread parks; closes after its 120 s deadline | `ext_diag!` on first park and every 256 waits |
+| codemode sandbox events | 256 events per run | producer parks until `codemodePoll` drains; `idle` coalesced | drop + `ext_diag!` if a full queue never drains within 30 s |
+| env-daemon output | 4 MiB unsent bulk; control lane unbounded by design | bulk parks the command reader | `ext_diag!` past 4096 frames / 4 MiB control |
+| session client update buffer | 1024 `service_update` frames / 64 MiB | drop oldest | `pending_updates_dropped()` + `ext_diag!` |
+| steering / follow-up inbox | unbounded by design, observed at 1024 messages | never dropped or blocked; drained every turn | `ext_diag!` past the water mark |
+| `SessionEvent` bridge | 64 queued dispatches per session | drop newest; dispatch capped at 10 s | — |
+| `message_update` | 16 per-delta wire strings ahead of the JS side (per-delta read-only dispatch) | the stream loop waits for the in-flight dispatch (backpressure, no drop); a failed dispatch is logged and skipped | `ext_diag!` |
+
+### V8 diagnostics (`node:v8`)
+
+The engine is QuickJS, so `node:v8` is a load-compatible diagnostic surface,
+not V8 (`assets/js/v8_shim.js.txt`, `runtime/host_functions/v8_diagnostics.rs`):
+
+- `getHeapStatistics()` samples the live QuickJS heap. `malloc_size` maps to
+  both `total_heap_size` and `malloced_memory`, `memory_used_size` to
+  `used_heap_size`, and `malloc_limit` to `heap_size_limit`; `total_available_size`
+  is `max(0, malloc_limit - malloc_size)` when a cap is configured, otherwise
+  `0`. The other fields (`total_heap_size_executable`, `total_physical_size`,
+  `peak_malloced_memory`, `does_zap_garbage`, `number_of_native_contexts`,
+  `number_of_detached_contexts`, `total_global_handles_size`,
+  `used_global_handles_size`, `external_memory`) are documented zero
+  placeholders, not measurements. The object carries exactly the fourteen keys
+  Node v24 returns; `external_memory_high_water_mark` is not among them.
+- `setFlagsFromString("--expose-gc")` only flips a per-runtime flag; `gc` is
+  seeded into `vm` contexts created afterwards, the main global and existing
+  contexts stay unchanged, and an explicit sandbox `gc` property wins. Other
+  flags are inert.
+- `GCProfiler.start()`/`.stop()`, `getHeapSnapshot`, `writeHeapSnapshot`,
+  `Serializer`/`Deserializer` (and their defaults), `serialize`/`deserialize`,
+  `queryObjects`, `isStringOneByteRepresentation`, `startCpuProfile` and
+  `startupSnapshot.*` throw `ERR_NOT_SUPPORTED`. `getHeapSpaceStatistics()`
+  returns `[]`, `getHeapCodeStatistics()` and `getCppHeapStatistics()` return
+  zero-filled objects, `setHeapSnapshotNearHeapLimit` is a no-op, `promiseHooks`
+  is an inert shape, and `stopCoverage`/`takeCoverage`/`stopCpuProfile` return
+  `undefined`.
+- `cachedDataVersionTag()` returns a stable non-zero FNV-1a tag seeded from
+  the runtime identity (`pir/quickjs-ng`, platform, arch, Node baseline); every
+  `setFlagsFromString()` call folds its argument in, so it changes when the
+  flag set changes — the property callers use it for. It does not claim a V8
+  code-cache version.
+
+### Runtime notes
+
+- `fs.watch` uses the native `notify` backend; fallback polling is adaptive —
+  200 ms while changes are observed, backing off to 2 s after five quiet
+  sweeps, reset by any change.
+- Scripts run on a dedicated actor thread; Rust↔JS round-trips interleave
+  without deadlock. A panic or `unload` invalidates captured `pi` handles.
+- `/reload` re-executes extensions after removing old tools/renderers; each
+  generation releases its child processes, worker threads, in-flight fetches,
+  HTTP/TCP/Unix servers and sockets, `fs.watch` threads and file descriptors
+  (at shutdown and from `Drop`), scoped so a reload cannot leak the discarded
+  generation's resources.
+
 ## Trust boundary
 
 An extension is not an OS sandbox. A loaded JS/TS extension can use the
@@ -337,7 +654,7 @@ package explicitly with `-e`.
 - `/reload` re-executes extensions after removing old tools and renderers.
 
 The internals — native bridge, bytecode cache, module resolution, queue bounds —
-are archived at [`archive/superseded/extensions.md`](archive/superseded/extensions-internals.md).
+live in `crates/pir-core/src/extensions/` and `crates/pir-js-runtime/`.
 
 ## See also
 

@@ -218,7 +218,9 @@ fn agent_thread_stack_budgets_are_wired() {
     // Sensitivity guard: these assertions fail if the `.stack_size(..)`
     // application is deleted from any agent-hosting spawn site, which the
     // behavioral cases cannot detect (they run on their own test threads).
-    let terminal = include_str!("../crates/pir-tui/src/terminal.rs");
+    // The TUI worker spawn lives in `terminal/worker_bridge.rs` after the
+    // facade split; the assertion is on the spawn site, not the module root.
+    let terminal = include_str!("../crates/pir-tui/src/terminal/worker_bridge.rs");
     assert!(
         terminal.contains(".stack_size(WORKER_THREAD_STACK_BYTES)"),
         "pir-tui-worker spawn lost its explicit stack_size"
@@ -234,7 +236,16 @@ fn agent_thread_stack_budgets_are_wired() {
         "SDK agent task lost its explicit stack_size"
     );
     // And the server/SDK agent runs must use the dedicated helper, not a
-    // runtime-worker `tokio::spawn`.
-    assert!(server.contains("spawn_agent_task(async move"));
-    assert!(sdk.contains("spawn_agent_task(async move"));
+    // runtime-worker `tokio::spawn`. The call may span lines: both hosts now
+    // pass a spawn-failure callback alongside the future.
+    assert!(
+        server.contains("spawn_agent_task(\n            async move {")
+            || server.contains("spawn_agent_task(async move"),
+        "server agent task must go through the dedicated helper"
+    );
+    assert!(
+        sdk.contains("spawn_agent_task(\n            async move {")
+            || sdk.contains("spawn_agent_task(async move"),
+        "SDK agent task must go through the dedicated helper"
+    );
 }

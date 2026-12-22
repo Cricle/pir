@@ -211,7 +211,7 @@ fn explicit_auth_header(model: &Model, options: &StreamOptions) -> bool {
 
 /// Resolve the credential for one Anthropic Messages request.
 ///
-/// Precedence (Claude Code compatibility, documented in `docs/models.md`):
+/// Precedence (Claude Code compatibility, documented in `docs/providers.md`):
 /// 1. an explicit request/model credential: `options.api_key` (a models.json
 ///    `apiKey`, `--api-key`, or a stored credential) is sent as `x-api-key`,
 ///    OAuth tokens as `Authorization: Bearer`;

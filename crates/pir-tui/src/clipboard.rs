@@ -124,6 +124,30 @@ where
     spawn_read_text_with_exit(deliver, || {})
 }
 
+/// Run [`write_text`] OFF the caller's thread, reporting success through
+/// `deliver`.
+///
+/// The write path is as blocking as the read path: `arboard` takes the
+/// platform clipboard lock, the fallback stage spawns a child process
+/// (`pbcopy`/`xclip`/`wl-copy`/`powershell.exe`) and waits up to 3–5 s for it,
+/// and the OSC 52 stage writes process stdout. On the TUI event-loop thread
+/// that froze input and painting for the whole wait, so `/copy`,
+/// `app.message.copy` and copy-on-select all hand the text here and report the
+/// outcome from the delivered flag.
+///
+/// Returns the spawn error (the callback is dropped with it) so the caller can
+/// report the same "clipboard unavailable" outcome it would have shown for a
+/// failed write.
+pub fn spawn_write_text<F>(text: String, deliver: F) -> std::io::Result<()>
+where
+    F: FnOnce(bool) + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("pir-clipboard-write".to_owned())
+        .spawn(move || deliver(write_text(&text)))
+        .map(|_| ())
+}
+
 /// [`spawn_read_text`] plus an `on_exit` callback run by the reader thread on
 /// every exit path, including a panic. Use this when the pending-read slot is
 /// owned by the worker rather than retired by the UI event handler; the

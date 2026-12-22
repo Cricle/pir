@@ -321,7 +321,12 @@ fn add_message_to_stats(stats: &mut SessionStats, message: &Message) {
 /// message, a custom message renders as user content and counts too, while
 /// stored system messages and system/developer-role user messages only
 /// contribute to the total.
-fn add_stored_message_to_stats(stats: &mut SessionStats, message: &StoredMessage) {
+///
+/// `pub(crate)`: the SDK's paged-prefix fold (`crate::sdk`) walks skipped
+/// entries through this function, so the per-message accounting has exactly
+/// one implementation. A private copy there had already drifted (it never
+/// recomputed `tokens.total`).
+pub(crate) fn add_stored_message_to_stats(stats: &mut SessionStats, message: &StoredMessage) {
     stats.total_messages += 1;
     match message {
         StoredMessage::User(user) => {
@@ -363,7 +368,10 @@ fn add_tool_result_to_stats(stats: &mut SessionStats, result: &pir_ai_types::Too
 }
 
 /// Fold one usage record into the running token/cost totals.
-fn add_usage_to_stats(stats: &mut SessionStats, usage: &pir_ai_types::Usage) {
+///
+/// `pub(crate)`: see [`add_stored_message_to_stats`]; the SDK's paged-prefix
+/// fold accumulates through this function.
+pub(crate) fn add_usage_to_stats(stats: &mut SessionStats, usage: &pir_ai_types::Usage) {
     stats.tokens.input = stats.tokens.input.saturating_add(usage.input);
     stats.tokens.output = stats.tokens.output.saturating_add(usage.output);
     stats.tokens.cache_read = stats.tokens.cache_read.saturating_add(usage.cache_read);

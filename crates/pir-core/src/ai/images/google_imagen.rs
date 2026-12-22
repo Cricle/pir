@@ -397,6 +397,8 @@ pub async fn generate_google_imagen(
     let payload = match post_json(&client, &url, &headers, &body, signal).await {
         Ok(payload) => payload,
         Err(error) => {
+            // `post_json` flattens the transport error to its message; keep
+            // the abort verdict the signal carries.
             return error_result(&mut result, super::options_aborted(signal), error);
         }
     };
@@ -461,7 +463,13 @@ async fn poll_operation(
 ) -> Result<JsonValue, String> {
     let url = format!("{base}/models/{model_id}:fetchPredictOperation");
     let no_hooks = pir_ai_types::ProviderStreamHooks::default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    // `request_client` bounds the caller-supplied timeout; `checked_add` is the
+    // platform-side backstop against an overflowing `Instant` addition.
+    let Some(deadline) =
+        std::time::Instant::now().checked_add(std::time::Duration::from_millis(timeout_ms))
+    else {
+        return Err(super::image_timeout_validation_error(timeout_ms));
+    };
     let body = json!({ "operationName": operation });
     loop {
         // A cancelled generation must stop polling immediately: without the

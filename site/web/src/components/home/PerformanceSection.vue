@@ -8,8 +8,7 @@ import { useReveal } from '@/composables/useReveal'
 /**
  * Two charts, not five.
  *
- * The full measurement set lives in `docs/sdk.md` and
- * `docs/archive/0.3.4-plan.md`.
+ * The full measurement set lives in `docs/sdk.md`.
  * What belongs on the landing page is only what changes a decision: what a run
  * costs (why the lane choice matters) and what the binary costs to ship. The
  * per-request payload, the 1,000-round memory soak and the session-listing

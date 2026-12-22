@@ -5,8 +5,7 @@
 - 代码提交 `70ab9c1` 的 CI：3/3 绿（Tests full suite / Linux lib + bins /
   Lint + SDK matrix）。
 - 本文件是面向用户的结果文档；2026-11-15 之前的发版与旧 profiling 记录，以及
-  已被取代的 2026-11-16/17 旧 fixtures A/B，已移到
-  [`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)。
+  已被取代的 2026-11-16/17 旧 fixtures A/B，已从仓库移除（历史见 git）。
 
 ## 2026-12-11 隐藏测试质量 A/B（8 任务 × 2 臂，release）
 
@@ -1274,10 +1273,7 @@ python -I scripts/tui_conpty/run_qa_campaign.py --summarize-only \
   `qa-report.md`、`qa-report.json`、`QA-SUMMARY.md`；逐场景屏幕与 JSONL 在
   `scripts/tui_conpty/out/tmp-wave*/`。脚本：`scripts/tui_conpty/run_qa_campaign.py`、
   `models-template.real.json`、`scenarios/r10/r11/r13/r14`。
-- 旧 fixtures A/B（N=3、N=5）原始数据路径见
-  [`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
-- 历史发版/旧 profiling：[`docs/archive/results-history-2026-11.md`](docs/archive/results-history-2026-11.md)
-- 测试映射：[`docs/archive/test-harness-map.md`](docs/archive/test-harness-map.md)
+- 测试映射：用 `scripts/which_harness.sh <suite>` 查某个文件属于哪个 merged harness
 
 ## PIR-BIN-151 — quadratic streamed line/block prefix rescans (fixed)
 

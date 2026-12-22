@@ -21,6 +21,7 @@
 | `PI_PROVIDER` / `PI_MODEL` / `PI_REASONING_LEVEL` | Default provider/model/thinking overrides |
 | `PI_CACHE_RETENTION=long` | pi-messages default cache retention |
 | `PI_HTTP_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | Request proxy (after settings `httpProxy`) |
+| `NO_PROXY`, `no_proxy` | Hosts that bypass the proxy, in `reqwest::NoProxy` form (a comma-separated list of hosts/domains/CIDRs, or `*`). Applied to every provider request; the explicit proxy settings above still select the proxy itself |
 | `PI_OAUTH_CALLBACK_HOST` | OAuth loopback callback host |
 | `PI_CATALOG_BASE_URL` / `PI_OFFLINE` / `PI_SKIP_VERSION_CHECK` | Remote catalog endpoint override / disable every network call (catalog overlays, update check) / disable the startup update check |
 | `ANTHROPIC_BASE_URL` | Claude Code gateway URL for the anthropic provider (models.json `baseUrl` wins) |
@@ -128,7 +129,7 @@ and never logged.
 | Variable | Meaning |
 |---|---|
 | `PIR_PREFER_NATIVE=0` | Opt OUT of native-first: keep an installed/selected JS package over its full native port (`subagent`, `mcp`, `codemode`, `tool-search`, `todo`, `context-mode`). On by default, because the point of a native port is that the unmodified plugin gets native throughput. The `tool-repair` and `phone` single-face rules apply regardless |
-| `PIR_SYSTEM_PROMPT_FILE` | Read the system prompt from this file instead of the discovered `SYSTEM.md`. A failed read aborts a print run (see [`system-prompt-audit.md`](archive/system-prompt-audit.md) B17) |
+| `PIR_SYSTEM_PROMPT_FILE` | Read the system prompt from this file instead of the discovered `SYSTEM.md`. A failed read aborts a print run |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | Ceiling for a tool read that must materialize a whole file (`edit`, image decode, grep context); default 64 MiB. Malformed or `0` falls back to the default instead of disabling the guard |
 
 ## Builtins
@@ -182,8 +183,8 @@ default-built session following the env, a child process inheriting it, a
 instead of passing a directory. A process-wide pin is only race-free when one
 test owns the process, so those tests call
 `tests/common/mod.rs::skip_without_nextest` and print a `SKIP` line unless they
-are running under `cargo nextest` (one process per test — the CI runner, see
-[`test-harness-map.md`](archive/test-harness-map.md)). Each variable family has its own
+are running under `cargo nextest` (one process per test — the CI runner; ask
+`scripts/which_harness.sh` which merged harness includes a file). Each variable family has its own
 opt-in for a single-process run that knows what it is doing:
 
 | Variable | Meaning |

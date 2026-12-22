@@ -695,6 +695,9 @@ pub(super) fn release_host_generation(generation: u64) {
     crate::pir_node::modules::child::release_generation(generation);
     crate::pir_node::modules::fs_watch::release_generation(generation);
     crate::pir_node::modules::http::release_generation(generation);
+    // Streaming zlib sessions have no JS finalizer, so a dropped handle keeps
+    // its decoder + buffered input alive until this runs.
+    crate::pir_node::modules::child::zlib_stream::release_generation(generation);
     #[cfg(feature = "sqlite")]
     crate::pir_node::modules::sqlite::release_generation(generation);
 }
@@ -710,6 +713,8 @@ pub struct HostResourceCounts {
     pub request_bodies: usize,
     pub net_servers: usize,
     pub net_sockets: usize,
+    /// Live streaming zlib decode sessions (`zlib.createInflate()` & co).
+    pub zlib_sessions: usize,
 }
 
 impl HostResourceCounts {
@@ -734,6 +739,7 @@ pub fn host_resource_counts_for_tests() -> HostResourceCounts {
         request_bodies,
         net_servers,
         net_sockets,
+        zlib_sessions: crate::pir_node::modules::child::zlib_stream::session_count_for_tests(),
     }
 }
 
@@ -756,6 +762,9 @@ pub fn host_resource_counts_for_generation(generation: u64) -> HostResourceCount
         request_bodies,
         net_servers,
         net_sockets,
+        zlib_sessions: crate::pir_node::modules::child::zlib_stream::session_count_for_generation(
+            generation,
+        ),
     }
 }
 

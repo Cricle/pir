@@ -46,10 +46,10 @@
 | 键 | 用途 |
 |---|---|
 | `sessionDir` | Session 根目录覆盖 |
-| `sessionRetention` | `maxAgeDays` / `maxSessions` / `maxBytes`（驱动 `pir sessions prune`） |
-| `compaction` | 自动 compaction 阈值 |
-| `branchSummary` | 分支摘要行为 |
-| `queueMode`, `steeringMode`, `followUpMode` | 输入排队（`one-at-a-time` 与 `all`） |
+| `sessionRetention` | `enabled`（默认 false，启动时运行）、`maxAgeDays`（30）、`maxSessions`（500）、`maxBytes`（2 GiB）——驱动 `pir sessions prune` |
+| `compaction` | `enabled`（true）、`reserveTokens`（16384）、`keepRecentTokens`（20000）、按精确 `provider/modelId` 键入的 `modelOverrides` |
+| `branchSummary` | `reserveTokens`（16384）；`skipPrompt`（false）跳过 "Summarize branch?" 提示并默认不做摘要 |
+| `queueMode`, `steeringMode`, `followUpMode` | 输入排队（`one-at-a-time` 与 `all`）；`steeringMode` 与 `followUpMode` 默认 `one-at-a-time` |
 | `checkpoint`（通过 `checkpoint` 子命令） | 每 session 的文件 checkpoint 策略 |
 
 ## 资源
@@ -68,10 +68,10 @@
 
 | 键 | 用途 |
 |---|---|
-| `transport` | Provider transport 调优 |
-| `retry` | 重试策略（`maxRetries`、延迟上限、`timeoutMs`） |
+| `transport` | Provider transport 调优（默认 `auto`） |
+| `retry` | 重试策略：`enabled`（true）、`maxRetries`（3）、`baseDelayMs`（2000，指数退避 2s/4s/8s）、`maxAgentDelayMs`（60000），以及 `provider.timeoutMs` / `provider.maxRetries` / `provider.maxRetryDelayMs`（60000）；`maxDelayMs` 已弃用，改用 `provider.maxRetryDelayMs` |
 | `httpProxy`, `httpIdleTimeoutMs` | HTTP 代理与空闲超时 |
-| `websocketConnectTimeoutMs`, `websockets`, `cacheWarming` | WebSocket 与 cache-warming 控制 |
+| `websocketConnectTimeoutMs`, `websockets`, `cacheWarming` | WebSocket 与 cache-warming 控制（`cacheWarming` 默认 `idle`） |
 | `sessionShareDestination` | 共享 session 的去向 |
 
 ## 终端与 TUI
@@ -82,11 +82,11 @@
 | `tuiMode` | 全屏与内联模式 |
 | `fullscreenExitOutput`, `fullscreenScrollbar`, `fullscreenCopyOnSelect`, `fullscreenWheelScrollLines` | 全屏行为 |
 | `keybindings` | 按键绑定覆盖（[tui.md](tui.md#快捷键)） |
-| `terminal` | 终端能力覆盖 |
-| `images` | 内联图像限制与缩放 |
-| `markdown` | Markdown 渲染选项 |
+| `terminal` | 终端能力覆盖：`showImages`（true）、`imageWidthCells`（60）、`clearOnShrink`（false）、`showTerminalProgress`（false）、`hyperlinks`、`images`、`trueColor` |
+| `images` | `autoResize`（true；缩至最大 2000x2000）、`blockImages`（false；不向 provider 发送图片） |
+| `markdown` | `codeBlockIndent`、`mermaid`（默认 `streaming`） |
 | `editorPaddingX`, `outputPad`, `autocompleteMaxVisible`, `showHardwareCursor` | 编辑器/布局 |
-| `externalEditor`, `shellPath`, `shellCommandPrefix`, `shellPool` | Shell 与编辑器集成 |
+| `externalEditor`, `shellPath`, `shellCommandPrefix`, `shellPool` | Shell 与编辑器集成（`shellPool`：一个长生命周期的池化 shell 跨调用复用，命令在子 shell 中隔离） |
 | `quietStartup`, `collapseChangelog` | 启动时的噪音 |
 
 ## Trust 与遥测
@@ -141,6 +141,12 @@ settings 文件形式只选择回合、token 与上下文预算，不影响工�
 其他已注册工具仍可通过 `--tools`、`tool_search`、MCP 或嵌套调用到达。
 `tools.broadSearchGuard`（默认 `true`）拒绝全文件系统搜索；只有工作流确实需要时
 才设为 `false`。
+
+`efficient` 还会改动四条 pir 独有的 `<rules>` 条目：保留对应硬门禁的三条
+（读前编辑、字面路径、广域搜索），只省略没有对应工具/agent 门禁的建议性最终
+自检（"Before finishing, re-read the task specification…"）。
+`performance.promptCache`（默认 `auto`，可选 `off`）控制 OpenAI 兼容 provider
+是否收到缓存提示。
 
 `PIR_READ_BEFORE_EDIT` 在两个预设中都控制读前门：
 

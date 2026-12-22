@@ -904,7 +904,7 @@ pub fn to_session_event_line(event: &SessionEvent) -> Result<String, serde_json:
 /// channel, so hosts that never touch the compaction internals (RPC, TUI,
 /// embedders) observe the lifecycle with the upstream wire shapes.
 pub fn summarization_retry_observer(
-    handlers: &Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    handlers: &Arc<notifications::SessionEventHandlers>,
     source: SummarizationRetrySource,
 ) -> crate::compaction::SummarizationRetryObserver {
     let events = Arc::clone(handlers);
@@ -1040,7 +1040,7 @@ impl AgentSession {
 /// did not emit one themselves (drop ordering guarantees the end event always
 /// follows the `compaction_start`).
 pub(super) struct CompactionRunGuard {
-    events: Option<Arc<std::sync::RwLock<Vec<SessionEventHandler>>>>,
+    events: Option<Arc<notifications::SessionEventHandlers>>,
     flag: Option<Arc<AtomicBool>>,
     /// `manual` | `threshold` | `overflow`.
     reason: &'static str,
@@ -1055,7 +1055,7 @@ impl CompactionRunGuard {
     /// `flag`/`events` are `None` for tests and host-less runs (no
     /// subscribers, nothing to flip).
     pub(super) fn start(
-        events: Option<Arc<std::sync::RwLock<Vec<SessionEventHandler>>>>,
+        events: Option<Arc<notifications::SessionEventHandlers>>,
         flag: Option<Arc<AtomicBool>>,
         reason: &'static str,
     ) -> Self {

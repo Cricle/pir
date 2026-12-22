@@ -292,6 +292,12 @@ Windows 的 CI 测试 job 用的是同一个思路：八个并行的 matrix job�
 
 ## 测试与脚本路径
 
+`tests/*.rs` 与 `tests/suites/*.rs` 并不是每个文件一个 cargo target：`autotests = false`
+关闭了自动发现，生成的 `tests/zz_merged_N.rs` harness 通过 `#[path = "..."] mod ...;`
+把文件拉进来。`scripts/which_harness.sh <suite|tests/path.rs>` 会打印某个文件所属的
+harness 与可直接粘贴的 `cargo nextest` 过滤命令；映射的唯一来源是生成器
+（`scripts/gen_merged_tests.ps1`），因此不在正文里重复整张表。
+
 过去遍历 `src/` 的闸门现在知道新的根：
 
 - `tests/unsafe_gate.rs` 使用完整的工作区相对键扫描 facade、引擎、TUI、phone-server 和
@@ -304,26 +310,36 @@ Windows 的 CI 测试 job 用的是同一个思路：八个并行的 matrix job�
 
 ## 文件大小：既有债务与针对新工作的规则
 
-三十个源文件超过 3,000 行（在此树上测量；`wc -l` 覆盖
-`crates/*/src` 和 `src`）。最大的是 `pir-tui/src/terminal.rs`（33.4k）、
-`pir-core/src/session_manager/mod.rs`（7.6k）、`pir-core/src/coding_agent/print.rs`
-（7.4k）、`pir-tui/src/messages.rs`（5.7k）、`pir-core/src/plugins/builtin/mcp.rs`
-（5.7k）、`pir-core/src/agent/agent_loop.rs`（5.5k）、`pir-tui/src/core.rs`（5.5k）
-以及 `pir-tui/src/altscreen_search.rs`（5.2k）。
+原先超过 5,000 行的九个源文件已拆成模块树。每个文件保留原路径作为
+facade，承载类型、常量与 imports，并用 `pub use <child>::*` 再导出子模块
+（与 `markdown.rs` + `markdown/`、`agent_session.rs` + `agent_session/` 同一布局）；
+子模块放在同名目录中，以 `use super::*` 开头。拆分后 `crates/*/src` 中已无
+超过 5,000 行的文件。原先的巨无霸现在是：
+`pir-tui/src/terminal.rs` 34.5k → 3.6k + 35 个模块、
+`pir-core/src/plugins/builtin/mode/mod.rs` 7.9k → 3.6k + 18、
+`pir-core/src/coding_agent/print.rs` 7.8k → 3.8k + 11、
+`pir-session/src/session_manager/mod.rs` 7.7k → 3.2k + 12、
+`pir-core/src/plugins/builtin/mcp.rs` 5.7k → 4.7k + 14、
+`pir-tui/src/messages.rs` 5.8k → 0.9k + 15、
+`pir-tui/src/core.rs` 5.5k → 1.4k + 20、
+`pir-core/src/agent/agent_loop.rs` 5.5k → 2.9k + 13 以及
+`pir-tui/src/altscreen_search.rs` 5.3k → 0.9k + 17。
 
-`terminal.rs` 是极端案例：它在同一个文件中承载了外部 overlay、overlay
-部件、作用域模型选择器和 session picker *以及* 无关的关注点
-（`grep '^pub struct'` 能找到 `ExternalOverlay`、`ExternalOverlaySlot`、
-`ScopedModelsSelector`、`Overlay`，……）。
+仍有二十七个源文件超过 3,000 行（在此树上测量；`wc -l` 覆盖
+`crates/*/src` 和 `src`）。最大的是
+`pir-core/src/coding_agent/package_manager.rs`（4.8k）、
+`pir-core/src/plugins/builtin/mcp.rs`（4.7k）、
+`pir-core/src/plugins/codemode.rs`（4.5k）、
+`pir-core/src/agent_session/plugin_services.rs`（4.3k）
+以及 `pir-tui/src/editor.rs`（4.3k）。
 
 **针对新工作的规则：不要向这些文件添加内容。** 把新代码放入新
 模块，并让大文件只保留被移出的调用点。让现有 `impl` 保持连贯的几行
 是狭窄的例外。
 
-**拆分它们刻意不在此处排期。** 这是一项大型机械性
-改动，会淹没与它一同落地的任何评审。如果要这么做，只从 `terminal.rs` 开始：
-把 overlay 类型移到 `overlay.rs`（约 2,000 行，可独立测试），同一改动中不落地
-任何其他内容。
+**进一步拆分刻意不在此处排期。** 拆分是一项大型机械性
+改动，会淹没与它一同落地的任何评审。做的时候一次只拆一个文件，
+用上面的 facade 模式保持公开路径稳定，不要混入行为改动。
 
 ## 验证拆分
 

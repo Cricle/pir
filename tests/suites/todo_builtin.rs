@@ -2377,7 +2377,13 @@ fn open_todo_overlay_repaints_when_the_state_changes_behind_it() {
         overlay.live_refresh(),
         "a state change behind the open overlay must repaint it"
     );
-    // `live_refresh` pins the new state, so the next tick is idle again
-    // (the TUI asks on every tick; a permanent true would defeat its cache).
+    // The predicate is pure: only a render pins the new state. The host asks
+    // it more than once per tick (live gate + repaint throttle), so the
+    // change must survive until the frame that paints it.
+    assert!(
+        overlay.live_refresh(),
+        "a change stays pending until the overlay renders it"
+    );
+    let _ = overlay.render(&overlay_context());
     assert!(!overlay.live_refresh());
 }

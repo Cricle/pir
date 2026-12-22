@@ -329,7 +329,7 @@ fn pir_core_uses_the_leaf_crate_for_shared_types() {
 // programming error surfaced immediately rather than a runtime condition.
 // The serde sites serialize the crate's own derive-only message/checkpoint
 // types into memory.
-const EXPECT_SITE_ALLOWLIST: [(&str, u32); 24] = [
+const EXPECT_SITE_ALLOWLIST: [(&str, u32); 23] = [
     // The repair pipeline moved from `pir-core/src/plugins/tool_repair/` into
     // the engine-free crate. The `Regex::new` site is the same literal-pattern
     // invariant documented above; the `types.rs` site serializes the crate's
@@ -426,7 +426,6 @@ const EXPECT_SITE_ALLOWLIST: [(&str, u32); 24] = [
     // diagnosis edits above it in `submit_prompt`/`user_message_already_rendered`,
     // then 8640 -> 8658 by the submit-echo registry's docs at that seam (same
     // site, same invariant).
-    ("crates/pir-tui/src/terminal.rs", 8658),
     // `guard.sender.is_none()` returns above, so the `as_ref()` in the same
     // locked scope is `Some`: the sender is read and used under one sink lock
     // with no intervening mutation. (This site surfaced when the file's

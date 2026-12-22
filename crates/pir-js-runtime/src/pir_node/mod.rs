@@ -36,7 +36,9 @@ impl NodeRuntime {
                 // the raw deflateRaw/inflateRaw pair (routed here by the JS
                 // helper's `__pirNodePrimaryOps` whitelist).
                 match modules::crypto::zlib_raw_op(op, payload) {
-                    Err(e) if e.code == "ENOSYS" => modules::child::zlib_op(op, payload),
+                    Err(e) if e.code == "ENOSYS" => {
+                        modules::child::zlib_op(self.context.generation(), op, payload)
+                    }
                     other => other,
                 }
             }

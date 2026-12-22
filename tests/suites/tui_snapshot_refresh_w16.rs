@@ -1,6 +1,6 @@
 //! D8 (W16-E): the TUI session root is a SOURCE, not a startup string.
 //!
-//! `docs/archive/env-audit-w14.md` §D8: the TUI captured the CLI-resolved session
+//! Env-audit W14 §D8: the TUI captured the CLI-resolved session
 //! directory once and never re-resolved it. The default layout is
 //! `<agent-dir>/sessions/<encoded-cwd>`, so after a runtime agent-dir change
 //! (`/reload`, a session switch in an embedder/test, a settings change) the

@@ -482,3 +482,84 @@ fn a_repaint_request_survives_until_the_next_refresh() {
     // A width change forces a frame regardless of the flag.
     assert!(entry.needs_render(40));
 }
+
+/// A component that always asks for live frames (the plan/foreman/subagent
+/// panels): its counters/elapsed clock move without input.
+struct LiveComponent {
+    renders: AtomicUsize,
+}
+
+impl OverlayComponent for LiveComponent {
+    fn render(&self, _context: &FactoryRenderContext<'_>) -> Vec<String> {
+        self.renders.fetch_add(1, Ordering::SeqCst);
+        vec!["live".to_string()]
+    }
+
+    fn live_refresh(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_live_overlay_repaints_at_the_live_cadence_not_every_tick() {
+    let start = Instant::now();
+    let component = Arc::new(LiveComponent {
+        renders: AtomicUsize::new(0),
+    });
+    let erased: Arc<dyn OverlayComponent> = component.clone();
+    let entry = Arc::new(ExternalOverlay::new(
+        1,
+        "live",
+        erased,
+        start + Duration::from_secs(60),
+    ));
+
+    // One active-loop tick: the live gate asks, the host throttle claims,
+    // then the cached frame is refreshed.
+    let tick = |now: Instant| {
+        if entry
+            .component()
+            .is_some_and(|component| component.live_refresh())
+            && entry.claim_live_refresh(now)
+        {
+            entry.mark_dirty();
+        }
+        entry.refresh_for_terminal(80, 24, None);
+    };
+
+    tick(start);
+    assert_eq!(
+        component.renders.load(Ordering::SeqCst),
+        1,
+        "the first live frame paints immediately"
+    );
+
+    // 15 more 16 ms active-loop ticks stay inside one live interval: the
+    // cached frame is reused instead of re-statting/re-reading the panel's
+    // source files 60 times a second.
+    for step in 1..16 {
+        tick(start + Duration::from_millis(16 * step));
+    }
+    assert_eq!(
+        component.renders.load(Ordering::SeqCst),
+        1,
+        "a live panel is not rebuilt once per active-loop tick"
+    );
+
+    tick(start + ExternalOverlay::LIVE_REFRESH_INTERVAL);
+    assert_eq!(
+        component.renders.load(Ordering::SeqCst),
+        2,
+        "the live cadence opens after 250 ms"
+    );
+
+    // An explicit repaint (a key, requestRender) is never throttled: it
+    // renders on the next tick even inside the live interval.
+    entry.mark_dirty();
+    tick(start + Duration::from_millis(260));
+    assert_eq!(
+        component.renders.load(Ordering::SeqCst),
+        3,
+        "explicit repaints bypass the live throttle"
+    );
+}

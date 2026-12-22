@@ -2,6 +2,364 @@
 
 ## Unreleased
 
+- **The RPC and server hosts now keep background tools alive and always answer
+  a prompt.** Both hosts ran each prompt on a throw-away current-thread
+  runtime without binding it to the session, so a `background: true` tool was
+  cancelled the moment the prompt settled — the same bug the SDK stream path
+  had. Both now call `AgentSession::set_background_runtime`. A prompt whose
+  run thread or runtime could not start writes an explicit error frame
+  instead of leaving the client waiting for a terminal event that was never
+  going to arrive, and `compact`/`new_session`/`switch_session`/`fork`/`clone`
+  flush queued session events before answering so a client never sees the next
+  command's events before the previous command's reply.
+- **Tearing a session down can no longer hang.** `abort`, session replacement,
+  `AgentSessionRuntime::dispose` and `Agent::shutdown` now share one bounded
+  `wait_until_idle_timeout`; a tool that ignores the abort signal used to
+  park the host forever. A storage replacement that times out reports it and
+  leaves the old session installed.
+- **Image generation: oversized timeouts are validated, credentials resolve
+  the same way everywhere, and aborts stay aborts.** `timeout_ms` is now
+  validated against a shared one-day ceiling (`MAX_IMAGE_TIMEOUT_MS`) before
+  any request is sent, and the `Instant + Duration` deadline is still checked
+  arithmetically: on a platform whose `Instant` saturates, an absurd value
+  would otherwise degrade into "poll forever" instead of failing. Both
+  OpenRouter entry points go through the shared `resolve_image_api_key`
+  chain, and the provider→env-var table is derived from
+  `ai::auth::env_api_keys` (which also fixes `google-vertex` pointing at the
+  wrong variable). Every adapter now reports `AiError::Aborted` for an
+  aborted signal instead of a generic provider failure.
+- **SDK statistics use the session's own fold.** The SDK's paged-prefix
+  aggregation re-implemented the session's accounting and had drifted (it
+  never recomputed `tokens.total`); both now share
+  `agent_session::{add_stored_message_to_stats, add_usage_to_stats}`.
+- **Resources and hot paths**
+  - A live external overlay no longer pins the event loop at the 16 ms active
+    cadence: it contributes its own 250 ms deadline to the wait, and the theme
+    snapshot handed to native factories is cached by
+    `(theme name, Theme::generation())` instead of being rebuilt every tick.
+  - The todo overlay tracks a per-session `revision` instead of fingerprinting
+    the whole state twice per tick.
+  - Session-context pushes compute the base credential env-name set once
+    instead of rebuilding it from `env_api_keys::all()` on every push. (A
+    `(mtime, size)` content-read cache was tried and reverted: it hides a
+    same-length rewrite that restores the timestamp, which the P3-新-2
+    guarantee exists to catch.)
+  - Session-event interest is an atomic bitmask on the handlers, so the append
+    path no longer takes a global lock and `retain`s it.
+  - SDK tool-update dedupe hashes `(tool_call_id, partial)` straight into two
+    `DefaultHasher`s instead of formatting a large string per update.
+  - `RenderScheduler` gained `forget`/`clear`/`slot_len`; a removed widget,
+    a replaced footer/header, and a session reset now retire their slots
+    instead of leaving one dead key per registration generation.
+  - The overlay's line cache compares fingerprints instead of cloning the
+    full line vector twice per refresh.
+  - Journal temp files carry a process-wide sequence number, so two atomic
+    writes in the same millisecond can no longer collide.
+  - `home_dir` has one implementation in `pir_ai_types::paths`.
+- **Structure: seven oversized modules were split behind unchanged public
+  paths** (facade file + same-named directory + glob re-export), as mechanical
+  moves with no behavior change: `agent_session/prompt_loop.rs` (4018 →
+  3327 + `ephemeral`/`recovery`/`pending`/`projection`/`admission`),
+  `pir-tui/src/editor.rs` (4262 → 3642 + `word`/`wrap`),
+  `plugins/host.rs` (4073 → 2872 + `dialogs`/`terminal_input`/`dispatch`/
+  `registry`), `plugins/codemode.rs` (4491 → 3946 + `output`/`source`/
+  `events`), `sdk/agent.rs` (2751 → 2475 + `stream`/`stats`),
+  `agent_session/plugin_services.rs` (4343 → 3529 + `native`), and
+  `coding_agent/package_manager.rs` (4832 → 4506 + `version`).
+
+- **Whole-workspace review: eleven defects fixed, each pinned by a test.**
+  An independent read-only audit of every crate (engine, TUI, durable
+  storage, JS runtime, provider layer) found the items below; every fix is
+  covered by a regression that was verified to fail before it.
+  - **A whitespace-only composer crashed the TUI on Enter.** `trim_in_place`
+    derived `start` from the original length but `end` from the trimmed tail,
+    so `"   "` gave `start = len, end = 0`; the old order truncated to `end`
+    (emptying the buffer) and then ran `drain(..start)` on the empty string,
+    panicking with "range end index out of range". The bounds are computed
+    first now, and an all-whitespace input returns empty.
+  - **A script could make the JS host allocate gigabytes outside the QuickJS
+    heap cap.** `options.outputLength` (SHAKE XOF) accepted up to 2^32-1 and
+    `randomBytes(n)` up to 2^31-1, both reaching `vec![0u8; n]` on the RUST
+    heap where the 128 MiB engine cap does not apply. A shared
+    `MAX_HOST_BUFFER_BYTES` (64 MiB) now bounds every crypto host allocation,
+    in both the typed and the JSON entry points. The same class of bug in
+    `zlib`: a caller `maxOutputLength` REPLACED the 32 MiB decompression
+    budget instead of being clamped to it, so `inflateSync(bomb, {
+    maxOutputLength: 1e15 })` expanded a small bomb into host OOM. The
+    effective limit is now the smaller of the two.
+  - **The extension bytecode cache could load planted bytes as bytecode.**
+    Cache hits went straight to `unsafe Module::load` on whatever the
+    extension-writable cache directory contained; the SAFETY comment claimed
+    a validation that only the embedded-shim path performed. Every cache file
+    now carries its own envelope (magic + format + length + SHA-256) and a
+    hit is only accepted when all four check out, so a truncated, tampered or
+    foreign file is a miss (and is removed). The read is also BOUNDED
+    (`take`/metadata) instead of `fs::read`-ing a multi-GiB file before the
+    16 MiB check.
+  - **`fetch()` had no deadline at all.** The client had neither a total nor
+    a connect timeout and the JS payload never sent `timeoutMs`, so a host
+    that accepted the socket and never answered parked a worker (and one of
+    the 64 fetch slots) forever. A 300 s default total deadline is applied
+    when the caller states none, plus a 30 s connect timeout.
+  - **`AWS_ACCESS_KEY_ID` was treated as a Bedrock API key.** It sat in the
+    generic `env_api_keys::BEDROCK` list, so `ApiKeyAuth::resolve` handed it
+    to the adapter as `options.api_key` and Bedrock sent `Authorization:
+    Bearer <access-key-id>` instead of signing with SigV4 — the real
+    credential chain (which also needs `AWS_SECRET_ACCESS_KEY`) never ran.
+    Only the bearer token is a generic Bedrock credential now.
+  - **Image/classifier POSTs retried twice by default.** The adapters
+    documented "no automatic retries" (each generation bills and creates a
+    resource) but left `max_retries = None`, inheriting the provider client's
+    `DEFAULT_PROVIDER_MAX_RETRIES = 2`; a 503 or a dropped connection after
+    acceptance resubmitted the generation up to two more times. The
+    image/classifier seam now defaults to zero.
+  - **A zero-byte writer lock locked a session out permanently.** `acquire_at`
+    created the lock with `create_new` and then ignored the body write's
+    result, so a full disk left an unparseable lock that
+    `parse_lock_owner` classifies `Live` — never reclaimable. Publishing is
+    all-or-nothing: a failed body write removes the file and reports "no
+    lock".
+  - **A torn sidecar tail could make a durable store unopenable.** A crashed
+    write leaves an unterminated fragment that read-only recovery skips;
+    appending the next record straight onto it fused both into one
+    unparseable line. (Terminating the fragment with `
+` is no better: it
+    becomes a COMPLETE unparseable line, which recovery reports as
+    corruption.) `append_file` now truncates back to the last newline before
+    appending — on an append handle that carries only `FILE_APPEND_DATA` on
+    Windows, so the repair reopens for writing and only a store that was
+    already torn pays the extra open.
+  - **Fork ancestry walks could spin forever holding the storage lock.**
+    Nothing rejects a conversation whose `parent` names itself, but every
+    read that materializes history walked `parent` in a bare loop — memory
+    (three walks), SQLite (four) and the JSONL delegate. Each now stops at
+    the first repeated conversation.
+  - **A transient `metadata()` error poisoned a healthy durable store.**
+    `open` and `commit` folded every stat failure to `0`; the next integrity
+    check then read the real length and reported "changed externally",
+    poisoning an instance that had written nothing. `NotFound` still maps to
+    0 (an external delete IS an integrity change); any other error is
+    propagated.
+  - **TUI thread/correctness fixes.** `WorkerCommandSender::send` used
+    `blocking_send` when the queue was full, but the loop runs inside
+    `Runtime::block_on`, where Tokio's blocking-send PANICS ("Cannot block the
+    current thread from within a runtime") — it is a `try_send` retry now.
+    OSC 9;4 progress was written to `stdout()` directly from the UI thread
+    (bypassing the writer queue and its stdout lock; it goes through
+    `Terminal::write_owned`). Clipboard WRITES ran synchronously on the event
+    loop (native lock, then a child process waiting up to 5 s), and the
+    copy-on-select path even held the alt-screen mutex across that wait; both
+    now hand the text to a side thread and report the outcome as a notice.
+    A new session's transcript also syncs its parent directory, like the
+    rewrite path already did.
+
+- **Review round two: the same fixes, deduplicated.** Re-reading round one
+  turned up two helpers written *next to* an existing correct implementation,
+  and two defects the round-one work left open. Reuse first:
+  - **`append_file` reuses `truncate_torn_tail`** instead of carrying its own
+    back-scan (`complete_prefix_len`). Both answered "where does the last
+    complete line end?"; the shared one also scans in a fixed-size chunk
+    buffer and already owns the reopen-for-write that an append handle needs
+    on Windows.
+  - **`/copy` logic went back to `slash.rs`.** `actions.rs` had re-derived the
+    four transcript strings from the raw text and a count, duplicating
+    `CopyOutcome`. The enum now owns its notice (`CopyOutcome::notice`), and
+    the action layer only supplies the clipboard sink.
+  - **The seven fork-ancestry cycle guards are one `Ancestry`.** `memory`
+    (three walks) and `sqlite` (four) each had their own `HashSet::insert`
+    loop; `Ancestry::first_repeat` is the single implementation, and the
+    SQLite walks — previously untested — got the same cycle regression.
+  - **[HIGH] A clipboard failure no longer discards queued steering.**
+    `WorkerEvent::Error` ends the run state, which CLEARS `pending_steering`
+    and `pending_follow_up`: a failed copy would silently drop text the user
+    had already queued. The report goes out as `WorkerEvent::Status`, which
+    only appends a notice. The trade-off is that the failure renders with the
+    neutral Status kind rather than Warning; adding a `Notice(kind, text)`
+    event variant would touch 22 match sites, so it is recorded here instead.
+    `copy_active_selection` (mouse gesture) now shares the same off-thread
+    delivery helper rather than blocking the loop for up to 5 s itself.
+  - **`transport` honours `NO_PROXY`.** The provider client built its proxy
+    with `Proxy::all(url)` and silently dropped the environment exclusion
+    list; it now passes `.no_proxy(reqwest::NoProxy::from_env())`, matching
+    the other client in the same file.
+  - **Five OAuth error paths route their body through
+    `redact_oauth_body_text`.** Radius discovery + `oauth_error`, Kimi
+    Coding, Meta and GitHub Copilot (models body and policy 429) used to
+    embed the raw response body, which can carry an access token, a code or a
+    refresh token into a log or a UI error.
+  - **The phone server's subscriber gauge stops over-counting.**
+    `broadcast_to` reports `(delivered, evicted)`; the two callers that keep
+    the session alive now subtract `evicted`, and the session-removal caller
+    is documented as exempt (it drops the counter wholesale). The non-Unix
+    permission downgrade in `store.rs` now warns once instead of silently
+    leaving a token file world-readable.
+  - **The crypto shims reject an over-budget size before crossing into
+    Rust.** `crypto_shim.js.txt` now carries the same 64 MiB
+    `PIR_MAX_HOST_BUFFER_BYTES` as the host, in `pirParseHashOutputLength`,
+    `pirOneShotOutputLength` and `randomBytes`, so `randomBytes(256 MiB)`
+    raises `ERR_OUT_OF_RANGE` naming the limit instead of the generic
+    `EINVAL` the Rust guard produced. Both embedded layers were regenerated
+    and the deflate GOLDEN table updated; `node:crypto` is also served from
+    its AOT bytecode blob, so `pir-gen-bytecode` had to run too — editing the
+    JS source alone is silently ignored.
+
+- **Review round three: the remaining backlog, re-checked before it was built.**
+  Of the eleven items round two deferred, six turned out to be false positives
+  or already-correct behaviour, and one (the MCP `Debug` derives) was real but
+  in a different place than expected. Six defects were fixed; each has a
+  regression that was verified to fail before the fix.
+  - **Image models ignored a stored OAuth credential.** `resolve_image_api_key`
+    read only the api-key shape (`resolve_provider_auth`, which maps a
+    non-`ApiKey` credential to `None`) and its throwaway provider never
+    implemented `oauth_flow()`. So `pir auth login openai` left every image
+    request reporting "No API key for provider", while `docs/providers.md`
+    promises "stored OAuth before a stored API key" for every request. The
+    image path now mirrors the text path: a stored OAuth entry is refreshed
+    through the provider's flow and turned into a request credential first, and
+    only then does the api-key/env chain run. The flow comes from the registry's
+    own `oauth_flow_for`, so there is no second list of image-capable OAuth
+    providers.
+  - **The restore guard painted queued frames onto the restored main screen.**
+    `TerminalRestoreGuard` is a local declared after `app`, so on an early `?`
+    return or a panic unwind it drops FIRST — leaving the alternate screen —
+    and `Terminal::drop` only runs afterwards, where it merely sets the writer's
+    `closed` flag. The still-running writer thread then drained its queue onto
+    the main screen. The happy path never showed this because
+    `cleanup_terminal_surface` calls `TuiCore::stop` (flush → cursor → close)
+    before leaving the alternate screen. The guard now holds the frame writer
+    and runs that same drain before restoring.
+  - **Three agent-dir locks were reclaimed on age alone.** The auth, trust and
+    settings/models locks all said "its owner process died" while only
+    comparing mtime (30 s / 10 s / 10 s), so a process that held one while
+    doing something slow had it deleted and two writers interleaved. Every one
+    of those tokens already starts with the owner's pid; one shared predicate
+    (`config::settings::lock_is_reclaimable`) now requires both the age window
+    and a provably gone pid, through the existing `process_probe`. A body
+    without a readable pid (an older build's format) keeps the age-only answer
+    so legacy locks are not stranded.
+  - **A custom provider claimed `OPENAI_API_KEY`.** The `else` arm of
+    `build_provider_from_model_refs` serves every id the built-in table does not
+    list (custom entries, `models.json`, dynamic registration) and advertised
+    `OPENAI_API_KEY` as its env source — so an ambient OpenAI key, exported for
+    the real provider or inherited from CI, was accepted as that endpoint's
+    credential and sent to it. The name is now derived from the provider id
+    (`ACME_GATEWAY_API_KEY`), the convention `CatalogProviderEntry::env_keys`
+    already uses.
+  - **Streaming zlib sessions leaked without bound.** `SESSIONS` is a
+    process-global table with no cap and no generation tag. The JS shim closes a
+    session only from `destroy()`/`close()`/`reset()`, and QuickJS has no
+    finalizer, so `const s = zlib.createInflate(); s.write(chunk);` and a dropped
+    handle left a decoder plus up to 64 KiB of buffered input resident forever;
+    `/reload` reclaimed nothing. Sessions now carry the opening generation, the
+    table is capped at 256 (`EMFILE`, like the fs/sqlite handle caps), and
+    `release_host_generation` reclaims a torn-down runtime's sessions.
+  - **MCP OAuth payloads printed live credentials through `{:?}`.**
+    `OAuthTokens`, `OAuthClientInformation`, `McpOAuthState`, `McpOAuthSettings`,
+    `McpOAuthConfig` and `ProviderAuth` derived `Debug` while holding the
+    access/refresh/id token, the client secret, the PKCE verifier and the OAuth
+    state nonce — and those types reach `{:?}` on failure paths. Each now has a
+    manual redacting impl, matching what `OAuthCredential` and `ApiKeyCredential`
+    already do in `ai::auth`.
+  - **Documented `NO_PROXY`.** Round two made the provider client honour it but
+    `docs/environment-variables.md` only listed `HTTPS_PROXY`/`HTTP_PROXY`.
+
+- **Review round four: the lock story, finished.** Round three gave the three
+  agent-dir lock stores a pid-liveness check but left two halves undone, and the
+  MCP OAuth locks had never been touched at all.
+  - **A takeover could delete a lock that had just been re-published.** All
+    three stores decided "stale" and then called `remove_file` with nothing in
+    between, so a peer that reclaimed the same lock in that window had its fresh
+    lock deleted, leaving both writers believing they held it. The stores now
+    call one atomic step, `reclaim_if_owner_is_gone`, which re-reads the body and
+    only unlinks when it is byte-for-byte unchanged — the same
+    read/decide/reread/remove shape as `pir-session`'s
+    `reclaim_provably_dead_session_lock` (only the token FORMAT differs, so the
+    parser is the one part not shared). A test hooks the exact window between
+    decision and unlink and asserts the peer's lock survives.
+  - **The auth store's sync and async lock loops were the same 35 lines twice.**
+    They differed in exactly one line each (`std::thread::sleep` vs
+    `tokio::time::sleep(..).await`). The waiting has to stay separate — a sync
+    caller must not await and an async caller must not block its worker thread —
+    so the split is a `LockStep` decision (`Acquired`/`Retry`/`Wait`/`Fatal`)
+    that each loop drives with its own sleep. Everything worth getting right
+    once now lives there: the atomic stale takeover, the timeout wording, the
+    transient-retry cap.
+  - **An MCP OAuth lock was reclaimed on age alone.** `acquire_lock` compared
+    the lock directory's mtime and never read the `owner` marker it writes, so a
+    second process could tombstone a healthy lock while the first refresh was
+    still in flight. That is why `REFRESH_LOCK_STALE` had been stretched past
+    the HTTP timeout, and why the sign-in lock passes `timeout + 60s` — a longer
+    window was the only defence. The marker's first field is the owner pid, so
+    the decision now needs the age AND a provably gone owner, and the owner is
+    re-read before the rename so a lock re-published in that window is not moved
+    into the tombstone. These locks had no test coverage at all; two now pin the
+    owner decision and the age/owner combination.
+  - **The image credential test seam follows the naming convention.**
+    `resolve_image_api_key_with_storage` is now
+    `resolve_image_api_key_for_test` with `#[doc(hidden)]`, like the other
+    `_for_test` seams in `ai/`.
+
+- **SDK: a streaming prompt no longer strands background work, and every
+  stream terminates as documented.** Five lifecycle bugs in the embeddable
+  facade:
+  - `prompt_stream` ran each prompt on a throw-away runtime, so a
+    `background: true` tool call was cancelled when the prompt settled (the
+    non-streaming `prompt` path already used the long-lived worker). Detached
+    calls are now spawned on that worker via
+    `AgentSession::set_background_runtime`, so their `BackgroundToolEnd` and
+    persisted `backgroundToolResult` still arrive after `AgentSettled`.
+  - The busiest rejection path called `tokio::spawn` from a synchronous API,
+    panicking when an embedder called `prompt_stream` (or hit the busy
+    rejection) with no runtime on the thread. The terminal pair is now also
+    deliverable from a plain thread.
+  - A failed agent-thread/runtime spawn, or a panicking run, could end a
+    stream without its terminal events. A witnessed terminal path now sends
+    `PromptRejected`/`AgentOutcome` + `AgentSettled` exactly once on every
+    exit, including panic unwinds.
+  - `AgentSessionRuntime::dispose` waited unboundedly for an aborted run. The
+    settle wait now shares `shutdown`'s 2 s budget, still tears extensions
+    down, then reports the timeout.
+  - The stream's event channel could stay open past `AgentSettled` when a
+    detached tool kept the loop's event handler (and thus a `Sender`) alive;
+    the handler now holds a weak sender and the run detaches its sink before
+    the terminal sends, so `StreamExt::collect()` always terminates and the
+    last event is always the terminal one. Docs now state that dropping a
+    `prompt` future does not cancel the run, and that `reset` rejects
+    `SessionMode::None` agents.
+- **An idle TUI session no longer repaints at 60 fps.** Stale deferred block
+  ids are pruned when their block disappears from the frame, and the writer's
+  drop-keyframe recovery consumes the epoch its own enqueue produced, so a
+  quiet session stops rebuilding the same frame. Live external overlays
+  (plan/foreman/subagent/todo) now rebuild their cached frame at the 4 Hz live
+  cadence instead of once per 16 ms active tick, and a paged `LoadOlder`
+  request can no longer be dropped while its loading latch is set. Together
+  these remove the self-sustaining idle loops that kept one CPU core busy
+  overnight. A native custom renderer that panics now fails its own job
+  instead of killing the render worker (which used to leave its slot busy and
+  the loop re-issuing the job).
+- **Docs: the handbook now covers the runtime internals, builtin contracts and
+  settings details it used to link out for.** `docs/extensions.md` +
+  `docs/zh/extensions.md` gained a "Runtime internals" chapter (native value
+  bridge, Rust Node builtins, AOT shim bytecode, disk bytecode cache, module
+  resolution and sandbox roots, timing phases, dispatch budgets, heap-cap
+  behavior, queue bounds, `node:v8` diagnostics); `docs/builtins.md` +
+  `docs/zh/builtins.md` gained the `todo` status machine and replay contract,
+  `memory` policy keys, `context-mode` execution limits and a `tool-repair`
+  configuration section; `docs/settings.md` (+ zh) spells out the retention /
+  compaction / retry / terminal / images fields and the `efficient` prompt-rule
+  change; `docs/providers.md` (+ zh) adds the `compat` knob list and virtual
+  model registration fields. Every fact is checked against the current code.
+- **Docs: the archive is gone and the handbook links only to pages it ships.**
+  `docs/archive/` and `docs/zh/archive/` (63 tracked files of plans, audits and
+  superseded specs) were deleted. Every live page, root file, test comment and
+  site data comment that pointed there was rewritten to point at the shipped
+  page or in-tree source instead (the `Upstream sync (pi v1.8.0)` changelog
+  section, `docs/builtins.md`, `clients/pi-phone-pwa/PROTOCOL.md` →
+  `docs/remote.md`, `scripts/which_harness.sh`).
+  The catalog count that had drifted in five files (1,775 vs the pinned 1,780
+  in `tests/suites/ai_catalog_full_w10.rs`) is now 1,780 in `README.md`,
+  `docs/providers.md`, `docs/zh/providers.md`, `MAPPING.md` and the site
+  fallback; `python -I scripts/check_docs.py` is clean.
 - **Plan mode submits a decision-ready panel and a blocked, not-failed, tool
   call.** A new plan submission now opens the plan approval panel
   immediately (`plan_panel_open` bus channel → `builtin:plan`, skipped without
@@ -92,6 +450,18 @@
   installs the allocator, `zz_merged_8` no longer declares it, and
   `scripts/gen_merged_tests.ps1`, `Cargo.toml`, the CI target fallback, and the
   harness tooling know about the extra target.
+- **Structure: the nine >5,000-line source files are now module trees.**
+  `pir-tui/src/terminal.rs` (34.5k), `pir-core/src/plugins/builtin/mode/mod.rs`
+  (7.9k), `pir-core/src/coding_agent/print.rs` (7.8k),
+  `pir-session/src/session_manager/mod.rs` (7.7k), `pir-tui/src/messages.rs`
+  (5.8k), `pir-core/src/plugins/builtin/mcp.rs` (5.7k),
+  `pir-tui/src/core.rs` (5.5k), `pir-core/src/agent/agent_loop.rs` (5.5k) and
+  `pir-tui/src/altscreen_search.rs` (5.3k) each keep their historical path as a
+  facade of types/consts/imports plus `pub use <child>::*`, with the impl blocks
+  and free functions in a same-named directory (`use super::*` in every child).
+  No `crates/*/src` file is above 5,000 lines any more. Pure moves and
+  visibility adjustments: no behavioural change, no public path change, and the
+  `session` / `print` feature gates follow their items into the children.
 
 ## 0.3.5-rc.4 (2026-12-17)
 
@@ -660,10 +1030,9 @@ no task states.
   `PIR_EXT_JIT`, `PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS`), and dropped the
   whole image-generation API section from `providers.md`. `docs/zh/README.md`
   claimed the two trees were one-to-one, which was not true.
-- Removed `docs/zh/archive/superseded/hooks.md`: a stale Chinese copy that still
-  described `pi.on` as **fail-closed** while the live page says **fail-open**.
-  The English side has no such archived copy (the page was promoted out of the
-  archive), so the Chinese one was the only place the wrong semantics survived.
+- Removed the stale Chinese `hooks.md` copy: it still described `pi.on` as
+  **fail-closed** while the live page says **fail-open**; the page is
+  deliberately English-only.
 - Stale pointers repaired: `docs/durable-spec.md` pointed at the v1.5.2 drift
   audit as if it were current (v1.8 supersedes it); `MAPPING.md`, `RESULTS.md`,
   the PWA `PROTOCOL.md` and `scripts/catalog-README.md` referenced archived
@@ -686,7 +1055,7 @@ no task states.
   device pairing, the four `/phone-*` commands, the PWA's feature and command
   matrix, the session pool, configuration, and the security model. The phone
   material was previously only in `remote.md` and the superseded
-  `archive/superseded/phone-server.md`; the operational half now lives in one
+  superseded phone-server page; the operational half now lives in one
   place there, and `remote.md` keeps the wire protocol, so the two cannot
   disagree about what a flag defaults to.
 - `check_pwa.py` is new. The PWA has no bundler and there is no node on the
@@ -974,9 +1343,8 @@ plugin can define.
 
 ### Upstream sync (pi v1.8.0)
 
-The port's upstream baseline moved from v1.5.2 to v1.8.0. The audit is
-[`docs/archive/upstream-drift-status-v1.8.md`](docs/archive/upstream-drift-status-v1.8.md);
-this list is the behavior a user can observe:
+The port's upstream baseline moved from v1.5.2 to v1.8.0; this list is the
+behavior a user can observe:
 
 - `feat(mcp)`: `mcp.json` gained `protocol` (`auto` | `2026-07-28`). `auto`
   runs the `initialize` handshake first and retries with `server/discover`
@@ -1570,7 +1938,7 @@ alias:
   `#[path]` graph (PIR-QE-002 option 1).
 - Runtime fork lifecycle fixture pins `session_before_fork` before the new
   `session_start` (PIR-SDK-014 residual).
-- `docs/upstream-drift-status.md` records the v1.5.2 audit: 641 commits, 130
+- The v1.5.2 drift audit recorded 641 commits, 130
   touching ported source (12 Landed / 22 Partial / 54 Open / 40 N/A / 2
   Unverified), with the follow-up list and deferred feature families.
 - Merged-harness env isolation (TEST-2): suites that re-point the process-global
@@ -1699,9 +2067,8 @@ the serialized wire shape is unchanged).
   tools in a full build (9 core + 13 default-active builtins), with the
   `efficient` profile / `--tools read,bash,edit,write` parity levers and
   `--no-extensions` spelled out (PIR-BIN-062/063 closed as documented
-  deviations; `docs/archive/superseded/FEATURES.md` §3.1,
-  `docs/archive/superseded/performance-profiles.md`,
-  `docs/system-prompt-audit.md` §4.1).
+  deviations; the superseded feature contract, performance profiles and the
+  system-prompt audit §4.1).
 
 ### tests and infrastructure
 
@@ -1717,8 +2084,8 @@ the serialized wire shape is unchanged).
 
 A/B parity pass against upstream `pi` 1.4.0 (TUI, CLI, sessions, providers,
 streaming, SDK) plus a Windows portability pass. No breaking changes;
-`docs/archive/superseded/FEATURES.md` §5b records the resource bounds this release
-makes visible.
+The resource bounds this release makes visible are documented on the pages of
+the features they apply to.
 
 ### performance
 

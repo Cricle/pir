@@ -324,12 +324,6 @@ def check_site_fallback() -> None:
 # `field-verification.md` are copied out of a real terminal, and that terminal's
 # provenance row holds an absolute path — including the session directory, whose
 # name encodes the checkout path (`--C--wp-empt…`). One reached publication.
-#
-# `docs/archive/` is deliberately exempt: it is historical material, declares
-# itself "not checked for accuracy" in the index, and legitimately quotes paths
-# as examples — a case-sensitivity entry reads `` `c:\proj` vs `C:\Proj` ``, and
-# an RPC sample carries `"/Users/me/work"`. Making the gate fire on those would
-# force edits to recorded history to satisfy a lint.
 PRIVATE_PATH_MARKERS = ("C:\\", "\\\\?\\", "AppData")
 
 

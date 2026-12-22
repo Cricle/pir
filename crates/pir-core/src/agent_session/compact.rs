@@ -361,6 +361,41 @@ impl AgentSession {
         }
     }
 
+    /// [`Self::wait_until_idle`] with a DEADLINE: `true` when the session
+    /// reached idle, `false` when `timeout` elapsed first.
+    ///
+    /// Teardown paths must never wait forever on a tool that ignores its abort
+    /// signal (the SDK's `shutdown`/`dispose` and the RPC lifecycle commands
+    /// all share this budget). The caller decides what a timeout means: report
+    /// it, or leave the storage swap undone.
+    pub async fn wait_until_idle_timeout(&self, timeout: std::time::Duration) -> bool {
+        // `checked_add`: a caller-supplied duration near `u64::MAX` seconds
+        // would panic on overflow, and a teardown helper must not be the
+        // thing that crashes the host. `None` means "effectively unbounded",
+        // which still returns on the next idle release.
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.session_state() == SESSION_IDLE {
+                return true;
+            }
+            match deadline
+                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Some(remaining) => {
+                    if tokio::time::timeout(remaining, notified).await.is_err() {
+                        // A wakeup can race the deadline; re-check the claim
+                        // once before reporting the timeout.
+                        return self.session_state() == SESSION_IDLE;
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
     /// The manual compaction body ([`Self::compact`] wraps it with the
     /// `compaction_start`/`compaction_end` session events). Returns the
     /// compaction result plus the estimated token count of the rebuilt
@@ -1522,7 +1557,7 @@ impl AgentSession {
 /// live session and retries the threshold check under the run-start identity
 /// gate instead of re-applying the old context to a possibly swapped slot.
 async fn emit_threshold_compaction_persistence_failure(
-    session_events: &Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    session_events: &Arc<notifications::SessionEventHandlers>,
     plugins: &Option<Arc<crate::plugins::PluginHost>>,
     run: &mut CompactionRunGuard,
     error_message: Option<String>,

@@ -410,7 +410,9 @@ pub async fn fetch_models_at(
     if !response.ok() {
         return Err(AiError::Authentication(format!(
             "{} {}: {}",
-            response.status, "HTTP", response.body
+            response.status,
+            "HTTP",
+            redact_oauth_body_text(&response.body)
         )));
     }
     // Some Individual accounts return false for every picker flag despite
@@ -459,7 +461,8 @@ pub async fn enable_model_at(base_url: &str, token: &str, model_id: &str) -> AiR
     if response.status == 429 {
         return Err(AiError::Authentication(format!(
             "{} HTTP: {}",
-            response.status, response.body
+            response.status,
+            redact_oauth_body_text(&response.body)
         )));
     }
     Ok(response.ok())

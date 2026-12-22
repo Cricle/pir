@@ -613,10 +613,13 @@ pub fn render_footer_into(width: usize, state: &FooterState, out: &mut Rows<'_>)
     }
 }
 
+/// The home directory the footer collapses `cwd` against.
+///
+/// Shared resolution (`pir_ai_types::paths::home_dir`): Windows prefers
+/// `USERPROFILE`, elsewhere `HOME` wins, and empty values are skipped — so a
+/// footer path is shortened exactly when the tools expand `~` against it.
 fn home_dir() -> Option<String> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
+    pir_core::ai::types::paths::home_dir().map(|home| home.to_string_lossy().into_owned())
 }
 
 /// The complete render input set of one footer row batch: the whole

@@ -404,6 +404,32 @@ pub fn copy_count_argument(args: &str) -> Result<Option<usize>, String> {
     }
 }
 
+impl CopyOutcome {
+    /// The transcript notice this outcome produces.
+    ///
+    /// Lives next to the enum so the /copy wording has ONE definition: the
+    /// action layer used to re-derive the same four strings from the raw text
+    /// and count, which meant adding an outcome (or rewording one) had to be
+    /// done twice.
+    pub fn notice(self) -> (crate::app::NoticeKind, String) {
+        use crate::app::NoticeKind;
+        match self {
+            Self::Copied => (
+                NoticeKind::Status,
+                "Copied the last agent message to the clipboard".to_string(),
+            ),
+            Self::CopiedMessages(count) => (
+                NoticeKind::Status,
+                format!("Copied {count} agent messages to the clipboard"),
+            ),
+            Self::NothingToCopy => (NoticeKind::Warning, "No agent message to copy".to_string()),
+            Self::ClipboardUnavailable => {
+                (NoticeKind::Warning, "Clipboard unavailable".to_string())
+            }
+        }
+    }
+}
+
 /// Run `/copy [count|all]` against a transcript using `writer` as the
 /// clipboard sink. `writer` returns `false` when the clipboard is
 /// unavailable; production passes [`super::clipboard::write_text`], tests pass

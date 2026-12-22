@@ -297,7 +297,7 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // registering a `todo` tool / `todos` command omits this builtin. Absent
     // in a build without the `todo` feature, so `builtin:todo` reports the
     // unknown-builtin error there. v1 scope (no TUI panel, no i18n, no
-    // settings): `docs/todo-builtin.md`.
+    // settings): `docs/builtins.md` §todo.
     #[cfg(feature = "todo")]
     builtin_def(pir_plugin_api::builtin_names::TODO, new_todo_plugin, None),
     // The embedded `cm-memory` engine: the model-facing `memory` tool with a

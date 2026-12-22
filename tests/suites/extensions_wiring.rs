@@ -776,7 +776,7 @@ mod shim_deflate {
         ),
         (
             "crypto_shim.js.txt",
-            "7bbe9b8f22f5a7924fead913e3b94385fb15511ccb6ec14a3e58401e52f55ccf",
+            "888adf41ab6b7462a0e175eebea34faae53526a30fe742f86c76141ce82449b9",
         ),
         (
             "dgram_shim.js.txt",

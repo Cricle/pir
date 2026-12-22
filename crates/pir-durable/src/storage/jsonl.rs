@@ -1040,10 +1040,15 @@ impl JsonlStorage {
             .filter(|(_, live)| **live)
             .map(|(id, _)| *id)
             .collect();
-        let main_len = tokio::fs::metadata(&self.main_path)
-            .await
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        // The watermark must be a REAL byte count, never a fallback: a
+        // transient metadata error folded to 0 would make the very next
+        // `commit` read the true length, see a mismatch, and poison a healthy
+        // store. Failing the open is recoverable; poisoning is not.
+        let main_len = match tokio::fs::metadata(&self.main_path).await {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(StorageError::io("main log watermark", error)),
+        };
         *self.main_len.lock().await = main_len;
         Ok(())
     }
@@ -1305,10 +1310,15 @@ impl CommitShared {
         let _guard = self.commit_lock.lock().await;
         ensure_usable(&self.closed, &self.poison).await?;
         let expected_len = *self.main_len.lock().await;
-        let actual_len = tokio::fs::metadata(&self.main_path)
-            .await
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        // Distinguish "the file is gone" (an external delete → real integrity
+        // change) from "metadata failed" (a transient IO error). Folding both
+        // to 0 made a momentary stat failure poison a healthy store even though
+        // this commit wrote nothing.
+        let actual_len = match tokio::fs::metadata(&self.main_path).await {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(StorageError::io("main log integrity check", error)),
+        };
         if actual_len != expected_len {
             return Err(poison_error(
                 &self.poison,
@@ -1683,8 +1693,35 @@ fn parse_json<T: for<'de> Deserialize<'de>>(
 }
 
 async fn append_file(path: &Path, data: &[u8], sync: bool) -> std::io::Result<()> {
+    // Never concatenate a new record onto a TORN tail.
+    //
+    // Recovery opens sidecars with `repair_tail = false` (a read-only scan must
+    // not cut bytes a concurrent writer has not newline-terminated yet), so a
+    // crash mid-`write_all` leaves an unterminated fragment that `next_line`
+    // skips. Appending directly after it would fuse the fragment and the new
+    // record into ONE line that no later open can parse.
+    //
+    // The fragment must be CUT, not terminated: adding a `\n` would promote it
+    // to a complete line, and sidecar recovery treats a complete unparseable
+    // line as corruption (`parse_json`), so the store would never open again.
+    //
+    // The scan-and-truncate already exists as [`truncate_torn_tail`] (which
+    // recovery uses); reusing it keeps ONE implementation of "find the last
+    // complete line and cut after it" — including its fixed-size chunk buffer
+    // and its write-handle reopen (an append-mode handle carries only
+    // `FILE_APPEND_DATA` on Windows and cannot truncate). A missing file is
+    // `Ok(())` there; the append below creates it.
+    truncate_torn_tail(path, &path.display().to_string())
+        .await
+        .map_err(|error| {
+            std::io::Error::other(format!(
+                "could not repair the torn tail of {}: {error}",
+                path.display()
+            ))
+        })?;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .await?;

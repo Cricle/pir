@@ -194,6 +194,101 @@ fn hundred_adjacent_dirty_marks_merge_into_one_range() {
     assert!(core.has_pending_dirty());
 }
 
+/// A component whose block list can shrink between frames (e.g. the streaming
+/// provisional block disappearing when the message finalizes).
+struct ShrinkableBlockList {
+    revisions: Arc<std::sync::Mutex<Vec<u64>>>,
+    rows_per_block: usize,
+}
+
+impl Component for ShrinkableBlockList {
+    fn render(&self, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        {
+            let mut out = Rows::new(&mut lines);
+            self.render_into(width, &mut out);
+            out.trim();
+        }
+        lines
+    }
+
+    fn render_into(&self, width: usize, out: &mut Rows<'_>) {
+        let count = self.revisions.lock().expect("revisions lock").len();
+        for index in 0..count {
+            self.render_block_into(index, width, out);
+        }
+    }
+
+    fn content_blocks(&self) -> Option<std::sync::Arc<[u64]>> {
+        Some(
+            self.revisions
+                .lock()
+                .expect("revisions lock")
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    }
+
+    fn render_block_into(&self, index: usize, _width: usize, out: &mut Rows<'_>) {
+        let revision = self.revisions.lock().expect("revisions lock")[index];
+        for row in 0..self.rows_per_block {
+            out.push_fmt(format_args!("block {index:02} row {row:02} rev {revision}"));
+        }
+    }
+}
+
+/// Regression: a deferred block id whose block disappears before the next
+/// frame must be dropped instead of staying in `deferred_blocks` forever
+/// (which kept `has_pending_dirty()` true and the idle loop repainting at
+/// the 60 fps cadence).
+#[test]
+fn stale_deferred_block_id_is_dropped_when_block_vanishes() {
+    let _guard = crate::common::tui_frame_counter_lock();
+    let revisions = Arc::new(std::sync::Mutex::new(vec![0u64; 4]));
+    let mut core = test_core(80, 20);
+    core.push_content(Box::new(ShrinkableBlockList {
+        revisions: Arc::clone(&revisions),
+        rows_per_block: 4,
+    }));
+    for _ in 0..2 {
+        core.render();
+    }
+
+    // All four blocks change; budget 6 renders blocks 0-1 (8 rows >= 6) and
+    // defers the remaining two.
+    for revision in revisions.lock().expect("revisions lock").iter_mut() {
+        *revision = 1;
+    }
+    core.set_frame_row_budget(6);
+    core.render();
+    assert!(
+        core.has_pending_dirty(),
+        "the budgeted frame must defer trailing blocks"
+    );
+
+    // The deferred blocks vanish before the next frame (one block remains):
+    // their ids must not stay pending forever.
+    revisions.lock().expect("revisions lock").truncate(1);
+    core.render();
+    assert!(
+        !core.has_pending_dirty(),
+        "vanished deferred block ids must be pruned"
+    );
+    assert!(
+        core.last_frame_lines()
+            .iter()
+            .all(|line| line.starts_with("block 00")),
+        "the surviving block is painted: {:?}",
+        core.last_frame_lines()
+    );
+
+    // A steady idle frame afterwards has no pending work (no 60 fps loop).
+    core.render();
+    assert!(!core.has_pending_dirty());
+}
+
 /// Width resize and a scrolled viewport both publish a full-frame dirty row
 /// count (every painted row is rewritten by those paths).
 #[test]

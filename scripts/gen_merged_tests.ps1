@@ -411,7 +411,7 @@ if ($Check) {
 -Check FAILED (PIR-QE-002): $($checkFailures.Count) generated artifact(s) are not what scripts/gen_merged_tests.ps1 would write; the tree was NOT modified.
 This drift is EXPECTED at HEAD: the on-disk harnesses were hand-adjusted after the generator last ran. No gate and no CI workflow runs -Check, so it is latent.
 Two paths forward:
-  (1) PIR-QE-002 option 1 (dedicated quiet-tree lane): run this script WITHOUT -Check, re-derive docs/test-harness-map.md, re-run the gate battery. Only this makes -Check green again (regeneration reshuffles which bin each root test file lands in).
+  (1) PIR-QE-002 option 1 (dedicated quiet-tree lane): run this script WITHOUT -Check, re-run the gate battery. Only this makes -Check green again (regeneration reshuffles which bin each root test file lands in).
   (2) PIR-QE-002 option 2 (this lane): option 1 deferred on purpose. Leave the tree as is and treat the deltas above as the known-drift record; do not regenerate just to silence this check.
 "@).Trim()
     }

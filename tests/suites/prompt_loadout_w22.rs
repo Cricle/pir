@@ -18,7 +18,7 @@
 //!    not have (the previous path-join-only section was worse than omitting
 //!    it). A source checkout keeps the full section.
 //! 3. **PIR-BIN-062** — the three pir-only `<rules>` bullets are a DOCUMENTED
-//!    deviation (`docs/system-prompt-audit.md` §4, B19): they encode pir
+//!    deviation (prompt audit §4, B19): they encode pir
 //!    behaviours upstream lacks (the literal-path rule, the broad-search
 //!    guard, the finish-check). Their exact list and gating are pinned so an
 //!    edit cannot silently grow the prompt or drop an enforced rule. The
@@ -236,7 +236,7 @@ fn modifier_and_exclude_selections_keep_the_active_set_order() {
 // ---------------------------------------------------------------------------
 
 /// The exact pir-only bullets, verbatim. These encode enforcement upstream does
-/// not have (`docs/system-prompt-audit.md` §4, B19):
+/// not have (prompt audit §4, B19):
 /// - the literal-path check (`coding_agent/tools/util.rs`),
 /// - the broad-search guard (`tools.broadSearchGuard`, default true),
 /// - the finish/verification check.

@@ -14,8 +14,8 @@
  *   - no foreman / lane / jobs / task subcommand upstream: same file, plus
  *     grep -r foreman packages/ returns nothing
  *   - Node >= 22.19.0: packages/coding-agent/package.json engines
- *   - binary sizes / packages / startup / request payload:
- *     docs/archive/0.3.4-plan.md §1.3–1.4
+ *   - binary sizes / packages / startup: `scripts/perf/site_facts.py` (measured on
+ *     this tree); request payload: the historical 0.3.4 planning notes
  *   - SDK embed sizes: docs/sdk.md §Packaging and size
  *   - 1000-round residency: docs/sdk.md (R56 arms)
  *   - session-listing RSS: CHANGELOG.md 0.0.2
@@ -189,7 +189,7 @@ export const charts: Chart[] = [
       { label: { en: 'plan — 21 turns', zh: 'plan — 21 轮' }, value: 484315, display: '484k tok' },
       { label: { en: 'foreman — 47 turns', zh: 'foreman — 47 轮' }, value: 724832, display: '725k tok' },
     ],
-    source: 'RESULTS.md via docs/archive/0.3.4-plan.md §1.2 · N=1, debug, 2026-11-20',
+    source: 'RESULTS.md (三模式 A/B) · N=1, debug, 2026-11-20',
     lowerIsBetter: true,
   },
   {
@@ -248,7 +248,7 @@ export const charts: Chart[] = [
       { label: { en: 'small-task lane (4–6 tools)', zh: '小任务路线（4–6 个工具）' }, value: 9000, display: '≈9,000 B', emphasis: true },
       { label: { en: 'full default (12 tools)', zh: 'full 默认（12 个工具）' }, value: 20381, display: '20,381 B' },
     ],
-    source: 'docs/archive/0.3.4-plan.md §1.3–1.4',
+    source: 'measured request-payload captures (0.3.4 baseline)',
     lowerIsBetter: true,
   },
 ]

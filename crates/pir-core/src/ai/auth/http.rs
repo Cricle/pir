@@ -316,7 +316,11 @@ pub fn positive_number(body: &Value, field: &str) -> AiResult<f64> {
 }
 
 /// JSON keys whose values are credentials in an OAuth endpoint body.
-fn is_sensitive_oauth_key(key: &str) -> bool {
+///
+/// Also the one definition of "this field name carries a secret" for the
+/// redacting `Debug` impls on the OAuth payload types (`mcp::oauth`), so a field
+/// added to one list cannot be missed in the other.
+pub(crate) fn is_sensitive_oauth_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
         "access_token" | "refresh_token" | "id_token" | "token" | "client_secret" | "code_verifier"

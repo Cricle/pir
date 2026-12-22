@@ -107,3 +107,55 @@ async fn incomplete_static_env_failures_are_not_cached() {
         );
     }
 }
+
+/// `AWS_ACCESS_KEY_ID` is a SigV4 credential ID, not a Bedrock API key.
+///
+/// It used to sit in the generic `env_api_keys::BEDROCK` list, so
+/// `ApiKeyAuth::resolve` handed it to the adapter as `options.api_key`; the
+/// adapter then sent `Authorization: Bearer <access-key-id>` and the real
+/// credential chain (which also needs `AWS_SECRET_ACCESS_KEY`) never ran.
+/// Listing it here pins the boundary: only the bearer token is a generic
+/// api-key env var, while the static AWS pair stays visible to the docs and to
+/// `resolve_credentials`.
+#[test]
+fn aws_static_credentials_are_not_generic_bedrock_api_keys() {
+    use pir::ai::auth::env_api_keys;
+
+    let keys = env_api_keys::for_provider("amazon-bedrock");
+    assert!(
+        keys.contains(&"AWS_BEARER_TOKEN_BEDROCK"),
+        "the bearer token is the generic Bedrock credential: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&"AWS_ACCESS_KEY_ID"),
+        "AWS_ACCESS_KEY_ID must not resolve as a bearer api key: {keys:?}"
+    );
+    // A generic ApiKeyAuth built from the table therefore never reports the
+    // static credential as an api key.
+    let auth = pir::ai::auth::ApiKeyAuth::new(
+        "Amazon Bedrock",
+        keys.iter().map(|k| (*k).to_string()).collect(),
+    );
+    let env = |name: &str| -> Option<String> {
+        match name {
+            "AWS_ACCESS_KEY_ID" => Some("AKID-ONLY".to_string()),
+            _ => None,
+        }
+    };
+    struct MapEnv<F>(F);
+    impl<F: Fn(&str) -> Option<String> + Send + Sync> pir::ai::auth::AuthContext for MapEnv<F> {
+        fn env(&self, name: &str) -> pir::ai::types::AiResult<Option<String>> {
+            Ok((self.0)(name))
+        }
+        fn file_exists(&self, _path: &str) -> pir::ai::types::AiResult<bool> {
+            Ok(false)
+        }
+    }
+    let resolved = auth
+        .resolve(&MapEnv(env), None)
+        .expect("resolve must not fail");
+    assert!(
+        resolved.is_none(),
+        "an access key id alone must not resolve as Bedrock api-key auth: {resolved:?}"
+    );
+}

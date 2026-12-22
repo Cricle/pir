@@ -21,6 +21,7 @@
 | `PI_PROVIDER` / `PI_MODEL` / `PI_REASONING_LEVEL` | 默认 provider/模型/thinking 覆盖 |
 | `PI_CACHE_RETENTION=long` | pi-messages 的默认 cache retention |
 | `PI_HTTP_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | 请求代理（在 settings 的 `httpProxy` 之后） |
+| `NO_PROXY`, `no_proxy` | 绕过代理的主机，采用 `reqwest::NoProxy` 形式（逗号分隔的主机/域名/CIDR，或 `*`）。对所有 provider 请求生效；上面的代理设置仍决定代理本身 |
 | `PI_OAUTH_CALLBACK_HOST` | OAuth 回环回调主机 |
 | `PI_CATALOG_BASE_URL` / `PI_OFFLINE` / `PI_SKIP_VERSION_CHECK` | 远程 catalog 端点覆盖 / 禁用所有网络调用（catalog overlay、更新检查）/ 禁用启动时的更新检查 |
 | `ANTHROPIC_BASE_URL` | anthropic provider 的 Claude Code 网关 URL（models.json 的 `baseUrl` 优先） |
@@ -127,7 +128,7 @@
 | 变量 | 含义 |
 |---|---|
 | `PIR_PREFER_NATIVE=0` | 选择退出 native 优先：保留已安装/已选的 JS package 而非其完整原生移植（`subagent`、`mcp`、`codemode`、`tool-search`、`todo`、`context-mode`）。默认开启，因为原生移植的意义就在于让未修改的插件获得原生吞吐量。`tool-repair` 和 `phone` 的单面规则不受影响 |
-| `PIR_SYSTEM_PROMPT_FILE` | 从该文件读取 system prompt，而非已发现的 `SYSTEM.md`。读取失败会中止 print 运行（见 [`system-prompt-audit.md`](archive/system-prompt-audit.md) B17） |
+| `PIR_SYSTEM_PROMPT_FILE` | 从该文件读取 system prompt，而非已发现的 `SYSTEM.md`。读取失败会中止 print 运行 |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | 必须物化整个文件的工具读取（`edit`、图像解码、grep 上下文）的上限；默认 64 MiB。格式错误或 `0` 会回退到默认值而非禁用该保护 |
 
 ## Builtins
@@ -177,8 +178,8 @@
 子进程继承 env、以 `HOME` 为锚的 skill 扫描、崩溃钩子的 live-dir 读取）会固定该变量，
 而非传入目录。进程级固定只有在单个测试独占进程时才无竞态，因此这些测试会调用
 `tests/common/mod.rs::skip_without_nextest`，并打印 `SKIP` 行，除非它们
-运行在 `cargo nextest` 下（每个测试一个进程——即 CI runner，见
-[`test-harness-map.md`](archive/test-harness-map.md)）。每个变量族都有自己的
+运行在 `cargo nextest` 下（每个测试一个进程——即 CI runner；用
+`scripts/which_harness.sh` 查某个文件属于哪个 merged harness）。每个变量族都有自己的
 单进程运行选项，供知道自己在做什么的场景使用：
 
 | 变量 | 含义 |

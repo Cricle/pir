@@ -1841,6 +1841,39 @@ fn bytecode_cache_round_trips_and_evicts() {
 
     bytecode_cache::evict(&key);
     assert!(bytecode_cache::get(&key).is_none(), "evict drops the entry");
+
+    // A planted cache file must never reach `unsafe Module::load`. The cache
+    // directory is extension-writable, so `get` verifies the file's own
+    // envelope (magic + length + SHA-256) and treats anything else as a miss.
+    bytecode_cache::put(&key, &payload);
+    let path = bytecode_cache::path_for_test(&key).expect("cache path");
+    // 1) Truncated file: the length field no longer matches.
+    let whole = std::fs::read(&path).expect("read sealed blob");
+    std::fs::write(&path, &whole[..whole.len() - 7]).expect("truncate");
+    bytecode_cache::forget_memory_for_test();
+    assert!(
+        bytecode_cache::get(&key).is_none(),
+        "a truncated cache file is a miss"
+    );
+    // 2) Complete but tampered payload: the digest no longer matches.
+    bytecode_cache::put(&key, &payload);
+    let mut tampered = std::fs::read(&path).expect("read sealed blob");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    std::fs::write(&path, &tampered).expect("tamper");
+    bytecode_cache::forget_memory_for_test();
+    assert!(
+        bytecode_cache::get(&key).is_none(),
+        "a digest mismatch is a miss, never a bytecode load"
+    );
+    // 3) Foreign bytes with no envelope at all.
+    std::fs::write(&path, b"not quickjs bytecode").expect("foreign bytes");
+    bytecode_cache::forget_memory_for_test();
+    assert!(
+        bytecode_cache::get(&key).is_none(),
+        "a file without the envelope magic is a miss"
+    );
+    bytecode_cache::evict(&key);
 }
 
 /// A disk extension loaded through a fresh runtime twice (the second runtime

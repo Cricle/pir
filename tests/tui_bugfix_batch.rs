@@ -676,3 +676,30 @@ fn windows_quick_edit_is_cleared_and_restored() {
         "QuickEdit bit restored after cleanup"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Bug 6: an all-whitespace composer must not panic on submit
+// ---------------------------------------------------------------------------
+
+/// `trim_in_place` derived `start` from the original length and `end` from the
+/// trimmed tail; for whitespace-only text `start == text.len()` and `end == 0`.
+/// The old order truncated to `end` first (emptying the buffer) and then ran
+/// `drain(..start)` on the empty string, which panics with "range end index out
+/// of range". Typing spaces and pressing Enter killed the TUI.
+#[test]
+fn submitting_whitespace_only_text_is_a_no_op() {
+    for whitespace in [" ", "   ", "\t", "\n", "\n\n", " \t\n \n "] {
+        let editor = Editor::new();
+        editor.set_text(whitespace);
+        assert_eq!(
+            editor.submit(),
+            None,
+            "whitespace-only submit must yield no prompt, not a panic: {whitespace:?}"
+        );
+    }
+
+    // Surrounding whitespace on real content still trims on both sides.
+    let editor = Editor::new();
+    editor.set_text("  hello world \n\t");
+    assert_eq!(editor.submit().as_deref(), Some("hello world"));
+}

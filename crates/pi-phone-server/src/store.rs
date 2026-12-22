@@ -1017,7 +1017,25 @@ fn set_private_permissions(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Windows has no `chmod`; restricting these files needs a protected DACL,
+/// which this crate cannot express without `windows-sys` and an `unsafe` module
+/// (`[lints.rust] unsafe_code = "deny"`). The files therefore keep whatever
+/// ACL they inherit from the data directory.
+///
+/// That is safe only when the data directory is already user-private (the
+/// normal per-user location). A server started with `--data-dir` inside a
+/// shared or world-readable directory stores the pepper and the token database
+/// with those wider permissions, so this says so once instead of silently
+/// reporting success.
 #[cfg(not(unix))]
-fn set_private_permissions(_path: &Path) -> anyhow::Result<()> {
+fn set_private_permissions(path: &Path) -> anyhow::Result<()> {
+    use std::sync::Once;
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "pir-phone-server: private file permissions are not enforced on this platform;              {} relies on the data directory's ACLs",
+            path.display()
+        );
+    });
     Ok(())
 }

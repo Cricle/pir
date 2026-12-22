@@ -625,7 +625,17 @@ pub mod env_api_keys {
     const GOOGLE: &[&str] = &["GEMINI_API_KEY", "GOOGLE_API_KEY"];
     const GOOGLE_VERTEX: &[&str] = &["GOOGLE_CLOUD_API_KEY"];
     const AZURE: &[&str] = &["AZURE_OPENAI_API_KEY"];
-    const BEDROCK: &[&str] = &["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID"];
+    /// Bedrock's GENERIC credential surface is the bearer API key only.
+    ///
+    /// `AWS_ACCESS_KEY_ID` deliberately does NOT appear here: it is a SigV4
+    /// credential ID, not an API key. Listing it made `ApiKeyAuth::resolve`
+    /// return it as `options.api_key`, the Bedrock adapter then sent
+    /// `Authorization: Bearer <access-key-id>` instead of signing with SigV4,
+    /// and the real credential chain (`credentials::resolve_credentials`,
+    /// which also reads `AWS_SECRET_ACCESS_KEY`/profile/IMDS/web identity)
+    /// never ran. Those variables are still documented and still read by that
+    /// chain; they just no longer masquerade as a bearer token.
+    const BEDROCK: &[&str] = &["AWS_BEARER_TOKEN_BEDROCK"];
     const XAI: &[&str] = &["XAI_API_KEY"];
     const DEEPSEEK: &[&str] = &["DEEPSEEK_API_KEY"];
     const GROQ: &[&str] = &["GROQ_API_KEY"];
@@ -723,6 +733,62 @@ pub mod env_api_keys {
             vec![ANTHROPIC_AUTH_TOKEN, ANTHROPIC_OAUTH_TOKEN]
         } else {
             Vec::new()
+        }
+    }
+
+    /// The api-key env vars for one provider id, or `&[]` when the provider
+    /// has no entry here.
+    ///
+    /// The image/classifier path resolves credentials outside the provider
+    /// registry and used to keep a private copy of this table; it drifted (for
+    /// example mapping `google-vertex` to the Gemini keys instead of
+    /// `GOOGLE_CLOUD_API_KEY`). Every non-registry reader now asks this
+    /// function so the table has exactly one source of truth.
+    pub fn for_provider(provider_id: &str) -> &'static [&'static str] {
+        match provider_id {
+            "amazon-bedrock" => BEDROCK,
+            "anthropic" => ANTHROPIC,
+            "ant-ling" => ANTLING,
+            "azure" => AZURE,
+            "baseten" => BASETEN,
+            "cerebras" => CEREBRAS,
+            "cloudflare-ai-gateway" => CLOUDFLARE_AI_GATEWAY,
+            "cloudflare-workers-ai" => CLOUDFLARE_WORKERS_AI,
+            "deepseek" => DEEPSEEK,
+            "fireworks" => FIREWORKS,
+            "github-copilot" => GITHUB_COPILOT,
+            "google" => GOOGLE,
+            "google-vertex" => GOOGLE_VERTEX,
+            "groq" => GROQ,
+            "huggingface" => HUGGINGFACE,
+            "kimi-coding" => KIMI_CODING,
+            "meta" => META,
+            "minimax" => MINIMAX,
+            "minimax-cn" => MINIMAX_CN,
+            "mistral" => MISTRAL,
+            "moonshotai" => MOONSHOTAI,
+            "moonshotai-cn" => MOONSHOTAI_CN,
+            "nvidia" => NVIDIA,
+            "openai" => OPENAI,
+            "opencode" => OPENCODE,
+            "opencode-go" => OPENCODE_GO,
+            "openrouter" => OPENROUTER,
+            "qwen-token-plan" => QWEN_TOKEN_PLAN,
+            "qwen-token-plan-cn" => QWEN_TOKEN_PLAN_CN,
+            "qwen-token-plan-individual" => QWEN_TOKEN_PLAN_INDIVIDUAL,
+            "qwen-token-plan-individual-cn" => QWEN_TOKEN_PLAN_INDIVIDUAL_CN,
+            "radius" => RADIUS,
+            "together" => TOGETHER,
+            "typesafe" => TYPESAFE,
+            "vercel-ai-gateway" => VERCEL_AI_GATEWAY,
+            "xai" => XAI,
+            "xiaomi" => XIAOMI,
+            "xiaomi-token-plan-ams" => XIAOMI_TOKEN_PLAN_AMS,
+            "xiaomi-token-plan-cn" => XIAOMI_TOKEN_PLAN_CN,
+            "xiaomi-token-plan-sgp" => XIAOMI_TOKEN_PLAN_SGP,
+            "zai" => ZAI,
+            "zai-coding-cn" => ZAI_CODING_CN,
+            _ => &[],
         }
     }
 }

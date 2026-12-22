@@ -18,6 +18,13 @@
 //!   session/config state, so `PIR_AGENT_DIR` keeps test and alternate
 //!   installs isolated). Writes are atomic (temp + rename), so concurrent
 //!   `pir` processes cannot observe a partial blob.
+//! - Every file carries its own envelope: `QCACHE\0`(7) + format(4) +
+//!   payload_len(4) + sha256(32), then the QuickJS bytecode. `get` verifies the
+//!   magic, format, length AND digest before the bytes reach
+//!   `unsafe Module::load`, so a planted or truncated file is a cache MISS, not
+//!   a bytecode load. The cache directory is extension-writable, which is why
+//!   the digest matters: QuickJS does not validate bytecode against hostile
+//!   input, so the guard has to live here.
 //! - A blob that QuickJS refuses to load is evicted and the caller falls back
 //!   to `Module::declare`; the cache is always best-effort and never gate.
 //! - The directory is pruned on the first write and then every
@@ -40,9 +47,9 @@
 //! Bump [`CACHE_SCHEMA`] whenever the transpiler's output for unchanged input
 //! changes (SWC upgrade, transpile options). QuickJS bytecode additionally
 //! encodes its own BC version, so an engine upgrade fails `Module::load` and
-//! falls back rather than misreading an old blob. Bytecode is trusted input
-//! (QuickJS does not validate it against hostile data), and the cache
-//! directory is user-owned like the extensions it accelerates.
+//! falls back rather than misreading an old blob. Bytecode is never trusted
+//! from disk (QuickJS does not validate it against hostile data), so every read
+//! is digest-checked against the key's own envelope before `Module::load`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -89,6 +96,50 @@ const TARGET_DISK_BYTES: u64 = 48 * 1024 * 1024;
 /// to hash it), so skipping the write is free — and skipping the read is the
 /// win, because a cache miss returns before any blob file exists.
 pub const MIN_CACHE_SOURCE_BYTES: usize = 1024;
+
+/// On-disk envelope magic. A file that does not start with it is not ours.
+const FILE_MAGIC: &[u8; 7] = b"QCACHE\0";
+/// Envelope format version; bump with [`CACHE_SCHEMA`] when the layout moves.
+const FILE_FORMAT: u32 = 1;
+/// magic(7) + format(4) + payload_len(4) + sha256(32).
+const FILE_HEADER_LEN: usize = 47;
+
+/// Wrap `payload` in the on-disk envelope (length + SHA-256).
+fn seal(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FILE_HEADER_LEN + payload.len());
+    out.extend_from_slice(FILE_MAGIC);
+    out.extend_from_slice(&FILE_FORMAT.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&Sha256::digest(payload));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Validate an envelope and return its payload.
+///
+/// Every field is checked BEFORE the bytes are handed to `unsafe
+/// Module::load`: magic (is this one of ours), format (same layout), length
+/// (no truncation/overrun) and digest (the payload is exactly what this key's
+/// writer produced). A mismatch is a cache miss, never a load.
+fn unseal(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < FILE_HEADER_LEN || &bytes[..7] != FILE_MAGIC {
+        return None;
+    }
+    let format = u32::from_le_bytes(bytes[7..11].try_into().ok()?);
+    if format != FILE_FORMAT {
+        return None;
+    }
+    let payload_len = u32::from_le_bytes(bytes[11..15].try_into().ok()?) as usize;
+    if payload_len == 0 || FILE_HEADER_LEN.checked_add(payload_len)? != bytes.len() {
+        return None;
+    }
+    let digest = &bytes[15..FILE_HEADER_LEN];
+    let payload = &bytes[FILE_HEADER_LEN..];
+    if Sha256::digest(payload).as_slice() != digest {
+        return None;
+    }
+    Some(payload)
+}
 
 fn disabled() -> bool {
     matches!(
@@ -198,8 +249,12 @@ fn path_for(key: &str) -> Option<PathBuf> {
     Some(cache_dir().join(format!("{key}.qc")))
 }
 
-/// Cached module bytecode, memory first then disk. A hit is a complete blob —
-/// validation is `Module::load`'s job (the caller evicts on failure).
+/// Cached module bytecode, memory first then disk.
+///
+/// The bytes returned here go straight to `unsafe Module::load`, so a disk hit
+/// is only accepted when [`unseal`] validates the envelope (magic, format,
+/// length, digest). Anything else is treated as a miss AND removed, so a
+/// planted or half-written file can never be interpreted as bytecode.
 pub fn get(key: &str) -> Option<Arc<Vec<u8>>> {
     if disabled() {
         return None;
@@ -208,19 +263,37 @@ pub fn get(key: &str) -> Option<Arc<Vec<u8>>> {
         return Some(bytes);
     }
     let path = path_for(key)?;
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return None,
+    // Bound the read BEFORE allocating: `fs::read` on a multi-GiB file at this
+    // extension-writable path would exhaust host memory before any size check.
+    let bytes = read_bounded(&path, MAX_BLOB_BYTES as usize)?;
+    let payload = match unseal(&bytes) {
+        Some(payload) => payload,
+        None => {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
     };
-    if bytes.is_empty() || bytes.len() as u64 > MAX_BLOB_BYTES {
-        let _ = std::fs::remove_file(&path);
+    let payload = Arc::new(payload.to_vec());
+    if let Ok(mut cache) = memory().lock() {
+        cache.insert(key.to_owned(), Arc::clone(&payload));
+    }
+    Some(payload)
+}
+
+/// Read at most `limit` bytes, `None` when the file is missing, unreadable, or
+/// LARGER than `limit` (no partial blob is ever returned).
+fn read_bounded(path: &std::path::Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let declared = file.metadata().ok()?.len();
+    if declared == 0 || declared > limit as u64 {
         return None;
     }
-    let bytes = Arc::new(bytes);
-    if let Ok(mut cache) = memory().lock() {
-        cache.insert(key.to_owned(), bytes.clone());
-    }
-    Some(bytes)
+    // The metadata length is only a hint (the file can grow between the stat
+    // and the read), so `take` is the actual bound; `+ 1` detects growth.
+    let mut buffer = Vec::with_capacity(declared as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut buffer).ok()?;
+    (buffer.len() as u64 <= limit as u64).then_some(buffer)
 }
 
 /// Store one compiled module. Best-effort: a read-only agent directory (or a
@@ -248,11 +321,30 @@ pub fn put(key: &str, payload: &[u8]) {
         std::process::id(),
         format!("{:?}", std::thread::current().id()).replace([' ', '(', ')'], "")
     ));
-    if std::fs::write(&tmp, payload).is_err() || std::fs::rename(&tmp, &path).is_err() {
+    // Seal on write so the reader can prove the payload's integrity.
+    let sealed = seal(payload);
+    if std::fs::write(&tmp, &sealed).is_err() || std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return;
     }
     prune_once();
+}
+
+/// Cache path for `key` (test seam: lets a regression plant or damage a file).
+#[doc(hidden)]
+pub fn path_for_test(key: &str) -> Option<PathBuf> {
+    path_for(key)
+}
+
+/// Drop the in-memory tier so the next [`get`] re-reads the disk file (test
+/// seam: a cached entry would otherwise hide a tampered file).
+#[doc(hidden)]
+pub fn forget_memory_for_test() {
+    if let Ok(mut cache) = memory().lock() {
+        cache.entries.clear();
+        cache.order.clear();
+        cache.bytes = 0;
+    }
 }
 
 /// Drop one blob (memory + disk) after `Module::load` rejected it.

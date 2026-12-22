@@ -297,8 +297,7 @@ bash scripts/phone_server_load.sh \
   --sessions 10000 --clients 100 --events 500 --iterations 20
 ```
 
-参考数字与方法学在
-[`archive/phone-server-performance.md`](archive/phone-server-performance.md)，
+运行上述脚本即可得到参考数字与方法学；
 这里不重复，因为那些数字随主机变化。
 
 ## 另见

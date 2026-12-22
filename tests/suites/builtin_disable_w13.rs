@@ -3,7 +3,7 @@
 //! Two defects found by lane W13-S, both verified in code:
 //!
 //! 1. `disabledBuiltinExtensions` was ADVERTISED but never read. `docs/mcp.md`
-//!    and `docs/todo-builtin.md` (plus several code comments) tell users to
+//!    and `docs/builtins.md` (plus several code comments) tell users to
 //!    set it; the only value ever passed to `filter_disabled_builtins` was
 //!    `disabled_from_flags(cli.no_mcp)` — i.e. `--no-mcp` only. There was no
 //!    `Settings` field, no `SettingsManager` getter and no raw-key reader, and

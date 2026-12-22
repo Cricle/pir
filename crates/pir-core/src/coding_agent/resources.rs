@@ -109,13 +109,15 @@ fn expand_tilde_with_home(path: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// The process home directory (`$HOME`, then `$USERPROFILE` on Windows) — the
-/// one ambient read behind this module's boundary wrappers
-/// ([`DiscoveredResources::discover`], the pub [`expand_tilde`]).
+/// The process home directory — the one ambient read behind this module's
+/// boundary wrappers ([`DiscoveredResources::discover`], the pub
+/// [`expand_tilde`]).
+///
+/// [`pir_ai_types::paths::home_dir`] owns the precedence (empty values are
+/// skipped, Windows falls back to `HOMEDRIVE`+`HOMEPATH`), so `~` expansion
+/// agrees with the shell tools and the TUI.
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    pir_ai_types::paths::home_dir()
 }
 
 /// One scope's settings entry list for a resource kind, split into the plain

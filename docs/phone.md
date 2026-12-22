@@ -330,9 +330,8 @@ bash scripts/phone_server_load.sh \
   --sessions 10000 --clients 100 --events 500 --iterations 20
 ```
 
-Reference numbers and methodology are in
-[`archive/phone-server-performance.md`](archive/phone-server-performance.md);
-they are not restated here because they move with the host.
+Run the scripts to produce reference numbers and methodology; they are not
+restated here because they move with the host.
 
 ## See also
 

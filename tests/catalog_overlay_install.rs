@@ -290,3 +290,101 @@ fn catalog_overlay_install_end_to_end() {
 
     runtime.shutdown_timeout(Duration::from_secs(1));
 }
+
+/// Regression: a remote catalog overlay re-registers the provider with its
+/// merged catalog. That merged list must still be composed with the agent
+/// dir's `models.json` entry — upstream `composeModelProvider` applies
+/// `applyModelsJson` on top of the `withRemoteCatalog`-wrapped base. Flattening
+/// the merged catalog over the models.json composition dropped a provider-level
+/// `"api": "openai-responses"` and every request failed with
+/// `Unknown api 'openai-responses' for provider deepseek`.
+#[test]
+fn overlay_registration_keeps_models_json_provider_api_composition() {
+    let agent_dir = temp_agent_dir("models-json-compose");
+    // The persisted catalog the overlay restores at install: one deepseek model
+    // whose api is the catalog default `openai-completions`, timestamped newer
+    // than the embedded catalog so the restore applies.
+    pir::ai::providers::write_models_store_entry(
+        &agent_dir,
+        "deepseek",
+        pir::ai::providers::ModelsStoreEntry {
+            models: vec![serde_json::json!({
+                "id": "deepseek-v4-pro",
+                "name": "DeepSeek V4 Pro",
+                "api": "openai-completions",
+                "baseUrl": "https://api.deepseek.com",
+                "reasoning": true,
+                "input": ["text"],
+                "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+                "contextWindow": 1000000,
+                "maxTokens": 384000
+            })],
+            last_modified: Some(1_800_000_000_000),
+            checked_at: Some(1),
+            etag: Some("\"v1\"".to_string()),
+        },
+    )
+    .expect("seed models-store");
+    // The user's models.json picks `openai-responses` for the same provider.
+    std::fs::write(
+        agent_dir.join("models.json"),
+        r#"{
+            "providers": {
+                "deepseek": {
+                    "name": "DeepSeek",
+                    "baseUrl": "https://api.deepseek.com",
+                    "api": "openai-responses",
+                    "apiKey": "sk-test",
+                    "models": [{
+                        "id": "deepseek-v4-pro",
+                        "name": "DeepSeek V4 Pro",
+                        "reasoning": true,
+                        "input": ["text"],
+                        "contextWindow": 400000,
+                        "maxTokens": 32768
+                    }]
+                }
+            }
+        }"#,
+    )
+    .expect("write models.json");
+
+    let registry = Arc::new(ProviderRegistry::default());
+    let overlay = Arc::new(
+        RemoteCatalogOverlay::new(
+            RemoteCatalogOverlayConfig {
+                provider_id: "deepseek".to_string(),
+                catalog_url: "http://127.0.0.1:1/api/models/providers/deepseek".to_string(),
+                agent_dir: agent_dir.clone(),
+                // Far out: the restore at install is what this test exercises.
+                interval: Some(Duration::from_secs(3600)),
+            },
+            Arc::clone(&registry),
+        )
+        .expect("overlay"),
+    );
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        assert!(
+            overlay.spawn_refresh_task(),
+            "spawn inside the test runtime"
+        );
+    });
+
+    let model = registry
+        .get_model("deepseek", "deepseek-v4-pro")
+        .expect("the overlay-registered model keeps the models.json entry");
+    assert_eq!(
+        model.api, "openai-responses",
+        "the models.json provider-level api must win over the catalog default"
+    );
+    assert_eq!(
+        model.base_url, "https://api.deepseek.com",
+        "the models.json provider baseUrl is composed on top"
+    );
+    assert_eq!(
+        model.context_window, 400_000,
+        "the models.json model entry patches the overlay model"
+    );
+    let _ = std::fs::remove_dir_all(&agent_dir);
+}

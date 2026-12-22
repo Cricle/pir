@@ -8,7 +8,7 @@ Run from the repository root after a release build:
     python -I scripts/perf/site_facts.py --json    # machine form
 
 Why this exists: the landing page used to quote numbers that came from a
-planning document (`docs/archive/0.3.4-plan.md`) rather than from a measurement,
+planning document rather than from a measurement,
 so they drifted -- it said 93 MB for a binary that had become 77 MB, and 152 ms
 for a cold start that is 10.5 ms. Every row here is read out of this tree or
 timed on this machine right now, and the page prints the date and the command

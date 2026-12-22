@@ -198,12 +198,16 @@ fn acquire_trust_file_lock(trust_path: &Path) -> Result<TrustFileLock, String> {
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = fs::metadata(&lock_path)
-                    .and_then(|metadata| metadata.modified())
-                    .map(|modified| modified.elapsed().unwrap_or_default() > TRUST_LOCK_STALE_AFTER)
-                    .unwrap_or(false);
-                if stale {
-                    let _ = fs::remove_file(&lock_path);
+                // Age alone used to decide this, so a live writer that was
+                // merely slow lost its lock. `lock_is_reclaimable` additionally
+                // requires the recorded owner pid to be gone.
+                // Decide AND unlink in one step: the reclaim re-reads the body
+                // before removing, so a lock a peer re-published in that window
+                // survives (see `lock_liveness`).
+                if crate::config::settings::reclaim_if_owner_is_gone(
+                    &lock_path,
+                    TRUST_LOCK_STALE_AFTER,
+                ) {
                     continue;
                 }
                 if attempt + 1 < TRUST_LOCK_ATTEMPTS {

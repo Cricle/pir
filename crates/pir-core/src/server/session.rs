@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot, RwLock};
@@ -61,7 +61,34 @@ pub const SERVER_AGENT_TASK_STACK_BYTES: usize = 16 * 1024 * 1024;
 /// current-thread runtime. Tokio has no per-task stack-size knob, so a
 /// dedicated thread is the only way to give the task a bigger stack than the
 /// runtime's workers.
-fn spawn_agent_task(future: impl std::future::Future<Output = ()> + Send + 'static) {
+///
+/// `on_failure` runs when the future can never be polled (the thread could not
+/// be spawned, or its runtime could not be built). The prompt path uses it to
+/// answer the request with an error instead of leaving the client without a
+/// response frame.
+/// One-shot failure action shared by the two exclusive spawn-failure paths.
+type OneShotFailure = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+fn spawn_agent_task(
+    future: impl std::future::Future<Output = ()> + Send + 'static,
+    on_failure: impl FnOnce() + Send + 'static,
+) {
+    // One-shot: a failed `spawn` and a failed runtime build are mutually
+    // exclusive, and the slot lets both paths own the action.
+    let on_failure: OneShotFailure = Arc::new(Mutex::new(Some(Box::new(on_failure))));
+    let take_failure = {
+        let on_failure = Arc::clone(&on_failure);
+        move || {
+            if let Some(action) = on_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                action();
+            }
+        }
+    };
+    let task_failure = take_failure.clone();
     let spawned = std::thread::Builder::new()
         .name("pir-server-agent".to_owned())
         .stack_size(SERVER_AGENT_TASK_STACK_BYTES)
@@ -72,14 +99,15 @@ fn spawn_agent_task(future: impl std::future::Future<Output = ()> + Send + 'stat
                 .build()
             {
                 Ok(runtime) => runtime.block_on(future),
-                Err(error) => tracing::error!(%error, "server agent runtime failed"),
+                Err(error) => {
+                    tracing::error!(%error, "server agent runtime failed");
+                    task_failure();
+                }
             }
         });
     if let Err(error) = spawned {
-        // Dropping the future drops the completion sender; the dispatcher
-        // treats that as a vanished run and sends no response (connection is
-        // tearing down), so log rather than panic.
         tracing::error!(%error, "server agent thread failed");
+        take_failure();
     }
 }
 
@@ -1220,7 +1248,7 @@ impl ServerState {
             return Err(SessionCommandError::Draining);
         }
         let signal = AbortSignal::new();
-        let (queued, model_ref) = {
+        let (queued, model_ref, run_sequence) = {
             let mut sessions = self.sessions.write().await;
             let record = sessions.get_mut(id).ok_or(SessionCommandError::NotFound)?;
             ensure_attached(record, connection_id)?;
@@ -1238,19 +1266,66 @@ impl ServerState {
             let queued = std::mem::take(&mut record.queued_steer);
             Self::next_sequence(record);
             self.publish_snapshot(id, record);
-            (queued, record.model.clone())
+            (queued, record.model.clone(), record.update_sequence)
         };
         let state = self.clone();
         let id = id.to_owned();
         let connection_id = connection_id.to_owned();
+        // The completion sender moves into the future and the failure
+        // callback alike: exactly one of them runs, and whichever runs owns
+        // the response. A thread/runtime spawn failure must answer the
+        // request, not leave the client waiting for a frame that never comes.
+        //
+        // The sender lives in a slot both closures can reach: `spawn_agent_task`
+        // consumes ONLY the callback it actually needs, and `oneshot::Sender`
+        // has no clone.
+        let finished = Arc::new(Mutex::new(Some(finished)));
+        let run_finished = Arc::clone(&finished);
+        let failure_finished = Arc::clone(&finished);
+        let failure_id = id.clone();
+        let failure_state = self.clone();
+        let failure_rollback_id = id.clone();
         // NOT `tokio::spawn`: see SERVER_AGENT_TASK_STACK_BYTES — the agent
         // run needs a 16 MiB stack, not the runtime worker's 2 MiB default.
-        spawn_agent_task(async move {
-            let outcome = state
-                .run_prompt(&id, &connection_id, text, queued, model_ref, signal)
-                .await;
-            let _ = finished.send(outcome);
-        });
+        spawn_agent_task(
+            async move {
+                let outcome = state
+                    .run_prompt(&id, &connection_id, text, queued, model_ref, signal)
+                    .await;
+                if let Some(sender) = run_finished
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = sender.send(outcome);
+                }
+            },
+            move || {
+                if let Some(sender) = failure_finished
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = sender.send(Err(SessionCommandError::Provider(
+                        "the server agent task could not start".to_owned(),
+                    )));
+                }
+                tracing::error!(
+                    session = %failure_id,
+                    "server agent task failed to start; the prompt was answered with a provider error"
+                );
+                // The phase flip above is the session's re-entry guard, and
+                // `finish_prompt` (the only other place that clears it) lives
+                // inside the run that never started. Without this rollback the
+                // session stays `Turn` forever: every later prompt, set_model
+                // and set_thinking is rejected as `busy`.
+                let state = failure_state;
+                let id = failure_rollback_id;
+                tokio::spawn(async move {
+                    state.roll_back_failed_prompt(&id, run_sequence).await;
+                });
+            },
+        );
         Ok(())
     }
 
@@ -1302,6 +1377,13 @@ impl ServerState {
                         // long-lived runtime instead.
                         if let Some(handle) = &self.queue_runtime {
                             agent.ensure_queue_consumers_on(handle);
+                            // A `background: true` tool must outlive the
+                            // prompt that started it. `Handle::current()` (the
+                            // fallback) is the per-run runtime, which is
+                            // dropped at settle; bind the server's long-lived
+                            // runtime exactly like the SDK streaming path
+                            // does.
+                            agent.set_background_runtime(handle.clone());
                         }
                         record.agent = Some(agent.clone());
                         record.persisted = agent.session_manager();
@@ -1486,6 +1568,43 @@ impl ServerState {
         Self::next_sequence(record);
         self.publish_snapshot(id, record);
         cancelled
+    }
+
+    /// Undo the `phase = Turn` / armed-signal flip for a prompt whose agent
+    /// task never started.
+    ///
+    /// `prompt` publishes the phase BEFORE spawning (that flip is the session's
+    /// re-entry guard), so a thread/runtime spawn failure would otherwise leave
+    /// the session `Turn` forever — every later `prompt`, `set_model` and
+    /// `set_thinking` rejected as `busy`, with no run alive to call
+    /// `finish_prompt`.
+    ///
+    /// The run's `update_sequence` (bumped when this prompt armed the run) is
+    /// its identity: the callback only rolls back while the record still
+    /// carries that exact sequence. If something else already moved the
+    /// session on (a disconnect cleared the phase, a later prompt bumped the
+    /// sequence again), this is a no-op instead of clobbering that state.
+    async fn roll_back_failed_prompt(&self, id: &str, run_sequence: i64) {
+        let mut sessions = self.sessions.write().await;
+        let Some(record) = sessions.get_mut(id) else {
+            return;
+        };
+        if record.phase != SessionPhase::Turn || record.update_sequence != run_sequence {
+            return;
+        }
+        if !record.queued_steer.is_empty() {
+            tracing::warn!(
+                session_id = %id,
+                count = record.queued_steer.len(),
+                "discarding steering queued for a run whose task could not start"
+            );
+            record.queued_steer.clear();
+        }
+        record.cancel_requested = false;
+        record.phase = SessionPhase::Idle;
+        record.abort_signal = None;
+        Self::next_sequence(record);
+        self.publish_snapshot(id, record);
     }
 }
 
