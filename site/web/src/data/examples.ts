@@ -3,7 +3,7 @@
  *
  * The Rust samples are copied from examples/ and docs/sdk.md so the website and
  * the repository cannot disagree; the size figures are the measured table from
- * docs/archive/superseded/FEATURES.md §4.1 (fat LTO, stripped).
+ * docs/sdk.md §Packaging and size (fat LTO, stripped).
  */
 
 import type { Localized } from './features'

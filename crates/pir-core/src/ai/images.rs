@@ -35,6 +35,29 @@ pub const OPENAI_POLL_TIMEOUT_MS: u64 = 180_000;
 /// Default gap between two polls of an asynchronous image task.
 pub const OPENAI_POLL_INTERVAL_MS: u64 = 3_000;
 
+/// Largest accepted caller-supplied image timeout, in milliseconds (one day).
+///
+/// `timeout_ms` is unclamped (`Option<u64>` from an SDK request), and a poll
+/// deadline is `Instant::now() + Duration`. On a platform whose `Instant` uses
+/// a saturating representation the addition does not panic but silently
+/// collapses to "forever", which leaves a stuck task polling for the process
+/// lifetime. Rejecting an absurd value up front makes the contract uniform:
+/// every adapter validates the same bound before it builds a deadline.
+pub const MAX_IMAGE_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// The validation error for a `timeout_ms` above [`MAX_IMAGE_TIMEOUT_MS`].
+pub fn image_timeout_validation_error(timeout_ms: u64) -> String {
+    format!("image timeout of {timeout_ms} ms exceeds the {MAX_IMAGE_TIMEOUT_MS} ms limit")
+}
+
+/// Validate one caller-supplied image timeout, returning the accepted value.
+pub fn validate_image_timeout(timeout_ms: u64) -> Result<u64, String> {
+    if timeout_ms > MAX_IMAGE_TIMEOUT_MS {
+        return Err(image_timeout_validation_error(timeout_ms));
+    }
+    Ok(timeout_ms)
+}
+
 /// Dispatch one image generation on the model's typed `api` (upstream
 /// `resolveImagesApiProvider` + the images-api registry). With a single known
 /// image API the match arms document the registry shape; unknown-by-construction
@@ -76,20 +99,15 @@ pub async fn generate_images_with(
     }
 }
 
-/// The api keys each provider falls back to (upstream `env-api-keys.ts`;
-/// shared with `crate::ai::auth::env_api_keys`). Re-declared here because the
-/// image/classifier path resolves auth outside the provider registry.
+/// The api keys each provider falls back to.
+///
+/// Single source of truth: `crate::ai::auth::env_api_keys`, the same table the
+/// provider registry authenticates against. The image/classifier path resolves
+/// auth outside the registry, and a private copy here had already drifted
+/// (mapping `google-vertex` to the Gemini keys instead of
+/// `GOOGLE_CLOUD_API_KEY`).
 fn provider_env_keys(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "openrouter" => &["OPENROUTER_API_KEY"],
-        "typesafe" => &["TYPESAFE_API_KEY"],
-        "openai" => &["OPENAI_API_KEY"],
-        "google" | "google-vertex" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        "opencode" | "opencode-go" => &["OPENCODE_API_KEY"],
-        "vercel-ai-gateway" => &["AI_GATEWAY_API_KEY"],
-        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => &["CLOUDFLARE_API_KEY"],
-        _ => &[],
-    }
+    crate::ai::auth::env_api_keys::for_provider(provider)
 }
 
 /// Resolve the request API key: the explicit option wins, then the provider's
@@ -123,14 +141,32 @@ pub fn resolve_api_key_with_env(
         })
 }
 
-/// The transport config for one image/classifier request: the shared defaults
-/// with the request-scoped timeout/retry overrides applied.
+/// Automatic retries for one image/classifier request when the caller states
+/// no preference.
+///
+/// Every image request is a POST that bills and/or creates a resource, so a
+/// transport-level retry can pay twice for one intent. The adapters have
+/// always DOCUMENTED "no automatic retries by default" (see the generation
+/// call site), but leaving `max_retries` at `None` inherited the provider
+/// client's `DEFAULT_PROVIDER_MAX_RETRIES = 2` instead, so a 503 or a dropped
+/// connection after the endpoint accepted the request resubmitted it up to two
+/// more times. Defaulting to zero here makes the documented behavior real; a
+/// caller that wants retries still passes `max_retries`.
+pub const IMAGE_DEFAULT_MAX_RETRIES: u32 = 0;
+
+/// The transport config for one image/classifier request: the image-safe retry
+/// default plus the request-scoped timeout/retry overrides.
 pub fn request_config(
     timeout_ms: Option<u64>,
     max_retries: Option<u32>,
     max_retry_delay_ms: Option<u64>,
 ) -> ProviderRequestConfig {
-    let mut config = ProviderRequestConfig::default();
+    // Start from the image-safe retry count, never the provider client's
+    // `DEFAULT_PROVIDER_MAX_RETRIES`: these are billable/creating POSTs.
+    let mut config = ProviderRequestConfig {
+        max_retries: IMAGE_DEFAULT_MAX_RETRIES,
+        ..ProviderRequestConfig::default()
+    };
     if let Some(timeout_ms) = timeout_ms {
         config.timeout = std::time::Duration::from_millis(timeout_ms.max(1));
     }
@@ -150,12 +186,21 @@ pub fn request_config(
 /// (upstream `ProviderRequestOptions.timeoutMs`, applied per request/attempt in
 /// `classifier-shared.ts`). Without it a server that accepts the connection
 /// but never answers would only be bounded by the 5-minute HTTP idle timeout.
+///
+/// This is the single choke point every image/classifier request passes
+/// through (generation, polling, the media download and `classify`), so the
+/// [`MAX_IMAGE_TIMEOUT_MS`] bound lives here as well: `Duration::from_millis`
+/// saturates rather than fails, so an unvalidated `u64::MAX` would become an
+/// effectively infinite connect AND per-attempt deadline instead of an error.
 /// Public for tests/.
 pub fn request_client(
     timeout_ms: Option<u64>,
     max_retries: Option<u32>,
     max_retry_delay_ms: Option<u64>,
 ) -> AiResult<ProviderRequestClient> {
+    if let Some(timeout_ms) = timeout_ms {
+        validate_image_timeout(timeout_ms).map_err(AiError::NonRetryable)?;
+    }
     let mut client =
         ProviderRequestClient::new(request_config(timeout_ms, max_retries, max_retry_delay_ms))?;
     client.set_request_timeout(
@@ -578,12 +623,14 @@ async fn generate_openrouter_images(
         error_message: None,
         timestamp: unix_millis(),
     };
-    let Some(api_key) = resolve_api_key_with_env(
-        &model.provider,
-        options.api_key.as_deref(),
-        options.env.as_ref(),
-    )
-    .filter(|key| !key.is_empty()) else {
+    // Same credential chain as the OpenAI/Google adapters: explicit key, then
+    // stored credentials/OAuth, then the provider env map and process env.
+    // The env-only resolver here made `pir auth login` invisible to OpenRouter
+    // image models.
+    let Some(api_key) = resolve_image_api_key(model, options)
+        .await
+        .filter(|key| !key.is_empty())
+    else {
         // Upstream treats an empty key as missing (`if (!apiKey)`), so a
         // script passing `apiKey: ""` fails here instead of on the wire.
         return error_result(
@@ -682,6 +729,14 @@ fn options_aborted(signal: Option<&pir_ai_types::AbortSignal>) -> bool {
     signal.is_some_and(|signal| signal.is_aborted())
 }
 
+/// Whether a transport error should be reported as an abort: the signal may
+/// have flipped after the request already failed, and the adapter may flatten
+/// the error before the signal is observed. Every image adapter uses this one
+/// predicate so the two halves cannot drift.
+fn error_is_abort(error: &AiError, signal: Option<&pir_ai_types::AbortSignal>) -> bool {
+    matches!(error, AiError::Aborted) || options_aborted(signal)
+}
+
 /// Resolve the API key for an image request through pir's full credential
 /// chain, so an image model authenticates exactly like a chat model does:
 ///
@@ -694,9 +749,29 @@ fn options_aborted(signal: Option<&pir_ai_types::AbortSignal>) -> bool {
 /// Step 2 is why this is async and lives here rather than in each adapter: the
 /// OpenRouter path predates it and only consulted env vars, which made a
 /// `pir auth login openai` credential invisible to image models.
-pub(crate) async fn resolve_image_api_key(
+pub async fn resolve_image_api_key(
     model: &ImageModel,
     options: &ImagesRequestOptions,
+) -> Option<String> {
+    resolve_image_api_key_for_test(
+        model,
+        options,
+        std::sync::Arc::new(crate::ai::auth::FileAuthStorage::default_storage()),
+    )
+    .await
+}
+
+/// [`resolve_image_api_key`] against an explicit credential storage.
+///
+/// Split out so a test can point at a temporary agent directory instead of
+/// mutating the process-wide `PIR_AGENT_DIR` (which other tests in the same
+/// binary read concurrently). Production callers use [`resolve_image_api_key`];
+/// this is the test seam.
+#[doc(hidden)]
+pub async fn resolve_image_api_key_for_test(
+    model: &ImageModel,
+    options: &ImagesRequestOptions,
+    storage: std::sync::Arc<crate::ai::auth::FileAuthStorage>,
 ) -> Option<String> {
     if let Some(key) = options
         .api_key
@@ -719,9 +794,45 @@ pub(crate) async fn resolve_image_api_key(
         id: model.provider.clone(),
         auth,
     };
+    // A stored OAuth entry must be honoured here exactly as `pir auth login`
+    // promises: the text path (`ProviderRegistry::resolve_auth_for`) derives the
+    // request auth from the provider's OAuth flow BEFORE falling back to a
+    // stored API key, and `docs/providers.md` states that precedence for every
+    // request. Reading only the API-key shape (`resolve_provider_auth`) silently
+    // dropped an OAuth-only provider, so `pir auth login openai` produced "No
+    // API key for provider" for every image model.
+    use crate::ai::provider::Provider as _;
+    if let Ok(Some(crate::ai::auth::StoredCredential::OAuth(credential))) =
+        storage.read_stored(&model.provider)
+    {
+        // Same shape as the text path: no OAuth handler means unconfigured
+        // (no env fallback), and a refresh failure is a real auth error.
+        if let Some(flow) = provider.oauth_flow() {
+            match crate::ai::auth::resolve::resolve_oauth_credential(
+                storage.clone(),
+                &model.provider,
+                flow.clone(),
+                credential,
+            )
+            .await
+            {
+                Ok(credential) => {
+                    if let Ok(auth) = flow.to_auth(&credential) {
+                        if let Some(key) = auth.api_key.filter(|key| !key.trim().is_empty()) {
+                            return Some(key);
+                        }
+                    }
+                }
+                // A credential that cannot be refreshed yields no key; the
+                // caller then reports "No API key for provider" instead of
+                // this path inventing a different failure shape.
+                Err(_) => return None,
+            }
+        }
+        return None;
+    }
     // `read` belongs to the `CredentialStore` trait, so bring it into scope.
     use crate::ai::auth::CredentialStore as _;
-    let storage = crate::ai::auth::FileAuthStorage::default_storage();
     let credential = storage.read(&model.provider).ok().flatten();
     let ctx = <crate::ai::auth::EnvAuthContext as Default>::default();
     if let Ok(Some(resolved)) =
@@ -750,6 +861,14 @@ impl crate::ai::provider::Provider for StoredAuthKeyProvider {
     }
     fn name(&self) -> &str {
         &self.id
+    }
+    /// The provider's OAuth login flow, so [`resolve_image_api_key`] can derive
+    /// a request credential from a stored OAuth entry the same way the text path
+    /// does. `oauth_flow_for` is the registry's own lookup (a builtin provider
+    /// maps to its flow by id), so this stays one shared table instead of a
+    /// second list of image-capable OAuth providers.
+    fn oauth_flow(&self) -> Option<crate::ai::auth::OAuthFlowBox> {
+        crate::ai::auth::oauth_flow_for(&self.id, None)
     }
     fn get_models(&self) -> Vec<pir_ai_types::Model> {
         Vec::new()
@@ -820,12 +939,12 @@ async fn generate_openrouter_images_endpoint(
         error_message: None,
         timestamp: unix_millis(),
     };
-    let Some(api_key) = resolve_api_key_with_env(
-        &model.provider,
-        options.api_key.as_deref(),
-        options.env.as_ref(),
-    )
-    .filter(|key| !key.is_empty()) else {
+    // Text-only upstream shape; the credential chain matches every other
+    // image adapter (explicit, stored/OAuth, env).
+    let Some(api_key) = resolve_image_api_key(model, options)
+        .await
+        .filter(|key| !key.is_empty())
+    else {
         return error_result(
             &mut result,
             options_aborted(signal),

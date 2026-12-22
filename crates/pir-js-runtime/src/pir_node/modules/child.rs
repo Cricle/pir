@@ -40,7 +40,7 @@ use crate::pir_node::bridge::payload_bool;
 use crate::pir_node::error::{NodeError, NodeResult};
 use crate::pir_node::runtime::NodeRuntime;
 
-mod zlib_stream;
+pub(crate) mod zlib_stream;
 
 /// Diagnostic sink captured from `runtime.context` (replaces `ext_diag!`).
 type Diag = Arc<dyn Fn(&str) + Send + Sync>;
@@ -1658,12 +1658,14 @@ fn append_base64_chunk(first: String, second: String) -> String {
 ///
 /// Encoder knobs: brotli `quality` (0..=11, default 11) and `lgwin`
 /// (10..=24, default 22); zstd `level` (default 3).
-pub fn zlib_op(op: &str, payload: &JsonValue) -> NodeResult {
+pub fn zlib_op(generation: u64, op: &str, payload: &JsonValue) -> NodeResult {
     // Streaming decoder sessions (stateful inflate/inflateRaw/brotli): the
     // one-shot path below is stateless, while a decompression stream must stop
-    // at the readable high-water mark and resume (`zlib_stream.rs`).
+    // at the readable high-water mark and resume (`zlib_stream.rs`). The
+    // generation travels with `open` so `/reload` can reclaim the sessions the
+    // previous runtime leaked (the JS side has no finalizer for them).
     match op {
-        "zlibStreamOpen" => return zlib_stream::open(payload),
+        "zlibStreamOpen" => return zlib_stream::open(generation, payload),
         "zlibStreamPush" => return zlib_stream::push(payload),
         "zlibStreamDrain" => return zlib_stream::drain(payload),
         "zlibStreamFinish" => return zlib_stream::finish(payload),
@@ -1894,10 +1896,17 @@ fn zlib_max_output(payload: &JsonValue) -> Option<f64> {
 }
 
 /// The effective output cap: the caller's `maxOutputLength` (floored like
-/// Node's Buffer sizing) or the internal decompression budget.
+/// Node's Buffer sizing) CLAMPED to the internal decompression budget.
+///
+/// `maxOutputLength` is script-controlled and Node lets it reach 2^53-1, so
+/// honoring it verbatim let `inflateSync(bomb, { maxOutputLength: 1e15 })`
+/// expand a small bomb straight into host OOM — the 32 MiB budget below was
+/// only the DEFAULT, not a ceiling. A smaller caller limit still applies.
 fn zlib_output_limit(max_output: Option<f64>) -> u64 {
     match max_output {
-        Some(limit) if limit.is_finite() && limit > 0.0 => limit.floor() as u64,
+        Some(limit) if limit.is_finite() && limit > 0.0 => {
+            (limit.floor() as u64).min(MAX_DECOMPRESSED_BYTES)
+        }
         _ => MAX_DECOMPRESSED_BYTES,
     }
 }

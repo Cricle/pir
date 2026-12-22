@@ -35,8 +35,38 @@ pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// the MCP stack regression test can pin it.
 pub const SDK_AGENT_TASK_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+/// One-shot failure action for [`spawn_agent_task`].
+type AgentTaskFailure = Box<dyn FnOnce() + Send>;
+
 /// Spawn one agent prompt future on a dedicated 16 MiB-stack thread.
-fn spawn_agent_task(future: impl Future<Output = ()> + Send + 'static) {
+///
+/// `on_failure` runs when the future can never be polled — the thread could
+/// not be spawned, or its runtime could not be built. The streaming path uses
+/// it to deliver the documented terminal pair, which the future itself would
+/// otherwise never send (an unpolled async block constructs none of its
+/// guards).
+fn spawn_agent_task(
+    future: impl Future<Output = ()> + Send + 'static,
+    on_failure: impl FnOnce() + Send + 'static,
+) {
+    // The failure action can fire from either place (a failed `spawn` on this
+    // thread, or a failed runtime build on the task thread), never both:
+    // the slot makes it one-shot and lets both paths own it.
+    let on_failure: Arc<Mutex<Option<AgentTaskFailure>>> =
+        Arc::new(Mutex::new(Some(Box::new(on_failure))));
+    let take_failure = {
+        let on_failure = Arc::clone(&on_failure);
+        move || {
+            if let Some(action) = on_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                action();
+            }
+        }
+    };
+    let task_failure = take_failure.clone();
     let spawned = std::thread::Builder::new()
         .name("pir-sdk-agent".to_owned())
         .stack_size(SDK_AGENT_TASK_STACK_BYTES)
@@ -51,11 +81,13 @@ fn spawn_agent_task(future: impl Future<Output = ()> + Send + 'static) {
                     // The task owns the event sink; dropping it closes the
                     // stream, so a consumer cannot hang waiting for events.
                     tracing::error!(%error, "sdk agent runtime failed");
+                    task_failure();
                 }
             }
         });
     if let Err(error) = spawned {
         tracing::error!(%error, "sdk agent thread failed");
+        take_failure();
     }
 }
 
@@ -121,8 +153,23 @@ where
 /// The push is a non-blocking `try_send`: a full channel drops the event
 /// (documented on [`super::event::push_to_sink_lazy`] and [`SdkEvent`]); the
 /// run never blocks on a slow consumer.
-fn forward_stream_event(event_tx: &Option<tokio::sync::mpsc::Sender<SdkEvent>>, event: SdkEvent) {
-    if let Some(sender) = event_tx {
+///
+/// The sender is WEAK on purpose: the loop hands the event handler to tool
+/// contexts (`LoopOptions::events` -> `on_update`), and a detached
+/// (`background: true`) call keeps that context alive past the prompt. A
+/// strong clone there would keep the stream's channel open after
+/// `AgentSettled`, so a consumer collecting the stream would hang until the
+/// background call finished. The run's own senders (guard, terminal
+/// delivery) hold the channel open while it matters; once the streaming
+/// task exits, the channel closes even if a tool still owns the handler.
+fn forward_stream_event(
+    event_tx: &Option<tokio::sync::mpsc::WeakSender<SdkEvent>>,
+    event: SdkEvent,
+) {
+    if let Some(sender) = event_tx
+        .as_ref()
+        .and_then(tokio::sync::mpsc::WeakSender::upgrade)
+    {
         let _ = sender.try_send(event);
     }
 }
@@ -289,35 +336,48 @@ impl StreamRunGuard {
     /// Called once the session run has settled and BEFORE the terminal events
     /// are delivered: those sends use backpressure, so a consumer that keeps
     /// the stream open but stops polling must not hold the agent's streaming
-    /// slot forever. The sink stays attached until `Drop`, so this run's
-    /// bridge events still belong to this stream. Idempotent with `Drop`, and
-    /// a no-op once a NEWER stream has been admitted: releasing the new run's
-    /// admission here would let a third stream into a still-running slot.
+    /// slot forever. The caller normally detaches the sink right after
+    /// ([`StreamRunGuard::detach_sink`]) and `Drop` is the safety net, so this
+    /// run's bridge events still belong to this stream only until then.
+    /// Idempotent with `Drop`, and a no-op once a NEWER stream has been
+    /// admitted: releasing the new run's admission here would let a third
+    /// stream into a still-running slot.
     fn release_admission(&self) {
         if self.owns_generation() {
             self.admission_released.store(true, Ordering::SeqCst);
             self.inner.stream_active.store(false, Ordering::SeqCst);
         }
     }
+
+    /// Detach this run's sink so no further bridge push can reach its stream.
+    ///
+    /// Runs at the settle boundary, before the terminal sends: a detached
+    /// (`background: true`) tool still holding the loop's event handler (and
+    /// the plugin fan-out) must not enqueue an update after `AgentSettled`.
+    /// `Sender::same_channel` keeps a newer stream's sink untouched, and
+    /// calling it from `Drop` too is a no-op.
+    fn detach_sink(&self) {
+        let mut sink = self
+            .inner
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sink
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.same_channel(&self.sender))
+        {
+            sink.sender = None;
+            sink.loop_tool_updates.clear();
+        }
+    }
 }
 
 impl Drop for StreamRunGuard {
     fn drop(&mut self) {
-        {
-            let mut sink = self
-                .inner
-                .sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if sink
-                .sender
-                .as_ref()
-                .is_some_and(|sender| sender.same_channel(&self.sender))
-            {
-                sink.sender = None;
-                sink.loop_tool_updates.clear();
-            }
-        }
+        // Detach FIRST so a newly admitted stream can never observe the old
+        // sender.
+        self.detach_sink();
         // An admission this guard already released belongs to whoever claimed
         // the slot next; clearing it here would race a new stream that has
         // won `stream_active` but not yet published its generation.
@@ -325,99 +385,6 @@ impl Drop for StreamRunGuard {
             self.inner.stream_active.store(false, Ordering::SeqCst);
         }
     }
-}
-
-/// The typed event stream returned by every [`Agent::prompt_stream`] variant.
-///
-/// It implements [`futures_util::Stream`], so `.next()` (via `StreamExt`)
-/// works exactly as before — but it also carries its own
-/// [`recv`](EventStream::recv), so a consumer that only wants the events does
-/// not need `futures_util` at all:
-///
-/// ```no_run
-/// # async fn example(agent: pir_core::sdk::Agent) {
-/// let mut events = agent.prompt_stream("hello");
-/// while let Some(event) = events.recv().await {
-///     println!("{}", event.kind());
-///     if event.is_terminal() {
-///         break;
-///     }
-/// }
-/// # }
-/// ```
-///
-/// The stream is `Unpin`, so holding it across `.await` points needs no
-/// pinning.
-pub struct EventStream {
-    receiver: tokio::sync::mpsc::Receiver<SdkEvent>,
-}
-
-impl EventStream {
-    pub(crate) fn new(receiver: tokio::sync::mpsc::Receiver<SdkEvent>) -> Self {
-        Self { receiver }
-    }
-
-    /// Await the next event; `None` once the run finished and the channel
-    /// closed (the last delivered event is [`SdkEvent::AgentSettled`]).
-    ///
-    /// This is the inherent form of [`futures_util::StreamExt::next`], for
-    /// consumers that do not depend on `futures_util`.
-    pub async fn recv(&mut self) -> Option<SdkEvent> {
-        self.receiver.recv().await
-    }
-
-    /// Try to take an already-queued event without waiting.
-    pub fn try_recv(&mut self) -> Option<SdkEvent> {
-        self.receiver.try_recv().ok()
-    }
-
-    /// Whether the producer end has closed (no more events will arrive).
-    pub fn is_closed(&self) -> bool {
-        self.receiver.is_closed()
-    }
-}
-
-impl Stream for EventStream {
-    type Item = SdkEvent;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(cx)
-    }
-}
-
-impl std::fmt::Debug for EventStream {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("EventStream")
-            .field("closed", &self.receiver.is_closed())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Adapt a receiver into the typed [`EventStream`] shared by every
-/// `prompt_stream*` return path (including the up-front rejected stream).
-fn sdk_event_stream(receiver: tokio::sync::mpsc::Receiver<SdkEvent>) -> EventStream {
-    EventStream::new(receiver)
-}
-
-/// A stream that never starts a run: it delivers the documented terminal
-/// rejection pair (`PromptRejected` + `AgentSettled`) with backpressure, then
-/// closes. Used before any sink attachment, so a rejected caller cannot
-/// observe (or steal) the in-flight run's events.
-fn rejected_event_stream(
-    sender: tokio::sync::mpsc::Sender<SdkEvent>,
-    receiver: tokio::sync::mpsc::Receiver<SdkEvent>,
-    message: impl Into<String> + Send + 'static,
-) -> EventStream {
-    let message = message.into();
-    tokio::spawn(async move {
-        let _ = sender.send(SdkEvent::PromptRejected { message }).await;
-        let _ = sender.send(SdkEvent::AgentSettled { aborted: false }).await;
-    });
-    sdk_event_stream(receiver)
 }
 
 /// Construction parameters for [`Agent::new`] (the builder's assembly step).
@@ -505,6 +472,12 @@ impl Agent {
     /// one [`Agent::prompt_stream`] uses), so the caller's own stack size is
     /// irrelevant — no `run_big_stack`-style wrapper is needed, even in
     /// unoptimized Windows builds.
+    ///
+    /// Dropping the returned future does NOT cancel the run: the run is
+    /// already owned by the worker, and only [`Agent::abort`] stops it. The
+    /// session therefore stays busy (`is_streaming()` true) and a later
+    /// prompt is rejected until the run settles on its own; pair a dropped
+    /// prompt with `abort()` when the caller will not wait for the answer.
     ///
     /// # Examples
     ///
@@ -637,6 +610,8 @@ impl Agent {
             Arc::clone(&outcome_slot),
             settled_aborted,
             None,
+            // A non-streaming run has no stream to close.
+            Arc::new(AtomicBool::new(true)),
             Arc::clone(&*ACCEPT_ALL_EVENTS),
             true,
         );
@@ -685,6 +660,12 @@ impl Agent {
     /// itself keeps going; use [`Agent::abort`] to stop it). The final event
     /// is always [`SdkEvent::AgentSettled`] unless the receiver was dropped
     /// first.
+    ///
+    /// A detached (`background: true`) tool call outlives the prompt but NOT
+    /// its stream: once this run settles the observer detaches, so the
+    /// background completion (and any update it emits afterwards) never
+    /// enters this stream. Observe it through [`Agent::on_session_event`]'s
+    /// [`SdkEvent::BackgroundToolEnd`], which also carries the real result.
     ///
     /// One prompt stream may be active per agent RUN: admission covers the
     /// run, not the consumer's reading of it. It is released as soon as the
@@ -937,6 +918,16 @@ impl Agent {
         // a permanent session-event subscription.
         self.ensure_session_event_bridge();
 
+        // Detached (`background: true`) tool calls must outlive the prompt
+        // that started them. `prompt` already runs on the process-wide worker
+        // runtime, but `prompt_stream` uses a throw-away runtime per run, so
+        // bind the session to the long-lived worker before the run starts.
+        // `Handle::current()` (the fallback) would tie a detached call to the
+        // streaming run and drop it with the run's runtime.
+        self.inner
+            .session
+            .set_background_runtime(agent_worker_runtime().handle().clone());
+
         let session = Arc::clone(&self.inner.session);
         // RAII: created before the task is spawned and moved into it, so the
         // sink detaches and the admission flag clears on normal completion,
@@ -963,10 +954,20 @@ impl Agent {
         // A clone kept out of the handler so the task can report a rejected
         // prompt (the session refuses a second concurrent run) on the stream.
         let reject_tx = event_tx.clone();
+        // Flipped once the terminal event was delivered; a detached background
+        // tool may still hold the handler, and it must not push anything after
+        // `AgentSettled`.
+        let stream_closed = Arc::new(AtomicBool::new(false));
         let handler = self.event_handler(
             Arc::clone(&outcome_slot),
             Arc::clone(&settled_aborted),
-            Some(event_tx),
+            // Weak: the loop clones this handler into every tool context, and
+            // a detached (`background: true`) call outlives the prompt. A
+            // strong clone would keep the event channel open after
+            // `AgentSettled` and hang a consumer collecting the stream; the
+            // run's own senders below keep it open for the run itself.
+            Some(event_tx.downgrade()),
+            Arc::clone(&stream_closed),
             filter,
             capture_outcome,
         );
@@ -978,91 +979,139 @@ impl Agent {
             .collect::<Vec<_>>();
         // NOT `tokio::spawn`: the agent run needs a 16 MiB stack, not the
         // runtime worker's platform default (see SDK_AGENT_TASK_STACK_BYTES).
-        spawn_agent_task(async move {
-            // Owns the sink detach and the fallback admission release. The
-            // admission is released explicitly as soon as the session run
-            // settles (below), BEFORE the backpressured terminal sends: a
-            // consumer that keeps this stream but stops polling must not hold
-            // the agent's streaming slot. The sink stays attached until Drop,
-            // so a late bridge update can never be queued after `AgentSettled`.
-            let _run_guard = run_guard;
-            if agent.shut_down.load(Ordering::SeqCst) {
-                // The run never started, so the admission is free BEFORE the
-                // backpressured terminal sends — exactly like the settled
-                // path below. The guard's generation check keeps a newer
-                // stream's admission untouched.
-                _run_guard.release_admission();
-                // Rejection terminals are sent with backpressure (this task is
-                // async, so waiting cannot stall the agent loop) — a caller
-                // that configured a tiny channel must still observe the
-                // documented `PromptRejected` + `AgentSettled` pair.
-                let _ = reject_tx
-                    .send(SdkEvent::PromptRejected {
-                        message: "agent has been shut down".to_owned(),
-                    })
-                    .await;
-                let _ = reject_tx
-                    .send(SdkEvent::AgentSettled { aborted: false })
-                    .await;
-            } else {
-                // A prompt that never starts (already streaming, shut down,
-                // session storage failure) must still terminate the stream
-                // with a terminal settled event, never silently end it.
-                let result = if images.is_empty() {
-                    session.prompt(text.as_str(), handler).await
-                } else {
-                    session
-                        .prompt_with_images(text.as_str(), images, handler)
-                        .await
+        //
+        // The task runs on a THROW-AWAY runtime: it dies when this prompt
+        // settles. A `background: true` tool must outlive the prompt, so the
+        // session spawns detached calls on the process-wide runtime instead
+        // (see `AgentSession::set_background_runtime`; `prompt_stream_with_content`
+        // binds it before the run). Without that, a background call still
+        // running at settle was dropped with this runtime — no completion, no
+        // `BackgroundToolEnd`, nothing persisted.
+        let failure_tx = reject_tx.clone();
+        spawn_agent_task(
+            async move {
+                // Owns the sink detach and the fallback admission release.
+                let _run_guard = run_guard;
+                // Owns the sink detach and the fallback admission release. The
+                // admission is released explicitly as soon as the session run
+                // settles (below), BEFORE the backpressured terminal sends: a
+                // consumer that keeps this stream but stops polling must not hold
+                // the agent's streaming slot. The sink is detached at that same
+                // settle boundary, before the terminal sends, so a late bridge
+                // update can never be queued after `AgentSettled`.
+                //
+                // `terminal` is the terminal pair's witness: it is cleared by
+                // whichever path sends `PromptRejected` or `AgentSettled`, and a
+                // panic on this task's thread unwinds into the guard's `Drop`,
+                // which still sends the pair. The documented "the stream always
+                // ends with AgentSettled for a live receiver" guarantee therefore
+                // holds for a panicking run too.
+                let terminal = Arc::new(TerminalWitness {
+                    sender: reject_tx.clone(),
+                    sent: AtomicBool::new(false),
+                });
+                let _terminal_guard = TerminalPairGuard {
+                    terminal: Arc::clone(&terminal),
                 };
-                // `session.prompt` returns only after the whole prompt run
-                // settled (every `agent_before_settle` continuation and
-                // post-run recovery included), so this is the SDK's terminal
-                // point. The run owns the session no more: free the streaming
-                // admission before the terminal sends, whose backpressure can
-                // wait indefinitely on a consumer that stopped polling. Deliver
-                // the outcome and the settled event with backpressure: terminal
-                // events are not best-effort like the intermediate stream. The
-                // guard then detaches the sink before the task exits.
-                _run_guard.release_admission();
-                match result {
-                    Ok(terminal) => {
-                        if capture_outcome {
-                            let outcome = outcome_slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take();
-                            let outcome = match outcome {
-                                Some(outcome) => outcome,
-                                // Defensive: a run that returned a terminal
-                                // message without an `AgentEnd` capture.
-                                None => AgentOutcome::from_terminal(terminal),
-                            };
-                            let _ = reject_tx
-                                .send(SdkEvent::AgentOutcome(Box::new(outcome)))
-                                .await;
+                if agent.shut_down.load(Ordering::SeqCst) {
+                    // The run never started, so the admission is free BEFORE the
+                    // backpressured terminal sends — exactly like the settled
+                    // path below. The guard's generation check keeps a newer
+                    // stream's admission untouched.
+                    _run_guard.release_admission();
+                    // Nothing else of this run may reach the stream: close the
+                    // observer and detach the sink before the terminal pair.
+                    stream_closed.store(true, Ordering::SeqCst);
+                    _run_guard.detach_sink();
+                    // Rejection terminals are sent with backpressure (this task is
+                    // async, so waiting cannot stall the agent loop) — a caller
+                    // that configured a tiny channel must still observe the
+                    // documented `PromptRejected` + `AgentSettled` pair.
+                    send_terminal_pair(
+                        &terminal,
+                        &reject_tx,
+                        SdkEvent::PromptRejected {
+                            message: "agent has been shut down".to_owned(),
+                        },
+                        false,
+                    )
+                    .await;
+                } else {
+                    // A prompt that never starts (already streaming, shut down,
+                    // session storage failure) must still terminate the stream
+                    // with a terminal settled event, never silently end it.
+                    let result = if images.is_empty() {
+                        session.prompt(text.as_str(), handler).await
+                    } else {
+                        session
+                            .prompt_with_images(text.as_str(), images, handler)
+                            .await
+                    };
+                    // `session.prompt` returns only after the whole prompt run
+                    // settled (every `agent_before_settle` continuation and
+                    // post-run recovery included), so this is the SDK's terminal
+                    // point. The run owns the session no more: free the streaming
+                    // admission before the terminal sends, whose backpressure can
+                    // wait indefinitely on a consumer that stopped polling. Deliver
+                    // the outcome and the settled event with backpressure: terminal
+                    // events are not best-effort like the intermediate stream. The
+                    // guard then detaches the sink before the task exits.
+                    _run_guard.release_admission();
+                    // Detach BEFORE the terminal sends: a detached background
+                    // tool may still hold the loop's event handler (it forwards
+                    // through the weak channel) and the plugin fan-out (which
+                    // pushes through this sink). Nothing it produces may land
+                    // after `AgentSettled`, so the stream's last event is always
+                    // its terminal.
+                    _run_guard.detach_sink();
+                    match result {
+                        Ok(terminal_message) => {
+                            if capture_outcome {
+                                let outcome = outcome_slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                let outcome = match outcome {
+                                    Some(outcome) => outcome,
+                                    // Defensive: a run that returned a terminal
+                                    // message without an `AgentEnd` capture.
+                                    None => AgentOutcome::from_terminal(terminal_message),
+                                };
+                                let _ = reject_tx
+                                    .send(SdkEvent::AgentOutcome(Box::new(outcome)))
+                                    .await;
+                            }
+                            let aborted = settled_aborted.load(Ordering::SeqCst);
+                            mark_terminal_sent(&terminal);
+                            // Close the run's observer BEFORE the terminal event
+                            // enters the channel: a detached background tool may
+                            // still call the handler afterwards, and nothing may
+                            // follow `AgentSettled` on the stream.
+                            stream_closed.store(true, Ordering::SeqCst);
+                            let _ = reject_tx.send(SdkEvent::AgentSettled { aborted }).await;
                         }
-                        let _ = reject_tx
-                            .send(SdkEvent::AgentSettled {
-                                aborted: settled_aborted.load(Ordering::SeqCst),
-                            })
+                        Err(error) => {
+                            send_terminal_pair(
+                                &terminal,
+                                &reject_tx,
+                                SdkEvent::PromptRejected {
+                                    message: error.to_string(),
+                                },
+                                settled_aborted.load(Ordering::SeqCst),
+                            )
                             .await;
-                    }
-                    Err(error) => {
-                        let _ = reject_tx
-                            .send(SdkEvent::PromptRejected {
-                                message: error.to_string(),
-                            })
-                            .await;
-                        let _ = reject_tx
-                            .send(SdkEvent::AgentSettled {
-                                aborted: settled_aborted.load(Ordering::SeqCst),
-                            })
-                            .await;
+                        }
                     }
                 }
-            }
-        });
+            },
+            // The future never got to run (thread/runtime spawn failure):
+            // deliver the terminal pair from a plain thread, so the stream
+            // still ends with `PromptRejected` + `AgentSettled` exactly as
+            // documented.
+            move || {
+                deliver_rejection_pair_off_thread(failure_tx, "the SDK agent task could not start");
+            },
+        );
 
         // A concrete `Unpin` stream: `.recv()` needs no pinning, and
         // `StreamExt::next()` still works through the `Stream` impl.
@@ -1130,7 +1179,8 @@ impl Agent {
         &self,
         outcome_slot: Arc<Mutex<Option<AgentOutcome>>>,
         settled_aborted: Arc<AtomicBool>,
-        event_tx: Option<tokio::sync::mpsc::Sender<SdkEvent>>,
+        event_tx: Option<tokio::sync::mpsc::WeakSender<SdkEvent>>,
+        stream_closed: Arc<AtomicBool>,
         filter: EventFilter,
         capture_outcome: bool,
     ) -> EventHandler {
@@ -1147,6 +1197,14 @@ impl Agent {
         // second copy of the same `ToolExecutionUpdate` (PIR-SDK-006).
         let tool_update_sink = Arc::clone(&self.inner.sink);
         Arc::new(move |event: AgentEvent| {
+            // Once the run's terminal event has been sent, this handler may
+            // still be held by a detached background tool. Forward nothing:
+            // the stream's documented last event is `AgentSettled`. A
+            // non-streaming run never sets the flag (it has no stream), and
+            // `AgentEnd` below still reaches the outcome capture.
+            if has_stream && stream_closed.load(Ordering::SeqCst) {
+                return;
+            }
             // Record the run's terminal aborted flag from the ONE event that
             // carries it. The SDK's terminal event is emitted after the whole
             // session run settles, not here.
@@ -1672,14 +1730,17 @@ impl Agent {
         self.attach_manager(manager).await
     }
 
-    /// Replace the live session with an empty in-memory transcript
-    /// (`SessionMode::None` semantics): the current branch is dropped and
-    /// nothing is written to disk. The agent keeps its runtime, tools, and
-    /// plugins; [`Agent::usage_totals`] restarts from zero.
+    /// Replace the live session with an empty in-memory transcript: the
+    /// current branch is dropped and nothing is written to disk. The agent
+    /// keeps its runtime, tools, and plugins; [`Agent::usage_totals`]
+    /// restarts from zero.
     ///
-    /// Requires session storage (a `SessionMode::None` agent never has a
-    /// transcript to reset); fails while a run or a manual compaction is in
-    /// flight or when a `session_before_switch` plugin handler cancels the
+    /// Requires session storage: an agent built with
+    /// [`SessionMode::None`](crate::sdk::SessionMode::None) has no stored
+    /// branch to replace and this call fails with [`SdkError::Session`] (its
+    /// ephemeral transcript is the session itself — build a fresh agent to
+    /// discard it). The call also fails while a run or a manual compaction is
+    /// in flight, or when a `session_before_switch` plugin handler cancels the
     /// switch.
     pub async fn reset(&self) -> Result<(), SdkError> {
         self.ensure_session_switch_allowed("reset a session")?;
@@ -2177,6 +2238,11 @@ impl Agent {
     /// ([`SessionManager::for_each_prefix_entry`], bounded memory) and folded
     /// into the same totals the resident window contributes, so the numbers
     /// match a full load without ever requiring the whole transcript resident.
+    ///
+    /// The prefix scan reads the session file, so on a paged session this
+    /// call performs blocking file IO on the caller's task (bounded memory,
+    /// but not offloaded). A host on a latency-sensitive async task should
+    /// call it from a blocking context for a pathologically large history.
     pub async fn session_stats(&self) -> SessionStats {
         let Some(manager) = self.inner.session.session_manager() else {
             return self.inner.session.session_stats().await;
@@ -2330,164 +2396,33 @@ impl Agent {
         // A detached background call outlives its turn, never its session.
         self.inner.session.abort_all_background();
         self.abort();
-        let deadline = std::time::Instant::now() + SHUTDOWN_SETTLE_TIMEOUT;
-        let mut settle_error = None;
         // A manual compaction is not a prompt run (`is_streaming()` stays
         // false) but it still owns the session and the summarizer stream:
         // tearing the plugin surface down under it is the same race a run
         // would be. `abort()` above already signalled it (SESSION_COMPACTING is
         // one of the states it records the request for).
-        while self.is_streaming() || self.inner.session.is_compacting() {
-            if std::time::Instant::now() >= deadline {
-                settle_error = Some(SdkError::Other(format!(
-                    "shutdown timed out after {}s: the in-flight run or compaction did not settle",
-                    SHUTDOWN_SETTLE_TIMEOUT.as_secs()
-                )));
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        //
+        // `wait_until_idle_timeout` covers both states with one deadline and
+        // a `Notify` wakeup per release, so teardown does not poll.
+        let settled = self
+            .inner
+            .session
+            .wait_until_idle_timeout(SHUTDOWN_SETTLE_TIMEOUT)
+            .await;
         // The session owns the ONE teardown path: it emits
         // `session_shutdown` to the native plugins, runs every `on_shutdown`
         // hook exactly once (the `PluginHost` one-shot guard), and reaches
         // builtins instantiated from `extension_paths`. Plugin hook failures
         // are diagnosed there; a timed-out settle still tears down first.
         self.inner.session.shutdown().await;
-        match settle_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        if settled {
+            Ok(())
+        } else {
+            Err(SdkError::Other(format!(
+                "shutdown timed out after {}s: the in-flight run or compaction did not settle",
+                SHUTDOWN_SETTLE_TIMEOUT.as_secs()
+            )))
         }
-    }
-}
-
-/// Fold ONE stored entry into a [`SessionStats`] accumulator, mirroring the
-/// `SessionStats` walk in [`crate::agent_session`] (message roles, tool calls,
-/// usage records). Used for a paged session's skipped prefix, so
-/// [`Agent::session_stats`] reports whole-session totals without widening.
-fn fold_entry_stats(stats: &mut SessionStats, entry: &FileEntry) {
-    if entry.is_header() {
-        return;
-    }
-    let add_usage = |stats: &mut SessionStats, usage: &Usage| {
-        stats.tokens.input = stats.tokens.input.saturating_add(usage.input);
-        stats.tokens.output = stats.tokens.output.saturating_add(usage.output);
-        stats.tokens.cache_read = stats.tokens.cache_read.saturating_add(usage.cache_read);
-        stats.tokens.cache_write = stats.tokens.cache_write.saturating_add(usage.cache_write);
-        stats.cost += usage.cost.total;
-    };
-    match entry {
-        FileEntry::Message(message_entry) => {
-            stats.total_messages += 1;
-            match &message_entry.message {
-                StoredMessage::User(user) => {
-                    if matches!(user.role, pir_ai_types::UserRole::User) {
-                        stats.user_messages += 1;
-                    }
-                }
-                StoredMessage::Custom(_) => stats.user_messages += 1,
-                StoredMessage::BashExecution(bash) => {
-                    if !bash.excluded() {
-                        stats.user_messages += 1;
-                    }
-                }
-                StoredMessage::Assistant(assistant) => {
-                    stats.assistant_messages += 1;
-                    stats.tool_calls += assistant
-                        .content
-                        .iter()
-                        .filter(|block| matches!(block, pir_ai_types::ContentBlock::ToolCall(_)))
-                        .count();
-                    add_usage(stats, &assistant.usage);
-                }
-                StoredMessage::ToolResult(result) => {
-                    stats.tool_results += 1;
-                    if let Some(usage) = &result.usage {
-                        add_usage(stats, usage);
-                    }
-                }
-                StoredMessage::System(_) => {}
-            }
-        }
-        FileEntry::Usage(usage_entry) => add_usage(stats, &usage_entry.usage),
-        FileEntry::Compaction(compaction_entry) => {
-            if let Some(usage) = &compaction_entry.usage {
-                add_usage(stats, usage);
-            }
-        }
-        FileEntry::BranchSummary(summary_entry) => {
-            if let Some(usage) = &summary_entry.usage {
-                add_usage(stats, usage);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Token contribution of one usage record, matching
-/// [`crate::agent_session::SessionStats`]'s aggregation
-/// (input + output + cache read + cache write).
-fn usage_contribution(usage: &Usage) -> u64 {
-    usage
-        .input
-        .saturating_add(usage.output)
-        .saturating_add(usage.cache_read)
-        .saturating_add(usage.cache_write)
-}
-
-/// Fold one stored entry into the running historical totals. Mirrors the
-/// `session_stats` walk: assistant messages are turns (model round-trips) and
-/// every assistant / tool-result / usage / summary record contributes tokens.
-fn accumulate_entry_totals(entry: &FileEntry, turns: &mut usize, tokens: &mut u64) {
-    match entry {
-        FileEntry::Message(message_entry) => match &message_entry.message {
-            StoredMessage::Assistant(assistant) => {
-                *turns = turns.saturating_add(1);
-                *tokens = tokens.saturating_add(usage_contribution(&assistant.usage));
-            }
-            StoredMessage::ToolResult(result) => {
-                if let Some(usage) = &result.usage {
-                    *tokens = tokens.saturating_add(usage_contribution(usage));
-                }
-            }
-            _ => {}
-        },
-        FileEntry::Usage(usage_entry) => {
-            *tokens = tokens.saturating_add(usage_contribution(&usage_entry.usage));
-        }
-        FileEntry::Compaction(compaction_entry) => {
-            if let Some(usage) = &compaction_entry.usage {
-                *tokens = tokens.saturating_add(usage_contribution(usage));
-            }
-        }
-        FileEntry::BranchSummary(summary_entry) => {
-            if let Some(usage) = &summary_entry.usage {
-                *tokens = tokens.saturating_add(usage_contribution(usage));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Session-recorded settings live in
-/// [`crate::session_manager::recorded_settings`] so the headless hosts can
-/// read them without the `sdk` feature; the type and reader are re-exported
-/// here to keep the SDK-internal call sites and its single source of truth.
-pub(crate) use crate::session_manager::recorded_settings::recorded_session_settings as session_recorded_settings;
-
-/// Recompute a session's historical turn/token totals without materializing
-/// its transcript: a paged session streams its skipped prefix one entry at a
-/// time (bounded memory), then walks the resident window.
-pub(crate) fn session_history_totals(manager: &SessionManager) -> UsageSnapshot {
-    let mut turns = 0usize;
-    let mut tokens = 0u64;
-    let _ = manager
-        .for_each_prefix_entry(|entry| accumulate_entry_totals(&entry, &mut turns, &mut tokens));
-    for entry in manager.resident_entries() {
-        accumulate_entry_totals(entry.as_ref(), &mut turns, &mut tokens);
-    }
-    UsageSnapshot {
-        turns,
-        total_tokens: tokens,
     }
 }
 
@@ -2528,3 +2463,10 @@ impl std::fmt::Display for ModelRef {
         write!(formatter, "{}/{}", self.provider, self.id)
     }
 }
+
+mod stats;
+#[allow(unused_imports)] // glob re-export keeps each item's own visibility
+pub use stats::*;
+mod stream;
+#[allow(unused_imports)] // glob re-export keeps each item's own visibility
+pub use stream::*;

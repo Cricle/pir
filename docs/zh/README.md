@@ -84,8 +84,7 @@ pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版�
 | [`../../RESULTS.md`](../../RESULTS.md) | 当前状态、门禁、性能、遗留项 |
 | [`../../MAPPING.md`](../../MAPPING.md) | 逐模块 TS → Rust 移植映射 |
 | [`../../UPDATING.md`](../../UPDATING.md) | 吸收一次上游新版本的流程 |
-| [`../archive/README.md`](../archive/README.md) | 历史计划、审计与被合并的旧页 |
-| [`../archive/upstream-drift-status-v1.8.md`](../archive/upstream-drift-status-v1.8.md) | `v1.5.2..v1.8.0` 的逐提交审计（历史，英文） |
+| [`../../CHANGELOG.md`](../../CHANGELOG.md) | 版本发布说明与逐版本的审计记录 |
 
 英文版是权威版本。中文页不存在时，站点回退显示英文；[`hooks.md`](../hooks.md)
 是刻意只保留英文的页面（它的事件矩阵由机器校验，翻译只会让它更快腐烂）。
@@ -94,8 +93,7 @@ pir 是 `pi` 编程智能体的 Rust 重实现。这是中文手册，英文版�
 
 在仓库根运行 `python -I scripts/check_docs.py`。它会检查相对链接与锚点、每个
 `settings.json` 键与 `PI_*`/`PIR_*` 变量是否都有文档、协议版本、目录计数、CLI
-子命令覆盖，以及中文树是否与英文树拥有同样的页面、导航行与章节。归档页是历史
-材料，不检查准确性。
+子命令覆盖，以及中文树是否与英文树拥有同样的页面、导航行与章节。
 
 新增一页的做法：建 `docs/<name>.md` **并且**建 `docs/zh/<name>.md`，两边用相同
 的 `##` 标题；在**两个**索引里各自加到所属层级的那张表；然后跑校验。站点导航

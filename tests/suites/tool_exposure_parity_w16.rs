@@ -1,7 +1,7 @@
 //! W16-F: tool exposure across every host that decides what the model can
 //! SEE or CALL — the W16 additions to the W14 parity suite.
 //!
-//! `docs/archive/tool-exposure-audit-w16.md` traces `registration → merge → selection
+//! The W16 tool-exposure audit traces `registration → merge → selection
 //! → exposure → declared → callable` for `pir print`, the interactive TUI,
 //! RPC, the server, the SDK and the durable harness. This file holds ONLY the
 //! tests that audit produced; `tests/suites/tool_exposure_parity_w14.rs`
@@ -530,7 +530,7 @@ fn print_and_the_session_host_agree_for_every_flag_form() {
 }
 
 // ---------------------------------------------------------------------------
-// The W16 divergences, now fixed (see `docs/archive/tool-exposure-audit-w16.md`). Each
+// The W16 divergences, now fixed (W16 tool-exposure audit). Each
 // test asserts the UPSTREAM behaviour; the shared resolver receives the run
 // registry's registration facts from every host that has one, so print and the
 // session host resolve the same bases.

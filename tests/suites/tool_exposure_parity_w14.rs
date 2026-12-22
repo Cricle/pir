@@ -1,7 +1,7 @@
 //! W14-D: tool-exposure parity across the hosts that decide what the model can
 //! see or call.
 //!
-//! The audit (`docs/tool-exposure-audit-w14.md`) traced every host path
+//! The W14 tool-exposure audit traced every host path
 //! (print, interactive, RPC, server, SDK, durable) through
 //! `registration → merge → selection → exposure → declared → callable`, and
 //! found two proven defects in the shared resolver, both of which make

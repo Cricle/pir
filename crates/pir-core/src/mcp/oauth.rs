@@ -48,6 +48,27 @@ pub const DEFAULT_CALLBACK_PATH: &str = "/callback";
 const CLIENT_METADATA_BASE_URL: &str = "https://pi.dev/oauth";
 /// Redirect URI used for refreshes when none is stored (upstream oauth.ts:44).
 const FALLBACK_REDIRECT_URL: &str = "http://127.0.0.1/callback";
+
+/// Render a secret field for `Debug`: `[REDACTED]` when set, `"None"` otherwise.
+///
+/// These OAuth payload types are `Serialize`/`Deserialize` and reach `{:?}` on
+/// failure paths (a token endpoint answering an error, a registry dump, a panic
+/// payload). A derived `Debug` printed the access/refresh/id token and the client
+/// secret verbatim, so one log line could expose a live credential. The
+/// credential types in `ai::auth` (`OAuthCredential`, `ApiKeyCredential`) already
+/// redact themselves; this applies the same rule to the MCP side.
+fn redacted(value: &Option<String>) -> &'static str {
+    if value.is_some() {
+        "[REDACTED]"
+    } else {
+        "None"
+    }
+}
+
+/// [`redacted`] for a non-optional secret: always present, so always masked.
+fn redacted_str(_value: &str) -> &'static str {
+    "[REDACTED]"
+}
 /// Access tokens this close to expiry are refreshed before they are sent
 /// (upstream oauth.ts:46 `REFRESH_SKEW_MS`).
 pub const REFRESH_SKEW_MS: i64 = 30_000;
@@ -159,7 +180,7 @@ pub struct AuthorizationServerMetadata {
 
 /// The token endpoint response (upstream `OAuthTokens`, types.ts:32). Field
 /// names stay snake_case: they are the protocol's wire shape.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OAuthTokens {
     #[serde(default)]
     pub access_token: String,
@@ -175,10 +196,25 @@ pub struct OAuthTokens {
     pub id_token: Option<String>,
 }
 
+/// Redacting `Debug`: the three token fields are credentials.
+impl std::fmt::Debug for OAuthTokens {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthTokens")
+            .field("access_token", &redacted_str(&self.access_token))
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .field("refresh_token", &redacted(&self.refresh_token))
+            .field("id_token", &redacted(&self.id_token))
+            .finish()
+    }
+}
+
 /// Dynamic client registration result (upstream `OAuthClientInformationFull`,
 /// types.ts:65): the client identity plus all metadata fields the server
 /// echoed, preserved verbatim.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OAuthClientInformation {
     #[serde(default)]
     pub client_id: String,
@@ -190,6 +226,21 @@ pub struct OAuthClientInformation {
     pub client_secret_expires_at: Option<i64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, JsonValue>,
+}
+
+/// Redacting `Debug`: `client_secret` is a credential, and the flattened
+/// `extra` map is server-echoed metadata that can carry more.
+impl std::fmt::Debug for OAuthClientInformation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthClientInformation")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redacted(&self.client_secret))
+            .field("client_id_issued_at", &self.client_id_issued_at)
+            .field("client_secret_expires_at", &self.client_secret_expires_at)
+            .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl OAuthClientInformation {
@@ -231,7 +282,7 @@ pub struct OAuthDiscoveryState {
 
 /// Per-server OAuth state stored in `mcp-auth.json` (upstream `McpOAuthState`,
 /// extensions/mcp/oauth.ts:58 `McpOAuthState` in provider.ts:10).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct McpOAuthState {
     pub server_url: String,
@@ -248,6 +299,23 @@ pub struct McpOAuthState {
     pub oauth_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery: Option<OAuthDiscoveryState>,
+}
+
+/// Redacting `Debug`: the nested tokens/client information redact themselves,
+/// and the PKCE verifier plus the OAuth state nonce are single-use secrets.
+impl std::fmt::Debug for McpOAuthState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpOAuthState")
+            .field("server_url", &self.server_url)
+            .field("client_information", &self.client_information)
+            .field("tokens", &self.tokens)
+            .field("tokens_expire_at", &self.tokens_expire_at)
+            .field("code_verifier", &redacted(&self.code_verifier))
+            .field("oauth_state", &redacted(&self.oauth_state))
+            .field("discovery", &self.discovery)
+            .finish()
+    }
 }
 
 /// A `WWW-Authenticate: Bearer` challenge (upstream `OAuthChallenge`,
@@ -1812,7 +1880,7 @@ async fn authorize_mcp(
 
 /// The `oauth` configuration of an HTTP MCP server, resolved
 /// (upstream `McpOAuthSettings` / `oauthSettings()`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct McpOAuthSettings {
     /// Pre-registered client id; skips dynamic client registration.
     pub client_id: Option<String>,
@@ -1831,6 +1899,24 @@ pub struct McpOAuthSettings {
     pub client_registration: Option<McpClientRegistration>,
     /// Authorization server metadata document to use instead of discovery.
     pub auth_server_metadata_url: Option<String>,
+}
+
+/// Redacting `Debug`: `client_secret` is a credential (already template-resolved,
+/// so the value on this struct is the real one).
+impl std::fmt::Debug for McpOAuthSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpOAuthSettings")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &redacted(&self.client_secret))
+            .field("callback_port", &self.callback_port)
+            .field("callback_url", &self.callback_url)
+            .field("scope", &self.scope)
+            .field("client_name", &self.client_name)
+            .field("client_registration", &self.client_registration)
+            .field("auth_server_metadata_url", &self.auth_server_metadata_url)
+            .finish()
+    }
 }
 
 impl McpOAuthSettings {
@@ -2201,6 +2287,62 @@ impl Drop for LockGuard {
 /// existing entry to a unique sibling; that makes the old pathname available
 /// without an unconditional remove/recreate race. The guard owns the renamed
 /// directory if it was the old holder, so its eventual drop is harmless.
+/// The `owner` marker's contents for the lock directory at `lock_path`.
+fn read_lock_owner(lock_path: &Path) -> Option<String> {
+    std::fs::read_to_string(lock_path.join("owner"))
+        .ok()
+        .map(|owner| owner.trim().to_owned())
+}
+
+/// The owner string currently recorded in `lock_path`, when the lock is old
+/// enough to be a takeover candidate AND that owner is provably gone.
+///
+/// Returns the observed owner instead of a bare `bool` so the caller can
+/// re-read and confirm it is unchanged before renaming the directory: an owner
+/// string is the identity of the lock, exactly like the token comparison in
+/// `LockGuard::drop`.
+fn stale_lock_owner(lock_path: &Path, stale: Duration) -> Option<String> {
+    let old_enough = std::fs::metadata(lock_path)
+        .and_then(|metadata| metadata.modified())
+        .map(|modified| modified.elapsed().unwrap_or_default() > stale)
+        .unwrap_or(false);
+    if !old_enough {
+        return None;
+    }
+    let owner = read_lock_owner(lock_path)?;
+    owner_is_reclaimable(&owner).then_some(owner)
+}
+
+/// Whether an `owner` marker names a process that may be displaced.
+///
+/// Same rule as the agent-dir stores: a provably dead pid, or no readable pid at
+/// all (a legacy/partial marker) with age as the only signal. A marker naming
+/// THIS process is never stale — it may be a second thread here.
+fn owner_is_reclaimable(owner: &str) -> bool {
+    match crate::config::settings::lock_liveness::lock_owner_pid(owner) {
+        Some(pid) if pid == std::process::id() => false,
+        Some(pid) => !crate::process_probe::process_is_alive(pid),
+        None => true,
+    }
+}
+
+/// Test seam: the owner decision, without a lock directory or a clock.
+#[doc(hidden)]
+pub fn owner_is_reclaimable_for_test(owner: &str) -> bool {
+    owner_is_reclaimable(owner)
+}
+
+/// Test seam: one full takeover attempt against an explicit stale window.
+///
+/// Returns `(observed_owner_is_stale, second_read_matched)` — the two facts the
+/// re-read guard exists to separate. A zero window lets a test exercise the
+/// takeover path on a lock it just created, without fake mtimes (Windows will
+/// not open a directory for `set_times`).
+#[doc(hidden)]
+pub fn stale_lock_owner_for_test(lock_path: &Path, stale: Duration) -> Option<String> {
+    stale_lock_owner(lock_path, stale)
+}
+
 async fn acquire_lock(lock_path: &Path, wait: Duration, stale: Duration) -> OAuthResult<LockGuard> {
     if let Some(parent) = lock_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2231,12 +2373,13 @@ async fn acquire_lock(lock_path: &Path, wait: Duration, stale: Duration) -> OAut
                 });
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let is_stale = std::fs::metadata(lock_path)
-                    .ok()
-                    .and_then(|metadata| metadata.modified().ok())
-                    .map(|modified| modified.elapsed().unwrap_or(Duration::ZERO) > stale)
-                    .unwrap_or(false);
-                if is_stale {
+                // Two conditions, not one: the lock must be old AND its recorded
+                // owner must be provably gone. Age alone let a second process
+                // tombstone a healthy lock while the first refresh was still in
+                // flight — which is why `REFRESH_LOCK_STALE` had to be stretched
+                // past the HTTP timeout instead of being correct. The owner
+                // marker already carries the pid (`"{pid}-{uuid}"`).
+                if let Some(observed_owner) = stale_lock_owner(lock_path, stale) {
                     let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
                     let name = lock_path
                         .file_name()
@@ -2248,8 +2391,13 @@ async fn acquire_lock(lock_path: &Path, wait: Duration, stale: Duration) -> OAut
                         uuid::Uuid::new_v4().simple()
                     ));
                     // Rename, rather than remove, so a late drop from the
-                    // previous owner cannot delete a newly-created lock.
-                    if std::fs::rename(lock_path, &tombstone).is_ok() {
+                    // previous owner cannot delete a newly-created lock. The
+                    // owner is re-read first: if a peer reclaimed this lock and
+                    // published its own between the decision and the rename, the
+                    // rename would move THAT lock into our tombstone.
+                    let replaced =
+                        read_lock_owner(lock_path).as_deref() != Some(observed_owner.as_str());
+                    if !replaced && std::fs::rename(lock_path, &tombstone).is_ok() {
                         if std::fs::metadata(&tombstone).is_ok_and(|metadata| metadata.is_dir()) {
                             let _ = std::fs::remove_dir_all(&tombstone);
                         } else {

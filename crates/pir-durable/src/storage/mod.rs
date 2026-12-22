@@ -96,3 +96,30 @@ pub(crate) fn check_claimed_id(
     claimed.insert(id, table);
     Ok(())
 }
+
+/// Cycle guard for every ancestry walk over `ConversationRecord::parent`.
+///
+/// Nothing in the commit path rejects a conversation whose parent names
+/// itself (or closes a longer cycle), but every read that materializes history
+/// follows `parent` in a loop. Pre-fix that was seven independent
+/// `HashSet::insert` guards (three in `memory`, four in `sqlite`); this is the
+/// one implementation they all share.
+///
+/// Usage is `if ancestry.first_repeat(id) { break/return }` at the top of each
+/// loop iteration, or `if !ancestry.visit(id) { ... }`.
+#[derive(Default)]
+pub(crate) struct Ancestry {
+    seen: std::collections::HashSet<crate::ids::ConversationId>,
+}
+
+impl Ancestry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `conversation` as visited; `true` when it was already seen (a
+    /// cycle, or a duplicate step) and the walk must stop.
+    pub(crate) fn first_repeat(&mut self, conversation: crate::ids::ConversationId) -> bool {
+        !self.seen.insert(conversation)
+    }
+}

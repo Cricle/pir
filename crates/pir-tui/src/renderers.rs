@@ -1089,6 +1089,33 @@ where
         state.queued.remove(key);
     }
 
+    /// Drop every trace of `key`: the slot AND any queued request. Called
+    /// when the slot's owner is torn down (a widget/component removal), so a
+    /// long-lived app does not accumulate one dead slot per registration
+    /// generation. A late result for the old identity is still rejected: the
+    /// request token counter is global and monotonic, so a re-created slot
+    /// never re-issues an old token.
+    pub fn forget(&self, key: &K) {
+        let mut state = lock(&self.state);
+        state.slots.remove(key);
+        state.queued.remove(key);
+    }
+
+    /// Drop every slot and queued request (a session/transcript reset: the
+    /// entries that owned the keys are gone).
+    pub fn clear(&self) {
+        let mut state = lock(&self.state);
+        state.slots.clear();
+        state.queued.clear();
+    }
+
+    /// Number of tracked slots. Diagnostics/tests (a removal must not leave
+    /// the map growing).
+    #[doc(hidden)]
+    pub fn slot_len(&self) -> usize {
+        lock(&self.state).slots.len()
+    }
+
     /// Whether the exact request `(inputs, signal)` is already queued/in
     /// flight for `key`. Callers use this to skip building expensive request
     /// snapshots (the footer's `footerData`) while a render is outstanding.
@@ -1404,6 +1431,19 @@ impl OwnedCustomRenderExecutor {
     }
 
     pub fn render(&self, job: &ScheduledRender<u64>) -> CustomRenderOutcome {
+        // A native custom renderer runs on the render worker itself (unlike a
+        // native factory, which gets a helper thread). A panic there used to
+        // kill the worker; the scheduler slot then stayed busy with its dirty
+        // widget, so every coalescing window re-issued the job forever. Contain
+        // it and report the ordinary failure outcome, which the loop installs
+        // (clearing the slot and the widget's dirty flag).
+        match crate::terminal::catch_contained(|| self.render_inner(job)) {
+            Ok(outcome) => outcome,
+            Err(_) => CustomRenderOutcome::Failed("custom renderer panicked".to_string()),
+        }
+    }
+
+    fn render_inner(&self, job: &ScheduledRender<u64>) -> CustomRenderOutcome {
         let Some(payload) = job.data.as_deref() else {
             return CustomRenderOutcome::Failed("custom entry render without a payload".into());
         };

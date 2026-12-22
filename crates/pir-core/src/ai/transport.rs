@@ -294,8 +294,14 @@ impl ReqwestTransport {
             .connect_timeout(config.timeout)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(proxy_url) = &config.proxy_url {
+            // `no_proxy` matches the auxiliary builder above
+            // ([`pi_reqwest_client_builder_with`]): without it a configured
+            // proxy would also carry requests to hosts the environment
+            // explicitly excludes, exposing provider auth headers to the proxy
+            // for destinations the user marked as direct.
             let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|error| AiError::Http(format!("invalid proxy URL: {error}")))?;
+                .map_err(|error| AiError::Http(format!("invalid proxy URL: {error}")))?
+                .no_proxy(reqwest::NoProxy::from_env());
             builder = builder.proxy(proxy);
         }
         let client = builder.build().map_err(|e| AiError::Http(e.to_string()))?;

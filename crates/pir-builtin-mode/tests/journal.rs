@@ -256,3 +256,74 @@ fn decided_record(id: &str, state: ApprovalState) -> pir_builtin_mode::ApprovalR
     record.state = state;
     record
 }
+
+/// Atomic journal/plan writes must not collide on their temp file name when
+/// two writers land in the same millisecond (the pre-fix name was
+/// `.tmp-{pid}-{now_ms}`, so the second `create_new` failed and the write was
+/// silently lost). A process-wide sequence makes every attempt distinct.
+#[test]
+fn same_millisecond_atomic_writes_do_not_collide() {
+    let path = temp_session("atomic-collision");
+    std::fs::write(&path, b"{\"seed\":true}\n").expect("seed");
+
+    // Many threads writing the SAME target in the same millisecond window is
+    // the shape the sequence number exists for: each attempt must succeed.
+    let mut handles = Vec::new();
+    for index in 0..16u32 {
+        let path = path.clone();
+        handles.push(std::thread::spawn(move || {
+            pir_builtin_mode::write_atomic_json(&path, &serde_json::json!({ "writer": index }))
+                .expect("atomic write");
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer thread");
+    }
+
+    // The target is a single well-formed JSON document (one writer won; no
+    // torn or partially-overwritten content).
+    let text = std::fs::read_to_string(&path).expect("read");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+    assert!(value.get("writer").is_some(), "the last complete write won");
+
+    // No temp file survived the race.
+    let dir = path.parent().expect("parent");
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A concurrent writer must not lose the seed content of a read-modify-write:
+/// two atomic writes of DIFFERENT targets in the same directory also share the
+/// temp-name namespace, which the sequence distinguishes.
+#[test]
+fn concurrent_writes_to_distinct_targets_in_one_directory_all_succeed() {
+    let path = temp_session("atomic-distinct");
+    let dir = path.parent().expect("parent").to_path_buf();
+
+    let mut handles = Vec::new();
+    for index in 0..16u32 {
+        let dir = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let target = dir.join(format!("record-{index}.json"));
+            pir_builtin_mode::write_atomic_json(&target, &serde_json::json!({ "n": index }))
+                .expect("atomic write");
+            let text = std::fs::read_to_string(&target).expect("read back");
+            let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+            assert_eq!(value["n"], index as u64);
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer thread");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}

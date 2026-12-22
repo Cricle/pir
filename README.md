@@ -126,7 +126,7 @@ and `PIR_ALLOW_REMOTE_AGENT=false` disables remote agent execution. See
 
 A from-scratch reimplementation, not a port. Public JSON uses camelCase and
 matches upstream field names, missing/null semantics and status codes. Protocol
-version 8. The provider catalog is frozen at 43 providers / 1,775 model entries
+version 8. The provider catalog is frozen at 43 providers / 1,780 model entries
 (pinned by `tests/suites/ai_catalog_full_w10.rs`). Session files are JSONL,
 byte-compatible with `pi`.
 

@@ -991,6 +991,15 @@ impl RemoteCatalogOverlay {
     /// otherwise. The registry's dynamic map wins over statically registered
     /// providers, so readers switch atomically on the next lookup. Lock
     /// ordering is state -> registry.dynamic everywhere.
+    ///
+    /// The merged catalog is the BASE layer: when the agent dir's `models.json`
+    /// has an entry for this provider it is composed on top (provider
+    /// `api`/`baseUrl`/`compat`/`headers`, custom `models`, `modelOverrides`),
+    /// like upstream `composeModelProvider` wrapping `withRemoteCatalog` around
+    /// the base and then applying `applyModelsJson`. Registering the bare
+    /// catalog here would replace the models.json-composed provider and drop
+    /// e.g. a provider-level `"api": "openai-responses"`, so every request for
+    /// the provider failed with `Unknown api 'openai-responses' for provider …`.
     fn apply_registration(&self) {
         let merged = self.merged_models();
         if merged.is_empty() {
@@ -1001,10 +1010,39 @@ impl RemoteCatalogOverlay {
                 .remove(&self.config.provider_id);
             return;
         }
+        // Compose the agent dir's models.json entry over the merged catalog.
+        // An unreadable/malformed models.json degrades to no entry (the main
+        // loader records that error), so the bare merged catalog registers as
+        // before.
+        let models = match super::pi_config::configured_provider_in(
+            &self.config.agent_dir,
+            &self.config.provider_id,
+        ) {
+            Some(provider_config) => {
+                match super::pi_config::compose_provider_models_over(
+                    &self.config.provider_id,
+                    &provider_config,
+                    &merged,
+                    &self.config.agent_dir,
+                ) {
+                    Ok((composed, _headers)) if !composed.is_empty() => composed,
+                    Ok((_, _)) => merged,
+                    Err(error) => {
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            %error,
+                            "remote catalog overlay could not compose models.json; registering the merged catalog"
+                        );
+                        merged
+                    }
+                }
+            }
+            None => merged,
+        };
         let provider = match super::construction::CatalogProviderEntry::from_models(
             &self.config.provider_id,
             &self.display_name,
-            &merged,
+            &models,
         ) {
             Ok(provider) => provider,
             Err(error) => {

@@ -304,6 +304,13 @@ job.
 
 ## Test and script paths
 
+`tests/*.rs` and `tests/suites/*.rs` are not one cargo target each: `autotests = false`
+disables discovery, and the generated `tests/zz_merged_N.rs` harnesses pull files in
+with `#[path = "..."] mod ...;`. `scripts/which_harness.sh <suite|tests/path.rs>` prints the
+harness and a ready-to-run `cargo nextest` filter for one file; the generator
+(`scripts/gen_merged_tests.ps1`) is the source of truth for the mapping, so it is
+not restated in prose here.
+
 `python -I scripts/check_docs.py` verifies the handbook against the code
 (links, anchors, settings/env coverage, protocol version, catalog counts, CLI
 surface, and zh/en structural parity).
@@ -337,26 +344,48 @@ The gates that used to walk `src/` know the new roots:
 
 ## File size: existing debt and a rule for new work
 
-Thirty source files are over 3,000 lines (measured on this tree; `wc -l` over
-`crates/*/src` and `src`). The largest are `pir-tui/src/terminal.rs` (33.4k),
-`pir-core/src/session_manager/mod.rs` (7.6k), `pir-core/src/coding_agent/print.rs`
-(7.4k), `pir-tui/src/messages.rs` (5.7k), `pir-core/src/plugins/builtin/mcp.rs`
-(5.7k), `pir-core/src/agent/agent_loop.rs` (5.5k), `pir-tui/src/core.rs` (5.5k)
-and `pir-tui/src/altscreen_search.rs` (5.2k).
+The nine source files that used to be over 5,000 lines have been split into
+module trees. Each file keeps its historical path as a facade that holds the
+types, constants and imports and re-exports its children with
+`pub use <child>::*` (the same layout as `markdown.rs` + `markdown/` and
+`agent_session.rs` + `agent_session/`); the child modules live in the
+same-named directory and start with `use super::*`. No `crates/*/src` file is
+above 5,000 lines as of this split. The former giants are now:
+`pir-tui/src/terminal.rs` 34.5k → 3.6k + 35 modules,
+`pir-core/src/plugins/builtin/mode/mod.rs` 7.9k → 3.6k + 18,
+`pir-core/src/coding_agent/print.rs` 7.8k → 3.8k + 11,
+`pir-session/src/session_manager/mod.rs` 7.7k → 3.2k + 12,
+`pir-core/src/plugins/builtin/mcp.rs` 5.7k → 4.7k + 14,
+`pir-tui/src/messages.rs` 5.8k → 0.9k + 15,
+`pir-tui/src/core.rs` 5.5k → 1.4k + 20,
+`pir-core/src/agent/agent_loop.rs` 5.5k → 2.9k + 13 and
+`pir-tui/src/altscreen_search.rs` 5.3k → 0.9k + 17.
 
-`terminal.rs` is the extreme case: it carries the external overlay, the overlay
-widgets, the scoped-model selector and the session pick *and* unrelated concerns
-in one file (`grep '^pub struct'` finds `ExternalOverlay`, `ExternalOverlaySlot`,
-`ScopedModelsSelector`, `Overlay`, …).
+Twenty-seven source files are still over 3,000 lines (measured on this tree;
+`wc -l` over `crates/*/src` and `src`). The largest are
+`pir-core/src/plugins/builtin/mcp.rs` (4.7k),
+`pir-core/src/coding_agent/package_manager.rs` (4.5k),
+`pir-tui/src/terminal/event_loop.rs` (4.3k),
+`pir-durable/src/harness/tool.rs` (4.0k) and
+`pir-core/src/coding_agent/cli.rs` (3.9k).
+
+The second split pass took the next tier behind the same facade pattern:
+`pir-core/src/plugins/codemode.rs` 4.5k → 3.9k + 3,
+`pir-core/src/agent_session/plugin_services.rs` 4.3k → 3.5k + 1,
+`pir-tui/src/editor.rs` 4.3k → 3.6k + 2,
+`pir-core/src/plugins/host.rs` 4.1k → 3.2k + 4,
+`pir-core/src/agent_session/prompt_loop.rs` 4.0k → 3.3k + 5,
+`pir-core/src/sdk/agent.rs` 2.8k → 2.5k + 2 and
+`pir-core/src/coding_agent/package_manager.rs` 4.8k → 4.5k + 1.
 
 **The rule for new work: do not add to these files.** Put new code in a new
 module and keep the large file down to the moved-out call sites. A few lines
 that keep an existing `impl` coherent are the narrow exception.
 
-**Splitting them is deliberately not scheduled here.** It is a large mechanical
-change and would swamp any review that lands alongside it. If it is done, start
-with `terminal.rs` alone: move the overlay types into `overlay.rs` (~2,000 lines
-that are independently testable) and land nothing else in the same change.
+**Splitting further is deliberately not scheduled here.** A split is a large
+mechanical change and would swamp any review that lands alongside it. When one
+is done, split one file per change and keep public paths stable with the facade
+pattern above; do not mix in behaviour changes.
 
 ## Verifying the split
 

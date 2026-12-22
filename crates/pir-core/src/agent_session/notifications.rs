@@ -1,5 +1,6 @@
 use super::*;
 
+use std::sync::atomic::AtomicU8;
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -134,7 +135,65 @@ fn dispatch_native_session_event(item: NativeSessionEvent) -> BoxFuture<'static,
     })
 }
 
-type SessionEventHandlers = std::sync::RwLock<Vec<SessionEventHandler>>;
+/// One session's session-event subscriber list plus the aggregate
+/// `entry_appended` interest its subscribers declared.
+///
+/// The interest is an `AtomicU8` bitmask updated on registration, so the two
+/// producer gates (`has_session_event_subscribers` / `wants_entry_appended`)
+/// are two relaxed loads instead of a global-mutex lookup with a `retain`
+/// pass on EVERY transcript append and every session event. The previous
+/// registry (`SESSION_EVENT_INTERESTS`: a process-wide
+/// `Mutex<Vec<{Weak<handlers>, handler ptr, interest}>>`) also mutated itself
+/// from read paths, so concurrent sessions contended on it.
+///
+/// `Deref` to the inner lock keeps every existing `events.read()` /
+/// `events.write()` call site unchanged.
+pub(crate) struct SessionEventHandlers {
+    handlers: std::sync::RwLock<Vec<SessionEventHandler>>,
+    /// Bitmask of [`SessionEventInterest`]s any live subscriber declared (see
+    /// `INTEREST_*`). Never cleared: subscriber lists only grow for the
+    /// session's lifetime, so a cleared bit could only under-report.
+    interest: AtomicU8,
+}
+
+/// `SessionEventInterest::All` has at least one subscriber.
+const INTEREST_ALL: u8 = 1;
+/// `SessionEventInterest::EntryAppendedUserOnly` has at least one subscriber.
+const INTEREST_USER_ONLY: u8 = 2;
+
+impl SessionEventHandlers {
+    pub(crate) fn new() -> Self {
+        Self {
+            handlers: std::sync::RwLock::new(Vec::new()),
+            interest: AtomicU8::new(0),
+        }
+    }
+
+    pub(crate) fn note_interest(&self, interest: super::events::SessionEventInterest) {
+        let bit = match interest {
+            super::events::SessionEventInterest::All => INTEREST_ALL,
+            super::events::SessionEventInterest::EntryAppendedUserOnly => INTEREST_USER_ONLY,
+            super::events::SessionEventInterest::EntryAppendedNever => 0,
+        };
+        self.interest.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    pub(crate) fn wants_all(&self) -> bool {
+        self.interest.load(Ordering::Relaxed) & INTEREST_ALL != 0
+    }
+
+    pub(crate) fn wants_user_only(&self) -> bool {
+        self.interest.load(Ordering::Relaxed) & INTEREST_USER_ONLY != 0
+    }
+}
+
+impl std::ops::Deref for SessionEventHandlers {
+    type Target = std::sync::RwLock<Vec<SessionEventHandler>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handlers
+    }
+}
 
 /// One session's ordered native-event channel: registered as a
 /// [`SessionEventHandler`] (so `SessionEvent`s flow into it) and reachable from
@@ -325,65 +384,16 @@ fn native_event_bridge(
     Some(bridge)
 }
 
-/// One subscriber's declared `entry_appended` interest, keyed by the session's
-/// handler list allocation and the handler's allocation identity. The handler
-/// list type stays `Vec<SessionEventHandler>` (no ripple through the
-/// compaction/queue/background signatures); the interest is metadata owned by
-/// the registration call.
-struct SessionEventInterestEntry {
-    events: Weak<SessionEventHandlers>,
-    handler: usize,
-    interest: super::events::SessionEventInterest,
-}
-
-static SESSION_EVENT_INTERESTS: Mutex<Vec<SessionEventInterestEntry>> = Mutex::new(Vec::new());
-
-/// Record what `handler` consumes from `entry_appended`. `on_session_event`
-/// records [`SessionEventInterest::All`] (print/RPC/SDK unchanged); the TUI
-/// registers user-only; the native bridge registers never.
+/// One subscriber's declared `entry_appended` interest is aggregated onto
+/// [`SessionEventHandlers::interest`]; this function only has to fold the new
+/// bit in. It takes the handler for API symmetry and to keep the registration
+/// point marked in the callers.
 pub(super) fn register_session_event_interest(
     events: &Arc<SessionEventHandlers>,
-    handler: &SessionEventHandler,
+    _handler: &SessionEventHandler,
     interest: super::events::SessionEventInterest,
 ) {
-    let pointer = Arc::as_ptr(handler) as *const () as usize;
-    let mut registrations = SESSION_EVENT_INTERESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Drop entries whose session has been released; while a session lives its
-    // handler list only grows, so a matching pointer stays valid.
-    registrations.retain(|entry| {
-        entry.events.strong_count() > 0
-            && !(std::ptr::eq(entry.events.as_ptr(), Arc::as_ptr(events))
-                && entry.handler == pointer)
-    });
-    registrations.push(SessionEventInterestEntry {
-        events: Arc::downgrade(events),
-        handler: pointer,
-        interest,
-    });
-}
-
-/// The interest `handler` declared, defaulting to [`All`] for handlers that
-/// were pushed directly onto the list (only the bridge does that, and it
-/// registers explicitly).
-///
-/// [`All`]: super::events::SessionEventInterest::All
-fn session_event_interest_for(
-    registrations: &[SessionEventInterestEntry],
-    events: &Arc<SessionEventHandlers>,
-    handler: &SessionEventHandler,
-) -> super::events::SessionEventInterest {
-    let pointer = Arc::as_ptr(handler) as *const () as usize;
-    registrations
-        .iter()
-        .rev()
-        .find(|entry| {
-            std::ptr::eq(entry.events.as_ptr(), Arc::as_ptr(events)) && entry.handler == pointer
-        })
-        .map_or(super::events::SessionEventInterest::All, |entry| {
-            entry.interest
-        })
+    events.note_interest(interest);
 }
 
 /// Whether any subscriber wants EVERY `entry_appended` entry. This is the
@@ -392,21 +402,7 @@ fn session_event_interest_for(
 /// returns `false`, keeping assistant/toolResult messages on the move-only
 /// path (the TUI gets the user entries through the per-message gate below).
 pub(super) fn has_entry_appended_all_subscribers(events: &Arc<SessionEventHandlers>) -> bool {
-    let handlers = events
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if handlers.is_empty() {
-        return false;
-    }
-    let mut registrations = SESSION_EVENT_INTERESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registrations.retain(|entry| entry.events.strong_count() > 0);
-    handlers.iter().any(|handler| {
-        session_event_interest_for(&registrations, events, handler)
-            == super::events::SessionEventInterest::All
-    })
+    events.wants_all()
 }
 
 /// Whether at least one subscriber needs the `entry_appended` wire entry for
@@ -417,20 +413,14 @@ pub(super) fn entry_appended_subscriber_wants(
     events: &Arc<SessionEventHandlers>,
     message: &Message,
 ) -> bool {
-    let handlers = events
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if handlers.is_empty() {
+    let interest = if events.wants_all() {
+        super::events::SessionEventInterest::All
+    } else if events.wants_user_only() {
+        super::events::SessionEventInterest::EntryAppendedUserOnly
+    } else {
         return false;
-    }
-    let mut registrations = SESSION_EVENT_INTERESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registrations.retain(|entry| entry.events.strong_count() > 0);
-    handlers.iter().any(|handler| {
-        session_event_interest_for(&registrations, events, handler).wants_entry_appended(message)
-    })
+    };
+    interest.wants_entry_appended(message)
 }
 
 /// Whether a TUI-style subscriber — the only consumer that registers
@@ -448,23 +438,8 @@ pub(super) fn entry_appended_user_only_subscriber_wants(
     events: &Arc<SessionEventHandlers>,
     message: &Message,
 ) -> bool {
-    let handlers = events
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if handlers.is_empty() {
-        return false;
-    }
-    let mut registrations = SESSION_EVENT_INTERESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registrations.retain(|entry| entry.events.strong_count() > 0);
-    handlers.iter().any(|handler| {
-        session_event_interest_for(&registrations, events, handler)
-            == super::events::SessionEventInterest::EntryAppendedUserOnly
-            && super::events::SessionEventInterest::EntryAppendedUserOnly
-                .wants_entry_appended(message)
-    })
+    events.wants_user_only()
+        && super::events::SessionEventInterest::EntryAppendedUserOnly.wants_entry_appended(message)
 }
 
 /// Register the session-event fan-out on a session's [`SessionEvent`] stream
@@ -1725,7 +1700,7 @@ const NOTIFICATION_QUEUE_CAP: usize = 512;
 /// the store assigns the id/parentId/timestamp).
 pub(super) async fn emit_entry_appended_wire(
     plugins: Option<&PluginHost>,
-    session_events: &Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    session_events: &Arc<SessionEventHandlers>,
     entry: JsonValue,
 ) {
     if let Some(plugins) = plugins {

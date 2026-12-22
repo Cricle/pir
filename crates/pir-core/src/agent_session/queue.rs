@@ -296,7 +296,7 @@ pub(super) fn steering_fn(
     pending: Arc<AtomicUsize>,
     mode: Arc<RwLock<SteeringMode>>,
     mirror: Arc<Mutex<QueueMirror>>,
-    events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    events: Arc<notifications::SessionEventHandlers>,
     image_delivery: QueuedImageDelivery,
 ) -> FollowUpFn {
     Box::new(move || {
@@ -354,7 +354,7 @@ pub(super) fn follow_up_fn(
     pending: Arc<AtomicUsize>,
     mode: Arc<RwLock<FollowUpMode>>,
     mirror: Arc<Mutex<QueueMirror>>,
-    events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    events: Arc<notifications::SessionEventHandlers>,
     image_delivery: QueuedImageDelivery,
 ) -> FollowUpFn {
     Box::new(move || {

@@ -5274,6 +5274,14 @@ fn worker_queue_may_only_drop_coalescing_control_commands() {
         worker_command_kind_may_be_dropped("abort_retry"),
         Some(false)
     );
+    // The UI sets its one-read `loading` latch before sending this command;
+    // dropping it would leave the scroll-up trigger (and a live search walk)
+    // waiting on a reply that can never arrive.
+    assert_eq!(
+        worker_command_kind_may_be_dropped("load_older"),
+        Some(false),
+        "a paged load-more read must not be droppable"
+    );
     for kind in ["tree_list", "session_info"] {
         assert_eq!(
             worker_command_kind_may_be_dropped(kind),

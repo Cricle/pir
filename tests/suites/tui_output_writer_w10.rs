@@ -454,6 +454,10 @@ fn writer_drop_keyframes_without_rebuilding_block_caches() {
         dropped_during_render,
         "a saturated writer queue must drop a queued frame"
     );
+    assert!(
+        core.needs_keyframe(),
+        "a drop during a normal diff frame must request its one recovery keyframe"
+    );
 
     // The next render observes the drop. It must be a keyframe that reuses
     // every cached block except the one whose content changed.
@@ -463,7 +467,20 @@ fn writer_drop_keyframes_without_rebuilding_block_caches() {
         revisions[BLOCKS - 1]
     };
     probe.rendered_blocks.store(0, Ordering::SeqCst);
+    let epoch_before_keyframe = core.terminal().drop_epoch();
     core.render();
+    // The keyframe's own enqueue supersedes older queued frames (the writer is
+    // still parked), so the epoch advances during this render — but the
+    // keyframe already carries the complete screen and must consume that drop
+    // instead of asking for full repaints forever.
+    assert!(
+        core.terminal().drop_epoch() > epoch_before_keyframe,
+        "the saturated queue must drop older frames while the keyframe is enqueued"
+    );
+    assert!(
+        !core.needs_keyframe(),
+        "the keyframe must consume its own enqueue drop (no self-sustaining 60 fps keyframe loop)"
+    );
     let work = core.last_frame_work();
     assert_eq!(
         work.rebuilt_blocks, 1,
@@ -507,4 +524,53 @@ fn writer_drop_keyframes_without_rebuilding_block_caches() {
     sink.open_gate();
     assert!(core.terminal().flush_bounded(Duration::from_secs(5)));
     core.stop();
+}
+
+/// The restore guard must DRAIN the writer before handing the surface back.
+///
+/// `TerminalRestoreGuard` is a local declared after `app` in the event loop, so
+/// on an early `?` return or a panic unwind it drops FIRST — restoring the
+/// alternate screen — while `Terminal::drop` only runs afterwards and merely
+/// sets the writer's `closed` flag. The still-running writer thread then painted
+/// its queued frames onto the freshly restored MAIN screen. The happy path never
+/// showed this because `cleanup_terminal_surface` calls `TuiCore::stop` (flush →
+/// cursor → close) before leaving the alternate screen.
+///
+/// This pins the shared drain step the guard now runs first: with the writer
+/// parked on a gated sink, a queued frame must reach the sink before the caller
+/// emits the restore sequence.
+#[test]
+fn restore_drains_queued_frames_before_the_surface_is_handed_back() {
+    let sink = RecordingSink::new();
+    let terminal = terminal_with(&sink);
+
+    // Park the writer thread, then queue frames behind it. `write_owned` is the
+    // async path the render loop uses.
+    sink.block_next_writer_write();
+    terminal.write_owned("frame-one".to_string());
+    terminal.write_owned("frame-two".to_string());
+    assert!(
+        terminal.pending_frames() > 0,
+        "the frames must still be queued so the drain has work to do"
+    );
+
+    // Let the writer run, then drain exactly as the guard's drop does. The
+    // drain must report success and leave nothing queued.
+    sink.open_gate();
+    let drained = pir::tui::terminal::drain_writer_before_restore_for_test(&terminal);
+    assert!(drained, "the bounded drain must settle the queue");
+    assert_eq!(
+        terminal.pending_frames(),
+        0,
+        "nothing may remain queued when the surface is handed back"
+    );
+
+    // Both frames preceded the restore point. The bytes are the observable
+    // proof: a drain that returned before the writer caught up would leave the
+    // sink short.
+    assert_eq!(
+        sink.text(),
+        "frame-oneframe-two",
+        "queued frames must be written"
+    );
 }

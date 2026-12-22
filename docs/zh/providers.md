@@ -2,7 +2,7 @@
 
 pir 内置一份冻结的 provider 目录，并按四层顺序解析每次请求：CLI 参数、设置、
 `models.json`、内置目录。本文覆盖模型解析、自定义网关、凭据与 Claude Code
-环境。43 个 provider / 1,775 个模型条目由
+环境。43 个 provider / 1,780 个模型条目由
 `tests/suites/ai_catalog_full_w10.rs` 逐条锁定。
 
 ## 解析顺序
@@ -183,15 +183,22 @@ provider、该模型 id 的目录默认值、`openai-chat`；pir 不会探测端
 对已知 provider id 与主机，pir 会从 id 和 base URL 推导 OpenAI 兼容的线格式
 （`crates/pir-core/src/ai/api/openai/compat_detect.rs` 的 `detect_compat`）：
 token 上限字段名、旧式 tool-call 形状、reasoning 载荷、cache-control/会话亲和
-头，以及 `stream_options.include_usage`。显式 `compat` 块按字段胜出。对无法识别
-的端点，只声明不同的字段：
+头，以及 `stream_options.include_usage`。检测匹配 `deepseek`、`moonshotai`、
+`zai`、`together`、`cerebras`、`nvidia`、`openrouter`、`ant-ling` 与 Cloudflare
+主机等 id 及其 base URL。显式 `compat` 块按字段胜出。对无法识别的端点，只声明
+不同的字段：
 
 ```json
 "compat": { "supportsReasoningEffort": true, "supportsStrictMode": false }
 ```
 
 默认偏保守：`supportsStrictMode` 默认关闭，因为 OpenAI 兼容不代表 JSON schema
-严格模式。
+严格模式。决定请求是否会被接受的关键开关是 `supportsReasoningEffort`、
+`supportsStrictMode`、`samplingParamsByThinkingLevel`，以及共享该结构体的
+Anthropic 适配器上的 `supportsStrictTools`、`forceAdaptiveThinking`、
+`supportsTemperature`、`supportsEagerToolInputStreaming`、
+`supportsCacheControlOnTools`、`supportsMidConvoSystemMessages` 与
+`allowEmptySignature`。
 
 `settings.httpProxy`（或 `PI_HTTP_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`）作用于
 所有请求，包括自定义 provider。
@@ -212,14 +219,21 @@ export default function (pi) {
 }
 ```
 
-可选的 `route(request)` 回调可以按请求选择物理模型，覆盖 `physical`。它返回
-`{ model: { provider, id }, thinkingLevel?, state? }`；没有非空
-`model.provider` 与 `model.id` 的回调会被拒绝，请求回退到静态 `physical`。
-`state` 按注册持久，作为后续路由的 `request.state` 回传。
+可选的 `route(request)` 回调可以按请求选择物理模型，覆盖 `physical`。请求携带
+虚拟 `model`、请求的 `thinkingLevel`、本次调用的 `messages` 以及上一次路由返回
+的 `state`。它返回 `{ model: { provider, id }, thinkingLevel?, state? }`；没有
+非空 `model.provider` 与 `model.id` 的回调会被拒绝，请求回退到静态 `physical`。
+`state` 按注册持久，作为后续路由的 `request.state` 回传。决策里的
+`thinkingLevel` 只是建议：请求保持发起时的等级。
+
+注册还可携带 `reasoning`（默认取物理模型的标志）、`systemPrompt`（为路由后的
+请求前置）以及 `modelOverride.contextWindow` / `modelOverride.maxTokens`（首次
+响应前显示的限额；compaction 阈值会读取它们）。
 
 虚拟模型会加入会话模型注册表，因此 `/model` 循环与 TUI 模型列表都能看到它。
 用量与花费走被路由 provider 的账目。注册会以 `pi.virtual-model-state` 条目持久化，
-并在每次提示时重新同步，移除扩展即移除其虚拟模型。
+并在每次提示时重新同步，移除扩展即移除其虚拟模型；注册的 `source` 是 `session`、
+`plugin:<path>` 或 `host`。
 
 ## Claude Code 环境
 

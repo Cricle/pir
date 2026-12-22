@@ -290,3 +290,142 @@ async fn a_refresh_without_a_client_keeps_a_pending_signin() {
         "a refresh-only failure leaves the stored tokens for the sign-in"
     );
 }
+
+/// A `{:?}` of an OAuth payload must never print a live credential.
+///
+/// These types are `Serialize`/`Deserialize` and reach `Debug` on the failure
+/// paths (a token endpoint answering an error, a registry dump, a panic
+/// payload). The derived impls printed the access/refresh/id token, the client
+/// secret and the PKCE verifier verbatim. The credential types in `ai::auth`
+/// already redact themselves; these are the MCP-side equivalent.
+#[test]
+fn oauth_payload_debug_impls_redact_every_secret() {
+    let tokens = OAuthTokens {
+        access_token: "ACCESS-SECRET".to_string(),
+        token_type: "Bearer".to_string(),
+        expires_in: Some(3600),
+        scope: Some("read".to_string()),
+        refresh_token: Some("REFRESH-SECRET".to_string()),
+        id_token: Some("ID-SECRET".to_string()),
+    };
+    let rendered = format!("{tokens:?}");
+    for secret in ["ACCESS-SECRET", "REFRESH-SECRET", "ID-SECRET"] {
+        assert!(
+            !rendered.contains(secret),
+            "the token must not appear in Debug: {rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("[REDACTED]"),
+        "the redaction marker must be visible: {rendered}"
+    );
+    // Non-secret fields stay useful for diagnosis.
+    assert!(rendered.contains("Bearer"), "{rendered}");
+    assert!(rendered.contains("3600"), "{rendered}");
+
+    let state = McpOAuthState {
+        server_url: "https://mcp.example.com".to_string(),
+        tokens: Some(tokens),
+        code_verifier: Some("VERIFIER-SECRET".to_string()),
+        oauth_state: Some("STATE-SECRET".to_string()),
+        ..McpOAuthState::default()
+    };
+    let rendered = format!("{state:?}");
+    for secret in [
+        "ACCESS-SECRET",
+        "REFRESH-SECRET",
+        "ID-SECRET",
+        "VERIFIER-SECRET",
+        "STATE-SECRET",
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "nesting must not leak {secret}: {rendered}"
+        );
+    }
+
+    let settings = McpOAuthSettings {
+        client_id: Some("client-1".to_string()),
+        client_secret: Some("CLIENT-SECRET".to_string()),
+        ..McpOAuthSettings::default()
+    };
+    let rendered = format!("{settings:?}");
+    assert!(!rendered.contains("CLIENT-SECRET"), "{rendered}");
+    assert!(rendered.contains("client-1"), "{rendered}");
+}
+
+/// A stale OAuth lock is only taken over when its recorded owner is gone.
+///
+/// `acquire_lock` decided staleness from the lock DIRECTORY's mtime alone and
+/// never read the `owner` marker it writes — so a second process tombstoned a
+/// healthy lock while the first refresh was still in flight. That is why
+/// `REFRESH_LOCK_STALE` had to be stretched past the HTTP timeout instead of
+/// being correct. The marker's first field is the owner pid.
+#[test]
+fn an_oauth_lock_names_its_owner_and_only_a_gone_one_is_displaceable() {
+    use pir::mcp::oauth::owner_is_reclaimable_for_test;
+
+    // This process: a second thread here may legitimately hold it.
+    assert!(
+        !owner_is_reclaimable_for_test(&format!("{}-abc", std::process::id())),
+        "a lock naming this live process must never be reclaimed"
+    );
+    // A pid no process can hold.
+    assert!(
+        owner_is_reclaimable_for_test(&format!("{}-abc", u32::MAX)),
+        "a lock naming an impossible pid must be reclaimable"
+    );
+    // A legacy marker with no readable pid keeps the age-only answer.
+    assert!(
+        owner_is_reclaimable_for_test("1700000000000"),
+        "an unparseable legacy marker falls back to age"
+    );
+    assert!(
+        owner_is_reclaimable_for_test("abc-123"),
+        "a non-numeric first field is not a pid"
+    );
+}
+
+/// The takeover decision reads the marker and honours the age window.
+#[test]
+fn the_takeover_decision_requires_both_age_and_a_gone_owner() {
+    use pir::mcp::oauth::stale_lock_owner_for_test;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-mcp-lock-decision-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    let lock = dir.join("mcp-auth.json.lock");
+    std::fs::create_dir_all(&lock).expect("lock dir");
+    std::fs::write(lock.join("owner"), format!("{}-x", u32::MAX)).expect("owner");
+
+    // A real window is not yet exceeded: nothing is stale, whatever the owner.
+    assert_eq!(
+        stale_lock_owner_for_test(&lock, Duration::from_secs(3600)),
+        None,
+        "a young lock is never a takeover candidate"
+    );
+
+    // Zero window: the age condition holds, so the owner decides. A dead pid
+    // yields the observed owner string (the caller re-reads before renaming).
+    assert_eq!(
+        stale_lock_owner_for_test(&lock, Duration::from_millis(0)).as_deref(),
+        Some(format!("{}-x", u32::MAX).as_str()),
+        "a dead owner's old lock must be reported stale"
+    );
+
+    // A live owner is never reported stale, even with a zero window.
+    std::fs::write(lock.join("owner"), format!("{}-x", std::process::id())).expect("owner");
+    assert_eq!(
+        stale_lock_owner_for_test(&lock, Duration::from_millis(0)),
+        None,
+        "a live owner's lock must never be reported stale"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

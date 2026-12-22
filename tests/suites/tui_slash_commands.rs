@@ -681,3 +681,69 @@ fn debug_timings_empty_run_renders_an_explanation() {
     let run = diag_run(Vec::new());
     assert_eq!(run_diagnostics_text(&run), "no turn timings recorded");
 }
+
+/// Every `/copy` outcome maps to exactly one notice, and the wording lives
+/// next to the enum.
+///
+/// The action layer used to re-derive these four strings from the raw text and
+/// count, so a rewording (or a new outcome) had to be made twice.
+#[test]
+fn copy_outcomes_own_their_transcript_notice() {
+    use pir::tui::app::NoticeKind;
+
+    let (kind, text) = CopyOutcome::Copied.notice();
+    assert_eq!(kind, NoticeKind::Status);
+    assert!(text.contains("last agent message"), "{text}");
+
+    let (kind, text) = CopyOutcome::CopiedMessages(3).notice();
+    assert_eq!(kind, NoticeKind::Status);
+    assert!(text.contains('3'), "the count is reported: {text}");
+
+    let (kind, text) = CopyOutcome::NothingToCopy.notice();
+    assert_eq!(kind, NoticeKind::Warning);
+    assert!(text.contains("No agent message"), "{text}");
+
+    let (kind, text) = CopyOutcome::ClipboardUnavailable.notice();
+    assert_eq!(kind, NoticeKind::Warning);
+    assert_eq!(text, "Clipboard unavailable");
+}
+
+/// A clipboard failure must not take the run-end path.
+///
+/// The async clipboard delivery reports a failed write as a transcript notice.
+/// It used to be a `WorkerEvent::Error`, whose handler calls `end_run_state` —
+/// and `end_run_state` CLEARS the pending steering / follow-up queues. A user
+/// with "clipboard unavailable" (a held clipboard, a headless session) would
+/// therefore lose messages they had already typed and queued. The report is a
+/// `Status` now, which only appends the notice.
+///
+/// The pure predicates are pinned here because the queue-clearing lives in an
+/// `App`-owning handler: `worker_error_ends_run_state` is exactly the branch
+/// that decides whether the run state (and its queues) is torn down.
+#[test]
+fn a_clipboard_failure_does_not_take_the_run_end_path() {
+    use pir::tui::terminal::worker_error_ends_run_state;
+
+    // The Error branch tears the run state down when no run is in flight —
+    // which is precisely the `/copy` situation (no prompt is running).
+    assert!(
+        worker_error_ends_run_state(false),
+        "an Error notice with no run in flight ends the run state, clearing \
+         the pending steering/follow-up queues"
+    );
+    // A Status notice has no run-end branch at all: the delivery must use it,
+    // so the queues survive a failed clipboard write.
+    let source = include_str!("../../crates/pir-tui/src/terminal/actions.rs");
+    let spawn_block = source
+        .split("fn spawn_clipboard_write")
+        .nth(1)
+        .expect("spawn_clipboard_write is defined");
+    assert!(
+        !spawn_block.contains("WorkerEvent::Error"),
+        "the clipboard path must never emit WorkerEvent::Error"
+    );
+    assert!(
+        spawn_block.contains("WorkerEvent::Status"),
+        "a failed clipboard write is reported as a Status notice"
+    );
+}

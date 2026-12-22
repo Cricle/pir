@@ -1044,6 +1044,31 @@ fn compose_provider_models(
     builtin: Option<&super::catalog::BuiltinProvider>,
     agent_dir: &Path,
 ) -> AiResult<ComposedProviderModels> {
+    compose_provider_models_over(
+        provider_id,
+        provider_config,
+        builtin
+            .map(|provider| provider.models.as_slice())
+            .unwrap_or(&[]),
+        agent_dir,
+    )
+}
+
+/// [`compose_provider_models`] over an explicit base model list.
+///
+/// The remote catalog overlay uses this when it re-registers a built-in
+/// provider: its merged catalog (embedded baseline + remote catalog) is the
+/// base layer, so the agent dir's `models.json` entry still layers on top
+/// (upstream `composeModelProvider` composes `applyModelsJson` over the
+/// remote-catalog-wrapped base provider). Without the composition the overlay
+/// would replace the models.json-composed provider with the raw catalog and
+/// drop provider/model `api` overrides.
+pub(crate) fn compose_provider_models_over(
+    provider_id: &str,
+    provider_config: &PiProviderConfig,
+    base_models: &[Model],
+    agent_dir: &Path,
+) -> AiResult<ComposedProviderModels> {
     let provider_compat = provider_config.compat.clone();
     let provider_base_url = provider_config.base_url.clone();
     let provider_api = provider_config.api.as_deref();
@@ -1057,34 +1082,31 @@ fn compose_provider_models(
     // so the registry stream path applies it at request time.
     let auth_header = provider_config.auth_header;
 
-    // 1. Built-in catalog models as the base layer.
-    let mut models: Vec<Model> = match builtin {
-        Some(builtin) => builtin
-            .models
-            .iter()
-            .map(|model| {
-                let mut model = model.clone();
-                // The provider-level baseUrl replaces each model's, except
-                // radius OAuth keeps the catalog endpoint.
-                if !radius_oauth {
-                    if let Some(base_url) = &provider_base_url {
-                        model.base_url = base_url.clone();
-                    }
+    // 1. Base model list as the layer below models.json (the built-in
+    // catalog, or the overlay's merged catalog).
+    let mut models: Vec<Model> = base_models
+        .iter()
+        .map(|model| {
+            let mut model = model.clone();
+            // The provider-level baseUrl replaces each model's, except
+            // radius OAuth keeps the catalog endpoint.
+            if !radius_oauth {
+                if let Some(base_url) = &provider_base_url {
+                    model.base_url = base_url.clone();
                 }
-                if let Some(compat) = &provider_compat {
-                    model.compat = Some(compat.merged_with(model.compat.as_ref()));
-                }
-                if auth_header == Some(true) {
-                    model
-                        .compat
-                        .get_or_insert_with(OpenAiCompat::default)
-                        .auth_header = Some(true);
-                }
+            }
+            if let Some(compat) = &provider_compat {
+                model.compat = Some(compat.merged_with(model.compat.as_ref()));
+            }
+            if auth_header == Some(true) {
                 model
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+                    .compat
+                    .get_or_insert_with(OpenAiCompat::default)
+                    .auth_header = Some(true);
+            }
+            model
+        })
+        .collect();
 
     // 2. Upsert entries (existing models replaced by id, new ones appended).
     for entry in &provider_config.models {
@@ -1593,6 +1615,24 @@ fn read_pi_models_json_from(path: &Path) -> Option<String> {
         }
         _ => std::fs::read_to_string(path).ok(),
     }
+}
+
+/// The `models.json` provider entry for `provider_id` from an explicit agent
+/// dir, or `None` when the file is absent, unreadable, malformed, or has no
+/// entry for that provider.
+///
+/// This is the composition layer the remote catalog overlay re-applies when it
+/// re-registers a provider: its merged catalog is the base, and a configured
+/// `models.json` entry (provider `api`/`baseUrl`/`compat`/`headers`, custom
+/// `models`, `modelOverrides`) must keep layering on top of it. A malformed
+/// file degrades to `None` exactly like the main loader.
+pub(crate) fn configured_provider_in(
+    agent_dir: &Path,
+    provider_id: &str,
+) -> Option<PiProviderConfig> {
+    let contents = read_pi_models_json_from(&agent_dir.join("models.json"))?;
+    let config = parse_pi_config(&contents).ok()?;
+    config.providers.get(provider_id).cloned()
 }
 
 /// A provider registry backed by that agent dir's `auth.json`, so a

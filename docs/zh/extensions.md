@@ -104,6 +104,253 @@ blob 携带模块记录加调试表，约为源码的 2 倍，所以低于 1 KiB
 `--no-extensions` 之间的快速路径：只加载 Rust 内置能力（以及显式命名的
 `builtin:<name>`），完全不启动 QuickJS。
 
+## 运行时内部
+
+上面的章节描述扩展作者看到的契约；这一章描述它背后的机制，面向调试启动慢、处理器卡住、
+导入被拒或内存上限的人。代码分在两个 crate：`crates/pir-js-runtime/`（引擎、Node 表面、
+shim、字节码缓存、模块解析）与 `crates/pir-core/src/extensions/`（宿主适配层：actor
+邮箱、触达 agent 的宿主函数、限额接线）；`pir-core` 重导出运行时的类型，所以
+`crate::extensions::…` 仍可解析。
+
+### 原生值桥
+
+跨 Rust↔JS 边界的桥有两座，热的那座不再编码 JSON。`globalThis.__pir_native` 暴露接受并
+返回活 QuickJS 值（`Object`/`Array`/原始值）的函数，在进程内把它与 `serde_json::Value`
+树互转（`runtime/native_bridge.rs`）。上下文快照、事件派发、工具执行，以及
+models/usage/tool/command 快照都以对象过界——接缝处没有 `JSON.stringify`/`JSON.parse`。
+较旧的 `__pir_host` 字符串表仍作回退：prelude 调用点用
+`typeof __pir_native?.x === "function"` 守卫，所以没有原生层的启动路径会原样退化到字符串
+桥。扩展源码不因这一切做任何改动。
+
+递归的 JS→JSON 遍历上限为 4096 层：病态嵌套值会抛出 JS 错误，而不是撑爆原生栈。名为
+`__proto__` 的自有键走 `Object.defineProperty`，因为普通 `[[Set]]` 路径会丢弃该值或把
+原型重指。
+
+### Rust 实现的 Node 内置
+
+扩展看到的 Node/npm 表面（`node:fs`、`node:crypto`、`child_process`、`zlib`、
+`http`/`net`、`worker_threads`、`node:sqlite`、`bcrypt`、`dns`、`path`、`os`、`process`
+等）以 Rust 实现在 `crates/pir-js-runtime/src/pir_node/`，基于 `serde_json::Value` 和
+单一的 `NodeError` 形状（`{ok:false, code, message, syscall, path, errno}`，含 Node 的
+libuv `errno`）。它不依赖 rquickjs；唯一入口 `NodeRuntime::invoke(module, op, &Value)`
+分派 `os`、`process`、`path`、`crypto`、`zlib`、`sqlite`、`bcrypt`、`child`、`fs_watch`、
+`fs`、`dns`、`npm`、`http`、`worker`。JS 侧通过唯一漏斗
+`globalThis.__pirNode.invoke(module, op, payload)` 到达，传的是活值；遗留的
+`__pir_host.node`/`nodeExt` 字符串入口只是线格式传输：解析一次 JSON 后调用同一个
+`NodeRuntime`，因此两种传输不会分叉。
+
+字节量大的调用绕过通用漏斗：`__pirBufferCodec`、`__pirPath`，以及
+`__pirFsRead`/`__pirFsWrite`/`__pirCryptoDigest`/`__pirCryptoHmac`/`__pirCryptoRandom`
+内核接受活的 `Uint8Array`/字符串并返回活值，所以多 MB 的读、写或摘要不在任一侧做
+base64。每个调用点都保留 `__pirNode.invoke` 或纯 JS 分支作回退；形状被接受后宿主内核失败
+会以同样的 `code`/`syscall`/`path`/`errno` 形状重新抛出，而不是回退，因此写了一半的
+append 绝不会重放。元数据形状的调用也绕过漏斗：`__pirFsStat`、`__pirFsExists`、
+`__pirFsReaddir` 与 `__pirProcessCwd` 直接答 Node 形状（且 `process.cwd()` 在
+shim 里备忘、由 `process.chdir` 清除；`chdir` 的宿主 op 更新的是运行时局部 cwd，
+不是宿主进程的 cwd）。`__pirUrlParse` 与
+`__pirInspect` 沿用同样的形状规则：参数形状不归它管时答 `undefined`，由 shim 跑自己的
+Node 精确实现。
+
+`tests/perf_parity.rs` 把 51 个操作的语料分别跑过 `pir js` 和真实 `node`，打印
+ns/op 以及在 1x/2x/4x/10x 范围内的占比（需要 `PATH` 上有 Node，故 `#[ignore]`；
+`PIR_PERF_THRESHOLD=0.8` 才启用门禁）。剩余的差距是结构性的：`EventEmitter#emit`、
+`new URL`、`JSON.stringify`、`querystring.parse` 和 `path.join` 是 V8 内联进调用者的
+亚微秒内置，而内嵌引擎要付一次解释器分派加一次 C-ABI 穿越。
+
+### AOT shim 字节码
+
+内嵌 JS shim 离线编译为 QuickJS 模块字节码，运行时不再在启动时解析约 4 MB 的 shim
+源码。`cargo run --bin pir-gen-bytecode --features extensions` 写出
+`crates/pir-js-runtime/assets/bytecode/`：
+
+- `prelude.js.txt.qc` —— 每个运行时求值的脚本启动 shim（`eval_shim_precompiled`）；
+- `node_globals.js.txt.qc` 与 `node_modules_bootstrap.js.txt.qc` —— 两个 Node 兼容启动
+  包，用合成名编译，因为它们的文本由许多文件型 shim 拼装；
+- `v/*.qc` —— 加载器能解析的每个虚拟模块，按其**规范**名编译。QuickJS 以解析后的名字
+  作模块缓存键，字节码内的名字必须与解析器返回的一致；否则每次导入都会造出新实例。
+
+每个 blob 是 52 字节守卫头 ——
+`magic("PIRQCJS\0", 8) | format_version=1 (u32 LE) | payload_len (u32 LE) |
+flags=0 (u32 LE) | sha256(payload) (32)` —— 后跟引擎字节码。`api::bytecode::payload`
+检查 magic、格式版本与长度；`manifest.txt`/`virtual-manifest.txt` 钉住各 payload 摘要
+（并对每个 blob 做 `Module::load` 冒烟测试）。过期或引擎升级后的 blob 会回退到
+deflate 源码路径，而不是加载。字节码绑定构建所用的 QuickJS 版本与字节序：编辑 shim、
+改动 shim 注册表或升级引擎后需重新生成。原始 shim 源码在
+`crates/pir-js-runtime/assets/js/*.js.txt`，以 deflate 压缩内嵌
+（`scripts/gen_shims_deflate.py`，`--check` 可校验）——blob 必须留在 `src/` 之外，
+因为源码卫生门禁会把 `src/` 下每个文件当 UTF-8 文本读。
+
+`PIR_EXT_BYTECODE=0` 强制走源码路径；因为守卫头记录的是 payload 而非源码，编辑
+`.js.txt` 却不重新生成会静默继续跑旧 blob。`PIR_EXT_SHIM_SRC=1` 从 checkout 的
+`assets/js/` 读 shim 源码而非内嵌 blob（仅开发用：安装或移动过的二进制继续用 blob，
+文件缺失也会回退到 blob）。shim 的编辑循环就是
+`PIR_EXT_SHIM_SRC=1 PIR_EXT_BYTECODE=0`。
+
+### 磁盘扩展字节码缓存
+
+磁盘上的扩展模块在某个源码修订首次出现时，仍要经 SWC 转译并由 QuickJS 编译。
+`bytecode_cache` 把该编译产物持久化并用 `Module::load` 重载，让工作每个源码修订只发生
+一次，而不是每次启动、每个 worker 运行时或每次 reload 都发生：
+
+- 键是 `sha256("pir-ext-bytecode-3" NUL 模块名 NUL 原始源码字节)`，在 SWC **之前**计算，
+  命中即跳过转译与编译；编辑过的文件必定未命中。转译器对同一输入输出变化时递增
+  `CACHE_SCHEMA`；QuickJS 自带字节码版本，因此引擎升级会让 `Module::load` 失败并回退，
+  而不是误读旧 blob。
+- 文件在 `<agent_dir>/cache/ext-bytecode/<key>.qc`；写入是临时文件 + rename，并发
+  `pir` 进程绝不会读到半个 blob。目录每个进程清理一次、之后每 64 次写入清理一次，上限
+  1024 个文件 / 64 MiB，按最旧优先删到 768 个文件 / 48 MiB。进程内缓存上限 512 条 /
+  32 MiB，读回的 blob 最大 16 MiB。
+- 失败总是软性的：`Module::load` 拒绝的 blob 会被驱逐，调用方回退到
+  `Module::declare`；只读目录只是意味着“无缓存”。blob 保留调试信息
+  （`strip_debug: false`）——没有它 QuickJS 会拒绝从缓存模块做动态 `import()`。
+- 小于 `MIN_CACHE_SOURCE_BYTES`（1024）的源码从不缓存：blob 约为源码 2 倍大，多一次
+  读文件的代价超过重编译微模块。
+- `PIR_EXT_BYTECODE_CACHE=0`（也接受 `false`/`off`）关闭读写；删除该目录总是安全的。
+- 安装期预热（`warm.rs`，`PIR_EXT_WARM=0` 关闭）在首次启动前把包内 ESM 模块及其相对
+  导入编译进缓存：只编译（`Module::declare` 不执行插件代码），单次最多 512 个文件 /
+  32 MiB 原始源码，永不让安装失败。CJS/JSON 互操作包装保留源码路径（它们很小，且只
+  引用真实模块）。
+
+### 模块解析与沙箱根
+
+磁盘模块在读之前先做权限检查：
+
+- **规范路径包含。** 每个解析出的文件都做 canonicalize，且必须 `starts_with` 某个已注册
+  的规范根，所以符号链接和 `..` 按真实目标判断，而非拼写。
+- **入口门控。** `-e <dir>` 注册该目录；`-e <file>` 注册其包入口根。每个发现的入口在
+  读源码前重新检查，位于根外时以
+  `entry is outside the allowed extension roots or not a real file` 失败。
+- **相对、绝对与 `file:` 导入。** 相对导入按导入者的真实目录解析，且必须留在根下；
+  `file:` URL 与绝对路径被接受，非本地 file URL 或位于所有根外的路径以
+  `outside the allowed extension roots` 拒绝。
+- **裸包作用域。** 裸 ESM 导入和 `require` 经 `node_modules`/`package.json` 解析；结果
+  文件必须在其包根下，且只有真实安装的包会自动注册包根（`#` 别名或外部链接的目录树不能
+  授予新根）。未知 `node:` 内置和原生 `.node` 插件仍被拒绝。
+- **标识。** 模块的规范路径编码进合成的 `pir-ext:` 名字（`%`、`?`、`#` 被转义）；
+  `?query`/`#fragment` 后缀保留为 id 的一部分，所以 `./x.mjs` 与 `./x.mjs?v=1` 像
+  Node 里一样是两个模块。按 id 加载时会重新 canonicalize，真实文件与该 id 不再匹配则拒绝。
+
+### 测量扩展启动
+
+`PI_TIMING=1` 为每个阶段向 stderr 输出一行 `pir-timing: <phase>: <ms>ms`；提示词、载荷
+与凭据绝不进日志。阶段包括 `ext.runtime.start`（actor + QuickJS + prelude）、
+`ext.runtime.plan_only`（`--only-builtin` 的计划句柄）、`ext.runtime.load`（发现 + SWC
++ 模块求值）、`plugins.host.build`、首次 `ext.event.<name>` 派发、
+`ext.handler.<event>`（单次处理器调用，带脱敏身份与 ok/error）、
+`ext.host.<module>.<op>`（超过 50 ms 的阻塞桥调用）、`ext.background_job`、
+`loadout.first_build`、`prompt.system_prompt_build`、`provider.first_request_send` 与
+`provider.first_stream_event`。每个阶段标签每进程至多输出一次（处理器/宿主/后台行例外，
+每次发生都输出）；`--only-builtin` 运行只记录 `ext.runtime.plan_only`，绝不出现
+`.start`/`.load`。`PI_TIMING=1` 时加载还会输出解析后的限额
+（`pir-ext: resolved limits: memory=… stack=… …`）。
+
+### 事件派发预算与 actor 响应性
+
+所有扩展共享一个 QuickJS actor 线程，四条规则阻止一个卡住的处理器拖住宿主：
+
+1. **命令预算。** `callTimeoutMs` 同时作用于调用方运行时和 actor：tokio 等待与 QuickJS
+   中断截止时间同时到期，actor 中止 JS 执行。
+2. **后台抢占。** 已完成命令遗留的 promise 续体（没有命令在飞）按单次调用预算运行，并在
+   宿主命令排队后 100 ms 被中断，所以提示词/工具/UI 操作绝不排在后台工作之后；执行该
+   命令前会恢复运行时。
+3. **`before_agent_start` 预算。** 使用更短的 `beforeAgentStartTimeoutMs`（默认 10 秒）；
+   到期后运行继续并给出警告，回复被丢弃，超时后入队的副作用按派发 epoch 丢弃。
+4. **清单发现缓存。** `ManifestCache` 最多保留 128 个解析过的 `package.json`，按实时
+   文件的长度+mtime 校验；清单变化会重读，`/reload` 清空缓存。
+
+同一个 QuickJS 中断处理器还读取为 worker 运行时安装的外部中止标志，所以父进程的
+`terminate`/`/reload` 能在下一个字节码边界停掉纯同步循环（`while (true) {}`）。剩余的
+限制：阻塞超过预算的宿主桥调用（巨大的 `readdir`/`readFile`、不可中断的操作系统调用）
+无法被 QuickJS 中断——调用方的截止时间会返回，但 actor 留在该调用里。合法的慢处理器应
+提高 `extensionLimits.callTimeoutMs`/`beforeAgentStartTimeoutMs`。
+
+### 堆上限触发时
+
+过量分配的调用以清晰的错误失败，会话和其他扩展保持可用（清除挂起异常、排空任务队列、
+跑 GC）：
+
+```
+tool `memoryHog` failed: extension exceeded its JS memory limit (512 MB);
+raise `extensionLimits.memoryMb` in ~/.pi/agent/settings.json or set
+PI_EXT_MEMORY_MB (0 = no limit)
+```
+
+接近上限（≥ 80%）时每次越线输出一次警告：
+
+```
+pir-ext: JS heap at 430 MB of the 512 MB memory limit (83%); raise `extensionLimits.memoryMb` ...
+```
+
+QuickJS 分配器默认是系统分配器；`PIR_QJS_ALLOC=pool` 选用尺寸分级池（64 KiB slab，
+小块走各尺寸类空闲链表，大块转发给系统分配器）。每个运行时（含每个 worker 运行时）拥有
+独立的池。选了池之后，`PIR_QJS_ALLOC_STATS=1` 会在该运行时而拆除时输出一行
+`PIR_QJS_ALLOC stats allocs=… alloc_bytes=… frees=… large=… in_use_bytes=…`。限额解析
+顺序：显式注入的 `ExtensionLimits`（SDK/嵌入方）原样胜出，然后 `PI_EXT_*`，然后全局
+设置，最后默认值；`/reload` 会重新应用。`PI_EXT_STACK_MB` 超过 16 会钳到 16——
+rquickjs 把任何超过其 `MAX_SANE`（16 MiB）的请求读作 `0`，那会静默关掉 QuickJS 的栈
+检查而非报错，所以 actor 预留两倍 JS 栈再加 8 MiB 原生余量。
+
+### 队列边界
+
+每条宿主↔JS 队列都有界且边界可见。源头能暂停时，生产者等待（真正的背压：OS 管道/socket
+不再被读）；只有 Node 会合并或截断的地方（watcher 通知、阻塞的 `spawnSync`）才丢弃，
+每次丢弃都经 `ext_diag!` 计数（由日志路由做重复折叠）。provider 事件流（`pir-ai-types`）
+用同一模式（容量 32 + 生产者背压）。
+
+| 队列 | 边界 | 满时 | 观测 |
+|---|---|---|---|
+| `fs.watch` 事件 | 每 watcher 1024 条 | 丢最旧，继续投递 | 每次 poll 的 `dropped` 计数 + 首次丢弃及每 1024 次 `ext_diag!` |
+| `fs.watch` watcher | 每进程 64 个存活 | 新的 `fs.watch` 失败 | — |
+| `child_process` 异步 `spawn` 输出 | 每流 8 MiB | reader 停泊；管道填满、子进程阻塞在 write；不丢字节 | 首次停泊及每 4096 次等待 `ext_diag!` |
+| `child_process.spawnSync` 输出 | 每流 8 MiB | 继续排空，丢最旧（`truncated: true`） | `truncated` 字段 + `ext_diag!` |
+| `worker_threads` 邮箱 | 每方向 8 MiB 消息文本 | 丢最新数据消息；`error`/`exit` 控制记录豁免 | 每次接收信封的 `droppedCount`/`dropped` + `ext_diag!` |
+| `worker_threads` 注册表 | 64 个 worker（跨代 128 个 OS 线程存活） | 新 worker 失败 | — |
+| `fetch` 响应体 | 8 MiB 窗口 | reader 停泊；TCP 窗口关闭直到排空 | 仅防御性单块溢出才 `truncated` |
+| `http.Server` 待处理请求 | 256 个已解析请求（64 连接、1 MiB 请求体窗口、16 MiB 请求体上限） | 连接线程停泊；超过 120 秒截止即关闭 | 首次停泊及每 256 次等待 `ext_diag!` |
+| codemode 沙箱事件 | 每次运行 256 条 | 生产者停泊直到 `codemodePoll` 排空；`idle` 合并 | 满队列 30 秒未排空则丢弃并 `ext_diag!` |
+| env-daemon 输出 | 4 MiB 未发送批量；控制道按设计无界 | 批量停泊命令 reader | 超过 4096 帧 / 4 MiB 控制量 `ext_diag!` |
+| session 客户端更新缓冲 | 1024 条 `service_update` 帧 / 64 MiB | 丢最旧 | `pending_updates_dropped()` + `ext_diag!` |
+| steering / follow-up 收件箱 | 按设计无界，在 1024 条消息处观测 | 从不丢弃或阻塞；每回合排空 | 越过水位线 `ext_diag!` |
+| `SessionEvent` 桥 | 每会话 64 条排队派发 | 丢最新；派发上限 10 秒 | — |
+| `message_update` | 领先 JS 一侧 16 条逐 delta 线字符串（逐 delta 只读派发） | 流循环等待在飞的派发（背压，不丢）；失败的派发记录并跳过 | `ext_diag!` |
+
+### V8 诊断（`node:v8`）
+
+引擎是 QuickJS，所以 `node:v8` 是加载兼容的诊断表面，不是 V8
+（`assets/js/v8_shim.js.txt`、`runtime/host_functions/v8_diagnostics.rs`）：
+
+- `getHeapStatistics()` 采样活的 QuickJS 堆。`malloc_size` 同时映射到 `total_heap_size`
+  与 `malloced_memory`，`memory_used_size` 到 `used_heap_size`，`malloc_limit` 到
+  `heap_size_limit`；配置了上限时 `total_available_size` 为
+  `max(0, malloc_limit - malloc_size)`，否则为 `0`。其余字段
+  （`total_heap_size_executable`、`total_physical_size`、`peak_malloced_memory`、
+  `does_zap_garbage`、`number_of_native_contexts`、`number_of_detached_contexts`、
+  `total_global_handles_size`、`used_global_handles_size`、`external_memory`）是文档化的
+  零占位，不是测量值。对象恰好携带 Node v24 返回的十四个键；其中没有
+  `external_memory_high_water_mark`。
+- `setFlagsFromString("--expose-gc")` 只翻转每运行的标志；`gc` 会注入到此后创建的 `vm`
+  上下文，主全局与已存在上下文不变，沙箱显式的 `gc` 属性优先。其他标志不生效。
+- `GCProfiler.start()`/`.stop()`、`getHeapSnapshot`、`writeHeapSnapshot`、
+  `Serializer`/`Deserializer`（及其默认值）、`serialize`/`deserialize`、`queryObjects`、
+  `isStringOneByteRepresentation`、`startCpuProfile` 与 `startupSnapshot.*` 抛
+  `ERR_NOT_SUPPORTED`。`getHeapSpaceStatistics()` 返回 `[]`，`getHeapCodeStatistics()`
+  与 `getCppHeapStatistics()` 返回零填充对象，`setHeapSnapshotNearHeapLimit` 是空操作，
+  `promiseHooks` 是惰性形状，`stopCoverage`/`takeCoverage`/`stopCpuProfile` 返回
+  `undefined`。
+- `cachedDataVersionTag()` 返回稳定的非零 FNV-1a 标签，种子来自运行时身份
+  （`pir/quickjs-ng`、平台、架构、Node 基线）；每次 `setFlagsFromString()` 都把参数混入
+  标签，因此标志集变化时它也随之变化——正是调用方依赖的性质。它不声称是 V8 代码缓存版本。
+
+### 运行时说明
+
+- `fs.watch` 使用原生 `notify` 后端；回退轮询是自适应的——观察到变化时 200 ms，连续五
+  次安静扫描后退避到 2 秒，任何变化即重置。
+- 脚本跑在专用 actor 线程；Rust↔JS 往返交错而不死锁。panic 或 `unload` 使已捕获的
+  `pi` 句柄失效。
+- `/reload` 在移除旧工具/渲染器后重新执行扩展；每一代会释放它的子进程、worker 线程、
+  进行中的 fetch、HTTP/TCP/Unix 服务与 socket、`fs.watch` 线程和文件描述符（关闭时与
+  `Drop` 时），作用域化使 reload 不会泄漏被丢弃代的资源。
+
 ## 信任边界
 
 扩展不是操作系统沙箱。已加载的 JS/TS 扩展可以使用 Rust 实现的
@@ -281,8 +528,8 @@ Rust 实现。`tool-repair` 与 `phone` 有单面规则，原因相同：两份�
   预编译包内模块）。
 - `/reload` 移除旧工具与渲染器后重新执行扩展。
 
-内部实现——原生桥、字节码缓存、模块解析、队列边界——归档在
-[`archive/superseded/extensions-internals.md`](../archive/superseded/extensions-internals.md)。
+内部实现——原生桥、字节码缓存、模块解析、队列边界——位于
+`crates/pir-core/src/extensions/` 与 `crates/pir-js-runtime/`。
 
 ## 另见
 

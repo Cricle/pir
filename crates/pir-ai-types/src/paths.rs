@@ -56,12 +56,34 @@ pub fn resolve_agent_dir_at(
     home.join(".pi").join("agent")
 }
 
-/// The home directory (`USERPROFILE` on Windows, `HOME` elsewhere).
+/// The home directory, with the precedence every caller shares:
+///
+/// 1. `USERPROFILE` on Windows, else `HOME` (so a test harness that exports
+///    only `HOME` still resolves), with empty values skipped;
+/// 2. on Windows only, `HOMEDRIVE` + `HOMEPATH` as the last resort.
+///
+/// Five copies of this logic existed across the engine and TUI with different
+/// orderings (one preferred `HOME` on Windows, another ignored an empty
+/// `USERPROFILE` but accepted an empty `HOME`). `~` expansion, resource
+/// discovery and the autocomplete path now all call this one function.
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
-        .map(PathBuf::from)
+    let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let primary = if cfg!(windows) {
+        non_empty("USERPROFILE").or_else(|| non_empty("HOME"))
+    } else {
+        non_empty("HOME").or_else(|| non_empty("USERPROFILE"))
+    };
+    if let Some(home) = primary {
+        return Some(PathBuf::from(home));
+    }
+    if cfg!(windows) {
+        let drive = non_empty("HOMEDRIVE")?;
+        let path = non_empty("HOMEPATH")?;
+        let mut home = PathBuf::from(drive);
+        home.push(path);
+        return Some(home);
+    }
+    None
 }
 
 /// `<agent-dir>/sessions` (upstream `getSessionsDir`).

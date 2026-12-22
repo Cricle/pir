@@ -162,6 +162,16 @@ export default (pi: any) => {
                                  return "no-throw"; }
                            catch (e: any) { return e.code; } })(),
       exact: zlib.inflateSync(zlib.deflateSync(small), { maxOutputLength: 4096 }).length,
+      // A caller MAX above the internal 32 MiB budget must be CLAMPED, not
+      // honored: Node allows 2^53-1 here, so obeying it removes the
+      // decompression bound and lets a small bomb expand into host OOM.
+      // `bomb` inflates to 33 MiB, i.e. just past the budget, so a correct
+      // clamp rejects it while the old behavior produced 33 MiB happily.
+      overBudget: (() => {
+        const bomb = zlib.deflateSync(Buffer.alloc(33 * 1024 * 1024));
+        try { zlib.inflateSync(bomb, { maxOutputLength: 1e15 }); return "no-throw"; }
+        catch (e: any) { return e.code; }
+      })(),
     };
 
     // Failure codes on garbage and truncated input.
@@ -338,7 +348,16 @@ async fn zlib_convenience_parity() {
     );
     assert_eq!(
         v["maxOutputLength"],
-        json!({ "compress": "ERR_BUFFER_TOO_LARGE", "decompress": "ERR_BUFFER_TOO_LARGE", "exact": 4096 }),
+        json!({
+            "compress": "ERR_BUFFER_TOO_LARGE",
+            "decompress": "ERR_BUFFER_TOO_LARGE",
+            // A 33 MiB inflate with `maxOutputLength: 1e15` is rejected
+            // because the caller limit is clamped to the 32 MiB budget.
+            // Pre-fix the caller value became the cap and this returned
+            // "no-throw" with a 33 MiB buffer.
+            "overBudget": "ERR_BUFFER_TOO_LARGE",
+            "exact": 4096,
+        }),
         "{v}"
     );
     assert_eq!(
@@ -518,9 +537,9 @@ export default (pi: any) => {
     let payload_small = json!({ "data": encoded_small });
     let payload_big = json!({ "data": encoded_big });
     let deflated_small =
-        pir::pir_node::modules::child::zlib_op("deflate", &payload_small).expect("deflate");
+        pir::pir_node::modules::child::zlib_op(0, "deflate", &payload_small).expect("deflate");
     let deflated_big =
-        pir::pir_node::modules::child::zlib_op("deflate", &payload_big).expect("deflate");
+        pir::pir_node::modules::child::zlib_op(0, "deflate", &payload_big).expect("deflate");
     let deflated_small = deflated_small.as_str().expect("base64");
     let deflated_big = deflated_big.as_str().expect("base64");
     let inflate_small_payload = json!({ "data": deflated_small });
@@ -530,14 +549,14 @@ export default (pi: any) => {
         "op deflate 4KB",
         1000,
         Box::new(|| {
-            pir::pir_node::modules::child::zlib_op("deflate", &payload_small).expect("deflate");
+            pir::pir_node::modules::child::zlib_op(0, "deflate", &payload_small).expect("deflate");
         }),
     );
     rust_time(
         "op inflate 4KB",
         2000,
         Box::new(|| {
-            pir::pir_node::modules::child::zlib_op("inflate", &inflate_small_payload)
+            pir::pir_node::modules::child::zlib_op(0, "inflate", &inflate_small_payload)
                 .expect("inflate");
         }),
     );
@@ -545,14 +564,14 @@ export default (pi: any) => {
         "op deflate 1MB",
         100,
         Box::new(|| {
-            pir::pir_node::modules::child::zlib_op("deflate", &payload_big).expect("deflate");
+            pir::pir_node::modules::child::zlib_op(0, "deflate", &payload_big).expect("deflate");
         }),
     );
     rust_time(
         "op inflate 1MB",
         100,
         Box::new(|| {
-            pir::pir_node::modules::child::zlib_op("inflate", &inflate_big_payload)
+            pir::pir_node::modules::child::zlib_op(0, "inflate", &inflate_big_payload)
                 .expect("inflate");
         }),
     );
@@ -622,4 +641,76 @@ export default (pi: any) => {
             .expect("inflate");
         }),
     );
+}
+
+/// A dropped streaming decompressor must not leak its host session, and a
+/// reload must reclaim whatever the previous generation left behind.
+///
+/// `zlib.createInflate()` / `createBrotliDecompress()` open a host session
+/// lazily on the first write. The JS shim closes it only from
+/// `destroy()`/`close()`/`reset()`, and QuickJS has no finalizer for the host
+/// handle, so a script that writes a chunk and drops the object left the
+/// decoder plus up to `COMPACT_INPUT_BYTES` of buffered input in the
+/// process-global `SESSIONS` table forever. There was no cap and no generation
+/// release either, so nothing ever reclaimed it.
+#[tokio::test]
+async fn a_dropped_inflate_stream_is_released_by_reload() {
+    const LEAK_TS: &str = r#"
+import zlib from "@node/zlib";
+
+export default (pi: any) => {
+  pi.on("session_start", async () => {
+    // Write once so `_ensureSession` creates the host session, then let the
+    // object go out of scope WITHOUT destroy()/close()/end().
+    // A real deflate stream, so the first write opens the host session instead
+    // of failing the header check.
+    const payload = zlib.deflateSync(Buffer.alloc(4096, 0x61));
+    const inflate = zlib.createInflate();
+    inflate.write(payload.subarray(0, 8));
+    (globalThis as any).__leaked = "true";
+  });
+};
+"#;
+
+    let dir = write_temp_fixture("zlib-stream-leak", &[]);
+    let rt = new_runtime_at(&dir).await;
+    let before = pir::extensions::runtime::host_resource_counts_for_tests().zlib_sessions;
+
+    let module = "pir-ext:zlib-leak.ts".to_string();
+    rt.seed_module(&module, LEAK_TS).expect("seed fixture");
+    assert_eq!(
+        rt.seeded_load(&module).await.expect("seeded load"),
+        1,
+        "fixture must load"
+    );
+    let mut payload = json!({ "reason": "startup" });
+    rt.emit("session_start", &mut payload)
+        .await
+        .expect("emit session_start");
+    let leaked = rt
+        .eval_json("JSON.stringify(String(globalThis.__leaked))")
+        .await
+        .expect("fixture ran");
+    assert_eq!(
+        leaked,
+        json!("true"),
+        "the fixture must have created the stream"
+    );
+    assert_eq!(
+        pir::extensions::runtime::host_resource_counts_for_tests().zlib_sessions,
+        before + 1,
+        "the dropped stream's host session must still be live before teardown \
+         (that is exactly the leak this pins)"
+    );
+
+    // `release_host_resources` is what `Drop` and the actor's shutdown call; a
+    // `/reload` releases the previous generation through the same fan-out.
+    rt.release_host_resources();
+    assert_eq!(
+        pir::extensions::runtime::host_resource_counts_for_tests().zlib_sessions,
+        before,
+        "releasing a generation must reclaim its zlib sessions"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

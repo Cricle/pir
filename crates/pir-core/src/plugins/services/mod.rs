@@ -740,7 +740,7 @@ impl std::fmt::Debug for Subscription {
 /// callers (CLI and TUI) read `credential.expires`, and reusing the name keeps
 /// that public surface compiling while reusing the same epoch-millisecond
 /// semantics as `OAuthCredential::expires`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ProviderAuth {
     /// Stored api-key credential (`ApiKeyCredential::key`).
     pub api_key: Option<String>,
@@ -753,6 +753,22 @@ pub struct ProviderAuth {
     pub expires: i64,
     /// OAuth flow-specific extra fields (preserved verbatim on the wire).
     pub extra: BTreeMap<String, JsonValue>,
+}
+
+/// Redacting `Debug`: the api key and both OAuth tokens are credentials, and
+/// the flow-specific `extra` map can carry more (see `OAuthCredential`).
+impl std::fmt::Debug for ProviderAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mask = |value: &Option<String>| value.as_ref().map(|_| "[REDACTED]");
+        formatter
+            .debug_struct("ProviderAuth")
+            .field("api_key", &mask(&self.api_key))
+            .field("access_token", &mask(&self.access_token))
+            .field("refresh_token", &mask(&self.refresh_token))
+            .field("expires", &self.expires)
+            .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl ProviderAuth {

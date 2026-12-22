@@ -3019,3 +3019,149 @@ fn page_of_owned_matches_page_of_for_every_limit() {
         }
     }
 }
+
+/// A torn SIDECAR tail must be repaired by TRUNCATING it, not by adding a
+/// newline to it.
+///
+/// Sidecar recovery opens with `repair_tail = false`, so an unterminated
+/// fragment is simply skipped. Appending a record directly after it fuses both
+/// into one line (fatal on the next open). Appending a `\n` first is just as
+/// fatal: the fragment becomes a COMPLETE, unparseable line and recovery
+/// rejects the file as corrupt. Truncating the fragment back to the last
+/// newline restores the committed prefix and lets the append proceed.
+#[tokio::test]
+async fn jsonl_appends_after_truncating_a_torn_sidecar_tail() {
+    let dir = temp_dir("sidecar-torn");
+    {
+        let storage = JsonlStorage::open(&dir).await.expect("open");
+        storage
+            .commit(vec![
+                StorageWrite::Conversation {
+                    value: conversation(1),
+                },
+                StorageWrite::Task {
+                    value: Arc::new(task(20, 1, TaskStatus::Running)),
+                },
+            ])
+            .await
+            .expect("live task");
+        drop(storage);
+    }
+
+    // A crash between the sidecar payload write and its newline.
+    let sidecar = dir.join("task-20.jsonl");
+    let mut torn = std::fs::read(&sidecar).expect("read sidecar");
+    assert_eq!(torn.last(), Some(&b'\n'), "the committed record is whole");
+    torn.extend_from_slice(b"{\"format\":1,\"kind\":\"rec");
+    std::fs::write(&sidecar, &torn).expect("torn fragment");
+
+    let storage = JsonlStorage::open(&dir)
+        .await
+        .expect("recovery tolerates the torn tail");
+    // Any append must repair the tail first.
+    storage
+        .commit(vec![StorageWrite::Task {
+            value: Arc::new(task(20, 1, TaskStatus::Running)),
+        }])
+        .await
+        .expect("append after a torn sidecar tail");
+    drop(storage);
+
+    let reopened = JsonlStorage::open(&dir)
+        .await
+        .expect("the store still opens after the repair");
+    let task = reopened
+        .task(TaskId::from_raw(20))
+        .await
+        .expect("task")
+        .expect("present");
+    assert_eq!(task.status(), TaskStatus::Running);
+    let raw = std::fs::read_to_string(&sidecar).expect("read repaired sidecar");
+    assert!(
+        raw.ends_with('\n'),
+        "every retained line is newline-terminated: {raw:?}"
+    );
+    assert!(
+        !raw.contains("{\"format\":1,\"kind\":\"rec\n"),
+        "the torn fragment is gone, not promoted to an unparseable line: {raw:?}"
+    );
+    reopened.close().await.expect("close");
+    remove_dir(&dir).await;
+}
+
+/// A self-referential fork parent must terminate the ancestry walks.
+///
+/// Nothing in the commit path rejects a conversation whose `parent` names
+/// itself (or that closes a two-node cycle), but every read that materializes
+/// history walks `parent` in a bare `loop`. Pre-fix such a record made
+/// `find_latest_head_marker` and the entry scans spin forever while holding the
+/// storage lock — the whole backend wedged, not just that query. The walks now
+/// stop at the first repeated conversation.
+#[tokio::test]
+async fn ancestry_walks_terminate_on_a_parent_cycle() {
+    let storage = MemoryStorage::new();
+    storage
+        .commit(vec![
+            StorageWrite::Conversation {
+                value: ConversationRecord {
+                    id: ConversationId::from_raw(1),
+                    // 1's parent is 1, at an entry that also names 1.
+                    parent: Some(ConversationParent {
+                        conversation_id: ConversationId::from_raw(1),
+                        at: EntryId::from_raw(10),
+                    }),
+                    owner: None,
+                },
+            },
+            StorageWrite::Entry {
+                value: entry(10, 1, UserEntry::KIND.kind, Some(10)),
+            },
+        ])
+        .await
+        .expect("a cyclic parent is accepted by the write path");
+
+    // Each of these walked the cycle forever before the guard.
+    let marker = storage
+        .find_latest_head_marker(ConversationId::from_raw(1), None)
+        .await
+        .expect("head marker lookup terminates");
+    assert_eq!(marker.map(|entry| entry.id.as_i64()), Some(10));
+
+    let page = storage
+        .scan_entries(
+            EntryQuery {
+                conversation_id: ConversationId::from_raw(1),
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            10,
+            None,
+        )
+        .await
+        .expect("descending scan terminates");
+    assert_eq!(page.items.len(), 1);
+
+    let page = storage
+        .scan_entries(
+            EntryQuery {
+                conversation_id: ConversationId::from_raw(1),
+                min_entry_id: None,
+                max_entry_id: None,
+                order: Some(ScanOrder::Ascending),
+            },
+            10,
+            None,
+        )
+        .await
+        .expect("ascending scan terminates");
+    assert_eq!(page.items.len(), 1);
+
+    let visible = storage
+        .entry_in(ConversationId::from_raw(1), EntryId::from_raw(10))
+        .await
+        .expect("entry visibility terminates");
+    assert!(visible.is_some(), "the head entry is visible to itself");
+
+    storage.close().await.expect("close");
+}

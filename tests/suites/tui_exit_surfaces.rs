@@ -420,31 +420,39 @@ fn prompt_submitted_during_compaction_is_queued_with_a_status_notice() {
     assert_eq!(prompt_route(false, false, false), PromptRoute::Submit);
 }
 
-/// E5 — a live external overlay counts as work in flight.
+/// E5 — a live external overlay schedules a 4 Hz deadline, not a 60 Hz poll.
 ///
 /// `/subagents`, the todo dock and the plan/foreman panel report
 /// `live_refresh()` (elapsed seconds, turn counters) and must repaint without
-/// a keypress. The loop's `work_in_flight` did not include the open overlay,
-/// so the panel fell back to the 1 s idle poll and its counters ticked in
-/// visible jumps. [`external_overlay_counts_as_work`] is the pure decision
-/// the loop now ORs in.
+/// a keypress. Holding `ACTIVE_POLL_TIMEOUT` for the whole time the panel was
+/// open woke the loop 15 times per visible change (theme snapshot, dock work
+/// checks). The loop now contributes the overlay's own next-refresh deadline
+/// ([`external_overlay_live_deadline`]).
 #[test]
-fn a_live_external_overlay_keeps_the_active_poll_cadence() {
-    use pir::tui::terminal::external_overlay_counts_as_work;
+fn a_live_external_overlay_schedules_its_own_refresh_deadline() {
+    use pir::tui::terminal::{external_overlay_counts_as_work, external_overlay_live_deadline};
 
     assert!(
         external_overlay_counts_as_work(false, true),
-        "a visible live panel is work in flight (16 ms cadence)"
+        "a visible live panel is live work"
     );
-    assert!(
-        !external_overlay_counts_as_work(true, true),
-        "a hidden panel paints nothing and must not hold a frame cadence"
+    // The legacy predicate is superseded by the deadline, not by "nothing".
+    assert_eq!(
+        external_overlay_live_deadline(false, true, Some(std::time::Duration::from_millis(250))),
+        Some(std::time::Duration::from_millis(250)),
+        "a visible live panel wakes the loop at its own 250 ms cadence"
     );
-    assert!(
-        !external_overlay_counts_as_work(false, false),
-        "a static overlay stays cached; it must not keep the fast poll alive"
+    assert_eq!(
+        external_overlay_live_deadline(true, true, Some(std::time::Duration::from_millis(250))),
+        None,
+        "a hidden panel paints nothing and must not schedule a wakeup"
     );
-    assert!(!external_overlay_counts_as_work(true, false));
+    assert_eq!(
+        external_overlay_live_deadline(false, false, Some(std::time::Duration::from_millis(250))),
+        None,
+        "a static overlay stays cached; it must not schedule a wakeup"
+    );
+    assert_eq!(external_overlay_live_deadline(true, false, None), None);
 }
 
 /// E7 — `kill` must not leave raw mode / the alternate screen behind.

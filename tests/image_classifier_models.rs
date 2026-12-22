@@ -1895,3 +1895,169 @@ async fn generate_many_downloads_every_remote_link() {
     assert_eq!(images[0].mime_type, "image/png");
     assert_eq!(images[1].mime_type, "image/png");
 }
+
+/// An absurd caller-supplied `timeout_ms` (an SDK endpoint can carry any
+/// `u64`) must surface as a validation error before any request is attempted.
+///
+/// The bound lives in `request_client` — the single choke point every image
+/// and classifier call passes through — so an oversized timeout never even
+/// reaches `poll_image_task`. (The poll deadline's own `checked_add` remains a
+/// platform-side backstop; `Duration::from_millis` saturates rather than
+/// failing, which is exactly why the bound cannot rely on it.)
+#[test]
+fn an_overflowing_image_poll_timeout_is_a_validation_error() {
+    for timeout_ms in [u64::MAX, u64::MAX / 2, 24 * 60 * 60 * 1_000 + 1] {
+        let error = match pir::ai::images::request_client(Some(timeout_ms), None, None) {
+            Ok(_) => panic!("timeout {timeout_ms} must be rejected"),
+            Err(error) => error,
+        };
+        let message = error.user_message();
+        assert!(
+            message.contains("exceeds the") && message.contains("ms limit"),
+            "the oversized timeout names its bound: {message}"
+        );
+    }
+}
+
+/// The bound is enforced at the shared `request_client` choke point, so every
+/// image/classifier entry (generation, polling, media download, `classify`)
+/// rejects an absurd timeout before it builds any deadline.
+#[tokio::test]
+async fn request_client_rejects_a_timeout_above_the_bound() {
+    use pir::ai::images::{request_client, MAX_IMAGE_TIMEOUT_MS};
+    // At the bound: accepted.
+    assert!(request_client(Some(MAX_IMAGE_TIMEOUT_MS), None, None).is_ok());
+    // Above it: a validation error, not a saturated Duration.
+    let error = match request_client(Some(MAX_IMAGE_TIMEOUT_MS + 1), None, None) {
+        Ok(_) => panic!("above the bound must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.user_message().contains("exceeds the"), "{error}");
+    assert!(
+        request_client(Some(u64::MAX), None, None).is_err(),
+        "u64::MAX must not become an effectively infinite deadline"
+    );
+    // No timeout is still fine (the transport default applies).
+    assert!(request_client(None, None, None).is_ok());
+}
+
+/// Image and classifier requests are billable/creating POSTs, so the DEFAULT
+/// retry count must be zero.
+///
+/// `ProviderRequestConfig::default()` carries the provider client's
+/// `DEFAULT_PROVIDER_MAX_RETRIES = 2`, and the image call sites pass
+/// `options.max_retries == None` unless the caller overrides it. Inheriting
+/// that default resubmitted a generation up to three times after a 503 or a
+/// dropped connection — the exact opposite of the "no automatic retries"
+/// contract documented at the generation call site.
+#[test]
+fn image_requests_default_to_no_automatic_retries() {
+    use pir::ai::images::{request_config, IMAGE_DEFAULT_MAX_RETRIES};
+
+    assert_eq!(IMAGE_DEFAULT_MAX_RETRIES, 0);
+    // No caller preference: zero retries, not the provider client's two.
+    assert_eq!(request_config(None, None, None).max_retries, 0);
+    // An explicit preference still wins in both directions.
+    assert_eq!(request_config(None, Some(3), None).max_retries, 3);
+    assert_eq!(request_config(Some(1_000), Some(0), None).max_retries, 0);
+    // The timeout override keeps its own meaning alongside the retry default.
+    assert_eq!(
+        request_config(Some(1_234), None, None).timeout,
+        std::time::Duration::from_millis(1_234)
+    );
+}
+
+/// The bound itself is a shared, testable contract.
+#[test]
+fn the_image_timeout_bound_rejects_only_values_above_one_day() {
+    use pir::ai::images::{validate_image_timeout, MAX_IMAGE_TIMEOUT_MS};
+    assert_eq!(
+        validate_image_timeout(MAX_IMAGE_TIMEOUT_MS),
+        Ok(MAX_IMAGE_TIMEOUT_MS)
+    );
+    assert_eq!(validate_image_timeout(0), Ok(0));
+    let error = validate_image_timeout(MAX_IMAGE_TIMEOUT_MS + 1).expect_err("above the bound");
+    assert!(error.contains("exceeds the"), "{error}");
+    assert!(
+        validate_image_timeout(u64::MAX).is_err(),
+        "u64::MAX is rejected"
+    );
+}
+
+/// The image/classifier credential path and the provider registry must read
+/// ONE table: `google-vertex` resolves `GOOGLE_CLOUD_API_KEY` (not the Gemini
+/// keys), and every provider `all()` lists answers `for_provider`.
+#[test]
+fn the_image_credential_table_matches_the_provider_registry() {
+    assert_eq!(
+        pir::ai::auth::env_api_keys::for_provider("google-vertex"),
+        &["GOOGLE_CLOUD_API_KEY"],
+        "google-vertex must not fall back to the Gemini keys"
+    );
+    for (provider, keys) in pir::ai::auth::env_api_keys::all() {
+        assert_eq!(
+            pir::ai::auth::env_api_keys::for_provider(provider),
+            keys,
+            "for_provider({provider}) must agree with all()"
+        );
+    }
+    assert!(
+        pir::ai::auth::env_api_keys::for_provider("not-a-provider").is_empty(),
+        "an unknown provider has no env keys"
+    );
+}
+
+/// An OAuth-only credential must resolve for image models.
+///
+/// `resolve_image_api_key` read only the API-key shape through
+/// `resolve_provider_auth`, which maps a non-`ApiKey` credential to `None`. So a
+/// provider whose `auth.json` entry is an OAuth token (exactly what
+/// `pir auth login openrouter` writes) resolved to no credential at all and every
+/// image request failed with "No API key for provider" — while `docs/providers.md`
+/// promises "stored OAuth before a stored API key" for every request and the
+/// function's own doc comment says "API key or OAuth token".
+#[tokio::test]
+async fn an_oauth_only_credential_authenticates_an_image_request() {
+    use pir::ai::auth::{FileAuthStorage, OAuthCredential, StoredCredential};
+
+    let agent_dir = std::env::temp_dir().join(format!(
+        "pir-image-oauth-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let storage = std::sync::Arc::new(FileAuthStorage::in_agent_dir(&agent_dir));
+
+    // A far-future expiry keeps the refresh path out of the test: the credential
+    // is already valid, so `resolve_oauth_credential` returns it untouched.
+    let expires = 4_000_000_000_000i64;
+    storage
+        .store(
+            "openrouter",
+            StoredCredential::OAuth(OAuthCredential::new(
+                "oauth-access-token",
+                "refresh",
+                expires,
+            )),
+        )
+        .expect("store oauth credential");
+
+    let model = image_model("http://127.0.0.1:1", vec![OutputModality::Image]);
+    let resolved = images::resolve_image_api_key_for_test(
+        &model,
+        &pir::ai::types::ImagesRequestOptions::default(),
+        storage.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        resolved.as_deref(),
+        Some("oauth-access-token"),
+        "the stored OAuth access token must be the resolved image credential"
+    );
+
+    let _ = std::fs::remove_dir_all(&agent_dir);
+}

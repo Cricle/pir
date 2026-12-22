@@ -74,7 +74,7 @@ async fn start_device_authorization(oauth_host: &str) -> AiResult<DeviceAuthoriz
     if !trusted_http_url(&verification_uri) || !trusted_http_url(&verification_uri_complete) {
         return Err(AiError::Authentication(format!(
             "Invalid Kimi Code device authorization response: {}",
-            serde_json::to_string(&json).unwrap_or_default()
+            redact_oauth_body_text(&serde_json::to_string(&json).unwrap_or_default())
         )));
     }
     drop(verification_uri);

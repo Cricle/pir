@@ -23,15 +23,44 @@ use crate::pir_node::error::{NodeError, NodeResult};
 const MAX_PBKDF2_ITERATIONS: u64 = 10_000_000;
 const MAX_SCRYPT_MEMORY: u64 = 256 * 1024 * 1024;
 
+/// Largest buffer the crypto host functions will allocate on the RUST heap.
+///
+/// The QuickJS heap cap (128 MiB) does not cover host allocations, so
+/// `options.outputLength` and `randomBytes(n)` used to reach a ~4 GiB / ~1 GiB
+/// `vec![0u8; n]` with nothing to stop them: one script line could OOM the
+/// whole process. 64 MiB is far above any real digest or nonce and keeps a
+/// single call inside the same budget the JS heap already allows.
+pub const MAX_HOST_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reject an over-budget host allocation with the Node-shaped error before
+/// anything is allocated.
+fn check_host_buffer(length: usize, what: &str) -> Result<(), NodeError> {
+    if length > MAX_HOST_BUFFER_BYTES {
+        return Err(NodeError::new(
+            "EINVAL",
+            format!("{what} of {length} bytes exceeds the {MAX_HOST_BUFFER_BYTES}-byte host limit"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn crypto_op(op: &str, payload: &JsonValue) -> NodeResult {
     match op {
         "hash" => {
             let algo = payload_text(payload, "algo")?;
             let data = decode_base64(payload_text(payload, "data")?)?;
-            let output_length = payload
-                .get("outputLength")
-                .and_then(JsonValue::as_u64)
-                .map(|length| length as usize);
+            // The JSON arm is script-reachable too, so it gets the same
+            // host-allocation bound as the typed fast path (`as_u64` alone
+            // would accept any u64 and then `as usize` it).
+            let output_length = match payload.get("outputLength").and_then(JsonValue::as_u64) {
+                Some(length) => {
+                    let length = usize::try_from(length)
+                        .map_err(|_| NodeError::new("EINVAL", "outputLength out of range"))?;
+                    check_host_buffer(length, "XOF output")?;
+                    Some(length)
+                }
+                None => None,
+            };
             let digest = hash_bytes(algo, &data, output_length)?;
             Ok(JsonValue::String(STANDARD.encode(digest)))
         }
@@ -118,6 +147,15 @@ fn shake_output<X: ExtendableOutput>(state: X, output_length: usize) -> Vec<u8> 
     out
 }
 
+/// [`shake_output`] with the host allocation budget applied.
+fn shake_output_bounded<X: ExtendableOutput>(
+    state: X,
+    output_length: usize,
+) -> Result<Vec<u8>, NodeError> {
+    check_host_buffer(output_length, "XOF output")?;
+    Ok(shake_output(state, output_length))
+}
+
 /// Raw digest over bytes (the typed `crypto.createHash().update().digest()`
 /// fast path; [`crypto_op`]'s `hash` arm is the base64 payload spelling).
 ///
@@ -149,12 +187,12 @@ pub fn hash_bytes(
         "shake128" => {
             let mut state = Shake128::default();
             sha3::digest::Update::update(&mut state, data);
-            shake_output(state, output_length.unwrap_or(16))
+            shake_output_bounded(state, output_length.unwrap_or(16))?
         }
         "shake256" => {
             let mut state = Shake256::default();
             sha3::digest::Update::update(&mut state, data);
-            shake_output(state, output_length.unwrap_or(32))
+            shake_output_bounded(state, output_length.unwrap_or(32))?
         }
         _ => {
             return Err(NodeError::new(
@@ -253,8 +291,8 @@ impl HashState {
     /// Finalize the state. `output_length` is only meaningful for the SHAKE
     /// pair (Node's default lengths apply when it is absent); every fixed-size
     /// digest reports its own length.
-    pub fn finish(self, output_length: Option<usize>) -> Vec<u8> {
-        match self {
+    pub fn finish(self, output_length: Option<usize>) -> Result<Vec<u8>, NodeError> {
+        Ok(match self {
             Self::Md5(state) => state.finalize().to_vec(),
             Self::Sha1(state) => state.finalize().to_vec(),
             Self::Sha224(state) => state.finalize().to_vec(),
@@ -265,9 +303,9 @@ impl HashState {
             Self::Sha3_256(state) => state.finalize().to_vec(),
             Self::Sha3_384(state) => state.finalize().to_vec(),
             Self::Sha3_512(state) => state.finalize().to_vec(),
-            Self::Shake128(state) => shake_output(state, output_length.unwrap_or(16)),
-            Self::Shake256(state) => shake_output(state, output_length.unwrap_or(32)),
-        }
+            Self::Shake128(state) => shake_output_bounded(state, output_length.unwrap_or(16))?,
+            Self::Shake256(state) => shake_output_bounded(state, output_length.unwrap_or(32))?,
+        })
     }
 }
 
@@ -384,9 +422,7 @@ pub fn new_uuid() -> String {
 /// `n` bytes from the OS entropy source (1 GiB cap: an extension asking for
 /// more is a bug, not a request).
 pub fn random_bytes(count: usize) -> Result<Vec<u8>, NodeError> {
-    if count > (1 << 30) {
-        return Err(NodeError::new("EINVAL", "byte count out of range"));
-    }
+    check_host_buffer(count, "randomBytes count")?;
     let mut buffer = vec![0u8; count];
     getrandom::fill(&mut buffer)
         .map_err(|error| NodeError::new("EIO", format!("entropy source failed: {error}")))?;

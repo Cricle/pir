@@ -1168,3 +1168,51 @@ async fn a_refresh_without_js_def_changes_does_not_rebuild_the_registry() {
     );
     host.shutdown().await;
 }
+
+/// A custom OpenAI-compatible endpoint must NOT claim `OPENAI_API_KEY`.
+///
+/// The `else` arm of `build_provider_from_model_refs` serves every provider id
+/// the built-in table does not list (custom entries, models.json providers,
+/// dynamically registered endpoints). It advertised `OPENAI_API_KEY` as its env
+/// source, so an ambient OpenAI key — exported for the real OpenAI provider, or
+/// inherited from a shell/CI environment — was silently accepted as THIS
+/// endpoint's credential and sent to it. The env-var name is derived from the
+/// provider id instead, the convention `CatalogProviderEntry::env_keys` already
+/// follows.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_openai_compatible_provider_does_not_claim_the_openai_key() {
+    let registry = Arc::new(ProviderRegistry::default());
+    let provider = registry
+        .register_dynamic_provider_shared(
+            "acme-gateway",
+            DynamicProviderConfig {
+                base_url: "https://acme.example.com/v1".to_string(),
+                api: "openai-chat".to_string(),
+                models: vec![Model {
+                    api: String::new(),
+                    ..fixture_model("acme-1", "https://acme.example.com/v1")
+                }],
+                ..DynamicProviderConfig::default()
+            },
+        )
+        .expect("dynamic registration");
+
+    let auth = provider.api_key_auth();
+    assert!(
+        !auth
+            .iter()
+            .any(|entry| entry.env_vars.iter().any(|name| name == "OPENAI_API_KEY")),
+        "a custom endpoint must not read the OpenAI key: {:?}",
+        auth.iter().map(|entry| &entry.env_vars).collect::<Vec<_>>()
+    );
+    // It reads its own SCREAMING_SNAKE_CASE variable instead, so the credential
+    // is unambiguously scoped to this endpoint.
+    assert!(
+        auth.iter().any(|entry| entry
+            .env_vars
+            .iter()
+            .any(|name| name == "ACME_GATEWAY_API_KEY")),
+        "the custom provider should advertise its own env var: {:?}",
+        auth.iter().map(|entry| &entry.env_vars).collect::<Vec<_>>()
+    );
+}

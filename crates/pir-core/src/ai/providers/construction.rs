@@ -270,11 +270,20 @@ fn build_provider_from_model_refs(
     } else {
         #[cfg(feature = "provider-openai")]
         {
+            // A provider id the built-in table does not know is a custom,
+            // models.json or dynamically registered endpoint. It used to
+            // advertise `OPENAI_API_KEY` as its env source, so an ambient
+            // OpenAI key (exported for the real OpenAI provider, or inherited
+            // from a CI environment) was silently accepted as THIS endpoint's
+            // credential and sent to it. Derive the name from the provider id
+            // instead — the convention `CatalogProviderEntry::env_keys` already
+            // uses — so a custom endpoint only reads a variable that is
+            // unambiguously its own.
             let env_keys: Vec<String> = env_api_keys::all()
                 .into_iter()
                 .find(|(id, _)| *id == provider_id)
                 .map(|(_, keys)| keys.iter().map(|key| (*key).to_string()).collect())
-                .unwrap_or_else(|| vec!["OPENAI_API_KEY".to_string()]);
+                .unwrap_or_else(|| vec![default_env_var_for_provider(provider_id)]);
             let provider =
                 OpenAiCompatibleProvider::new(provider_id, base_url, owned_models(models))?
                     .with_display_name(display_name)

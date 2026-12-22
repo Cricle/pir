@@ -475,7 +475,17 @@ pub async fn poll_image_task(
     );
     let mut headers = BTreeMap::new();
     pir_ai_types::insert_header(&mut headers, "authorization", format!("Bearer {api_key}"));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    // The caller-supplied `timeout_ms` is already bounded by
+    // `request_client` (the single choke point every image request passes
+    // through); `checked_add` is the platform-side backstop for an `Instant`
+    // whose addition itself overflows.
+    let Some(deadline) =
+        std::time::Instant::now().checked_add(std::time::Duration::from_millis(timeout_ms))
+    else {
+        return Err(AiError::NonRetryable(
+            super::image_timeout_validation_error(timeout_ms),
+        ));
+    };
     let no_hooks = pir_ai_types::ProviderStreamHooks::default();
     let mut last_status = String::new();
     loop {
@@ -792,13 +802,13 @@ pub async fn generate_openai_images(
             }
             Err(error) => error_result(
                 &mut result,
-                super::options_aborted(signal),
+                super::error_is_abort(&error, signal),
                 error.user_message(),
             ),
         },
         Err(error) => error_result(
             &mut result,
-            super::options_aborted(signal),
+            super::error_is_abort(&error, signal),
             error.user_message(),
         ),
     }

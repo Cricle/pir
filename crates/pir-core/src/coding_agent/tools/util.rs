@@ -208,18 +208,12 @@ fn is_unicode_space(character: char) -> bool {
 }
 
 /// The user's home directory for `~` expansion (upstream `os.homedir()`).
+///
+/// One implementation for the whole workspace:
+/// [`pir_ai_types::paths::home_dir`] (Windows prefers `USERPROFILE`, with the
+/// `HOMEDRIVE`+`HOMEPATH` fallback; elsewhere it prefers `HOME`).
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
-        .map(PathBuf::from)
-        .or_else(|| {
-            let drive = std::env::var_os("HOMEDRIVE")?;
-            let path = std::env::var_os("HOMEPATH")?;
-            let mut home = PathBuf::from(drive);
-            home.push(path);
-            Some(home)
-        })
+    pir_ai_types::paths::home_dir()
 }
 
 /// Normalize a model-supplied tool path before workspace confinement

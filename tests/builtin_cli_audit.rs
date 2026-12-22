@@ -96,7 +96,7 @@ fn default_plan_is_todo_subagent_and_mode_only() {
     // The default plan used to carry every builtin but `phone`. It is now
     // deliberately small: their tools cost more `tools[]` schema on every
     // request than the model recovers by having them (see the `pir-builtins`
-    // crate docs and `docs/system-prompt-audit.md` §4). Each still loads on
+    // crate docs and the W22 prompt-loadout audit §4). Each still loads on
     // demand — `-e builtin:<name>`, `settings.extensions`, or a `--tools`
     // entry naming one of its tools.
     assert_eq!(

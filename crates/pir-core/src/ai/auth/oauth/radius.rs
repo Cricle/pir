@@ -122,16 +122,11 @@ fn oauth_error(status: u16, message: &str, body: &str) -> RadiusOAuthError {
         .get("error")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let description = parsed
-        .get("error_description")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let detail = match (&oauth_error, &description) {
-        (Some(error), Some(description)) => format!("{error}: {description}"),
-        (Some(error), None) => error.clone(),
-        (None, Some(description)) => description.clone(),
-        (None, None) => redact_oauth_body_text(body),
-    };
+    // `error`/`error_description` are the OAuth server's own words, but they
+    // can still echo token material (device codes, partial secrets). Redacting
+    // the whole body keeps one policy for every field instead of trusting two
+    // of them verbatim.
+    let detail = redact_oauth_body_text(body);
     RadiusOAuthError {
         status,
         oauth_error,
@@ -144,7 +139,8 @@ async fn load_discovery(gateway: &str) -> AiResult<String> {
     if !response.ok() {
         return Err(AiError::Authentication(format!(
             "Could not load Radius OAuth config from {gateway}: {} {}",
-            response.status, response.body
+            response.status,
+            redact_oauth_body_text(&response.body)
         )));
     }
     let json: Value = response.json()?;

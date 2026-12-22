@@ -438,8 +438,8 @@ MiB, +0.063 MiB/round).
 | Method | Effect |
 |---|---|
 | `ask(text)` | `prompt(text)` plus `message_text()`: just the answer string (empty on a tool-only or error stop). |
-| `prompt(text)` / `prompt_with_images(text, images)` / `prompt_boxed(text)` | Run one prompt and return `AgentOutcome` (no `SdkEvent` stream); images append to the starting user message; `prompt_boxed` is `prompt` with an explicitly boxed `Pin<Box<dyn Future<...> + Send + '_>>`. The run executes on the SDK's 16 MiB worker thread, so the caller's stack size does not matter. |
-| `prompt_stream(text)` / `prompt_stream_with_images(text, images)` | Return `EventStream` (a concrete, `Unpin` `Stream<Item = SdkEvent>` with an inherent `recv()`/`try_recv()`), optionally with image attachments. Dropping the stream detaches the observer; the run continues. |
+| `prompt(text)` / `prompt_with_images(text, images)` / `prompt_boxed(text)` | Run one prompt and return `AgentOutcome` (no `SdkEvent` stream); images append to the starting user message; `prompt_boxed` is `prompt` with an explicitly boxed `Pin<Box<dyn Future<...> + Send + '_>>`. The run executes on the SDK's 16 MiB worker thread, so the caller's stack size does not matter. Dropping the future does not cancel the run: it keeps the session busy until it settles; call `abort()` to stop it. |
+| `prompt_stream(text)` / `prompt_stream_with_images(text, images)` | Return `EventStream` (a concrete, `Unpin` `Stream<Item = SdkEvent>` with an inherent `recv()`/`try_recv()`), optionally with image attachments. Dropping the stream detaches the observer; the run continues. The channel closes with the run, so `collect()` terminates and the last event is always `AgentSettled`; a detached `background: true` call outlives the stream, so observe its `BackgroundToolEnd` on the session event surface. |
 | `prompt_stream_with(text, filter)` / `prompt_stream_with_outcome(text)` | As `prompt_stream`, dropping intermediate events for which `filter(&SdkEvent)` is `false` (the filter runs on the loop thread; terminal and out-of-loop session-level events — `queue_update`, compaction lifecycle, entry/session/thinking/retry/background — bypass it), or adding `SdkEvent::AgentOutcome` immediately before `AgentSettled`. |
 | `set_event_channel_capacity(n)` / `event_channel_capacity()` | Tune (clamped to at least 1) or read the bounded stream channel capacity used by the next run (default 1024). |
 | `steer(text)` / `follow_up(text)` | Queue a steering message (delivered before the next model request) or a follow-up (delivered after the current turn sequence). |
@@ -452,7 +452,7 @@ MiB, +0.063 MiB/round).
 | `new_session()` / `attach_session(path)` / `continue_session()` / `reset()` | Start fresh storage, resume an explicit file, resume the directory's most recent session, or replace the transcript with an empty in-memory one. All require session storage and an idle agent (except `reset`, which also requires storage); usage totals follow the switch. |
 | `transcript()` / `transcript_json()` / `ephemeral_transcript()` | Current branch messages (or the in-memory history when there is no storage). All three are `async`; call `agent.transcript().await`, `agent.transcript_json().await`, etc. |
 | `is_paged_session()` / `paged_window()` / `transcript_cursor()` / `older_transcript_messages(cursor, bytes, entries)` / `next_older_page(cursor)` / `older_transcript_json(...)` | Whether a large attached session holds only a resident tail window and that `PagedWindow`'s bounds; walk the skipped prefix one bounded page at a time. All paged reads are `async` (`paged_window().await`, `older_transcript_messages(..).await`, ...). |
-| `history_trimmed_messages()` | Total messages the EPHEMERAL history cap has dropped on this store-less agent (1024 messages / 100 000 estimated tokens; see `docs/archive/superseded/FEATURES.md` §5b). Always 0 for a store-backed agent. Each trim also emits `SdkEvent::HistoryTrimmed` with the delta, the retained count and which cap forced it — an embedded app has no stderr reader, so the event is its only drop signal. |
+| `history_trimmed_messages()` | Total messages the EPHEMERAL history cap has dropped on this store-less agent (1024 messages / 100 000 estimated tokens). Always 0 for a store-backed agent. Each trim also emits `SdkEvent::HistoryTrimmed` with the delta, the retained count and which cap forced it — an embedded app has no stderr reader, so the event is its only drop signal. |
 | `session_stats()` / `context_usage()` | Whole-session token/cost/message totals (`SessionStats`; paged prefix included without widening) and current `ContextUsage`. Both are `async`: `session_stats().await`, `context_usage().await`. |
 | `clear_queue()` / `queued_messages()` / `steering_messages()` / `follow_up_messages()` | Drain or peek the queued steering/follow-up messages; `clear_queue` returns `ClearedQueue`. |
 | `steering_mode()` / `set_steering_mode(mode)` / `follow_up_mode()` / `set_follow_up_mode(mode)` | Queue delivery-order mode (`SteeringMode` / `FollowUpMode`) for steering and follow-ups. |
@@ -655,7 +655,7 @@ factories for applications that own lifecycle (all in `pir::sdk`, no internal mo
 | `AgentSession` / `AgentSessionConfig` / `SessionEvent` / `SessionEventHandler` | The raw session object (the same one the CLI hosts and JS extensions use), its config, and its subscribe API. |
 | `create_agent_session(CreateAgentSessionOptions)` | Resolve services (settings, model registry, storage, resource loader) and return `CreateAgentSessionResult { session, model, thinking_level, resources, model_fallback_message }`. CLI parity: when `resource_loader` is unset the factory resolves an environment `DefaultResourceLoader` for `cwd`/`agent_dir` and installs the skills/templates it discovers, so a bare low-level session is **not** hermetic; pass a loader (e.g. `DefaultResourceLoader::with_home(..).without_skills()`) to pin resources, or set `home` to pin only the default loader's `~`/user-global `.agents/skills` scope without touching process env. System-prompt discovery/`PIR_SYSTEM_PROMPT_FILE` is on by default (project files trust-gated); `discover_system_prompt = Some(false)` disables it, `system_prompt_files` supplies explicit files, `system_prompt` wins. |
 | `create_agent_session_services` / `create_agent_session_from_services` | Split the resolution and build halves when several sessions share one environment. |
-| `create_agent_session_runtime` / `AgentSessionRuntime` | Build a session plus the lifecycle wrapper: `new_session`, `switch_session`, `reload` (all gated on an idle session) and `dispose` (extension-runtime teardown). |
+| `create_agent_session_runtime` / `AgentSessionRuntime` | Build a session plus the lifecycle wrapper: `new_session`, `switch_session`, `reload` (all gated on an idle session) and `dispose` (extension-runtime teardown; aborts an in-flight run, waits up to 2 s for it to settle, still shuts extensions down, then reports the timeout). |
 | `ModelRegistry` / `SettingsManager` / `SessionManager` | Model lookup + configured-auth filtering, settings snapshots, and session storage; `ModelRegistry::from_environment_in` / `SessionManager` scoped to an explicit agent directory. |
 | `DefaultResourceLoader` / `ResourceLoader` / `DefaultPackageManager` | Skills and prompt-template discovery (including `resources_discover`) attachable through `CreateAgentSessionOptions::resource_loader` or `AgentBuilder::resource_loader`; installed-package resource paths. |
 | `EventBus<T>` / `create_event_bus` | A native typed publish/subscribe bus, independent of the agent session event stream. |
@@ -744,7 +744,7 @@ framework — compiles without any UI/JS/phone stack (no tui/ratatui/crossterm/q
 deliberate heavyweight in the bare core is `reqwest` (with native-tls): it backs the provider HTTP transport
 (`ai::transport`), every OAuth flow (`ai::auth::http`), the remote catalog refreshers and the core
 OpenAI-compatible adapter — and the core adapter is intentionally compiled without a feature gate so the
-`--no-default-features` minimal profile stays a runnable wire agent (see docs/archive/superseded/FEATURES.md §2). An SDK embed
+`--no-default-features` minimal profile stays a runnable wire agent. An SDK embed
 therefore inherits the HTTP stack even with no `provider-*` feature; recorded as PIR-SDK-029.
 The `pir` binary requires only `cli`, which does **not** imply `tools`.
 
@@ -771,9 +771,9 @@ There is no standalone `sqlite` feature (the node:sqlite/better-sqlite3 host shi
 `env`, `server`, `cli`, and `mcp-sd` are host features an embed does not need; [`docs/architecture.md#features`](architecture.md#features)
 has the full feature matrix and the gating map.
 
-Per-feature measured cost — release binary delta, packages added by `cargo tree`, and first-prompt / 100-round
-heap and WorkingSet — is tabulated in [`docs/archive/superseded/FEATURES.md`](archive/superseded/FEATURES.md) §4.1. Its measurement vehicle is an
-external consumer crate kept as local evaluation evidence at
+Per-feature measured cost — release binary delta and packages added by `cargo tree` — is recorded per tier in
+[Feature-tier sizes](#feature-tier-sizes-reproducible-in-tree) below; the per-feature `sdk` matrix (session, tools,
+memory, extensions, mcp, context-mode, image-tools) was measured by the external consumer crate kept at
 `.play/lanes/lane-sdk-dev/apps/quickstart-copy/` (gitignored working material, not part of the shipped
 package; not linked because `.play/` is absent from a fresh clone).
 
@@ -798,9 +798,8 @@ startup cost, and the loop is provider-I/O-bound. Numbers include the consumer's
 recorded measurement (the packaging round's `logs/lane-sdk-package/REPORT.md` is no longer in the tree); the
 surviving external-consumer pins are PIR-SDK-029 and
 `.play/evidence/lane-sdk-dev/round27-debug-budget/REPORT.md` (release quickstart 35,094,016 B; support-bot
-45,366,784 B). **Not comparable with [`FEATURES.md`](archive/superseded/FEATURES.md) §4.1**: that matrix reports a GNU
-consumer binary with fat tables (sdk-only ≈ 38 MB), while this table is Windows x64, fat LTO, one CGU,
-symbols stripped — same features, different artifact. Copy-paste profile:
+45,366,784 B). **Not comparable with the GNU per-feature matrix** (`sdk`-only ≈ 38 MB fat tables), while this table is Windows
+x64, fat LTO, one CGU, symbols stripped — same features, different artifact. Copy-paste profile:
 
 ```toml
 [profile.release]
@@ -864,8 +863,7 @@ tree. `session,skills` is the tail-page reader (`memmap2`) plus discovery;
 `provider-openai` adds the Responses/Codex/`pi-messages` adapters (10 packages);
 `tools` is the seven core tools. `extensions` is the large step and is
 deliberately absent from this ladder: no embed should pull it without choosing
-to (its cost is recorded per-feature in [`FEATURES.md`](archive/superseded/FEATURES.md) §4.1, a GNU
-consumer measurement — another artifact, so the two are not directly
+to (its cost is recorded in the external GNU per-feature matrix — another artifact, so the two are not directly
 comparable).
 
 Keep the feature set minimal (`full` is CLI parity, not embeds); when matching an existing profile, `lto`/`codegen-units`

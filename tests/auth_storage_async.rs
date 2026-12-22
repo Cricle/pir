@@ -80,3 +80,129 @@ async fn delete_async_waits_on_the_lock_without_blocking_and_completes_after_rel
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A lock whose owner is still running must NOT be reclaimed, however old it is.
+///
+/// All three agent-dir locks (auth, trust, settings/models) reclaimed on age
+/// alone while their doc comments said "its owner process died". A process that
+/// held a lock while doing something slow — a large auth file, a slow disk, a
+/// paused debugger — had its lock deleted after the window and two writers then
+/// interleaved. The token in the body already starts with the owner's pid, so
+/// the predicate now requires that pid to be gone as well.
+#[test]
+fn a_live_owners_lock_is_not_reclaimed_even_when_old() {
+    use pir::config::settings::lock_is_reclaimable_for_test;
+
+    // Old + owner alive → keep the lock.
+    assert!(!lock_is_reclaimable_for_test(false, Some(true), true));
+    // Old + owner gone → reclaim.
+    assert!(lock_is_reclaimable_for_test(false, Some(false), true));
+    // Old + no readable pid (legacy body) → age-only answer.
+    assert!(lock_is_reclaimable_for_test(false, None, true));
+    // Our own pid is never reclaimed: a second thread in this process may hold
+    // it legitimately.
+    assert!(!lock_is_reclaimable_for_test(true, Some(false), true));
+    assert!(!lock_is_reclaimable_for_test(true, Some(true), true));
+    // Young locks are never reclaimed, whatever the owner state.
+    assert!(!lock_is_reclaimable_for_test(false, Some(false), false));
+    assert!(!lock_is_reclaimable_for_test(false, None, false));
+}
+
+/// The predicate reads the pid out of the on-disk token.
+#[test]
+fn a_lock_body_naming_a_dead_pid_is_reclaimable_and_a_live_one_is_not() {
+    use pir::config::settings::lock_is_reclaimable;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-lock-liveness-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let lock = dir.join("thing.json.lock");
+    let window = Duration::from_millis(0);
+
+    // The current process is alive, so its own lock must survive.
+    std::fs::write(&lock, format!("{}-1", std::process::id())).expect("write lock");
+    assert!(
+        !lock_is_reclaimable(&lock, window),
+        "a lock naming this live process must never be reclaimed"
+    );
+
+    // A pid no process can hold (u32::MAX is not a valid running pid on any
+    // supported platform) must be reclaimed.
+    std::fs::write(&lock, format!("{}-1", u32::MAX)).expect("write lock");
+    assert!(
+        lock_is_reclaimable(&lock, window),
+        "a lock naming an impossible pid must be reclaimed"
+    );
+
+    // An unparseable body keeps the age-only answer, which a zero window makes
+    // "old enough": the legacy-format escape hatch.
+    std::fs::write(&lock, "not-a-pid-token").expect("write lock");
+    assert!(
+        lock_is_reclaimable(&lock, window),
+        "an unparseable legacy body falls back to age"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A takeover must not delete a lock that was re-published underneath it.
+///
+/// The three agent-dir stores used to `decide stale` and then `remove_file`
+/// with nothing in between. Another process reclaiming the same lock in that
+/// window would have its fresh lock deleted, leaving both writers believing
+/// they held it. The reclaim now re-reads the body and requires it to be
+/// unchanged before unlinking; the hook fires exactly in the exploitable
+/// window.
+#[test]
+fn a_takeover_does_not_delete_a_lock_republished_underneath_it() {
+    use pir::config::settings::reclaim_if_owner_is_gone_with_hook_for_test;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-lock-reclaim-race-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let lock = dir.join("thing.json.lock");
+    // Zero window so the age check passes immediately; the decision is then
+    // entirely about the recorded owner.
+    let window = Duration::from_millis(0);
+
+    // A dead owner: this lock IS reclaimable.
+    std::fs::write(&lock, format!("{}-1", u32::MAX)).expect("write lock");
+
+    // Between the decision and the re-read, a peer reclaims it and publishes
+    // its own (this process, alive).
+    let replaced = std::cell::Cell::new(false);
+    let reclaimed = reclaim_if_owner_is_gone_with_hook_for_test(&lock, window, || {
+        std::fs::write(&lock, format!("{}-2", std::process::id())).expect("replace lock");
+        replaced.set(true);
+    });
+
+    assert!(replaced.get(), "the hook must have run");
+    assert!(
+        !reclaimed,
+        "the takeover must abort when the body changed underneath it"
+    );
+    assert!(lock.exists(), "the peer's fresh lock must survive");
+
+    // With no interference the same lock IS reclaimed, proving the guard is
+    // what stopped it above and not an unrelated early return.
+    std::fs::write(&lock, format!("{}-3", u32::MAX)).expect("write lock");
+    assert!(
+        reclaim_if_owner_is_gone_with_hook_for_test(&lock, window, || {}),
+        "an unchanged dead-owner lock must be reclaimed"
+    );
+    assert!(!lock.exists(), "the stale lock is gone");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

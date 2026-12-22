@@ -841,22 +841,54 @@ fn write_atomic(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("foreman");
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let result = (|| {
+    // `(pid, millisecond)` alone collides when two writes to the same file
+    // land in one millisecond (two workers committing in the same tick). A
+    // process-wide sequence makes the temporary name unique; `create_new`
+    // still refuses an accidental overlap, and the retry covers a stale temp
+    // left by a crashed process with the same name.
+    static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last_error = None;
+    let mut tmp = None;
+    for _ in 0..8 {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.tmp-{}-{}-{sequence}",
+            std::process::id(),
+            now_ms()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
         {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            file.write_all(bytes)?;
-            if sync {
-                file.sync_all()?;
+            Ok(mut file) => {
+                let result = (|| {
+                    file.write_all(bytes)?;
+                    if sync {
+                        file.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(error) = result {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                tmp = Some(candidate);
+                break;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
         }
+    }
+    let Some(tmp) = tmp else {
+        return Err(last_error.unwrap_or_else(|| {
+            std::io::Error::other("could not create an atomic-write temporary file")
+        }));
+    };
+    let result = (|| {
         std::fs::rename(&tmp, path)?;
         if sync {
             sync_parent_directory(parent)?;

@@ -65,7 +65,7 @@ macro_rules! eprintln {
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -140,6 +140,21 @@ const SHUTDOWN_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// its notification in the same event dispatch where the run's claims clear,
 /// so the wait is normally sub-tick; the cap only guards a wedged run.
 const SHUTDOWN_IDLE_WAIT_MS: u32 = 5_000;
+/// Budget for `abort`/storage-replacement settle waits. A tool that ignores the
+/// abort signal must not hang a lifecycle command forever; the SDK's
+/// `shutdown`/`dispose` use the same 2 s ceiling.
+const RPC_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Budget for the response-ordering barrier on a lifecycle command
+/// (`compact`/`new_session`/`switch_session`/`fork`/`clone`).
+///
+/// The barrier is pushed through the BLOCKING session-event line channel: a
+/// client that stops draining stdout fills `OUT_CHANNEL_CAPACITY`, the
+/// forwarder parks on its blocking send, and both the queueing task and the
+/// barrier wait would otherwise never return — leaving the command unanswered
+/// and the read loop unable to dispatch the next input (including `abort`).
+/// Ordering a response is a best-effort courtesy, so it gets a short budget
+/// and the command proceeds on expiry.
+const SESSION_EVENT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the exit path waits for a healthy writer flush (PIR-BIN-150). A
 /// writer blocked on `write_all` (a client that never drains stdout) is killed
 /// with the process anyway, so only a short grace is useful; the old 5 s wait
@@ -846,7 +861,34 @@ where
 /// block would park the worker — on a 1-core device the only one — and the
 /// stdin loop could no longer dispatch `abort` or notice teardown. A dedicated
 /// thread confines the backpressure to the run.
-fn spawn_prompt_run(future: impl std::future::Future<Output = ()> + Send + 'static) {
+///
+/// `on_failure` runs when the future can never be polled (thread spawn or
+/// runtime build failure). The prompt path uses it to write the request's
+/// error frame; the alternative is a client waiting forever for a terminal
+/// event that was never going to arrive.
+/// One-shot failure action shared by the two exclusive spawn-failure paths.
+type OneShotFailure = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+fn spawn_prompt_run(
+    future: impl std::future::Future<Output = ()> + Send + 'static,
+    on_failure: impl FnOnce() + Send + 'static,
+) {
+    // One-shot: a failed `spawn` and a failed runtime build are mutually
+    // exclusive, and the slot lets both paths own the action.
+    let on_failure: OneShotFailure = Arc::new(Mutex::new(Some(Box::new(on_failure))));
+    let take_failure = {
+        let on_failure = std::sync::Arc::clone(&on_failure);
+        move || {
+            if let Some(action) = on_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                action();
+            }
+        }
+    };
+    let task_failure = take_failure.clone();
     let spawned = std::thread::Builder::new()
         .name("pir-rpc-run".to_owned())
         // The prompt future nests the agent loop, tool scheduler and streaming
@@ -862,11 +904,15 @@ fn spawn_prompt_run(future: impl std::future::Future<Output = ()> + Send + 'stat
                 .build()
             {
                 Ok(runtime) => runtime.block_on(future),
-                Err(error) => eprintln!("pir rpc: prompt runtime failed: {error}"),
+                Err(error) => {
+                    eprintln!("pir rpc: prompt runtime failed: {error}");
+                    task_failure();
+                }
             }
         });
     if let Err(error) = spawned {
         eprintln!("pir rpc: prompt run thread failed: {error}");
+        take_failure();
     }
 }
 
@@ -945,6 +991,10 @@ impl RpcServerState {
     ///
     /// `line_tx` is a blocking std channel: sending from a worker would park
     /// it when the client stalls, so the send goes to the blocking pool.
+    ///
+    /// Both halves are BOUNDED (see [`SESSION_EVENT_FLUSH_TIMEOUT`]): a client
+    /// that stopped reading stdout must degrade the courtesy ordering, never
+    /// hang the command that awaits it.
     async fn flush_session_events(&self) {
         let Some(line_tx) = self
             .session_event_tx
@@ -957,12 +1007,39 @@ impl RpcServerState {
             return;
         };
         let (done, wait) = tokio::sync::oneshot::channel();
-        let queued = tokio::task::spawn_blocking(move || {
-            let _ = line_tx.send(OutWire::Barrier(done));
-        })
+        let queued = tokio::time::timeout(
+            SESSION_EVENT_FLUSH_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let _ = line_tx.send(OutWire::Barrier(done));
+            }),
+        )
         .await;
-        if queued.is_ok() {
-            let _ = wait.await;
+        match queued {
+            // The barrier is queued behind every already-emitted event; wait
+            // for the forwarder to write it, still bounded.
+            Ok(Ok(())) => {
+                if tokio::time::timeout(SESSION_EVENT_FLUSH_TIMEOUT, wait)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "session-event barrier not drained in {:?}; the response proceeds unordered",
+                        SESSION_EVENT_FLUSH_TIMEOUT
+                    );
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "session-event barrier task failed; the response proceeds unordered");
+            }
+            Err(_) => {
+                // The blocking task is stuck on a full line channel: it will
+                // complete once the client drains, and the response must not
+                // wait for that.
+                tracing::warn!(
+                    "session-event barrier could not be queued within {:?}; the response proceeds unordered",
+                    SESSION_EVENT_FLUSH_TIMEOUT
+                );
+            }
         }
     }
 
@@ -1161,7 +1238,11 @@ impl RpcServerState {
             "abort" => {
                 let session = self.attached()?;
                 session.abort();
-                session.wait_until_idle().await;
+                // Bounded: a tool that ignores the abort signal must not hang
+                // the command (the client's own `abort` request) forever. The
+                // response still reports success — the request was accepted —
+                // and the session keeps settling on its own.
+                let _ = session.wait_until_idle_timeout(RPC_SETTLE_TIMEOUT).await;
                 // Being idle is not the same as having published it: the run
                 // releases its claim when it settles, and the `agent_settled`
                 // announcing that settlement leaves the session's subscriber
@@ -1177,7 +1258,14 @@ impl RpcServerState {
                 self.attached()?;
                 Ok(None)
             }
-            "compact" => self.handle_compact(&value).await,
+            "compact" => {
+                let outcome = self.handle_compact(&value).await;
+                // `compaction_start`/`compaction_end` (and a settle emitted by
+                // an aborted run) travel the session bridge; the response
+                // must not overtake them.
+                self.flush_session_events().await;
+                outcome
+            }
             // -----------------------------------------------------------------
             // Session-control surface (upstream rpc-mode.ts command list)
             // -----------------------------------------------------------------
@@ -1198,10 +1286,26 @@ impl RpcServerState {
             "get_session_stats" => self.handle_session_stats().await,
             "get_state" => self.handle_get_state().await,
             "export_html" => self.handle_export_html(&value).await,
-            "new_session" => self.handle_new_session(&value).await,
-            "switch_session" => self.handle_switch_session(&value).await,
-            "fork" => self.handle_fork(&value).await,
-            "clone" => self.handle_clone().await,
+            "new_session" => {
+                let outcome = self.handle_new_session(&value).await;
+                self.flush_session_events().await;
+                outcome
+            }
+            "switch_session" => {
+                let outcome = self.handle_switch_session(&value).await;
+                self.flush_session_events().await;
+                outcome
+            }
+            "fork" => {
+                let outcome = self.handle_fork(&value).await;
+                self.flush_session_events().await;
+                outcome
+            }
+            "clone" => {
+                let outcome = self.handle_clone().await;
+                self.flush_session_events().await;
+                outcome
+            }
             "get_fork_messages" => self.handle_get_fork_messages().await,
             "get_entries" => self.handle_get_entries(&value).await,
             "get_tree" => self.handle_get_tree().await,
@@ -1307,7 +1411,14 @@ impl RpcServerState {
         }
         if session.is_streaming() || session.is_compacting() {
             session.abort();
-            session.wait_until_idle().await;
+            // A tool that ignores the abort signal must not hang the storage
+            // swap forever: refuse the replacement instead of hanging.
+            if !session.wait_until_idle_timeout(RPC_SETTLE_TIMEOUT).await {
+                return Err(format!(
+                    "timed out waiting for the run to settle ({}s); the session was not replaced",
+                    RPC_SETTLE_TIMEOUT.as_secs()
+                ));
+            }
         }
         Ok(())
     }
@@ -1532,6 +1643,13 @@ impl RpcServerState {
             .session
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&agent_session));
+        // Prompts run on a per-run thread/runtime (`spawn_prompt_run`), so a
+        // `background: true` tool would be cancelled with it at settle. Bind
+        // the RPC host's long-lived runtime — the one already serving the
+        // inbox consumers — exactly like the SDK streaming path does.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            agent_session.set_background_runtime(handle);
+        }
         // Bind the command-discovery context to the session just built: the
         // cwd its storage carries, and the agent dir resolved NOW (the same
         // moment the factory resolved the session's configuration), so a
@@ -1622,7 +1740,11 @@ impl RpcServerState {
         // idle edge instead of rejecting with the streaming error. An explicit
         // `streamingBehavior` keeps its queue semantics.
         if behavior.is_none() && session.is_settling() {
-            session.wait_until_idle().await;
+            // A prompt submitted right after `agent_end` waits for the settle
+            // window. Bounded for the same reason as `abort`: a wedged run
+            // must not leave the request unanswered (the streaming gate
+            // below still reports `busy` when the settle never completes).
+            let _ = session.wait_until_idle_timeout(RPC_SETTLE_TIMEOUT).await;
             if self.storage_claim.load(Ordering::SeqCst) {
                 return Err("a session switch is in progress; retry after it settles".to_owned());
             }
@@ -1911,70 +2033,97 @@ impl RpcServerState {
         // A dedicated thread/runtime, not `tokio::spawn`: the run's event
         // bridge blocks when the client's stdout stalls, and that must never
         // park the serving runtime's only worker (see `spawn_prompt_run`).
-        spawn_prompt_run(async move {
-            // RAII claim guard: released exactly where the run settles — and
-            // also on a panic or task cancellation, which the former
-            // post-await `store(false)` missed, permanently wedging every
-            // later prompt behind "agent is streaming". Constructed outside
-            // this future (see above), so a future that is never polled still
-            // releases the claim.
-            let _claim_guard = claim_guard;
-            if std::env::var_os("PIR_DEBUG_RPC").is_some() {
-                eprintln!("[rpc-debug] prompt future started");
-            }
-            let result = {
-                match run {
-                    // The `input` event was already dispatched by
-                    // `prepare_prompt_input` above (source "rpc"); the run
-                    // consumes that transform instead of emitting again.
-                    PromptRun::Text => {
-                        session
-                            .prompt_with_prepared_input_admitted(
-                                &text,
-                                Vec::new(),
-                                events,
-                                admission,
-                            )
-                            .await
-                    }
-                    // Idle slash command with inline image tokens: the
-                    // flattened text plus the ordered images.
-                    PromptRun::WithImages(images) => {
-                        session
-                            .prompt_with_prepared_input_admitted(&text, images, events, admission)
-                            .await
-                    }
-                    // Idle inline image prompt: the displayed custom message
-                    // starts the turn (`pi.sendMessage(..., {triggerTurn:
-                    // true})`); the interleaved content is persisted as-is.
-                    PromptRun::PhoneCustom(message) => {
-                        session
-                            .run_custom_turn_admitted(message, events, admission)
-                            .await
-                    }
+        //
+        // Spawn failure answers the already-acknowledged prompt with an error
+        // frame: the client was told `started`, so it is waiting for the
+        // run's terminal event, and a silently dropped future would leave it
+        // waiting forever.
+        let failure_out = out.clone();
+        let failure_id = id.clone();
+        spawn_prompt_run(
+            async move {
+                // RAII claim guard: released exactly where the run settles —
+                // and also on a panic or task cancellation, which the former
+                // post-await `store(false)` missed, permanently wedging every
+                // later prompt behind "agent is streaming". Constructed
+                // outside this future (see above), so a future that is never
+                // polled still releases the claim.
+                let _claim_guard = claim_guard;
+                if std::env::var_os("PIR_DEBUG_RPC").is_some() {
+                    eprintln!("[rpc-debug] prompt future started");
                 }
-            };
-            if degraded.load(Ordering::SeqCst) {
-                eprintln!("pir rpc: prompt event stream ended: output writer closed");
-                // Best-effort terminal error line for the interrupted run.
-                let _ = task_out
-                    .response(
-                        task_id.as_deref(),
-                        "prompt",
-                        Err("rpc output writer closed mid-run; the event stream ended".to_owned()),
-                    )
-                    .await;
-            }
-            if let Err(error) = result {
-                eprintln!("pir rpc: prompt failed: {error}");
-                // The claim was taken but the run never started (an external
-                // stream raced in): report the failure as a response frame
-                // instead of swallowing it.
-                let _ = task_out
-                    .response(task_id.as_deref(), "prompt", Err(error.to_string()))
-                    .await;
-            }
-        });
+                let result = {
+                    match run {
+                        // The `input` event was already dispatched by
+                        // `prepare_prompt_input` above (source "rpc"); the run
+                        // consumes that transform instead of emitting again.
+                        PromptRun::Text => {
+                            session
+                                .prompt_with_prepared_input_admitted(
+                                    &text,
+                                    Vec::new(),
+                                    events,
+                                    admission,
+                                )
+                                .await
+                        }
+                        // Idle slash command with inline image tokens: the
+                        // flattened text plus the ordered images.
+                        PromptRun::WithImages(images) => {
+                            session
+                                .prompt_with_prepared_input_admitted(
+                                    &text, images, events, admission,
+                                )
+                                .await
+                        }
+                        // Idle inline image prompt: the displayed custom
+                        // message starts the turn (`pi.sendMessage(...,
+                        // {triggerTurn: true})`); the interleaved content is
+                        // persisted as-is.
+                        PromptRun::PhoneCustom(message) => {
+                            session
+                                .run_custom_turn_admitted(message, events, admission)
+                                .await
+                        }
+                    }
+                };
+                if degraded.load(Ordering::SeqCst) {
+                    eprintln!("pir rpc: prompt event stream ended: output writer closed");
+                    // Best-effort terminal error line for the interrupted run.
+                    let _ = task_out
+                        .response(
+                            task_id.as_deref(),
+                            "prompt",
+                            Err("rpc output writer closed mid-run; the event stream ended"
+                                .to_owned()),
+                        )
+                        .await;
+                }
+                if let Err(error) = result {
+                    eprintln!("pir rpc: prompt failed: {error}");
+                    // The claim was taken but the run never started (an
+                    // external stream raced in): report the failure as a
+                    // response frame instead of swallowing it.
+                    let _ = task_out
+                        .response(task_id.as_deref(), "prompt", Err(error.to_string()))
+                        .await;
+                }
+            },
+            move || {
+                // The acceptance frame is on the wire, so the client is
+                // waiting for this prompt's terminal event. Answer it with an
+                // error frame instead of leaving the request open. This runs
+                // either inside the serving runtime (thread-spawn failure) or
+                // on the new thread (runtime-build failure), so it uses the
+                // non-blocking write: `blocking_send` would panic in the
+                // first case and there is nothing to wait for at teardown.
+                let _ = failure_out.try_response(
+                    failure_id.as_deref(),
+                    "prompt",
+                    Err("the rpc agent task could not start".to_owned()),
+                );
+            },
+        );
         Ok(())
     }
 

@@ -903,7 +903,7 @@ pub async fn resolve_printable_credential_in(
         }
         None => {
             // models.json `apiKey` providers are the same credentials the
-            // request path uses (docs/models.md); upstream's auth check
+            // request path uses (docs/providers.md); upstream's auth check
             // resolves through the model runtime, so a custom provider with a
             // literal key is ready (PIR-BIN-033). The layer is the SAME agent
             // dir this call was scoped to.

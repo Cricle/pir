@@ -12,7 +12,7 @@ use std::pin::Pin;
 use serde_json::Value;
 
 use super::super::device_code::{poll_device_code_flow, DevicePoll};
-use super::super::http::post_form;
+use super::super::http::{post_form, redact_oauth_body_text};
 use super::super::interaction::{AuthEvent, AuthInteraction};
 use super::{now_ms, LoginOptions, OAuthCredential, OAuthFlow};
 use pir_ai_types::error::{AiError, AiResult};
@@ -101,7 +101,7 @@ async fn start_device_authorization() -> AiResult<DeviceAuthorization> {
         }),
         _ => Err(AiError::Authentication(format!(
             "Invalid Meta device authorization response: {}",
-            serde_json::to_string(&json).unwrap_or_default()
+            redact_oauth_body_text(&serde_json::to_string(&json).unwrap_or_default())
         ))),
     }
 }

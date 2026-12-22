@@ -89,7 +89,7 @@ pub struct McpServerConfigBase {
 
 /// OAuth client settings for servers without dynamic client registration
 /// (upstream `McpOAuthConfig`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct McpOAuthConfig {
     #[serde(rename = "clientId", skip_serializing_if = "Option::is_none")]
@@ -112,6 +112,25 @@ pub struct McpOAuthConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub auth_server_metadata_url: Option<String>,
+}
+
+/// Redacting `Debug`: `client_secret` may hold a template or a resolved secret.
+impl std::fmt::Debug for McpOAuthConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("callback_port", &self.callback_port)
+            .field("callback_url", &self.callback_url)
+            .field("scope", &self.scope)
+            .field("client_name", &self.client_name)
+            .field("client_registration", &self.client_registration)
+            .finish()
+    }
 }
 
 /// Client registration strategy (upstream `clientRegistration`).

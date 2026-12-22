@@ -329,7 +329,14 @@ impl MemoryStorage {
         }
         let mut current = conversation_id;
         let mut upper = max;
+        // Parent links are not validated for acyclicity on write, so a
+        // self-referential or two-node cycle would spin forever here; the
+        // shared guard stops at the first repeat.
+        let mut ancestry = super::Ancestry::new();
         'segments: loop {
+            if ancestry.first_repeat(current) {
+                break;
+            }
             let ids = state
                 .entry_ids
                 .get(&current)
@@ -388,7 +395,12 @@ impl MemoryStorage {
         }
         let mut current = conversation_id;
         let mut upper = max;
+        // Same shared cycle guard as the descending walk.
+        let mut ancestry = super::Ancestry::new();
         loop {
+            if ancestry.first_repeat(current) {
+                break;
+            }
             segments.push((current, upper));
             let Some(parent) = state
                 .conversations
@@ -1181,7 +1193,14 @@ impl Storage for MemoryStorage {
             require_conversation(state, conversation_id)?;
             let mut current = conversation_id;
             let mut upper = at_or_before_entry_id.map_or(i64::MAX, |id| id.as_i64());
+            // An acyclic parent chain is not enforced on write; a cycle would
+            // spin forever while holding the state mutex and wedge every later
+            // storage call. Report "no head marker" at the first repeat.
+            let mut ancestry = super::Ancestry::new();
             loop {
+                if ancestry.first_repeat(current) {
+                    return Ok(None);
+                }
                 let ids = state
                     .head_entry_ids
                     .get(&current)

@@ -87,8 +87,7 @@ rate, screens, and the harness that reproduces them.
 | [`../RESULTS.md`](../RESULTS.md) | Current status, gates, performance, residuals (Chinese) |
 | [`../MAPPING.md`](../MAPPING.md) | Per-module TS → Rust port map |
 | [`../UPDATING.md`](../UPDATING.md) | Procedure for absorbing a new upstream release |
-| [archive/README.md](archive/README.md) | Historical plans, audits, and superseded specs |
-| [archive/upstream-drift-status-v1.8.md](archive/upstream-drift-status-v1.8.md) | Per-commit audit of `v1.5.2..v1.8.0` (historical) |
+| [`../CHANGELOG.md`](../CHANGELOG.md) | Release notes and the per-version audit trail |
 
 English is canonical. A Chinese page that does not exist yet falls back to
 English on the site; [`hooks.md`](hooks.md) is deliberately English-only.
@@ -99,7 +98,7 @@ Run `python -I scripts/check_docs.py` from the repository root. It verifies
 relative links and anchors, that every `settings.json` key and `PI_*`/`PIR_*`
 variable is documented, the protocol version, the catalog counts, CLI subcommand
 coverage, and that the Chinese tree has the same pages, nav rows and sections as
-the English one. The archive is historical and is not checked for accuracy.
+the English one.
 
 Adding a page: create `docs/<name>.md` **and** `docs/zh/<name>.md` with the same
 `##` headings, add one row to the table under the layer it belongs to in *both*

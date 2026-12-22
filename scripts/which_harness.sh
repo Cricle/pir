@@ -5,7 +5,7 @@
 # The harnesses are the generated tests/zz_merged_1..8.rs and
 # tests/zz_merged_dhat.rs files plus the standalone [[test]] targets declared
 # at the end of Cargo.toml. See
-# docs/test-harness-map.md for the full table.
+# scripts/gen_merged_tests.ps1 (the generator is the source of truth).
 #
 # Usage:
 #   scripts/which_harness.sh <module|suite-name|tests/path.rs>

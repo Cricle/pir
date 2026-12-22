@@ -262,6 +262,11 @@ pub struct AgentSessionRuntime {
     session_dir: Option<PathBuf>,
 }
 
+/// How long [`AgentSessionRuntime::dispose`] waits for an aborted run to
+/// settle before tearing down anyway and reporting the timeout. Matches
+/// [`crate::sdk::Agent::shutdown`]'s budget.
+const DISPOSE_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The outcome of [`AgentSessionRuntime::reload`].
 #[derive(Debug, Default)]
 pub struct AgentSessionReloadOutcome {
@@ -379,6 +384,11 @@ impl AgentSessionRuntime {
     /// Fails with [`SdkError::Session`] when the input file is missing, the
     /// runtime has no session storage, or the imported session's cwd does not
     /// exist.
+    ///
+    /// The copy and the destination open are blocking file operations run on
+    /// the caller's task; a host importing a multi-hundred-MB transcript on a
+    /// latency-sensitive async worker should drive this from a blocking
+    /// context.
     pub async fn import_from_jsonl(
         &self,
         input_path: &Path,
@@ -467,14 +477,30 @@ impl AgentSessionRuntime {
     /// and final assistant message are persisted before extensions shut down
     /// (upstream #9124: disposing during tool execution used to leave a stored
     /// tool call without its result).
+    ///
+    /// The settle wait is BOUNDED (the same 2 s budget
+    /// [`crate::sdk::Agent::shutdown`] uses): a tool that ignores the abort
+    /// signal must not hang teardown forever. A timed-out settle still tears
+    /// the extension runtime down, then reports the timeout.
     pub async fn dispose(&self) -> Result<(), SdkError> {
         self.session.abort();
-        self.session.wait_until_idle().await;
+        // One deadline for both states, woken by the session's idle `Notify`
+        // instead of a 10 ms poll loop.
+        let settled = self
+            .session
+            .wait_until_idle_timeout(DISPOSE_SETTLE_TIMEOUT)
+            .await;
         if let Some(handle) = self.session.extensions_handle() {
             handle
                 .shutdown()
                 .await
                 .map_err(|error| SdkError::Extension(error.to_string()))?;
+        }
+        if !settled {
+            return Err(SdkError::Other(format!(
+                "dispose timed out after {}s: the in-flight run or compaction did not settle",
+                DISPOSE_SETTLE_TIMEOUT.as_secs()
+            )));
         }
         Ok(())
     }

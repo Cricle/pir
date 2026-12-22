@@ -20,14 +20,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pir::extensions::RendererOutcome;
 use pir::plugins::plugin::services::{
     FactoryRenderContext, RendererKind as ServiceRendererKind, RendererService,
 };
 use pir::tui::renderers::{
     collect_factory_widget_render_keys, install_factory_widget_lines, mark_factory_widget_dirty,
-    parse_factory_render_request, serve_render_jobs, FactoryRenderOutcome, FactorySlotKey,
-    FactoryWidget, OwnedFactoryRendererInvoker, RenderInputs, RenderScheduler, RendererKind,
-    ScheduledRender,
+    parse_factory_render_request, serve_render_jobs, CustomRenderOutcome, FactoryRenderOutcome,
+    FactorySlotKey, FactoryWidget, OwnedCustomRenderExecutor, OwnedFactoryRendererInvoker,
+    RenderInputs, RenderScheduler, RendererKind, ScheduledRender,
 };
 
 fn widget(key: &str) -> FactoryWidget {
@@ -439,4 +440,96 @@ fn steady_frame_makes_zero_factory_requests() {
     calls = 0;
     collect_factory_widget_render_keys(&registry, 60, 6, |_key| calls += 1);
     assert_eq!(calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// 7. A panicking native custom renderer fails its job, not the worker
+// ---------------------------------------------------------------------------
+
+/// A third-party message renderer bug: panicking under the render worker
+/// used to kill the thread, leaving the scheduler slot busy forever (the loop
+/// then re-issued the same job every coalescing window). The executor contains
+/// it into the ordinary `Failed` outcome, which `accept`s and clears the slot.
+struct PanickingMessageRenderer;
+
+impl RendererService for PanickingMessageRenderer {
+    fn has(&self, kind: ServiceRendererKind, key: &str) -> bool {
+        kind == ServiceRendererKind::Message && key == "boom"
+    }
+
+    fn render_message(
+        &self,
+        _custom_type: &str,
+        _message: &serde_json::Value,
+        _width: usize,
+    ) -> RendererOutcome {
+        panic!("native message renderer panicked");
+    }
+}
+
+#[test]
+fn a_panicking_custom_renderer_fails_the_job_instead_of_killing_the_worker() {
+    let service: Arc<dyn RendererService> = Arc::new(PanickingMessageRenderer);
+    let executor = OwnedCustomRenderExecutor::new(Arc::new(Mutex::new(Some(service))), None, None);
+    let job = ScheduledRender {
+        key: 7,
+        kind: RendererKind::Message,
+        token: 1,
+        inputs: RenderInputs::factory(80, 0),
+        data: Some(Arc::new(serde_json::json!({
+            "customType": "boom",
+            "message": {"role": "assistant", "content": []},
+        }))),
+    };
+    let outcome = executor.render(&job);
+    assert!(
+        matches!(outcome, CustomRenderOutcome::Failed(_)),
+        "a renderer panic must become a failed job (slot accepted), not a dead worker"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. A removal retires the scheduler slot (no per-removal growth)
+// ---------------------------------------------------------------------------
+
+/// A registration/removal loop must not leave one dead `slots` entry per
+/// generation in the long-lived scheduler. `forget` drops the slot AND any
+/// queued request; `clear` covers a whole-transcript reset (the custom-entry
+/// keys are payload pointers, so a session reset retires all of them at once).
+#[test]
+fn a_removed_slot_is_retired_instead_of_leaking_in_the_scheduler() {
+    let scheduler = RenderScheduler::<FactorySlotKey>::new(Duration::from_millis(10));
+    let inputs = RenderInputs::factory(80, 3);
+    for round in 0..5u64 {
+        let key = FactorySlotKey::Widget(format!("w{round}"));
+        scheduler.note_dirty(&key);
+        assert!(scheduler.request(
+            key.clone(),
+            RendererKind::Widget,
+            inputs,
+            scheduler.signal(&key),
+            None,
+        ));
+        scheduler.forget(&key);
+        assert_eq!(scheduler.slot_len(), 0, "a removed slot must not linger");
+        assert_eq!(scheduler.queued_len(), 0, "its queued request goes too");
+        assert!(
+            !scheduler.accept(&key, scheduler.signal(&key) + 1, inputs),
+            "a late result for a forgotten slot can never install"
+        );
+    }
+
+    // A re-registration under the same key starts clean (fresh token, no
+    // stale in-flight state carried over).
+    let key = FactorySlotKey::Footer;
+    scheduler.note_dirty(&key);
+    assert!(scheduler.request(key.clone(), RendererKind::Footer, inputs, 1, None));
+    scheduler.forget(&key);
+    scheduler.note_dirty(&key);
+    assert!(scheduler.request(key.clone(), RendererKind::Footer, inputs, 2, None));
+    assert_eq!(scheduler.slot_len(), 1);
+
+    scheduler.clear();
+    assert_eq!(scheduler.slot_len(), 0);
+    assert_eq!(scheduler.queued_len(), 0);
 }

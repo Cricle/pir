@@ -59,6 +59,21 @@ enum Session {
     Brotli(BrotliSession),
 }
 
+/// One registered stream session: the decoder state plus the generation of the
+/// runtime that opened it.
+///
+/// The generation is what makes `/reload` reclaim sessions. The JS shim only
+/// closes a session from `destroy()`/`close()`/`reset()`, and QuickJS has no
+/// finalizer hook, so a script that writes to a stream and simply DROPS the
+/// handle (`const s = zlib.createInflate(); s.write(chunk);`) leaves its decoder
+/// and up to `COMPACT_INPUT_BYTES` of buffered input here forever.
+struct SessionEntry {
+    session: Session,
+    /// Generation of the runtime that opened the session (see
+    /// [`crate::pir_node::NodeRuntime`]'s `context.generation()`).
+    generation: u64,
+}
+
 struct InflateSession {
     decoder: flate2::Decompress,
     dictionary: Option<Vec<u8>>,
@@ -431,15 +446,45 @@ impl BrotliSession {
     }
 }
 
-static SESSIONS: OnceLock<Mutex<std::collections::HashMap<u64, Session>>> = OnceLock::new();
+/// Hard cap on simultaneously open streaming decompression sessions.
+///
+/// The JS side can create streams in a loop and never close them; without a cap
+/// the process-global table grows without bound (each entry holds a decoder plus
+/// buffered input). 256 matches the fs/sqlite handle caps, which are shared by
+/// every extension of one runtime.
+const MAX_ZLIB_SESSIONS: usize = 256;
+
+static SESSIONS: OnceLock<Mutex<std::collections::HashMap<u64, SessionEntry>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn sessions() -> &'static Mutex<std::collections::HashMap<u64, Session>> {
+fn sessions() -> &'static Mutex<std::collections::HashMap<u64, SessionEntry>> {
     SESSIONS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn lock_sessions() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, Session>> {
+fn lock_sessions() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, SessionEntry>> {
     sessions().lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Release every session opened by a torn-down runtime generation.
+pub fn release_generation(generation: u64) {
+    if let Ok(mut table) = sessions().lock() {
+        table.retain(|_, entry| entry.generation != generation);
+    }
+}
+
+/// Number of live sessions (test seam for the cap and the generation release).
+#[allow(dead_code)]
+pub fn session_count_for_tests() -> usize {
+    lock_sessions().len()
+}
+
+/// Live sessions belonging to one generation (test seam).
+#[allow(dead_code)]
+pub fn session_count_for_generation(generation: u64) -> usize {
+    lock_sessions()
+        .values()
+        .filter(|entry| entry.generation == generation)
+        .count()
 }
 
 fn payload_id(payload: &JsonValue) -> NodeResult<u64> {
@@ -479,7 +524,7 @@ fn reply(result: PushResult) -> JsonValue {
     )
 }
 
-pub(super) fn open(payload: &JsonValue) -> NodeResult<JsonValue> {
+pub(super) fn open(generation: u64, payload: &JsonValue) -> NodeResult<JsonValue> {
     let op = payload_str(payload, "op")?;
     let session = match op {
         "inflate" => Session::Inflate(InflateSession::new(payload, true)?),
@@ -493,7 +538,27 @@ pub(super) fn open(payload: &JsonValue) -> NodeResult<JsonValue> {
         }
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    lock_sessions().insert(id, session);
+    {
+        let mut table = lock_sessions();
+        // Bound the table: a script can open streams in a loop and never close
+        // them (QuickJS has no finalizer for the host handle), so an unbounded
+        // map is a leak with a decoder and buffered input behind every entry.
+        if table.len() >= MAX_ZLIB_SESSIONS {
+            return Err(NodeError::new(
+                "EMFILE",
+                format!(
+                    "zlib stream session limit reached ({MAX_ZLIB_SESSIONS}); close unused streams"
+                ),
+            ));
+        }
+        table.insert(
+            id,
+            SessionEntry {
+                session,
+                generation,
+            },
+        );
+    }
     Ok(JsonValue::String(json!({ "id": id }).to_string()))
 }
 
@@ -502,10 +567,10 @@ pub(super) fn push(payload: &JsonValue) -> NodeResult<JsonValue> {
     let data = payload_data(payload)?;
     let max_out = payload_max_out(payload);
     let mut sessions = lock_sessions();
-    let session = sessions
+    let entry = sessions
         .get_mut(&id)
         .ok_or_else(|| NodeError::new("EINVAL", "zlib stream session is closed"))?;
-    let result = match session {
+    let result = match &mut entry.session {
         Session::Inflate(session) => session.push(&data, max_out)?,
         Session::Brotli(session) => session.push(&data, max_out)?,
     };
@@ -525,10 +590,10 @@ pub(super) fn finish(payload: &JsonValue) -> NodeResult<JsonValue> {
     let id = payload_id(payload)?;
     let max_out = payload_max_out(payload);
     let mut sessions = lock_sessions();
-    let session = sessions
+    let entry = sessions
         .get_mut(&id)
         .ok_or_else(|| NodeError::new("EINVAL", "zlib stream session is closed"))?;
-    let result = match session {
+    let result = match &mut entry.session {
         Session::Inflate(session) => session.finish(max_out)?,
         Session::Brotli(session) => session.finish(max_out)?,
     };

@@ -202,6 +202,37 @@ pub struct FileAuthStorage {
     auth_path: PathBuf,
 }
 
+/// What one [`FileAuthStorage::try_lock_step`] decided.
+///
+/// The waiting itself cannot live in the shared step: a sync caller must not
+/// `await`, and an async caller must not block its worker thread. So the step
+/// returns the decision and each entry point supplies its own sleep.
+enum LockStep {
+    /// The lock is ours.
+    Acquired(LockGuard),
+    /// A stale lock was just reclaimed: retry immediately, without waiting.
+    Retry,
+    /// Someone else holds a live lock: wait, then retry.
+    Wait,
+    /// Give up.
+    Fatal(AiError),
+}
+
+/// Per-acquisition state the shared step updates.
+struct LockAttemptState {
+    deadline: std::time::Instant,
+    transient_retries: u32,
+}
+
+impl LockAttemptState {
+    fn new() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + LOCK_ACQUIRE_TIMEOUT,
+            transient_retries: 0,
+        }
+    }
+}
+
 impl FileAuthStorage {
     /// Open storage at `auth_path` (creating an empty `{}` on first write).
     pub fn new(auth_path: PathBuf) -> Self {
@@ -241,33 +272,13 @@ impl FileAuthStorage {
         // resolve it (#11787).
         self.ensure_file()?;
         let lock_path = self.lock_path();
-        let deadline = std::time::Instant::now() + LOCK_ACQUIRE_TIMEOUT;
-        let mut transient_retries = 0u32;
+        let mut state = LockAttemptState::new();
         loop {
-            match try_create_lock(&lock_path) {
-                Ok(Some(guard)) => return Ok(guard),
-                Ok(None) => {
-                    if stale_lock(&lock_path) {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(AiError::Authentication(format!(
-                            "Failed to acquire auth storage lock after {}s: {}",
-                            LOCK_ACQUIRE_TIMEOUT.as_secs(),
-                            lock_path.display()
-                        )));
-                    }
-                    std::thread::sleep(LOCK_RETRY_DELAY);
-                }
-                Err(error)
-                    if is_transient_lock_error(&error)
-                        && transient_retries < MAX_TRANSIENT_LOCK_RETRIES =>
-                {
-                    transient_retries += 1;
-                    std::thread::sleep(LOCK_RETRY_DELAY);
-                }
-                Err(error) => return Err(error.into()),
+            match self.try_lock_step(&lock_path, &mut state) {
+                LockStep::Acquired(guard) => return Ok(guard),
+                LockStep::Retry => continue,
+                LockStep::Wait => std::thread::sleep(LOCK_RETRY_DELAY),
+                LockStep::Fatal(error) => return Err(error),
             }
         }
     }
@@ -277,34 +288,51 @@ impl FileAuthStorage {
     async fn acquire_file_lock_async(&self) -> AiResult<LockGuard> {
         self.ensure_file()?;
         let lock_path = self.lock_path();
-        let deadline = std::time::Instant::now() + LOCK_ACQUIRE_TIMEOUT;
-        let mut transient_retries = 0u32;
+        let mut state = LockAttemptState::new();
         loop {
-            match try_create_lock(&lock_path) {
-                Ok(Some(guard)) => return Ok(guard),
-                Ok(None) => {
-                    if stale_lock(&lock_path) {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(AiError::Authentication(format!(
-                            "Failed to acquire auth storage lock after {}s: {}",
-                            LOCK_ACQUIRE_TIMEOUT.as_secs(),
-                            lock_path.display()
-                        )));
-                    }
-                    tokio::time::sleep(LOCK_RETRY_DELAY).await;
-                }
-                Err(error)
-                    if is_transient_lock_error(&error)
-                        && transient_retries < MAX_TRANSIENT_LOCK_RETRIES =>
-                {
-                    transient_retries += 1;
-                    tokio::time::sleep(LOCK_RETRY_DELAY).await;
-                }
-                Err(error) => return Err(error.into()),
+            match self.try_lock_step(&lock_path, &mut state) {
+                LockStep::Acquired(guard) => return Ok(guard),
+                LockStep::Retry => continue,
+                LockStep::Wait => tokio::time::sleep(LOCK_RETRY_DELAY).await,
+                LockStep::Fatal(error) => return Err(error),
             }
+        }
+    }
+
+    /// One attempt at the lock, deciding only what the caller should do next.
+    ///
+    /// The waiting is the caller's job: a sync caller must not `await` and an
+    /// async caller must not block the worker thread, so the two loops above
+    /// differ in exactly one line each while everything else — the atomic stale
+    /// takeover, the timeout wording, the transient-retry cap — is decided here
+    /// once.
+    fn try_lock_step(&self, lock_path: &Path, state: &mut LockAttemptState) -> LockStep {
+        match try_create_lock(lock_path) {
+            Ok(Some(guard)) => LockStep::Acquired(guard),
+            Ok(None) => {
+                // One atomic step: decide AND unlink, re-reading the body first
+                // so a lock a peer reclaimed and re-published in that window is
+                // never deleted. See `lock_liveness`.
+                if stale_lock(lock_path) {
+                    return LockStep::Retry;
+                }
+                if std::time::Instant::now() >= state.deadline {
+                    return LockStep::Fatal(AiError::Authentication(format!(
+                        "Failed to acquire auth storage lock after {}s: {}",
+                        LOCK_ACQUIRE_TIMEOUT.as_secs(),
+                        lock_path.display()
+                    )));
+                }
+                LockStep::Wait
+            }
+            Err(error)
+                if is_transient_lock_error(&error)
+                    && state.transient_retries < MAX_TRANSIENT_LOCK_RETRIES =>
+            {
+                state.transient_retries += 1;
+                LockStep::Wait
+            }
+            Err(error) => LockStep::Fatal(error.into()),
         }
     }
 
@@ -506,14 +534,19 @@ fn is_transient_lock_error(error: &std::io::Error) -> bool {
     cfg!(windows) && error.kind() == ErrorKind::PermissionDenied
 }
 
-/// Whether an existing lock file is older than the stale window (its owner
-/// process died).
+/// Take an existing lock file over when its owner is provably gone.
+///
+/// The lock body is `"{pid}-{nanos}"`, and a takeover needs BOTH the age window
+/// and a provably gone owner: a process that holds the lock while doing
+/// something slow used to lose it after [`LOCK_STALE_AFTER`] and two writers
+/// then interleaved. A body without a readable pid (an older build's format)
+/// keeps the age-only behaviour.
+///
+/// `true` means the stale lock was removed, so the caller should retry. The
+/// unlink is guarded by a re-read (`reclaim_if_owner_is_gone`), which is what
+/// makes it safe to act on the answer without a separate `remove_file`.
 fn stale_lock(lock_path: &Path) -> bool {
-    std::fs::metadata(lock_path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .map(|modified| modified.elapsed().unwrap_or(Duration::ZERO) > LOCK_STALE_AFTER)
-        .unwrap_or(false)
+    crate::config::settings::reclaim_if_owner_is_gone(lock_path, LOCK_STALE_AFTER)
 }
 
 /// Resolve the `$ENV` / `${ENV}` templates of a stored api key at READ time

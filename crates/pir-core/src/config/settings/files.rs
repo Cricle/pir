@@ -156,14 +156,11 @@ pub(super) fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = fs::metadata(&lock_path)
-                    .and_then(|metadata| metadata.modified())
-                    .map(|modified| {
-                        modified.elapsed().unwrap_or_default() > SETTINGS_LOCK_STALE_AFTER
-                    })
-                    .unwrap_or(false);
-                if stale {
-                    let _ = fs::remove_file(&lock_path);
+                // Age alone used to decide this, so a live writer that was
+                // merely slow lost its lock. `lock_is_reclaimable` additionally
+                // requires the recorded owner pid to be gone (see the module
+                // docs); an unparseable legacy body keeps the age-only answer.
+                if super::reclaim_if_owner_is_gone(&lock_path, SETTINGS_LOCK_STALE_AFTER) {
                     continue;
                 }
                 if attempt + 1 < SETTINGS_LOCK_ATTEMPTS {

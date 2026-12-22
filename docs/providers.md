@@ -3,7 +3,7 @@
 pir ships a frozen provider catalog and resolves every request through the same
 four layers: CLI flags, settings, `models.json`, and the built-in catalog. This
 page covers model resolution, custom gateways, credentials, and the Claude Code
-environment. The 43-provider / 1,775-entry catalog is pinned by
+environment. The 43-provider / 1,780-entry catalog is pinned by
 `tests/suites/ai_catalog_full_w10.rs`.
 
 ## Resolution order
@@ -197,15 +197,24 @@ For known provider ids and hosts, pir derives the OpenAI-compatible wire shapes
 from the id and base URL (`detect_compat` in
 `crates/pir-core/src/ai/api/openai/compat_detect.rs`): token-cap field name,
 legacy tool-call shape, reasoning payload, cache-control/session-affinity
-headers, and `stream_options.include_usage`. An explicit `compat` block wins per
-field. For an unrecognised endpoint, state only what differs:
+headers, and `stream_options.include_usage`. Detection matches ids such as
+`deepseek`, `moonshotai`, `zai`, `together`, `cerebras`, `nvidia`, `openrouter`,
+`ant-ling` and the Cloudflare hosts, plus their base URLs. An explicit `compat`
+block wins per field over anything detected. For an unrecognised endpoint,
+state only what differs:
 
 ```json
 "compat": { "supportsReasoningEffort": true, "supportsStrictMode": false }
 ```
 
 Defaults are conservative: `supportsStrictMode` is off unless you say so,
-because OpenAI compatibility does not imply JSON-schema strictness.
+because OpenAI compatibility does not imply JSON-schema strictness. The knobs
+that decide whether a request is even accepted are `supportsReasoningEffort`,
+`supportsStrictMode`, `samplingParamsByThinkingLevel`, and — on the Anthropic
+adapters that share the struct — `supportsStrictTools`, `forceAdaptiveThinking`,
+`supportsTemperature`, `supportsEagerToolInputStreaming`,
+`supportsCacheControlOnTools`, `supportsMidConvoSystemMessages` and
+`allowEmptySignature`.
 
 `settings.httpProxy` (or `PI_HTTP_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY`) applies
 to every request, including custom providers.
@@ -227,16 +236,24 @@ export default function (pi) {
 ```
 
 An optional `route(request)` callback can pick the physical model per request,
-overriding `physical`. It returns
-`{ model: { provider, id }, thinkingLevel?, state? }`; a callback without a
-non-empty `model.provider` and `model.id` is rejected and the request falls back
-to the static `physical` model. `state` is sticky per registration and fed back
-as `request.state` on later routes.
+overriding `physical`. The request carries the virtual `model`, the requested
+`thinkingLevel`, the `messages` for this call, and any `state` returned on the
+previous route. It returns `{ model: { provider, id }, thinkingLevel?, state? }`;
+a callback without a non-empty `model.provider` and `model.id` is rejected and
+the request falls back to the static `physical` model. `state` is sticky per
+registration and fed back as `request.state` on later routes. A decision's
+`thinkingLevel` is advisory: the request keeps the level it was made with.
+
+Registrations may also carry `reasoning` (defaults to the physical model's flag),
+`systemPrompt` (prepended for routed requests), and `modelOverride.contextWindow`
+/ `modelOverride.maxTokens` (limits shown before the first response; compaction
+thresholds read them).
 
 The virtual model joins the session's model registry, so `/model` cycling and
 the TUI model list see it. Usage and cost flow through the routed provider's
 accounting. Registrations are persisted as `pi.virtual-model-state` entries and
-re-synced on every prompt, so removing an extension removes its virtual models.
+re-synced on every prompt, so removing an extension removes its virtual models;
+a registration's `source` is `session`, `plugin:<path>` or `host`.
 
 ## Claude Code environment
 
@@ -330,6 +347,9 @@ runtime rather than needing a separate `api` variant:
 3. Poll `GET {baseUrl}/images/generations/{task_id}` until the task reaches
    `completed` / `succeeded` (or fails), bounded by
    `ImagesRequestOptions::timeout_ms` (default 180 s) at a 3 s interval.
+   `timeout_ms` must not exceed `MAX_IMAGE_TIMEOUT_MS` (one day); a larger
+   value is rejected as a validation error before any request is sent, so an
+   absurd timeout cannot become an unbounded poll.
 
 Any other error is surfaced verbatim — the original body is passed through so
 an unrecognized wording is diagnosable rather than silently rewritten.

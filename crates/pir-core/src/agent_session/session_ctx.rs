@@ -3057,11 +3057,15 @@ fn credential_environment_fingerprint(
     cwd: &Path,
     project_trusted: bool,
 ) -> CredentialEnvironmentFingerprint {
-    // Every env var `has_configured_auth` consults ...
-    let mut env_names: BTreeSet<String> = crate::ai::auth::env_api_keys::all()
-        .into_iter()
-        .flat_map(|(_, names)| names.iter().map(|name| (*name).to_owned()))
-        .collect();
+    // Every env var `has_configured_auth` consults ... (computed once: the
+    // table is static, and this ran on every prompt and post-run push).
+    static BASE_ENV_NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        crate::ai::auth::env_api_keys::all()
+            .into_iter()
+            .flat_map(|(_, names)| names.iter().map(|name| (*name).to_owned()))
+            .collect()
+    });
+    let mut env_names: BTreeSet<String> = BASE_ENV_NAMES.iter().cloned().collect();
     let files: Vec<CredentialFileStamp> = [
         agent_dir.join("settings.json"),
         agent_dir.join("models.json"),
@@ -3103,6 +3107,13 @@ fn credential_environment_fingerprint(
 /// lands inside the filesystem timestamp granularity (P3-新-2). The returned
 /// strings are the `$ENV` / `${ENV}` names referenced by the file, for the
 /// environment half of the fingerprint.
+///
+/// The content hash is recomputed on EVERY push on purpose: a `(mtime, size)`
+/// fast path was tried and reverted, because a same-length rewrite that
+/// restores the previous timestamp is invisible to that pair, and P3-新-2
+/// exists precisely to keep credential rewrites detectable. The file set is
+/// four small JSON documents, so the read is cheap next to the prompt it
+/// precedes.
 fn credential_file_stamp(path: PathBuf, scan_env: bool) -> (CredentialFileStamp, Vec<String>) {
     match std::fs::metadata(&path) {
         Ok(metadata) => {

@@ -1,4 +1,4 @@
-//! W14-E regression tests for the two env-audit defects (`docs/archive/env-audit-w14.md`).
+//! W14-E regression tests for the two env-audit defects (W14 env audit).
 //!
 //! D3: the phone builtin's Codex-quota route must resolve `<agent-dir>/auth.json`
 //! through the ONE canonical agent-dir resolver. Its old private resolver read

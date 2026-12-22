@@ -307,7 +307,9 @@ impl Registry {
                         "event": "device-offline",
                         "data": { "deviceId": device_id, "name": device.name },
                     }));
-                    broadcast_to(&mut session.subscribers, &line);
+                    let (_, evicted) = broadcast_to(&mut session.subscribers, &line);
+                    self.subscriber_count_total =
+                        self.subscriber_count_total.saturating_sub(evicted);
                 }
             }
             self.total_cache_bytes = self.total_cache_bytes.saturating_sub(cache_bytes);
@@ -478,8 +480,12 @@ impl Registry {
                 "event": "session-gone",
                 "data": { "sessionId": catalog_id },
             }));
+            // The session (and ALL of its subscribers) is being dropped: the
+            // counter was already reduced by `session.subscribers.len()` above,
+            // so the eviction count from this last broadcast must NOT be
+            // subtracted again.
             let mut subscribers = session.subscribers;
-            broadcast_to(&mut subscribers, &line);
+            let _ = broadcast_to(&mut subscribers, &line);
         }
     }
 
@@ -571,11 +577,13 @@ impl Registry {
     /// Broadcast one pre-serialized line. Returns the number of subscribers
     /// that accepted the frame.
     pub fn broadcast(&mut self, session_id: &str, line: &Arc<str>) -> usize {
-        if let Some(session) = self.sessions.get_mut(session_id) {
+        let (delivered, evicted) = if let Some(session) = self.sessions.get_mut(session_id) {
             broadcast_to(&mut session.subscribers, line)
         } else {
-            0
-        }
+            return 0;
+        };
+        self.subscriber_count_total = self.subscriber_count_total.saturating_sub(evicted);
+        delivered
     }
 
     pub fn next_forward_id(&mut self) -> String {
@@ -739,7 +747,17 @@ fn merge_descriptor(dst: &mut SessionDescriptor, src: &SessionDescriptor) -> boo
     changed
 }
 
-fn broadcast_to(subscribers: &mut HashMap<ClientId, OutboundSender>, line: &Arc<str>) -> usize {
+/// Broadcast one frame to a session's subscribers.
+///
+/// Returns `(delivered, evicted)`. `evicted` matters to the caller: a
+/// subscriber whose queue rejects the frame is REMOVED here, and
+/// `subscriber_count_total` is only decremented by `unsubscribe` — so a caller
+/// that ignores the eviction count leaks a permanent +1 in `/api/metrics` for
+/// every slow client.
+fn broadcast_to(
+    subscribers: &mut HashMap<ClientId, OutboundSender>,
+    line: &Arc<str>,
+) -> (usize, usize) {
     let mut slow = Vec::new();
     let mut delivered = 0;
     for (id, tx) in subscribers.iter() {
@@ -749,8 +767,9 @@ fn broadcast_to(subscribers: &mut HashMap<ClientId, OutboundSender>, line: &Arc<
             delivered += 1;
         }
     }
+    let evicted = slow.len();
     for id in slow {
         subscribers.remove(&id);
     }
-    delivered
+    (delivered, evicted)
 }

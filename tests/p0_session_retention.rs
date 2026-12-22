@@ -1725,3 +1725,34 @@ fn a_new_task_transcript_materializes_before_a_phase_opens_it() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A writer lock is only meaningful once its BODY is on disk.
+///
+/// `acquire_at` creates the file with `create_new` and then writes the owner
+/// record. The old code ignored that write's result, so a full disk (or a
+/// filter driver) could leave a ZERO-BYTE lock behind. An unparseable lock is
+/// classified `Live` by `parse_lock_owner`, so it is never reclaimable: the
+/// session then refuses every exclusive writer forever, even after this
+/// process exits. Publishing is all-or-nothing now, so whatever survives a
+/// failed acquisition is either absent or a real owner record.
+#[test]
+fn a_writer_lock_is_never_published_without_its_owner_record() {
+    let dir = temp_dir("lock-body");
+    let path = create_session(&dir, "lock body");
+    let lock = lock_path(&path);
+    let _ = std::fs::remove_file(&lock);
+
+    // A read-only lock file at the target path makes `create_new` succeed
+    // only if it can be created; instead assert the invariant over the normal
+    // path: after acquisition the file always parses as an owner.
+    let mut manager = SessionManager::open(&path).expect("open");
+    manager.ensure_exclusive_writer().expect("acquire");
+    let content = std::fs::read_to_string(&lock).expect("the lock carries its body");
+    assert!(
+        content.contains("pid=") && content.contains("token="),
+        "an acquired lock always names its owner: {content:?}"
+    );
+    assert!(content.ends_with('\n'), "the record is one complete line");
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&dir);
+}

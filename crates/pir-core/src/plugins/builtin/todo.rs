@@ -9,7 +9,7 @@
 //! strings), `todo.ts` (registration + `/todos`), `state/state-reducer.ts`,
 //! `state/invariants.ts`, `state/task-graph.ts`, `state/replay.ts`,
 //! `state/store.ts`, `tool/{types,response-envelope,sanitize}.ts`, and
-//! `view/format.ts`. See `docs/todo-builtin.md` for the full deviation table.
+//! `view/format.ts`. See `docs/builtins.md` for the behavior summary.
 //!
 //! ## The contract (hard)
 //!
@@ -649,38 +649,6 @@ pub fn widget_lines_for_tests(store: &Arc<TodoStore>, collapsed: bool) -> Vec<St
 // Interactive `/todos` overlay
 // ---------------------------------------------------------------------------
 
-/// Change-detection fingerprint of a session's todo state: the task list
-/// (ids, statuses, subjects, owners, metadata) plus the next id.
-///
-/// Used only to decide whether the OPEN overlay must repaint; never persisted
-/// and never compared across processes, so `DefaultHasher`'s unspecified
-/// stability is fine. Two equal states always hash equal within one process.
-fn todo_state_fingerprint(state: &TodoState) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    state.next_id.hash(&mut hasher);
-    state.tasks.len().hash(&mut hasher);
-    for task in &state.tasks {
-        task.id.hash(&mut hasher);
-        task.subject.hash(&mut hasher);
-        task.status.as_str().hash(&mut hasher);
-        task.description.hash(&mut hasher);
-        task.active_form.hash(&mut hasher);
-        task.blocked_by.hash(&mut hasher);
-        task.owner.hash(&mut hasher);
-        if let Some(metadata) = &task.metadata {
-            // A JsonMap ordering is not part of the value; hash sorted pairs.
-            let mut pairs: Vec<(&String, &serde_json::Value)> = metadata.iter().collect();
-            pairs.sort_by_key(|(key, _)| key.as_str());
-            for (key, value) in pairs {
-                key.hash(&mut hasher);
-                value.to_string().hash(&mut hasher);
-            }
-        }
-    }
-    hasher.finish()
-}
-
 /// Arrow keys move the selection; `space` advances the status machine, `d`
 /// tombstones the selected task, `enter` expands its details.
 struct TodoOverlayFactory {
@@ -695,7 +663,7 @@ impl OverlayComponentFactory for TodoOverlayFactory {
             repaint: Arc::clone(&self.repaint),
             selected: AtomicU64::new(0),
             expanded: AtomicBool::new(false),
-            last_fingerprint: std::sync::Mutex::new(None),
+            last_revision: std::sync::Mutex::new(None),
             done,
         }))
     }
@@ -707,12 +675,12 @@ struct TodoOverlay {
     /// Selected task id (`0` = first visible task).
     selected: AtomicU64,
     expanded: AtomicBool,
-    /// State fingerprint at the last frame. A background change (a tool call
-    /// or a transcript replay from the model's side) must repaint the open
+    /// Store revision at the last frame. A background change (a tool call or
+    /// a transcript replay from the model's side) must repaint the open
     /// overlay; without a `live_refresh` the TUI only redraws it on a
     /// keypress, so the list showed a stale snapshot until the user pressed a
     /// key.
-    last_fingerprint: std::sync::Mutex<Option<u64>>,
+    last_revision: std::sync::Mutex<Option<u64>>,
     done: OverlayDone,
 }
 
@@ -823,7 +791,7 @@ pub fn todo_overlay_component_for_tests(
         repaint: Arc::new(|| {}),
         selected: AtomicU64::new(0),
         expanded: AtomicBool::new(false),
-        last_fingerprint: std::sync::Mutex::new(None),
+        last_revision: std::sync::Mutex::new(None),
         done,
     })
 }
@@ -831,14 +799,18 @@ pub fn todo_overlay_component_for_tests(
 impl OverlayComponent for TodoOverlay {
     fn render(&self, context: &FactoryRenderContext<'_>) -> Vec<String> {
         let width = context.width.max(24);
-        let (_, state, _) = self.selected_state();
-        // Pin the state this frame painted: `live_refresh` compares against
+        // State and revision come from ONE store read: pinning a revision that
+        // was read after the state would let a mutation in between paint the
+        // old list under the new revision, and `live_refresh` would then never
+        // repaint for that mutation.
+        let session = self.store.active_session();
+        let (state, revision) = self.store.state_with_revision(&session);
+        // Pin the revision this frame painted: `live_refresh` compares against
         // it to decide whether a background mutation needs a redraw.
         *self
-            .last_fingerprint
+            .last_revision
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(todo_state_fingerprint(&state));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(revision.unwrap_or(0));
         let tasks: Vec<&Task> = state.visible_tasks().collect();
         let header = format_todos_command(&state)
             .and_then(|text| text.lines().next().map(str::to_owned))
@@ -940,23 +912,25 @@ impl OverlayComponent for TodoOverlay {
 
     /// A model-side or background mutation (a `todo` tool call from the
     /// running agent, a transcript replay) must repaint the open overlay: it
-    /// is a live list, not a static snapshot. Compared by state fingerprint,
-    /// so an idle tick costs one `TodoState` clone and a hash, never a
-    /// redraw.
+    /// is a live list, not a static snapshot.
+    ///
+    /// Compared by the store's monotonic revision, so an idle tick is one map
+    /// lookup — no state clone and no whole-list hash. The fingerprint used to
+    /// run here (twice per 16 ms tick while the overlay was open). Revision
+    /// `0` is the store's "no slot yet" state, which never matches a pinned
+    /// frame, so an overlay opened before the first mutation still repaints.
+    ///
+    /// Pure on purpose: only [`Self::render`] pins the revision. The host
+    /// asks this predicate more than once per tick (the live gate, then the
+    /// repaint throttle), and a predicate that cleared its own change on the
+    /// first ask would lose updates inside a throttled tick.
     fn live_refresh(&self) -> bool {
         let session = self.store.active_session();
-        let fingerprint = todo_state_fingerprint(&self.store.state(&session));
-        let mut last = self
-            .last_fingerprint
+        let revision = self.store.revision(&session).unwrap_or(0);
+        self.last_revision
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *last {
-            Some(pinned) if pinned == fingerprint => false,
-            _ => {
-                *last = Some(fingerprint);
-                true
-            }
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none_or(|pinned| pinned != revision)
     }
 }
 

@@ -4821,10 +4821,12 @@ impl AgentTool for UpdateProbeTool {
 }
 
 /// PIR-SDK-006 regression: every tool-emitted update is delivered EXACTLY
-/// once, whether it comes from a typed `update_channel`, a real foreground
-/// bash streaming snapshots, or a detached `background: true` bash. The loop
-/// projection is authoritative for updates it observes; the plugin-host
-/// bridge must only fill in updates that have no loop counterpart.
+/// once, whether it comes from a typed `update_channel` or a real foreground
+/// bash streaming snapshots. The loop projection is authoritative for updates
+/// it observes; the plugin-host bridge must only fill in updates that have no
+/// loop counterpart. A detached `background: true` call may still be running
+/// when the stream settles, and a stream never carries anything after
+/// `AgentSettled`, so its completion is asserted on the session event surface.
 #[tokio::test]
 async fn tool_updates_are_delivered_exactly_once_for_typed_foreground_and_background_tools() {
     let cwd = TempDir::new("sdk-update-dedup");
@@ -4910,11 +4912,38 @@ async fn tool_updates_are_delivered_exactly_once_for_typed_foreground_and_backgr
         bash_updates >= 1,
         "real foreground bash must stream at least its initial snapshot: {updates:?}"
     );
-    // Detached background bash also reports through the update channel.
+    // Detached background bash reports through the update channel too, but a
+    // stream's LAST event is always `AgentSettled`: once the prompt settles
+    // the run detaches its observer, so a completion that lands later cannot
+    // enter this stream. That late half is observed on the session event
+    // surface instead (the same surface the TUI drains), which is also where
+    // the real result arrives (`BackgroundToolEnd`).
     let bg_updates = updates.iter().filter(|(id, _)| id == "bg-1").count();
+    let completed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&completed);
+    agent.on_session_event(move |event| {
+        if let Some(SdkEvent::BackgroundToolEnd {
+            call_id, output, ..
+        }) = SdkEvent::from_session_event(&event)
+        {
+            captured.lock().unwrap().push(format!("{call_id}:{output}"));
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while completed.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the detached background bash never reported its completion \
+             (stream updates: {bg_updates}; all: {updates:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let completed = completed.lock().unwrap().clone();
+    assert_eq!(completed.len(), 1, "exactly one background completion");
+    assert!(completed[0].starts_with("bg-1:"), "{completed:?}");
     assert!(
-        bg_updates >= 1,
-        "detached background bash must stream at least its initial snapshot: {updates:?}"
+        completed[0].contains("bg-tick"),
+        "the real background output arrived: {completed:?}"
     );
 
     agent.shutdown().await.expect("shutdown update-probe agent");
@@ -10578,4 +10607,409 @@ async fn runtime_fork_emits_session_before_fork_then_session_start() {
         "session_before_fork must precede the new session_start: {names:?}"
     );
     session.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// SDK review round — lifecycle regressions
+// ---------------------------------------------------------------------------
+
+/// Baseline contract check: a plain streaming run must CLOSE its event
+/// channel once settled, so `StreamExt::collect()` consumers terminate.
+#[tokio::test]
+async fn a_settled_prompt_stream_closes_its_event_channel() {
+    let temp = TempDir::new("sdk-stream-closes");
+    let registry = registry(Arc::new(|_index, _context| {
+        assistant(vec![text_block("done")], StopReason::Stop)
+    }));
+    let agent = agent_builder(registry, temp.path())
+        .agent_dir(temp.path().join("agent"))
+        .no_session()
+        .build()
+        .await
+        .expect("build agent");
+
+    let mut stream = agent.prompt_stream("plain prompt");
+    let events: Vec<SdkEvent> = stream.by_ref().collect().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SdkEvent::AgentSettled { .. })),
+        "the stream settled"
+    );
+    assert!(
+        stream.is_closed(),
+        "collect() returned, so the channel must be closed"
+    );
+}
+
+/// A background call that outlives the prompt: it finishes only after the
+/// gate opens. Used to prove a streaming run does not cancel detached calls
+/// when its throw-away runtime is dropped at settle.
+struct LateBackgroundTool {
+    gate: tokio::sync::watch::Receiver<bool>,
+}
+
+impl AgentTool for LateBackgroundTool {
+    fn name(&self) -> &'static str {
+        "late_bg"
+    }
+
+    fn description(&self) -> &'static str {
+        "finishes only after the prompt settled"
+    }
+
+    fn parameters(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"type": "object"}))
+    }
+
+    fn run(&self, _args: &serde_json::Value, _ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
+        let mut gate = self.gate.clone();
+        Box::pin(async move {
+            // Fail if the runtime tears this task down: only the release it
+            // reports as a completion distinguishes "still running" from
+            // "cancelled with the prompt runtime".
+            while !*gate.borrow() {
+                if gate.changed().await.is_err() {
+                    break;
+                }
+            }
+            ToolResult::ok("late background finished")
+        })
+    }
+}
+
+/// A streaming run must not cancel `background: true` work when the prompt
+/// settles: the detached call runs on the SDK's long-lived runtime, so its
+/// completion event (and its persisted entry) still arrive after
+/// `AgentSettled`.
+#[tokio::test]
+async fn streaming_prompt_keeps_background_tool_alive_after_it_settles() {
+    let temp = TempDir::new("sdk-stream-background");
+    let registry = registry(Arc::new(|index, _context| {
+        if index == 0 {
+            assistant(
+                vec![tool_call_block(
+                    "bg-late",
+                    "late_bg",
+                    vec![("background", json!(true))],
+                )],
+                StopReason::ToolUse,
+            )
+        } else {
+            assistant(vec![text_block("background started")], StopReason::Stop)
+        }
+    }));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let agent = agent_builder(registry, temp.path())
+        .agent_dir(temp.path().join("agent"))
+        .session(SessionMode::Dir(temp.path().join("sessions")))
+        .with_tool(Arc::new(LateBackgroundTool { gate: gate_rx }))
+        .build()
+        .await
+        .expect("build streaming background agent");
+
+    let completed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&completed);
+    agent.on_session_event(move |event| {
+        if let Some(SdkEvent::BackgroundToolEnd {
+            call_id, output, ..
+        }) = SdkEvent::from_session_event(&event)
+        {
+            captured.lock().unwrap().push(format!("{call_id}:{output}"));
+        }
+    });
+
+    let mut stream = agent.prompt_stream_with_outcome("start the late background call");
+    let mut events: Vec<SdkEvent> = Vec::new();
+    let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(event) = stream.try_recv() {
+            let settled = matches!(event, SdkEvent::AgentSettled { .. });
+            events.push(event);
+            if settled {
+                break;
+            }
+            continue;
+        }
+        assert!(
+            std::time::Instant::now() < settle_deadline,
+            "the prompt stream never settled; events so far: {:?}",
+            events.iter().map(SdkEvent::kind).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SdkEvent::AgentSettled { .. })),
+        "the stream settles while the background call is still running"
+    );
+    // The documented contract is also "the stream ENDS": a consumer using
+    // `StreamExt::collect()` must not hang on a sender the background work
+    // keeps alive. The sink detaches at run teardown, so the channel closes.
+    let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stream.is_closed() {
+        assert!(
+            std::time::Instant::now() < close_deadline,
+            "the event channel stayed open after AgentSettled (a background task holds a sender)"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        completed.lock().unwrap().is_empty(),
+        "the background call cannot have finished before the gate opened"
+    );
+
+    // The prompt's runtime is gone by now (the stream task exited). Release
+    // the background call and require its completion: this is the assertion
+    // that fails when detached calls are bound to the prompt's runtime.
+    gate_tx.send(true).expect("release the background call");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if !completed.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background completion never arrived after the stream settled: {:?}",
+            completed.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let completed = completed.lock().unwrap().clone();
+    assert_eq!(completed.len(), 1, "exactly one completion: {completed:?}");
+    assert!(
+        completed[0].starts_with("bg-late:"),
+        "the completion names the call: {completed:?}"
+    );
+
+    let path = agent.session_path().expect("persistent session");
+    let persisted = std::fs::read_to_string(&path).expect("read session file");
+    assert!(
+        persisted.contains("backgroundToolResult"),
+        "the late completion is persisted after the stream settled: {persisted}"
+    );
+
+    agent.shutdown().await.expect("shutdown");
+}
+
+/// The rejection path must work from a PLAIN thread: `prompt_stream` is
+/// synchronous, and an embedder may call it (or hit the busy rejection) with
+/// no Tokio runtime anywhere. `tokio::spawn` there would panic instead of
+/// delivering the documented terminal pair.
+#[test]
+fn a_rejected_prompt_stream_delivers_its_terminal_pair_without_a_runtime() {
+    let temp = TempDir::new("sdk-rejection-no-runtime");
+    let registry = registry(Arc::new(|_index, _context| {
+        assistant(vec![text_block("first")], StopReason::Stop)
+    }));
+    let agent = std::thread::Builder::new()
+        .name("sdk-no-runtime".to_owned())
+        .stack_size(pir::sdk::SDK_AGENT_TASK_STACK_BYTES)
+        .spawn({
+            let cwd = temp.path().to_path_buf();
+            move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("temp runtime")
+                    .block_on(async move {
+                        agent_builder(registry, &cwd)
+                            .agent_dir(cwd.join("agent"))
+                            .session(SessionMode::Dir(cwd.join("sessions")))
+                            .build()
+                            .await
+                            .expect("build agent")
+                    })
+            }
+        })
+        .expect("spawn builder thread")
+        .join()
+        .expect("join builder thread");
+
+    // No runtime on this thread: the first stream is admitted synchronously,
+    // the SECOND one takes the busy rejection path here.
+    let _first = agent.prompt_stream("hold the slot");
+    let mut rejected = agent.prompt_stream("rejected while busy");
+    let mut kinds = Vec::new();
+    loop {
+        match rejected.try_recv() {
+            Some(event) => {
+                let terminal = matches!(event, SdkEvent::AgentSettled { .. });
+                kinds.push(event.kind());
+                if terminal {
+                    break;
+                }
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    assert_eq!(
+        kinds,
+        vec!["prompt_rejected", "agent_settled"],
+        "a rejected stream delivers its terminal pair outside any runtime"
+    );
+}
+
+/// `AgentSessionRuntime::dispose` must be BOUNDED: a tool that ignores the
+/// abort signal cannot hang teardown forever. The timeout is reported as an
+/// `SdkError::Other`, and a repeat dispose on the still-wedged run is bounded
+/// again (teardown of the extension handle is idempotent).
+#[tokio::test]
+async fn dispose_times_out_on_a_wedged_run() {
+    let temp = TempDir::new("sdk-dispose-timeout");
+    let entered = Arc::new(AtomicUsize::new(0));
+    let registry = registry(Arc::new(|_index, _context| {
+        assistant(
+            vec![tool_call("wedge-call", "wedge_fg")],
+            StopReason::ToolUse,
+        )
+    }));
+    let agent = agent_builder(registry, temp.path())
+        .agent_dir(temp.path().join("agent"))
+        .session(SessionMode::Dir(temp.path().join("sessions")))
+        .with_tool(Arc::new(WedgedTool {
+            entered: Arc::clone(&entered),
+        }))
+        .build()
+        .await
+        .expect("build agent");
+
+    let session = agent.session_arc();
+    let cwd = temp.path().to_path_buf();
+    let runtime = pir::sdk::AgentSessionRuntime::new(
+        Arc::clone(&session),
+        cwd.clone(),
+        cwd.join("agent"),
+        Some(cwd.join("sessions")),
+    );
+
+    // Start the wedged run and wait until its tool is executing.
+    let prompt_agent = agent.clone();
+    let stream_task = tokio::spawn(async move {
+        prompt_agent
+            .prompt_stream("wedge the run")
+            .collect::<Vec<_>>()
+            .await
+    });
+    for _ in 0..2000 {
+        if entered.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        1,
+        "the wedged tool is running"
+    );
+
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), runtime.dispose())
+        .await
+        .expect("dispose is bounded");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&result, Err(SdkError::Other(message)) if message.contains("timed out")),
+        "the wedged run makes dispose time out: {result:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "the settle wait used its 2s budget: {elapsed:?}"
+    );
+    // The run is genuinely still wedged: the timeout was not a false positive.
+    assert!(
+        agent.is_streaming(),
+        "the wedged run is still in flight after the timeout"
+    );
+
+    // A second dispose on the still-wedged run is bounded again and reports
+    // the same timeout instead of hanging.
+    let repeat = tokio::time::timeout(std::time::Duration::from_secs(10), runtime.dispose())
+        .await
+        .expect("repeat dispose is bounded");
+    assert!(
+        matches!(&repeat, Err(SdkError::Other(message)) if message.contains("timed out")),
+        "the still-wedged run times out again: {repeat:?}"
+    );
+
+    stream_task.abort();
+}
+
+#[tokio::test]
+async fn wait_until_idle_timeout_is_bounded_and_reports_the_state() {
+    // Idle session: the bounded wait returns true immediately.
+    let temp = TempDir::new("sdk-idle-timeout");
+    let idle_registry = registry(Arc::new(|_, _| {
+        assistant(vec![text_block("ok")], StopReason::Stop)
+    }));
+    let agent = agent_builder(idle_registry, temp.path())
+        .build()
+        .await
+        .expect("build");
+
+    let started = std::time::Instant::now();
+    assert!(
+        agent
+            .session_arc()
+            .wait_until_idle_timeout(std::time::Duration::from_millis(500))
+            .await,
+        "an idle session settles at once"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(400),
+        "the idle path does not burn the budget"
+    );
+
+    // A run that ignores the abort signal: the bounded wait gives up at its
+    // deadline and reports the session is still busy (never hangs).
+    let entered = Arc::new(AtomicUsize::new(0));
+    let wedged = {
+        let wedged_registry = registry(Arc::new(|_, _| {
+            assistant(
+                vec![tool_call("wedge-call", "wedge_fg")],
+                StopReason::ToolUse,
+            )
+        }));
+        agent_builder(wedged_registry, temp.path())
+            .with_tool(Arc::new(WedgedTool {
+                entered: Arc::clone(&entered),
+            }))
+            .build()
+            .await
+            .expect("build wedged agent")
+    };
+    let stream_task = tokio::spawn({
+        let agent = wedged.clone();
+        async move { agent.prompt("go").await }
+    });
+    // Wait until the tool is actually running.
+    for _ in 0..200 {
+        if entered.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(entered.load(Ordering::SeqCst), 1, "the wedged tool ran");
+
+    let started = std::time::Instant::now();
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wedged
+            .session_arc()
+            .wait_until_idle_timeout(std::time::Duration::from_millis(150)),
+    )
+    .await
+    .expect("the bounded wait itself never hangs");
+    let elapsed = started.elapsed();
+    assert!(!settled, "a wedged run does not settle");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(140),
+        "the wait honoured its deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the wait did not fall back to an unbounded sleep: {elapsed:?}"
+    );
+    stream_task.abort();
 }

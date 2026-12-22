@@ -124,13 +124,6 @@ impl std::io::Write for JsonByteCounter {
     }
 }
 
-/// Serialized JSON size of `value`, measured without allocating the JSON.
-fn serialized_len<T: serde::Serialize>(value: &T) -> Option<usize> {
-    let mut counter = JsonByteCounter::default();
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.0)
-}
-
 /// The explicit marker left in `structuredContent` (and structured list
 /// results) when a payload exceeds its cap. Never silently empty: the marker
 /// names the cap and the original size.
@@ -201,14 +194,14 @@ struct ConfigServerFollowUp {
 
 impl ConfigServerFollowUp {
     /// Queue one added/changed entry (the pass replaced its registry entry).
-    fn mark_reconnected(&mut self, server: &str) {
+    pub(crate) fn mark_reconnected(&mut self, server: &str) {
         self.removed.remove(server);
         self.reconnected.insert(server.to_owned());
     }
 
     /// Queue one removed entry. A name a LATER pass re-added moves back to
     /// `reconnected` (release + re-discovery covers the re-add).
-    fn mark_removed(&mut self, server: &str) {
+    pub(crate) fn mark_removed(&mut self, server: &str) {
         self.reconnected.remove(server);
         self.removed.insert(server.to_owned());
     }
@@ -216,7 +209,7 @@ impl ConfigServerFollowUp {
     /// Absorb the follow-up of a later pass in the same rebuild (a rebuild
     /// runs the config pass and the JS-def pass); the last action per name
     /// wins.
-    fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         for server in other.reconnected {
             self.mark_reconnected(&server);
         }
@@ -255,7 +248,7 @@ impl DiscoveryToolOwnership {
     /// allows it). Present-but-not-owned becomes `External` on first sight and
     /// stays there; desired-and-absent is appended and owned; no-longer-desired
     /// owned names are removed.
-    fn reconcile(&mut self, next: &mut Vec<String>, name: &str, desired: bool) {
+    pub(crate) fn reconcile(&mut self, next: &mut Vec<String>, name: &str, desired: bool) {
         let present = next.iter().any(|active| active == name);
         if present && *self != Self::Owned {
             *self = Self::External;
@@ -301,7 +294,7 @@ struct ServerOverride {
 
 impl ServerOverride {
     /// Whether the entry is hidden for the session.
-    fn is_removed(self) -> bool {
+    pub(crate) fn is_removed(self) -> bool {
         self.removed
     }
 }
@@ -364,403 +357,6 @@ struct McpSessionState {
     /// 311; `None` when the project is not trusted, exactly like upstream
     /// leaving it undefined). Rebuilt by every config pass.
     project_config: RwLock<Option<std::path::PathBuf>>,
-}
-
-impl McpSessionState {
-    fn new() -> Self {
-        Self {
-            context: RwLock::new(None),
-            auto_enable_codemode: AtomicBool::new(true),
-            builtin_tools: AtomicBool::new(true),
-            server_builtin_tools: RwLock::new(BTreeMap::new()),
-            discovery: Mutex::new(DiscoveryOwnership::default()),
-            bridge_owned: Mutex::new(BTreeSet::new()),
-            overrides: RwLock::new(BTreeMap::new()),
-            overridden: RwLock::new(Vec::new()),
-            startup_report: RwLock::new(None),
-            project_config: RwLock::new(None),
-        }
-    }
-
-    /// The trusted project's `mcp.json` path, where `/mcp` saves project
-    /// overrides (upstream `projectConfig`); `None` for an untrusted project.
-    fn project_config(&self) -> Option<std::path::PathBuf> {
-        self.project_config
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Record the trusted project's `mcp.json` path for the manager's
-    /// project-override actions.
-    fn set_project_config(&self, path: Option<std::path::PathBuf>) {
-        *self
-            .project_config
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
-    }
-
-    fn auto_enable_codemode(&self) -> bool {
-        self.auto_enable_codemode.load(Ordering::SeqCst)
-    }
-
-    /// The effective `builtinTools` flag (default `true`): a server without
-    /// an explicit `exposure` defaults to `direct`.
-    fn builtin_tools(&self) -> bool {
-        self.builtin_tools.load(Ordering::SeqCst)
-    }
-
-    /// Whether the `builtinTools` default applies to `server`: the per-file
-    /// applicability recorded by the config pass, else the file-level flag
-    /// (extension registrations have no file shape of their own).
-    fn builtin_tools_for(&self, server: &str) -> bool {
-        self.server_builtin_tools
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(server)
-            .copied()
-            .unwrap_or_else(|| self.builtin_tools())
-    }
-
-    /// The context bound by [`AgentPlugin::on_context`], if any.
-    fn context(&self) -> Option<PluginContext> {
-        self.context
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn override_for(&self, name: &str) -> Option<ServerOverride> {
-        self.overrides
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .copied()
-    }
-
-    /// Merge one session-only change into the server's override (creating it
-    /// when absent). Used for the extension-registered servers, which have no
-    /// file to persist to.
-    fn update_override(&self, name: &str, update: impl FnOnce(&mut ServerOverride)) {
-        let mut overrides = self
-            .overrides
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let patch = overrides.entry(name.to_owned()).or_default();
-        update(patch);
-        let empty = !patch.removed && patch.enabled.is_none() && patch.exposure.is_none();
-        if empty {
-            overrides.remove(name);
-        }
-    }
-
-    fn clear_override(&self, name: &str) {
-        self.overrides
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(name);
-    }
-
-    /// Replace the shadowed-extension lines (upstream `overridden`),
-    /// rebuilt by every JS-def pass.
-    fn set_overridden(&self, lines: Vec<String>) {
-        *self
-            .overridden
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = lines;
-    }
-
-    /// The shadowed-extension lines of the latest JS-def pass.
-    fn overridden(&self) -> Vec<String> {
-        self.overridden
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Resolve a bare manager snapshot into this plugin's status surface: the
-    /// per-server `builtinTools` applicability (only this cell knows that a
-    /// legacy flat file's servers keep upstream's `codemode` while a wrapper
-    /// file's follow the flag) and the `overridden` lines.
-    fn enrich(&self, snapshot: &mut McpStatusSnapshot) {
-        let applicability = self
-            .server_builtin_tools
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let fallback = self.builtin_tools();
-        for server in &mut snapshot.servers {
-            server.builtin_tools = applicability.get(&server.name).copied().unwrap_or(fallback);
-            server.exposure = server.config.effective_exposure(server.builtin_tools);
-        }
-        snapshot.overridden = self.overridden();
-    }
-
-    /// Recompute and (when needed) apply the session's discovery activation.
-    ///
-    /// Returns the resulting active set, or `None` before a context is bound
-    /// (a standalone [`crate::plugins::PluginHost`] has no session to write).
-    ///
-    /// Reads the **effective** active set from the bound session service, so
-    /// the write is a union: `--tools`, the JS `setActiveTools` store and the
-    /// session cell are all preserved. The write only happens when the set
-    /// actually changes, so repeated rebuilds neither churn the loadout cache
-    /// nor duplicate entries.
-    ///
-    /// For a **default-tools** session ([`SessionService::uses_default_tools`])
-    /// the server's DIRECT-exposure bridges are unioned in as well: upstream
-    /// activates `direct` tools on registration, and a JS `setActiveTools`
-    /// snapshot written by an unrelated extension (an extension reload's own
-    /// tool list) names only that extension's tools. Without the union the
-    /// connected server's registered `mcp__*` bridges stayed inactive, so every
-    /// MCP call failed with "Tool not found" until something rewrote the store.
-    /// An explicit `--tools`/`--no-tools` selection is authoritative and gets
-    /// nothing added.
-    ///
-    /// The union is PRUNABLE: the names it materializes into the cell are
-    /// owned by this plugin ([`McpSessionState::bridge_owned`]) and removed
-    /// again when the bridge stops qualifying — its server is disabled or
-    /// removed, its configured exposure no longer resolves to `direct`
-    /// (upstream `setExposure` filters exactly those out of the active set), or
-    /// a default-tools exclusion matches it (upstream consults
-    /// `_excludedTools` at registration time). Without the prune a stale
-    /// `mcp__docs__*` name stayed DECLARED after `/mcp disable docs` and every
-    /// call failed with [`crate::mcp::error::McpError::ServerDisabled`].
-    /// Whether this plugin currently owns any name in the session's active
-    /// set — an auto-activated discovery tool or a direct bridge it unioned
-    /// in. With no ownership and no configured server, [`Self::recompute`]
-    /// cannot write the set (nothing to add, nothing to prune).
-    fn owns_active_names(&self) -> bool {
-        let discovery_owned = {
-            let discovery = self
-                .discovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            discovery.codemode == DiscoveryToolOwnership::Owned
-                || discovery.tool_search == DiscoveryToolOwnership::Owned
-        };
-        discovery_owned
-            || !self
-                .bridge_owned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-    }
-
-    fn recompute(&self, manager: &McpManager) -> Option<Vec<String>> {
-        let context = self.context()?;
-        let session = context.session()?;
-        let active: Vec<String> = session
-            .active_tools()
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        // Fast path: with no configured server AND no activation this plugin
-        // owns, this pass cannot change the active set. Both discovery gates
-        // are false (no enabled exposure), the default-tools bridge union is
-        // empty (no registry entry can qualify), and no owned name needs
-        // pruning — so return without materializing the session's tool
-        // surface. `all_tools()` builds the merged typed definitions and
-        // caches them; at build time it is pure startup cost when no MCP
-        // server exists (measured: ~17.6 KB live).
-        if manager.registry().list().is_empty() && !self.owns_active_names() {
-            return Some(active);
-        }
-        let tools = session.all_tools();
-        let exposures: Vec<McpExposure> = manager
-            .registry()
-            .list()
-            .into_iter()
-            .filter(|entry| entry.config.is_enabled())
-            .flat_map(|entry| {
-                configured_exposures_with_builtin_tools(
-                    &entry.config,
-                    self.builtin_tools_for(&entry.name),
-                )
-            })
-            .collect();
-        let needs_codemode = exposures.contains(&McpExposure::Codemode);
-        let needs_tool_search = exposures.contains(&McpExposure::Deferred);
-        // A `--exclude-tools` / `-name` exclusion outranks discovery
-        // activation: upstream resolves `_excludedTools` at registration, so
-        // the excluded tool is not registered at all and `has_*` is false.
-        let discovery_exclusions: Vec<String> = session
-            .default_tool_exclusions()
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        let discovery_excluded = |name: &str| {
-            crate::coding_agent::tool_selection::tool_excluded_by(&discovery_exclusions, name)
-        };
-        // Upstream never activates another extension's same-named tool: the
-        // registered tool must declare a reach (`reachesTools`).
-        let declares_reach = |name: &str| {
-            tools
-                .iter()
-                .any(|tool| tool.name == name && tool.reaches_tools.is_some())
-        };
-        let has_codemode = declares_reach(crate::plugins::builtin::CODEMODE_TOOL_NAME)
-            && !discovery_excluded(crate::plugins::builtin::CODEMODE_TOOL_NAME);
-        let has_tool_search = declares_reach(crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME)
-            && !discovery_excluded(crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME);
-        let mut next = active.clone();
-        let mut bridge_owned = self
-            .bridge_owned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Direct-exposure bridges activate on registration (upstream), so a
-        // default-tools session keeps them active even when an extension's
-        // `setActiveTools` snapshot enumerates only its own tools. This is the
-        // source-distinguishing half of the rule: an explicit `--tools` /
-        // `--no-tools` selection stays exactly as chosen. The session applies
-        // the same union to its resolution and run registry
-        // ([`AgentSession::resolve_active_override`]), so the names written
-        // here are always resolvable; writing them keeps the cell (the winning
-        // store) in step with what the loadout already sees.
-        if session.uses_default_tools() {
-            let exclusions: Vec<String> = session
-                .default_tool_exclusions()
-                .iter()
-                .map(|name| name.to_string())
-                .collect();
-            let registered: BTreeSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-            let registered_direct: BTreeSet<&str> = tools
-                .iter()
-                .filter(|tool| tool.exposure == ToolExposure::Direct.as_str())
-                .map(|tool| tool.name.as_str())
-                .collect();
-            let eligible =
-                self.direct_bridge_names(manager, &registered, &registered_direct, &exclusions);
-            // Remove the bridges this plugin previously unioned when they no
-            // longer qualify. A name the user/another extension placed in the
-            // set is NOT owned (it was never added here), so it survives; the
-            // solver's direct-bridge union
-            // ([`crate::agent_session::tools::mcp_direct_tool_names_for`])
-            // applies the same eligibility, so a re-read cannot resurrect the
-            // pruned name either.
-            bridge_owned.retain(|name| {
-                if eligible.contains(name) {
-                    return true;
-                }
-                next.retain(|active| active != name);
-                false
-            });
-            // Keep every eligible bridge active and record ownership: the cell
-            // only holds names, so this set is the plugin's memory of which
-            // ones it may prune later.
-            for name in eligible {
-                if !next.iter().any(|active| active == &name) {
-                    next.push(name.clone());
-                }
-                bridge_owned.insert(name);
-            }
-        } else {
-            // An explicit selection is authoritative: nothing is added and
-            // nothing is removed. Ownership from a previous default-tools
-            // binding (a rebind) is released without touching the names.
-            bridge_owned.clear();
-        }
-        drop(bridge_owned);
-        {
-            let mut ownership = self
-                .discovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ownership.codemode.reconcile(
-                &mut next,
-                crate::plugins::builtin::CODEMODE_TOOL_NAME,
-                needs_codemode && self.auto_enable_codemode() && has_codemode,
-            );
-            ownership.tool_search.reconcile(
-                &mut next,
-                crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME,
-                needs_tool_search && has_tool_search,
-            );
-        }
-        // Stable set: first occurrence wins, so a duplicate already in the
-        // session's set is not carried forward.
-        let mut seen = BTreeSet::new();
-        next.retain(|name| seen.insert(name.clone()));
-        if next != active {
-            let names: Vec<Arc<str>> = next.iter().map(|name| Arc::from(name.as_str())).collect();
-            session.set_active_tools(&names);
-        }
-        Some(next)
-    }
-
-    /// The direct-exposure bridge names the manager's ENABLED servers resolve
-    /// right now, restricted to the registered tool surface and the
-    /// default-tools exclusions.
-    ///
-    /// The exposure is resolved from each live ENTRY exactly like the
-    /// registration pass ([`McpServerConfig::effective_tool_exposure`] with the
-    /// server's `builtinTools` default), not from the registered tool's
-    /// exposure: `/mcp disable` and `/mcp setExposure` update the entry and
-    /// recompute BEFORE the next registry rebuild re-registers the bridges, and
-    /// pruning must happen in that same step (upstream `hideTools` /
-    /// `setExposure`). The registered-name gate preserves "activation happens
-    /// on registration": a discovered tool the current registry does not carry
-    /// yet is not activated early.
-    ///
-    /// A disabled server contributes nothing even though its discovered
-    /// snapshot entry survives the disconnect (disabling does not forget), and
-    /// a default-tools exclusion (exact name or `*` pattern, upstream
-    /// `_excludedTools`) removes a bridge discovered after the selection was
-    /// resolved.
-    fn direct_bridge_names(
-        &self,
-        manager: &McpManager,
-        registered: &BTreeSet<&str>,
-        registered_direct: &BTreeSet<&str>,
-        exclusions: &[String],
-    ) -> BTreeSet<String> {
-        let mut eligible = BTreeSet::new();
-        let discovered = manager.discovered_tools();
-        for entry in manager.registry().list() {
-            if !entry.config.is_enabled() {
-                continue;
-            }
-            let Some(tools) = discovered.get(&entry.name) else {
-                // No discovery snapshot: a bridge registered for this server
-                // by ANOTHER registration path (an extension's `registerTool`,
-                // the unit fixtures). Its registered `direct` exposure is the
-                // only exposure fact, exactly like the namespace-based union
-                // this replaces; the config cannot describe a tool it never
-                // listed.
-                let namespace = crate::mcp::registry::mcp_namespace(&entry.name);
-                for name in registered_direct {
-                    if name
-                        .strip_prefix(namespace.as_str())
-                        .is_some_and(|rest| rest.starts_with("__"))
-                        && !crate::coding_agent::tool_selection::tool_excluded_by(exclusions, name)
-                    {
-                        eligible.insert((*name).to_owned());
-                    }
-                }
-                continue;
-            };
-            let builtin_tools = self.builtin_tools_for(&entry.name);
-            let tool_names: Vec<String> = tools.iter().map(|tool| tool.tool.name.clone()).collect();
-            let assigned = crate::mcp::registry::assign_mcp_tool_names(&entry.name, &tool_names);
-            for (discovered, assigned) in tools.iter().zip(assigned) {
-                if entry
-                    .config
-                    .effective_tool_exposure(&discovered.tool.name, builtin_tools)
-                    != McpExposure::Direct
-                {
-                    continue;
-                }
-                if !registered.contains(assigned.as_str()) {
-                    continue;
-                }
-                if crate::coding_agent::tool_selection::tool_excluded_by(exclusions, &assigned) {
-                    continue;
-                }
-                eligible.insert(assigned);
-            }
-        }
-        eligible
-    }
 }
 
 /// The `mcp` builtin plugin.
@@ -853,16 +449,6 @@ pub struct McpPlugin {
     /// the cap never disables it. Set once at construction; tests shrink it
     /// through [`Self::with_startup_budget`].
     startup_budget: std::time::Duration,
-}
-
-/// A source's display text (the config file path, or the extension path).
-fn source_text_of(source: &McpServerSource) -> String {
-    match source {
-        McpServerSource::GlobalConfig(path) | McpServerSource::ProjectConfig(path) => {
-            path.display().to_string()
-        }
-        McpServerSource::Extension(path) => path.clone(),
-    }
 }
 
 /// The `overridden` line upstream builds for a registration that lost to an
@@ -1028,7 +614,7 @@ impl McpPlugin {
     /// The agent directory this plugin resolved at construction (or at the
     /// last [`AgentPlugin::on_reload`]): the ONE directory behind its config
     /// discovery, its manager's log and its OAuth credential store.
-    fn resolved_agent_dir(&self) -> std::path::PathBuf {
+    pub(crate) fn resolved_agent_dir(&self) -> std::path::PathBuf {
         self.agent_dir
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1108,7 +694,7 @@ impl McpPlugin {
     /// to the manager log, instead of silently discovering servers from a
     /// second directory; it takes effect through [`AgentPlugin::on_reload`],
     /// which re-roots the manager and updates this resolution together.
-    fn sync_config_files(&self, project_trusted: bool) -> BTreeSet<String> {
+    pub(crate) fn sync_config_files(&self, project_trusted: bool) -> BTreeSet<String> {
         // The global-vs-project classification must name the file the manager
         // actually loaded, so the root it resolved decides both.
         let resolved_agent_dir = self.resolved_agent_dir();
@@ -1478,7 +1064,7 @@ impl McpPlugin {
     /// `extensionPath`); the historic placeholder is kept otherwise (older
     /// registration shapes / direct callers). Returns whether the
     /// registration landed.
-    fn register_extension_server(
+    pub(crate) fn register_extension_server(
         &self,
         name: &str,
         config: McpServerConfig,
@@ -1594,7 +1180,7 @@ impl McpPlugin {
     /// whose discovery fails (unreachable, disabled since the pass, …) is
     /// logged by the manager and never blocks the rebuild, exactly like the
     /// wait path's swallowed failures.
-    async fn reconcile_config_servers(&self) {
+    pub(crate) async fn reconcile_config_servers(&self) {
         let follow_up = std::mem::take(
             &mut *self
                 .config_follow_up
@@ -2013,17 +1599,6 @@ impl crate::plugins::capabilities::McpCapability for McpPlugin {
 // `/mcp` (upstream `serversMenu`, index.ts:640-700)
 // ---------------------------------------------------------------------------
 
-/// A copy of `config` with its `enabled` flag forced (the `/mcp` toggle; the
-/// shape is the upstream `McpServerConfigBase.enabled` field).
-fn config_with_enabled(config: &McpServerConfig, enabled: bool) -> McpServerConfig {
-    let mut next = config.clone();
-    match &mut next {
-        McpServerConfig::Stdio(stdio) => stdio.base.enabled = Some(enabled),
-        McpServerConfig::Http(http) => http.base.enabled = Some(enabled),
-    }
-    next
-}
-
 /// A copy of `config` with its base `exposure` forced (the manager's exposure
 /// action; the shape is the upstream `McpServerConfigBase.exposure` field).
 fn config_with_exposure(config: &McpServerConfig, exposure: McpExposure) -> McpServerConfig {
@@ -2328,30 +1903,8 @@ const MCP_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// (`pir mcp login`'s check, `MCP_CHECK_TIMEOUT` in `coding_agent::cli`).
 const MCP_LOGIN_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// One `/mcp` action. `Login`/`Logout`/`Reconnect` are upstream's subcommands;
-/// `Enable`/`Disable`/`Remove`/`List` are pir's session-scoped extras (upstream
-/// reaches enable/disable through the manager and has no removal at all).
-///
-/// `Tools`/`Exposure`/`EnableProject`/`DisableProject` are MANAGER-ONLY
-/// (upstream `serverMenu`, index.ts:834-857): [`Self::parse`] deliberately
-/// does not accept them, so they add no `/mcp` subcommand surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpAction {
-    Login,
-    Logout,
-    Reconnect,
-    Enable,
-    Disable,
-    Remove,
-    List,
-    Tools,
-    Exposure,
-    EnableProject,
-    DisableProject,
-}
-
 impl McpAction {
-    fn parse(token: &str) -> Option<Self> {
+    pub(crate) fn parse(token: &str) -> Option<Self> {
         match token {
             "login" => Some(Self::Login),
             "logout" => Some(Self::Logout),
@@ -2364,7 +1917,7 @@ impl McpAction {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Login => "login",
             Self::Logout => "logout",
@@ -2396,7 +1949,7 @@ enum McpInvocation {
 impl McpInvocation {
     /// Parse `args` exactly like upstream: at most two whitespace-separated
     /// fields, the first one a known action.
-    fn parse(args: &str) -> Self {
+    pub(crate) fn parse(args: &str) -> Self {
         let tokens: Vec<&str> = args.split_whitespace().collect();
         match tokens.as_slice() {
             [] => Self::Status,
@@ -2432,43 +1985,23 @@ struct CommandServer {
 }
 
 impl CommandServer {
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.status.name
     }
 
     /// Upstream `usesOAuth(server)`: an OAuth-capable server that is enabled (a
     /// disabled server has no connection upstream, so its connection-based
     /// predicate excludes it too).
-    fn uses_oauth(&self) -> bool {
+    pub(crate) fn uses_oauth(&self) -> bool {
         self.status.enabled && crate::mcp::oauth::oauth_server_url(&self.status.config).is_some()
     }
 
     /// Upstream `describeState` (index.ts:143-162) through the shared status
     /// row. A connected server shows its tool count there, which is upstream's
     /// `connected · N tools` shape.
-    fn state_label(&self) -> String {
+    pub(crate) fn state_label(&self) -> String {
         self.status.state_label()
     }
-}
-
-/// The servers `/mcp` acts on, built from ONE status snapshot (the same call
-/// [`McpPlugin::status`] makes, so the command and the plugin's status surface
-/// cannot drift). `states` is the manager's connection-state map; its keys are
-/// exactly the live connection objects.
-async fn command_servers(manager: &McpManager, state: &McpSessionState) -> Vec<CommandServer> {
-    let mut snapshot = manager
-        .status_snapshot(|server| state.builtin_tools_for(server))
-        .await;
-    state.enrich(&mut snapshot);
-    let states = manager.connection_states().await;
-    snapshot
-        .servers
-        .into_iter()
-        .map(|status| CommandServer {
-            has_connection: states.contains_key(&status.name),
-            status,
-        })
-        .collect()
 }
 
 /// Upstream `attentionRank` (index.ts:164-179): the states that need the user
@@ -3072,46 +2605,6 @@ async fn set_server_enabled_in_project(
     ))
 }
 
-/// The per-server Tools view (upstream `showTools`, index.ts:877-899): the
-/// connected server's tools with their effective exposure. A tool whose
-/// `toolExposure` differs from the server's base exposure is marked with it;
-/// the base exposure stays in the server menu's `Exposure: …` row.
-async fn show_server_tools(
-    ui: &dyn crate::plugins::services::UiService,
-    server: &CommandServer,
-) -> Result<(), String> {
-    use crate::plugins::services::{DialogOptions, NotifyLevel, SelectOption};
-    if server.status.tools.is_empty() {
-        // Upstream's menu `empty` text.
-        ui.notify(NotifyLevel::Info, "The server offers no tools.");
-        return Ok(());
-    }
-    let base = server.status.exposure;
-    let mut options: Vec<SelectOption> = server
-        .status
-        .tools
-        .iter()
-        .map(|tool| {
-            let exposure = server.status.exposure_for_tool(tool);
-            let label = if exposure == base {
-                tool.clone()
-            } else {
-                format!("{tool} [{}]", crate::mcp::manager::exposure_label(exposure))
-            };
-            SelectOption::new(label, tool.clone())
-        })
-        .collect();
-    options.push(SelectOption::new("Back", "back"));
-    ui.select(
-        &format!("Tools of {}", server.name()),
-        &options,
-        DialogOptions::default(),
-    )
-    .await
-    .map_err(|_| "MCP manager is unavailable.".to_owned())?;
-    Ok(())
-}
-
 /// Apply an exposure change (upstream `setExposure`, index.ts:769-786):
 /// persist it for a config-file server, update the live entry and recompute
 /// the discovery activation. The tools' declared exposure moves at the next
@@ -3620,14 +3113,6 @@ async fn run_mcp_command(
 // pir are the session host / tool-call gate; see the `UPDATING.md` ledger (D23) for the
 // wiring status.
 
-/// Whether a call that reaches `reach` (upstream `ToolDefinition.reachesTools`,
-/// parsed into [`ToolReach`]) needs `server`: it reaches every tool, or one of
-/// its words contains the server's namespace (upstream `reachesServer`,
-/// index.ts:224-228 — `word.includes(namespace)`, so words may over-match).
-pub fn reaches_server(reach: &ToolReach, server: &str) -> bool {
-    reach.reaches_namespace(&crate::mcp::registry::mcp_namespace(server))
-}
-
 /// The namespace a server's tools register under (`mcp__<server>`, with the
 /// server name as its alias — the same shape [`McpToolBridge::new`] declares
 /// for the bridged tools, and what `describeNamespace("docs")` resolves).
@@ -3719,26 +3204,6 @@ pub fn mcp_tool_owner(
     None
 }
 
-/// The `ensureDiscoveryActive` decision (upstream index.ts:498-537): which
-/// discovery tools to activate, plus the flags its one-shot "unreachable"
-/// warning reads. [`McpPlugin::discovery_activation`] produces it; the
-/// session applies `activate` and warns when neither tool ends up reachable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveryActivation {
-    /// Tool names to append to the active set (never a replacement).
-    pub activate: Vec<String>,
-    /// Some enabled server exposes tools through `codemode`.
-    pub needs_codemode: bool,
-    /// Some enabled server exposes tools through `deferred`.
-    pub needs_tool_search: bool,
-    /// A registered `codemode` tool declares a reach (`reachesTools`).
-    pub has_codemode: bool,
-    /// A registered `tool_search` tool declares a reach.
-    pub has_tool_search: bool,
-    /// The `mcp.json` `autoEnableCodemode` flag (default true).
-    pub auto_enable_codemode: bool,
-}
-
 impl DiscoveryActivation {
     /// Whether at least one enabled server's configured exposure cannot be
     /// reached through the `reachable` active set (the tools this decision
@@ -3758,466 +3223,6 @@ impl DiscoveryActivation {
                 .any(|name| name == crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME);
         (self.needs_codemode && !codemode_reachable)
             || (self.needs_tool_search && !tool_search_reachable)
-    }
-}
-
-impl McpPlugin {
-    /// Enabled servers, in registry order.
-    fn enabled_servers(&self) -> Vec<McpServerEntry> {
-        self.manager
-            .registry()
-            .list()
-            .into_iter()
-            .filter(|entry| entry.config.is_enabled())
-            .collect()
-    }
-
-    /// Refresh the cached resource-server snapshot (upstream
-    /// `syncResourceTools` runs on every connection change). Returns whether
-    /// the set changed, so a caller can request a registry rebuild.
-    ///
-    /// The `has_resources` probe needs the live client, and asking for it can
-    /// reconnect a dropped transport — so the probe only runs when the set of
-    /// CONNECTED servers changed since the last refresh (a fresh connection's
-    /// transport is live, so this never reconnects). Between transitions the
-    /// cached exposure stands; a server that gained resources surfaces at the
-    /// next plugin-registry rebuild.
-    pub async fn refresh_resource_servers(&self) -> bool {
-        use crate::mcp::manager::ConnectionState;
-        let states = self.manager.connection_states().await;
-        let connected: Vec<String> = self
-            .enabled_servers()
-            .into_iter()
-            .filter(|entry| matches!(states.get(&entry.name), Some(ConnectionState::Connected)))
-            .map(|entry| entry.name)
-            .collect();
-        {
-            let probe = self
-                .resource_probe_state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *probe == connected {
-                return false;
-            }
-        }
-        *self
-            .resource_probe_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = connected.clone();
-        let mut servers = Vec::new();
-        for name in &connected {
-            if let Ok(client) = self.manager.get_client(name).await {
-                if client.has_resources() {
-                    servers.push(name.clone());
-                }
-            }
-        }
-        servers.sort();
-        let next: BTreeSet<String> = servers.into_iter().collect();
-        let mut cached = self
-            .resource_servers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = *cached != next;
-        if changed {
-            *cached = next;
-        }
-        changed
-    }
-
-    /// The exposure the aggregate resource tools register with (upstream
-    /// `syncResourceTools`): the widest BASE exposure (`exposureOf`, the
-    /// per-tool overrides do not count there) among the servers that have
-    /// resources — `direct` beats `codemode` beats `deferred` — and `hidden`
-    /// while no server has any.
-    pub fn resource_tool_exposure(&self) -> ToolExposure {
-        let servers = self
-            .resource_servers
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let configs: Vec<(McpServerConfig, bool)> = servers
-            .iter()
-            .filter_map(|name| {
-                self.manager.registry().get(name).map(|entry| {
-                    let builtin_tools = self.state.builtin_tools_for(name);
-                    (entry.config, builtin_tools)
-                })
-            })
-            .collect();
-        crate::config::mcp::effective_resource_exposure_for(
-            configs
-                .iter()
-                .map(|(config, builtin_tools)| (config, *builtin_tools)),
-        )
-        .map(tool_exposure)
-        .unwrap_or(ToolExposure::Hidden)
-    }
-
-    /// The enabled servers a call that reaches `reach` may need (upstream
-    /// `readyServers.filter(server => reachesServer(reach, server.entry.name))`,
-    /// plus the D23 namespace-alias rule [`reaches_server_by_alias`] so a
-    /// reach that names the server finds it too).
-    pub fn servers_for_reach(&self, reach: &ToolReach) -> Vec<String> {
-        self.enabled_servers()
-            .into_iter()
-            .filter(|entry| {
-                reaches_server(reach, &entry.name) || reaches_server_by_alias(reach, &entry.name)
-            })
-            .map(|entry| entry.name)
-            .collect()
-    }
-
-    /// Recompute and apply this session's discovery activation (the
-    /// **stateful** counterpart of [`Self::discovery_activation`]).
-    ///
-    /// Unlike the pure decision, which only reports names to append, this
-    /// writes the session's active set through the bound
-    /// [`PluginContext`] and tracks ownership:
-    ///
-    /// - an enabled server with `codemode` exposure (and registrations that
-    ///   declare a reach) adds `codemode` unless `autoEnableCodemode` is
-    ///   false; a `deferred` exposure adds `tool_search`;
-    /// - the names are unioned into the **effective** active set, so an
-    ///   explicit `--tools`/`setActiveTools` selection keeps every tool it
-    ///   chose (activation never replaces the user's set);
-    /// - a name this plugin added is removed when no enabled server needs it
-    ///   anymore; a name the user chose (or another extension activated) is
-    ///   left alone;
-    /// - the write is skipped when the set is unchanged, so repeated rebuilds
-    ///   are stable and never duplicate entries.
-    ///
-    /// Returns the resulting active set (or `None` without a bound context).
-    /// Called from `register()` (every rebuild), `on_context` (first bind and
-    /// every rebind), the rebuild-tail [`Self::flush_server_changes`], and the
-    /// `/mcp` handler after a toggle.
-    pub fn recompute_discovery_activation(&self) -> Option<Vec<String>> {
-        self.state.recompute(&self.manager)
-    }
-
-    /// Test/diagnostic seam: the effective `builtinTools` flag (default
-    /// `true`), i.e. whether an entry without an explicit `exposure` resolves
-    /// to `direct`.
-    #[doc(hidden)]
-    pub fn builtin_tools(&self) -> bool {
-        self.state.builtin_tools()
-    }
-
-    /// Test seam: apply an exposure change through the same path the
-    /// interactive manager's exposure picker uses (persist or session
-    /// override, live entry update, dirty flag). The `/mcp` text syntax has no
-    /// exposure subcommand (upstream exposes it only through the menu), so a
-    /// command-refresh test reaches the action through this seam.
-    #[doc(hidden)]
-    pub fn set_exposure_for_test(
-        &self,
-        name: &str,
-        exposure: crate::config::mcp::McpExposure,
-    ) -> Result<String, String> {
-        set_server_exposure(&self.manager, &self.state, name, exposure)
-    }
-
-    /// Test/diagnostic seam: the discovery tools this plugin currently owns
-    /// (`Owned`), i.e. the names it would remove when their last enabled
-    /// server disappears.
-    #[doc(hidden)]
-    pub fn auto_activated_tools(&self) -> Vec<String> {
-        let ownership = self
-            .state
-            .discovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut names = Vec::new();
-        if ownership.codemode == DiscoveryToolOwnership::Owned {
-            names.push(crate::plugins::builtin::CODEMODE_TOOL_NAME.to_owned());
-        }
-        if ownership.tool_search == DiscoveryToolOwnership::Owned {
-            names.push(crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME.to_owned());
-        }
-        names
-    }
-
-    /// Test/diagnostic seam: the direct MCP bridges this plugin currently owns
-    /// in the session's active set, i.e. the names it would prune when their
-    /// server is disabled or no longer exposes them directly.
-    #[doc(hidden)]
-    pub fn auto_activated_bridges(&self) -> Vec<String> {
-        self.state
-            .bridge_owned
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .cloned()
-            .collect()
-    }
-
-    /// Test/diagnostic seam: the session's effective active-tool names, when a
-    /// context is bound.
-    #[doc(hidden)]
-    pub fn active_tools_snapshot(&self) -> Option<Vec<String>> {
-        let context = self
-            .state
-            .context
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
-        Some(
-            context
-                .session()?
-                .active_tools()
-                .iter()
-                .map(|name| name.to_string())
-                .collect(),
-        )
-    }
-
-    /// The discovery tools the configured exposures ask for and the registry
-    /// does not have active (upstream `ensureDiscoveryActive`,
-    /// index.ts:498-537): `codemode` when some enabled server exposes
-    /// `codemode` (unless the `mcp.json` `autoEnableCodemode` flag is false,
-    /// default true), `tool_search` for `deferred`. Each is activated only
-    /// when a REGISTERED tool of that name declares a reach (`reachesTools`),
-    /// so another extension's tool of the same name is never activated; the
-    /// names are appended to `active`, never replacing it.
-    ///
-    /// The presence probe calls the tool's hook with an empty input object
-    /// (upstream tests that the hook exists, not what it returns; for both
-    /// reaching builtins every input yields `Some`).
-    pub fn discovery_tools_to_activate(
-        &self,
-        registry: &ToolRegistry,
-        active: &[String],
-    ) -> Vec<String> {
-        self.discovery_activation(registry, active).activate
-    }
-
-    /// The full [`Self::discovery_tools_to_activate`] decision (upstream's
-    /// `ensureDiscoveryActive` locals): the names to activate plus the flags
-    /// its one-shot unreachable warning reads. `active` is the EFFECTIVE
-    /// active set (upstream `pi.getActiveTools()`).
-    pub fn discovery_activation(
-        &self,
-        registry: &ToolRegistry,
-        active: &[String],
-    ) -> DiscoveryActivation {
-        let auto_enable_codemode = self.state.auto_enable_codemode();
-        let exposures: Vec<McpExposure> = self
-            .enabled_servers()
-            .iter()
-            .flat_map(|entry| {
-                configured_exposures_with_builtin_tools(
-                    &entry.config,
-                    self.state.builtin_tools_for(&entry.name),
-                )
-            })
-            .collect();
-        let needs_codemode = exposures.contains(&McpExposure::Codemode);
-        let needs_tool_search = exposures.contains(&McpExposure::Deferred);
-        let declares_reach = |name: &str| {
-            registry.get(name).is_some_and(|tool| {
-                tool.reaches_tools(&JsonValue::Object(Default::default()))
-                    .is_some()
-            })
-        };
-        let has_codemode = declares_reach(crate::plugins::builtin::CODEMODE_TOOL_NAME);
-        let has_tool_search = declares_reach(crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME);
-        let mut activate = Vec::new();
-        if !needs_codemode && !needs_tool_search {
-            return DiscoveryActivation {
-                activate,
-                needs_codemode,
-                needs_tool_search,
-                has_codemode,
-                has_tool_search,
-                auto_enable_codemode,
-            };
-        }
-        if needs_codemode
-            && auto_enable_codemode
-            && has_codemode
-            && !active
-                .iter()
-                .any(|name| name == crate::plugins::builtin::CODEMODE_TOOL_NAME)
-        {
-            activate.push(crate::plugins::builtin::CODEMODE_TOOL_NAME.to_owned());
-        }
-        if needs_tool_search
-            && has_tool_search
-            && !active
-                .iter()
-                .any(|name| name == crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME)
-        {
-            activate.push(crate::plugins::builtin::TOOL_SEARCH_TOOL_NAME.to_owned());
-        }
-        DiscoveryActivation {
-            activate,
-            needs_codemode,
-            needs_tool_search,
-            has_codemode,
-            has_tool_search,
-            auto_enable_codemode,
-        }
-    }
-
-    /// The servers a tool call waits for before it runs (upstream the mcp
-    /// `tool_call` handler, index.ts:1191-1209): the servers the called tool's
-    /// reach matches, every enabled server for the aggregate resource tools
-    /// ([`crate::mcp::registry::MCP_RESOURCE_TOOLS`], upstream
-    /// `RESOURCE_TOOL_NAMES`), else only the server that owns the called MCP
-    /// tool (upstream `toolOwners`). Empty for a tool that reaches no MCP tool.
-    ///
-    /// The reach comes from the registry's synchronous mirror
-    /// ([`AgentTool::reaches_tools`]): for a JS extension tool that is the
-    /// registry-export snapshot, so a host with the runtime at hand resolves
-    /// the LIVE per-call value instead and calls
-    /// [`Self::waiting_servers_for_reach`]
-    /// (see [`Self::wait_for_tool_call`]).
-    pub fn waiting_servers(
-        &self,
-        registry: &ToolRegistry,
-        tool_name: &str,
-        input: &JsonValue,
-    ) -> Vec<String> {
-        let Some(tool) = registry.get(tool_name) else {
-            return Vec::new();
-        };
-        let reach = tool.reaches_tools(input);
-        self.waiting_servers_for_reach(tool_name, reach.as_ref())
-    }
-
-    /// [`Self::waiting_servers`] with the call's reach already resolved
-    /// (upstream `const reach = tool.reachesTools?.(event.input)`): the servers
-    /// the reach matches, else every enabled server for the aggregate resource
-    /// tools, else only the server that owns the called MCP tool. `None` is
-    /// upstream's `undefined` — the tool declares no reach for this call — and
-    /// falls through to the resource/owner rules.
-    pub fn waiting_servers_for_reach(
-        &self,
-        tool_name: &str,
-        reach: Option<&ToolReach>,
-    ) -> Vec<String> {
-        if let Some(reach) = reach {
-            return self.servers_for_reach(reach);
-        }
-        if crate::mcp::registry::MCP_RESOURCE_TOOLS.contains(&tool_name) {
-            return self
-                .enabled_servers()
-                .into_iter()
-                .map(|entry| entry.name)
-                .collect();
-        }
-        if crate::mcp::registry::is_mcp_tool_name(tool_name) {
-            let discovered = self.manager.discovered_tools();
-            if let Some(owner) = mcp_tool_owner(&discovered, tool_name) {
-                return vec![owner];
-            }
-        }
-        Vec::new()
-    }
-
-    /// Await the servers of [`Self::waiting_servers`], so their tools are
-    /// registered before the call runs (upstream `waitForServers`).
-    ///
-    /// The wait is READINESS-CACHED ([`McpManager::ensure_server_ready`]): a
-    /// server that is already connected and whose tool list is current — no
-    /// `notifications/tools/list_changed` and no reconnect since the last
-    /// successful discovery — is skipped without a `tools/list` round trip.
-    /// The per-server cache key and invalidation points live in
-    /// [`crate::mcp::manager`]; concurrent calls serialize on the per-server
-    /// single-flight discovery, and a failed server is returned from a
-    /// bounded error backoff instead of paying its connect timeout on every
-    /// call. The waits run CONCURRENTLY, so one unreachable server does not
-    /// serialize the healthy ones behind it.
-    ///
-    /// A discovery that actually runs is PUBLISHED
-    /// (`McpManager::ensure_server_ready` replaces the server's discovered
-    /// snapshot entry and marks the plugin registry dirty when the tool set
-    /// changed), so the rebuild the wait hooks anchor right after this loop
-    /// (`crate::agent_session::AgentSession::tool_call_wait_hook`, print's
-    /// `crate::coding_agent::print::print_tool_call_wait`) registers the
-    /// fresh `mcp__*` bridges for the next loadout. A ready server publishes
-    /// nothing: its bridges are already registered.
-    ///
-    /// A JS extension tool's reach hook is a function of the call's input and
-    /// lives in QuickJS, so it is evaluated here for THIS call through the
-    /// attached runtime (upstream evaluates it in the same `tool_call` handler,
-    /// which is in JS); the registry-export snapshot answers when no runtime is
-    /// attached or the probe fails.
-    ///
-    /// Returns the servers that were covered by the wait (observability/tests):
-    /// ready servers included, so the set stays the same as
-    /// [`Self::waiting_servers`]. pir note: the run's tool list is seeded once
-    /// per run (`crate::agent::agent_loop`), so a server discovered here
-    /// contributes its tools to the NEXT loadout rebuild, not to the call
-    /// already in flight; the awaited connection is what makes that call's
-    /// nested MCP dispatches succeed (`McpManager::call_tool` is lazy anyway).
-    pub async fn wait_for_tool_call(
-        &self,
-        registry: &ToolRegistry,
-        tool_name: &str,
-        input: &JsonValue,
-    ) -> Vec<String> {
-        // Upstream's `const tool = pi.getAllTools().find(...); if (!tool) return;`
-        let Some(tool) = registry.get(tool_name) else {
-            return Vec::new();
-        };
-        let live = self.live_js_reach(tool.as_ref(), tool_name, input).await;
-        let reach = live.unwrap_or_else(|| tool.reaches_tools(input));
-        let waiting = self.waiting_servers_for_reach(tool_name, reach.as_ref());
-        // Publish, not just probe: the wait hook's tail rebuild
-        // (`PluginHost::refresh_registry_if_changed`) only re-runs the
-        // registration pass when the discovery marked the registry dirty, so
-        // a server first reached here (failed session-start discovery, or
-        // registered mid-session) needs the snapshot write to have its tools
-        // registered. `ensure_server_ready` does that only when it actually
-        // discovers; a cached-ready server is a no-op.
-        let waits = waiting
-            .iter()
-            .map(|server| self.manager.ensure_server_ready(server));
-        // The waits must not block the call (a dead server never stalls the
-        // batch), but a failure must not vanish either: it is recorded on the
-        // server's connection state and in `mcp.log` by the manager. The
-        // backoff-cached error returns here too, so this is the one place a
-        // per-call failure is visible — report it once per distinct message
-        // (the diagnostic router collapses repeats).
-        let outcomes = futures_util::future::join_all(waits).await;
-        for (server, outcome) in waiting.iter().zip(outcomes) {
-            if let Err(error) = outcome {
-                crate::ext_diag!(
-                    "[ext] MCP server \"{}\" is unavailable: {}",
-                    server,
-                    crate::mcp::manager::bounded_reason(&error.to_string())
-                );
-            }
-        }
-        waiting
-    }
-
-    /// The live reach of a JS extension tool call (`None` when the tool is not
-    /// a JS tool declaring a `reachesTools` hook — then the registry's
-    /// synchronous mirror answers — or when the probe could not run).
-    async fn live_js_reach(
-        &self,
-        tool: &dyn AgentTool,
-        tool_name: &str,
-        input: &JsonValue,
-    ) -> Option<Option<ToolReach>> {
-        let extension = tool
-            .as_any()?
-            .downcast_ref::<crate::agent::tool_execution::ExtensionTool>()?;
-        if !extension.declares_js_reach() {
-            return None;
-        }
-        let runtime = self.js_handle()?;
-        js_call_reach(&runtime, tool_name, input).await.ok()
-    }
-
-    /// The attached JS runtime handle, when extensions are loaded.
-    fn js_handle(&self) -> Option<crate::extensions::ExtensionHandle> {
-        self.js
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 }
 
@@ -4315,23 +3320,6 @@ fn live_mcp_bridge_text_stats() -> (usize, usize) {
 
 static LIVE_MCP_TOOL_TEXT_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MCP_TOOL_TEXT_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-/// One MCP server tool, exposed as a native [`AgentTool`].
-pub struct McpToolBridge {
-    manager: Arc<McpManager>,
-    server: String,
-    tool: String,
-    /// Owned per live bridge (upstream `ExtensionTool`'s `Arc<str>` pattern):
-    /// a registry rebuild drops the previous bridges, releasing their text.
-    name: Arc<str>,
-    description: Arc<str>,
-    /// Bytes accounted in `LIVE_MCP_TOOL_TEXT_BYTES` (name + description).
-    text_bytes: usize,
-    parameters: Option<JsonValue>,
-    output_schema: Option<JsonValue>,
-    exposure: ToolExposure,
-    namespace: ToolNamespace,
-}
 
 impl Drop for McpToolBridge {
     fn drop(&mut self) {
@@ -4522,23 +3510,6 @@ impl AgentTool for McpToolBridge {
             }
         })
     }
-}
-
-/// Whether a MIME type renders as text (upstream `isTextMimeType`).
-fn is_text_mime_type(mime_type: Option<&str>) -> bool {
-    let Some(mime_type) = mime_type else {
-        return false;
-    };
-    let base = mime_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    base.starts_with("text/")
-        || base == "application/json"
-        || base.ends_with("+json")
-        || base.ends_with("+xml")
 }
 
 /// Whether a MIME type is an image the model can receive as an image block.
@@ -4915,16 +3886,8 @@ pub fn convert_mcp_result(server: &str, tool: &str, result: CallToolResult) -> T
 //   which tolerance-maps a server's method-not-found answer to an empty
 //   listing (upstream `withoutTemplates`).
 
-/// Which aggregate resource tool an [`McpResourceTool`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpResourceToolKind {
-    ListResources,
-    ListResourceTemplates,
-    ReadResource,
-}
-
 impl McpResourceToolKind {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::ListResources => crate::mcp::registry::LIST_MCP_RESOURCES_TOOL,
             Self::ListResourceTemplates => crate::mcp::registry::LIST_MCP_RESOURCE_TEMPLATES_TOOL,
@@ -4932,7 +3895,7 @@ impl McpResourceToolKind {
         }
     }
 
-    fn description(self) -> &'static str {
+    pub(crate) fn description(self) -> &'static str {
         match self {
             Self::ListResources => {
                 "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible."
@@ -4946,7 +3909,7 @@ impl McpResourceToolKind {
         }
     }
 
-    fn parameters(self) -> JsonValue {
+    pub(crate) fn parameters(self) -> JsonValue {
         match self {
             Self::ReadResource => serde_json::json!({
                 "type": "object",
@@ -4980,7 +3943,7 @@ impl McpResourceToolKind {
         }
     }
 
-    fn output_schema(self) -> JsonValue {
+    pub(crate) fn output_schema(self) -> JsonValue {
         let optional_string = serde_json::json!({ "type": "string" });
         let listing_errors = serde_json::json!({
             "type": "array",
@@ -5165,23 +4128,6 @@ impl AgentTool for McpResourceTool {
                 McpResourceToolKind::ReadResource => read_mcp_resource(&manager, &arguments).await,
             }
         })
-    }
-}
-
-/// `stringArgument` (resources.ts:158-164): non-strings are an error, absent /
-/// empty / whitespace-only values are `None`.
-fn resource_string_argument(args: &JsonValue, key: &str) -> Result<Option<String>, String> {
-    match args.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::String(text)) => {
-            let trimmed = text.trim();
-            Ok(if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            })
-        }
-        Some(_) => Err(format!("{key} must be a string")),
     }
 }
 
@@ -5665,3 +4611,44 @@ async fn read_mcp_resource(manager: &McpManager, args: &JsonValue) -> ToolResult
     });
     resource_tool_result(tool, Some(&name), text, payload)
 }
+// Sub-module surfaces: the MCP layers below the facade keep their historical
+// paths through these glob re-exports; siblings reach them via `super::`.
+
+mod bounded;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use bounded::*;
+mod command_ui;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use command_ui::*;
+mod commands;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use commands::*;
+mod content;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use content::*;
+mod convert;
+pub use convert::*;
+mod discovery;
+pub use discovery::*;
+mod manager;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use manager::*;
+mod plugin_agent;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use plugin_agent::*;
+mod plugin_config;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use plugin_config::*;
+mod plugin_exposure;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use plugin_exposure::*;
+mod reach;
+pub use reach::*;
+mod resources;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use resources::*;
+mod state;
+#[allow(unused_imports)] // crate-visible items only
+pub(crate) use state::*;
+mod tool_bridge;
+pub use tool_bridge::*;

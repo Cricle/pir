@@ -97,7 +97,7 @@ export const SITE_INFO_FALLBACK: SiteInfo = {
   docs_url: 'https://docs.rs/pir-sdk',
   crates_url: 'https://crates.io/crates/pir-sdk',
   langs: ['en', 'zh'],
-  catalog: { providers: 43, models: 1775 },
+  catalog: { providers: 43, models: 1780 },
   oauth_providers: 9,
 }
 

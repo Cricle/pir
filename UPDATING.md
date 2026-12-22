@@ -30,8 +30,7 @@ in `pir` and is recorded as N/A.
 
 ## 2. Classify every candidate commit
 
-`docs/upstream-drift-status.md` (archived) established the method; keep using
-it:
+The method (established by the earlier drift audits) is:
 
 - **Landed** — the behavior exists in `pir`; cite `crates/...:line`.
 - **Partial** — part exists; say exactly what is missing.
@@ -42,8 +41,9 @@ it:
   resolve it before closing the wave.
 
 A commit is only `Landed` with a real grep hit. Never infer from the subject
-line alone. Write the result to `docs/upstream-drift-status-<tag>.md`, one line
-per commit, so the next wave can diff its own conclusions.
+line alone. Record the result for the wave (one line per commit) in the
+`Upstream sync (pi <tag>)` section of `CHANGELOG.md`, so the next wave can diff
+its own conclusions.
 
 ## 3. Map through MAPPING.md
 
@@ -54,8 +54,8 @@ record which.
 
 ## 4. Port with tests
 
-Every ported behavior carries a regression test in `tests/` (see
-`docs/archive/test-harness-map.md` for which merged harness includes a file).
+Every ported behavior carries a regression test in `tests/` (run
+`scripts/which_harness.sh <suite>` to find which merged harness includes a file).
 New test files must be registered in the matching `tests/g_*.rs` group and
 regenerated with `scripts/gen_merged_tests.ps1`; `autotests = false` means an
 unregistered file never runs.

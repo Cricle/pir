@@ -1134,18 +1134,30 @@ impl ToolUpdateDedupe {
     /// this module).
     #[doc(hidden)]
     pub fn record(&mut self, fingerprint: String) {
+        self.record_digest(fingerprint_key(&fingerprint));
+    }
+
+    /// Record one already-digested update identity (the production path:
+    /// [`tool_update_digest`] hashes the same bytes without building the
+    /// `String` the test seam above uses).
+    pub(super) fn record_digest(&mut self, digest: u128) {
         let now = std::time::Instant::now();
         self.inserts_since_prune += 1;
         if self.inserts_since_prune >= Self::PRUNE_EVERY {
             self.prune(now);
         }
-        self.seen.insert(fingerprint_key(&fingerprint), now);
+        self.seen.insert(digest, now);
     }
 
     /// Whether `fingerprint` was already delivered in this run.
     #[doc(hidden)]
     pub fn contains(&self, fingerprint: &str) -> bool {
         self.seen.contains_key(&fingerprint_key(fingerprint))
+    }
+
+    /// [`Self::contains`] for an already-digested identity.
+    pub(super) fn contains_digest(&self, digest: u128) -> bool {
+        self.seen.contains_key(&digest)
     }
 
     /// Drop every recorded fingerprint (stream detach).
@@ -1274,41 +1286,115 @@ pub fn tool_update_fingerprint(event: &SdkEvent) -> Option<String> {
     else {
         return None;
     };
-    let mut partial = partial;
+    let partial = stripped_partial(partial);
+    Some(format!("{tool_call_id}\u{1f}{partial}"))
+}
+
+/// The tool-defined partial with the scheduler's identity stamps removed.
+/// Borrowed unless a stamp was actually present (only plugin-host bridge
+/// payloads carry them).
+fn stripped_partial(partial: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
     let needs_strip = partial.as_object().is_some_and(|object| {
         ["toolCallId", "toolName", "parentToolCallId", "args"]
             .iter()
             .any(|key| object.contains_key(*key))
     });
-    let stripped;
-    if needs_strip {
-        // Only the plugin-host bridge payload carries scheduler identity
-        // stamps; clone in that rare case instead of cloning every loop
-        // update's (potentially large) partial just to remove absent keys.
-        let mut value = partial.clone();
-        if let Some(object) = value.as_object_mut() {
-            object.remove("toolCallId");
-            object.remove("toolName");
-            object.remove("parentToolCallId");
-            object.remove("args");
-        }
-        stripped = value;
-        partial = &stripped;
+    if !needs_strip {
+        return std::borrow::Cow::Borrowed(partial);
     }
-    Some(format!("{tool_call_id}\u{1f}{partial}"))
+    // Only the plugin-host bridge payload carries scheduler identity stamps;
+    // clone in that rare case instead of cloning every loop update's
+    // (potentially large) partial just to remove absent keys.
+    let mut value = partial.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("toolCallId");
+        object.remove("toolName");
+        object.remove("parentToolCallId");
+        object.remove("args");
+    }
+    std::borrow::Cow::Owned(value)
+}
+
+/// Allocation-free digest of [`tool_update_fingerprint`].
+///
+/// The String fingerprint serialized the whole partial with `format!` on every
+/// streaming tool update — and twice per update when the plugin-host bridge
+/// observed the same payload. This hashes the same bytes directly into the two
+/// `DefaultHasher` passes the dedupe set keys on, so the identities match
+/// exactly (`tool_update_fingerprint` is the reference and stays the test
+/// seam), with no intermediate allocation.
+///
+/// Byte-exactness matters beyond tidiness: [`ToolUpdateDedupe`] has one `seen`
+/// map, reached both by this digest and by the `record`/`contains` test seam,
+/// which keys on `fingerprint_key(&tool_update_fingerprint(..))`. A digest
+/// that hashed `tool_call_id` as a `str` would fold the `str` impl's `0xff`
+/// terminator into the middle of the sequence and land in a DIFFERENT key
+/// space than the seam — silently turning seam assertions into no-ops.
+fn tool_update_digest(event: &SdkEvent) -> Option<u128> {
+    let SdkEvent::ToolExecutionUpdate {
+        tool_call_id,
+        partial,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let partial = stripped_partial(partial);
+    Some(fingerprint_u128(|hasher| {
+        // Byte-for-byte the sequence `format!("{tool_call_id}\u{1f}{partial}")`
+        // hashes: `str::hash` is `write(bytes)` + `write_u8(0xff)`, so the
+        // terminator belongs at the END of the whole string, not after the id.
+        use std::hash::Hasher as _;
+        hasher.write(tool_call_id.as_bytes());
+        hasher.write_u8(0x1f);
+        write_json_into(partial.as_ref(), hasher);
+        hasher.write_u8(0xff);
+    }))
+}
+
+/// Feed one JSON value's `Display` bytes into `hasher` without building the
+/// string. A serialization failure cannot leave a half-mixed digest visible:
+/// the value came from a live event, and `Display`/`to_writer` agree on
+/// everything serde_json can represent.
+fn write_json_into(value: &serde_json::Value, hasher: &mut impl std::hash::Hasher) {
+    struct HashWriter<'a, H: std::hash::Hasher>(&'a mut H);
+    impl<H: std::hash::Hasher> std::io::Write for HashWriter<'_, H> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(hasher);
+    // `to_writer` cannot fail on a `Value` into an infallible writer.
+    let _ = serde_json::to_writer(&mut writer, value);
+}
+
+/// Two independently seeded `DefaultHasher` passes, matching
+/// [`fingerprint_key`]'s 128-bit key construction.
+fn fingerprint_u128(feed: impl Fn(&mut std::collections::hash_map::DefaultHasher)) -> u128 {
+    use std::hash::Hasher as _;
+    let mut lower = std::collections::hash_map::DefaultHasher::new();
+    feed(&mut lower);
+    let mut upper = std::collections::hash_map::DefaultHasher::new();
+    upper.write_u8(0xa5);
+    feed(&mut upper);
+    ((upper.finish() as u128) << 64) | lower.finish() as u128
 }
 
 /// Record a `ToolExecutionUpdate` the loop projection is about to deliver as
 /// this run's authoritative copy. A later bridge push of the same update is
 /// then skipped. Called only while a prompt stream is attached.
 pub(crate) fn record_loop_tool_update(sink: &SharedSink, event: &SdkEvent) {
-    let Some(fingerprint) = tool_update_fingerprint(event) else {
+    let Some(digest) = tool_update_digest(event) else {
         return;
     };
     sink.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .loop_tool_updates
-        .record(fingerprint);
+        .record_digest(digest);
 }
 
 /// Deliver one loop-projected `ToolExecutionUpdate` and record its
@@ -1328,7 +1414,7 @@ pub(crate) fn record_loop_tool_update(sink: &SharedSink, event: &SdkEvent) {
 /// `tests/suites/sdk_event_units.rs` (backpressure exactly-once).
 #[doc(hidden)]
 pub fn deliver_loop_tool_update(sink: &SharedSink, event: SdkEvent) -> bool {
-    let fingerprint = tool_update_fingerprint(&event);
+    let digest = tool_update_digest(&event);
     let mut guard = sink
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1344,8 +1430,8 @@ pub fn deliver_loop_tool_update(sink: &SharedSink, event: SdkEvent) -> bool {
         sender.try_send(event).is_ok()
     };
     if sent {
-        if let Some(fingerprint) = fingerprint {
-            guard.loop_tool_updates.record(fingerprint);
+        if let Some(digest) = digest {
+            guard.loop_tool_updates.record_digest(digest);
         }
     }
     sent
@@ -1376,8 +1462,8 @@ where
     let Some(event) = project() else {
         return;
     };
-    if let Some(fingerprint) = tool_update_fingerprint(&event) {
-        if guard.loop_tool_updates.contains(&fingerprint) {
+    if let Some(digest) = tool_update_digest(&event) {
+        if guard.loop_tool_updates.contains_digest(digest) {
             return;
         }
     }

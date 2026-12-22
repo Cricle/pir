@@ -79,6 +79,11 @@ pub mod native_host;
 pub use models::cycle_index;
 pub use models::scoped_cycle_target;
 mod notifications;
+// The print host builds its own session-event subscriber list
+// (`coding_agent::print::background`) and addresses the handle through this
+// re-export; every other module names the type via `notifications::`.
+#[cfg(feature = "print")]
+pub(crate) use notifications::SessionEventHandlers;
 mod prompt_tools;
 pub(crate) use prompt_tools::{declared_tool_infos, rust_hidden_declarations};
 // The only consumer is print mode's plugin session-event bridge
@@ -103,6 +108,11 @@ mod settle;
 #[doc(hidden)]
 pub use settle::PersistLedger;
 mod stats;
+// The SDK's paged-prefix fold reuses the per-message/per-usage accounting so
+// there is one stats implementation (see `sdk::agent`'s `fold_entry_stats`).
+// Gated on `sdk`: without the facade nothing else reaches these.
+#[cfg(feature = "sdk")]
+pub(crate) use stats::{add_stored_message_to_stats, add_usage_to_stats};
 mod stream;
 mod tool_repair;
 mod tools;
@@ -965,7 +975,11 @@ pub struct AgentSession {
     /// `queue_update` / `compaction_start` / `compaction_end` /
     /// `bash_execution_update` flow here — the events the agent-loop
     /// [`AgentEvent`] enum cannot carry (the loop event stream is unchanged).
-    session_events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    ///
+    /// The list carries the aggregate `entry_appended` interest too, so the
+    /// append hot path reads one atomic instead of a process-wide map (see
+    /// `notifications::SessionEventHandlers`).
+    session_events: Arc<notifications::SessionEventHandlers>,
     /// Whether a compaction run is in flight (upstream `isCompacting`):
     /// set around EVERY compaction run (manual / threshold / overflow).
     /// `Arc` so the loop's compaction hook (a `'static` closure) can flip it.

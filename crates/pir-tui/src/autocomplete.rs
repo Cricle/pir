@@ -1293,12 +1293,11 @@ fn extract_path_prefix(text: &str, force: bool) -> Option<String> {
     None
 }
 
-/// Expand `~`/`~/` against `$HOME` (`$USERPROFILE` on Windows).
+/// Expand `~`/`~/` against the shared home-directory resolution
+/// (`pir_ai_types::paths::home_dir`): Windows prefers `USERPROFILE`,
+/// everywhere else prefers `HOME`, and empty values are skipped.
 fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .map(PathBuf::from)
+    pir_core::ai::types::paths::home_dir()
 }
 
 fn expand_home(path: &str) -> String {

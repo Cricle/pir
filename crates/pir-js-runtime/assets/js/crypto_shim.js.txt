@@ -544,6 +544,15 @@ function pirNotXof(algo, length) {
   return error;
 }
 
+/// Largest buffer a crypto host function will allocate.
+///
+/// Mirrors `pir_node/modules/crypto.rs::MAX_HOST_BUFFER_BYTES`. Node's own
+/// window for `outputLength` / `randomBytes` is 2^32-1, but those bytes are
+/// allocated on the RUST heap, outside the QuickJS memory cap — so a script
+/// could ask for gigabytes. The host refuses beyond this bound; checking here
+/// first names the offending option instead of surfacing a generic failure.
+const PIR_MAX_HOST_BUFFER_BYTES = 64 * 1024 * 1024;
+
 /// Node's `validateInteger(options.outputLength, …)` window (0..2^32-1). The
 /// non-integer spelling covers NaN/Infinity/fractions exactly like
 /// internal/validators.
@@ -566,6 +575,12 @@ function pirParseHashOutputLength(options) {
   }
   if (!Number.isInteger(value) || value < 0 || value > 4294967295) {
     throw pirHashOutputRange(value);
+  }
+  if (value > PIR_MAX_HOST_BUFFER_BYTES) {
+    throw pirOutOfRange(
+      "options.outputLength",
+      "<= " + PIR_MAX_HOST_BUFFER_BYTES,
+      value);
   }
   return value;
 }
@@ -1132,6 +1147,9 @@ function pirOneShotOutputLength(value) {
   if (value < 0 || value > 4294967295) {
     throw pirOutOfRange("outputLength", ">= 0 && <= 4294967295", value);
   }
+  if (value > PIR_MAX_HOST_BUFFER_BYTES) {
+    throw pirOutOfRange("outputLength", "<= " + PIR_MAX_HOST_BUFFER_BYTES, value);
+  }
   return value;
 }
 
@@ -1140,6 +1158,9 @@ function randomBytes(size, callback) {
   // ERR_INVALID_ARG_TYPE, then the range check covers NaN/negative/Infinity
   // and the 2^31-1 allocation cap.
   const count = pirAssertSize(size, 1, 0, Infinity);
+  if (count > PIR_MAX_HOST_BUFFER_BYTES) {
+    throw pirOutOfRange("size", "<= " + PIR_MAX_HOST_BUFFER_BYTES, count);
+  }
   if (callback !== undefined) pirValidateFunction(callback, "callback");
   if (callback === undefined) return pirRandomBytes(count);
   microtaskRandom(count, callback);

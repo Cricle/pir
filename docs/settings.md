@@ -47,10 +47,10 @@ deleted. The four flags all default to `false`.
 | Key | Purpose |
 |---|---|
 | `sessionDir` | Session root override |
-| `sessionRetention` | `maxAgeDays` / `maxSessions` / `maxBytes` (drives `pir sessions prune`) |
-| `compaction` | Auto-compaction thresholds |
-| `branchSummary` | Branch-summarization behavior |
-| `queueMode`, `steeringMode`, `followUpMode` | Input queueing (`one-at-a-time` vs `all`) |
+| `sessionRetention` | `enabled` (default false, run at startup), `maxAgeDays` (30), `maxSessions` (500), `maxBytes` (2 GiB) — drives `pir sessions prune` |
+| `compaction` | `enabled` (true), `reserveTokens` (16384), `keepRecentTokens` (20000), `modelOverrides` keyed by exact `provider/modelId` |
+| `branchSummary` | `reserveTokens` (16384); `skipPrompt` (false) skips the "Summarize branch?" prompt and defaults to no summary |
+| `queueMode`, `steeringMode`, `followUpMode` | Input queueing (`one-at-a-time` vs `all`); `steeringMode` and `followUpMode` default to `one-at-a-time` |
 | `checkpoint` (via `checkpoint` subcommand) | Per-session file checkpoint policy |
 
 ## Resources
@@ -69,10 +69,10 @@ deleted. The four flags all default to `false`.
 
 | Key | Purpose |
 |---|---|
-| `transport` | Provider transport tuning |
-| `retry` | Retry policy (`maxRetries`, delay caps, `timeoutMs`) |
+| `transport` | Provider transport tuning (`auto` by default) |
+| `retry` | Retry policy: `enabled` (true), `maxRetries` (3), `baseDelayMs` (2000, exponential 2s/4s/8s), `maxAgentDelayMs` (60000), and `provider.timeoutMs` / `provider.maxRetries` / `provider.maxRetryDelayMs` (60000); `maxDelayMs` is deprecated in favor of `provider.maxRetryDelayMs` |
 | `httpProxy`, `httpIdleTimeoutMs` | HTTP proxy and idle timeout |
-| `websocketConnectTimeoutMs`, `websockets`, `cacheWarming` | WebSocket and cache-warming controls |
+| `websocketConnectTimeoutMs`, `websockets`, `cacheWarming` | WebSocket and cache-warming controls (`cacheWarming` defaults to `idle`) |
 | `sessionShareDestination` | Where shared sessions go |
 
 ## Terminal and TUI
@@ -83,11 +83,11 @@ deleted. The four flags all default to `false`.
 | `tuiMode` | Fullscreen vs inline |
 | `fullscreenExitOutput`, `fullscreenScrollbar`, `fullscreenCopyOnSelect`, `fullscreenWheelScrollLines` | Fullscreen behavior |
 | `keybindings` | Keybinding overrides ([tui.md](tui.md#keybindings)) |
-| `terminal` | Terminal capability overrides |
-| `images` | Inline-image limits and resize |
-| `markdown` | Markdown rendering options |
+| `terminal` | Terminal capability overrides: `showImages` (true), `imageWidthCells` (60), `clearOnShrink` (false), `showTerminalProgress` (false), `hyperlinks`, `images`, `trueColor` |
+| `images` | `autoResize` (true; resize to 2000x2000 max), `blockImages` (false; never send images to providers) |
+| `markdown` | `codeBlockIndent`, `mermaid` (`streaming` by default) |
 | `editorPaddingX`, `outputPad`, `autocompleteMaxVisible`, `showHardwareCursor` | Editor/layout |
-| `externalEditor`, `shellPath`, `shellCommandPrefix`, `shellPool` | Shell and editor integration |
+| `externalEditor`, `shellPath`, `shellCommandPrefix`, `shellPool` | Shell and editor integration (`shellPool`: one long-lived pooled shell reused across calls, commands isolated in subshells) |
 | `quietStartup`, `collapseChangelog` | Startup noise |
 
 ## Trust and telemetry
@@ -145,6 +145,13 @@ also shrink tool output.
 `--tools`, `tool_search`, MCP, or nested calls. `tools.broadSearchGuard`
 (default `true`) rejects whole-filesystem searches; set it to `false` only when
 a workflow intentionally needs them.
+
+`efficient` also changes the four pir-only `<rules>` bullets: it keeps the three
+that mirror hard gates (read-before-edit, literal paths, broad-search) and omits
+only the advisory final self-check ("Before finishing, re-read the task
+specification…"), which has no matching tool/agent gate. `performance.promptCache`
+(`auto` default, `off`) controls whether OpenAI-compatible providers receive
+cache hints.
 
 `PIR_READ_BEFORE_EDIT` controls the read gate in both profiles:
 

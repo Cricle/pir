@@ -28,6 +28,7 @@ use rquickjs::prelude::Opt;
 use rquickjs::{Constructor, Ctx, Object, Result, String as JsString, Type, TypedArray, Value};
 
 use super::NodeState;
+use crate::pir_node::error::NodeError;
 use crate::pir_node::modules::crypto::{HashState, HmacState};
 
 /// Fetch the Node runtime, cloning the `Arc` out of userdata (the guard is
@@ -292,10 +293,10 @@ impl Session {
         }
     }
 
-    fn finish(self, output_length: Option<usize>) -> Vec<u8> {
+    fn finish(self, output_length: Option<usize>) -> std::result::Result<Vec<u8>, NodeError> {
         match self {
             Self::Hash(state) => state.finish(output_length),
-            Self::Hmac(state) => state.finish(),
+            Self::Hmac(state) => Ok(state.finish()),
         }
     }
 }
@@ -440,7 +441,11 @@ pub(super) fn crypto_hash_final<'js>(
     let Some(session) = take_session(&ctx, handle) else {
         return Ok(Value::new_undefined(ctx));
     };
-    let bytes = session.finish(output_length_arg(output_length));
+    // An over-budget XOF length is a script error, not a crash: report it the
+    // same way an unknown algorithm is reported (the shim falls back / throws).
+    let Ok(bytes) = session.finish(output_length_arg(output_length)) else {
+        return Ok(Value::new_undefined(ctx));
+    };
     match encoding.0.as_deref() {
         Some("hex") => js_text(&ctx, crate::pir_node::modules::crypto::encode_hex(&bytes)),
         Some("base64") => js_text(

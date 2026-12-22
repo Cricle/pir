@@ -69,18 +69,11 @@ use pir::session_manager::SessionManager;
 fn hooks_doc() -> String {
     // `hooks.md` is the live handbook page: it carries the machine-checked
     // event matrix that `crates/pir-core/src/plugins/coverage.rs` is compared
-    // against, so it lives next to the other handbook pages. The archived path
-    // stays as a fallback for checkouts that predate the move.
+    // against, so it lives next to the other handbook pages.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let candidates = [
-        root.join("docs/hooks.md"),
-        root.join("docs/archive/superseded/hooks.md"),
-    ];
-    let path = candidates
-        .iter()
-        .find(|path| path.exists())
-        .unwrap_or_else(|| panic!("hooks coverage doc not found at any of {candidates:?}"));
-    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    let path = root.join("docs/hooks.md");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
 /// The events of one `<!-- marker --> ... <!-- /marker -->` block, in file

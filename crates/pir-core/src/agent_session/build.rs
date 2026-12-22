@@ -674,7 +674,7 @@ impl AgentSession {
         let session_handle = config
             .session
             .map(|session| Arc::new(tokio::sync::Mutex::new(session)));
-        let session_events_handle = Arc::new(std::sync::RwLock::new(Vec::new()));
+        let session_events_handle = Arc::new(notifications::SessionEventHandlers::new());
         let follow_up_inbox_handle = Inbox::new();
         let background_follow_up_inbox_handle = Inbox::new();
         let session_state_handle = Arc::new(AtomicU8::new(SESSION_IDLE));

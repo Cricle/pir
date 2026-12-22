@@ -110,6 +110,16 @@ const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 /// socket, and a bounded body window; EMFILE is the Node-shaped resource error.
 const MAX_FETCHES: usize = 64;
 
+/// Default TOTAL deadline for one `fetch`, applied when the caller passes no
+/// `timeoutMs`.
+///
+/// Without it the request had no bound at all: a host that accepts the socket
+/// and never answers parked the worker (and one of the [`MAX_FETCHES`] slots)
+/// forever, so 64 such requests wedged the surface permanently. 300 s is far
+/// beyond any real extension request while still guaranteeing progress; a
+/// caller that needs longer passes `timeoutMs` explicitly.
+const DEFAULT_FETCH_TIMEOUT_MS: u64 = 300_000;
+
 /// Upper bound of one `fetchPoll` wait. The JS loop asks for a smaller slice
 /// so the runtime thread is never parked for long, and this wait is what paces
 /// a waiting body consumer: once the headers were reported, an empty poll
@@ -298,12 +308,16 @@ fn handle_by_id(id: u64) -> Result<Arc<FetchHandle>, FnError> {
         .ok_or_else(|| FnError::new("ESRCH", format!("no fetch with id {id}")))
 }
 
-/// Shared `reqwest` client: no overall timeout (cancellation owns the
-/// lifetime), default redirect policy (up to 10, matching `fetch`).
+/// Shared `reqwest` client: no overall timeout (the per-request deadline
+/// lives in [`RequestSpec::timeout_ms`], which always has a value), a bounded
+/// CONNECT timeout so a black-holed address cannot park a worker before the
+/// request even starts, and the default redirect policy (up to 10, matching
+/// `fetch`).
 fn shared_client() -> Result<&'static reqwest::Client, FnError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
             .user_agent(concat!("pir-extensions/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| error.to_string())
@@ -441,7 +455,16 @@ fn fetch_start(payload: &JsonValue, generation: u64) -> OpResult {
             })
             .transpose()?
     };
-    let timeout_ms = payload.get("timeoutMs").and_then(JsonValue::as_u64);
+    // `0` is not a usable deadline (it would abort instantly), so treat it as
+    // "unset" too; everything else keeps the caller's value, including values
+    // above the default.
+    let timeout_ms = Some(
+        payload
+            .get("timeoutMs")
+            .and_then(JsonValue::as_u64)
+            .filter(|timeout| *timeout > 0)
+            .unwrap_or(DEFAULT_FETCH_TIMEOUT_MS),
+    );
     let no_redirect = payload
         .get("noRedirect")
         .and_then(JsonValue::as_bool)
@@ -1497,10 +1520,13 @@ impl ConnReader<'_> {
             if size == 0 {
                 break;
             }
-            if total + size > max_total {
-                return Err(ConnFail::TooLarge);
-            }
-            total += size;
+            // Checked: both values are attacker-controlled (the size comes
+            // from a hex line), so `total + size` could wrap past the body cap
+            // in a release build and let the reader keep going.
+            total = match total.checked_add(size) {
+                Some(total) if total <= max_total => total,
+                _ => return Err(ConnFail::TooLarge),
+            };
             // Read the chunk through the shared buffer in bounded windows so
             // large chunks stream instead of buffering whole.
             let mut remaining = size;
@@ -1872,13 +1898,25 @@ fn server_close(payload: &JsonValue) -> OpResult {
 }
 
 fn write_response(stream: &mut TcpStream, response: &ServerResponseMsg) {
+    // Every value below is script-controlled, so nothing may carry a line
+    // break into the head: a `\r\n` in the status message or in a header
+    // name/value would terminate the head early and inject arbitrary response
+    // lines (Node rejects these through `validateHeaderName`/`validateHeaderValue`
+    // and `STATUS_CODES`; this is the equivalent guard at the one place the
+    // bytes are serialized).
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
-        response.status, response.status_message
+        response.status,
+        sanitize_status_message(&response.status_message)
     );
     let mut has_content_length = false;
     let mut has_connection = false;
     for (name, value) in &response.headers {
+        if !is_valid_header_name(name) || value.contains(['\r', '\n']) {
+            // A malformed pair is DROPPED rather than made fatal: the response
+            // is already being written and a panic here would tear the socket.
+            continue;
+        }
         match name.to_ascii_lowercase().as_str() {
             "content-length" => has_content_length = true,
             "connection" => has_connection = true,
@@ -1903,6 +1941,40 @@ fn write_response(stream: &mut TcpStream, response: &ServerResponseMsg) {
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&response.body);
     let _ = stream.flush();
+}
+
+/// The status-line reason phrase with any line break (or control character)
+/// replaced. An empty message keeps the line syntactically valid.
+fn sanitize_status_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+/// Whether `name` is an RFC 7230 `token` — the only shape a header name may
+/// take. `:`, spaces and line breaks are all rejected.
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            ) || byte.is_ascii_alphanumeric()
+        })
 }
 
 // ---------------------------------------------------------------------------

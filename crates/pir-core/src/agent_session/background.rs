@@ -130,6 +130,16 @@ pub struct BackgroundRegistry {
     in_flight: AtomicUsize,
     /// Wakes [`Self::wait_for_idle`] waiters on every count change.
     idle: tokio::sync::Notify,
+    /// Runtime detached calls are spawned onto, when the host supplied one.
+    ///
+    /// A host that polls a prompt on a throw-away runtime (the SDK's streaming
+    /// path) must hand its long-lived runtime here: `Handle::current()` would
+    /// tie a detached call to the prompt, and a call still running when the
+    /// prompt settles would be dropped with that runtime — no completion, no
+    /// `BackgroundToolEnd`, nothing persisted. `None` keeps the historical
+    /// "spawn on the calling runtime" behavior for hosts that own one
+    /// (TUI worker, print, server).
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 /// Bound of [`BackgroundRegistry::delivered`]. Completions are rare relative
@@ -233,7 +243,26 @@ impl BackgroundRegistry {
             commit: CommitTracker::new(),
             in_flight: AtomicUsize::new(0),
             idle: tokio::sync::Notify::new(),
+            runtime: Mutex::new(None),
         }
+    }
+
+    /// Bind the long-lived runtime detached calls spawn onto (see the field
+    /// docs). Called once by a host that drives prompts on a short-lived
+    /// runtime; replaces any previous binding.
+    pub fn set_runtime(&self, runtime: tokio::runtime::Handle) {
+        *self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime);
+    }
+
+    /// The bound long-lived runtime, if any.
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// This runtime's commit tracker (the agent loop installs it on
@@ -615,7 +644,7 @@ pub struct BackgroundDelivery {
     /// store-less host.
     persist: Option<BackgroundPersistFn>,
     /// Session-event subscribers (the RPC host / TUI / print host listen here).
-    session_events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+    session_events: Arc<notifications::SessionEventHandlers>,
     /// The follow-up queue, for streaming-time injection (§2.4.2).
     follow_up_inbox: Inbox,
     /// The session's run/compaction claim: only a RUNNING turn gets the
@@ -679,7 +708,7 @@ impl BackgroundDelivery {
     /// [`Self::with_plugins`].
     pub fn new(
         persist: Option<BackgroundPersistFn>,
-        session_events: Arc<std::sync::RwLock<Vec<SessionEventHandler>>>,
+        session_events: Arc<notifications::SessionEventHandlers>,
         follow_up_inbox: Inbox,
         session_state: Arc<AtomicU8>,
         extensions: Option<crate::extensions::ExtensionHandle>,
@@ -1021,6 +1050,13 @@ pub fn is_background_result_frame(text: &str) -> bool {
 /// spawns; `false` makes the scheduler synthesize the refusal error, never a
 /// silent foreground fallback. The abort signal installed in the registry is
 /// the CALL's own signal (already inside the future's [`ToolContext`]).
+///
+/// `runtime` is the LONG-LIVED handle the detached task must outlive the
+/// prompt run on. A host that drives one prompt on a throw-away runtime (the
+/// SDK's streaming path) passes its process-wide runtime here: `Handle::
+/// current()` would tie the task to the run, so a `background: true` call
+/// still running when the prompt settles would be dropped with that runtime
+/// (no completion, no `BackgroundToolEnd`, nothing persisted).
 pub fn background_sink(
     registry: Arc<BackgroundRegistry>,
     delivery: BackgroundDelivery,
@@ -1037,18 +1073,31 @@ pub fn background_sink(
         ) else {
             return false;
         };
-        // The batch only ever runs inside the agent loop's runtime; without
-        // one nothing can run the call in the background, so refuse (the
-        // future is dropped here — the call is answered with the refusal).
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            // Roll the reservation back: nothing adopted this call, and no
-            // task will ever release the delivery count (or the A1 gate). The
-            // drop of `slot` releases the count; the entry and its gate are
-            // released here explicitly.
-            if let Some(entry) = registry.settle(seq) {
-                registry.commit.release(&entry.commit);
+        // The task must run on a runtime that outlives the prompt. An
+        // explicit handle (the session's own long-lived runtime) wins; a
+        // hosted run's current runtime is the fallback. Without either
+        // nothing can run the call in the background, so refuse (the future
+        // is dropped here — the call is answered with the refusal).
+        //
+        // Read the binding per call, NOT at sink construction: the sink is
+        // installed during session build, and the SDK binds its long-lived
+        // runtime afterwards (the first stream). A construction-time snapshot
+        // would pin `None` and silently keep the prompt-runtime fallback.
+        let handle = match registry
+            .runtime()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
+            Some(handle) => handle,
+            None => {
+                // Roll the reservation back: nothing adopted this call, and no
+                // task will ever release the delivery count (or the A1 gate).
+                // The drop of `slot` releases the count; the entry and its
+                // gate are released here explicitly.
+                if let Some(entry) = registry.settle(seq) {
+                    registry.commit.release(&entry.commit);
+                }
+                return false;
             }
-            return false;
         };
         let registry = Arc::clone(&registry);
         let delivery = delivery.clone();
@@ -1174,6 +1223,15 @@ impl AgentSession {
     /// cancelled (the session-switch / Drop path, §2.5).
     pub fn abort_all_background(&self) -> usize {
         self.background.abort_all()
+    }
+
+    /// Bind the long-lived runtime detached (`background: true`) calls spawn
+    /// onto. A host that polls prompts on a throw-away runtime — the SDK's
+    /// streaming path — must call this with its process-wide runtime: the
+    /// fallback (`Handle::current()`) would tie the detached call to the
+    /// prompt, so it would be dropped, unpainted, when the prompt settles.
+    pub fn set_background_runtime(&self, handle: tokio::runtime::Handle) {
+        self.background.set_runtime(handle);
     }
 
     /// Snapshot of the in-flight background tool calls.

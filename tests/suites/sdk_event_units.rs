@@ -162,3 +162,90 @@ fn expired_fingerprints_are_pruned_and_memory_stays_bounded() {
         assert!(dedupe.contains(&format!("new-update-{index}")));
     }
 }
+
+/// Production delivery now fingerprints `(tool_call_id, partial)` straight
+/// into two hashers (no formatted string). The observable contract is
+/// unchanged: one update is delivered exactly once across the loop path and
+/// the bridge path, and a DIFFERENT partial under the same call id is a new
+/// update.
+#[tokio::test]
+async fn digest_delivery_keeps_exactly_once_semantics_across_both_paths() {
+    let sink = SharedSink::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sender = Some(tx);
+
+    // Loop copy delivers; the bridge copy of the SAME update must dedupe.
+    assert!(
+        deliver_loop_tool_update(&sink, update(1)),
+        "the first loop copy is delivered"
+    );
+    push_tool_update_from_bridge(&sink, || Some(update(1)));
+    match rx.recv().await {
+        Some(SdkEvent::ToolExecutionUpdate { partial, .. }) => {
+            assert_eq!(partial.get("seq").and_then(|v| v.as_i64()), Some(1));
+        }
+        other => panic!("expected the loop copy, got {other:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err(),
+        "the bridge copy of the same update is suppressed"
+    );
+
+    // A different partial under the same call id is a distinct update.
+    push_tool_update_from_bridge(&sink, || Some(update(2)));
+    match rx.recv().await {
+        Some(SdkEvent::ToolExecutionUpdate { partial, .. }) => {
+            assert_eq!(partial.get("seq").and_then(|v| v.as_i64()), Some(2));
+        }
+        other => panic!("expected the second update, got {other:?}"),
+    }
+
+    // And the fingerprint seam still agrees with the digest path: the same
+    // event recorded through `record` suppresses its bridge copy.
+    let mut dedupe = ToolUpdateDedupe::default();
+    let fingerprint = tool_update_fingerprint(&update(3)).expect("update fingerprint");
+    dedupe.record(fingerprint.clone());
+    assert!(dedupe.contains(&fingerprint));
+}
+
+/// The production path hashes straight into the dedupe map; the `record` /
+/// `contains` seam goes through `tool_update_fingerprint` + `fingerprint_key`.
+/// Both must land on the SAME key, or a delivered loop update would not
+/// suppress its bridge copy — and seam assertions would quietly become no-ops
+/// because `contains` would never observe what `deliver_loop_tool_update`
+/// recorded.
+///
+/// The cross-check must RECORD through the digest path and READ through the
+/// seam; recording and reading through the same API only proves it agrees
+/// with itself.
+#[tokio::test]
+async fn digest_and_fingerprint_seam_share_one_key_space() {
+    let event = update(11);
+    let fingerprint = tool_update_fingerprint(&event).expect("update fingerprint");
+
+    let sink = SharedSink::default();
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    sink.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sender = Some(tx);
+
+    // Record through the PRODUCTION path (the allocation-free digest).
+    assert!(
+        deliver_loop_tool_update(&sink, event.clone()),
+        "the first loop copy is delivered"
+    );
+
+    // Read through the SEAM (string fingerprint + fingerprint_key). If the
+    // digest hashed a different byte sequence, this is false.
+    let guard = sink
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        guard.loop_tool_updates.contains(&fingerprint),
+        "the digest path must record the same key the fingerprint seam reads"
+    );
+}
