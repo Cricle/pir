@@ -1137,8 +1137,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // went when it differs from the selection).
                     let prompt_tokens =
                         message.usage.input + message.usage.cache_read + message.usage.cache_write;
-                    app.cache_hit_rate = (prompt_tokens > 0)
-                        .then(|| (message.usage.cache_read as f64 / prompt_tokens as f64) * 100.0);
+                    app.cache_hit_rate = if prompt_tokens > 0 {
+                        Some((message.usage.cache_read as f64 / prompt_tokens as f64) * 100.0)
+                    } else {
+                        None
+                    };
                     let routed_differs = app.configured.as_ref().is_some_and(|configured| {
                         message.provider != configured.model.provider
                             || message.model != configured.model.id
