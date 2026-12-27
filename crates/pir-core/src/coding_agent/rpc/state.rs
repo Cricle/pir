@@ -241,6 +241,7 @@ impl RpcServerState {
     /// storage is swapped; if no session is attached yet (the handlers call
     /// `attached()` first, so this is only a defensive fallback), the process
     /// cwd is the best available root.
+    #[cfg(feature = "phone")]
     fn attached_cwd(&self) -> PathBuf {
         self.resource_env
             .read()
@@ -462,6 +463,8 @@ impl RpcServerState {
             "get_commands" => self.handle_get_commands(),
             // Phone host parity for pool children: the Files page uses the
             // same bounded, cwd-confined helpers the parent host answers.
+            // Without the phone feature these commands are unknown.
+            #[cfg(feature = "phone")]
             "phone_read_file" => {
                 self.attached()?;
                 let cwd = self.attached_cwd();
@@ -480,6 +483,7 @@ impl RpcServerState {
                     ),
                 ))
             }
+            #[cfg(feature = "phone")]
             "phone_list_dir" => {
                 self.attached()?;
                 let cwd = self.attached_cwd();

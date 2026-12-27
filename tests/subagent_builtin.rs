@@ -1102,7 +1102,7 @@ async fn bare_workspace_child_still_gets_the_default_preamble() {
         .clone()
         .expect("system prompt");
     assert!(
-        prompt.starts_with("You are an expert coding assistant"),
+        prompt.starts_with("You are a coding assistant running inside pir"),
         "prompt: {prompt}"
     );
     assert!(prompt.contains("<cwd>"), "prompt: {prompt}");
