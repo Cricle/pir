@@ -1,4 +1,4 @@
-import { contentToText } from "./formatters.js";
+import { contentToRawText, contentToText } from "./formatters.js";
 import {
   carryThinkingExpansionTo,
   clearSnapshotView,
@@ -11,11 +11,13 @@ import {
   transformMessage,
   upsertLiveTool,
 } from "./messages.js";
-import { closeSheet } from "./sheet-navigation.js";
+import { closeSheet, clearReviewRequest, openSheet } from "./sheet-navigation.js";
 import { renderSidebar, scheduleDeviceRefresh } from "./shell.js";
 import { renderSheet } from "./sheets-view.js";
+import { collectReviewItems } from "./review.js";
+import { clearFullTranscript, completeFullTranscript, failFullTranscript } from "./full-transcript.js";
 import { state } from "./state.js";
-import { refreshAll, refreshQuota, sendRpc } from "./transport.js";
+import { clearSessionCursor, readSessionCursor, refreshAll, refreshQuota, requestModeApprovals, requestModels, requestModes, sendRpc, writeSessionCursor } from "./transport.js";
 import {
   autoResizeTextarea,
   clearUiModal,
@@ -23,26 +25,239 @@ import {
   openUiModalForRequest,
   renderHeader,
   resetToken,
+  scrollMessagesToBottom,
+  setLoginBusy,
+  setLoginError,
   showBanner,
   showToast,
 } from "./ui.js";
 import { renderCommandSuggestions } from "./autocomplete-controller.js";
 import { renderAutocompleteItems } from "./autocomplete.js";
+import { loadOfflineQueue, prepareSessionSelection, restoreDraftForSession, sessionSelectFrame } from "./commands.js";
+import { notify } from "./notifications.js";
+import { closeModelPicker, renderModelPicker } from "./picker.js";
+import { closeSessionSwitcher, renderSessionSwitcher } from "./session-switcher.js";
+
+let shellRenderTimer = 0;
+
+/** Stop the Tree page's request deadline once an answer (or error) lands. */
+function clearTreeRequest() {
+  if (!state.treeRequestTimer) return;
+  clearTimeout(state.treeRequestTimer);
+  state.treeRequestTimer = null;
+}
+
+/** Coalesce shell deltas into one page repaint and keep the tail visible. */
+function scheduleShellRender() {
+  if (shellRenderTimer) return;
+  shellRenderTimer = setTimeout(() => {
+    shellRenderTimer = 0;
+    if (state.sheetMode !== "shell") return;
+    renderSheet();
+    const pre = document.querySelector("#shell-live-output");
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  }, 60);
+}
+
+/**
+ * A command will never answer (agent offline, session gone, relay timeout).
+ * Clear the page latches that would otherwise spin forever; the matching
+ * server/error carries the code and the original request id.
+ */
+function clearCommandLoaders(message = "The agent did not answer.") {
+  state.modelsLoading = false;
+  state.sessionsLoading = false;
+  state.browseLoading = false;
+  state.filesLoading = false;
+  state.modesLoading = false;
+  state.pendingModeRequest = null;
+  if (state.treeLoading) {
+    clearTreeRequest();
+    state.treeLoading = false;
+    state.treeError = message;
+  }
+  renderSheet();
+  renderHeader();
+}
 
 export function handleAuthFailure() {
   resetToken({ clearInput: true });
   state.socket = null;
+  setLoginBusy(false);
+  setLoginError("Access token required or no longer valid. Enter the current /phone-start token.");
   renderHeader();
   openTokenModal();
-  showBanner("Access token required. Enter the current /phone-start token.", "error");
 }
 
-function sendUiResponse(payload) {
-  sendRpc({ type: "extension_ui_response", ...payload });
+function activeLocalSessionId() {
+  return state.activeSessionId ? String(state.activeSessionId).split(":").pop() : null;
+}
+
+/** Catalog row for the session worker (`parent-session` or `active-session-N`). */
+function sessionForWorker(workerId) {
+  if (!workerId) return null;
+  const sessions = state.activeSessions || [];
+  if (workerId === "parent-session") {
+    const deviceId = String(state.activeSessionId || "").split(":")[0];
+    return sessions.find((session) => session.kind === "parent" && (!deviceId || String(session.id).startsWith(`${deviceId}:`)))
+      || sessions.find((session) => session.kind === "parent")
+      || null;
+  }
+  return sessions.find((session) => session.localId === workerId) || null;
+}
+
+function sessionIdForWorker(workerId) {
+  const session = sessionForWorker(workerId);
+  if (session) return session.id;
+  if (workerId === "parent-session") return null;
+  const deviceId = String(state.activeSessionId || "").split(":")[0];
+  return deviceId && workerId ? `${deviceId}:${workerId}` : null;
+}
+
+/**
+ * Track the relay's `(epoch, seq)` replay cursor for the active session.
+ * Returns true for a duplicate/old frame, which the caller must not render a
+ * second time (replay + the resync snapshot intentionally overlap).
+ */
+function noteSessionFrame(event) {
+  if (!Number.isFinite(event?.seq) || !Number.isFinite(event?.epoch)) return false;
+  const sessionId = event.sessionWorkerId
+    ? sessionIdForWorker(event.sessionWorkerId)
+    : state.activeSessionId;
+  if (!sessionId || sessionId !== state.activeSessionId) return false;
+  const previous = readSessionCursor(sessionId);
+  if (previous && previous.epoch === event.epoch && event.seq <= previous.seq) {
+    return true;
+  }
+  writeSessionCursor(sessionId, event.epoch, event.seq);
+  return false;
+}
+
+function removeUiRequest(id) {
+  if (!id) return;
+  state.uiRequests = (state.uiRequests || []).filter((item) => item.id !== id);
+}
+
+/**
+ * Look up a dialog request by id: first among live events, then among catalog
+ * rows whose `pendingUiRequest` summary survived a reload/reconnect.
+ */
+function uiRequestEntry(id) {
+  if (!id) return null;
+  const live = (state.uiRequests || []).find((item) => item.id === id);
+  if (live) return live;
+  for (const session of state.activeSessions || []) {
+    if (session.pendingUiRequest?.id === id) {
+      return {
+        id,
+        workerId: session.localId || "parent-session",
+        method: session.pendingUiRequest.method || "confirm",
+        session,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalize a `select` option list to `[{value, label}]`: the wire may carry
+ * plain strings (upstream parity) or `{value, label}` objects (a native
+ * `UiService::select`, e.g. the foreman approval picker, whose answer is an
+ * opaque value like `approve:p3`, not the display label).
+ */
+export function normalizeUiOptions(options) {
+  if (!Array.isArray(options)) return [];
+  return options.map((option) => {
+    if (option && typeof option === "object") {
+      const value = option.value ?? option.label ?? "";
+      const text = option.label ?? option.value ?? "";
+      return { value: String(value), label: String(text) };
+    }
+    const text = String(option);
+    return { value: text, label: text };
+  });
+}
+
+/** Record a live dialog so the Approvals inbox can list and answer it. */
+function recordUiRequest(request, workerId) {
+  if (!request?.id) return null;
+  if (!["select", "confirm", "input", "editor"].includes(request.method)) return null;
+  const entry = {
+    id: request.id,
+    workerId: workerId || "parent-session",
+    method: request.method,
+    title: request.title || "",
+    message: request.message || "",
+    options: normalizeUiOptions(request.options),
+    placeholder: request.placeholder || "",
+    receivedAt: Date.now(),
+  };
+  state.uiRequests = [
+    ...(state.uiRequests || []).filter((item) => item.id !== entry.id),
+    entry,
+  ].slice(-30);
+  const targetSessionId = sessionIdForWorker(entry.workerId);
+  const viewingTarget = !targetSessionId || targetSessionId === state.activeSessionId;
+  if (document.visibilityState === "hidden" || !viewingTarget) {
+    void notify(
+      "Approval needed",
+      `${entry.title || entry.message || `${entry.method} request`} · ${sessionForWorker(entry.workerId)?.label || "Pi"}`,
+      { tag: `pi-ui-${entry.id}`, sessionId: targetSessionId },
+    );
+  }
+  renderSheet();
+  return entry;
+}
+
+function sendUiResponse(payload, entry = uiRequestEntry(payload.id)) {
+  removeUiRequest(payload.id);
   clearUiModal();
+  renderSheet();
+  if (!entry) {
+    sendRpc({ type: "extension_ui_response", ...payload });
+    return;
+  }
+  const localId = activeLocalSessionId();
+  const sameSession = entry.workerId === localId
+    || (entry.workerId === "parent-session" && (localId === "parent-session" || !localId));
+  if (sameSession) {
+    sendRpc({ type: "extension_ui_response", ...payload });
+    return;
+  }
+  // The agent routes a dialog answer to the session selected on this client,
+  // so a request from another (parallel) session needs a select first.
+  const targetSessionId = sessionIdForWorker(entry.workerId);
+  if (targetSessionId && targetSessionId !== state.activeSessionId) {
+    state.pendingUiAnswer = { workerId: entry.workerId, payload };
+    prepareSessionSelection(targetSessionId);
+    window.setTimeout(() => flushPendingUiAnswer(entry.workerId), 1_500);
+    return;
+  }
+  sendRpc({ type: "extension_ui_response", ...payload });
 }
 
-function handleExtensionUiRequest(request) {
+/**
+ * Answer a pendant request from the Approvals inbox. `response` is the
+ * method-specific body (`confirmed`, `value`, `cancelled`, ...).
+ */
+export function answerUiRequest(requestId, response) {
+  if (!requestId) return false;
+  const entry = uiRequestEntry(requestId);
+  if (!entry) return false;
+  sendUiResponse({ id: requestId, ...response }, entry);
+  return true;
+}
+
+function flushPendingUiAnswer(workerId) {
+  const pending = state.pendingUiAnswer;
+  if (!pending) return;
+  if (workerId && pending.workerId && workerId !== pending.workerId) return;
+  state.pendingUiAnswer = null;
+  sendRpc({ type: "extension_ui_response", ...pending.payload });
+  showToast("Answer sent.");
+}
+
+function handleExtensionUiRequest(request, workerId) {
   if (request.method === "notify") {
     showToast(request.message || "Notification");
     return;
@@ -121,17 +336,185 @@ function handleExtensionUiRequest(request) {
     return;
   }
 
+  recordUiRequest(request, workerId);
   openUiModalForRequest(request, sendUiResponse);
 }
 
-function handleRpcPayload(payload) {
+/**
+ * Parse the `/mode --json` payload the mode plugin returns. Anything else
+ * (usage text, an error string, a switch notice) is not a catalogue.
+ */
+function parseModeInfo(text) {
+  if (typeof text !== "string" || !text.trim().startsWith("{")) return null;
+  try {
+    const info = JSON.parse(text);
+    if (!info || typeof info !== "object" || !Array.isArray(info.labels)) return null;
+    const definitions = Array.isArray(info.definitions) ? info.definitions : [];
+    const byLabel = new Map(
+      definitions
+        .filter((definition) => definition && typeof definition.label === "string")
+        .map((definition) => [definition.label, definition]),
+    );
+    const modes = info.labels
+      .filter((label) => typeof label === "string" && label.trim())
+      .map((label) => {
+        const definition = byLabel.get(label);
+        return {
+          label,
+          readOnly: Boolean(definition?.readOnly),
+          acceptsPlans: Boolean(definition?.acceptsPlans),
+          initialPhase: typeof definition?.initialPhase === "string" ? definition.initialPhase : "",
+        };
+      });
+    return {
+      mode: typeof info.mode === "string" ? info.mode : "",
+      modes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseApprovalInfo(text) {
+  if (typeof text !== "string" || !text.trim().startsWith("{")) return null;
+  try {
+    const info = JSON.parse(text);
+    if (!info || typeof info !== "object" || !Array.isArray(info.approvals)) return null;
+    return {
+      approvals: info.approvals.filter(
+        (approval) => approval && typeof approval === "object" && typeof approval.id === "string",
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isSlashCommandPayload(payload) {
+  return payload.command === "slash_command" || payload.command === "slash-command";
+}
+
+function handleRpcPayload(payload, workerId = null) {
+  if (payload && payload.type != null && typeof payload.type !== "string") return;
   if (!payload) return;
+  // A late response/event for a session the user has already left must not
+  // paint into the newly selected session (the relay routes it back by its
+  // original pending id even after the client switched subscriptions). Dialog
+  // requests are exempt: the approvals inbox is deliberately cross-session.
+  if (
+    payload.type !== "extension_ui_request" &&
+    workerId &&
+    state.activeSessionId
+  ) {
+    const target = sessionIdForWorker(workerId);
+    if (target && target !== state.activeSessionId) return;
+  }
 
   if (payload.type === "response") {
     if (!payload.success) {
+      if (payload.command === "phone_delete_saved_session") {
+        state.sessionDeleteBusy = false;
+        state.sessionDeleteTarget = null;
+        state.pendingSessionDeletePath = null;
+        renderSheet();
+        showToast(payload.error || "Could not delete the session.", "error");
+        return;
+      }
+      if (payload.command === "get_messages" && state.fullTranscriptLoading) {
+        failFullTranscript(payload.error || "Could not load the transcript.");
+        renderSheet();
+        return;
+      }
+      if (payload.command === "get_messages" && state.sheetMode === "review") {
+        clearReviewRequest();
+        state.reviewLoading = false;
+        state.reviewError = payload.error || "Could not load the transcript.";
+        renderSheet();
+        return;
+      }
+      if (payload.command === "background_calls") {
+        state.backgroundLoading = false;
+        state.backgroundError = payload.error || "Could not load background calls.";
+        renderSheet();
+        return;
+      }
       if (payload.command === "path_suggestions") {
         renderAutocompleteItems([]);
         return;
+      }
+      if (isSlashCommandPayload(payload)) {
+        const request = state.pendingModeRequest;
+        if (request) {
+          state.pendingModeRequest = null;
+          if (request.kind === "info") {
+            state.modesLoading = false;
+            state.modesError = payload.error || "Could not load modes from the device.";
+            renderSheet();
+            return;
+          }
+          if (request.kind === "switch") {
+            if (!request.silent || payload.error) {
+              showToast(payload.error || "Could not change mode.", "error");
+            }
+            return;
+          }
+          if (request.kind === "approvals") {
+            state.modeApprovalsLoading = false;
+            state.modeApprovals = [];
+            state.modeApprovalsError = payload.error || "Could not load mode approvals.";
+            renderSheet();
+            return;
+          }
+          if (request.kind === "approval-decision") {
+            showToast(payload.error || "Could not record the approval decision.", "error");
+            renderSheet();
+            return;
+          }
+        }
+      }
+      if (payload.command === "get_available_models") {
+        state.modelsLoading = false;
+        state.modelsError = payload.error === "no-session"
+          ? null
+          : (payload.error || "Could not load models from the agent.");
+        renderSheet();
+        renderModelPicker();
+        return;
+      }
+      if (payload.command === "phone_browse_dirs") {
+        state.browseLoading = false;
+        state.browseResult = {
+          ...(state.browseResult || {}),
+          error: payload.error || "Could not read this folder.",
+        };
+        renderSheet();
+        return;
+      }
+      if (payload.command === "phone_list_sessions") {
+        state.sessionsLoading = false;
+        renderSessionSwitcher();
+        renderSheet();
+      }
+      if (payload.command === "phone_get_tree") {
+        clearTreeRequest();
+        state.treeLoading = false;
+        state.treeError = payload.error || "Could not load the session tree.";
+        renderSheet();
+      }
+      if (
+        payload.command === "set_model" ||
+        payload.command === "cycle_model" ||
+        payload.command === "set_thinking_level" ||
+        payload.command === "cycle_thinking_level"
+      ) {
+        // The optimistic patch in the picker is the only thing showing the new
+        // value; ask the session for its real state so the chip/checkmark do
+        // not keep a rejected model or level.
+        if (payload.command.startsWith("set_thinking") || payload.command.startsWith("cycle_thinking")) {
+          state.pendingThinkingLevel = null;
+        }
+        refreshAll();
+        renderModelPicker();
       }
       showToast(payload.error || `Command failed: ${payload.command}`, "error");
       return;
@@ -145,15 +528,54 @@ function handleRpcPayload(payload) {
     }
 
     if (payload.command === "get_messages") {
-      state.messages = (payload.data?.messages || []).flatMap(transformMessage);
+      const rawMessages = payload.data?.messages;
+      if (state.sheetMode === "review" && state.reviewLoading) {
+        clearReviewRequest();
+        state.reviewLoading = false;
+        state.reviewError = null;
+        state.review = collectReviewItems(Array.isArray(rawMessages) ? rawMessages : []);
+        renderSheet();
+        return;
+      }
+      if (state.fullTranscriptLoading) {
+        completeFullTranscript(rawMessages);
+        renderSheet();
+        return;
+      }
+      state.messages = (Array.isArray(rawMessages) ? rawMessages : []).flatMap(transformMessage);
       clearTransientState();
       renderMessages();
       return;
     }
 
     if (payload.command === "get_commands") {
-      state.commands = payload.data?.commands || [];
+      const commands = payload.data?.commands;
+      state.commands = Array.isArray(commands) ? commands : [];
       renderCommandSuggestions();
+      // Opening the mode sections before the catalogue arrived would have made
+      // requestModes() decline; once the catalogue is here it can ask.
+      if (
+        (state.sheetMode === "new-session" || state.sheetMode === "mode") &&
+        !state.modes.length &&
+        !state.modesLoading &&
+        !state.modesError
+      ) {
+        requestModes();
+      }
+      // The same catalogue race hits the Approvals page: opening it right
+      // after a session switch ran the initial `/approvals --json` against the
+      // previous session's command list, when this session's `/approvals` was
+      // not known yet (the request then declined silently). Now that the real
+      // catalogue is here, ask for the queue.
+      if (
+        state.sheetMode === "approvals" &&
+        !state.modeApprovalsLoading &&
+        !(state.modeApprovals || []).length &&
+        state.pendingModeRequest?.kind !== "approvals" &&
+        state.commands.some((command) => command.name === "approvals")
+      ) {
+        requestModeApprovals();
+      }
       renderSheet();
       return;
     }
@@ -179,7 +601,31 @@ function handleRpcPayload(payload) {
     }
 
     if (payload.command === "get_available_models") {
-      state.models = payload.data?.models || [];
+      state.modelsLoading = false;
+      state.modelsError = null;
+      const responseModels = payload.data?.models;
+      const models = Array.isArray(responseModels) ? responseModels : [];
+      state.models = models;
+      state.modelsFetchedAt = Date.now();
+      // Preselect the session's current model on the New session page so the
+      // picker shows a check mark instead of an unselected list.
+      if (!state.preferredModel) {
+        const current = state.snapshotState?.model;
+        const match = current?.provider && current?.id
+          ? models.find((model) => model.provider === current.provider && model.id === current.id)
+          : null;
+        if (match) {
+          state.preferredModel = { provider: match.provider, id: match.id, name: match.name || match.id };
+        }
+      }
+      renderSheet();
+      renderModelPicker();
+      return;
+    }
+
+    if (payload.command === "phone_browse_dirs") {
+      state.browseLoading = false;
+      state.browseResult = payload.data || null;
       renderSheet();
       return;
     }
@@ -191,15 +637,33 @@ function handleRpcPayload(payload) {
     }
 
     if (payload.command === "phone_list_sessions") {
-      state.sessions = payload.data?.sessions || [];
+      const sessions = payload.data?.sessions;
+      state.sessions = Array.isArray(sessions) ? sessions : [];
       state.subagentCount = Number(payload.data?.subagentCount || 0);
       state.sessionsLoading = false;
+      renderSheet();
+      renderSessionSwitcher();
+      return;
+    }
+
+    if (payload.command === "phone_delete_saved_session") {
+      const target = state.sessionDeleteTarget;
+      state.sessionDeleteBusy = false;
+      state.sessionDeleteTarget = null;
+      state.pendingSessionDeletePath = null;
+      if (target) {
+        state.sessions = (state.sessions || []).filter((session) => session.path !== target);
+      }
+      showToast(payload.data?.method === "trash" ? "Session moved to trash." : "Session deleted.");
       renderSheet();
       return;
     }
 
     if (payload.command === "phone_get_tree") {
+      clearTreeRequest();
       state.tree = payload.data || null;
+      state.treeLoading = false;
+      state.treeError = null;
       renderSheet();
       return;
     }
@@ -217,7 +681,206 @@ function handleRpcPayload(payload) {
       return;
     }
 
-    if (payload.command === "slash_command") {
+    if (payload.command === "phone_list_dir") {
+      state.filesLoading = false;
+      if (payload.data?.error) {
+        state.filesError = payload.data.error;
+        state.filesListing = null;
+      } else {
+        state.filesError = null;
+        state.filesListing = payload.data || null;
+        if (payload.data?.path) state.filesPath = payload.data.path;
+      }
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "phone_read_file") {
+      if (payload.data?.error) {
+        state.filesError = payload.data.error;
+        state.filesRead = null;
+        showToast(payload.data.error, "error");
+      } else {
+        state.filesError = null;
+        state.filesRead = payload.data || null;
+      }
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "bash") {
+      state.shellRunning = false;
+      state.shellResult = payload.data || null;
+      if (payload.data?.exitCode && payload.data.exitCode !== 0) {
+        showToast(`Shell command exited ${payload.data.exitCode}.`, "error");
+      }
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "abort_bash") {
+      state.shellRunning = false;
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "cycle_model" || payload.command === "set_model") {
+      refreshAll();
+      renderSheet();
+      renderModelPicker();
+      return;
+    }
+
+    if (payload.command === "set_steering_mode" || payload.command === "set_follow_up_mode") {
+      const mode = payload.data?.mode;
+      if (typeof mode === "string") {
+        state.snapshotState = {
+          ...(state.snapshotState || {}),
+          [payload.command === "set_steering_mode" ? "steeringMode" : "followUpMode"]: mode,
+        };
+      }
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "abort_retry") {
+      state.retrying = false;
+      showToast("Retry cancelled.");
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "background_calls") {
+      state.backgroundLoading = false;
+      state.backgroundError = null;
+      state.backgroundCalls = Array.isArray(payload.data) ? payload.data : [];
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "abort_background" || payload.command === "abort_all_background") {
+      state.backgroundLoading = true;
+      sendRpc({ type: "background_calls" });
+      renderSheet();
+      return;
+    }
+
+    if (payload.command === "cycle_thinking_level" || payload.command === "set_thinking_level") {
+      // The agent clamps levels the model cannot use (a non-reasoning model
+      // always answers `off`). Apply what it actually set and say so instead
+      // of leaving the optimistic chip selected until the next snapshot.
+      const applied = payload.data?.level;
+      if (typeof applied === "string" && applied) {
+        state.snapshotState = { ...(state.snapshotState || {}), thinkingLevel: applied };
+        state.status = { ...(state.status || {}), thinkingLevel: applied };
+        if (
+          payload.command === "set_thinking_level" &&
+          state.pendingThinkingLevel &&
+          state.pendingThinkingLevel !== applied
+        ) {
+          showToast(
+            `This model does not support the "${state.pendingThinkingLevel}" thinking level; staying at "${applied}".`,
+            "error",
+          );
+        }
+      }
+      state.pendingThinkingLevel = null;
+      renderHeader();
+      refreshAll();
+      renderSheet();
+      renderModelPicker();
+      return;
+    }
+
+    if (payload.command === "set_auto_compaction" || payload.command === "set_auto_retry") {
+      const enabled = payload.data?.enabled !== false;
+      if (payload.command === "set_auto_retry") {
+        state.autoRetryEnabled = enabled;
+        state.snapshotState = { ...(state.snapshotState || {}), autoRetryEnabled: enabled };
+      } else {
+        state.snapshotState = { ...(state.snapshotState || {}), autoCompactionEnabled: enabled };
+      }
+      refreshAll();
+      renderSheet();
+      return;
+    }
+
+    if (isSlashCommandPayload(payload)) {
+      const text = typeof payload.data?.text === "string" ? payload.data.text : "";
+      const request = state.pendingModeRequest;
+      if (request) {
+        state.pendingModeRequest = null;
+        if (request.kind === "info") {
+          const info = parseModeInfo(text);
+          state.modesLoading = false;
+          if (info) {
+            state.modes = info.modes;
+            state.currentMode = info.mode;
+            state.modesError = null;
+            if (state.newSessionMode && !info.modes.some((mode) => mode.label === state.newSessionMode)) {
+              state.newSessionMode = "";
+            }
+          } else {
+            state.modesError = "The mode plugin did not return a mode list.";
+          }
+          renderSheet();
+          return;
+        }
+        if (request.kind === "switch") {
+          if (request.label) state.currentMode = request.label;
+          if (!request.silent) showToast(text || `Mode set to ${request.label}.`);
+          renderSheet();
+          requestModes();
+          refreshAll({ forceQuota: true });
+          return;
+        }
+        if (request.kind === "approvals") {
+          state.modeApprovalsLoading = false;
+          const info = parseApprovalInfo(text);
+          if (info) {
+            const previous = state.activeSessionId
+              ? state.modeApprovalsBySession.get(state.activeSessionId) || []
+              : [];
+            state.modeApprovals = info.approvals;
+            state.modeApprovalsError = null;
+            if (state.activeSessionId) {
+              state.modeApprovalsBySession.set(state.activeSessionId, info.approvals);
+              if (info.approvals.length > previous.length) {
+                const session = (state.activeSessions || []).find((row) => row.id === state.activeSessionId);
+                const label = session?.label || session?.localId || "Session";
+                void notify("Approval needed", `${label}: ${info.approvals.length} plan/worker approval${info.approvals.length === 1 ? "" : "s"} waiting`, {
+                  tag: `pi-mode-approval-${state.activeSessionId}`,
+                  sessionId: state.activeSessionId,
+                });
+              }
+            }
+            renderHeader();
+            renderSidebar();
+          } else {
+            state.modeApprovalsError = "The mode plugin did not return an approval list.";
+          }
+          renderSheet();
+          return;
+        }
+        if (request.kind === "approval-decision") {
+          showToast(request.approved ? "Approval granted." : "Approval denied.");
+          renderSheet();
+          requestModeApprovals();
+          refreshAll({ forceQuota: true });
+          return;
+        }
+      }
+      const slashText = String(payload.data?.text || "").trim();
+      if (slashText) {
+        state.commandResult = { text: slashText, command: state.lastSlashCommand || payload.command || "slash command", at: Date.now() };
+        if (slashText.length > 120 || slashText.includes("\n")) {
+          openSheet("command-result");
+        } else {
+          showToast(slashText);
+        }
+        renderHeader();
+        return;
+      }
       if (payload.data?.source === "extension") {
         refreshAll({ forceQuota: true });
       }
@@ -360,6 +1023,7 @@ function handleRpcPayload(payload) {
       live: true,
       title: payload.toolName || "tool",
       text: contentToText(payload.partialResult?.content) || JSON.stringify(payload.args || {}, null, 2),
+      rawText: contentToRawText(payload.partialResult?.content) || JSON.stringify(payload.args || {}, null, 2),
       meta: "Running…",
       status: "running",
       details: payload.partialResult?.details,
@@ -381,6 +1045,7 @@ function handleRpcPayload(payload) {
       live: false,
       title: payload.toolName || "tool",
       text: contentToText(payload.result?.content),
+      rawText: contentToRawText(payload.result?.content),
       meta: payload.isError ? "Failed" : "Done",
       status: payload.isError ? "error" : "done",
       // Measured server-side between tool_execution_start/end.
@@ -391,8 +1056,54 @@ function handleRpcPayload(payload) {
     return;
   }
 
+  if (payload.type === "bash_execution_update") {
+    // Streamed stdout/stderr of a phone-initiated `bash` command. The id is
+    // the one the Shell page sent, so a stale command's late deltas cannot
+    // leak into a newer run.
+    if (!state.shellRunning) return;
+    const id = typeof payload.id === "string" ? payload.id : "";
+    if (id) {
+      // The relay replaces the command id with its own forwarding id before
+      // sending to the agent, so the event id is not the one the Shell page
+      // sent. Adopt the first one and ignore only a different run's events.
+      if (!state.shellEventId) state.shellEventId = id;
+      else if (id !== state.shellEventId) return;
+    }
+    state.shellLiveOutput = `${state.shellLiveOutput || ""}${String(payload.delta || "")}`;
+    scheduleShellRender();
+    return;
+  }
+
+  if (payload.type === "background_tool_end") {
+    // The detached call's real result arrived; drop the placeholder row and
+    // repaint the Background page (or tell the user when they are elsewhere).
+    const callId = typeof payload.callId === "string" ? payload.callId : "";
+    const finished = (state.backgroundCalls || []).find((call) => call.callId === callId) || {};
+    if (callId) {
+      state.backgroundCalls = (state.backgroundCalls || []).filter((call) => call.callId !== callId);
+      state.backgroundRecent = [{
+        ...finished,
+        callId,
+        toolName: payload.toolName || finished.toolName || "tool",
+        isError: Boolean(payload.isError || finished.isError),
+        endedAt: Date.now(),
+        result: payload.result || null,
+      }, ...(state.backgroundRecent || [])].slice(0, 12);
+    }
+    if (state.sheetMode === "background") {
+      renderSheet();
+    } else {
+      showToast(`${payload.toolName || "Background tool"} finished.`);
+    }
+    return;
+  }
+
   if (payload.type === "extension_ui_request") {
-    handleExtensionUiRequest(payload);
+    // A blocking approval must not be hidden behind (or cancelled by) an open
+    // popover; close them and give the modal Escape.
+    closeModelPicker();
+    closeSessionSwitcher();
+    handleExtensionUiRequest(payload, workerId);
     return;
   }
 
@@ -460,12 +1171,16 @@ function handleRpcPayload(payload) {
   }
 
   if (payload.type === "auto_retry_start") {
+    state.retrying = true;
     showBanner(`Retrying after error: ${payload.errorMessage || "temporary failure"}`);
+    if (state.sheetMode === "actions") renderSheet();
     return;
   }
 
   if (payload.type === "auto_retry_end") {
+    state.retrying = false;
     showBanner(payload.success ? "" : `Retry failed: ${payload.finalError || "Unknown error"}`, payload.success ? "info" : "error");
+    if (state.sheetMode === "actions") renderSheet();
   }
 }
 
@@ -483,31 +1198,171 @@ function hashText(text) {
 }
 
 export async function handleEnvelope(event) {
+  if (noteSessionFrame(event)) return;
+  // Explicit selection ack from the relay. The catalog frame does not repeat
+  // it, so without this branch a switched session never became "active" in the
+  // PWA: the title, model chip and prompt routing all stayed on the old one.
+  if (event.channel === "sessions" && event.event === "selected") {
+    const selectedId = event.data?.sessionId;
+    if (typeof selectedId === "string" && selectedId) {
+      state.activeSessionId = selectedId;
+      state.selectionSocket = state.socket;
+      state.modeApprovals = state.modeApprovalsBySession.get(selectedId) || [];
+      state.modeStatus = {};
+      clearFullTranscript();
+      // A previous "device offline" banner is stale once a selection succeeds.
+      state.offlineBannerDeviceId = null;
+      showBanner("");
+      restoreDraftForSession(selectedId, { onlyIfEmpty: true });
+      loadOfflineQueue(selectedId);
+      renderSidebar();
+      renderHeader();
+    }
+    return;
+  }
   if (event.channel === "sessions" && event.event === "catalog") {
-    const sessions = event.data?.sessions || [];
-    const nextActiveSessionId = event.data?.activeSessionId || state.activeSessionId || sessions[0]?.id || null;
+    const previousSessions = new Map((state.activeSessions || []).map((session) => [session.id, session]));
+    const sessions = Array.isArray(event.data?.sessions) ? event.data.sessions : [];
+    const previousIds = new Set(previousSessions.keys());
+    const appending = state.catalogAppending;
+    state.workspaces = Array.isArray(event.data?.workspaces) ? event.data.workspaces : [];
+    let nextActiveSessionId = event.data?.activeSessionId || state.activeSessionId || sessions[0]?.id || null;
+    let spawnedSessionId = null;
+    let openedSessionId = null;
+    if (state.pendingNewSession) {
+      const activeDevice = String(state.activeSessionId || "").split(":")[0];
+      // The agent reports the local id it just spawned. Prefer it: a restarted
+      // agent reuses `active-session-N`, whose old row may still be in the
+      // catalog, so a "new row" diff alone can miss the replacement.
+      const spawnedLocalId = state.pendingSpawnedLocalId;
+      if (spawnedLocalId) {
+        const target = sessions.find((session) =>
+          String(session.id).endsWith(`:${spawnedLocalId}`) &&
+          (!activeDevice || String(session.id).startsWith(`${activeDevice}:`)));
+        if (target) {
+          spawnedSessionId = target.id;
+          nextActiveSessionId = spawnedSessionId;
+          state.pendingNewSession = false;
+          state.pendingSpawnedLocalId = null;
+        }
+      }
+      if (!spawnedSessionId) {
+        const added = sessions.filter((session) => !previousIds.has(session.id));
+        if (added.length) {
+          const sameDevice = activeDevice
+            ? added.filter((session) => String(session.id).startsWith(`${activeDevice}:`))
+            : [];
+          const chosen = (sameDevice.length ? sameDevice : added).slice(-1)[0];
+          spawnedSessionId = chosen?.id || null;
+          if (spawnedSessionId) {
+            nextActiveSessionId = spawnedSessionId;
+            state.pendingNewSession = false;
+            state.pendingSpawnedLocalId = null;
+          }
+        }
+      }
+    }
+    if (state.pendingOpenSessionId) {
+      if (sessions.some((session) => session.id === state.pendingOpenSessionId)) {
+        openedSessionId = state.pendingOpenSessionId;
+        nextActiveSessionId = openedSessionId;
+      }
+      state.pendingOpenSessionId = null;
+    }
     const activeSessionChanged = nextActiveSessionId !== state.activeSessionId;
 
-    state.activeSessions = state.catalogAppending
+    state.activeSessions = appending
       ? [...state.activeSessions, ...sessions]
       : sessions;
     state.catalogAppending = false;
+    // The reconnect banner is about one device; once that device is back in
+    // the catalog, leaving "X is offline" on screen contradicts the green
+    // status dot and the Devices list.
+    if (
+      state.offlineBannerDeviceId &&
+      sessions.some((session) =>
+        session.deviceId === state.offlineBannerDeviceId && session.online !== false)
+    ) {
+      state.offlineBannerDeviceId = null;
+      showBanner("");
+    }
+    // Device presence lives on a different endpoint; refresh it when a
+    // session's online flag actually changes so the Devices list doesn't keep
+    // saying "offline" long after the agent reconnected (or vice versa).
+    if (sessions.some((session) => {
+      const before = previousSessions.get(session.id);
+      return !before || before.online !== session.online;
+    })) {
+      scheduleDeviceRefresh(500);
+    }
     state.catalogHasMore = Boolean(event.data?.hasMore);
     state.catalogNextCursor = event.data?.nextCursor || null;
     state.activeSessionId = nextActiveSessionId;
+    if (activeSessionChanged) clearFullTranscript();
+    // A switched session restores its own saved draft (only when the composer
+    // is still empty, so text typed while waiting is never clobbered).
+    if (activeSessionChanged && nextActiveSessionId) {
+      restoreDraftForSession(nextActiveSessionId, { onlyIfEmpty: true });
+      loadOfflineQueue(nextActiveSessionId);
+    }
+    // Status transitions reach the phone through the catalog: turn them into
+    // system notifications (approval needed, background task finished).
+    if (!appending) {
+      for (const session of sessions) {
+        const before = previousSessions.get(session.id);
+        if (!before) continue;
+        const label = session.label || session.localId || "Session";
+        if (!before.hasPendingUiRequest && session.hasPendingUiRequest) {
+          const pending = session.pendingUiRequest || {};
+          const knownLive = pending.id && (state.uiRequests || []).some((item) => item.id === pending.id);
+          if (!knownLive) {
+            void notify("Approval needed", `${label}: ${pending.title || pending.message || "waiting for your input"}`, {
+              tag: `pi-pending-${session.id}`,
+              sessionId: session.id,
+            });
+          }
+        }
+        if (before.isStreaming && !session.isStreaming && session.id !== state.activeSessionId) {
+          void notify("Task finished", `${label} stopped working.`, {
+            tag: `pi-done-${session.id}`,
+            sessionId: session.id,
+          });
+        }
+      }
+    }
     // The central server fans out only the selected session. Follow the first
-    // session automatically after login, and re-select after a reconnect
-    // (the new server connection starts with no active session even though
-    // this browser still remembers the last one).
+    // session automatically after login, re-select after a reconnect, and
+    // switch straight to a session spawned from the new-session page.
     const socket = state.socket;
     if (socket?.readyState === WebSocket.OPEN) {
       const needsSelection =
-        !event.data?.activeSessionId &&
-        Boolean(nextActiveSessionId) &&
-        state.selectionSocket !== socket;
+        Boolean(spawnedSessionId) ||
+        Boolean(openedSessionId) ||
+        (!event.data?.activeSessionId &&
+          Boolean(nextActiveSessionId) &&
+          state.selectionSocket !== socket);
       if (needsSelection && nextActiveSessionId) {
-        socket.send(JSON.stringify({ kind: "session-select", sessionId: nextActiveSessionId }));
+        socket.send(JSON.stringify(sessionSelectFrame(nextActiveSessionId)));
         state.selectionSocket = socket;
+        const preferred = spawnedSessionId ? state.pendingPreferredModel : null;
+        if (spawnedSessionId) state.pendingPreferredModel = null;
+        if (preferred) {
+          socket.send(JSON.stringify({
+            kind: "rpc",
+            command: { type: "set_model", provider: preferred.provider, modelId: preferred.id },
+          }));
+        }
+        const preferredMode = spawnedSessionId ? state.pendingPreferredMode : null;
+        if (spawnedSessionId) state.pendingPreferredMode = null;
+        if (preferredMode) {
+          state.pendingModeRequest = { kind: "switch", label: preferredMode, silent: true };
+          socket.send(JSON.stringify({
+            kind: "rpc",
+            command: { type: "slash-command", text: `/mode ${preferredMode}` },
+          }));
+        }
+        sendRpc({ type: "get_commands" });
+        requestModels();
       }
     }
 
@@ -539,7 +1394,8 @@ export async function handleEnvelope(event) {
     // Paged-in older history: prepend rather than replace.
     if (event.event === "earlier-messages") {
       state.loadingEarlier = false;
-      const olderItems = (event.messages || []).flatMap((message, index) =>
+      const olderMessages = Array.isArray(event.messages) ? event.messages : [];
+      const olderItems = olderMessages.flatMap((message, index) =>
         transformMessage(message, `earlier-${event.startIndex ?? 0}-${index}`),
       );
       setHistoryWindow({
@@ -553,14 +1409,39 @@ export async function handleEnvelope(event) {
 
     state.snapshotState = event.state || null;
     state.snapshotWorkerId = event.sessionWorkerId || state.activeSessionId || null;
+    if (state.pendingUiAnswer && (
+      !state.pendingUiAnswer.workerId || event.sessionWorkerId === state.pendingUiAnswer.workerId
+    )) {
+      flushPendingUiAnswer(event.sessionWorkerId || null);
+    }
     state.status = { ...(state.status || {}), isStreaming: Boolean(event.state?.isStreaming) };
     // Re-latch the spinner from server truth: after a reconnect or refresh the
     // latch may be stale, and a mid-turn snapshot must keep it spinning.
     state.workingUntilSettled = Boolean(event.state?.isStreaming) || state.workingUntilSettled && Boolean(state.status?.isStreaming);
-    state.messages = (event.messages || []).flatMap(transformMessage);
+    const snapshotMessages = Array.isArray(event.messages) ? event.messages : [];
+    const previousMessages = state.messages;
+    const previousTotal = state.totalMessageCount;
+    const incoming = snapshotMessages.flatMap(transformMessage);
+    const incomingTotal = Number.isFinite(event.totalMessageCount)
+      ? event.totalMessageCount
+      : incoming.length;
+    // A snapshot is only the tail window. If the reader already loaded older
+    // pages, keep them and merge the fresh tail by id instead of throwing the
+    // history away (get_messages/refresh can trigger a snapshot at any time).
+    const preserveOlder = previousMessages.length > incoming.length
+      && previousTotal > 0
+      && incomingTotal >= previousTotal
+      && event.historyTruncated;
+    if (preserveOlder) {
+      const incomingIds = new Set(incoming.map((item) => item.key || item.id));
+      const older = previousMessages.filter((item) => !incomingIds.has(item.key || item.id));
+      state.messages = [...older, ...incoming];
+    } else {
+      state.messages = incoming;
+    }
     setHistoryWindow({
       truncated: Boolean(event.historyTruncated),
-      total: Number.isFinite(event.totalMessageCount) ? event.totalMessageCount : state.messages.length,
+      total: incomingTotal,
       loaded: state.messages.length,
     });
     // Bandwidth: the server omits `commands` when the catalogue is unchanged
@@ -575,7 +1456,8 @@ export async function handleEnvelope(event) {
       }
     }
 
-    for (const tool of event.liveTools || []) {
+    const liveTools = Array.isArray(event.liveTools) ? event.liveTools : [];
+    for (const tool of liveTools) {
       const text =
         contentToText(tool.result?.content)
         || contentToText(tool.partialResult?.content)
@@ -605,6 +1487,21 @@ export async function handleEnvelope(event) {
 
     renderHeader();
     renderMessages();
+    if (state.pendingLatestScroll && state.pendingLatestSessionId === state.activeSessionId) {
+      state.pendingLatestScroll = false;
+      state.pendingLatestSessionId = null;
+      // Direct scroll, not the guarded auto-follow helper: a newly selected
+      // session must land at its latest message even if a page/modal is still
+      // closing, and again after fonts/tool cards settle.
+      const jumpLatest = () => {
+        const root = document.scrollingElement || document.documentElement;
+        state.followLatest = true;
+        window.scrollTo({ top: root.scrollHeight, behavior: "auto" });
+      };
+      jumpLatest();
+      requestAnimationFrame(jumpLatest);
+      window.setTimeout(jumpLatest, 120);
+    }
     renderSheet();
     renderCommandSuggestions();
     void refreshQuota();
@@ -617,6 +1514,30 @@ export async function handleEnvelope(event) {
         state.serverStatus = event.data;
       }
       state.status = { ...(state.status || {}), ...event.data };
+      if (event.data?.statusCells && typeof event.data.statusCells === "object") {
+        state.modeStatus = event.data.statusCells;
+        if (typeof event.data.statusCells.mode === "string" && event.data.statusCells.mode) {
+          state.currentMode = event.data.statusCells.mode;
+        }
+        const foreman = String(event.data.statusCells.foreman_approvals || "").trim();
+        if (foreman && foreman !== state.lastForemanApprovals) {
+          state.lastForemanApprovals = foreman;
+          const pending = !/^(0|none|no)/i.test(foreman);
+          if (pending && state.activeSessionId && (state.commands || []).some((c) => c.name === "approvals")) {
+            // Surface a plan/worker approval without waiting for the user to
+            // open the Approvals page; the response updates the badge/count.
+            requestModeApprovals();
+          } else if (!pending && state.activeSessionId) {
+            state.modeApprovalsBySession.set(state.activeSessionId, []);
+            state.modeApprovals = [];
+            renderHeader();
+            renderSidebar();
+          }
+        }
+      }
+      // Status is the authoritative fallback for a lost agent_end: without
+      // this the working spinner would stay latched until the next snapshot.
+      if (event.data?.isStreaming === false) state.workingUntilSettled = false;
       // `ctx.ui.setStatus(key, text)` arrives as a status event with key/text.
       if (event.data?.key) {
         state.footerStatus = event.data.text || "";
@@ -678,6 +1599,24 @@ export async function handleEnvelope(event) {
       return;
     }
     if (event.event === "session-spawned") {
+      const localId = event.data?.sessionId;
+      if (typeof localId === "string" && localId) {
+        state.pendingSpawnedLocalId = localId;
+        const deviceId = String(state.activeSessionId || "").split(":")[0];
+        const row = (state.activeSessions || []).find((session) =>
+          String(session.id).endsWith(`:${localId}`) &&
+          (!deviceId || String(session.id).startsWith(`${deviceId}:`)));
+        if (row && state.pendingNewSession && row.online !== false) {
+          // The row can still carry the old offline flag here: the spawn
+          // event races the catalog upsert that flips it online. Keep the
+          // pending id so the next catalog selects it instead of dropping
+          // the spawn on the floor.
+          if (prepareSessionSelection(row.id) !== false) {
+            state.pendingNewSession = false;
+            state.pendingSpawnedLocalId = null;
+          }
+        }
+      }
       showToast(event.data?.message || "Opened new parallel session.");
       return;
     }
@@ -698,6 +1637,8 @@ export async function handleEnvelope(event) {
       return;
     }
     if (event.event === "device-offline") {
+      state.offlineBannerDeviceId = event.data?.deviceId || null;
+      clearCommandLoaders("The device is offline.");
       showBanner(
         `${event.data?.name || "Device"} is offline. Reconnect it with /phone-start.`,
         "error",
@@ -705,6 +1646,7 @@ export async function handleEnvelope(event) {
       return;
     }
     if (event.event === "session-gone") {
+      clearCommandLoaders("This session is no longer available.");
       showBanner("This session is no longer available.", "error");
       return;
     }
@@ -715,15 +1657,26 @@ export async function handleEnvelope(event) {
       return;
     }
     if (event.event === "error") {
+      const code = event.data?.code || "";
       // Boot-time probes can race the first session selection; that is not a
       // user-facing error.
-      if (event.data?.code === "no-session") return;
+      if (code === "no-session") return;
+      if (code === "resume-gap") {
+        clearSessionCursor(state.activeSessionId);
+        if (state.socket?.readyState === WebSocket.OPEN) {
+          state.socket.send(JSON.stringify({ kind: "refresh" }));
+        }
+        return;
+      }
+      if (["command-timeout", "agent-offline", "session-gone", "session-not-found"].includes(code)) {
+        clearCommandLoaders(event.data?.message || "The agent did not answer.");
+      }
       showToast(event.data?.message || "Phone server error", "error");
       return;
     }
   }
 
   if (event.channel === "rpc") {
-    handleRpcPayload(event.payload);
+    handleRpcPayload(event.payload, event.sessionWorkerId || null);
   }
 }

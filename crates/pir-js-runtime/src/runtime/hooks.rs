@@ -246,33 +246,111 @@ impl ExtensionRuntime {
         &self,
         token: &str,
         request: &JsonValue,
-    ) -> Result<JsonValue, String> {
-        let request_json = serde_json::to_string(request)
-            .map_err(|error| format!("bash operation request serialization failed: {error}"))?;
+    ) -> Result<JsonValue, crate::user_bash_sink::BashOperationsError> {
+        self.call_bash_operations_with_epoch(token, request, 0)
+            .await
+    }
+
+    /// [`Self::call_bash_operations`] with the caller's dispatch epoch (0 when
+    /// the caller has none).
+    pub async fn call_bash_operations_with_epoch(
+        &self,
+        token: &str,
+        request: &JsonValue,
+        epoch: u64,
+    ) -> Result<JsonValue, crate::user_bash_sink::BashOperationsError> {
+        use crate::user_bash_sink::BashOperationsError;
+        let request_json = serde_json::to_string(request).map_err(|error| {
+            BashOperationsError::failed(format!(
+                "bash operation request serialization failed: {error}"
+            ))
+        })?;
         let timeout = self.hook_timeout();
         let deadline = self.arm_deadline_for(timeout);
-        let result = tokio::time::timeout(
-            timeout,
-            self.invoke_str2("__pir_runBashOperations", token.to_string(), request_json),
-        )
+        let result = with_dispatch_epoch(epoch, async {
+            let result = tokio::time::timeout(
+                timeout,
+                self.invoke_str3(
+                    "__pir_runBashOperations",
+                    token.to_string(),
+                    request_json,
+                    epoch.to_string(),
+                ),
+            )
+            .await;
+            // A call that returned successfully before the deadline was
+            // probed is NOT abandoned, even if the clock crossed the budget
+            // between the reply and the probe (the same rule the tool,
+            // command and shortcut paths use): marking it abandoned would
+            // discard the notifications and side effects it legitimately
+            // queued.
+            let timed_out = result.is_err()
+                || (self.deadline_elapsed(deadline) && !matches!(result, Ok(Ok(_))));
+            if timed_out {
+                // The caller's hook budget is over: mark the epoch so the
+                // `exec` body's queued side effects are dropped even while its
+                // promise is still pending.
+                self.mark_abandoned_dispatch(epoch);
+            }
+            if !matches!(result, Ok(Ok(_))) {
+                // Recovered continuations still run under an armed deadline.
+                self.recover_after_interrupt().await;
+            }
+            self.disarm_deadline(deadline);
+            result
+        })
         .await;
-        if !matches!(result, Ok(Ok(_))) {
-            // Recovered continuations still run under an armed deadline.
-            self.recover_after_interrupt().await;
-        }
-        self.disarm_deadline(deadline);
+        self.purge_abandoned_dispatch(epoch);
         let reply_json = match result {
             Ok(Ok(reply)) => reply,
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(_elapsed) => return Err("custom bash operations timed out".to_owned()),
+            Ok(Err(error)) => return Err(BashOperationsError::failed(error.to_string())),
+            Err(_elapsed) => {
+                return Err(BashOperationsError::timed_out(
+                    "custom bash operations timed out",
+                ))
+            }
         };
         let parsed: JsonValue = serde_json::from_str(&reply_json).map_err(|error| {
-            format!("custom bash operations returned an invalid reply: {error}")
+            BashOperationsError::failed(format!(
+                "custom bash operations returned an invalid reply: {error}"
+            ))
         })?;
         if let Some(error) = parsed.get("error").and_then(JsonValue::as_str) {
-            return Err(error.to_owned());
+            let cancelled = parsed
+                .get("cancelled")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            return Err(if cancelled {
+                BashOperationsError::cancelled(error)
+            } else {
+                BashOperationsError::failed(error)
+            });
         }
         Ok(parsed)
+    }
+
+    /// Drop an exported `user_bash` operations closure without running it.
+    ///
+    /// The prelude's table is bounded, but a token the host decides not to
+    /// execute should release its closure immediately: the common case is a
+    /// `{operations}` result the host aborted (claim failure, an abandoned
+    /// command, a handler error) and the closure would otherwise stay
+    /// reachable until the cap evicts it.
+    pub async fn release_bash_operations(&self, token: &str) {
+        let _ = self
+            .invoke_str1("__pir_releaseBashOperations", token.to_owned())
+            .await;
+    }
+
+    /// Test probe: exported operations closures currently retained by the
+    /// prelude (`__pir_bashOperationCount`).
+    #[doc(hidden)]
+    pub async fn bash_operation_count_for_tests(&self) -> usize {
+        self.eval_json("String(__pir_bashOperationCount())")
+            .await
+            .ok()
+            .and_then(|value| value.as_str().and_then(|text| text.parse().ok()))
+            .unwrap_or(0)
     }
 
     /// Best-effort close of one incremental streamSimple session: the JS side

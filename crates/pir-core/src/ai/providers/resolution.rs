@@ -34,6 +34,13 @@ pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 /// `gpt-6.1-sol` stays in the catalog, and upstream ships NO settings
 /// migration for saved ids: a saved `gpt-6.1-sol` must keep resolving.
 ///
+/// `ant-ling`, `mistral`, `opencode`, `cloudflare-workers-ai` and
+/// `cloudflare-ai-gateway` moved to the v1.8.0 defaults too. `Ling-3.1-flash`
+/// (ant-ling) and `kimi-k3.1-pro` (opencode) are not in the frozen upstream
+/// 1.8.0 data snapshot pir embeds, so they are carried directly in the
+/// checked-in catalog snapshot; every id here must exist in the bundled
+/// catalog (`default_models_exist_in_the_bundled_catalog`).
+///
 /// Provider defaults in upstream DECLARATION order (`model-resolver.ts`'s
 /// object literal). The fallback selection must iterate this order, not a
 /// sorted map: upstream's `Object.keys` preserves insertion order, and with
@@ -41,7 +48,7 @@ pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 /// defaults (e.g. `zai` is declared before `mistral`).
 pub const DEFAULT_MODEL_PER_PROVIDER_ORDER: &[(&str, &str)] = &[
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
-    ("ant-ling", "Ring-2.6-1T"),
+    ("ant-ling", "Ling-3.1-flash"),
     ("anthropic", "claude-opus-5-5"),
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
@@ -59,7 +66,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER_ORDER: &[(&str, &str)] = &[
     ("cerebras", "gpt-oss-120b"),
     ("zai", "glm-5.3"),
     ("zai-coding-cn", "glm-5.3"),
-    ("mistral", "devstral-medium-latest"),
+    ("mistral", "mistral-medium-latest"),
     ("minimax", "MiniMax-M3"),
     ("minimax-cn", "MiniMax-M3"),
     ("moonshotai", "kimi-k2.7-code"),
@@ -68,15 +75,12 @@ pub const DEFAULT_MODEL_PER_PROVIDER_ORDER: &[(&str, &str)] = &[
     ("fireworks", "accounts/fireworks/models/kimi-k3"),
     ("together", "moonshotai/Kimi-K3"),
     ("baseten", "zai-org/GLM-5.3"),
-    ("opencode", "kimi-k2.7-code"),
+    ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
     ("meta", "muse-spark-1.3"),
-    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
-    (
-        "cloudflare-ai-gateway",
-        "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-    ),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
     ("qwen-token-plan", "qwen3.8-max"),
     ("qwen-token-plan-cn", "qwen3.8-max"),
     ("qwen-token-plan-individual", "qwen3.8-max"),
@@ -1040,7 +1044,7 @@ pub struct InitialModelOptions<'a> {
     pub default_provider: Option<&'a str>,
     /// Settings `defaultModel`.
     pub default_model_id: Option<&'a str>,
-    /// Settings `defaultThinkingLevel` (never `off`).
+    /// Settings `defaultThinkingLevel` (applied as-is, including `off`).
     pub default_thinking_level: Option<ThinkingLevel>,
     /// Settings `modelThinkingLevels` keyed `provider/modelId`.
     pub model_thinking_levels: &'a BTreeMap<String, ThinkingLevel>,
@@ -1162,6 +1166,18 @@ pub fn find_initial_model(options: InitialModelOptions<'_>) -> Result<InitialMod
         .filter(|model| has_auth(&model.provider))
         .cloned()
         .collect();
+    // The provider-default fallback is still a selected model: the settings
+    // `defaultThinkingLevel` and a `modelThinkingLevels` entry for it apply
+    // here exactly as they do on the saved-defaults step. TUI/RPC/print
+    // recompute the level after this call, but the SDK builder uses
+    // `initial.thinking_level` directly.
+    let fallback_thinking = |model: &Model| {
+        model_thinking_levels
+            .get(&format!("{}/{}", model.provider, model.id))
+            .copied()
+            .or(default_thinking_level)
+            .unwrap_or(DEFAULT_THINKING_LEVEL)
+    };
     for (provider, default_id) in DEFAULT_MODEL_PER_PROVIDER_ORDER {
         if let Some(matched) = available
             .iter()
@@ -1169,7 +1185,7 @@ pub fn find_initial_model(options: InitialModelOptions<'_>) -> Result<InitialMod
         {
             return Ok(InitialModelResult {
                 model: Some(matched.clone()),
-                thinking_level: DEFAULT_THINKING_LEVEL,
+                thinking_level: fallback_thinking(matched),
                 fallback_message: None,
             });
         }
@@ -1177,7 +1193,7 @@ pub fn find_initial_model(options: InitialModelOptions<'_>) -> Result<InitialMod
     if let Some(first) = available.first() {
         return Ok(InitialModelResult {
             model: Some(first.clone()),
-            thinking_level: DEFAULT_THINKING_LEVEL,
+            thinking_level: fallback_thinking(first),
             fallback_message: None,
         });
     }

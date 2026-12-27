@@ -26,6 +26,7 @@ use pir::ai::types::{
     Message, Model, ModelCost, ModelCostRates, StopReason, StreamOptions, TerminalReason,
     TextContent, ThinkingLevel, Usage, UserMessage, UserRole,
 };
+use pir::plugins::mode_registry::{EvidenceSpec, ModeDefinition};
 use pir::plugins::{
     AgentPlugin, CommandBackend, CommandHandler, EventInterest, PluginEvent, PluginEventOutcome,
     PluginFuture, PluginInfo, RegistrationContext,
@@ -1442,6 +1443,17 @@ async fn set_session_name_is_visible_through_session_name_and_session_metadata()
         .expect("build agent");
     agent.prompt("hello").await.expect("prompt");
 
+    // Record the SDK's projected session events: set AND clear must surface
+    // `SessionInfoChanged` (a clear carries `name: None`, never a stale
+    // `Some("")` and never silence).
+    let names: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&names);
+    agent.on_session_event(move |event| {
+        if let Some(SdkEvent::SessionInfoChanged { name }) = SdkEvent::from_session_event(&event) {
+            captured.lock().unwrap().push(name);
+        }
+    });
+
     let normalized = agent
         .set_session_name(Some("Release notes"))
         .await
@@ -1465,6 +1477,67 @@ async fn set_session_name_is_visible_through_session_name_and_session_metadata()
     assert_eq!(agent.session_name().await, None);
     let manager = SessionManager::open(&path).expect("reopen session file after clear");
     assert_eq!(manager.session_name(), None);
+
+    // The clear is persisted as the upstream empty `session_info` entry and
+    // emitted through the one name mutator.
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .expect("read session file")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("session JSONL line"))
+        .collect();
+    let last_info = lines
+        .iter()
+        .rev()
+        .find(|line| line["type"] == "session_info")
+        .expect("a session_info entry");
+    assert_eq!(
+        last_info["name"],
+        serde_json::Value::String(String::new()),
+        "the clear appends an empty-name session_info entry"
+    );
+    assert_eq!(
+        &*names.lock().unwrap(),
+        &[Some("Release notes".to_owned()), None]
+    );
+}
+
+#[tokio::test]
+async fn set_session_name_clear_emits_session_info_changed_on_ephemeral_agent() {
+    let dir = TempDir::new("session-name-ephemeral");
+    let registry = registry(Arc::new(|_index, _context| {
+        assistant(vec![text_block("ok")], StopReason::Stop)
+    }));
+    let agent = agent_builder(registry, dir.path())
+        .no_session()
+        .build()
+        .await
+        .expect("build ephemeral agent");
+
+    let names: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&names);
+    agent.on_session_event(move |event| {
+        if let Some(SdkEvent::SessionInfoChanged { name }) = SdkEvent::from_session_event(&event) {
+            captured.lock().unwrap().push(name);
+        }
+    });
+
+    assert_eq!(
+        agent
+            .set_session_name(Some("Ephemeral"))
+            .await
+            .expect("set name"),
+        Some("Ephemeral".to_owned())
+    );
+    assert_eq!(
+        agent.set_session_name(None).await.expect("clear name"),
+        None
+    );
+    assert_eq!(agent.session_name().await, None);
+    assert_eq!(
+        &*names.lock().unwrap(),
+        &[Some("Ephemeral".to_owned()), None],
+        "an ephemeral clear emits name: None, not an empty string"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -11012,4 +11085,592 @@ async fn wait_until_idle_timeout_is_bounded_and_reports_the_state() {
         "the wait did not fall back to an unbounded sleep: {elapsed:?}"
     );
     stream_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Agent::set_mode / current_mode — the SDK reuses the `/mode` command
+// ---------------------------------------------------------------------------
+
+/// A mode defined by an inline plugin, exactly as a third-party embedder
+/// would: the SDK surface must not need a special case for it.
+struct InspectorModePlugin {
+    info: PluginInfo,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl AgentPlugin for InspectorModePlugin {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        ctx.register_mode(
+            ModeDefinition::new("inspector", "inspector_mode", |_| {
+                "<inspector_mode>\nInspect only; submit evidence.\n</inspector_mode>".to_owned()
+            })
+            .read_only(&["read"])
+            .evidence(EvidenceSpec {
+                tool: "submit_evidence",
+                judge_agent: "auditor",
+            })
+            .switch_message("Inspector mode enabled."),
+        );
+        Ok(())
+    }
+
+    fn events(&self) -> EventInterest {
+        EventInterest::List(["before_agent_start".to_owned()].into_iter().collect())
+    }
+
+    fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
+        self.seen.lock().unwrap().push(event.name.to_string());
+        Box::pin(async { PluginEventOutcome::None })
+    }
+}
+
+#[tokio::test]
+async fn set_mode_switches_through_the_mode_builtin_and_reads_the_status_cell() {
+    let temp = TempDir::new("sdk-set-mode");
+    let seen: Arc<Mutex<Vec<Context>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let registry = registry(Arc::new(move |_index, context| {
+        recorded.lock().unwrap().push(context.clone());
+        assistant(vec![text_block("ok")], StopReason::Stop)
+    }));
+    let plugin_events = Arc::new(Mutex::new(Vec::new()));
+    let agent = agent_builder(registry, temp.path())
+        .agent_dir(temp.path().join("agent"))
+        .session(SessionMode::None)
+        .with_plugin(Arc::new(InspectorModePlugin {
+            info: PluginInfo::inline("inspector-mode"),
+            seen: Arc::clone(&plugin_events),
+        }))
+        .builtin("mode")
+        .build()
+        .await
+        .expect("build mode agent");
+
+    assert_eq!(agent.current_mode().as_deref(), Some("normal"));
+    assert!(
+        agent.commands().iter().any(|(name, _)| name == "mode"),
+        "the mode host's command is registered: {:?}",
+        agent.commands()
+    );
+
+    let outcome = agent.set_mode(Some("inspector")).await.expect("set mode");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(agent.current_mode().as_deref(), Some("inspector"));
+
+    // The mode's own prompt section reaches the model: `set_mode` went through
+    // the same command path a TUI user's `/mode inspector` takes.
+    agent
+        .prompt("inspect the tree")
+        .await
+        .expect("prompt under the mode");
+    let context = seen.lock().unwrap().last().cloned().expect("a request");
+    assert!(
+        plugin_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "before_agent_start"),
+        "the SDK prompt dispatches plugin events: {:?}",
+        plugin_events.lock().unwrap()
+    );
+    assert!(
+        context
+            .system_prompt
+            .as_deref()
+            .unwrap_or_default()
+            .contains("<inspector_mode>"),
+        "the mode definition's prompt must reach the model: {:?}",
+        context.system_prompt
+    );
+
+    let outcome = agent.set_mode(None).await.expect("clear mode");
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(agent.current_mode().as_deref(), Some("normal"));
+}
+
+#[tokio::test]
+async fn set_mode_rejects_a_label_no_plugin_defines() {
+    let temp = TempDir::new("sdk-set-mode-unknown");
+    let registry = registry(Arc::new(|_index, _context| {
+        assistant(vec![text_block("unused")], StopReason::Stop)
+    }));
+    let agent = agent_builder(registry, temp.path())
+        .agent_dir(temp.path().join("agent"))
+        .session(SessionMode::None)
+        .with_plugin(Arc::new(InspectorModePlugin {
+            info: PluginInfo::inline("inspector-mode"),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }))
+        .builtin("mode")
+        .build()
+        .await
+        .expect("build mode agent");
+
+    let outcome = agent.set_mode(Some("deploy")).await.expect("dispatch");
+    assert!(!outcome.ok, "an unknown mode must be refused: {outcome:?}");
+    assert_eq!(
+        agent.current_mode().as_deref(),
+        Some("normal"),
+        "a refused switch must not change the active mode"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// End to end: a third-party evidence agent in the REAL SDK run loop
+// ---------------------------------------------------------------------------
+// Everything above drove the mode host by hand (`emit` on the plugin host).
+// This one builds an agent the way an embedder does and lets the real loop
+// run: the real `subagent` builtin executes the worker and the judge, the real
+// `tool_call` gate records the submission, and the real settle boundary
+// decides. The model is scripted, so the test controls which calls are made
+// and asserts on what the loop actually did.
+
+const E2E_SECTION: &str = "audit_evidence_mode";
+
+/// Written into the auditor's agent file. It reaches the auditor's own system
+/// prompt, which is how the provider tells a child request from the parent's.
+const AUDITOR_MARKER: &str = "YOU-ARE-THE-AUDITOR";
+
+/// The auditor's reply. It lands in the parent's transcript as the `subagent`
+/// result, which is how the scripted parent knows the judge has run.
+const AUDITOR_REPLY: &str = "AUDITOR-ACCEPTED";
+
+struct AuditEvidenceModePlugin {
+    info: PluginInfo,
+}
+
+impl AgentPlugin for AuditEvidenceModePlugin {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        ctx.register_mode(
+            ModeDefinition::new("audit", E2E_SECTION, |_| {
+                "<audit_evidence_mode>\nDelegate the work, have the auditor judge it, then \
+                 submit the evidence.\n</audit_evidence_mode>"
+                    .to_owned()
+            })
+            .read_only(&["read", "grep", "find", "ls", "subagent"])
+            .delegates()
+            .evidence(EvidenceSpec {
+                tool: "submit_evidence",
+                judge_agent: "auditor",
+            })
+            .switch_message("Audit mode enabled."),
+        );
+        Ok(())
+    }
+
+    fn events(&self) -> EventInterest {
+        EventInterest::None
+    }
+}
+
+/// Plays the parent the way a real model reads its own transcript, rather than
+/// following a blind turn counter. `subagent` runs in the background by
+/// default, so a delegation ends the turn at once and the settle gate answers;
+/// what to do next is a function of what has already happened, and the gate's
+/// own message says which. Every child request (the auditor) gets one reply.
+struct ScriptedEvidenceProvider {
+    /// `true`: the fail-closed script. Never call the judge, whatever the
+    /// gate says — only delegate and submit.
+    skip_judge: bool,
+    /// Cited checks to attach to the submission. `None` submits without
+    /// `checks` (the shape every earlier test uses).
+    cited_checks: Option<serde_json::Value>,
+    /// `(is_child, parent_turn)` per request.
+    seen: Arc<Mutex<Vec<(bool, usize)>>>,
+    calls: AtomicUsize,
+}
+
+impl Provider for ScriptedEvidenceProvider {
+    fn id(&self) -> &str {
+        // Must equal `mock_model().provider`: the registry routes a request by
+        // the model's provider id, and a mismatch silently answers nothing.
+        "scripted"
+    }
+
+    fn name(&self) -> &str {
+        "Scripted evidence provider"
+    }
+
+    fn get_models(&self) -> Vec<Model> {
+        vec![mock_model()]
+    }
+
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        Vec::new()
+    }
+
+    fn stream(
+        &self,
+        _model: &Model,
+        context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        let is_child = context.messages.iter().any(|message| match message {
+            Message::User(user) => user.content.iter().any(|block| match block {
+                ContentBlock::Text(text) => text.text.contains(AUDITOR_MARKER),
+                _ => false,
+            }),
+            _ => false,
+        }) || context
+            .system_prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.contains(AUDITOR_MARKER));
+        let turn = if is_child {
+            usize::MAX
+        } else {
+            self.calls.fetch_add(1, Ordering::SeqCst)
+        };
+        self.seen.lock().unwrap().push((is_child, turn));
+        let skip_judge = self.skip_judge;
+        let cited_checks = self.cited_checks.clone();
+        let stream = AssistantMessageEventStream::new();
+        let producer = stream.clone();
+        tokio::spawn(async move {
+            let mut message = if is_child {
+                assistant(vec![text_block(AUDITOR_REPLY)], StopReason::Stop)
+            } else {
+                let text = context
+                    .messages
+                    .iter()
+                    .map(|message| match message {
+                        Message::User(user) => user
+                            .content
+                            .iter()
+                            .filter_map(|block| match block {
+                                ContentBlock::Text(text) => Some(text.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        // The judge's reply is the tool result's own text (the
+                        // child's final assistant message), so reading the
+                        // result body is how the parent knows the judge ran.
+                        Message::ToolResult(result) => format!(
+                            "tool:{} {}",
+                            result.tool_name,
+                            result
+                                .content
+                                .iter()
+                                .filter_map(|block| match block {
+                                    ContentBlock::Text(text) => Some(text.text.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ),
+                        _ => String::new(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let worker_ran = text.contains("tool:subagent");
+                let gate_asked = text.contains("EVIDENCE GATE") || text.contains("FOREMAN GATE");
+                let judge_ran = text.contains(AUDITOR_REPLY);
+                let submitted = text.contains("tool:submit_evidence");
+                let step = if !worker_ran {
+                    ParentStep::DelegateWorker
+                } else if !gate_asked || submitted {
+                    // The worker's turn just ended (the gate answers next), or
+                    // the verdict is in: a real model ends its turn there and
+                    // lets the settle gate decide instead of re-submitting.
+                    ParentStep::Finish
+                } else if skip_judge || judge_ran {
+                    ParentStep::SubmitEvidence
+                } else {
+                    ParentStep::CallAuditor
+                };
+                match step {
+                    ParentStep::DelegateWorker => assistant(
+                        vec![tool_call_block(
+                            "e2e-worker",
+                            "subagent",
+                            vec![
+                                ("agent", json!("worker")),
+                                ("task", json!("write the file")),
+                            ],
+                        )],
+                        StopReason::ToolUse,
+                    ),
+                    ParentStep::CallAuditor => assistant(
+                        vec![tool_call_block(
+                            "e2e-auditor",
+                            "subagent",
+                            vec![
+                                ("agent", json!("auditor")),
+                                ("task", json!("audit the file")),
+                            ],
+                        )],
+                        StopReason::ToolUse,
+                    ),
+                    ParentStep::SubmitEvidence => assistant(
+                        vec![tool_call_block("e2e-evidence", "submit_evidence", {
+                            let mut args = vec![
+                                ("verdict", json!("pass")),
+                                ("summary", json!("the auditor accepted the delivered file")),
+                            ];
+                            if let Some(checks) = cited_checks.clone() {
+                                args.push(("checks", checks));
+                            }
+                            args
+                        })],
+                        StopReason::ToolUse,
+                    ),
+                    ParentStep::Finish => assistant(vec![text_block("accepted")], StopReason::Stop),
+                }
+            };
+            message.provider = "scripted".to_owned();
+            message.model = mock_model().id;
+            message.usage = Usage {
+                input: 10,
+                output: 2,
+                total_tokens: 12,
+                ..Usage::default()
+            };
+            message.timestamp = pir::ai::util::now_ms();
+            producer.push(AssistantMessageEventStream::done_event(
+                TerminalReason::Stop,
+                message,
+            ));
+        });
+        stream
+    }
+}
+
+enum ParentStep {
+    DelegateWorker,
+    CallAuditor,
+    SubmitEvidence,
+    Finish,
+}
+
+/// Build the agent an embedder would: a third-party mode plugin, the mode host,
+/// and the real `subagent` builtin, with `auditor` and `worker` agent files the
+/// subagent tool can discover.
+async fn build_audit_evidence_agent(
+    temp: &TempDir,
+    skip_judge: bool,
+    cited_checks: Option<serde_json::Value>,
+) -> (pir::sdk::Agent, Arc<Mutex<Vec<(bool, usize)>>>) {
+    let agents_dir = temp.path().join("agent").join("agents");
+    std::fs::create_dir_all(&agents_dir).expect("create agents dir");
+    std::fs::write(
+        agents_dir.join("auditor.md"),
+        format!(
+            "---\nname: auditor\ndescription: Audits delivered work\n---\n{AUDITOR_MARKER}\nReply \
+             PASS when the work is acceptable.\n"
+        ),
+    )
+    .expect("write auditor fixture");
+    // A user agents directory REPLACES the shipped defaults (scout, planner,
+    // reviewer, worker), so the worker has to be defined here too. That is
+    // also what makes this a genuinely third-party setup: neither the worker
+    // nor the judge is a built-in agent.
+    std::fs::write(
+        agents_dir.join("worker.md"),
+        "---\nname: worker\ndescription: Does the work\n---\nDo the task and reply done.\n",
+    )
+    .expect("write worker fixture");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = ProviderRegistry::default();
+    reg.set_provider(Arc::new(ScriptedEvidenceProvider {
+        skip_judge,
+        cited_checks,
+        seen: Arc::clone(&seen),
+        calls: AtomicUsize::new(0),
+    }));
+    let agent = agent_builder(Arc::new(reg), temp.path())
+        .agent_dir(temp.path().join("agent"))
+        .session(SessionMode::Dir(temp.path().join("sessions")))
+        .with_plugin(Arc::new(AuditEvidenceModePlugin {
+            info: PluginInfo::inline("audit-evidence-mode"),
+        }))
+        .builtin("mode")
+        .builtin("subagent")
+        .build()
+        .await
+        .expect("build audit evidence agent");
+    (agent, seen)
+}
+
+async fn tool_names(agent: &pir::sdk::Agent) -> Vec<String> {
+    agent.tools().into_iter().map(|tool| tool.name).collect()
+}
+
+/// The full contract in one real run, with a mode, a worker and a judge that
+/// are all third-party (no built-in mode, no built-in agent): the model
+/// delegates, the settle gate sends it to the auditor, the auditor really runs
+/// as a subagent child, the model submits a pass, and the run settles.
+#[tokio::test]
+async fn a_third_party_evidence_agent_verifies_end_to_end() {
+    let temp = TempDir::new("sdk-evidence-e2e");
+    let (agent, seen) = build_audit_evidence_agent(&temp, false, None).await;
+    assert_eq!(agent.current_mode().as_deref(), Some("normal"));
+    agent
+        .set_mode(Some("audit"))
+        .await
+        .expect("enter audit mode");
+    assert_eq!(agent.current_mode().as_deref(), Some("audit"));
+
+    // The evidence tool is declared to the model only because this mode names
+    // it, and delegation stays available.
+    let tools = tool_names(&agent).await;
+    assert!(
+        tools.iter().any(|name| name == "submit_evidence"),
+        "the evidence tool is model-visible in an evidence mode: {tools:?}"
+    );
+    assert!(
+        tools.iter().any(|name| name == "subagent"),
+        "delegation stays available: {tools:?}"
+    );
+
+    let outcome = agent
+        .prompt("get this done and verified")
+        .await
+        .expect("run");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|(child, _)| *child).count(),
+        1,
+        "the auditor must really run as a subagent child: {seen:?}"
+    );
+    assert_eq!(outcome.aborted, false, "the run must not abort");
+    assert_eq!(
+        outcome.message_text().as_deref(),
+        Some("accepted"),
+        "the model reached its final turn: {:?}",
+        outcome.message_text()
+    );
+    // The submission executed as a real tool call, and nothing was re-prompted
+    // after it: a verified gate lets the very next settle through.
+    let result_names: Vec<&str> = outcome
+        .tool_results
+        .iter()
+        .map(|result| result.tool_name.as_str())
+        .collect();
+    assert!(
+        result_names.contains(&"submit_evidence"),
+        "the submission executed as a tool: {result_names:?}"
+    );
+    let gate_nudges = agent
+        .transcript()
+        .await
+        .into_iter()
+        .filter(|message| {
+            matches!(message, Message::User(user)
+            if user.content.iter().any(|block| matches!(block,
+                ContentBlock::Text(text) if text.text.contains("EVIDENCE GATE"))))
+        })
+        .count();
+    assert_eq!(
+        gate_nudges, 1,
+        "exactly one gate message (the one that asks for the judge), then the \
+         verified settle passes"
+    );
+    agent.shutdown().await.expect("shutdown");
+}
+
+/// The fail-closed half in the real loop: the same mode, the same real worker,
+/// a `pass` submission — but no judge run. The gate must keep sending the run
+/// back and the run must end UNVERIFIED instead of being reported as verified.
+#[tokio::test]
+async fn a_pass_without_a_real_judge_run_does_not_verify() {
+    let temp = TempDir::new("sdk-evidence-e2e-no-judge");
+    let (agent, seen) = build_audit_evidence_agent(&temp, true, None).await;
+    agent
+        .set_mode(Some("audit"))
+        .await
+        .expect("enter audit mode");
+    let _ = agent.prompt("get this done").await.expect("run");
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|(child, _)| *child).count(),
+        0,
+        "the judge never ran: {seen:?}"
+    );
+    // The gate has a bounded budget of 3 and every one was spent asking for a
+    // judge the model never called. (The UNVERIFIED notice itself is a UI
+    // notification, which a headless SDK host has nowhere to show, so the
+    // observable fact here is the exhausted budget.)
+    let gate_nudges = agent
+        .transcript()
+        .await
+        .into_iter()
+        .filter(|message| {
+            matches!(message, Message::User(user)
+            if user.content.iter().any(|block| matches!(block,
+                ContentBlock::Text(text) if text.text.contains("EVIDENCE GATE"))))
+        })
+        .count();
+    assert_eq!(
+        gate_nudges, 3,
+        "a pass with no judge run must exhaust the gate, not verify: {gate_nudges} nudges"
+    );
+    // And the submission was still recorded as a call: the model did its
+    // half, and it was the missing judge that kept the run unverified.
+    let submitted = agent
+        .transcript()
+        .await
+        .into_iter()
+        .any(|message| matches!(message, Message::ToolResult(result) if result.tool_name == "submit_evidence"));
+    assert!(
+        submitted,
+        "the model did submit a pass; only the judge was missing"
+    );
+    agent.shutdown().await.expect("shutdown");
+}
+
+/// In the real loop the judge really runs and accepts, the model submits a
+/// `pass` — but its one claim cites a tool call that never happened. The
+/// settle gate must read the transcript, see the citation does not hold, and
+/// keep the run from verifying.
+#[tokio::test]
+async fn a_real_pass_resting_on_a_citation_that_does_not_hold_does_not_verify() {
+    let temp = TempDir::new("sdk-evidence-e2e-bad-citation");
+    let bogus = serde_json::json!([{ "claim": "the file compiles", "toolCallIds": ["never-ran"] }]);
+    let (agent, seen) = build_audit_evidence_agent(&temp, false, Some(bogus)).await;
+    agent
+        .set_mode(Some("audit"))
+        .await
+        .expect("enter audit mode");
+    let _ = agent
+        .prompt("get this done and verified")
+        .await
+        .expect("run");
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|(child, _)| *child).count(),
+        1,
+        "the judge did run and accept: {seen:?}"
+    );
+    let gate_nudges = agent
+        .transcript()
+        .await
+        .into_iter()
+        .filter(|message| matches!(message, Message::User(user)
+            if user.content.iter().any(|block| matches!(block,
+                ContentBlock::Text(text) if text.text.contains("cites evidence that does not hold")))))
+        .count();
+    assert!(
+        gate_nudges >= 1,
+        "the gate must reject the pass for its citation, not for the judge: {gate_nudges}"
+    );
+    let verified_report = agent.transcript().await.into_iter().any(|message| {
+        matches!(message, Message::User(user)
+            if user.content.iter().any(|block| matches!(block,
+                ContentBlock::Text(text) if text.text.contains("VERIFIED"))))
+    });
+    assert!(
+        !verified_report,
+        "a pass resting on a missing tool call must never verify"
+    );
+    agent.shutdown().await.expect("shutdown");
 }

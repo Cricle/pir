@@ -1069,8 +1069,9 @@ impl ContextModePlugin {
     /// before the database is first opened.
     #[doc(hidden)]
     pub fn with_retention_limits(path: impl Into<PathBuf>, limits: index::RetentionLimits) -> Self {
-        let info =
-            crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
+        let info = crate::plugins::builtin::builtin_plugin_info(
+            pir_plugin_api::builtin_names::CONTEXT_MODE,
+        );
         Self {
             info,
             state: Arc::new(ContextModeState::new_with_limits(
@@ -1082,8 +1083,9 @@ impl ContextModePlugin {
     }
 
     fn build(db_path: Option<PathBuf>, db_base_dir: Option<PathBuf>) -> Self {
-        let info =
-            crate::plugins::builtin::builtin_plugin_info(pir_builtin_context_mode::PLUGIN_NAME);
+        let info = crate::plugins::builtin::builtin_plugin_info(
+            pir_plugin_api::builtin_names::CONTEXT_MODE,
+        );
         Self {
             info,
             state: Arc::new(ContextModeState::new(db_path, db_base_dir)),

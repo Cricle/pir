@@ -1,6 +1,8 @@
-import { prepareSessionSelection } from "./commands.js";
+import { loadOfflineQueue, prepareSessionSelection } from "./commands.js";
 import { refreshDevices } from "./devices.js";
-import { escapeHtml, formatDateTime } from "./formatters.js";
+import { escapeHtml, formatDateTime, sessionDisplayLabel } from "./formatters.js";
+import { icon } from "./icons.js";
+import { setPushEnabled } from "./notifications.js";
 import { closeAllPages, openSheet } from "./sheet-navigation.js";
 import { state } from "./state.js";
 import { sendRpc } from "./transport.js";
@@ -23,7 +25,7 @@ export function initializeShell() {
     const target = event.target;
     if (!(target instanceof Element) || !target.closest("[data-sidebar-new-session]")) return;
     closeAllPages();
-    if (!sendRpc({ type: "new_session" })) return;
+    openSheet("new-session");
     toggleSidebar(false);
   });
   document.querySelector("#sidebar-devices")?.addEventListener("click", (event) => {
@@ -36,10 +38,8 @@ export function initializeShell() {
     toggleSidebar(false);
     openSheet("settings");
   });
-  document.querySelector("#session-menu-button")?.addEventListener("click", () => {
-    if (!document.querySelector("#page-view")?.classList.contains("hidden")) return;
-    openSheet("actions");
-  });
+  // The topbar title and the composer's model chip are wired in bindings.js
+  // (they toggle popovers rather than opening pages).
   document.querySelector("#sidebar-close-button")?.addEventListener("click", () => toggleSidebar(false));
   document.querySelector("#sidebar-scrim")?.addEventListener("click", () => toggleSidebar(false));
   document.addEventListener("keydown", (event) => {
@@ -47,8 +47,27 @@ export function initializeShell() {
   });
   window.addEventListener("resize", () => toggleSidebar(state.sidebarOpen), { passive: true });
   window.addEventListener("pi-phone-connected", () => {
+    loadOfflineQueue();
     scheduleDeviceRefresh(800);
   });
+  window.addEventListener("pi-phone-disconnected", () => {
+    loadOfflineQueue();
+  });
+  openSessionFromNotification();
+  // Notification clicks: the service worker posts here when the app is already
+  // open; an in-page Notification (fallback) dispatches the window event.
+  window.addEventListener("pi-phone-open-session", (event) => {
+    const sessionId = event.detail?.sessionId;
+    if (sessionId) openSessionFromNotification(sessionId);
+  });
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      if (event.data?.type !== "pi-phone-notify-click") return;
+      const sessionId = event.data.sessionId;
+      if (!sessionId) return;
+      openSessionFromNotification(sessionId);
+    });
+  }
   if (state.token) {
     void refreshDevices()
       .then(() => renderSidebar())
@@ -58,8 +77,31 @@ export function initializeShell() {
   renderSidebar();
 }
 
-export function toggleSidebar(force) {
-  const sidebar = document.querySelector("#app-sidebar");
+function openSessionFromNotification(explicitSessionId) {
+  let sessionId = explicitSessionId || null;
+  if (!sessionId) {
+    try {
+      sessionId = new URLSearchParams(window.location.search).get("session") || null;
+      if (sessionId) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("session");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+      }
+    } catch {
+      sessionId = null;
+    }
+  }
+  if (!sessionId) return;
+  closeAllPages();
+  if (state.socket?.readyState === WebSocket.OPEN && state.activeSessions.some((session) => session.id === sessionId)) {
+    prepareSessionSelection(sessionId);
+    return;
+  }
+  // Cold start: the catalog handler opens it as soon as the row arrives.
+  state.pendingOpenSessionId = sessionId;
+}
+
+export function toggleSidebar(force) {  const sidebar = document.querySelector("#app-sidebar");
   const scrim = document.querySelector("#sidebar-scrim");
   const trigger = document.querySelector("#session-sidebar-button");
   if (!sidebar) return;
@@ -80,7 +122,11 @@ export function toggleSidebar(force) {
   state.sidebarOpen = open;
 }
 
-export function logout() {
+export async function logout() {
+  // Unsubscribe BEFORE clearing the credential: the DELETE needs the token.
+  // Best effort and bounded by the push helper's own error handling, so a
+  // browser without a service worker (or an offline relay) still logs out.
+  await setPushEnabled(false).catch(() => {});
   closeAllPages();
   state.manuallyClosed = true;
   try {
@@ -93,6 +139,46 @@ export function logout() {
   storeToken("", state.serverBase);
   toggleSidebar(false);
   openTokenModal();
+}
+
+function filterSidebarSessions(sessions, query) {
+  const needle = String(query || "").trim().toLowerCase();
+  if (!needle) return sessions;
+  return sessions.filter((session) =>
+    [sessionDisplayLabel(session), session.label, session.localId, session.model?.name]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase()
+      .includes(needle));
+}
+
+function sidebarSessionRows(sessions, activeSessionId) {
+  return sessions.map((session) => {
+    const offline = session.online === false;
+    const meta = offline
+      ? "offline"
+      : [session.isStreaming ? "working" : "",
+          !session.isStreaming && session.hasPendingUiRequest ? "needs input" : "",
+          !session.isStreaming && !session.hasPendingUiRequest ? (session.model?.name || "") : ""]
+        .filter(Boolean)
+        .join(" · ");
+    return `
+    <button type="button" class="sidebar-session${session.id === activeSessionId ? " current" : ""}" data-sidebar-session="${escapeHtml(session.id)}" title="${escapeHtml(sessionDisplayLabel(session))}">
+      <span class="sidebar-session-dot ${offline ? "offline" : session.hasPendingUiRequest ? "attention" : "online"}" aria-hidden="true"></span>
+      <span class="sidebar-session-title">${escapeHtml(sessionDisplayLabel(session))}</span>
+      <span class="sidebar-session-meta">${escapeHtml(meta)}</span>
+    </button>`;
+  }).join("");
+}
+
+function bindSidebarSessionRows(node) {
+  for (const button of node.querySelectorAll("[data-sidebar-session]")) {
+    button.addEventListener("click", () => {
+      closeAllPages();
+      prepareSessionSelection(button.dataset.sidebarSession);
+      if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar(false);
+    });
+  }
 }
 
 export function renderSidebar() {
@@ -117,53 +203,110 @@ export function renderSidebar() {
     `;
   }
 
+  const navNode = document.querySelector("#sidebar-nav");
+  if (navNode) {
+    const sessions = state.activeSessions || [];
+    // Catalog rows keep their last reported flags when a device goes offline;
+    // an offline session cannot be working or waiting for input, so the
+    // Activity counters only consider live rows.
+    const liveSessions = sessions.filter((session) => session.online !== false);
+    const pendingIds = new Set(
+      liveSessions.filter((session) => session.hasPendingUiRequest).map((session) => session.id),
+    );
+    for (const request of state.uiRequests || []) {
+      const match = request.workerId === "parent-session"
+        ? liveSessions.find((session) => session.kind === "parent")
+        : liveSessions.find((session) => session.localId === request.workerId);
+      if (match) pendingIds.add(match.id);
+    }
+    const pending = pendingIds.size;
+    const modePending = [...(state.modeApprovalsBySession || new Map())]
+      .filter(([sessionId]) => liveSessions.some((session) => session.id === sessionId))
+      .reduce((count, [, approvals]) => count + (approvals?.length || 0), 0);
+    const totalPending = pending + modePending;
+    const working = liveSessions.filter((session) => session.isStreaming && !session.hasPendingUiRequest).length;
+    const meta = [totalPending ? `${totalPending} waiting` : "", working ? `${working} working` : ""]
+      .filter(Boolean)
+      .join(" · ");
+    navNode.innerHTML = `
+      <div class="sidebar-section-head"><span>Activity</span></div>
+      <div class="sidebar-list">
+        <button type="button" class="sidebar-session" data-sidebar-page="tasks">
+          <span class="sidebar-session-title">Tasks</span>
+          <span class="sidebar-session-meta sidebar-nav-meta">${escapeHtml(meta || "All clear")}</span>
+        </button>
+        <button type="button" class="sidebar-session${totalPending ? " attention" : ""}" data-sidebar-page="approvals">
+          <span class="sidebar-session-title">Approvals</span>
+          ${totalPending
+            ? `<span class="sidebar-badge" aria-label="${totalPending} waiting">${totalPending}</span>`
+            : '<span class="sidebar-session-meta">None pending</span>'}
+        </button>
+      </div>
+    `;
+    for (const button of navNode.querySelectorAll("[data-sidebar-page]")) {
+      button.addEventListener("click", () => {
+        closeAllPages();
+        openSheet(button.dataset.sidebarPage);
+        if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar(false);
+      });
+    }
+  }
+
   const sessionsNode = document.querySelector("#sidebar-sessions");
   if (sessionsNode) {
-    const sessions = [...(state.activeSessions || [])].sort((left, right) => {
+    // The sidebar re-renders on every catalog/snapshot push; keep the filter
+    // input focused across those rebuilds.
+    const filterWasFocused = document.activeElement?.id === "sidebar-session-filter";
+    const filterSelection = filterWasFocused
+      ? { start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
+      : null;
+    const sortedSessions = [...(state.activeSessions || [])].sort((left, right) => {
       const leftCurrent = left.id === state.activeSessionId ? 1 : 0;
       const rightCurrent = right.id === state.activeSessionId ? 1 : 0;
       if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
       return String(left.label || "").localeCompare(String(right.label || ""));
     });
+    const renderList = (node, query) => {
+      const matched = filterSidebarSessions(sortedSessions, query);
+      node.innerHTML = !state.activeSessions.length
+        ? '<div class="sidebar-empty">No live sessions.<br />Run <code>/phone-start</code> on your computer.</div>'
+        : matched.length
+          ? sidebarSessionRows(matched, state.activeSessionId)
+          : '<div class="sidebar-empty">No sessions match this filter.</div>';
+      bindSidebarSessionRows(node);
+    };
+    const previousList = sessionsNode.querySelector("#sidebar-session-list");
+    const previousScroll = previousList?.scrollTop || 0;
     sessionsNode.innerHTML = `
       <div class="sidebar-section-head">
         <span>Sessions</span>
-        <button type="button" class="sidebar-plus" data-sidebar-new-session="1" aria-label="New session" title="New session">＋</button>
+        <button type="button" class="sidebar-plus" data-sidebar-new-session="1" aria-label="New session" title="New session">${icon("plus")}</button>
       </div>
-      <div class="sidebar-list">
-        ${
-          sessions.length
-            ? sessions
-                .map(
-                  (session) => `
-              <button type="button" class="sidebar-session${session.id === state.activeSessionId ? " current" : ""}" data-sidebar-session="${escapeHtml(session.id)}" title="${escapeHtml(session.label || session.localId || "Session")}">
-                <span class="sidebar-session-dot ${session.online === false ? "offline" : "online"}" aria-hidden="true"></span>
-                <span class="sidebar-session-title">${escapeHtml(session.label || session.localId || "Session")}</span>
-                <span class="sidebar-session-meta">${[
-                  session.isStreaming ? "working" : "",
-                  session.model?.name || "",
-                ]
-                  .filter(Boolean)
-                  .map(escapeHtml)
-                  .join(" · ")}</span>
-              </button>`,
-                )
-                .join("")
-            : '<div class="sidebar-empty">No live sessions.<br />Run <code>/phone-start</code> on your computer.</div>'
-        }
-      </div>
+      <label class="sidebar-filter">
+        <input id="sidebar-session-filter" class="sidebar-filter-input" type="search"
+          value="${escapeHtml(state.sidebarSessionQuery || "")}" placeholder="Filter sessions…"
+          autocomplete="off" autocapitalize="none" spellcheck="false" />
+      </label>
+      <div class="sidebar-list" id="sidebar-session-list"></div>
       ${
         state.catalogHasMore
           ? '<button type="button" class="sidebar-more" data-sidebar-more="1">Load more sessions</button>'
           : ""
       }
     `;
-    for (const button of sessionsNode.querySelectorAll("[data-sidebar-session]")) {
-      button.addEventListener("click", () => {
-        closeAllPages();
-        prepareSessionSelection(button.dataset.sidebarSession);
-        if (window.matchMedia("(max-width: 900px)").matches) toggleSidebar(false);
-      });
+    const listNode = sessionsNode.querySelector("#sidebar-session-list");
+    if (listNode) {
+      renderList(listNode, state.sidebarSessionQuery);
+      listNode.scrollTop = previousScroll;
+    }
+    if (filterWasFocused) {
+      const next = sessionsNode.querySelector("#sidebar-session-filter");
+      if (next instanceof HTMLInputElement) {
+        next.focus();
+        const start = filterSelection?.start ?? next.value.length;
+        const end = filterSelection?.end ?? start;
+        try { next.setSelectionRange(start, end); } catch { /* search inputs may reject it */ }
+      }
     }
     sessionsNode.querySelector("[data-sidebar-more]")?.addEventListener("click", () => {
       if (state.socket?.readyState === WebSocket.OPEN && state.catalogNextCursor) {
@@ -177,34 +320,51 @@ export function renderSidebar() {
         );
       }
     });
+    // Filtering re-renders only the list, so the input keeps focus and caret.
+    sessionsNode.querySelector("#sidebar-session-filter")?.addEventListener("input", (event) => {
+      const value = event.target.value;
+      state.sidebarSessionQuery = value;
+      try {
+        localStorage.setItem("pi-phone-sidebar-filter", value);
+      } catch {
+        // ignore storage failures
+      }
+      if (listNode) renderList(listNode, value);
+    });
   }
 
   const devicesNode = document.querySelector("#sidebar-devices");
   if (devicesNode) {
     const devices = state.devices || [];
+    const online = devices.filter((device) => device.online).length;
     devicesNode.innerHTML = `
-      <div class="sidebar-section-head">
-        <span>Devices</span>
-        <span class="sidebar-count">${devices.length}</span>
-      </div>
-      <div class="sidebar-list">
-        ${
-          devices.length
-            ? devices
-                .map(
-                  (device) => `
-              <button type="button" class="sidebar-device" data-sidebar-device="${escapeHtml(device.id)}">
-                <span class="sidebar-device-main">
-                  <strong>${escapeHtml(device.name || device.id)}</strong>
-                  <small>${escapeHtml(device.platform || "unknown")}${device.lastSeenAt ? ` · ${escapeHtml(formatDateTime(device.lastSeenAt))}` : ""}</small>
-                </span>
-                <span class="sidebar-device-state ${device.online ? "online" : "offline"}">${device.online ? "online" : "offline"}</span>
-              </button>`,
-                )
-                .join("")
-            : '<div class="sidebar-empty">No devices yet.</div>'
-        }
-      </div>
+      <details class="sidebar-devices" ${state.devicesExpanded ? "open" : ""}>
+        <summary class="sidebar-section-head">
+          <span>Devices</span>
+          <span class="sidebar-count">${online}/${devices.length}</span>
+        </summary>
+        <div class="sidebar-list">
+          ${
+            devices.length
+              ? devices
+                  .map(
+                    (device) => `
+                <button type="button" class="sidebar-device" data-sidebar-device="${escapeHtml(device.id)}">
+                  <span class="sidebar-device-main">
+                    <strong>${escapeHtml(device.name || device.id)}</strong>
+                    <small>${escapeHtml(device.platform || "unknown")}${device.lastSeenAt ? ` · ${escapeHtml(formatDateTime(device.lastSeenAt))}` : ""}</small>
+                  </span>
+                  <span class="sidebar-device-state ${device.online ? "online" : "offline"}">${device.online ? "online" : "offline"}</span>
+                </button>`,
+                  )
+                  .join("")
+              : '<div class="sidebar-empty">No devices yet.</div>'
+          }
+        </div>
+      </details>
     `;
+    devicesNode.querySelector("details")?.addEventListener("toggle", (event) => {
+      state.devicesExpanded = event.target.open;
+    });
   }
 }

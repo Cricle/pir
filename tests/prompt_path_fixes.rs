@@ -489,6 +489,120 @@ fn prompt_inputs_resolve_files_and_keep_literals() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Serializes tests that mutate `PIR_SYSTEM_PROMPT_FILE` (process-wide).
+static PROMPT_FILE_ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+/// The one prompt-override resolver every host shares
+/// (`coding_agent::overrides::resolve_prompt_overrides`): CLI override wins,
+/// then `PIR_SYSTEM_PROMPT_FILE`, then a discovered `SYSTEM.md` (project copy
+/// trust-gated); an explicit append list replaces the discovered
+/// `APPEND_SYSTEM.md` (upstream resource-loader.ts:695-706).
+#[test]
+fn prompt_overrides_resolve_one_precedence_chain_for_every_host() {
+    fn setup(name: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("pir-prompt-chain-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = root.join("proj");
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(cwd.join(".pi")).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(cwd.join(".pi").join("SYSTEM.md"), "PROJECT SYSTEM").unwrap();
+        std::fs::write(cwd.join(".pi").join("APPEND_SYSTEM.md"), "PROJECT APPEND").unwrap();
+        std::fs::write(agent_dir.join("SYSTEM.md"), "GLOBAL SYSTEM").unwrap();
+        std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), "GLOBAL APPEND").unwrap();
+        let env_file = root.join("env-system.md");
+        std::fs::write(&env_file, "\u{feff}ENV SYSTEM").unwrap();
+        (root, cwd, agent_dir)
+    }
+
+    let _guard = PROMPT_FILE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let previous = std::env::var_os("PIR_SYSTEM_PROMPT_FILE");
+
+    // 1. CLI `--system-prompt` wins; append discovery still fills an empty
+    //    list.
+    let (root, cwd, agent_dir) = setup("cli-wins");
+    std::env::set_var("PIR_SYSTEM_PROMPT_FILE", root.join("env-system.md"));
+    let resolved = pir::coding_agent::overrides::resolve_prompt_overrides(
+        &cwd,
+        &agent_dir,
+        true,
+        Some("CLI SYSTEM".to_owned()),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(resolved.preamble.as_deref(), Some("CLI SYSTEM"));
+    assert_eq!(resolved.append, vec!["PROJECT APPEND".to_owned()]);
+
+    // 2. No CLI override: the env file wins over discovery (read verbatim,
+    //    the same as the previous per-host `read_to_string` chain).
+    let resolved = pir::coding_agent::overrides::resolve_prompt_overrides(
+        &cwd,
+        &agent_dir,
+        true,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(resolved.preamble.as_deref(), Some("\u{feff}ENV SYSTEM"));
+
+    // 3. No env file: discovered SYSTEM.md; explicit append replaces discovery.
+    std::env::remove_var("PIR_SYSTEM_PROMPT_FILE");
+    let resolved = pir::coding_agent::overrides::resolve_prompt_overrides(
+        &cwd,
+        &agent_dir,
+        true,
+        None,
+        vec!["CLI APPEND".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(resolved.preamble.as_deref(), Some("PROJECT SYSTEM"));
+    assert_eq!(resolved.append, vec!["CLI APPEND".to_owned()]);
+
+    // 4. Untrusted project: only the global agent-dir copy is discovered.
+    let resolved = pir::coding_agent::overrides::resolve_prompt_overrides(
+        &cwd,
+        &agent_dir,
+        false,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(resolved.preamble.as_deref(), Some("GLOBAL SYSTEM"));
+    assert_eq!(resolved.append, vec!["GLOBAL APPEND".to_owned()]);
+
+    match previous {
+        Some(value) => std::env::set_var("PIR_SYSTEM_PROMPT_FILE", value),
+        None => std::env::remove_var("PIR_SYSTEM_PROMPT_FILE"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One `${VAR}` / `$VAR` interpolation implementation for session provider
+/// sync and the print host (`crate::util::interpolate_env_vars`).
+#[test]
+fn env_var_interpolation_expands_set_names_and_keeps_literals() {
+    std::env::set_var("PIR_TEST_INTERP_KEY", "sk-abc");
+    assert_eq!(
+        pir::util::interpolate_env_vars("Bearer ${PIR_TEST_INTERP_KEY}"),
+        "Bearer sk-abc"
+    );
+    assert_eq!(
+        pir::util::interpolate_env_vars("$PIR_TEST_INTERP_KEY-suffix"),
+        "sk-abc-suffix"
+    );
+    // Unset expands to empty; a bare `$` stays literal.
+    assert_eq!(
+        pir::util::interpolate_env_vars("${PIR_TEST_INTERP_UNSET}"),
+        ""
+    );
+    assert_eq!(pir::util::interpolate_env_vars("a $ b"), "a $ b");
+    assert_eq!(pir::util::interpolate_env_vars("plain"), "plain");
+    std::env::remove_var("PIR_TEST_INTERP_KEY");
+}
+
 /// PIR-BIN-175: switching models must re-resolve the per-model compaction
 /// override from the host settings, so the newly selected model's
 /// `reserveTokens`/`keepRecentTokens` take effect (upstream

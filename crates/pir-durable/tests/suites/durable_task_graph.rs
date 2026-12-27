@@ -38,6 +38,7 @@
 //! Tests live here as an integration suite rather than inline in the module:
 //! the crate forbids inline tests.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
@@ -1092,6 +1093,82 @@ async fn an_undelivered_suffix_collapses_to_one_root_replacement() {
     session.close().await.expect("close");
 }
 
+/// The task-graph drain consumes the delivered frame before the callback, so
+/// a frame taken by a competing consumer while the listener runs cannot cost
+/// the frame after it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_competing_consume_does_not_drop_the_next_frame() {
+    let session = open_session();
+    let conversation = create_conversation(&session).await;
+    let view = TaskGraphView::open(session.clone(), Arc::new(NoBlocking))
+        .await
+        .expect("open task graph");
+    let watch = Arc::new(view.watch(&Context::background()).await.expect("watch"));
+
+    // Queue three frames with no listener: create + running + pending.
+    let id = create_task(&session, conversation, "demo", 1).await;
+    set_state(
+        &session,
+        id,
+        TaskState::Running {
+            checkpoint: checkpoint("step-0"),
+        },
+    )
+    .await;
+    set_state(
+        &session,
+        id,
+        TaskState::Pending {
+            checkpoint: checkpoint("step-1"),
+        },
+    )
+    .await;
+
+    let seen: Arc<Mutex<Vec<TaskGraphState>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let competing = watch.clone();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_first = first.clone();
+    watch.start(move |frame| {
+        if is_first.swap(false, Ordering::AcqRel) {
+            // A competing consumer takes the next undelivered frame.
+            assert!(
+                competing.next_frame().is_some(),
+                "the middle frame was still queued"
+            );
+        }
+        let state = frame.value.node(id).expect("the task node").state.clone();
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(state);
+        true
+    });
+
+    let delivered = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        delivered.len(),
+        2,
+        "the listener saw its frame and the newest one: {delivered:?}"
+    );
+    assert!(
+        matches!(
+            delivered.last(),
+            Some(TaskGraphState::Pending { phase }) if phase == "step-1"
+        ),
+        "the newest revision was delivered, not dropped: {delivered:?}"
+    );
+    assert!(
+        watch.next_frame().is_none(),
+        "the queue is empty after delivery"
+    );
+
+    watch.stop();
+    session.close().await.expect("close");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_close_ends_every_live_watch_with_the_session_reason() {
     let session = open_session();
@@ -1184,4 +1261,239 @@ async fn a_panicking_observer_is_reported_and_does_not_starve_the_others() {
     panicking.stop();
     surviving.stop();
     session.close().await.expect("close");
+}
+
+/// The task-graph drain's listener panic leaves the watch usable: a later
+/// `start` replaces the listener and delivers the still-queued frame.
+#[tokio::test(flavor = "current_thread")]
+async fn a_panicking_graph_listener_can_be_replaced() {
+    let session = open_session();
+    let conversation = create_conversation(&session).await;
+    let view = TaskGraphView::open(session.clone(), Arc::new(NoBlocking))
+        .await
+        .expect("open task graph");
+    let watch = Arc::new(view.watch(&Context::background()).await.expect("watch"));
+    let id = create_task(&session, conversation, "demo", 1).await;
+    set_state(
+        &session,
+        id,
+        TaskState::Running {
+            checkpoint: checkpoint("step-0"),
+        },
+    )
+    .await;
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        watch.start(|_| panic!("listener exploded"));
+    }));
+    assert!(
+        panicked.is_err(),
+        "the listener panic propagates to the start caller"
+    );
+
+    let seen: Arc<Mutex<Vec<TaskGraphState>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    watch.start(move |frame| {
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(frame.value.node(id).expect("task node").state.clone());
+        true
+    });
+    let delivered = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "one frame was still queued: {delivered:?}"
+    );
+    assert!(
+        matches!(
+            delivered.last(),
+            Some(TaskGraphState::Running { phase }) if phase == "step-0"
+        ),
+        "the surviving frame is the undelivered revision: {delivered:?}"
+    );
+
+    watch.stop();
+    session.close().await.expect("close");
+}
+
+/// A listener may replace itself from inside a delivery. The drain takes the
+/// listener out of its slot before invoking it, so a reentrant `start` does not
+/// try to lock the slot the delivery already owns (a permanent self-deadlock).
+#[tokio::test(flavor = "current_thread")]
+async fn a_listener_may_replace_itself() {
+    let session = open_session();
+    let conversation = create_conversation(&session).await;
+    let view = TaskGraphView::open(session.clone(), Arc::new(NoBlocking))
+        .await
+        .expect("open task graph");
+    let watch = Arc::new(view.watch(&Context::background()).await.expect("watch"));
+    let id = create_task(&session, conversation, "demo", 1).await;
+    set_state(
+        &session,
+        id,
+        TaskState::Running {
+            checkpoint: checkpoint("step-0"),
+        },
+    )
+    .await;
+
+    let first_frames = Arc::new(Mutex::new(0usize));
+    let second_frames: Arc<Mutex<Vec<TaskGraphState>>> = Arc::new(Mutex::new(Vec::new()));
+    let replacement_watch = Arc::clone(&watch);
+    let second_sink = Arc::clone(&second_frames);
+    let first_sink = Arc::clone(&first_frames);
+    watch.start(move |_frame| {
+        *first_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        // Reentrant replacement: the delivery must not hold the listener slot.
+        let replacement_watch = Arc::clone(&replacement_watch);
+        let second_sink = Arc::clone(&second_sink);
+        replacement_watch.start(move |frame| {
+            second_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(frame.value.node(id).expect("task node").state.clone());
+            true
+        });
+        true
+    });
+
+    assert_eq!(
+        *first_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        1,
+        "the original listener saw the first frame once"
+    );
+    let delivered = second_frames
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the replacement listener received the frame still queued: {delivered:?}"
+    );
+    assert!(
+        matches!(
+            delivered.last(),
+            Some(TaskGraphState::Running { phase }) if phase == "step-0"
+        ),
+        "the replacement saw the second revision: {delivered:?}"
+    );
+
+    watch.stop();
+    session.close().await.expect("close");
+}
+
+/// A publication derived BEFORE a settlement must be delivered before the
+/// settlement's delete, even when a blocked listener stretches the first
+/// delivery across the settlement commit.
+///
+/// The state observer registers AFTER the watch, so the install publication
+/// only reaches it once the watch's listener returns. Without the ordered
+/// publication queue, that earlier revision (blocked reason cleared, node
+/// still present) was applied after the settlement's newer revision and
+/// resurrected a terminal task in the state cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_publication_cannot_overtake_a_later_settlement() {
+    let world = BlockingWorld::new(Vec::new()).await;
+    let id = world.create("ghost", 1).await;
+    let key = id.as_i64().to_string();
+
+    let view = TaskGraphView::open(
+        world.scheduler.session().clone(),
+        Arc::new(world.scheduler.clone()),
+    )
+    .await
+    .expect("open task graph");
+
+    let log = log();
+    let watch = view.watch(&Context::background()).await.expect("watch");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // The listener must be Sync; a channel Receiver is not, so the gate is
+    // behind a mutex (one listener thread ever waits on it).
+    let release_rx = Mutex::new(release_rx);
+    let first = AtomicBool::new(true);
+    let listener_log = Arc::clone(&log);
+    watch.start(move |frame| {
+        if first.swap(false, Ordering::AcqRel) {
+            let _ = entered_tx.send(());
+            // Hold the delivery until the settlement has committed.
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+        }
+        recorded(&listener_log).frames.push(frame);
+        true
+    });
+
+    // Registered after the watch: its delivery of the install revision waits
+    // for the (blocked) watch listener above.
+    let state = view.state(&Context::background()).await.expect("state");
+
+    let catalogue = world.scheduler.catalogue();
+    let installer = tokio::spawn(async move {
+        // Missing -> installed definition: republishes the blocked reason.
+        // Run under a runtime: the scheduler's blocked listener arms a timer.
+        catalogue.install(vec![demo_task("ghost", 1)]);
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the install publication reached the listener")
+    })
+    .await
+    .expect("wait for the blocked listener");
+
+    // Settle the task while the earlier publication is still undelivered.
+    set_state(
+        world.scheduler.session(),
+        id,
+        TaskState::Terminal {
+            outcome: TaskOutcome::Completed {
+                result: json!({ "ok": true }),
+            },
+        },
+    )
+    .await;
+
+    release_tx.send(()).expect("release the listener");
+    installer.await.expect("installer task");
+
+    // Delivery order is derivation order: the reason clear, then the delete.
+    {
+        let state = recorded(&log);
+        assert_eq!(state.frames.len(), 2, "two revisions were published");
+        assert_eq!(
+            paths(&state.frames[0].ops),
+            vec![task_field_path(&key, "blocked")],
+            "the install revision comes first"
+        );
+        assert_eq!(
+            paths(&state.frames[1].ops),
+            vec![task_path(&key)],
+            "the settlement delete comes second"
+        );
+        assert!(
+            matches!(state.frames[1].ops[0], Op::Delete(_)),
+            "the second revision deletes the node: {:?}",
+            state.frames[1].ops
+        );
+    }
+    assert!(
+        state.value().expect("current").node(id).is_none(),
+        "a settled task must not be resurrected by an earlier publication"
+    );
+
+    watch.stop();
+    world.scheduler.session().close().await.expect("close");
+    drop(world.storage);
 }

@@ -132,8 +132,20 @@ fn user_command(data_dir: &std::path::Path, command: UserCommand) -> anyhow::Res
             println!("user created: {} ({})", user.username, user.id);
         }
         UserCommand::List => {
-            // No dedicated list API yet; the admin CLI is intentionally small.
-            println!("user listing is available through /api/me for authenticated users");
+            let users = store.list_users()?;
+            if users.is_empty() {
+                println!("no users");
+            }
+            for user in users {
+                println!(
+                    "{}  username={}  displayName={}  createdAt={}  disabled={}",
+                    user.id,
+                    user.username,
+                    user.display_name.unwrap_or_default(),
+                    user.created_at,
+                    user.disabled_at.is_some()
+                );
+            }
         }
     }
     Ok(())

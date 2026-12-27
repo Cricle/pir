@@ -361,7 +361,7 @@ pub fn sandbox_endpoint() -> &'static str {
                 // `ai_transport_idle`), so answer only after the request is read.
                 read_request_head(&mut stream);
                 let _ = stream.write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"error\":{\"message\":\"sandbox auth rejected\"}}",
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"sandbox auth rejected\"}}",
                 );
                 // The connection closes when `stream` drops.
             }
@@ -398,7 +398,7 @@ impl CountingSandbox {
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
                 let _ = stream.write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"error\":{\"message\":\"sandbox auth rejected\"}}",
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"error\":{\"message\":\"sandbox auth rejected\"}}",
                 );
             }
         });
@@ -433,6 +433,30 @@ pub fn read_request_head(stream: &mut std::net::TcpStream) -> bool {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return false,
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+    // Drain the request body too. Closing a socket with unread received data
+    // makes Windows send an RST, which reqwest surfaces as a send error
+    // ("error sending request ... os error 10054"). Send errors are retryable
+    // by design, so a server that answers without draining turns one scripted
+    // 401 into the agent loop's 3-retry ladder.
+    let header_end = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .unwrap_or(buffer.len());
+    let head = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+    let content_length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut remaining = content_length.saturating_sub(buffer.len().saturating_sub(header_end));
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => remaining -= read,
         }
     }
     true

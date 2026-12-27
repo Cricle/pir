@@ -195,17 +195,17 @@ pub(super) async fn run() -> Result<()> {
     // clap parsing so the subcommand stays out of `--help` (and never
     // collides with the public subcommands); see
     // `pir::plugins::codemode::worker`.
-    #[cfg(feature = "extensions")]
+    #[cfg(feature = "codemode")]
     if args.len() == 2 && args[1] == pir::plugins::codemode::worker::WORKER_SUBCOMMAND {
         return pir::plugins::codemode::worker::run_worker_main();
     }
     // The worker is an internal child-process entry only the codemode plugin
-    // spawns; without `extensions` there is no plugin to spawn it. Keep the
+    // spawns; without `codemode` there is no plugin to spawn it. Keep the
     // name out of clap's error path with the same explicit missing-feature
     // message the other compiled-out entry points use.
-    #[cfg(not(feature = "extensions"))]
+    #[cfg(not(feature = "codemode"))]
     if args.len() == 2 && args[1] == "__codemode-worker" {
-        return Err(missing_feature("pir __codemode-worker", "extensions"));
+        return Err(missing_feature("pir __codemode-worker", "codemode"));
     }
     // Parse with explicit exit-code control (upstream main.ts): `--help`
     // exits 0, parse errors exit 1 (upstream prints `Unknown option: …` and
@@ -694,6 +694,35 @@ pub(super) async fn run() -> Result<()> {
             );
         }
         builtins
+    };
+
+    // `--check` has no owner outside the `mode` builtin, and the documented
+    // invocation (`pir -p "..." --check "cargo test"`) does not name it.
+    // `mode` is not default-enabled (its tool/hook surface costs schema on
+    // every request), so add it to the plan HERE for exactly the runs whose
+    // contract depends on it. `--no-extensions`, an explicit
+    // `disabledBuiltinExtensions: ["mode"]`, a build without the plugin, or an
+    // extension that replaces it all keep their refusal below: the disabled
+    // filter runs again after the append so this can never resurrect a
+    // disabled builtin.
+    let extension_paths = if host_loads_extensions
+        && !cli.no_extensions
+        && !task_owns_checks
+        && !cli.is_metadata_command()
+        && !cli.check.is_empty()
+        && pir::plugins::instantiate_builtin("mode").is_some()
+    {
+        let mut paths = extension_paths;
+        let mode_path =
+            std::path::PathBuf::from(format!("{}mode", pir::plugins::BUILTIN_PATH_PREFIX));
+        if !paths.contains(&mode_path) {
+            paths.push(mode_path);
+        }
+        let disabled = settings_manager
+            .disabled_builtins_with_flags(&pir::plugins::disabled_from_flags(cli.no_mcp));
+        pir::plugins::filter_disabled_builtins(&paths, &disabled)
+    } else {
+        extension_paths
     };
 
     // PIR-BIN-122: `--check` has no owner outside the `mode` builtin. The CLI

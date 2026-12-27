@@ -6,10 +6,9 @@
 //! LRU-bounded per-session [`TodoStore`]. It depends only on
 //! `pir-plugin-api` and third-party crates — no `pir-core` types.
 //!
-//! The protocol-facing shell at the bottom of this module is the minimal
-//! [`BuiltinPlugin`] identity; a host integrates the domain by calling
-//! [`TodoStore::dispatch`] from its tool implementation and
-//! [`TodoStore::replay`] when a transcript push arrives.
+//! A host integrates the domain by calling [`TodoStore::dispatch`] from its
+//! tool implementation and [`TodoStore::replay`] when a transcript push
+//! arrives.
 
 #![deny(unsafe_code)]
 
@@ -44,9 +43,3 @@ pub use sanitize::sanitize_terminal_text;
 pub use store::{TodoStats, TodoStatsSnapshot, TodoStore};
 pub use transition::is_transition_valid;
 pub use types::{Task, TaskAction, TaskStatus, TodoOp, TodoState};
-
-pir_plugin_api::builtin_plugin! {
-    plugin = TodoPlugin,
-    name = pir_plugin_api::builtin_names::TODO,
-    factory = new_todo_plugin,
-}

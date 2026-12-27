@@ -29,6 +29,30 @@ fn get(path: &str, token: Option<&str>) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}\r\n")
 }
 
+async fn raw_request(addr: std::net::SocketAddr, raw: String) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(raw.as_bytes()).await.expect("write");
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.expect("read");
+    let text = String::from_utf8_lossy(&bytes);
+    let (head, body) = text.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .expect("status");
+    (status, head.to_string(), body.to_string())
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+    })
+}
+
 #[tokio::test]
 async fn http_surface_and_device_creation() -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("pir-phone-http-{}", uuid::Uuid::new_v4()));
@@ -73,6 +97,70 @@ async fn http_surface_and_device_creation() -> anyhow::Result<()> {
     let (status, devices) = request(addr, get("/api/devices", Some(&token))).await;
     assert_eq!(status, 200);
     assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_assets_revalidate_with_etag() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pir-phone-static-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&dir)?;
+    let config = Config::load(dir.clone(), "127.0.0.1:0".parse()?, None, vec![])?;
+    let state = AppState::new(config, store);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = http::serve(listener, state).await;
+    });
+
+    let (status, head, body) = raw_request(addr, get("/app/state.js", None)).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("showLocalCommands"));
+    assert_eq!(
+        header_value(&head, "cache-control").as_deref(),
+        Some("no-cache")
+    );
+    let etag = header_value(&head, "etag").expect("etag header");
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert_eq!(etag.len(), 18);
+
+    let conditional = format!(
+        "GET /app/state.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+         If-None-Match: {etag}\r\n\r\n"
+    );
+    let (status, head, body) = raw_request(addr, conditional).await;
+    assert_eq!(status, 304);
+    assert!(body.is_empty());
+    assert_eq!(header_value(&head, "etag").as_deref(), Some(etag.as_str()));
+
+    let wildcard = "GET /app/state.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+                    If-None-Match: *\r\n\r\n";
+    let (status, _, _) = raw_request(addr, wildcard.to_string()).await;
+    assert_eq!(status, 304);
+
+    // A CDN may hand the client a weak form of our strong validator; RFC 9110
+    // If-None-Match uses weak comparison, so it must still revalidate.
+    let weak = format!(
+        "GET /app/state.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+         If-None-Match: W/{etag}\r\n\r\n"
+    );
+    let (status, _, body) = raw_request(addr, weak).await;
+    assert_eq!(status, 304);
+    assert!(body.is_empty());
+
+    let (status, head, body) = raw_request(addr, get("/missing-asset.js", None)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("<html") || body.contains("<!doctype") || body.contains("<!DOCTYPE"),
+        "fallback should serve the shell"
+    );
+    assert_eq!(
+        header_value(&head, "cache-control").as_deref(),
+        Some("no-store")
+    );
+    assert!(header_value(&head, "etag").is_none());
 
     server.abort();
     let _ = std::fs::remove_dir_all(dir);

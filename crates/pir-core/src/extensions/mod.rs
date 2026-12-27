@@ -22,7 +22,8 @@
 //!   actionable out-of-memory text; engine-free like [`types`].
 //!
 //! Everything below [`types`] is the engine and sits behind the `extensions`
-//! cargo feature (rquickjs + the swc transpile stack). See SDK-SCOPE.md.
+//! cargo feature (rquickjs + the swc transpile stack). See
+//! `docs/architecture.md` (Features) for the feature matrix.
 
 // The engine halves (shims, loader, transpiler, QuickJS host, resource limits)
 // moved to the standalone `pir-js-runtime` crate. These re-exports keep every

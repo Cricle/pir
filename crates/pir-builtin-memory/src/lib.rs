@@ -21,9 +21,3 @@ pub const TOOL_NAME: &str = "memory";
 
 /// The `/memory` command name.
 pub const COMMAND_NAME: &str = "memory";
-
-pir_plugin_api::builtin_plugin! {
-    plugin = MemoryPlugin,
-    name = pir_plugin_api::builtin_names::MEMORY,
-    factory = new_memory_plugin,
-}

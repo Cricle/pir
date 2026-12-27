@@ -11,9 +11,9 @@ use crate::agent::tool_execution::AgentTool;
 use crate::skills::{SkillFileReadTool, SkillInfo};
 
 /// Default preamble when no override (`--system-prompt` / `SYSTEM.md`) is supplied.
-const DEFAULT_PREAMBLE: &str = "You are an expert coding assistant operating inside pir, a \
-coding agent harness. You help users by reading files, executing commands, editing code, and \
-writing new files.";
+/// Upstream pi 1.8.0 `system-prompt.ts:155-156` wording, with the product name.
+const DEFAULT_PREAMBLE: &str = "You are a coding assistant running inside pir, a coding agent \
+harness. Help users inspect files, run commands, and modify code.";
 
 /// Minimal tool identity used for prompt assembly (upstream `toolSnippets` /
 /// `toolGuidelines` keyed by tool name): the model-facing description, the
@@ -155,14 +155,12 @@ fn is_valid_section_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// Optional rule-section behavior. The default keeps every rule, including
-/// the advisory final self-check. `efficient` turns the self-check off; the
-/// three rules that mirror a hard tool/agent gate are never optional.
+/// Rule-section options kept for host/API compatibility. Upstream pi 1.8.0
+/// has no pir-only rule bullets, so the flag no longer changes the rendered
+/// rules; it is retained so the `efficient` profile plumbing compiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptRuleOptions {
-    /// Emit "Before finishing, re-read the task specification…". This rule has
-    /// no matching tool gate: it is purely advisory (the read-before-edit,
-    /// literal-path and broad-search rules are enforced by tools and stay).
+    /// Previously emitted the advisory final self-check bullet.
     pub self_check: bool,
 }
 
@@ -239,15 +237,16 @@ fn render_tools_section(tools: &[ToolInfo]) -> String {
     } else {
         bullets.join("\n")
     };
-    format!(
-        "{bullets}\n\nIn addition to the tools above, you may have access to other custom tools \
-depending on the project."
-    )
+    format!("{bullets}\n\nAdditional tools may be available.")
 }
 
 /// Upstream `buildRules`: the conditional file-operations rule, then each
 /// declared tool's guidelines in order, then the fixed rules — all dedup'd.
-fn render_rules_section(tools: &[ToolInfo], rule_options: PromptRuleOptions) -> String {
+///
+/// `rule_options` is kept for API compatibility with hosts that still pass
+/// `PromptRuleOptions`; upstream pi 1.8.0 has no pir-only rule bullets, so the
+/// flag no longer changes the rendered text.
+fn render_rules_section(tools: &[ToolInfo], _rule_options: PromptRuleOptions) -> String {
     let mut rules: Vec<String> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut add_rule = |rule: &str, rules: &mut Vec<String>| {
@@ -264,10 +263,6 @@ fn render_rules_section(tools: &[ToolInfo], rule_options: PromptRuleOptions) -> 
     let has_grep = tools.iter().any(|tool| tool.name == "grep");
     let has_find = tools.iter().any(|tool| tool.name == "find");
     let has_ls = tools.iter().any(|tool| tool.name == "ls");
-    let has_read = tools.iter().any(|tool| tool.name == "read");
-    let has_edit_or_write = tools
-        .iter()
-        .any(|tool| tool.name == "edit" || tool.name == "write");
 
     if (has_bash || has_powershell) && !has_grep && !has_find && !has_ls {
         if has_bash && has_powershell {
@@ -290,54 +285,6 @@ fn render_rules_section(tools: &[ToolInfo], rule_options: PromptRuleOptions) -> 
             add_rule(guideline, &mut rules);
         }
     }
-    if has_read && has_edit_or_write {
-        // There is deliberately NO read-before-write rule here. Upstream pi has
-        // none: its `read` guidance is just "Use read to examine files instead
-        // of cat or sed", and the model chooses offset/limit itself. A pir-only
-        // "read it completely (no offset/limit) before overwriting" bullet made
-        // a measured bug hunt read whole files (a 48 KB test file and a 35 KB
-        // source file) and pushed 202 KB of tool output into the transcript,
-        // crossing the compaction threshold repeatedly. The safety the bullet
-        // was meant to give is already enforced in code, not prose:
-        // `ReadBeforeEditMode` (default `edit-partial`) refuses writes to a file
-        // the model never read, and warns when the read was partial.
-        add_rule(
-            "Pass literal filesystem paths to read/edit/write; never use shell substitutions such as $(pwd) or backticks in path arguments",
-            &mut rules,
-        );
-    }
-    if has_bash || has_powershell {
-        add_rule(
-            "Run shell commands from the current working directory; never scan /, /tmp, the home directory, or an entire drive to find project files, and do not run recursive searches outside the project",
-            &mut rules,
-        );
-    }
-    if rule_options.self_check && (has_edit_or_write || has_bash) {
-        // The stop condition is the task's own acceptance criteria, never a
-        // fixed list. The previous wording named four edge cases ("empty input,
-        // trailing newlines, ranges, and error exits") that no benchmark task
-        // stated, so the model invented differential harnesses to satisfy them:
-        // 10 of one task's 19 turns were post-edit verification, 66% of that
-        // task's tokens, for a task whose criteria are line counts and export
-        // names already covered by `node --test`. A controlled comparison
-        // (previous wording rebuilt as a binary, both arms back to back on one
-        // model, ratios normalised per task against the same run's `pi` arm)
-        // moved the post-edit tail 35 → 22 turns and the `pir`/`pi` token ratio
-        // 1.63× → 1.38× across seven tasks. It is a trade, not a free win: the
-        // one task whose constraints this wording now names explicitly
-        // (`textstats-split`) got 27% more expensive, recorded in RESULTS.md.
-        add_rule(
-            "Before finishing, re-read the task specification and verify it against the acceptance criteria the task itself states: the commands it names, the tests it references, and the edge cases its specification lists. Run those tests, not only the visible ones, and stop once they pass instead of expanding verification past what the task asks for",
-            &mut rules,
-        );
-    }
-    // pir-specific efficiency rule: never burn wall-clock on a blind wait. A
-    // background tool's result arrives as a notification; otherwise end the
-    // turn (or use the status tool) instead of sleeping/polling.
-    add_rule(
-        "Never sleep, spin, or busy-wait to wait for unknown work or an external event; if a tool runs in the background, end your turn and wait for its result notification instead of wasting time, and otherwise use the available status tool or stop",
-        &mut rules,
-    );
     add_rule("Be concise in your responses", &mut rules);
     add_rule(
         "Show file paths clearly when working with files",
@@ -535,8 +482,8 @@ fn render_docs_section(package_dir: Option<&Path>) -> Option<String> {
     let docs = docs.to_string_lossy().replace('\\', "/");
     let examples = examples.to_string_lossy().replace('\\', "/");
     Some(format!(
-        "Pi documentation (read only when the user asks about pi itself, its SDK, extensions, \
-themes, skills, or TUI):\n\
+        "Pi documentation (read only when the user asks about the harness itself, its SDK, \
+extensions, themes, skills, or TUI):\n\
 - Main documentation: {readme}\n\
 - Additional docs: {docs}\n\
 - Examples: {examples} (extensions, custom tools, SDK)\n\
@@ -545,14 +492,12 @@ under Examples, not the current working directory\n\
 - When asked about: extensions (docs/extensions.md, examples/extensions/), themes \
 (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI \
 components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), \
-custom providers (docs/custom-provider.md), adding models (docs/models.md), pi packages \
+custom providers (docs/custom-provider.md), adding models (docs/models.md), packages \
 (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers \
 (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models \
 (docs/codemode.md)\n\
-- When working on pi topics, read the docs and examples, and follow .md cross-references \
-before implementing\n\
-- Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI \
-API details)"
+- Before implementing harness changes, read the relevant docs and examples in full, following \
+related cross-references."
     ))
 }
 

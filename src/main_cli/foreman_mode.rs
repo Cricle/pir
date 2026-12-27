@@ -523,14 +523,26 @@ fn approvals_name(approvals: ForemanApprovals) -> &'static str {
     }
 }
 
+/// The child `pir` invocation for a detached foreman run.
+///
+/// No builtin is default-on, and a foreman run is meaningless without its mode
+/// host (`builtin:mode` owns the mode contract and the approval queue),
+/// `builtin:foreman` (the router) and `builtin:subagent` (the only way a
+/// foreman run mutates anything). They are passed explicitly so the child
+/// starts in the same configuration the parent was asked for.
 fn child_args(session_path: &Path, prompt_file: &Path) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--session".to_owned(),
         session_path.display().to_string(),
         "--mode".to_owned(),
         "json".to_owned(),
-        format!("@{}", prompt_file.display()),
-    ]
+    ];
+    for builtin in ["mode", "foreman", "subagent"] {
+        args.push("-e".to_owned());
+        args.push(format!("{}{builtin}", pir::plugins::BUILTIN_PATH_PREFIX));
+    }
+    args.push(format!("@{}", prompt_file.display()));
+    args
 }
 
 fn current_exe() -> pir::Result<PathBuf> {

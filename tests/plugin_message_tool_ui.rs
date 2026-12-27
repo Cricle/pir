@@ -1234,6 +1234,148 @@ async fn ui_notify_reaches_the_native_sink_once_and_state_is_shared() {
     ));
 }
 
+/// A native `UiService::select` dialog takes its id from the reserved top
+/// half, and `AgentSession::respond_dialog` must route that id to the host's
+/// NativeDialogCell (not the JS dialog table). The dialog only opens when the
+/// handle is built with `has_ui: true`.
+#[tokio::test(flavor = "current_thread")]
+async fn respond_dialog_resolves_a_native_ui_service_dialog_by_its_id() {
+    let temp = TempDir::new("native-dialog-respond");
+    let handle = ExtensionHandle::start_plan_only(ExtensionConfig {
+        cwd: temp.path().to_path_buf(),
+        mode: "headless".to_owned(),
+        has_ui: true,
+        model: None,
+        session_id: None,
+        system_prompt: String::new(),
+        is_idle: true,
+        limits: Some(Default::default()),
+        allow_process_exit: false,
+        agent_dir: None,
+    });
+    let (session, plugin) = live_session(
+        &temp,
+        StreamMode::Immediate,
+        ToolRegistry::new(),
+        Some(handle.clone()),
+    );
+    let ctx = plugin.last_context();
+    let ui = ctx
+        .require_ui()
+        .expect("ui service is bound with a ui sink");
+
+    let select = ui.select(
+        "pick",
+        &[SelectOption::new("Approve p3", "approve:p3")],
+        DialogOptions::default(),
+    );
+    // Wait for the DialogRequest to reach the queue and read its id.
+    let native_id = {
+        let mut found = None;
+        for _ in 0..200 {
+            let notifications = handle.take_notifications(|notification| {
+                matches!(notification, Notification::DialogRequest { .. })
+            });
+            if let Some(Notification::DialogRequest { id, .. }) = notifications.into_iter().next() {
+                found = Some(id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        found.expect("native dialog request reached the presentation queue")
+    };
+    // It is a NATIVE id (top half of the u64 range), so the JS handle alone
+    // cannot answer it.
+    assert!(
+        pir::plugins::host::NativeDialogCell::is_native_dialog_id(native_id),
+        "native select must use a reserved native dialog id: {native_id}"
+    );
+    assert!(
+        session.respond_dialog(&native_id.to_string(), json!("approve:p3")),
+        "respond_dialog must route a native id to the NativeDialogCell"
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(5), select)
+        .await
+        .expect("dialog future settled")
+        .expect("dialog returned a value")
+        .expect("select answered");
+    assert_eq!(answer, "approve:p3");
+}
+
+/// On a `has_ui` host (TUI, RPC) the UI owns the presentation queue, so a
+/// dialog never reached the native fan-out before: this pins the observer that
+/// projects every `DialogRequest` to an `extension_ui_request` event WITHOUT
+/// consuming the queued request the UI still needs to render.
+#[tokio::test(flavor = "current_thread")]
+async fn a_native_dialog_reaches_the_native_plugin_events_and_stays_queued() {
+    let temp = TempDir::new("native-dialog-event");
+    let handle = ExtensionHandle::start_plan_only(ExtensionConfig {
+        cwd: temp.path().to_path_buf(),
+        mode: "headless".to_owned(),
+        has_ui: true,
+        model: None,
+        session_id: None,
+        system_prompt: String::new(),
+        is_idle: true,
+        limits: Some(Default::default()),
+        allow_process_exit: false,
+        agent_dir: None,
+    });
+    let (session, plugin) = live_session(
+        &temp,
+        StreamMode::Immediate,
+        ToolRegistry::new(),
+        Some(handle.clone()),
+    );
+    let ctx = plugin.last_context();
+    let ui = ctx
+        .require_ui()
+        .expect("ui service is bound with a ui sink");
+
+    let select = ui.select(
+        "Plan & approvals",
+        &[
+            SelectOption::new("Approve plan p3", "approve:p3"),
+            SelectOption::new("Deny plan p3", "deny:p3"),
+        ],
+        DialogOptions::default(),
+    );
+    // The native plugin observes the dialog as an `extension_ui_request` event
+    // (the same shape JS `ctx.ui.select` produces), with its id/kind/options.
+    let events = wait_for_events(&plugin, "extension_ui_request", 1).await;
+    let event = &events[0];
+    assert_eq!(event["method"], "select");
+    assert_eq!(event["title"], "Plan & approvals");
+    let id = event["id"].as_str().expect("request id");
+    assert!(
+        id.parse::<u64>()
+            .is_ok_and(pir::plugins::host::NativeDialogCell::is_native_dialog_id),
+        "a native dialog keeps its reserved id in the event: {id}"
+    );
+    let options = event["options"].as_array().expect("options");
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0]["value"], "approve:p3");
+    assert_eq!(options[0]["label"], "Approve plan p3");
+
+    // The UI still owns the request: it is still queued for the TUI to render.
+    assert!(
+        handle.has_notification(|notification| matches!(
+            notification,
+            Notification::DialogRequest { .. }
+        )),
+        "the observer must not consume the queued dialog the TUI renders"
+    );
+
+    // Answering through the session routes the native id and settles the await.
+    assert!(session.respond_dialog(id, json!("approve:p3")));
+    let answer = tokio::time::timeout(Duration::from_secs(5), select)
+        .await
+        .expect("dialog future settled")
+        .expect("dialog returned a value")
+        .expect("select answered");
+    assert_eq!(answer, "approve:p3");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn ui_dialogs_fail_closed_in_a_headless_session() {
     let temp = TempDir::new("ui-dialogs");

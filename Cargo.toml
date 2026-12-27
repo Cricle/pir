@@ -159,6 +159,11 @@ path = "examples/dev_durable_timers.rs"
 required-features = ["durable"]
 
 [[example]]
+name = "evidence_mode"
+path = "examples/evidence_mode.rs"
+required-features = ["sdk", "sdk-testkit", "subagent"]
+
+[[example]]
 name = "extension"
 path = "examples/extension.rs"
 required-features = ["sdk", "sdk-testkit", "extensions"]
@@ -314,6 +319,7 @@ full = [
     "tui",
     "durable",
     "extensions",
+    "codemode",
     "context-mode",
     "mcp",
     "env",
@@ -345,8 +351,6 @@ full = [
     "skills",
     "sdk",
     "client",
-    # Empty profile marker; `full` is still the union of every feature.
-    "minimal",
 ]
 
 # ---------------------------------------------------------------------------
@@ -365,7 +369,6 @@ sdk = ["pir-core/sdk"]
 # abortable Provider, and scripted replies. `sdk` alone is enough for an
 # embedder that brings its own provider; this is for tests that do not.
 sdk-testkit = ["pir-core/sdk-testkit"]
-minimal = ["pir-core/minimal"]
 # The embedded provider catalog. `sdk` implies it in `pir-core`, so an
 # `sdk`-bearing profile has it; this name exists so an embed that wants the
 # catalog WITHOUT the facade helpers (or wants to be explicit) can ask.
@@ -424,7 +427,12 @@ extensions = [
     "pir-tui?/extensions",
     "pir-js-runtime/js-engine",
     "dep:rquickjs",
+    "codemode",
 ]
+# The codemode sandbox alone. `pir-core/codemode` needs only the QuickJS engine
+# (`pir-js-runtime/engine`), so this row deliberately does not enable the SWC
+# transpiler, node:sqlite, node:zlib or the rest of the JS extension host.
+codemode = ["pir-core/codemode"]
 # Tiered JIT for the JS extension runtime. Forwards to the engine, which
 # attaches the Cranelift backend to the extension runtime it already builds.
 # Deliberately *not* in `default`, and no shipped lane enables it: the backend
@@ -434,13 +442,13 @@ extensions = [
 # `PIR_EXT_JIT=1` selects a policy at run time.
 js-jit = ["pir-core/js-jit", "extensions"]
 brush = ["pir-core/brush"]
-context-mode = ["pir-core/context-mode"]
+context-mode = ["pir-core/context-mode", "codemode"]
 # Allocator A/B switch for the `pir` binary only (`src/main.rs`). OFF by
 # default: enabling it swaps the process-wide allocator, which is what the
 # perf harness compares against the default.
 mimalloc-alloc = ["dep:mimalloc"]
-mcp = ["pir-core/mcp"]
-mcp-sd = ["pir-core/mcp-sd"]
+mcp = ["pir-core/mcp", "codemode"]
+mcp-sd = ["pir-core/mcp-sd", "codemode"]
 env = ["pir-core/env"]
 env-daemon = ["pir-core/env-daemon"]
 server = ["pir-core/server"]

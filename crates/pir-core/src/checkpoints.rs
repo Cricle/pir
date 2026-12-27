@@ -28,6 +28,15 @@ use serde::{Deserialize, Serialize};
 /// Default number of recent checkpoints retained per session.
 pub const DEFAULT_MAX_CHECKPOINTS: usize = 20;
 
+/// Default total byte budget for the blobs retained by one session's
+/// checkpoints (256 MiB).
+///
+/// The per-checkpoint count and per-file ceilings alone still allow
+/// `20 × 64 MiB` of undo data per session. This budget prunes the OLDEST
+/// checkpoints until the unique blob bytes fit; the just-created snapshot is
+/// always protected, so a mutation never loses its own undo point.
+pub const DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Default per-file ceiling for one checkpoint snapshot (64 MiB).
 ///
 /// A snapshot that needs a larger file fails as a whole: no checkpoint is
@@ -141,6 +150,8 @@ pub struct CheckpointStore {
     root: PathBuf,
     max_checkpoints: usize,
     max_file_bytes: u64,
+    /// Unique blob bytes retained across all this session's checkpoints.
+    max_total_bytes: u64,
     /// Grace period before an unreferenced blob may be collected.
     orphan_blob_grace: Duration,
     /// Explicit restore containment root (`pir checkpoint restore --root
@@ -170,6 +181,7 @@ impl CheckpointStore {
             root,
             max_checkpoints: DEFAULT_MAX_CHECKPOINTS,
             max_file_bytes: DEFAULT_MAX_CHECKPOINT_FILE_BYTES,
+            max_total_bytes: DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES,
             orphan_blob_grace: DEFAULT_ORPHAN_BLOB_GRACE,
             workspace_root: None,
         })
@@ -194,6 +206,14 @@ impl CheckpointStore {
     /// production default is [`DEFAULT_MAX_CHECKPOINT_FILE_BYTES`]).
     pub fn with_max_checkpoint_file_bytes(mut self, max: u64) -> Self {
         self.max_file_bytes = max.max(1);
+        self
+    }
+
+    /// Override the total unique-blob byte budget (the production default is
+    /// [`DEFAULT_MAX_CHECKPOINT_TOTAL_BYTES`]). Tests use a small value to pin
+    /// oldest-first pruning.
+    pub fn with_max_total_bytes(mut self, max: u64) -> Self {
+        self.max_total_bytes = max.max(1);
         self
     }
 
@@ -384,7 +404,16 @@ impl CheckpointStore {
         // `write_meta` -> `write_atomic` creates the checkpoint directory as
         // its parent; a second `create_dir_all(&dir)` here was redundant.
         write_meta(&dir, &meta)?;
-        self.prune_old(protect_id);
+        // The snapshot just created is always protected in addition to the
+        // caller's id (`restore` protects its target). Retention must never
+        // evict the undo point for the mutation that triggered it, even when
+        // a clock step or a same-millisecond tie makes it sort "oldest".
+        let mut protect: Vec<&str> = Vec::with_capacity(2);
+        protect.push(id.as_str());
+        if let Some(protect_id) = protect_id {
+            protect.push(protect_id);
+        }
+        self.prune_old(&protect);
         Ok(meta)
     }
 
@@ -670,7 +699,7 @@ impl CheckpointStore {
     /// by SHA-256, so only files named like a hash are candidates; temp files
     /// from an interrupted atomic write are left for the writer's own failure
     /// cleanup.
-    fn prune_old(&self, protect_id: Option<&str>) {
+    fn prune_old(&self, protect_ids: &[&str]) {
         // Fail closed on unreadable/corrupt metadata: `list()` drops entries
         // it cannot parse, and treating those as unreferenced would delete a
         // valid checkpoint's blobs. Retention/GC is best-effort and can wait
@@ -679,12 +708,32 @@ impl CheckpointStore {
         if metas.len() != checkpoint_dir_count(&self.root) {
             return;
         }
+        let protected = |meta: &CheckpointMeta| protect_ids.contains(&meta.id.as_str());
         for (index, meta) in metas.iter().enumerate() {
-            if protect_id == Some(meta.id.as_str()) {
+            if protected(meta) {
                 continue;
             }
             if index >= self.max_checkpoints {
                 let _ = std::fs::remove_dir_all(self.root.join(&meta.id));
+            }
+        }
+        // Total-byte budget: drop the OLDEST unprotected checkpoints until the
+        // unique blob bytes fit. The just-created snapshot and the caller's
+        // protected id always survive, so the undo point for the mutation that
+        // triggered this snapshot is never retention's first casualty.
+        let mut retained = self.list(0);
+        while retained.len() > 1 && referenced_blob_bytes(&retained) > self.max_total_bytes {
+            let Some(index) = retained.iter().rposition(|meta| !protected(meta)) else {
+                break;
+            };
+            let evicted = retained.remove(index);
+            let _ = std::fs::remove_dir_all(self.root.join(&evicted.id));
+            if self.root.join(&evicted.id).exists() {
+                // The directory could not be removed; its blobs may still be
+                // referenced, so stop instead of evicting more checkpoints
+                // against a budget this prune cannot actually lower.
+                retained.insert(index, evicted);
+                break;
             }
         }
         // Read the retained set after deletion: a directory that could not be
@@ -717,6 +766,23 @@ impl CheckpointStore {
             }
         }
     }
+}
+
+/// Unique blob bytes referenced by `metas`.
+///
+/// Blobs are content-addressed and shared between checkpoints: counting each
+/// hash once is what makes the byte budget match the disk footprint prune
+/// actually controls.
+fn referenced_blob_bytes(metas: &[CheckpointMeta]) -> u64 {
+    let mut seen: HashSet<&str> = HashSet::new();
+    metas
+        .iter()
+        .flat_map(|meta| meta.files.iter())
+        .filter_map(|file| {
+            let hash = file.hash.as_deref()?;
+            seen.insert(hash).then_some(file.bytes)
+        })
+        .sum()
 }
 
 /// `true` when an unreferenced blob is old enough to be collected. A missing

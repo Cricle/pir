@@ -2799,6 +2799,57 @@ async fn user_bash_custom_operations_execute_through_the_host() {
     assert!(unsupported.error.is_some());
 }
 
+/// Cancellation is structured: only an `AbortError` (or the hook deadline)
+/// marks the command cancelled. A generic error whose text mentions "abort"
+/// is a real failure, not a user cancellation.
+#[tokio::test(flavor = "current_thread")]
+async fn custom_bash_operations_cancellation_is_structured() {
+    let temp = TempDir::new("user-bash-abort");
+    let runtime = load_runtime(
+        &temp,
+        r#"
+        export default function (pi) {
+            pi.on("user_bash", async (event) => ({
+                operations: {
+                    async exec() {
+                        if (event.command === "abort") {
+                            const error = new Error("The operation was aborted");
+                            error.name = "AbortError";
+                            throw error;
+                        }
+                        throw new Error("aborted by remote host");
+                    },
+                },
+            }));
+        }
+        "#,
+    )
+    .await;
+
+    for (command, expect_cancelled) in [("abort", true), ("failed", false)] {
+        let mut payload = json!({
+            "type": "user_bash",
+            "command": command,
+            "excludeFromContext": false,
+            "cwd": "/tmp",
+        });
+        let outcome = runtime
+            .emit("user_bash", &mut payload)
+            .await
+            .expect("dispatch user_bash");
+        let result = pir::extensions::user_bash::execute(
+            &runtime,
+            &outcome.result["operations"],
+            command,
+            Path::new("/tmp"),
+            Arc::new(|_| {}),
+        )
+        .await;
+        assert!(result.error.is_some(), "{command}: {result:?}");
+        assert_eq!(result.cancelled, expect_cancelled, "{command}: {result:?}");
+    }
+}
+
 /// Full `Provider` object registration (upstream `registerNativeProvider`):
 /// the catalog comes from `getModels()`, and `auth.apiKey.resolve`,
 /// `images`, `classifiers` and `refresh` are real through `ctx.modelRegistry`.

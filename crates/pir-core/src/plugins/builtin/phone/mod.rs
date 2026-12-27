@@ -25,6 +25,7 @@
 //!
 //! Status key `pi-phone`: `📱 ● phone on` / `📱 ○ phone off`.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
@@ -60,7 +61,7 @@ pub use pir_builtin_phone::{
 };
 
 /// `/phone-start` description.
-pub const PHONE_START_DESCRIPTION: &str = "Connect to the central phone server. Usage: /phone-start <ws(s)://server> [device-token] [--device-name name] [--device-id id]";
+pub const PHONE_START_DESCRIPTION: &str = "Connect to the central phone server. Usage: /phone-start <ws(s)://server> [device-token] [--device-name name] [--device-id id] [--workspace <dir>]";
 /// `/phone-stop` description.
 pub const PHONE_STOP_DESCRIPTION: &str = "Disconnect from the central phone server";
 /// `/phone-status` description.
@@ -120,12 +121,85 @@ impl PhoneSessionSlot {
 pub struct LivePhoneHost {
     slot: Arc<PhoneSessionSlot>,
     pool: state::PhonePoolCell,
+    /// Canonical directories browse/spawn are confined to. Published by
+    /// [`PhoneState::set_workspace_roots`] when the remote link starts.
+    workspace_roots: Arc<StdMutex<Vec<PathBuf>>>,
 }
 
 impl LivePhoneHost {
-    pub fn new(slot: Arc<PhoneSessionSlot>, pool: state::PhonePoolCell) -> Self {
-        Self { slot, pool }
+    pub fn new(
+        slot: Arc<PhoneSessionSlot>,
+        pool: state::PhonePoolCell,
+        workspace_roots: Arc<StdMutex<Vec<PathBuf>>>,
+    ) -> Self {
+        Self {
+            slot,
+            pool,
+            workspace_roots,
+        }
     }
+
+    /// The roots this host is confined to.
+    ///
+    /// When the remote link never started (or a test installed the adapter
+    /// directly), fall back to the pool's default directory — the legacy
+    /// implicit workspace — rather than leaving browse/spawn unbounded.
+    fn allowed_roots(&self, pool: Option<&session::SessionPool>) -> Vec<PathBuf> {
+        let configured = self
+            .workspace_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !configured.is_empty() {
+            return configured;
+        }
+        pool.map(|pool| pool.default_cwd().to_path_buf())
+            .or_else(|| std::env::current_dir().ok())
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .into_iter()
+            .collect()
+    }
+}
+
+/// A bare session id is resolved by the child inside its own session store;
+/// a path-shaped reference must resolve inside the parent session's directory.
+///
+/// `--session` accepts both (`<path|id>`), so this mirrors that split: ids
+/// keep working, while a path cannot point the child at an unrelated session
+/// file (for example one elsewhere on disk).
+///
+/// `#[doc(hidden)] pub`: asserted directly by `tests/suites/phone_units.rs`.
+#[doc(hidden)]
+pub fn validate_session_reference(
+    reference: &str,
+    sessions_dir: &Path,
+    spawn_cwd: &Path,
+) -> Result<(), String> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(reference);
+    let looks_like_path = path.is_absolute()
+        || reference.contains(['/', '\\'])
+        || reference.starts_with('.')
+        || path.components().count() > 1;
+    if !looks_like_path {
+        return Ok(());
+    }
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        spawn_cwd.join(path)
+    };
+    let resolved = std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("session file is not accessible: {error}"))?;
+    let root = std::fs::canonicalize(sessions_dir)
+        .map_err(|error| format!("session directory is not accessible: {error}"))?;
+    if !resolved.starts_with(&root) {
+        return Err("session file is outside the session directory".to_owned());
+    }
+    Ok(())
 }
 
 impl HostCommands for LivePhoneHost {
@@ -136,7 +210,34 @@ impl HostCommands for LivePhoneHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let roots = self.allowed_roots(pool.as_deref());
         Box::pin(async move {
+            // Folder picker for the new-session flow. It only needs a base
+            // directory, not a live bound session, so it works before (or
+            // without) a child session being selected.
+            if let PhoneCommand::Raw { command } = &forwarded.command {
+                if command.get("type").and_then(JsonValue::as_str) == Some("phone_browse_dirs") {
+                    let base = std::env::current_dir()
+                        .ok()
+                        .or_else(|| pool.as_ref().map(|pool| pool.default_cwd().to_path_buf()))
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let requested = command
+                        .get("path")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|path| !path.is_empty());
+                    let path = match requested {
+                        Some(path) if std::path::Path::new(path).is_absolute() => {
+                            PathBuf::from(path)
+                        }
+                        Some(path) => base.join(path),
+                        None => base,
+                    };
+                    return Ok(HostReply::data(session::browse_dirs_confined_json(
+                        &roots, &path,
+                    )));
+                }
+            }
             let Some(session) = session else {
                 return Err(
                     "The live session is not bound to the phone host yet: this session \
@@ -146,19 +247,72 @@ impl HostCommands for LivePhoneHost {
                 );
             };
             if let Some(pool) = pool {
+                // Saved-session delete is a parent-session operation: a pool
+                // child shares the sessions directory and must not be used to
+                // remove the parent's files. The parent host also refuses a
+                // path that belongs to a currently running child.
+                if let PhoneCommand::Raw { command } = &forwarded.command {
+                    if command.get("type").and_then(JsonValue::as_str)
+                        == Some("phone_delete_saved_session")
+                    {
+                        if forwarded
+                            .active_session_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with("active-session-"))
+                        {
+                            return Err(
+                                "switch to the parent session to delete saved sessions".to_owned()
+                            );
+                        }
+                        if let Some(requested) = command.get("path").and_then(JsonValue::as_str) {
+                            let target = std::fs::canonicalize(requested)
+                                .unwrap_or_else(|_| PathBuf::from(requested));
+                            if pool.session_file_paths().iter().any(|path| {
+                                std::fs::canonicalize(path)
+                                    .map(|path| path == target)
+                                    .unwrap_or(false)
+                            }) {
+                                return Err("cannot delete a live parallel session".to_owned());
+                            }
+                        }
+                    }
+                }
                 match &forwarded.command {
-                    PhoneCommand::SessionSpawn { session_file } => {
+                    PhoneCommand::SessionSpawn { session_file, cwd } => {
+                        let requested = cwd
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|path| !path.is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| pool.default_cwd().to_path_buf());
+                        // Canonicalize before the boundary check so `..`,
+                        // absolute paths, and symlinks/junctions cannot
+                        // escape an advertised workspace.
+                        let Some(spawn_cwd) = session::resolve_within_roots(&requested, &roots)
+                        else {
+                            return Err(format!(
+                                "workspace directory is outside the allowed workspaces: {}",
+                                requested.display()
+                            ));
+                        };
+                        if let Some(reference) = session_file.as_deref() {
+                            validate_session_reference(
+                                reference,
+                                &session.sessions_dir(),
+                                &spawn_cwd,
+                            )?;
+                        }
                         let session_id = pool
-                            .spawn(session_file.clone())
+                            .spawn_in(spawn_cwd, session_file.clone())
                             .map_err(|error| error.to_string())?;
                         session.publish_phone_catalog().await;
                         return Ok(HostReply::data(json!({
-                            "sessionId": session_id,
+                            "sessionId": session_id.clone(),
                             "kind": "parallel",
                         }))
                         .with_broadcast(json!({
                             "type": "session-spawned",
-                            "data": { "message": "Opened new parallel session." }
+                            "data": { "message": "Opened new parallel session.", "sessionId": session_id }
                         })));
                     }
                     PhoneCommand::SessionSelect { session_id } => {
@@ -570,7 +724,8 @@ impl PhonePlugin {
         // Mirror the builtin table's `replaceable` flag: a user extension
         // registering a phone command must omit this builtin (upstream
         // `omitReplacedExtensions`) instead of producing `phone-start:2`.
-        let info = crate::plugins::builtin::builtin_plugin_info(pir_builtin_phone::PLUGIN_NAME);
+        let info =
+            crate::plugins::builtin::builtin_plugin_info(pir_plugin_api::builtin_names::PHONE);
         Self {
             info,
             state: Arc::new(PhoneState::from_env()),
@@ -679,6 +834,7 @@ impl PhonePlugin {
             self.state.set_host_commands(Arc::new(LivePhoneHost::new(
                 Arc::clone(&slot),
                 self.state.pool_cell(),
+                self.state.workspace_roots_cell(),
             )));
         }
         slot
@@ -704,6 +860,12 @@ impl PhonePlugin {
     /// for an answer (the parent row's `hasPendingUiRequest` source).
     pub fn has_pending_ui_request(&self, session_id: &str) -> bool {
         self.state.pending_ui_request(session_id)
+    }
+
+    /// Summary of the dialog-class UI request waiting on `session_id`, when
+    /// the bridge tracks one (published in catalog rows for the phone inbox).
+    pub fn pending_ui_request_info(&self, session_id: &str) -> Option<JsonValue> {
+        self.state.pending_ui_request_info(session_id)
     }
 
     /// Record a state-changing phone write: while idle the phone owns control.
@@ -1201,6 +1363,10 @@ impl crate::plugins::capabilities::PhoneCapability for PhonePlugin {
 
     fn has_pending_ui_request(&self, session_id: &str) -> bool {
         PhonePlugin::has_pending_ui_request(self, session_id)
+    }
+
+    fn pending_ui_request_info(&self, session_id: &str) -> Option<JsonValue> {
+        PhonePlugin::pending_ui_request_info(self, session_id)
     }
 
     fn has_bridge(&self) -> bool {

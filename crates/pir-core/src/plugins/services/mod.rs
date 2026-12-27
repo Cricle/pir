@@ -116,7 +116,7 @@ pub use crate::extensions::{CommandDef as CommandInfo, ToolDef as ToolInfo};
 
 use crate::agent::nested_tool_calls::NestedToolOutcome;
 use crate::ai::auth::{AuthInteraction, LoginOptions, OAuthCredential, StoredCredential};
-use crate::ai::provider::ProviderBox;
+use crate::ai::provider::{ProviderBox, ProviderSessionKey};
 use crate::extensions::{FlagValue, RendererCallOutcome, RendererOutcome, SessionContextSnapshot};
 use pir_ai_types::{AbortSignal, AssistantMessage, Context as ModelContext, Model, ThinkingLevel};
 
@@ -923,50 +923,186 @@ pub trait ProviderAuthHooks: Send + Sync {
 /// provider cannot grow the process-wide table without limit.
 pub const MAX_PROVIDER_AUTH_HOOKS: usize = 64;
 
+/// One registered hook and the session that registered it (`None` = a
+/// process-global/CLI hook).
+struct ProviderAuthHookEntry {
+    owner: Option<ProviderSessionKey>,
+    hooks: Arc<dyn ProviderAuthHooks>,
+}
+
 /// Internal insertion-ordered slot table.
+///
+/// A provider id may carry several hooks: one per owning session plus one
+/// process-global (`None`). A session-scoped lookup resolves its own hook,
+/// then the global one; it never falls through to another session's hook
+/// (that would run the wrong extension/cwd, or the wrong credential). A
+/// session-less (CLI) lookup uses the global hook, then the newest live
+/// registration so the CLI can still reach a plugin-provided hook.
 #[derive(Default)]
 struct ProviderAuthHookSlots {
-    hooks: BTreeMap<String, Arc<dyn ProviderAuthHooks>>,
-    order: VecDeque<String>,
+    hooks: BTreeMap<String, Vec<ProviderAuthHookEntry>>,
+    order: VecDeque<(String, Option<ProviderSessionKey>)>,
 }
 
 impl ProviderAuthHookSlots {
-    fn register(&mut self, provider_id: &str, hooks: Arc<dyn ProviderAuthHooks>) {
-        if !self.hooks.contains_key(provider_id) {
-            while self.hooks.len() >= MAX_PROVIDER_AUTH_HOOKS {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                self.hooks.remove(&oldest);
-            }
-            self.order.push_back(provider_id.to_owned());
-        }
-        // Last registration for a provider wins (it keeps its queue slot).
-        self.hooks.insert(provider_id.to_owned(), hooks);
+    fn total(&self) -> usize {
+        self.hooks.values().map(Vec::len).sum()
     }
 
-    fn unregister(&mut self, provider_id: &str) -> bool {
-        let removed = self.hooks.remove(provider_id).is_some();
+    fn remove(&mut self, provider_id: &str, owner: &Option<ProviderSessionKey>) -> bool {
+        let mut removed = false;
+        let mut empty = false;
+        if let Some(entries) = self.hooks.get_mut(provider_id) {
+            if let Some(index) = entries.iter().position(|entry| entry.owner == *owner) {
+                entries.remove(index);
+                removed = true;
+            }
+            empty = entries.is_empty();
+        }
+        if empty {
+            self.hooks.remove(provider_id);
+        }
         if removed {
-            self.order.retain(|slot| slot != provider_id);
+            self.order
+                .retain(|(provider, slot_owner)| !(provider == provider_id && slot_owner == owner));
         }
         removed
     }
 
-    fn unregister_if(&mut self, provider_id: &str, hooks: &Arc<dyn ProviderAuthHooks>) -> bool {
-        let owned = self
+    /// Drop registrations whose owning session has ended. Teardown normally
+    /// unregisters explicitly; this catches a hook that kept the owner alive
+    /// through a cycle or a Drop that never ran, so one dead session cannot
+    /// occupy the cap (or be selected by the CLI fallback) forever.
+    fn prune_dead(&mut self) {
+        let dead: Vec<(String, Option<ProviderSessionKey>)> = self
             .hooks
-            .get(provider_id)
-            .is_some_and(|registered| Arc::ptr_eq(registered, hooks));
+            .iter()
+            .flat_map(|(provider, entries)| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.owner.as_ref().is_some_and(|owner| !owner.is_live()))
+                    .map(move |entry| (provider.clone(), entry.owner.clone()))
+            })
+            .collect();
+        for (provider, owner) in dead {
+            self.remove(&provider, &owner);
+        }
+    }
+
+    fn register(
+        &mut self,
+        owner: Option<&ProviderSessionKey>,
+        provider_id: &str,
+        hooks: Arc<dyn ProviderAuthHooks>,
+    ) {
+        self.prune_dead();
+        let owner = owner.cloned();
+        // Last registration for the same (provider, owner) wins in place.
+        if let Some(entries) = self.hooks.get_mut(provider_id) {
+            if let Some(existing) = entries.iter_mut().find(|entry| entry.owner == owner) {
+                existing.hooks = hooks;
+                return;
+            }
+        }
+        if self.total() >= MAX_PROVIDER_AUTH_HOOKS {
+            // Evict an older GLOBAL registration first: it can be re-registered
+            // by the CLI/plugin host, while evicting a live session would lose
+            // that session's extension runtime silently. If every slot belongs
+            // to a live session, refuse this registration instead of breaking
+            // one of them.
+            let victim = self
+                .order
+                .iter()
+                .position(|(_, slot_owner)| slot_owner.is_none());
+            let Some(index) = victim else {
+                tracing::warn!(
+                    provider_id,
+                    max = MAX_PROVIDER_AUTH_HOOKS,
+                    "provider-auth hook table is full of live session registrations; \
+                     refusing this registration instead of evicting a live session"
+                );
+                return;
+            };
+            let (victim_provider, victim_owner) = self.order[index].clone();
+            self.remove(&victim_provider, &victim_owner);
+        }
+        self.hooks
+            .entry(provider_id.to_owned())
+            .or_default()
+            .push(ProviderAuthHookEntry {
+                owner: owner.clone(),
+                hooks,
+            });
+        self.order.push_back((provider_id.to_owned(), owner));
+    }
+
+    fn unregister(&mut self, owner: Option<&ProviderSessionKey>, provider_id: &str) -> bool {
+        let owner = owner.cloned();
+        self.remove(provider_id, &owner)
+    }
+
+    fn unregister_if(
+        &mut self,
+        owner: Option<&ProviderSessionKey>,
+        provider_id: &str,
+        hooks: &Arc<dyn ProviderAuthHooks>,
+    ) -> bool {
+        let owned = self.hooks.get(provider_id).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.owner.as_ref() == owner && Arc::ptr_eq(&entry.hooks, hooks))
+        });
         if owned {
-            self.unregister(provider_id)
+            self.unregister(owner, provider_id)
         } else {
             false
         }
     }
 
-    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAuthHooks>> {
-        self.hooks.get(provider_id).cloned()
+    fn unregister_if_any(&mut self, provider_id: &str, hooks: &Arc<dyn ProviderAuthHooks>) -> bool {
+        let owner = self.hooks.get(provider_id).and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| Arc::ptr_eq(&entry.hooks, hooks))
+                .and_then(|entry| entry.owner.clone())
+        });
+        match owner {
+            Some(owner) => self.unregister(Some(&owner), provider_id),
+            // A `None` owner and "not found" are both absent here; only the
+            // found-global case may remove, so check the entry exists first.
+            None if self.hooks.get(provider_id).is_some_and(|entries| {
+                entries.iter().any(|entry| Arc::ptr_eq(&entry.hooks, hooks))
+            }) =>
+            {
+                self.unregister(None, provider_id)
+            }
+            None => false,
+        }
+    }
+
+    fn get(
+        &self,
+        owner: Option<&ProviderSessionKey>,
+        provider_id: &str,
+    ) -> Option<Arc<dyn ProviderAuthHooks>> {
+        let entries = self.hooks.get(provider_id)?;
+        if let Some(owner) = owner {
+            // A session-scoped caller uses its own hook or the global one; it
+            // must never run another session's hook (wrong runtime/cwd, and
+            // possibly the wrong stored credential).
+            return entries
+                .iter()
+                .find(|entry| entry.owner.as_ref() == Some(owner))
+                .or_else(|| entries.iter().find(|entry| entry.owner.is_none()))
+                .map(|entry| Arc::clone(&entry.hooks));
+        }
+        // Session-less (CLI/process) lookup: global first, then the newest
+        // live registration so a plugin-provided hook stays reachable.
+        entries
+            .iter()
+            .find(|entry| entry.owner.is_none())
+            .or_else(|| entries.last())
+            .map(|entry| Arc::clone(&entry.hooks))
     }
 }
 
@@ -992,46 +1128,96 @@ impl ProviderAuthHookRegistry {
         Self::default()
     }
 
-    /// Register/replace the hook for `provider_id` (last wins).
+    /// Register/replace the process-global hook for `provider_id` (last wins).
     pub fn register(&self, provider_id: &str, hooks: Arc<dyn ProviderAuthHooks>) {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(provider_id, hooks);
+        self.register_for(None, provider_id, hooks);
     }
 
-    /// Remove the hook for `provider_id`; returns whether one was present.
-    pub fn unregister(&self, provider_id: &str) -> bool {
+    /// Register/replace a hook owned by one session (`None` = process-global).
+    ///
+    /// A session-scoped lookup resolves its own registration, then the global
+    /// one; it never falls through to another session's hook. A child session
+    /// therefore cannot shadow its parent's hook for the parent's auth calls.
+    pub fn register_for(
+        &self,
+        owner: Option<&ProviderSessionKey>,
+        provider_id: &str,
+        hooks: Arc<dyn ProviderAuthHooks>,
+    ) {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister(provider_id)
+            .register(owner, provider_id, hooks);
+    }
+
+    /// Remove the process-global hook for `provider_id`; returns whether one
+    /// was present.
+    pub fn unregister(&self, provider_id: &str) -> bool {
+        self.unregister_for(None, provider_id)
+    }
+
+    /// Remove one owner's hook for `provider_id`.
+    pub fn unregister_for(&self, owner: Option<&ProviderSessionKey>, provider_id: &str) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unregister(owner, provider_id)
     }
 
     /// Remove the hook only when it is still the exact `hooks` registration
-    /// (session-teardown cleanup must not unregister a newer session's hook).
+    /// for any owner (identity check: teardown must not unregister a newer
+    /// session's hook).
     pub fn unregister_if(&self, provider_id: &str, hooks: &Arc<dyn ProviderAuthHooks>) -> bool {
         self.slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unregister_if(provider_id, hooks)
+            .unregister_if_any(provider_id, hooks)
     }
 
-    /// Look up the hook registered for `provider_id`.
+    /// Remove one owner's hook only when it is still the exact `hooks`
+    /// registration.
+    pub fn unregister_if_for(
+        &self,
+        owner: Option<&ProviderSessionKey>,
+        provider_id: &str,
+        hooks: &Arc<dyn ProviderAuthHooks>,
+    ) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unregister_if(owner, provider_id, hooks)
+    }
+
+    /// Look up the process-global hook registered for `provider_id`.
     pub fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAuthHooks>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(provider_id)
+        self.get_for(None, provider_id)
     }
 
-    /// Number of registered hooks (tests/diagnostics).
-    pub fn len(&self) -> usize {
-        self.slots
+    /// Look up `provider_id`'s hook for one requester session (own, then
+    /// global; never another session's). `None` is the CLI/process-global
+    /// lookup (global, then newest live registration).
+    pub fn get_for(
+        &self,
+        owner: Option<&ProviderSessionKey>,
+        provider_id: &str,
+    ) -> Option<Arc<dyn ProviderAuthHooks>> {
+        let mut slots = self
+            .slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hooks
-            .len()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.prune_dead();
+        slots.get(owner, provider_id)
+    }
+
+    /// Number of registered hooks (tests/diagnostics). Dead owners are pruned
+    /// first so the count reflects usable registrations.
+    pub fn len(&self) -> usize {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.prune_dead();
+        slots.total()
     }
 
     /// Whether no hook is registered.
@@ -1065,6 +1251,16 @@ pub fn provider_auth_hook_registry() -> &'static ProviderAuthHookRegistry {
 /// [`ProviderService::auth_hooks`] on the live service.
 pub fn native_provider_auth_hooks(provider_id: &str) -> Option<Arc<dyn ProviderAuthHooks>> {
     provider_auth_hook_registry().get(provider_id)
+}
+
+/// Session-scoped variant of [`native_provider_auth_hooks`]: prefer the
+/// requester's own registration, then the process-global one, then the newest
+/// remaining hook.
+pub fn native_provider_auth_hooks_for(
+    session: Option<&ProviderSessionKey>,
+    provider_id: &str,
+) -> Option<Arc<dyn ProviderAuthHooks>> {
+    provider_auth_hook_registry().get_for(session, provider_id)
 }
 
 // ---------------------------------------------------------------------------

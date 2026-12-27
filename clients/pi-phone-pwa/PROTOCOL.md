@@ -6,9 +6,10 @@
 > The browser-facing envelopes below are still used by the relay, with the
 > additional `sessions/catalog`, `sessions/selected`, `server/device-offline`,
 > `server/session-gone`, `server/ping`/`server/pong`, and `server/error`
-> frames. `server/resync-required` is **not implemented** by the relay: no
-> server code sends it, and the PWA handler for it is dormant compatibility
-> code.
+> frames. Broadcast transcript/status frames carry a top-level `seq` and
+> `epoch`; `session-select` may resume with `afterSeq`/`epoch`, and an unusable
+> cursor produces `server/error` code `resume-gap` (a fresh snapshot follows).
+> The relay also exposes the Web Push endpoints described in 2.7.
 
 This document describes the browser client in this directory. The client is
 served by `pir-phone-server`; the old embedded-asset path is gone. File
@@ -204,6 +205,26 @@ The server also accepts `Authorization: Bearer` as a fallback; a one-use
 - Non-GET/HEAD unknown routes: 405 JSON.
 - Unknown static paths fall back to `index.html` with `no-store`.
 
+### 2.7 Web Push
+
+All push routes use the same `Authorization: Bearer <user token>` as the rest
+of the authenticated API; there is no account or login system.
+
+| Request | Body | Response |
+|---|---|---|
+| `GET /api/push/vapid` | — | `{ "enabled": true, "publicKey": "<base64url P-256 public key>" }`, or `enabled: false` when the relay has no push service |
+| `POST /api/push/subscribe` | `{ endpoint, p256dh, auth }` (the browser `PushSubscription.toJSON()` keys; base64url) | `{ "ok": true }`; 400 `invalid-subscription`, 503 `push-disabled` |
+| `DELETE /api/push/subscribe` | `{ endpoint }` | `{ "ok": true }` |
+| `GET /api/push/subscriptions` | — | `{ "enabled": bool, "count": n, "subscriptions": [{ createdAt, lastError }] }` (never returns the endpoint or keys) |
+
+The relay sends RFC 8291 `aes128gcm` payloads signed with VAPID (ES256) and
+`TTL: 86400`. Triggers are relay-side and best-effort: `agent_end` ("Reply
+ready", 30-second per-session dedupe), `extension_ui_request` ("Approval
+needed"), a `foreman_approvals` status transition, and
+`background_tool_end` ("Background task finished"). A push service answering
+404/410 prunes the subscription. The service worker listens for `push` and
+shows a notification; clicking it focuses the PWA and opens `?session=<id>`.
+
 ## 3. Authentication and token placement
 
 - Token storage key: `pi-phone-token` (`app/constants.js:21`); read at startup
@@ -267,17 +288,34 @@ index into the full transcript. Response is a `snapshot` frame with
 ### 4.3 Session selection / lifecycle
 
 ```jsonc
-{ "kind": "session-select", "sessionId": "<worker-id>" }   // commands.js:334-346
-{ "kind": "session-parent-new" }                           // commands.js:348-361
-{ "kind": "session-spawn" }                                // commands.js:363-376
+{ "kind": "session-select", "sessionId": "<worker-id>" }   // commands.js
+{ "kind": "session-select", "sessionId": "<worker-id>",
+  "afterSeq": 42, "epoch": 3 }                             // resume (both required)
+{ "kind": "session-parent-new" }                           // commands.js
+{ "kind": "session-spawn", "workspace": "/repo/app" }      // commands.js: optional workspace/cwd
 ```
 
-`session-select` binds this client to a pool worker; `session-parent-new`
+`session-select` binds this client to a pool worker. `afterSeq`/`epoch` are the
+PWA's persisted cursor (`localStorage` key `pi-phone-cursor:<sessionId>`,
+written from the top-level `seq`/`epoch` that every broadcast transcript
+frame carries). When the epoch matches and the ring still covers the gap, the
+relay replays the missed broadcast frames before the normal cached
+status/resync. Otherwise it sends `server/error` with code `resume-gap` and the
+PWA clears the cursor and waits for a fresh snapshot. Responses stay
+origin-only and are never part of the replay ring. See §5.6.
+
+`session-parent-new`
 starts a fresh parent session and is fire-and-forget — `expects_response()` is
 false for it, the host returns an empty reply, and the client observes the
 result through the next snapshot rather than an rpc response;
 `session-spawn` starts a parallel `pir --mode rpc` worker (server announces it
-with `server/session-spawned`).
+with `server/session-spawned`). The optional `workspace` (or `cwd`) field picks
+the child's working directory; when omitted the agent's default cwd is used.
+After a catalog upsert for a pending new session, the client selects that row
+and applies the model chosen on the new-session page (`set_model`).
+
+The new-session page also sends `rpc` `{ "type": "phone_browse_dirs", "path": "<abs path>" }`
+to the agent; the response is `{ "path", "parent", "dirs": [{ "name", "path" }], "error"? }`.
 
 ### 4.4 `local-command`
 
@@ -318,7 +356,7 @@ Wrapped at `app/transport.js:21-28`. Commands the client sends:
 | `get_commands` | — | `transport.js:120`, `sheet-navigation.js:12` |
 | `get_available_models` | — | `transport.js:121`, `commands.js:201,206`, `sheet-navigation.js:11` |
 | `get_state` | — | *not sent by this client; response handler exists* (`handlers.js:97-101`) |
-| `get_messages` | — | *not sent by this client; response handler exists* (`handlers.js:104-108`) |
+| `get_messages` | — | Full transcript for Review, Search and Export; the chat window is a separate 60-message snapshot (`full-transcript.js`) |
 | `get_session_stats` | — | `commands.js:165-168`, `sheet-navigation.js:10`, `sheet-actions.js:33` |
 | `abort` | — | `bindings.js:91-92` |
 | `new_session` | — | `commands.js:150-152`, `sheet-actions.js:31` |
@@ -328,7 +366,21 @@ Wrapped at `app/transport.js:21-28`. Commands the client sends:
 | `prompt` | `message: string`, `images?: ImagePart[]`, `streamingBehavior?: "steer"\|"followUp"` | `commands.js:274-300` |
 | `extension_ui_response` | `id: string`, plus exactly one of `value`, `confirmed`, `cancelled` | `handlers.js:39-42`, `ui.js:410,419,427,431,441` |
 | `phone_cancel_pending_message` | `id: string`, `text: string` | `bindings.js:122-130` |
+| `reload` | — | `transport.js:104-116`, `change` command |
+| `bash` | `command: string`, `excludeFromContext?: boolean`, `id?: string` | shell page |
+| `abort_bash` | — | shell page |
+| `background_calls` | — | background tool calls (array, empty while none in flight) |
+| `abort_background` | `callId: string` | abort one in-flight background tool call |
+| `abort_all_background` | — | abort every in-flight background tool call |
+| `phone_list_dir` | `path: string` | files page (entries + parent path) |
+| `phone_read_file` | `path: string`, `offset?: number`, `limit?: number` | files page (bounded read under the session cwd) |
+| `cycle_model` | — | next model (`{model, thinkingLevel, isScoped}` or null) |
+| `cycle_thinking_level` | — | next thinking level (`{level}` or null) |
+| `set_steering_mode` / `set_follow_up_mode` | `mode: "all"\|"one-at-a-time"` | steering/follow-up queue mode; the Actions page steps either with its row button |
+| `set_auto_compaction` / `set_auto_retry` | `enabled: boolean` | automatic compaction / retry toggle |
+| `abort_retry` | — | cancel an in-flight retry wait (Actions row, enabled between `auto_retry_start` and `auto_retry_end`) |
 | `phone_list_sessions` | `includeSubagents: boolean` | `sheet-actions.js:47-54`, `sheet-navigation.js:20` |
+| `phone_delete_saved_session` | `path: string` (a saved session file inside the agent's sessions directory) | Saved-session row's two-step Delete; response `{ deleted: true, method: "trash"\|"unlink" }`. The agent refuses the current session, paths outside the sessions directory, and files owned by a live pool child. |
 | `phone_get_tree` | — | `sheet-navigation.js:22` |
 | `switch_session` | `sessionPath: string` | `sheet-actions.js:74` |
 | `phone_open_branch_path` | `entryId: string` | `sheet-actions.js:77` |
@@ -344,6 +396,23 @@ after pi commits it).
 `extension_ui_response` answers the request `id`; `select` sends `value`,
 `confirm` sends `confirmed`, `input`/`editor` send `value`, Cancel sends
 `cancelled: true` (`ui.js:406-445`).
+
+### 4.6 Offline prompt queue
+
+If the socket is not open when the user submits a text prompt (no attachments,
+not a steer, not a remote slash command), the PWA stores it in
+`localStorage` under `pi-phone-offline:<sessionId>` and renders a
+**Pending offline** chip instead of dropping it. The queue is per session,
+survives reloads, and is never sent automatically: after a reconnect the
+chip's Send button becomes enabled and the user must press it (or `×` to
+discard). This is deliberately not an at-least-once queue; reconnects cannot
+re-run a prompt. Attachments, steer messages and remote slash commands keep
+the ordinary draft instead, because they need a live socket or a different
+RPC kind.
+
+Sending a chip issues the same `rpc` `prompt` frame as the composer and then
+removes the chip; while the agent is streaming the server queue echo is the
+only visible copy, exactly like a normal follow-up.
 
 ## 5. WebSocket envelopes, server -> client
 
@@ -376,11 +445,22 @@ The central relay emits richer rows than the standalone server. Current shape
         "isStreaming": false,
         "isCompacting": false,
         "hasPendingUiRequest": false,
+        "pendingUiRequest": null,          // optional summary while a dialog waits: {id, method, title, message, options, placeholder}
         "messageCount": 0,
         "lastError": null,
         "online": true,
         "lastActivityAt": 1729000000000,   // epoch ms; falls back to updatedAt
         "updatedAt": 1729000000000          // relay bookkeeping time (ms)
+      }
+    ],
+    "workspaces": [
+      {
+        "deviceId": "<device-id>",
+        "deviceName": "MacBook",
+        "id": "/repo/app",
+        "path": "/repo/app",
+        "label": "app",
+        "isDefault": true
       }
     ],
     "nextCursor": null,
@@ -392,8 +472,14 @@ The central relay emits richer rows than the standalone server. Current shape
 Field sources: `sessionId`/`lastActivityAt`/`hasPendingUiRequest` come from
 the agent's hello/status/session-upsert when it reports them. `lastActivityAt`
 falls back to the relay `updatedAt`; `hasPendingUiRequest` defaults to `false`
-when absent (the native parent row currently reports `false`; pool children
-report their real pending UI-request state). `sessions/list` returns the same
+when absent. A native parent row reports its real pending UI-request state
+(`phone_status_json` / `phone_catalog_json`, pinned by
+`tests/phone_live_session.rs::parent_pending_ui_request_reports_through_catalog_and_status`),
+and pool children report theirs. `pendingUiRequest` is live-only
+(never persisted by the relay): present while the agent tracks a blocking
+dialog (`confirm` / `select` / `input` / `editor`) and cleared when
+`hasPendingUiRequest` turns `false`. The Tasks and Approvals pages also combine
+it with live `extension_ui_request` events; `sessions/list` returns the same
 rows plus `nextCursor`/`hasMore`.
 
 Consumed at `handlers.js:439-454`; field uses at `sheets-view.js:230-248`
@@ -415,6 +501,10 @@ Normal snapshot:
     "thinkingLevel": "medium",
     "isStreaming": false,
     "isCompacting": false,
+    "steeringMode": "one-at-a-time",
+    "followUpMode": "one-at-a-time",
+    "autoCompactionEnabled": true,
+    "autoRetryEnabled": true,
     "usageTotals": { "input": 0, "output": 0, "reasoning": 0, "cacheRead": 0, "cacheWrite": 0 },
     "contextUsage": { "tokens": 0, "contextWindow": 200000, "percent": 0.0 }
   },
@@ -472,7 +562,7 @@ the page is prepended (`messages.js:1075-1090`).
 | `status` | `data`: status object. Relay boot frame: `serverVersion`, `protocolVersion`, `capabilities`, `user`, `deviceCount`, `onlineDevices`, `onlineSessions`, `connectedClients`, `hasToken`, `isRunning`, `serverRunning`, `singleClientMode`, `serverUrl`, `pendingMessages`, `host`, `port`, `cwd:null`, `model:null`, `isStreaming:false`, `controlOwner:"server"`. Agent frames add `sessionId`, `sessionName`, `cwd`, `model`, `thinkingLevel`, `pendingMessageCount`, real `pendingMessages`, `lastActivityAt`. `theme` is **absent** on relay frames (optional; PWA keeps CSS defaults). `controlOwner` ∈ `"cli"\|"phone"\|"server"`. | header/composer/quota | `handlers.js:536-547`; `ui.js:334-368` |
 | `ping` | no `data` (sent immediately on connect, then every 60 s) | ignored / keeps connection alive | `ws.rs` heartbeat |
 | `pong` | no `data`; answers a client `{"kind":"ping"}` | ignored | `ws.rs` |
-| `error` | `data: { code, message }`; codes seen: `no-session`, `session-not-found`, `unknown-message`, `invalid-json`, `agent-offline` | error toast/banner | `ws.rs` |
+| `error` | `data: { code, message }`; codes seen: `no-session`, `session-not-found`, `unknown-message`, `invalid-json`, `agent-offline`, `resume-gap` | error toast/banner; `resume-gap` clears the replay cursor | `ws.rs` |
 | `queue-update` | `data: { steering: string[], followUp: string[], mode: "replace"\|"delivery" }` | merge pending chips | `handlers.js:548-584` |
 | `stderr` | `data: { text: string }` | error banner | `handlers.js:585-588` |
 | `reloading` | `data: { message?: string }` | banner | `handlers.js:589-592` |
@@ -519,9 +609,10 @@ Handler: `handlers.js:84-238`. Command-specific `data` the client reads:
 | `command` | `data` shape | Citation |
 |---|---|---|
 | `get_state` | state object (as in 5.2) | `handlers.js:97-101` |
-| `get_messages` | `{ messages: [...] }` | `handlers.js:104-108` |
+| `get_messages` | `{ messages: [...] }` (full transcript; Search/Export keep it outside the chat window) | `full-transcript.js`, `handlers.js` |
 | `get_commands` | `{ commands: [{ name, description?, source? }] }`; sources `local`, `extension`, `prompt`, `skill` | `handlers.js:111-115`; `constants.js:19`; `sheets-view.js:160-163` |
 | `path_suggestions` | `{ requestId, mode, query, suggestions: [{ value, isDirectory, description?, kind?: "previous" }] }` | `handlers.js:118-135` |
+| `phone_browse_dirs` | `{ path, parent, dirs: [{ name, path }], error? }` | new-session folder picker |
 | `get_available_models` | `{ models: [{ provider, id, name? }] }` | `handlers.js:144-147`; `sheets-view.js:126-131` |
 | `get_session_stats` | `{ tokens: { input, cacheRead, cacheWrite, output, reasoning }, toolCalls, totalMessages, cost }` | `handlers.js:150-154`; `sheets-view.js:6-32` |
 | `phone_list_sessions` | `{ sessions: [{ id, name, firstMessage, path, modified, isSubagent, sizeBytes? }], subagentCount }` | `handlers.js:156-162`; `sheets-view.js:192-208,250-260` |
@@ -540,6 +631,13 @@ Handler: `handlers.js:84-238`. Command-specific `data` the client reads:
 A failed response shows `error` as a toast (or clears path autocomplete when
 `command === "path_suggestions"`) (`handlers.js:88-95`).
 
+`message_update` also carries lifecycle deltas the PWA does not need:
+`start`, `text_start`, `text_end`, `toolcall_start`, `toolcall_delta` and a
+terminal `done` whose envelope `message.timestamp` may be `null` (the real
+timestamp is in `assistantMessageEvent.message`). The handler ignores anything
+it does not recognize, and live items keep the id/timestamp from their earlier
+envelopes.
+
 #### Streaming/agent events
 
 | `payload.type` | Fields | Citation |
@@ -550,8 +648,8 @@ A failed response shows `error` as a toast (or clears path autocomplete when
 | `message_end` | `message`: assistant message (`role`, `timestamp`, `content`, `model`, `usage`, `stopReason`) | `handlers.js:270-282`; `messages.js:104-121` |
 | `tool_execution_start` | `toolCallId`, `toolName`, `args` | `handlers.js:284-301` |
 | `tool_execution_update` | `toolCallId`, `toolName`, `args`, `partialResult: { content, details }` | `handlers.js:303-322` |
-| `tool_execution_end` | `toolCallId`, `toolName`, `args`, `result: { content, details }`, `isError`, `durationMs` | `handlers.js:324-345` |
-| `extension_ui_request` | `id`, `method`, `title?`, `message?`, `options?: string[]`, `placeholder?`, `prefill?`, `statusText?`, `widgetKey?`, `widgetLines?: string[]`, `text?` | `handlers.js:44-82`; `ui.js:397-451` |
+| `tool_execution_end` | `toolCallId`, `toolName`, `result: { content, details?, structuredContent?, blocked?, terminate? }`, `isError`, `durationMs`, `parentToolCallId?` (the PWA merges `args` from the matching start/update) | `handlers.js:324-345` |
+| `extension_ui_request` | `id`, `method`, `title?`, `message?`, `options?: (string \| {value, label})[]`, `placeholder?`, `prefill?`, `statusText?`, `widgetKey?`, `widgetLines?: string[]`, `text?` | `handlers.js:44-82`; `ui.js:397-451`; `{value,label}` answers with `value` (native `UiService` select, e.g. `approve:p3`) |
 | `compaction_start` | — | `handlers.js:352-359` |
 | `compaction_end` | `errorMessage?`, `aborted?` | `handlers.js:361-374` |
 | `queue_update` | `steering: string[]`, `followUp: string[]`, `mode?: "delivery"` (any other value = replace) | `handlers.js:376-413` |
@@ -575,6 +673,72 @@ Snapshots carry pi's own messages; the client renders these roles:
 (`customType`, `display`, `content`, `details`; `phone-inline-user-message` is
 rendered as a user message), `branchSummary` (`summary`, `fromId`),
 `compactionSummary` (`summary`, `tokensBefore`) — `messages.js:90-208`.
+
+### 5.6 Replay cursor (`seq` / `epoch`)
+
+Broadcast session frames (`server/status`, `snapshot`, agent event frames,
+`server/queue-update`, …) carry two extra top-level fields:
+
+```jsonc
+{ "channel": "rpc", "payload": { "type": "message_end", ... },
+  "seq": 47, "epoch": 3 }
+```
+
+- `seq` is monotonic within one session runtime and resets to 0 when the
+  agent connection generation changes.
+- `epoch` identifies that generation (agent reconnect). The relay clears the
+  replay ring and resets `seq` when the epoch changes.
+- The relay keeps a bounded ring of the most recent broadcast frames per
+  session: 256 frames or 2 MiB, whichever is hit first. Old frames are
+  dropped; the ring is not persisted across relay restarts.
+- Response frames (`channel:"rpc"` `payload.type:"response"`) are origin-only
+  and are not sequenced, cached or replayed.
+
+Reconnect flow:
+
+1. The PWA stores the latest `{ epoch, seq }` per session in localStorage.
+2. On selection (including after a socket reconnect) it sends
+   `session-select` with `afterSeq` and `epoch`.
+3. If both match and the ring covers `afterSeq + 1`, the relay first sends
+   `sessions/selected`, then the missed frames in order.
+4. The relay always then sends the cached status and asks the agent for a
+   fresh snapshot (`resync`, `reason: "client-joined"`). The snapshot is
+   authoritative; replay makes the gap visible immediately while the
+   snapshot is being produced.
+5. If the epoch differs, `afterSeq` is ahead, or the gap predates the ring,
+   the relay sends
+   `{ "channel": "server", "event": "error", "data": { "code": "resume-gap",
+   "message": "resume cursor is stale; a fresh snapshot follows" } }`.
+   The PWA clears the stored cursor and refreshes; it does not retry the old
+   cursor.
+
+The PWA drops a received frame whose `(epoch, seq)` is not newer than its
+stored cursor, so a duplicated replay or a late frame cannot append the same
+transcript item twice. A snapshot replaces the transcript rather than
+appending to it; the reload/reconnect test (offline during a reply, then
+reload) shows exactly one user bubble and one assistant reply.
+
+### 5.7 PWA-only behavior (v95)
+
+- **Full transcript search/export.** Search and Markdown/JSON export request
+  `get_messages`; results are searched in-memory and the chat's 60-message
+  snapshot is left untouched. Jumping to an older result calls
+  `load-earlier-messages` (up to 200 at a time) until the target is in the DOM,
+  then highlights it. A snapshot that arrives later merges its fresh tail with
+  the already-loaded older messages by item id instead of dropping history.
+- **Approval inbox.** Mode/plan cards render `tasks`, `verification`,
+  `createdAtMs`, `call` and an optional deny-feedback box; `/plan deny <id>
+  <feedback>` is used when the `plan` command exists. Mode approvals are cached
+  per session so switching sessions does not erase a pending count.
+- **Slash results.** Non-JSON slash output from `/plan status`, `/foreman
+  status`, `/check`, `/help`, etc. opens a Command result page instead of being
+  discarded.
+- **Images.** Composer accepts paste, drag/drop, gallery and (on coarse
+  pointers) camera input; large images are downscaled before base64 encoding.
+- **Reconnect cursor.** Both manual selection and the catalog-driven reconnect
+  auto-select use `sessionSelectFrame()`, so `afterSeq`/`epoch` are always sent.
+- **Service worker.** Precache lookup uses `ignoreSearch: true`, so the
+  versioned HTML URLs (`styles.css?v=13`, `app.js?v=10`) still resolve offline.
 
 ## 6. Server-lane checklist derived from this spec
 

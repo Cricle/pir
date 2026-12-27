@@ -2061,3 +2061,83 @@ async fn an_oauth_only_credential_authenticates_an_image_request() {
 
     let _ = std::fs::remove_dir_all(&agent_dir);
 }
+
+/// The request's `agent_dir` selects the credential store for both image and
+/// classifier requests. The classifier previously resolved env only, so a
+/// stored (or OAuth) credential was invisible; the image path always read the
+/// process default store.
+#[tokio::test]
+async fn request_agent_dir_supplies_image_and_classifier_credentials() {
+    use pir::ai::auth::{FileAuthStorage, StoredCredential};
+    use pir::ai::types::{ApiKeyCredential, ClassifierRequestOptions};
+
+    let agent_dir = std::env::temp_dir().join(format!(
+        "pir-agent-dir-auth-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&agent_dir).expect("agent dir");
+    let storage = FileAuthStorage::in_agent_dir(&agent_dir);
+    storage
+        .store(
+            "openrouter",
+            StoredCredential::ApiKey(ApiKeyCredential::new(Some("image-agent-key".into()))),
+        )
+        .expect("store image credential");
+    storage
+        .store(
+            "agent-dir-scope",
+            StoredCredential::ApiKey(ApiKeyCredential::new(Some("classifier-agent-key".into()))),
+        )
+        .expect("store classifier credential");
+
+    // Image: the request options carry the directory and no explicit key.
+    let image = image_model("https://127.0.0.1:1", vec![OutputModality::Image]);
+    let image_options = ImagesRequestOptions {
+        agent_dir: Some(agent_dir.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        images::resolve_image_api_key(&image, &image_options)
+            .await
+            .as_deref(),
+        Some("image-agent-key"),
+        "the image request reads the agent dir's auth.json"
+    );
+
+    // Classifier: the same directory authenticates a real request. The model
+    // advertises a provider id with no env key, so only the stored credential
+    // can produce a key; the local canned server proves the request was sent
+    // instead of the old env-only lookup's "No API key for provider".
+    let (base_url, requests) =
+        spawn_json_server(r#"{"answers":{"approved":{"type":"noul","noul":0.7}}}"#).await;
+    let mut model = classifier_model(&base_url, ClassifierApi::TypesafeSystemOne);
+    model.provider = "agent-dir-scope".into();
+    let result = classify::classify_with(
+        &model,
+        &context_with(vec![bool_question()]),
+        &ClassifierRequestOptions {
+            agent_dir: Some(agent_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        result.stop_reason,
+        ClassifierStopReason::Stop,
+        "classifier error: {:?}",
+        result.error_message
+    );
+    assert!(
+        !requests
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty(),
+        "the stored classifier credential must authorize the request"
+    );
+
+    let _ = std::fs::remove_dir_all(&agent_dir);
+}

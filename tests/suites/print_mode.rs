@@ -1850,7 +1850,7 @@ async fn print_background_settle_reports_a_delivery_that_outlived_the_grace() {
 /// no production print run could ask for a background call even once the host
 /// supported one.
 #[test]
-fn print_tool_schemas_offer_the_background_argument() {
+fn print_tool_schemas_do_not_inject_the_background_argument() {
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(BackgroundProbe::new(
         Duration::from_millis(0),
@@ -1858,15 +1858,15 @@ fn print_tool_schemas_offer_the_background_argument() {
     )));
     let definitions = print_tool_definitions(&registry);
     assert_eq!(definitions.len(), 1);
-    let background = definitions[0].parameters["properties"]
-        .get("background")
-        .unwrap_or_else(|| {
-            panic!(
-                "the print declared set must offer the argument: {}",
-                definitions[0].parameters
-            )
-        });
-    assert_eq!(background["type"], "boolean");
+    // Upstream pi's wire schema carries no scheduler-level `background`
+    // argument: the declared schema is the tool's own properties.
+    assert!(
+        definitions[0].parameters["properties"]
+            .get("background")
+            .is_none(),
+        "the print declared set must not inject the scheduler argument: {}",
+        definitions[0].parameters
+    );
     // The interactive declared set uses the same builder: identical schemas,
     // including the strict-sampling preference the shared builder sets.
     let declared: Vec<Arc<dyn AgentTool>> = registry.iter().cloned().collect();
@@ -1883,13 +1883,11 @@ fn print_tool_schemas_offer_the_background_argument() {
         session_definitions[0].constrained_sampling, definitions[0].constrained_sampling,
         "print declares exactly the session's sampling hint"
     );
-    // The contrast the change removed: the bare registry builder offers no
-    // `background` (and no sampling hint) — nothing else in print uses it.
+    // The bare registry builder produces the same schema.
     let bare = pir::coding_agent::tools::tool_definitions(&registry);
-    assert!(
-        bare[0].parameters["properties"].get("background").is_none(),
-        "the bare builder is the old surface: {}",
-        bare[0].parameters
+    assert_eq!(
+        bare[0].parameters, definitions[0].parameters,
+        "the shared builder declares exactly the tool's own schema"
     );
 }
 
@@ -2355,6 +2353,8 @@ async fn run_print_compaction_probe(
         runtime: None,
         session_events: Some(recording_session_event_sink(Arc::clone(&frames))),
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     let result = run_with_options(
         deps,
@@ -2707,6 +2707,8 @@ async fn run_print_double_compaction_probe() -> (
         runtime: None,
         session_events: Some(recording_session_event_sink(Arc::clone(&frames))),
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     // The production per-message persistence sink (`run_print`): every
     // loop-produced message lands in the session at its `message_end`, so the
@@ -3018,6 +3020,8 @@ async fn run_print_append_failure_probe(
         runtime: None,
         session_events: Some(recording_session_event_sink(Arc::clone(&frames))),
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     let result = run_with_options(
         deps,
@@ -3187,19 +3191,20 @@ fn paged_threshold_met_is_the_compaction_trigger() {
         .expect("projection"),
         "the resident-window estimate is far below a 10M-token window"
     );
-    // Window 0: the gate sits at the saturating floor (0), and the resident
-    // window carries a positive estimate — the trigger fires.
+    // Window 0: upstream `_exceedsCompactionThreshold` treats a non-positive
+    // context window as "never compact" (`if (model.contextWindow <= 0)
+    // return false`), so the gate does not fire even with a positive estimate.
     let mut zero = test_model();
     zero.context_window = 0;
     assert!(
-        pir::compaction::paged::threshold_met(
+        !pir::compaction::paged::threshold_met(
             &paged,
             &zero,
             &config,
             pir::compaction::paged::PagedRequestPrompt::default(),
         )
         .expect("projection"),
-        "a 0-token window makes any positive estimate cross the gate"
+        "a zero-token window must never trigger compaction"
     );
 }
 
@@ -5994,5 +5999,181 @@ fn before_agent_start_selected_tools_can_add_an_inactive_tool() {
         request_prompt_tool_names(&bodies[0]),
         vec!["grep".to_owned(), "read".to_owned()],
         "a handler-selected inactive tool must join the prompt"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `settings.images.blockImages` (upstream `convertToLlmWithBlockImages`)
+// ---------------------------------------------------------------------------
+
+/// Provider that records the transcript each request carries and replies with
+/// one terminal text message.
+struct BlockImagesRecorder {
+    model: Model,
+    seen: Arc<Mutex<Vec<Vec<Message>>>>,
+}
+
+impl Provider for BlockImagesRecorder {
+    #[allow(clippy::misnamed_getters)]
+    fn id(&self) -> &str {
+        &self.model.provider
+    }
+    fn name(&self) -> &str {
+        "block images recorder"
+    }
+    fn get_models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+    fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+        Vec::new()
+    }
+    fn stream(
+        &self,
+        _model: &Model,
+        context: Context,
+        _options: StreamOptions,
+    ) -> AssistantMessageEventStream {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(context.messages.clone());
+        let stream = AssistantMessageEventStream::new();
+        stream.push(AssistantMessageEventStream::done_event(
+            TerminalReason::Stop,
+            AssistantMessage {
+                api: self.model.api.clone(),
+                provider: self.model.provider.clone(),
+                model: self.model.id.clone(),
+                content: vec![ContentBlock::Text(TextContent {
+                    text: "ok".to_owned(),
+                    text_signature: None,
+                })],
+                stop_reason: StopReason::Stop,
+                timestamp: 1,
+                ..AssistantMessage::default()
+            },
+        ));
+        stream
+    }
+}
+
+/// One print run with an image attachment, returning the transcript the
+/// provider received.
+async fn print_transcript_with_block_images(setting: bool) -> Vec<Message> {
+    use pir::ai::types::ImageContent;
+
+    let temp = TempDir::new("block-images");
+    let model = test_model();
+    let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(BlockImagesRecorder {
+        model: model.clone(),
+        seen: Arc::clone(&seen),
+    }));
+    let session_dir = temp.0.join("sessions");
+    std::fs::create_dir_all(&session_dir).expect("create sessions dir");
+    let config = Config {
+        session_dir: session_dir.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let settings = if setting {
+        print_settings(serde_json::json!({ "images": { "blockImages": true } }))
+    } else {
+        Settings::default()
+    };
+    let options = PrintOptions {
+        prompt: "look".to_owned(),
+        additional_messages: Vec::new(),
+        mode: OutputMode::Text,
+        session: SessionPlan::New { id: None },
+        no_context_files: true,
+        cli_provider: Some("test".to_owned()),
+        cli_model: Some("test-model".to_owned()),
+        cli_thinking: None,
+        api_key_override: Some("test-key".to_owned()),
+        model_patterns: None,
+        session_name: None,
+        system_prompt_override: None,
+        append_system_prompt: Vec::new(),
+        settings_default_tools: None,
+        cli_tools: Vec::new(),
+        cli_exclude_tools: Vec::new(),
+        no_tools: true,
+        no_builtin_tools: true,
+        is_continuing: false,
+        resources: ResourcePathOptions {
+            no_skills: true,
+            no_prompt_templates: true,
+            ..ResourcePathOptions::default()
+        },
+        images: vec![ImageContent {
+            data: "aGVsbG8=".to_owned(),
+            mime_type: "image/png".to_owned(),
+        }],
+    };
+    let outcome = run_print_with_environment(
+        options,
+        &config,
+        &[],
+        temp.0.clone(),
+        PiEnvironment {
+            registry,
+            models: vec![model],
+            api_keys: BTreeMap::from([("test".to_owned(), "test-key".to_owned())]),
+            settings,
+        },
+    )
+    .await
+    .expect("run_print");
+    assert_eq!(outcome.exit_code, 0);
+    let captured = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .expect("one provider request");
+    captured
+}
+
+/// The print host's request must carry the placeholder instead of the image
+/// when `images.blockImages` is on, and the real image when it is off.
+#[tokio::test(flavor = "current_thread")]
+async fn print_request_honors_images_block_images() {
+    let blocked = print_transcript_with_block_images(true).await;
+    let user = blocked
+        .iter()
+        .find_map(|message| match message {
+            Message::User(user) => Some(user),
+            _ => None,
+        })
+        .expect("starting user message");
+    assert!(
+        user.content
+            .iter()
+            .all(|block| !matches!(block, ContentBlock::Image(_))),
+        "blockImages must remove every image block: {:?}",
+        user.content
+    );
+    assert!(
+        user.content.iter().any(
+            |block| matches!(block, ContentBlock::Text(text) if text.text == "Image reading is disabled.")
+        ),
+        "blockImages must leave the upstream placeholder: {:?}",
+        user.content
+    );
+
+    let allowed = print_transcript_with_block_images(false).await;
+    let user = allowed
+        .iter()
+        .find_map(|message| match message {
+            Message::User(user) => Some(user),
+            _ => None,
+        })
+        .expect("starting user message");
+    assert!(
+        user.content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Image(_))),
+        "with blockImages off the image must reach the provider: {:?}",
+        user.content
     );
 }

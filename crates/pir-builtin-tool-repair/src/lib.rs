@@ -30,10 +30,9 @@
 //!
 //! ## Host-facing shell
 //!
-//! [`ToolRepairPlugin`] implements the neutral
-//! [`pir_plugin_api::BuiltinPlugin`] contract: identity plus the cached session
-//! model id, with [`ToolRepairPlugin::sanitize_before_provider_request`] as the
-//! core-free Phase 0 entry point. The engine's `AgentPlugin` wrapper — the
+//! [`ToolRepairPlugin`] owns the cached session model id and
+//! [`ToolRepairPlugin::sanitize_before_provider_request`] as the core-free
+//! Phase 0 entry point. The engine's `AgentPlugin` wrapper — the
 //! `before_provider_request` event-payload indirection and the outcome echo,
 //! the native `message_end` loop hook, and the JavaScript-package precedence —
 //! is deliberately not ported here; it is the host adapter's job and lives
@@ -48,8 +47,8 @@
 //!   later adapter concern.
 //! - **Config loading needs the agent dir passed in.** The engine copy resolved
 //!   it with `ai::providers::agent_dir()`; that policy stays in the host.
-//! - **The plugin shell is protocol-level only.** `BuiltinPlugin::on_event`
-//!   keeps its default no-op: the neutral API defines no payload envelope for
+//! - **The shell is state-only.** It carries the cached session model id and
+//!   the Phase 0 entry point; there is no protocol event envelope for
 //!   `before_provider_request`, so the host adapter decides where the request
 //!   body sits and calls [`repair::sanitize_request_payload`] or
 //!   [`ToolRepairPlugin::sanitize_before_provider_request`].
@@ -84,7 +83,7 @@ pub use types::{
 use std::path::Path;
 use std::sync::RwLock;
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo, SessionContextSnapshot};
+use pir_plugin_api::SessionContextSnapshot;
 use serde_json::Value as JsonValue;
 
 /// The builtin's name (`builtin:tool-repair`).
@@ -102,20 +101,28 @@ pub const BEFORE_PROVIDER_REQUEST_EVENT: &str = "before_provider_request";
 /// [`repair`] and [`grammar`] functions, called by the host adapter at the
 /// `message_end` and `before_provider_request` seams.
 pub struct ToolRepairPlugin {
-    info: PluginInfo,
     /// The model id the host last pushed through
-    /// [`BuiltinPlugin::on_session_context`]. `None` before the first push, so
-    /// the Phase 0 gate never matches — the safe direction, matching the JS
-    /// package's `ctx.model === undefined`.
+    /// [`ToolRepairPlugin::on_session_context`]. `None` before the first
+    /// push, so the Phase 0 gate never matches — the safe direction, matching
+    /// the JS package's `ctx.model === undefined`.
     model_id: RwLock<Option<String>>,
 }
 
 impl ToolRepairPlugin {
     pub fn new() -> Self {
         Self {
-            info: PluginInfo::builtin_replaceable(TOOL_REPAIR_PLUGIN_NAME),
             model_id: RwLock::new(None),
         }
+    }
+
+    /// Cache the model id for the Phase 0 gate. A malformed/absent value
+    /// clears the gate (safe: no repair without a known model).
+    pub fn on_session_context(&self, snapshot: &SessionContextSnapshot) {
+        *self
+            .model_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Self::model_id_from_snapshot(snapshot);
     }
 
     /// The model id the host last pushed, if any.
@@ -159,26 +166,10 @@ impl ToolRepairPlugin {
     }
 }
 
-impl BuiltinPlugin for ToolRepairPlugin {
-    fn info(&self) -> &PluginInfo {
-        &self.info
+impl Default for ToolRepairPlugin {
+    fn default() -> Self {
+        Self::new()
     }
-
-    /// Cache the model id for the Phase 0 gate. A malformed/absent value
-    /// clears the gate (safe: no repair without a known model).
-    fn on_session_context(&self, snapshot: &SessionContextSnapshot) {
-        *self
-            .model_id
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Self::model_id_from_snapshot(snapshot);
-    }
-}
-
-pir_plugin_api::builtin_plugin_shell! {
-    plugin = ToolRepairPlugin,
-    name = TOOL_REPAIR_PLUGIN_NAME,
-    factory = new_tool_repair_plugin,
 }
 
 /// Whether the Phase 0 schema sanitizer could rewrite a request body.

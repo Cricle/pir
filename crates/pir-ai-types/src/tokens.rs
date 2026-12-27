@@ -250,6 +250,22 @@ pub fn text_token_units(text: &str) -> u64 {
         .sum()
 }
 
+/// The per-text weight function an estimator runs. [`text_token_units`] is
+/// the Unicode-aware production weight; [`text_pi_units`] is upstream pi's
+/// compaction weight.
+pub type TextUnitsFn = fn(&str) -> u64;
+
+/// pi's compaction estimate weight of `text`: one unit per UTF-16 code unit
+/// (upstream `String.length`), so `ceil(units / 4)` is exactly upstream
+/// `Math.ceil(text.length / 4)` (`compaction/compaction.ts:298-346`). CJK
+/// counts like ASCII — pi's compaction estimator has no script weighting, so
+/// a Chinese transcript must not compact four times earlier than it does
+/// upstream. This weight is for the COMPACTION decision only; the request
+/// path's conservative clamp keeps [`text_token_units`].
+pub fn text_pi_units(text: &str) -> u64 {
+    text.encode_utf16().count() as u64
+}
+
 /// Normal (4 chars/token for ASCII) token estimate of `text`.
 pub fn estimate_text_tokens(text: &str) -> u64 {
     ceil_units(text_token_units(text))
@@ -279,10 +295,21 @@ pub fn ceil_units_conservative(units: u64) -> u64 {
 /// Internal estimator step shared with the compaction crate.
 #[doc(hidden)]
 pub fn estimate_text_and_image_units(content: &[ContentBlock]) -> u64 {
+    estimate_text_and_image_units_with(content, text_token_units)
+}
+
+/// [`estimate_text_and_image_units`] with an explicit text weight
+/// ([`TextUnitsFn`]; the compaction paths pass [`text_pi_units`]).
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn estimate_text_and_image_units_with(
+    content: &[ContentBlock],
+    text_units: TextUnitsFn,
+) -> u64 {
     content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text(text) => text_token_units(&text.text),
+            ContentBlock::Text(text) => text_units(&text.text),
             ContentBlock::Image(_) => ESTIMATED_IMAGE_CHARS as u64,
             _ => 0,
         })
@@ -300,8 +327,19 @@ pub fn estimate_text_and_image_units(content: &[ContentBlock]) -> u64 {
 /// Internal estimator step shared with the compaction crate.
 #[doc(hidden)]
 pub fn prompt_token_units(system_prompt: Option<&str>, tools: Option<&[Tool]>) -> u64 {
-    let prompt_units = system_prompt.map_or(0, text_token_units);
-    prompt_units.saturating_add(tool_declaration_units(tools))
+    prompt_token_units_with(system_prompt, tools, text_token_units)
+}
+
+/// [`prompt_token_units`] with an explicit text weight.
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn prompt_token_units_with(
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+    text_units: TextUnitsFn,
+) -> u64 {
+    let prompt_units = system_prompt.map_or(0, text_units);
+    prompt_units.saturating_add(tool_declaration_units_with(tools, text_units))
 }
 
 /// Quarter-token weight of a tool declaration list, JSON-serialized exactly as
@@ -309,10 +347,17 @@ pub fn prompt_token_units(system_prompt: Option<&str>, tools: Option<&[Tool]>) -
 /// Internal estimator step shared with the compaction crate.
 #[doc(hidden)]
 pub fn tool_declaration_units(tools: Option<&[Tool]>) -> u64 {
+    tool_declaration_units_with(tools, text_token_units)
+}
+
+/// [`tool_declaration_units`] with an explicit text weight.
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn tool_declaration_units_with(tools: Option<&[Tool]>, text_units: TextUnitsFn) -> u64 {
     tools
         .filter(|tools| !tools.is_empty())
         .and_then(|tools| serde_json::to_string(tools).ok())
-        .map_or(0, |json| text_token_units(&json))
+        .map_or(0, |json| text_units(&json))
 }
 
 /// Whether the newest system message already carries `prompt` verbatim in its
@@ -386,6 +431,18 @@ pub fn undeclared_tool_units(
     tools: Option<&[Tool]>,
     full_list_units: Option<u64>,
 ) -> u64 {
+    undeclared_tool_units_with(system, tools, full_list_units, text_token_units)
+}
+
+/// [`undeclared_tool_units`] with an explicit text weight.
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn undeclared_tool_units_with(
+    system: Option<&Message>,
+    tools: Option<&[Tool]>,
+    full_list_units: Option<u64>,
+    text_units: TextUnitsFn,
+) -> u64 {
     let Some(tools) = tools.filter(|tools| !tools.is_empty()) else {
         return 0;
     };
@@ -397,7 +454,8 @@ pub fn undeclared_tool_units(
         _ => None,
     };
     let Some(declared) = declared else {
-        return full_list_units.unwrap_or_else(|| tool_declaration_units(Some(tools)));
+        return full_list_units
+            .unwrap_or_else(|| tool_declaration_units_with(Some(tools), text_units));
     };
     let declared_names: BTreeSet<&str> = declared.iter().map(|tool| tool.name.as_str()).collect();
     let mut units = 0u64;
@@ -406,8 +464,8 @@ pub fn undeclared_tool_units(
         if declared_names.contains(tool.name.as_str()) {
             continue;
         }
-        units = units
-            .saturating_add(serde_json::to_string(tool).map_or(0, |json| text_token_units(&json)));
+        units =
+            units.saturating_add(serde_json::to_string(tool).map_or(0, |json| text_units(&json)));
         undeclared = undeclared.saturating_add(1);
     }
     if undeclared == 0 {
@@ -448,14 +506,58 @@ pub fn request_floor_prompt_units_precomputed(
     prompt_text_units: Option<u64>,
     tool_list_units: Option<u64>,
 ) -> u64 {
+    request_floor_prompt_units_precomputed_with(
+        system,
+        system_prompt,
+        tools,
+        prompt_text_units,
+        tool_list_units,
+        text_token_units,
+    )
+}
+
+/// [`request_floor_prompt_units_precomputed`] with an explicit text weight.
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn request_floor_prompt_units_precomputed_with(
+    system: Option<&Message>,
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+    prompt_text_units: Option<u64>,
+    tool_list_units: Option<u64>,
+    text_units_fn: TextUnitsFn,
+) -> u64 {
     let text_units = system_prompt.map_or(0, |prompt| {
         if system_describes_prompt(system, prompt) {
             0
         } else {
-            prompt_text_units.unwrap_or_else(|| text_token_units(prompt))
+            prompt_text_units.unwrap_or_else(|| text_units_fn(prompt))
         }
     });
-    text_units.saturating_add(undeclared_tool_units(system, tools, tool_list_units))
+    text_units.saturating_add(undeclared_tool_units_with(
+        system,
+        tools,
+        tool_list_units,
+        text_units_fn,
+    ))
+}
+
+/// [`request_floor_prompt_units`] with pi's compaction text weight.
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn request_floor_prompt_units_pi(
+    system: Option<&Message>,
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+) -> u64 {
+    request_floor_prompt_units_precomputed_with(
+        system,
+        system_prompt,
+        tools,
+        None,
+        None,
+        text_pi_units,
+    )
 }
 
 /// Estimated tokens of the request's leading prompt state: the prompt text
@@ -463,6 +565,12 @@ pub fn request_floor_prompt_units_precomputed(
 /// estimator as the transcript.
 pub fn estimate_prompt_tokens(system_prompt: Option<&str>, tools: Option<&[Tool]>) -> u64 {
     ceil_units(prompt_token_units(system_prompt, tools))
+}
+
+/// [`estimate_prompt_tokens`] under pi's compaction weight (`chars / 4`, CJK
+/// included).
+pub fn estimate_prompt_tokens_pi(system_prompt: Option<&str>, tools: Option<&[Tool]>) -> u64 {
+    ceil_units(prompt_token_units_with(system_prompt, tools, text_pi_units))
 }
 
 /// [`estimate_prompt_tokens`] at the conservative 3.5-units-per-token rate.
@@ -591,6 +699,15 @@ pub fn estimate_request_messages_tokens_floor(
 /// Internal estimator step shared with the compaction crate.
 #[doc(hidden)]
 pub fn estimate_message_units(message: &Message) -> u64 {
+    estimate_message_units_with(message, text_token_units)
+}
+
+/// [`estimate_message_units`] with an explicit text weight (the compaction
+/// paths pass [`text_pi_units`], which reproduces upstream's `chars / 4`
+/// compaction estimate including CJK).
+/// Internal estimator step shared with the compaction crate.
+#[doc(hidden)]
+pub fn estimate_message_units_with(message: &Message, text_units: TextUnitsFn) -> u64 {
     match message {
         Message::System(system) => {
             let sections: u64 = system
@@ -598,32 +715,34 @@ pub fn estimate_message_units(message: &Message) -> u64 {
                 .iter()
                 .flat_map(|sections| sections.values())
                 .filter_map(|text| text.as_ref())
-                .map(|text| text_token_units(text))
+                .map(|text| text_units(text))
                 .sum();
             let tools = system
                 .tools_added
                 .as_ref()
                 .and_then(|tools| serde_json::to_string(tools).ok())
-                .map_or(0, |json| text_token_units(&json));
-            estimate_text_and_image_units(&system.content) + sections + tools
+                .map_or(0, |json| text_units(&json));
+            estimate_text_and_image_units_with(&system.content, text_units) + sections + tools
         }
         Message::User(user) | Message::Developer(user) => {
-            estimate_text_and_image_units(&user.content)
+            estimate_text_and_image_units_with(&user.content, text_units)
         }
         Message::Assistant(assistant) => assistant
             .content
             .iter()
             .map(|block| match block {
-                ContentBlock::Text(text) => text_token_units(&text.text),
-                ContentBlock::Thinking(thinking) => text_token_units(&thinking.thinking),
+                ContentBlock::Text(text) => text_units(&text.text),
+                ContentBlock::Thinking(thinking) => text_units(&thinking.thinking),
                 ContentBlock::ToolCall(call) => {
                     let arguments = serde_json::to_string(&call.arguments).unwrap_or_default();
-                    text_token_units(&call.name) + text_token_units(&arguments)
+                    text_units(&call.name) + text_units(&arguments)
                 }
                 _ => 0,
             })
             .sum(),
-        Message::ToolResult(result) => estimate_text_and_image_units(&result.content),
+        Message::ToolResult(result) => {
+            estimate_text_and_image_units_with(&result.content, text_units)
+        }
     }
 }
 
@@ -636,6 +755,20 @@ pub fn estimate_message_units(message: &Message) -> u64 {
 /// estimator (CJK ≈1 token/char, ASCII ≈4 chars/token).
 pub fn estimate_message_tokens(message: &Message) -> u64 {
     ceil_units(estimate_message_units(message))
+}
+
+/// [`estimate_message_tokens`] with an explicit text weight
+/// ([`estimate_message_tokens_pi`] is the compaction-parity shortcut).
+pub fn estimate_message_tokens_with(message: &Message, text_units: TextUnitsFn) -> u64 {
+    ceil_units(estimate_message_units_with(message, text_units))
+}
+
+/// The compaction estimate of one message under upstream pi's rule: per-role
+/// character length (UTF-16 code units, images as
+/// [`ESTIMATED_IMAGE_CHARS`]) divided by 4 and rounded up, CJK included.
+/// This is exactly `compaction/compaction.ts::estimateTokens`.
+pub fn estimate_message_tokens_pi(message: &Message) -> u64 {
+    estimate_message_tokens_with(message, text_pi_units)
 }
 
 /// [`estimate_message_tokens`] at the conservative 3.5-units-per-token rate.
@@ -744,6 +877,52 @@ pub fn estimate_context_tokens_over<M: MessageSequence + ?Sized>(
         trailing_tokens,
         last_usage_index: Some(index),
     }
+}
+
+/// [`estimate_context_tokens_over`] under upstream pi's COMPACTION weight:
+/// per-message `ceil(chars / 4)` (CJK included) summed, exactly
+/// `estimateContextTokens` in `compaction/compaction.ts:193-224`. The request
+/// path keeps the Unicode-aware estimate; only the compaction decision uses
+/// this one.
+pub fn estimate_context_tokens_over_pi<M: MessageSequence + ?Sized>(
+    messages: &M,
+) -> ContextUsageEstimate {
+    let usage_info = last_assistant_usage_info(messages);
+    let tokens_at = |index: usize| estimate_message_tokens_pi(messages.message_at(index));
+    let Some((index, usage)) = usage_info else {
+        let tokens: u64 = (0..messages.message_count()).map(tokens_at).sum();
+        return ContextUsageEstimate {
+            tokens,
+            usage_tokens: 0,
+            trailing_tokens: tokens,
+            last_usage_index: None,
+        };
+    };
+    let usage_tokens = calculate_context_tokens(usage);
+    let trailing_tokens: u64 = (index + 1..messages.message_count()).map(tokens_at).sum();
+    ContextUsageEstimate {
+        tokens: usage_tokens.saturating_add(trailing_tokens),
+        usage_tokens,
+        trailing_tokens,
+        last_usage_index: Some(index),
+    }
+}
+
+/// [`estimate_request_context_tokens`] under pi's compaction weight: the
+/// transcript estimate plus the leading prompt when no usage record covers it
+/// (a usage record includes the prompt).
+pub fn estimate_request_context_tokens_pi(context: &Context) -> ContextUsageEstimate {
+    let mut estimate = estimate_context_tokens_over_pi(context.messages.as_slice());
+    if estimate.last_usage_index.is_none() {
+        let prefix = ceil_units(prompt_token_units_with(
+            context.system_prompt.as_deref(),
+            context.tools.as_deref(),
+            text_pi_units,
+        ));
+        estimate.tokens = estimate.tokens.saturating_add(prefix);
+        estimate.trailing_tokens = estimate.trailing_tokens.saturating_add(prefix);
+    }
+    estimate
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +1040,7 @@ pub fn should_compact_tokens(
     reserve_tokens: u64,
     enabled: bool,
 ) -> bool {
-    if !enabled {
+    if !enabled || context_window == 0 {
         return false;
     }
     context_tokens > context_window.saturating_sub(reserve_tokens)

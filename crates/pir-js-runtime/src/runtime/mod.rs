@@ -92,41 +92,58 @@ pub fn monotonic_millis() -> u64 {
 }
 
 thread_local! {
-    /// Stack of dispatch epochs for the JS call currently executing on this
-    /// (actor) thread. A suspended dispatch keeps its entry on the stack
-    /// while another interleaved call pushes/pops its own, so a host function
-    /// called from JS always observes the epoch of the innermost active
-    /// dispatch; calls made outside any dispatch observe `0`.
-    static DISPATCH_EPOCH_STACK: std::cell::RefCell<Vec<u64>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// The dispatch epoch of the future CURRENTLY BEING POLLED on this
+    /// (actor) thread. Scoped to one `poll`, not to a future's lifetime: the
+    /// actor interleaves spawned command tasks, so a suspended dispatch and a
+    /// running one coexist on the same thread. A lifetime-scoped stack cannot
+    /// model that (out-of-order completion pops another dispatch's entry); a
+    /// poll-scoped cell always names the dispatch whose JS is executing.
+    static DISPATCH_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The epoch of the dispatch whose JS is executing right now (`0` for
 /// background continuations and host-thread calls).
 pub fn current_dispatch_epoch() -> u64 {
-    DISPATCH_EPOCH_STACK.with(|stack| stack.borrow().last().copied().unwrap_or(0))
+    DISPATCH_EPOCH.with(std::cell::Cell::get)
 }
 
 /// Run one JS dispatch under `epoch`: every notification queued by its host
 /// functions is tagged with it, so a caller that timed out can have its late
 /// side effects dropped instead of applied to a later run. Epoch `0` is a
 /// no-op wrapper (host-thread/background work is never abandoned this way).
+///
+/// The epoch is installed for the duration of each `poll` and the previous
+/// value restored afterwards. Two dispatches interleaved on one thread
+/// therefore never observe each other's epoch, regardless of completion order.
 #[cfg(feature = "js-engine")]
-pub async fn with_dispatch_epoch<F: std::future::Future>(epoch: u64, future: F) -> F::Output {
-    struct PopEpoch;
-    impl Drop for PopEpoch {
-        fn drop(&mut self) {
-            DISPATCH_EPOCH_STACK.with(|stack| {
-                let _ = stack.borrow_mut().pop();
-            });
-        }
+pub fn with_dispatch_epoch<F: std::future::Future>(epoch: u64, future: F) -> WithDispatchEpoch<F> {
+    WithDispatchEpoch {
+        future: Box::pin(future),
+        epoch,
     }
-    if epoch == 0 {
-        return future.await;
+}
+
+/// The poll-scoped future returned by [`with_dispatch_epoch`].
+#[cfg(feature = "js-engine")]
+pub struct WithDispatchEpoch<F: std::future::Future> {
+    future: std::pin::Pin<Box<F>>,
+    epoch: u64,
+}
+
+#[cfg(feature = "js-engine")]
+impl<F: std::future::Future> std::future::Future for WithDispatchEpoch<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let previous = DISPATCH_EPOCH.with(|cell| cell.replace(this.epoch));
+        let output = this.future.as_mut().poll(cx);
+        DISPATCH_EPOCH.with(|cell| cell.set(previous));
+        output
     }
-    DISPATCH_EPOCH_STACK.with(|stack| stack.borrow_mut().push(epoch));
-    let _guard = PopEpoch;
-    future.await
 }
 
 /// Process-wide count of constructed QuickJS extension runtimes (the engine +
@@ -310,7 +327,7 @@ pub use state::lock_state;
 // tests (the `js-jit` seam exercises a genuinely async attach).
 #[cfg(feature = "js-engine")]
 pub use engine::block_on;
-#[cfg(feature = "js-engine")]
+#[cfg(any(feature = "js-engine", feature = "engine"))]
 pub use state::recover_interrupted;
 // Bounded fire-and-forget dispatch backlog (one worker task per instance, not
 // per event); see the module docs and [`EventBacklog`].
@@ -382,7 +399,7 @@ pub use dispatch::{message_update_snapshot_json, message_update_stream_json};
 #[cfg(feature = "js-engine")]
 pub use dispatch::{tool_argument_diff, ToolArgumentDiff, ToolArgumentPatch};
 // Definition/data types are engine-free and live in the always-compiled
-// `crate::types` (SDK-SCOPE.md): re-exported here so the
+// `crate::types`: re-exported here so the
 // existing `runtime::<Type>` paths and the `use super::*` globs in this
 // module's submodules keep resolving.
 pub use crate::types::*;
@@ -392,6 +409,11 @@ pub use crate::types::*;
 /// the requested model before running it (a mismatched model cannot be
 /// completed through a closure built for another one — the honest failure is
 /// a clear error, never a silently wrong request).
+/// Called with a clone of each dialog request as it is pushed onto the
+/// notification queue. Runs under the runtime state lock, so it must be
+/// cheap and non-blocking (the host's bridge queues to a bounded channel).
+pub type DialogObserver = Arc<dyn Fn(&Notification) + Send + Sync>;
+
 #[derive(Clone)]
 #[cfg_attr(not(feature = "js-engine"), allow(dead_code))]
 pub struct HostCompletion {
@@ -487,6 +509,9 @@ pub struct RuntimeState {
     /// The session host applies them to the provider registry's virtual-model
     /// overlay at the next prompt.
     pub virtual_model_defs: Vec<JsonValue>,
+    /// `pi.registerMode` definitions (upstream has no equivalent): session
+    /// modes an extension contributes. Same shape as `virtual_model_defs`.
+    pub mode_defs: Vec<JsonValue>,
 
     pub flags: Vec<FlagDef>,
     pub flag_values: HashMap<String, FlagValue>,
@@ -606,6 +631,13 @@ pub struct RuntimeState {
     /// epoch whose dispatch the caller abandoned is filtered out instead of
     /// reaching a later run.
     pub notifications: Vec<(u64, Notification)>,
+    /// Observer told about every `DialogRequest` the moment it is queued
+    /// (before any UI drain consumes it). The host installs one so a dialog
+    /// opened by a NATIVE `UiService` call — or by JS `ctx.ui.*` — also
+    /// reaches the native plugin fan-out as an `extension_ui_request` event,
+    /// even on a `has_ui` host whose TUI drain owns the queue itself. The
+    /// observer observes only: the notification stays queued for the UI.
+    pub dialog_observer: Option<DialogObserver>,
     /// Merged effective settings snapshot (upstream `getSettings()`); pushed
     /// by the session host. `Null` when no host pushed one.
     pub settings: JsonValue,

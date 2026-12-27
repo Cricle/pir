@@ -13,6 +13,8 @@
  * can contain arbitrary text, and the phone UI renders extension messages too.
  */
 import { escapeHtml, escapeAttribute } from "./formatters.js";
+import { highlightCode } from "./highlight.js";
+import { icon } from "./icons.js";
 
 const SAFE_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -42,7 +44,11 @@ function renderCodeBlock(code, info) {
   const lang = languageClass(info);
   const label = lang ? lang.replace(/^language-/, "") : "";
   const langBadge = label ? `<span class="code-lang">${escapeHtml(label)}</span>` : "";
-  return `<div class="message-code-wrap">${langBadge}<pre class="message-code-block"><code class="${lang}">${escapeHtml(code)}</code></pre></div>`;
+  const highlighted = highlightCode(code, label);
+  return `<div class="message-code-wrap">
+    <div class="message-code-head">${langBadge}<button type="button" class="code-copy" data-copy-code aria-label="Copy code" title="Copy code">${icon("copy")}</button></div>
+    <pre class="message-code-block"><code class="${lang}">${highlighted}</code></pre>
+  </div>`;
 }
 
 export function createMarkdownRenderer(Marked) {
@@ -92,6 +98,7 @@ export function createMarkdownRenderer(Marked) {
 
 let sharedRenderer = null;
 let rendererPromise = null;
+let rendererFailed = false;
 let readyListeners = [];
 
 /**
@@ -100,10 +107,9 @@ let readyListeners = [];
  * rendered with the plain-text fallback.
  */
 function loadRenderer(onReady) {
-  if (sharedRenderer) {
-    onReady();
-    return;
-  }
+  // A parser that is already loaded has nothing to announce; callers rely on
+  // this not to fire the ready event again (it would loop with the repaint).
+  if (sharedRenderer || rendererFailed) return;
   readyListeners.push(onReady);
   if (rendererPromise) return;
   rendererPromise = import("../vendor/marked.esm.js")
@@ -120,6 +126,7 @@ function loadRenderer(onReady) {
     .catch(() => {
       // Vendor failed to load (offline first paint, SW gap): stay on the
       // escaped-text fallback permanently rather than throwing per render.
+      rendererFailed = true;
       readyListeners.length = 0;
     });
 }
@@ -141,7 +148,10 @@ export function renderMarkdownLite(text = "") {
 
   try {
     const parsed = renderer()?.parse(normalized);
-    if (typeof parsed === "string" && parsed) return parsed;
+    // An empty string is a valid result (e.g. a lone link-reference
+    // definition); treating it as "not loaded" re-fires the ready event and
+    // spins a full transcript repaint forever.
+    if (typeof parsed === "string") return parsed;
   } catch {
     // fall through to the plain-text fallback below
   }

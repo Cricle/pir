@@ -14,6 +14,8 @@ pub(crate) fn print_compaction_hook_impl(
         runtime,
         session_events,
         provider_retry,
+        thinking_budgets,
+        agent_retry,
     }: PrintCompactionInputs,
     aborted: Option<pir_ai_types::AbortSignal>,
 ) -> CompactionFn {
@@ -36,6 +38,7 @@ pub(crate) fn print_compaction_hook_impl(
         let mut options = pir_ai_types::StreamOptions {
             api_key: api_key.clone(),
             reasoning: Some(thinking_level),
+            thinking_budgets,
             hooks: hooks.clone(),
             ..Default::default()
         };
@@ -190,6 +193,8 @@ pub(crate) fn print_compaction_hook_impl(
                     paged_started = true;
                     match with_threshold_compaction_retry_events(
                         &session_events,
+                        agent_retry,
+                        aborted.clone(),
                         compaction::paged::compact_paged_inputs(
                             inputs,
                             &model,
@@ -448,6 +453,8 @@ pub(crate) fn print_compaction_hook_impl(
                             crate::agent_session::BeforeCompactDecision::Proceed => {
                                 match with_threshold_compaction_retry_events(
                                     &session_events,
+                                    agent_retry,
+                                    aborted.clone(),
                                     compaction::compact_with_preparation_refs(
                                         prepared,
                                         &model,
@@ -598,6 +605,8 @@ pub(crate) fn print_compaction_hook_impl(
                     crate::agent_session::BeforeCompactDecision::Proceed => {
                         match with_threshold_compaction_retry_events(
                             &session_events,
+                            agent_retry,
+                            aborted.clone(),
                             compaction::compact_with_preparation_refs(
                                 prepared, &model, complete, None,
                             ),

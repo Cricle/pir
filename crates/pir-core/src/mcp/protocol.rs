@@ -131,6 +131,71 @@ pub struct ContentBlock {
     pub size: Option<u64>,
 }
 
+/// Largest decoded image/audio payload an MCP result may introduce into the
+/// transcript (the same budget the read tool applies to one attached image).
+/// MCP servers can return an arbitrary base64 blob; without a bound a single
+/// `tools/call` can pin hundreds of megabytes in the session projection and
+/// every provider request.
+pub const MAX_MCP_MEDIA_BYTES: usize = 4_500_000;
+
+/// Bound one media block by its DECODED bytes.
+///
+/// `image`/`audio` blocks carry the base64 payload in `data`; an embedded
+/// `resource` carries it in `resource.blob` (and `result.rs` promotes an
+/// image-MIME blob to real image content), so both shapes are bounded here —
+/// not just the block kinds that happen to spell their payload `data`.
+///
+/// An oversized payload becomes a visible text marker instead of a media
+/// block: silently dropping it would make a file-reading tool look empty, and
+/// keeping it would blow the context/response budget. The check is on the
+/// base64 payload already present, so it never decodes a hostile blob just to
+/// measure it.
+#[must_use]
+pub fn confine_media_block(block: ContentBlock) -> ContentBlock {
+    let (kind, payload, mime, details) = match block.kind.as_str() {
+        "image" | "audio" => {
+            let Some(data) = block.data.as_deref() else {
+                return block;
+            };
+            (
+                block.kind.as_str(),
+                data,
+                block.mime_type.as_deref().unwrap_or("unknown"),
+                String::new(),
+            )
+        }
+        "resource" => {
+            let Some(resource) = block.resource.as_ref() else {
+                return block;
+            };
+            let Some(blob) = resource.blob.as_deref() else {
+                return block;
+            };
+            (
+                "resource",
+                blob,
+                resource.mime_type.as_deref().unwrap_or("unknown"),
+                format!(", uri {}", resource.uri),
+            )
+        }
+        _ => return block,
+    };
+    // Base64 expands 3 bytes -> 4 chars (padding at most 2 chars). The
+    // estimate is conservative: it refuses at or just below the real limit.
+    let decoded = payload.len().saturating_div(4).saturating_mul(3);
+    if decoded <= MAX_MCP_MEDIA_BYTES {
+        return block;
+    }
+    ContentBlock {
+        kind: "text".to_owned(),
+        text: Some(format!(
+            "[{kind} omitted: base64 payload decodes to ~{decoded} bytes, over the \
+             {MAX_MCP_MEDIA_BYTES}-byte MCP media limit (mime {mime}{details})]"
+        )),
+        ..ContentBlock::default()
+    }
+}
+
 /// Embedded resource contents (upstream `TextResourceContents` /
 /// `BlobResourceContents`).
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

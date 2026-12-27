@@ -358,6 +358,14 @@ async fn handle_agent_text(
             let Some(payload) = envelope.payload else {
                 return;
             };
+            // The relay owns the `sessions` channel: it synthesizes the catalog
+            // (device-prefixed ids, online flags, pending-UI details) and the
+            // selected acknowledgement. An agent's own local catalog uses bare
+            // ids (`parent-session`, `active-session-N`); forwarding it would
+            // overwrite the client's list with rows it can never select.
+            if payload.get("channel").and_then(Value::as_str) == Some("sessions") {
+                return;
+            }
             // Controlled custom-event lane: namespaced, size-bounded, and
             // relayed only for an existing owned session.
             if payload
@@ -405,6 +413,42 @@ async fn handle_agent_text(
                 );
                 return;
             }
+            // Browser Web Push runs outside the WebSocket: approval requests,
+            // finished turns and background completions are the three events a
+            // locked phone must still see. The send is detached so a slow push
+            // service can never stall the agent reader.
+            if let Some(push) = state.push.clone() {
+                let label = {
+                    let registry = state.registry.read().await;
+                    registry
+                        .sessions
+                        .get(&catalog_id)
+                        .and_then(|session| session.descriptor.label.clone())
+                        .filter(|label| !label.trim().is_empty())
+                        .unwrap_or_else(|| local_id.clone())
+                };
+                if let Some((title, body, tag, dedupe)) =
+                    push_notice(&payload, &label, &local_id, &catalog_id)
+                {
+                    let user_id = auth.user_id.clone();
+                    let session_id = catalog_id.clone();
+                    let store = state.store.clone();
+                    let metrics = Arc::clone(&state.metrics);
+                    tokio::spawn(async move {
+                        push.notify(
+                            &store,
+                            &metrics,
+                            &user_id,
+                            &session_id,
+                            &title,
+                            &body,
+                            &tag,
+                            &dedupe,
+                        )
+                        .await;
+                    });
+                }
+            }
             // The agent's status frame carries the live label/model/thinking/
             // streaming state. Keep the catalog row fresh without requiring a
             // separate metadata message.
@@ -445,6 +489,112 @@ async fn handle_agent_text(
                     broadcast_catalog(state, &auth.user_id).await;
                 }
             }
+            // Mode-plugin plan/worker approvals are not extension dialogs:
+            // they live in the status cells (`foreman_approvals`). Push once
+            // per 0→N transition so a locked phone hears about the first
+            // pending approval without a push per status repaint.
+            let is_status_frame = payload.get("event").and_then(Value::as_str) == Some("status")
+                || payload.get("type").and_then(Value::as_str) == Some("status")
+                || payload.pointer("/data/statusCells").is_some()
+                || payload.get("statusCells").is_some();
+            if is_status_frame {
+                let approvals = payload
+                    .pointer("/data/statusCells/foreman_approvals")
+                    .or_else(|| payload.pointer("/statusCells/foreman_approvals"))
+                    .and_then(Value::as_str)
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let changed = {
+                    let mut registry = state.registry.write().await;
+                    registry
+                        .sessions
+                        .get_mut(&catalog_id)
+                        .map(|session| {
+                            let previous = session.last_approvals;
+                            session.last_approvals = approvals;
+                            previous != approvals
+                        })
+                        .unwrap_or(false)
+                };
+                if changed && approvals > 0 {
+                    if let Some(push) = state.push.clone() {
+                        let label = {
+                            let registry = state.registry.read().await;
+                            registry
+                                .sessions
+                                .get(&catalog_id)
+                                .and_then(|session| session.descriptor.label.clone())
+                                .filter(|label| !label.trim().is_empty())
+                                .unwrap_or_else(|| local_id.clone())
+                        };
+                        let user_id = auth.user_id.clone();
+                        let session_id = catalog_id.clone();
+                        let store = state.store.clone();
+                        let metrics = Arc::clone(&state.metrics);
+                        let body = format!(
+                            "{label} has {approvals} pending approval{}.",
+                            if approvals == 1 { "" } else { "s" }
+                        );
+                        let tag = format!("approvals-{local_id}");
+                        let dedupe = format!("approvals:{catalog_id}:{approvals}");
+                        tokio::spawn(async move {
+                            push.notify(
+                                &store,
+                                &metrics,
+                                &user_id,
+                                &session_id,
+                                "Approval needed",
+                                &body,
+                                &tag,
+                                &dedupe,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+            // Snapshot state is authoritative for the transcript size: a
+            // status publish can race the session write and leave the catalog
+            // row at 0 while get_state already reports the real count. Patch
+            // only the count, so the rest of the descriptor is untouched.
+            if payload.get("channel").and_then(Value::as_str) == Some("snapshot") {
+                let count = payload
+                    .get("state")
+                    .and_then(|state| state.get("messageCount"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| payload.get("totalMessageCount").and_then(Value::as_u64));
+                if let Some(count) = count {
+                    let descriptor = crate::protocol::SessionDescriptor {
+                        id: local_id.clone(),
+                        message_count: Some(count),
+                        ..Default::default()
+                    };
+                    let changed = {
+                        let mut registry = state.registry.write().await;
+                        if !registry.sessions.contains_key(&catalog_id) {
+                            false
+                        } else {
+                            match registry.upsert_session_limited(
+                                &auth.user_id,
+                                device_id,
+                                &descriptor,
+                                true,
+                                state.config.max_sessions_per_user,
+                            ) {
+                                Some((_, changed)) => changed,
+                                None => false,
+                            }
+                        }
+                    };
+                    if changed {
+                        let _ =
+                            state
+                                .store
+                                .upsert_session(&auth.user_id, device_id, &descriptor, true);
+                        broadcast_catalog(state, &auth.user_id).await;
+                    }
+                }
+            }
             // Responses are routed to the originating phone only, never
             // broadcast to every subscriber of the session.
             if let Some(forward_id) = response_forward_id(&payload) {
@@ -483,7 +633,8 @@ async fn handle_agent_text(
                 let line = crate::protocol::json_line_ref(&payload);
                 let mut registry = state.registry.write().await;
                 registry.cache_frame(&catalog_id, &payload, &line);
-                let deliveries = registry.broadcast(&catalog_id, &line);
+                let deliveries =
+                    registry.broadcast_frame_sequenced(&catalog_id, &payload, connection_id);
                 Metrics::incr(&state.metrics.broadcast_frames);
                 state
                     .metrics
@@ -677,9 +828,12 @@ async fn client_loop(state: AppState, user_id: String, token_id: String, socket:
         }
     });
 
+    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel();
     let client_id: ClientId = {
         let mut registry = state.registry.write().await;
-        registry.alloc_client(&user_id, tx.clone())
+        let id = registry.alloc_client(&user_id, tx.clone());
+        registry.set_client_close(id, close_tx);
+        id
     };
 
     let _ = tx.try_send(json_line(build_status(&state, &user_id).await));
@@ -693,6 +847,13 @@ async fn client_loop(state: AppState, user_id: String, token_id: String, socket:
 
     loop {
         tokio::select! {
+            // The relay evicted this client as a slow consumer (its outbound
+            // queue rejected a transcript/control frame). Close the socket so
+            // the browser reconnects and reselects for a fresh snapshot,
+            // instead of appearing connected while receiving no session data.
+            _ = &mut close_rx => {
+                break;
+            }
             message = receiver.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
@@ -790,9 +951,6 @@ async fn handle_client_text(
             }
             {
                 let mut registry = state.registry.write().await;
-                if let Some(old) = active_session.take() {
-                    registry.unsubscribe(client_id, &old);
-                }
                 let already_subscribed = registry
                     .sessions
                     .get(&session_id)
@@ -809,12 +967,20 @@ async fn handle_client_text(
                     ));
                     return;
                 }
+                // Subscribe to the NEW session before dropping the old one. If
+                // this selection is rejected (not online / quota), the client's
+                // current subscription stays intact and its previous transcript
+                // keeps working instead of being left with no session.
                 if registry.subscribe(client_id, &session_id).is_none() {
                     tracing::debug!("session-select rejected (not online): {session_id}");
                     let _ = tx.try_send(server_error("session-not-found", "session is not online"));
                     return;
                 }
-                *active_session = Some(session_id.clone());
+                if let Some(old) = active_session.replace(session_id.clone()) {
+                    if old != session_id {
+                        registry.unsubscribe(client_id, &old);
+                    }
+                }
                 tracing::debug!("session-select accepted: {session_id}");
             }
             let cached = {
@@ -835,6 +1001,30 @@ async fn handle_client_text(
                 "event": "selected",
                 "data": { "sessionId": session_id }
             })));
+            // Replay the frames the client missed since its cursor. The
+            // authoritative snapshot/resync below still runs, so a stale or
+            // out-of-ring cursor only costs one honest `resume-gap` notice.
+            if let (Some(after_seq), Some(epoch)) = (envelope.after_seq, envelope.epoch) {
+                let replay = {
+                    let registry = state.registry.read().await;
+                    registry.replay_after(&session_id, after_seq, epoch)
+                };
+                match replay {
+                    Some(frames) => {
+                        Metrics::add(&state.metrics.replayed_frames, frames.len() as u64);
+                        for frame in frames {
+                            let _ = tx.try_send(frame);
+                        }
+                    }
+                    None => {
+                        Metrics::incr(&state.metrics.replay_gaps);
+                        let _ = tx.try_send(server_error(
+                            "resume-gap",
+                            "resume cursor is stale; a fresh snapshot follows",
+                        ));
+                    }
+                }
+            }
             if let Some((status, local_id, device_id)) = cached {
                 if let Some(status) = status {
                     let _ = tx.try_send(status);
@@ -1002,6 +1192,75 @@ async fn forward_command(
                 .tx
                 .try_send(server_error("agent-offline", "device is offline"));
         }
+    }
+}
+
+/// Build the push notification for one agent frame, if the frame is one of
+/// the three actionable event classes.
+///
+/// Exposed for the integration suite that pins the three trigger classes.
+#[doc(hidden)]
+pub fn push_notice_for_tests(
+    payload: &Value,
+    label: &str,
+    local_id: &str,
+    catalog_id: &str,
+) -> Option<(String, String, String, String)> {
+    push_notice(payload, label, local_id, catalog_id)
+}
+
+fn push_notice(
+    payload: &Value,
+    label: &str,
+    local_id: &str,
+    catalog_id: &str,
+) -> Option<(String, String, String, String)> {
+    let inner = payload.get("payload").unwrap_or(payload);
+    let kind = inner.get("type").and_then(Value::as_str)?;
+    let label = if label.trim().is_empty() {
+        local_id
+    } else {
+        label
+    };
+    match kind {
+        "extension_ui_request" => {
+            let id = inner.get("id").and_then(Value::as_str).unwrap_or("");
+            let method = inner
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("approval");
+            let message = inner
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| inner.get("title").and_then(Value::as_str))
+                .unwrap_or("Needs your answer.");
+            Some((
+                "Approval needed".to_owned(),
+                format!("{label} · {method}: {message}"),
+                format!("ui-{local_id}-{id}"),
+                format!("ui:{catalog_id}:{id}:{method}"),
+            ))
+        }
+        "agent_end" => Some((
+            "Reply ready".to_owned(),
+            format!("{label} finished a turn."),
+            format!("session-{local_id}"),
+            format!("end:{catalog_id}"),
+        )),
+        "background_tool_end" => {
+            let tool = inner
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("background task");
+            let call = inner.get("callId").and_then(Value::as_str).unwrap_or("");
+            Some((
+                "Background task finished".to_owned(),
+                format!("{label} · {tool}"),
+                format!("bg-{local_id}-{call}"),
+                format!("bg:{catalog_id}:{call}"),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -1185,20 +1444,46 @@ async fn build_catalog(
     let rows: Vec<Value> = sessions
         .into_iter()
         .map(|session| {
-            let online = registry
-                .sessions
-                .get(&session.id)
+            let runtime = registry.sessions.get(&session.id);
+            let online = runtime
                 .map(|runtime| runtime.online)
                 .unwrap_or(session.online);
-            catalog_row(&session, online)
+            let mut row = catalog_row(&session, online);
+            // Pending-UI details are live-only (never persisted): read them
+            // from the registry's in-memory descriptor.
+            if let Some(pending) =
+                runtime.and_then(|runtime| runtime.descriptor.pending_ui_request.as_ref())
+            {
+                row["pendingUiRequest"] = serde_json::to_value(pending).unwrap_or(Value::Null);
+                row["hasPendingUiRequest"] = Value::Bool(true);
+            }
+            row
         })
         .collect();
+    let mut workspaces: Vec<Value> = Vec::new();
+    for device in registry
+        .devices
+        .values()
+        .filter(|device| device.user_id == user_id)
+    {
+        for workspace in &device.workspaces {
+            workspaces.push(json!({
+                "deviceId": device.device_id,
+                "deviceName": device.name,
+                "id": workspace.id,
+                "path": workspace.path,
+                "label": workspace.label.clone().unwrap_or_else(|| workspace.path.clone()),
+                "isDefault": workspace.is_default,
+            }));
+        }
+    }
     json!({
         "channel": "sessions",
         "event": "catalog",
         "data": {
             "activeSessionId": active,
             "sessions": rows,
+            "workspaces": workspaces,
             "nextCursor": next_cursor,
             "hasMore": has_more,
         }
@@ -1231,6 +1516,9 @@ pub fn catalog_row(session: &crate::protocol::SessionRow, online: bool) -> Value
         "isStreaming": session.is_streaming,
         "isCompacting": session.is_compacting,
         "hasPendingUiRequest": session.has_pending_ui_request.unwrap_or(false),
+        // Always present (null when no dialog waits), matching the catalog
+        // contract other clients read.
+        "pendingUiRequest": Value::Null,
         "messageCount": session.message_count,
         "lastError": session.last_error,
         "online": online,
@@ -1268,6 +1556,12 @@ pub fn descriptor_from_status(payload: &Value, local_id: &str) -> Option<Session
             .filter(|value| !value.is_empty())
             .map(str::to_owned),
         has_pending_ui_request: data.get("hasPendingUiRequest").and_then(Value::as_bool),
+        pending_ui_request: data
+            .get("pendingUiRequest")
+            .filter(|value| value.is_object())
+            .and_then(|value| {
+                serde_json::from_value::<crate::protocol::PendingUiRequestInfo>(value.clone()).ok()
+            }),
         last_activity_at: data.get("lastActivityAt").and_then(Value::as_i64),
         label: data
             .get("sessionName")

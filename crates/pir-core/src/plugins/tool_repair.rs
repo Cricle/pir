@@ -337,7 +337,6 @@ use crate::plugins::plugin::{
     AgentPlugin, EventInterest, PluginEvent, PluginEventOutcome, PluginFuture,
 };
 use crate::plugins::source::PluginInfo;
-use pir_plugin_api::BuiltinPlugin as _;
 
 /// The `tool-repair` builtin plugin: identity plus the lazily loaded config.
 ///

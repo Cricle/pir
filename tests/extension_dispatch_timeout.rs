@@ -330,3 +330,108 @@ export default function (pi) {
         .expect("a responsive shortcut replies");
     assert!(outcome.ok, "{:?}", outcome.error);
 }
+
+/// A tool with a synchronous host call that wedges the actor, plus a normal
+/// tool the post-drain probe can still invoke.
+const WEDGED_TOOL_ACTOR: &str = r#"
+import { spawnSync } from "node:child_process";
+
+export default function (pi) {
+    let blocked = false;
+    pi.on("session_start", () => {
+        if (blocked) return;
+        blocked = true;
+        const command = process.platform === "win32"
+            ? "ping -n 5 127.0.0.1 > NUL"
+            : "sleep 4";
+        // No `timeout` option: the host fn blocks the actor un-interruptibly.
+        spawnSync(command, [], { shell: true });
+    });
+    pi.registerTool({
+        name: "echo",
+        parameters: { type: "object", properties: {} },
+        execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+    });
+}
+"#;
+
+/// A caller that stops waiting while its `call_tool` future is still blocked
+/// on a full mailbox (an outer timeout, a `select!` drop, host teardown) must
+/// not leak a `pending_commands` slot: the actor never saw that command, so it
+/// can never release the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_call_tool_waiting_for_the_mailbox_does_not_leak_a_slot() {
+    let temp = TempDir::new("mailbox-drop");
+    let handle = start_and_load(&temp, WEDGED_TOOL_ACTOR).await;
+
+    // Wedge the actor in the synchronous host fn.
+    let wedge = {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let mut payload = serde_json::json!({ "type": "session_start", "reason": "wedge" });
+            handle
+                .emit_with_timeout("session_start", &mut payload, Duration::from_secs(10))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Fill every mailbox slot behind the wedged actor. These are ACCEPTED
+    // commands, so they own their pending slots until the actor drains them.
+    let mut fillers = tokio::task::JoinSet::new();
+    for _ in 0..80 {
+        let handle = handle.clone();
+        fillers.spawn(async move {
+            let mut payload = serde_json::json!({ "type": "session_start", "reason": "fill" });
+            handle
+                .emit_with_timeout("session_start", &mut payload, Duration::from_secs(10))
+                .await
+        });
+    }
+    let full_at = Instant::now() + Duration::from_secs(10);
+    while handle.pending_commands_for_tests() < 65 && Instant::now() < full_at {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        handle.pending_commands_for_tests() >= 65,
+        "the mailbox (64 slots) plus the in-flight command must be full before dropping callers"
+    );
+
+    // These futures are dropped while waiting for a slot. None may allocate a
+    // pending count the actor will never release.
+    for _ in 0..25 {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(5),
+            handle.call_tool("echo", "dropped", &serde_json::json!({})),
+        )
+        .await;
+    }
+
+    // Release the actor and let every accepted command settle.
+    let _ = tokio::time::timeout(Duration::from_secs(20), wedge)
+        .await
+        .expect("the wedging dispatch finishes")
+        .expect("join the wedge dispatch");
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        while fillers.join_next().await.is_some() {}
+    })
+    .await
+    .expect("the queued emits drain");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while handle.pending_commands_for_tests() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        handle.pending_commands_for_tests(),
+        0,
+        "dropped call_tool waits must not leak pending_commands slots"
+    );
+
+    // The runtime stays usable after the dropped callers.
+    let result = handle
+        .call_tool("echo", "after", &serde_json::json!({}))
+        .await
+        .expect("a later tool call still replies");
+    assert_eq!(result.content[0].text, "ok");
+}

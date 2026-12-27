@@ -1,5 +1,4 @@
 use pir_builtin_codemode::*;
-use pir_plugin_api::BuiltinPlugin;
 
 #[test]
 fn identifiers_are_js_safe() {
@@ -52,7 +51,6 @@ fn truncation_never_splits_a_codepoint() {
 
 #[test]
 fn plugin_identity() {
-    assert_eq!(CodemodePlugin::new().info().path, "builtin:codemode");
     assert_eq!(CODEMODE_TOOL_NAME, "codemode");
     assert_eq!(CHARS_PER_TOKEN, 4);
 }

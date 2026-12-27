@@ -398,6 +398,7 @@ export default function (pi) {
 |---|---|
 | `registerTool` | 添加模型可见工具（`defaultActive`、`exposure`） |
 | `registerCommand` | 添加斜杠命令，可带参数 |
+| `registerMode` | 添加会话模式，用 `/mode <label>` 进入。定义是数据：`prompt` 是**字符串**而不是函数（见 [`builtins.md`](builtins.md#定义自己的证据模式)） |
 | `registerMessageRenderer` / `registerEntryRenderer` / `registerMarkdownTransformer` | 自定义记录渲染 |
 | `registerProvider` / `registerVirtualModel` | 添加或路由模型（见 [`providers.md`](providers.md#虚拟模型)） |
 | `registerShortcut` | 绑定快捷键 |

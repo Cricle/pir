@@ -116,7 +116,7 @@ while let Some(event) = events.recv().await {
 | `exclude_tools([...])` / `no_tools()` | 在默认集合（以及任何 `tools` 允许列表；未匹配项忽略）之上应用拒绝列表 / 声明且不执行任何工具。 |
 | `on_event(name, closure)` | 每次调用一个插件：观察/转换统一派发事件（`input`、`before_agent_start`、`tool_call`、`tool_result`、`session_start`、`model_select`、`thinking_level_select`、`turn_end`、`agent_before_settle`、`session_before_compact`/`fork`/`switch` 等）。闭包接收 `&mut serde_json::Value`，可返回 `()` 或 `PluginEventOutcome`。handler 按注册顺序运行。 |
 | `with_plugin(Arc<dyn AgentPlugin>)` | 附加一个完整的 Rust 插件（tools、commands、event handlers）。 |
-| `builtin(name)` / `builtins([...])` | 附加一个编译进二进制的 builtin（`"subagent"`、`"mode"`、`"tool-repair"`、`"tool-search"`、`"todo"`、`"memory"`、`"mcp"`、`"context-mode"`、`"codemode"`）。带 `builtin:` 前缀的名称与裸名称等价。`tool-search` 仅面向模型，其 `tool_search` 工具默认不活跃：还需加上 `.tools(["+tool_search"])`（exposure 随后即为模型的调用接口）；deferred 工具按需加载。 |
+| `builtin(name)` / `builtins([...])` | 附加一个编译进二进制的 builtin（`"subagent"`、`"mode"`、`"foreman"`、`"plan"`、`"phone"`、`"tool-repair"`、`"tool-search"`、`"todo"`、`"memory"`、`"mcp"`、`"context-mode"`、`"codemode"`）。带 `builtin:` 前缀的名称与裸名称等价。`tool-search` 仅面向模型，其 `tool_search` 工具默认不活跃：还需加上 `.tools(["+tool_search"])`（exposure 随后即为模型的调用接口）；deferred 工具按需加载。 |
 | `extension_paths(paths)` / `only_builtin(bool)` | 从文件或 `builtin:<name>` 伪路径加载 JS extension（需要 `extensions`）/ 仅保留 `builtin:<name>`：磁盘路径被忽略并输出一条诊断，无 QuickJS actor（CLI `--only-builtin` 的形态），无默认注入——用 `builtin()`/`builtins()` 附加 builtin。 |
 | `proxy(ProxyProvider, Model)` | 通过应用代理服务器路由请求。在私有 registry 中注册 provider，并像 `with_registry` 一样精确固定模型（两者互斥，且都与 `endpoint`/`model*` 互斥）。 |
 | `hermetic()` | 预设：`no_session()` + `no_compaction()` + `thinking_level(Off)`。一次请求、一个回答、进程外无状态。之后再手动设置任一项仍然生效。 |
@@ -427,15 +427,16 @@ MiB，+0.063 MiB/轮）。
 | `pending_message_count()` | 已排队但尚未投递的 steering 加 follow-up 消息数。 |
 | `tools()` / `take_notifications()` | 下一次运行声明的工具（`ToolInfo { name, description, parameters }`，已排序；排除 hidden/deferred）/ 排空展示类 extension 通知（无头宿主）。 |
 | `on_session_event(handler)` | 订阅 loop 外的 `SessionEvent`（`QueueUpdate`、`CompactionStart`/`CompactionEnd`、`EntryAppended`、`SessionInfoChanged`、`ThinkingLevelChanged`、`BashExecutionUpdate`、重试、`BackgroundToolEnd`、`AgentSettled`）；用 `SdkEvent::from_session_event` 投影。见 "Event subscription"。 |
-| `session_path()` / `session_id()` / `session_name()` / `set_session_name(Option<&str>)` / `session_dir()` / `agent_dir()` | 活动 session 身份和显示名称；与构建绑定的 session 根和 agent 配置目录。 |
+| `session_path()` / `session_id()` / `session_name()` / `set_session_name(Option<&str>)` / `session_dir()` / `agent_dir()` | 活动 session 身份和显示名称；与构建绑定的 session 根和 agent 配置目录。`set_session_name(Some(..))` 持久化归一化后的名称（临时会话仅存内存）并发 `SessionInfoChanged`；`set_session_name(None)` 以同样的路径清除（持久会话落一条空 `session_info` 条目，事件为 `SessionInfoChanged { name: None }`）。 |
 | `new_session()` / `attach_session(path)` / `continue_session()` / `reset()` | 开始全新存储、恢复显式文件、恢复该目录最近的 session，或用空的内存 transcript 替换当前 transcript。全部需要 session 存储和空闲 agent（`reset` 还需存储）；用量总量随切换而变。 |
 | `transcript()` / `transcript_json()` / `ephemeral_transcript()` | 当前分支的消息（或无存储时的内存历史）。三者都是 `async`；调用 `agent.transcript().await`、`agent.transcript_json().await` 等。 |
 | `is_paged_session()` / `paged_window()` / `transcript_cursor()` / `older_transcript_messages(cursor, bytes, entries)` / `next_older_page(cursor)` / `older_transcript_json(...)` | 大附加 session 是否只保留驻留尾部窗口，以及该 `PagedWindow` 的边界；一次一页有界地遍历被跳过的前缀。所有分页读取都是 `async`（`paged_window().await`、`older_transcript_messages(..).await`、……）。 |
 | `history_trimmed_messages()` | 该无存储 agent 上临时历史上限已丢弃的消息总数（1024 条消息 / 100 000 估算 token）。对有存储的 agent 始终为 0。每次裁剪还会 emit `SdkEvent::HistoryTrimmed`，带 delta、保留数量以及由哪个上限强制触发——嵌入式应用没有 stderr 读取方，因此该事件是其唯一的丢弃信号。 |
-| `session_stats()` / `context_usage()` | 整 session 的 token/成本/消息总量（`SessionStats`；含分页前缀而不扩宽）和当前 `ContextUsage`。两者都是 `async`：`session_stats().await`、`context_usage().await`。 |
+| `session_stats()` / `context_usage()` | 整 session 的 token/成本/消息总量（`SessionStats`；含分页前缀而不扩宽）和当前 `ContextUsage`。两者都是 `async`：`session_stats().await`、`context_usage().await`。分页 session 的前缀在持有 session 存储锁期间同步流式扫描（blocking 文件 IO、未 offload；超长历史请放到 `spawn_blocking`）。 |
 | `clear_queue()` / `queued_messages()` / `steering_messages()` / `follow_up_messages()` | 排空或窥视已排队的 steering/follow-up 消息；`clear_queue` 返回 `ClearedQueue`。 |
 | `steering_mode()` / `set_steering_mode(mode)` / `follow_up_mode()` / `set_follow_up_mode(mode)` | steering 和 follow-up 的排队投递顺序模式（`SteeringMode` / `FollowUpMode`）。 |
 | `commands()` / `dispatch_command(name, args)` | 列出原生插件 slash 命令并派发一个（回退到 JS 运行时）；返回 `CommandOutcome`。 |
+| `set_mode(label)` / `current_mode()` | 通过 `mode` builtin 切换会话模式（`None`/`"normal"` 清除），并从宿主的 status cell 读回当前标签；模式的 prompt、工具围栏与 settle 闸门均来自其 `ModeDefinition`。 |
 | `usage_totals()` / `model()` / `thinking_level()` | `UsageSnapshot { turns, total_tokens }`、`ModelRef { provider, id }`，以及生效（已钳制）的 thinking level。 |
 | `set_model(model)` / `set_thinking_level(level)` | 为后续运行切换；生效的 thinking level 被钳制到模型支持的范围（`set_model` 之后亦然）。 |
 | `set_tool_hooks(hooks)` / `tool_hooks()` | 读取或替换为后续运行安装的按工具 `ToolHooks` 包（`None` 清除）。 |
@@ -673,8 +674,8 @@ let _ = terminal;
 已知缺口：原生工厂不会重复 `Agent::attach_session` 的“恢复现有
 session 上记录的模型”步骤——请传入存储并显式设置模型，或使用 `Agent::attach_session`；
 JS `withSession` 回调是宿主/JS 桥，因此 Rust 嵌入方需调用 `AgentSessionRuntime::new_session` / `switch_session`，然后
-运行自己的设置。`CreateAgentSessionOptions::max_turns` 保持原生工厂的默认值 100，而
-`AgentBuilder::max_turns` 默认 1000；原生路径需要更高上限时请显式设置。
+运行自己的设置。`CreateAgentSessionOptions::max_turns` 与
+`AgentBuilder::max_turns` 都默认 1000。
 上游 `CreateAgentSessionOptions.sessionStartEvent` 刻意未暴露：原生工厂不
 分类 session 生命周期原因（其首个 prompt 总是派发 `session_start {reason:"startup"}`）；请使用
 `Agent::attach_session` / `new_session`（或 runtime 的 switch/fork），它们会以
@@ -736,8 +737,13 @@ OpenAI 兼容 adapter——而且 core adapter 刻意在不带 feature 门控的
 | 显式 HTTP `Endpoint`（OpenAI 兼容） | `sdk,provider-openai` |
 | 内置编码工具 | `sdk,tools`（或单个 `tool-*` 叶子） |
 | 编译进二进制的 builtins | `sdk,subagent` / `sdk,tool-repair` / `sdk,tool-search` / `sdk,todo` / `sdk,memory` |
-| JS extensions / `codemode` | `sdk,extensions` |
+| JS extensions / `codemode` | `sdk,extensions`（仅 codemode：`sdk,codemode`） |
 | 与 CLI 对等的完整接口面 | `full`（嵌入很少需要） |
+
+`codemode` 默认在 worker 进程中运行每个脚本（`pir` 二进制的隐藏入口
+`__codemode-worker`）。如果嵌入方自己的二进制没有实现该入口，应设置
+`PIR_CODEMODE_WORKER=off` 直接使用进程内沙箱；否则第一次运行会花最多 10 秒
+的握手超时探测它，之后在本进程内回退。
 
 没有独立的 `sqlite` feature（node:sqlite/better-sqlite3 宿主 shims 依附于 `extensions`）。`tui`、
 `env`、`server`、`cli` 和 `mcp-sd` 是嵌入不需要的宿主 features；[`docs/architecture.md#features`](architecture.md#features)

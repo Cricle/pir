@@ -19,6 +19,35 @@ impl ModePlugin {
         }
     }
 
+    /// Test probe: live approval records (one per stable id). The journal is
+    /// the durable history; this guards the in-memory one-record-per-id rule.
+    #[doc(hidden)]
+    pub fn approval_record_count_for_tests(&self) -> usize {
+        self.state.approvals().len()
+    }
+
+    /// Test probe: `(id, task subjects)` for the live pending plan records.
+    /// Pins that a pending resubmission updates the record together with the
+    /// on-disk sidecar `plan_step` validates against.
+    #[doc(hidden)]
+    pub fn pending_plan_tasks_for_tests(&self) -> Vec<(String, Vec<String>)> {
+        self.state
+            .pending_approvals()
+            .into_iter()
+            .filter(|record| record.kind == pir_builtin_mode::ApprovalKind::Plan)
+            .map(|record| {
+                (
+                    record.id,
+                    record
+                        .tasks
+                        .iter()
+                        .map(|task| task.subject.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// Subscribe to the subagent activity board's progress channel.
     ///
     /// The board owns the live runs; the foreman band and panel are a second

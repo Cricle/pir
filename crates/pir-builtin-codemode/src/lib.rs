@@ -79,9 +79,3 @@ pub fn truncate_to_budget(output: &str, budget_tokens: u32) -> String {
         &output[tail_start..]
     )
 }
-
-pir_plugin_api::builtin_plugin! {
-    plugin = CodemodePlugin,
-    name = pir_plugin_api::builtin_names::CODEMODE,
-    factory = new_codemode_plugin,
-}

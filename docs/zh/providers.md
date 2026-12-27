@@ -152,6 +152,12 @@ provider 条目按四层合成（`crates/pir-core/src/ai/providers/pi_config.rs`
 `apiKey` 接受字面量、`$ENV`、`${ENV}` 或 `!command`。省略 `api` 时依次回退到
 provider、该模型 id 的目录默认值、`openai-chat`；pir 不会探测端点来猜协议。
 
+省略 `maxTokens` 时默认 16384（上游 pi 的默认值），省略 `contextWindow` 时
+默认 128000；显式值必须是正整数。模型条目还可以带 `samplingParams`（随每个
+请求原样发送）、`samplingParamsByThinkingLevel`（按思考级别覆盖在
+`samplingParams` 之上），以及自己的 `compat` 块——它会在 provider 级 `compat`
+之下逐字段合并。
+
 ### 适配器
 
 | `api` 值 | 协议 |

@@ -14,6 +14,20 @@ export const state = {
    * Mirrors SessionStatus.pendingMessages so the UI can show and cancel them.
    */
   pendingMessages: [],
+  /** Inline login state; auth failures must be visible inside the login card. */
+  loginError: "",
+  loginBusy: false,
+  /** Force one scroll-to-latest after the next snapshot of a newly selected session. */
+  pendingLatestScroll: false,
+  pendingLatestSessionId: null,
+  /** True while attachments are being read/compressed, so Send cannot double-fire. */
+  composerBusy: false,
+  /**
+   * Prompts typed while the relay socket was down. Kept per session in
+   * localStorage until the user explicitly sends or cancels them; reconnecting
+   * never replays them automatically (a reconnect must not run a prompt twice).
+   */
+  offlineQueue: [],
   // Windowing: the server sends only the most recent messages. These track
   // whether older history exists on the server and how much is already loaded.
   historyTruncated: false,
@@ -22,6 +36,75 @@ export const state = {
   loadingEarlier: false,
   commands: [],
   models: [],
+  modelsLoading: false,
+  modelsError: null,
+  /** When the last model catalogue arrived (the picker refreshes after 5m). */
+  modelsFetchedAt: 0,
+  /** Model/thinking popover anchored above the composer footer. */
+  modelPickerOpen: false,
+  modelPickerQuery: "",
+  modelPickerIndex: -1,
+  /** Requested level awaiting the agent's applied level (`set_thinking_level`). */
+  pendingThinkingLevel: null,
+  /** Topbar session switcher popover. */
+  sessionSwitcherOpen: false,
+  sessionSwitcherQuery: "",
+  /**
+   * Local CLI slash commands (/new, /compact, /reload, …) duplicate the phone
+   * UI and clutter the "/" suggestions, so they are hidden by default; a
+   * Settings toggle brings them back. Typing one still executes it.
+   */
+  showLocalCommands: (() => {
+    try {
+      return localStorage.getItem("pi-phone-local-commands") === "true";
+    } catch {
+      return false;
+    }
+  })(),
+  /** Sidebar session filter (persisted under `pi-phone-sidebar-filter`). */
+  sidebarSessionQuery: (() => {
+    try {
+      return localStorage.getItem("pi-phone-sidebar-filter") || "";
+    } catch {
+      return "";
+    }
+  })(),
+  /** Mode catalogue returned by the mode plugin's `/mode --json`. */
+  modes: [],
+  currentMode: "",
+  modesLoading: false,
+  modesError: null,
+  /** Native mode/foreman approvals from `/approvals --json`. */
+  modeApprovals: [],
+  /** Mode/plan approvals cached per session, so switching does not erase them. */
+  modeApprovalsBySession: new Map(),
+  modeStatus: {},
+  lastForemanApprovals: "",
+  modeApprovalsLoading: false,
+  modeApprovalsError: null,
+  /** Mode chosen on the new-session page, applied after the session spawns. */
+  newSessionMode: "",
+  pendingPreferredMode: null,
+  /** Correlation for the in-flight `/mode` request: { kind: "info" | "switch" }. */
+  pendingModeRequest: null,
+  /** Workspaces advertised by online agents via the catalog frame. */
+  workspaces: [],
+  /** Model chosen in the new-session page for the next session. */
+  preferredModel: null,
+  /** Set while a `session-spawn` is waiting for its catalog row. */
+  pendingNewSession: false,
+  /**
+   * Local id (`active-session-N`) reported by the agent's `session-spawned`
+   * event. Needed because a restarted agent can reuse an id whose OLD offline
+   * row is still in the catalog: an "is this row new?" diff then never fires
+   * and the phone would stay on the parent after creating a parallel session.
+   */
+  pendingSpawnedLocalId: null,
+  pendingPreferredModel: null,
+  newSessionWorkspace: "",
+  newSessionBrowsing: false,
+  browseResult: null,
+  browseLoading: false,
   sessions: [],
   /** Unified Sessions panel state. */
   sessionsLoading: false,
@@ -35,13 +118,78 @@ export const state = {
   catalogNextCursor: null,
   catalogAppending: false,
   selectionSocket: null,
+  /** Device whose "offline, reconnect" banner is showing; cleared on return. */
+  offlineBannerDeviceId: null,
   devices: [],
+  devicesExpanded: false,
   lastDeviceToken: null,
+  /** Device id bound to `lastDeviceToken`; `/phone-start` needs `--device-id` for it. */
+  lastDeviceId: null,
+  lastDeviceName: null,
   pendingDeviceRevoke: null,
+  /** Saved-session delete: first tap arms, second confirms. */
+  pendingSessionDeletePath: null,
+  sessionDeleteBusy: false,
+  sessionDeleteTarget: null,
+  /** Files page: the directory being listed and the file opened from it. */
+  filesPath: "",
+  filesListing: null,
+  filesLoading: false,
+  filesRead: null,
+  filesError: null,
+  /** Shell page: last command output + whether one is running. */
+  shellCommand: "",
+  shellResult: null,
+  shellRunning: false,
+  shellRunId: "",
+  /** First `bash_execution_update.id` seen; the relay forwards its own id. */
+  shellEventId: "",
+  /** Streamed stdout/stderr of the running shell command (bash_execution_update). */
+  shellLiveOutput: "",
+  /**
+   * Background tool calls in flight (`background_calls`): refreshed whenever
+   * the Background page opens or a call is aborted.
+   */
+  backgroundCalls: [],
+  /** Recent finished background calls, newest first (client-side ring). */
+  backgroundRecent: [],
+  backgroundLoading: false,
+  backgroundError: null,
+  /**
+   * Auto-retry mirror. The parent session reports `autoRetryEnabled` in its
+   * status/snapshot state; a pool child's `get_state` keeps the upstream
+   * `RpcSessionState` shape, so this local value backs the toggle until the
+   * child answers one.
+   */
+  autoRetryEnabled: true,
+  /** True between `auto_retry_start` and `auto_retry_end` (the retry wait). */
+  retrying: false,
   /** Session rename composer: whether the input is open, and its draft. */
   renamingSession: false,
   sessionNameDraft: "",
   tree: null,
+  treeLoading: false,
+  treeError: null,
+  /** Timer that stops the tree spinner when the agent never answers. */
+  treeRequestTimer: null,
+  /** Review/Diff page: aggregated edit/write entries from get_messages. */
+  review: null,
+  reviewLoading: false,
+  reviewError: null,
+  reviewRequestTimer: null,
+  /** Transcript search page. `fullTranscript` is the get_messages snapshot. */
+  searchQuery: "",
+  fullTranscript: null,
+  fullTranscriptSessionId: null,
+  fullTranscriptLoading: false,
+  fullTranscriptError: null,
+  fullTranscriptPurpose: null,
+  fullTranscriptTimer: null,
+  fullTranscriptOnDone: null,
+  fullTranscriptOnFail: null,
+  pendingExportFormat: null,
+  commandResult: null,
+  lastSlashCommand: "",
   stats: null,
   widgets: new Map(),
   customEvents: [],
@@ -60,6 +208,24 @@ export const state = {
   ignoreScrollTrackingUntil: 0,
   lastUserScrollIntentAt: 0,
   pendingUiRequest: null,
+  /**
+   * Dialog-class `extension_ui_request`s seen live on this connection, kept
+   * even after the modal closes so the Approvals inbox can list and answer
+   * requests that belong to another session.
+   */
+  uiRequests: [],
+  /** Answer waiting for its session selection to land (`session-select`). */
+  pendingUiAnswer: null,
+  /** Session to open as soon as the catalog lists it (notification click). */
+  pendingOpenSessionId: null,
+  /** Browser notifications opt-in (persisted under `pi-phone-notify`). */
+  notificationsEnabled: (() => {
+    try {
+      return localStorage.getItem("pi-phone-notify") === "true";
+    } catch {
+      return false;
+    }
+  })(),
   socket: null,
   reconnectTimer: null,
   manuallyClosed: false,
@@ -78,6 +244,8 @@ export const state = {
   commandSheetCategory: "local",
   autocompleteContext: null,
   autocompleteItems: [],
+  /** Highlighted suggestion (Up/Down move it; Enter/Tab accept it). */
+  autocompleteIndex: 0,
   autocompleteRemoteRequestId: 0,
   autocompleteRemoteTimer: null,
   attachments: [],
@@ -119,8 +287,27 @@ export const el = {
   commandStrip: document.querySelector("#command-strip"),
   composerWrap: document.querySelector(".composer-wrap"),
   connectionPill: document.querySelector("#connection-pill"),
+  topbarDevice: document.querySelector("#topbar-device"),
+  modelButton: document.querySelector("#model-button"),
+  modelQuickLabel: document.querySelector("#model-quick-label"),
+  modelPicker: document.querySelector("#model-picker"),
+  modelPickerSearch: document.querySelector("#model-picker-search"),
+  modelPickerList: document.querySelector("#model-picker-list"),
+  modelPickerThinking: document.querySelector("#model-picker-thinking"),
+  modelPickerStatus: document.querySelector("#model-picker-status"),
+  sessionSwitcher: document.querySelector("#session-switcher"),
+  sessionSwitcherSearch: document.querySelector("#session-switcher-search"),
+  sessionSwitcherList: document.querySelector("#session-switcher-list"),
+  sessionMenuButton: document.querySelector("#session-menu-button"),
+  topbarActionsButton: document.querySelector("#topbar-actions-button"),
+  topbarActionsBadge: document.querySelector("#topbar-actions-badge"),
+  topbarMenu: document.querySelector("#topbar-menu"),
+  topbarMenuApprovals: document.querySelector("#topbar-menu-approvals"),
+  sidebarSessionFilter: document.querySelector("#sidebar-session-filter"),
   cwdValue: document.querySelector("#cwd-value"),
   imageInput: document.querySelector("#image-input"),
+  cameraInput: document.querySelector("#camera-input"),
+  cameraButton: document.querySelector("#camera-button"),
   insertCommandButton: document.querySelector("#insert-command-button"),
   jumpToLatestButton: document.querySelector("#jump-to-latest-button"),
   loadEarlierButton: document.querySelector("#load-earlier-button"),

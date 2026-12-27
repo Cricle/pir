@@ -48,7 +48,7 @@
 //!   the previous and next node; the port compares the typed nodes, which is
 //!   the same equality with no serialization step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -471,6 +471,10 @@ struct WatchObserver {
     /// listener returning `false`, or from the session closing — always
     /// unregisters. Without this the mount would outlive its last observer.
     release: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Single-flight delivery guard: only one thread runs the listener. A
+    /// reentrant `start`/`advance` queues work for the active drain instead of
+    /// running a second delivery loop over the same frame.
+    draining: AtomicBool,
 }
 
 impl WatchObserver {
@@ -481,6 +485,7 @@ impl WatchObserver {
             ended: Mutex::new(None),
             listener: Mutex::new(None),
             release: Mutex::new(None),
+            draining: AtomicBool::new(false),
         }
     }
 
@@ -516,23 +521,6 @@ impl WatchObserver {
         *slot = Some(release);
     }
 
-    /// Take the next pending frame without consuming it.
-    fn peek_frame(&self) -> Option<TaskGraphFrame> {
-        lock(&self.pending).first().cloned()
-    }
-
-    /// Drop the frame [`WatchObserver::peek_frame`] returned.
-    ///
-    /// The pair exists because the listener runs with no lock held, so
-    /// `advance` can push while it runs; removing by index-of-first can only
-    /// ever drop the frame the listener already saw.
-    fn take_peeked(&self) {
-        let mut pending = lock(&self.pending);
-        if !pending.is_empty() {
-            pending.remove(0);
-        }
-    }
-
     /// Take the next pending frame.
     fn next_frame(&self) -> Option<TaskGraphFrame> {
         let mut pending = lock(&self.pending);
@@ -564,33 +552,63 @@ impl WatchObserver {
 
     /// Deliver pending frames to the listener, one at a time.
     ///
-    /// Only this function invokes the listener and no lock is held across the
-    /// call, so a watch never runs two callbacks at once.
+    /// The listener is temporarily taken out of its slot while it runs, so a
+    /// callback may call `start` (replace the listener), `stop`, or advance the
+    /// view without deadlocking on the slot lock. `draining` keeps delivery
+    /// single-flight: a reentrant call only leaves its frame queued for the
+    /// active loop, so the same frame is never delivered twice.
     ///
     /// A frame is consumed only when a listener is installed: before `start`
     /// the queue must keep every frame, so that `start` delivers the whole
     /// prefix in order (upstream `CommittedWatch#drain` returns without
     /// touching `#pending` when `#started` is false).
     fn drain(&self) {
+        if self.draining.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        /// Resets the single-flight flag even when a listener panics.
+        struct DrainGuard<'a>(&'a AtomicBool);
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = DrainGuard(&self.draining);
         loop {
             if lock(&self.ended).is_some() {
-                return;
+                break;
             }
-            let Some(frame) = self.peek_frame() else {
-                return;
+            let listener = lock(&self.listener).take();
+            let Some(listener) = listener else {
+                break;
             };
-            let keep_going = {
-                let listener = lock(&self.listener);
-                match listener.as_ref() {
-                    Some(listener) => listener(frame),
-                    None => return,
+            // Consume before invoking: a reentrant `advance` may collapse the
+            // pending suffix into a replacement, and removing by position
+            // afterwards would drop that replacement.
+            let Some(frame) = self.next_frame() else {
+                // No work after all: put the listener back unless a reentrant
+                // `start`/`end` already replaced it.
+                if lock(&self.ended).is_none() {
+                    let mut slot = lock(&self.listener);
+                    if slot.is_none() {
+                        *slot = Some(listener);
+                    }
                 }
+                break;
             };
-            // The listener saw the frame; drop exactly that one.
-            self.take_peeked();
+            let keep_going = listener(frame);
+            // A reentrant `start` may have installed a replacement; only
+            // restore the old listener when the slot is still empty. After an
+            // `end` the listener is dropped instead of being restored.
+            if lock(&self.ended).is_none() {
+                let mut slot = lock(&self.listener);
+                if slot.is_none() {
+                    *slot = Some(listener);
+                }
+            }
             if !keep_going {
                 self.end(WatchEnd::Stopped);
-                return;
+                break;
             }
         }
     }
@@ -651,6 +669,25 @@ struct Shared {
     mount: Option<Arc<Mutex<Mount>>>,
     closed: bool,
     next_registration: u64,
+    /// Derived publications waiting for delivery, in derivation order.
+    ///
+    /// A publication is queued while its mount lock is held (so the queue
+    /// order matches the order the graph revisions were derived) and delivered
+    /// after every lock is released. A listener that publishes reentrantly
+    /// only enqueues; the active drainer delivers its work, so observers never
+    /// see a later revision before an earlier one — for example a `set` for a
+    /// node that a subsequent publication already deleted.
+    publish_queue: VecDeque<Publication>,
+    /// Whether one caller is currently draining [`Self::publish_queue`].
+    publishing: bool,
+}
+
+/// One derived graph revision awaiting observer delivery.
+struct Publication {
+    after: Arc<TaskGraph>,
+    ops: Vec<Op>,
+    observers: Vec<Arc<dyn GraphObserver>>,
+    context: Context,
 }
 
 /// A removable graph observer registration.
@@ -804,6 +841,8 @@ impl TaskGraphView {
             mount: None,
             closed: false,
             next_registration: 1,
+            publish_queue: VecDeque::new(),
+            publishing: false,
         }));
 
         // Upstream `session.observeCommits((publication, context) => ...)`.
@@ -1152,26 +1191,43 @@ fn advance_mount(
     blocking: &dyn TaskGraphBlocking,
     report: &Report,
 ) {
-    let mount = match lock(shared).mount.clone() {
-        Some(mount) => mount,
-        None => return,
+    // Hold the Shared lock across derivation + enqueue. Attach/registration
+    // takes Shared before a mount, so this is the one lock order; deriving
+    // under it means the queue order is exactly the revision order.
+    let mut shared_guard = lock(shared);
+    let Some(mount) = shared_guard.mount.clone() else {
+        return;
     };
-    let (ops, after, observers) = {
+    let derived = {
         let mut mount = lock(&mount);
         let mut ops = apply_tasks(&mut mount, publication, blocking);
         // After the tasks, so a conversation created with its owner task in one
         // commit finds the owner's node. Change order within a publication is
         // unspecified, so each owner's list is sorted again.
         ops.extend(apply_created_conversations(&mut mount, publication));
+        if ops.is_empty() {
+            return;
+        }
         let after = mount.value.clone();
         let observers: Vec<Arc<dyn GraphObserver>> = mount
             .observers
             .iter()
             .map(|(_, observer)| observer.clone())
             .collect();
-        (ops, after, observers)
+        Publication {
+            after,
+            ops,
+            observers,
+            context: context.clone(),
+        }
     };
-    publish(&after, &after, &ops, &observers, context, report);
+    let should_drain = queue_publication(&mut shared_guard, derived);
+    drop(shared_guard);
+    // Observers run without the Shared or mount lock; the single drainer
+    // guarantees the queued revisions reach them in derivation order.
+    if should_drain {
+        drain_publications(shared, report);
+    }
 }
 
 /// Apply every task change to the mount, returning the exact operations
@@ -1289,24 +1345,62 @@ fn apply_created_conversations(mount: &mut Mount, publication: &CommitPublicatio
     ops
 }
 
-/// Hand `ops` to every observer; one that panics is reported and the others
-/// still get the revision.
-fn publish(
-    _before: &Arc<TaskGraph>,
-    after: &Arc<TaskGraph>,
-    ops: &[Op],
-    observers: &[Arc<dyn GraphObserver>],
-    context: &Context,
-    report: &Report,
-) {
-    if ops.is_empty() {
-        return;
+/// Queue one derived publication. The caller holds the Shared lock for the
+/// whole derivation, which is what makes the queue order match the revision
+/// order. Returns whether the caller became the single drainer.
+fn queue_publication(shared: &mut Shared, publication: Publication) -> bool {
+    if shared.closed || publication.ops.is_empty() {
+        return false;
     }
-    let frame_context = context.without_abort_signal();
-    for observer in observers {
-        contained(report, || {
-            observer.advance(after.clone(), ops, &frame_context);
-        });
+    shared.publish_queue.push_back(publication);
+    if shared.publishing {
+        return false;
+    }
+    shared.publishing = true;
+    true
+}
+
+/// Hand every queued revision to its observers, in derivation order.
+///
+/// The caller claimed the single-flight `publishing` flag inside
+/// [`queue_publication`]; a listener that publishes reentrantly only enqueues
+/// and this loop picks its revision up next. A later revision can therefore
+/// never overtake an earlier one on the way to an observer.
+fn drain_publications(shared: &Arc<Mutex<Shared>>, report: &Report) {
+    /// Reset the single-flight flag even if an observer unwinds (`contained`
+    /// already catches, so this is belt and braces).
+    struct DrainGuard<'a>(&'a Arc<Mutex<Shared>>);
+    impl Drop for DrainGuard<'_> {
+        fn drop(&mut self) {
+            lock(self.0).publishing = false;
+        }
+    }
+    let _guard = DrainGuard(shared);
+    loop {
+        let publication = {
+            let mut shared = lock(shared);
+            if shared.closed {
+                shared.publish_queue.clear();
+                shared.publishing = false;
+                return;
+            }
+            match shared.publish_queue.pop_front() {
+                Some(publication) => publication,
+                None => {
+                    // Cleared under the same lock as the emptiness check, so a
+                    // concurrent enqueue either lands before it (and is seen)
+                    // or after it (and starts a new drainer).
+                    shared.publishing = false;
+                    return;
+                }
+            }
+        };
+        let frame_context = publication.context.without_abort_signal();
+        for observer in &publication.observers {
+            contained(report, || {
+                observer.advance(publication.after.clone(), &publication.ops, &frame_context);
+            });
+        }
     }
 }
 
@@ -1336,11 +1430,14 @@ fn refresh_blocked_job(
     blocking: &dyn TaskGraphBlocking,
     report: &Report,
 ) {
-    let mount = match lock(shared).mount.clone() {
-        Some(mount) => mount,
-        None => return,
+    // Same lock order as `advance_mount`: Shared, then the mount, with the
+    // queue insert still under Shared so refresh/publication order is the
+    // derivation order.
+    let mut shared_guard = lock(shared);
+    let Some(mount) = shared_guard.mount.clone() else {
+        return;
     };
-    let (ops, after, observers) = {
+    let derived = {
         let mut mount = lock(&mount);
         // Derive first, clone only when something changed. A registry change
         // that leaves every reason as it was copies no graph at all.
@@ -1368,23 +1465,29 @@ fn refresh_blocked_job(
                 });
             }
         }
+        if ops.is_empty() {
+            return;
+        }
         let observers: Vec<Arc<dyn GraphObserver>> = mount
             .observers
             .iter()
             .map(|(_, observer)| observer.clone())
             .collect();
-        (ops, mount.value.clone(), observers)
+        Publication {
+            after: mount.value.clone(),
+            ops,
+            observers,
+            // A registry change carries no caller context; work that must
+            // never inherit a caller's cancellation uses the background
+            // context.
+            context: Context::background(),
+        }
     };
-    // A registry change carries no caller context; work that must never
-    // inherit a caller's cancellation uses the background context.
-    publish(
-        &after,
-        &after,
-        &ops,
-        &observers,
-        &Context::background(),
-        report,
-    );
+    let should_drain = queue_publication(&mut shared_guard, derived);
+    drop(shared_guard);
+    if should_drain {
+        drain_publications(shared, report);
+    }
 }
 
 /// Close the mount: notify each observer, then forget it (upstream
@@ -1393,6 +1496,9 @@ fn close_mount(shared: &Arc<Mutex<Shared>>, failure: Option<&StorageError>, repo
     let mount = {
         let mut inner = lock(shared);
         inner.closed = true;
+        // A revision queued for delivery must not reach observers after their
+        // close notification.
+        inner.publish_queue.clear();
         inner.mount.take()
     };
     let Some(mount) = mount else {

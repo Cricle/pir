@@ -14,8 +14,9 @@ The SDK / default-on surfaces are separate cargo features. Each example
 declares only the features needed to compile it (`required-features` in
 `Cargo.toml`): `sdk,sdk-testkit` for most (the scripted provider doubles live
 behind `sdk-testkit`), `sdk,sdk-testkit,session` for `sessions`,
-`sdk,sdk-testkit,subagent` for `builtin`, `sdk,sdk-testkit,extensions` for
-`extension`, and `sdk,sdk-testkit,session,skills` for `real_endpoint`. The
+`sdk,sdk-testkit,subagent` for `builtin` and `evidence_mode`,
+`sdk,sdk-testkit,extensions` for `extension`, and
+`sdk,sdk-testkit,session,skills` for `real_endpoint`. The
 `tools` example compiles with `sdk,sdk-testkit` and its documented command adds
 the optional `tools` feature. TUI, CLI, context-mode, and MCP stay off;
 only the `extension` example turns on the embedded QuickJS runtime:
@@ -53,6 +54,10 @@ cargo run --example mini_coding --no-default-features --features "sdk,sdk-testki
 
 # Compiled-in builtin (`subagent`).
 cargo run --example builtin --no-default-features --features "sdk,sdk-testkit,subagent"
+
+# A custom evidence-driven mode: delegate -> judge -> submit, then the gate
+# decides.
+cargo run --example evidence_mode --no-default-features --features "sdk,sdk-testkit,subagent"
 
 # JS extension in the embedded QuickJS runtime.
 cargo run --example extension --no-default-features --features "sdk,sdk-testkit,extensions"
@@ -104,6 +109,7 @@ boxes the remaining deep futures.
 | [`plugin.rs`](plugin.rs) | inline `AgentPlugin`, `register_tool`, `on_event("input")` transform, merged tool registry | `sdk` | no |
 | [`control.rs`](control.rs) | `steer`, `follow_up`, `pending_message_count`, `abort`, one in-memory transcript across runs | `sdk` | no |
 | [`builtin.rs`](builtin.rs) | `.builtin("subagent")`, compiled-in builtin registration, `Agent::tools()` | `sdk,subagent` | no |
+| [`evidence_mode.rs`](evidence_mode.rs) | a third-party evidence mode (`evidence_with_procedure`), own `worker` + `auditor` agents, the settle gate accepting only a judged submission | `sdk,sdk-testkit,subagent` | no |
 | [`extension.rs`](extension.rs) | `extension_paths`, a JS `registerTool` extension running in QuickJS | `sdk,extensions` | no |
 | [`proxy.rs`](proxy.rs) | `ProxyProvider` / `ProxyEndpoint`, requests through an application proxy | `sdk` | yes |
 | [`real_endpoint.rs`](real_endpoint.rs) | `Endpoint`, `ApiKind`, `api_key`, a real HTTP provider | `sdk,session,skills`; add `provider-openai` (or `provider-anthropic` / `provider-google`) to RUN | yes |

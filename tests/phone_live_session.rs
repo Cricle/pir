@@ -22,6 +22,7 @@ use pir::ai::provider::ProviderRegistry;
 use pir::ai::types::*;
 use pir::plugins::builtin::phone::PhonePlugin;
 use pir::plugins::AgentPlugin;
+use pir::session_manager::SessionManager;
 use pir_phone_server::config::Config as ServerConfig;
 use pir_phone_server::http as phone_http;
 use pir_phone_server::state::AppState as PhoneServerState;
@@ -178,6 +179,31 @@ async fn recv_relay_until(ws: &mut RelayWs, predicate: impl Fn(&Value) -> bool) 
     panic!("expected relay frame not found");
 }
 
+/// [`recv_relay`] for the flows whose expected reply IS a `client-error`
+/// (a refused phone command). The strict helper above asserts no error frame
+/// ever appears, which is the right guard everywhere else.
+async fn recv_relay_error(ws: &mut RelayWs) -> Value {
+    for _ in 0..80 {
+        let message = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("relay frame timed out");
+        let frame: Value = match message {
+            Some(Ok(WsMessage::Text(text))) => {
+                serde_json::from_str(&text).expect("relay frame is JSON")
+            }
+            Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
+            Some(Ok(WsMessage::Close(frame))) => panic!("relay closed: {frame:?}"),
+            Some(Ok(other)) => panic!("unexpected relay frame: {other:?}"),
+            Some(Err(error)) => panic!("relay error: {error}"),
+            None => panic!("relay ended"),
+        };
+        if frame["channel"] == "server" && frame["event"] == "client-error" {
+            return frame;
+        }
+    }
+    panic!("expected client-error frame not found");
+}
+
 struct LiveStack {
     dir: std::path::PathBuf,
     addr: std::net::SocketAddr,
@@ -203,6 +229,16 @@ async fn start_live_stack(tag: &str) -> LiveStack {
 /// pool children are separate processes, and a process-wide `PIR_AGENT_DIR`
 /// would re-point every other session in the merged binary.
 async fn start_live_stack_at(tag: &str, pool_agent_dir: Option<&str>) -> LiveStack {
+    start_live_stack_full(tag, pool_agent_dir, None, None).await
+}
+
+/// Core stack builder: optional isolated agent dir and a live session manager.
+async fn start_live_stack_full(
+    tag: &str,
+    pool_agent_dir: Option<&str>,
+    agent_dir: Option<&std::path::Path>,
+    session_manager: Option<SessionManager>,
+) -> LiveStack {
     let dir = std::env::temp_dir().join(format!("pir-phone-relay-{tag}-{}", uuid::Uuid::new_v4()));
     let store = PhoneStore::open(&dir).expect("open phone store");
     let user = store.create_user("relay-user", None).expect("create user");
@@ -237,10 +273,20 @@ async fn start_live_stack_at(tag: &str, pool_agent_dir: Option<&str>) -> LiveSta
     if let Some(model_dir) = pool_agent_dir {
         install_pool_test_env(&plugin, model_dir);
     }
-    let session = AgentSession::new_arc_with_plugins(
-        session_config(release),
-        vec![plugin.clone() as Arc<dyn AgentPlugin>],
-    );
+    let mut config = session_config(release);
+    if let Some(manager) = session_manager {
+        config.session = Some(manager);
+    }
+    let session = match agent_dir {
+        Some(agent_dir) => AgentSession::new_arc_with_plugins_and_agent_dir(
+            config,
+            vec![plugin.clone() as Arc<dyn AgentPlugin>],
+            agent_dir,
+        ),
+        None => {
+            AgentSession::new_arc_with_plugins(config, vec![plugin.clone() as Arc<dyn AgentPlugin>])
+        }
+    };
     let relay_arg = format!(
         "ws://{addr} {device_token} --device-name relay-device --device-id {}",
         device.id
@@ -1234,6 +1280,76 @@ async fn phone_pool_child_correlated_response_is_emitted_once() {
         extra.is_empty(),
         "a correlated child rpc response must be emitted once; got {} extra response frame(s): {extra:?}",
         extra.len()
+    );
+
+    let stack_dir = stack.dir.clone();
+    stack.server.abort();
+    drop(stack);
+    let _ = std::fs::remove_dir_all(&stack_dir);
+}
+
+#[tokio::test]
+async fn phone_pool_parent_after_child_routes_to_parent() {
+    let Some(model_dir) = pool_test_model_dir() else {
+        eprintln!(
+            "PIR_PHONE_TEST_MODEL_DIR not set; skipping phone parent-after-child routing coverage"
+        );
+        return;
+    };
+    let stack = start_live_stack_at("pool-parent-after-child", Some(&model_dir)).await;
+
+    let mut phone = connect_phone(stack.addr, &stack.user_token).await;
+    let parent_id = parent_session_id(&mut phone).await;
+    select_session(&mut phone, &parent_id).await;
+
+    phone
+        .send(WsMessage::Text(
+            serde_json::json!({ "kind": "session-spawn" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send session-spawn");
+    let catalog = wait_parallel_catalog(&mut phone, 1).await;
+    let child_catalog = catalog["data"]["sessions"]
+        .as_array()
+        .expect("catalog rows")
+        .iter()
+        .find(|row| row["kind"] == "parallel")
+        .and_then(|row| row["id"].as_str())
+        .expect("parallel row id")
+        .to_owned();
+    select_session(&mut phone, &child_catalog).await;
+    let _ = rpc_ok(
+        &mut phone,
+        "child-before-parent",
+        serde_json::json!({ "type": "get_state" }),
+    )
+    .await;
+
+    // Back to the parent: the command envelope carries `parent-session`, so
+    // the bridge must rebind. A stale child binding used to dispatch this to
+    // the child and tag the response with the child worker id, which the
+    // relay's parent-keyed pending entry could never settle.
+    select_session(&mut phone, &parent_id).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        rpc_call(
+            &mut phone,
+            "parent-after-child",
+            serde_json::json!({ "type": "get_state" }),
+        ),
+    )
+    .await
+    .expect("parent get_state after a child select must reach the parent");
+    assert_eq!(
+        response["payload"]["success"],
+        Value::Bool(true),
+        "parent get_state failed: {response}"
+    );
+    assert_eq!(
+        response["sessionWorkerId"], "parent-session",
+        "parent response must be tagged with the parent session: {response}"
     );
 
     let stack_dir = stack.dir.clone();
@@ -3161,24 +3277,31 @@ async fn parent_pending_ui_request_reports_through_catalog_and_status() {
     ))
     .await
     .expect("refresh after dialog");
-    // `publish_phone_state_now` emits status before catalog, so read the
-    // status first and the catalog after it.
-    let status = recv_relay_until(&mut ws, |frame| {
-        frame["channel"] == "server"
+    // The status and catalog publishes are independent async writes: accept
+    // either order, but BOTH must carry the pending request.
+    let mut saw_status = false;
+    let mut saw_catalog = false;
+    for _ in 0..80 {
+        let frame = recv_relay(&mut ws).await;
+        if frame["channel"] == "server"
             && frame["event"] == "status"
             && frame["data"]["hasPendingUiRequest"] == Value::Bool(true)
-    })
-    .await;
-    assert_eq!(status["data"]["hasPendingUiRequest"], Value::Bool(true));
-    let catalog = recv_relay_until(&mut ws, |frame| {
-        frame["channel"] == "sessions"
+        {
+            saw_status = true;
+        }
+        if frame["channel"] == "sessions"
             && frame["event"] == "catalog"
             && frame["data"]["sessions"][0]["hasPendingUiRequest"] == Value::Bool(true)
-    })
-    .await;
-    assert_eq!(
-        catalog["data"]["sessions"][0]["hasPendingUiRequest"],
-        Value::Bool(true)
+        {
+            saw_catalog = true;
+        }
+        if saw_status && saw_catalog {
+            break;
+        }
+    }
+    assert!(
+        saw_status && saw_catalog,
+        "the pending UI request must be reported in both status and catalog          (status={saw_status}, catalog={saw_catalog})"
     );
 
     // `id` is the dialog request id itself (the relay preserves it and
@@ -3372,4 +3495,411 @@ async fn phone_pool_extension_ui_dialog_round_trip_clears_pending_state() {
     stack.server.abort();
     drop(stack);
     let _ = std::fs::remove_dir_all(&stack_dir);
+}
+
+/// Batch C tool surface over the relay: a phone `bash` runs a real shell
+/// command and streams its result, `phone_list_dir`/`phone_read_file` serve
+/// the session workspace (and refuse an escape), and the settings/cycle
+/// commands answer with the applied values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_tool_surface_runs_bash_reads_files_and_sets_modes() {
+    let stack = start_live_stack("tool-surface").await;
+    let mut ws = connect_phone(stack.addr, &stack.user_token).await;
+    let parent_id = parent_session_id(&mut ws).await;
+    select_session(&mut ws, &parent_id).await;
+
+    // bash: runs in the session cwd and answers the BashResult shape.
+    let bash = rpc_ok(
+        &mut ws,
+        "bash-1",
+        serde_json::json!({ "type": "bash", "command": "echo PHONE-SHELL-OK" }),
+    )
+    .await;
+    assert!(
+        bash["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("PHONE-SHELL-OK"),
+        "bash output: {bash}"
+    );
+    assert_eq!(bash["exitCode"], 0, "{bash}");
+
+    // phone_list_dir: the session workspace (the test process cwd) is readable.
+    let cwd = std::env::current_dir().expect("cwd");
+    let listing = rpc_ok(
+        &mut ws,
+        "list-1",
+        serde_json::json!({ "type": "phone_list_dir", "path": cwd.to_string_lossy() }),
+    )
+    .await;
+    assert!(listing["entries"].is_array(), "{listing}");
+    assert!(listing.get("error").is_none(), "{listing}");
+
+    // A path outside the workspace is refused, not served.
+    let escaped = rpc_ok(
+        &mut ws,
+        "read-escape",
+        serde_json::json!({ "type": "phone_read_file", "path": "../outside-secret" }),
+    )
+    .await;
+    assert!(
+        escaped.get("error").and_then(Value::as_str).is_some(),
+        "an out-of-workspace read must be refused: {escaped}"
+    );
+
+    // A file inside the workspace is read back with its content.
+    let inside = cwd.join(format!("pir-phone-read-me-{}.txt", std::process::id()));
+    std::fs::write(
+        &inside,
+        "line one
+line two
+",
+    )
+    .expect("write fixture");
+    let read = rpc_ok(
+        &mut ws,
+        "read-1",
+        serde_json::json!({ "type": "phone_read_file", "path": inside.to_string_lossy() }),
+    )
+    .await;
+    assert!(
+        read["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("line two"),
+        "read content: {read}"
+    );
+    let _ = std::fs::remove_file(&inside);
+
+    // Settings + cycle: each answers the applied value and updates get_state.
+    let steering = rpc_ok(
+        &mut ws,
+        "steer-mode",
+        serde_json::json!({ "type": "set_steering_mode", "mode": "all" }),
+    )
+    .await;
+    assert_eq!(steering["mode"], "all", "{steering}");
+    let follow = rpc_ok(
+        &mut ws,
+        "follow-mode",
+        serde_json::json!({ "type": "set_follow_up_mode", "mode": "all" }),
+    )
+    .await;
+    assert_eq!(follow["mode"], "all", "{follow}");
+    let compaction = rpc_ok(
+        &mut ws,
+        "auto-compaction",
+        serde_json::json!({ "type": "set_auto_compaction", "enabled": false }),
+    )
+    .await;
+    assert_eq!(compaction["enabled"], false, "{compaction}");
+    let retry = rpc_ok(
+        &mut ws,
+        "auto-retry",
+        serde_json::json!({ "type": "set_auto_retry", "enabled": false }),
+    )
+    .await;
+    assert_eq!(retry["enabled"], false, "{retry}");
+
+    // The four settings above are visible to the client in `get_state`...
+    let state = rpc_ok(
+        &mut ws,
+        "state-after-settings",
+        serde_json::json!({ "type": "get_state" }),
+    )
+    .await;
+    assert_eq!(state["steeringMode"], "all", "{state}");
+    assert_eq!(state["followUpMode"], "all", "{state}");
+    assert_eq!(state["autoCompactionEnabled"], false, "{state}");
+    assert_eq!(state["autoRetryEnabled"], false, "{state}");
+
+    // background_calls is always an array (empty while nothing is detached).
+    let background = rpc_ok(
+        &mut ws,
+        "bg-1",
+        serde_json::json!({ "type": "background_calls" }),
+    )
+    .await;
+    assert!(background.is_array(), "{background}");
+
+    // abort_all_background answers the number of calls it stopped (none here).
+    let aborted = rpc_ok(
+        &mut ws,
+        "bg-abort-all",
+        serde_json::json!({ "type": "abort_all_background" }),
+    )
+    .await;
+    assert_eq!(aborted, serde_json::json!(0), "{aborted}");
+
+    // ...and in the status/snapshot the host publishes to the relay, so a
+    // reconnecting client sees the toggles without asking again.
+    let status = stack.plugin.published_status().expect("published status");
+    assert_eq!(status["steeringMode"], "all", "status: {status}");
+    assert_eq!(status["followUpMode"], "all", "status: {status}");
+    assert_eq!(status["autoCompactionEnabled"], false, "status: {status}");
+    assert_eq!(status["autoRetryEnabled"], false, "status: {status}");
+    let snapshot_state = stack
+        .plugin
+        .published_snapshot()
+        .and_then(|snapshot| snapshot.get("state").cloned())
+        .expect("published snapshot state");
+    assert_eq!(
+        snapshot_state["steeringMode"], "all",
+        "snapshot: {snapshot_state}"
+    );
+    assert_eq!(
+        snapshot_state["followUpMode"], "all",
+        "snapshot: {snapshot_state}"
+    );
+    assert_eq!(
+        snapshot_state["autoCompactionEnabled"], false,
+        "snapshot: {snapshot_state}"
+    );
+    assert_eq!(
+        snapshot_state["autoRetryEnabled"], false,
+        "snapshot: {snapshot_state}"
+    );
+
+    // The phone status/snapshot carry the plugin-host status cells (the phone
+    // builtin's own `pi-phone` cell is always present).
+    let cells = stack
+        .plugin
+        .published_status()
+        .and_then(|status| status.get("statusCells").cloned())
+        .expect("published status carries statusCells");
+    assert!(cells.get("pi-phone").is_some(), "statusCells: {cells}");
+    let snapshot_cells = stack
+        .plugin
+        .published_snapshot()
+        .and_then(|snapshot| snapshot.get("state").cloned())
+        .and_then(|state| state.get("statusCells").cloned())
+        .expect("snapshot state carries statusCells");
+    assert!(
+        snapshot_cells.get("pi-phone").is_some(),
+        "snapshot statusCells: {snapshot_cells}"
+    );
+
+    let stack_dir = stack.dir.clone();
+    stack.server.abort();
+    drop(stack);
+    let _ = std::fs::remove_dir_all(&stack_dir);
+}
+
+/// The phone may browse and spawn only inside the advertised workspaces.
+///
+/// Both checks happen before any child process is started: an outside
+/// directory (including a `..` escape) is refused, and the pool stays empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_workspace_boundary_rejects_outside_browse_and_spawn() {
+    let stack = start_live_stack("workspace-boundary").await;
+    let mut ws = connect_phone(stack.addr, &stack.user_token).await;
+    let parent_id = parent_session_id(&mut ws).await;
+    select_session(&mut ws, &parent_id).await;
+
+    let outside = stack.dir.join("outside-workspace");
+    std::fs::create_dir_all(outside.join("secret")).expect("create outside workspace");
+    let outside_text = outside.display().to_string();
+
+    // The picker cannot list a directory outside the workspaces.
+    let rejected = rpc_call(
+        &mut ws,
+        "browse-outside",
+        serde_json::json!({ "type": "phone_browse_dirs", "path": outside_text }),
+    )
+    .await;
+    assert_eq!(rejected["payload"]["success"], Value::Bool(true));
+    let data = &rejected["payload"]["data"];
+    assert!(
+        data["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("outside the allowed workspaces")),
+        "outside browse must be refused: {data}"
+    );
+    assert_eq!(data["dirs"], serde_json::json!([]));
+    assert_eq!(data["parent"], Value::Null);
+
+    // The workspace itself (the process cwd advertised in `hello`) is
+    // browsable, and its parent is not: the advertised root is the boundary.
+    let cwd = std::env::current_dir().expect("current dir");
+    let allowed = rpc_call(
+        &mut ws,
+        "browse-inside",
+        serde_json::json!({ "type": "phone_browse_dirs", "path": cwd.display().to_string() }),
+    )
+    .await;
+    assert_eq!(allowed["payload"]["success"], Value::Bool(true));
+    let data = &allowed["payload"]["data"];
+    assert!(
+        data["error"].is_null(),
+        "workspace browse must succeed: {data}"
+    );
+    assert!(
+        data["dirs"].is_array(),
+        "workspace browse returns rows: {data}"
+    );
+    assert_eq!(data["parent"], Value::Null);
+
+    // Spawning into an outside workspace is refused by the host.
+    ws.send(WsMessage::Text(
+        serde_json::json!({ "kind": "session-spawn", "workspace": outside_text })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send outside spawn");
+    let error = recv_relay_error(&mut ws).await;
+    assert!(
+        error["data"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("outside the allowed workspaces")),
+        "outside spawn must be refused: {error}"
+    );
+
+    // `..` is canonicalized before the check, so it cannot climb out.
+    let escape = cwd.join("..").display().to_string();
+    ws.send(WsMessage::Text(
+        serde_json::json!({ "kind": "session-spawn", "workspace": escape })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send escape spawn");
+    let error = recv_relay_error(&mut ws).await;
+    assert!(
+        error["data"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("outside the allowed workspaces")),
+        "`..` spawn must be refused: {error}"
+    );
+    assert!(
+        stack.plugin.pool().expect("pool").list().is_empty(),
+        "rejected spawns must not allocate pool sessions"
+    );
+
+    let stack_dir = stack.dir.clone();
+    stack.server.abort();
+    drop(stack);
+    let _ = std::fs::remove_dir_all(&stack_dir);
+}
+
+/// The phone's saved-session delete is confined to the agent's sessions
+/// directory, refuses the live current file, and really removes a valid saved
+/// session. The live pool-child guard lives in the phone plugin (covered by
+/// the pool tests); this pins the host-side storage boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_delete_saved_session_is_confined_and_refuses_the_current_file() {
+    let temp = std::env::temp_dir().join(format!("pir-phone-delete-{}", uuid::Uuid::new_v4()));
+    let agent_dir = temp.join("agent");
+    let sessions_dir = agent_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    let cwd = std::env::current_dir().expect("cwd");
+    let cwd_text = cwd.to_string_lossy();
+
+    fn user_turn(text: &str) -> Message {
+        Message::User(UserMessage {
+            role: UserRole::User,
+            content: vec![ContentBlock::Text(TextContent {
+                text: text.to_owned(),
+                text_signature: None,
+            })],
+            tools_added: None,
+            tools_removed: None,
+            timestamp: 0,
+            sections: None,
+        })
+    }
+
+    // The live/current session file (inside the sessions dir).
+    let mut current = SessionManager::create(&cwd_text, &sessions_dir).expect("current session");
+    let current_path = current.path().to_path_buf();
+    current
+        .append_message(user_turn("current turn"))
+        .expect("current turn");
+    // A saved session in the same directory.
+    let mut saved = SessionManager::create(&cwd_text, &sessions_dir).expect("saved session");
+    saved
+        .append_message(user_turn("saved turn"))
+        .expect("saved turn");
+    let saved_path = saved.path().to_path_buf();
+    drop(saved);
+    // A session outside the agent's sessions dir.
+    let outside_dir = temp.join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("outside dir");
+    let mut outside = SessionManager::create(&cwd_text, &outside_dir).expect("outside session");
+    outside
+        .append_message(user_turn("outside turn"))
+        .expect("outside turn");
+    let outside_path = outside.path().to_path_buf();
+    drop(outside);
+
+    let stack = start_live_stack_full("delete-saved", None, Some(&agent_dir), Some(current)).await;
+    let mut ws = connect_phone(stack.addr, &stack.user_token).await;
+    let parent_id = parent_session_id(&mut ws).await;
+    select_session(&mut ws, &parent_id).await;
+
+    // A valid saved session is deleted and the response names the method.
+    let deleted = rpc_ok(
+        &mut ws,
+        "delete-saved",
+        serde_json::json!({
+            "type": "phone_delete_saved_session",
+            "path": saved_path.display().to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(deleted["deleted"], Value::Bool(true), "{deleted}");
+    assert!(!saved_path.exists(), "saved session file must be gone");
+
+    // The live current file is refused and untouched.
+    let rejected = rpc_call(
+        &mut ws,
+        "delete-current",
+        serde_json::json!({
+            "type": "phone_delete_saved_session",
+            "path": current_path.display().to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        rejected["payload"]["success"],
+        Value::Bool(false),
+        "{rejected}"
+    );
+    assert!(
+        rejected["payload"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot delete the current session")),
+        "current-session refusal: {rejected}"
+    );
+    assert!(current_path.exists(), "current session must survive");
+
+    // A session outside the sessions directory is refused.
+    let outside = rpc_call(
+        &mut ws,
+        "delete-outside",
+        serde_json::json!({
+            "type": "phone_delete_saved_session",
+            "path": outside_path.display().to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        outside["payload"]["success"],
+        Value::Bool(false),
+        "{outside}"
+    );
+    assert!(
+        outside["payload"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("outside the session directory")),
+        "outside refusal: {outside}"
+    );
+    assert!(outside_path.exists(), "outside session must survive");
+
+    let stack_dir = stack.dir.clone();
+    stack.server.abort();
+    drop(ws);
+    drop(stack);
+    let _ = std::fs::remove_dir_all(&stack_dir);
+    let _ = std::fs::remove_dir_all(&temp);
 }

@@ -128,8 +128,7 @@
 //! and the JS runtime); a `.builtin(...)` name whose feature is off fails
 //! [`AgentBuilder::build`] with the honest "not compiled into this build"
 //! diagnostic, and an unknown name keeps the upstream unknown-name wording —
-//! never a silent skip. See `docs/sdk.md` and `SDK-SCOPE.md` for the
-//! trimming matrix.
+//! never a silent skip. See `docs/sdk.md` for the trimming matrix.
 //!
 //! Skills and prompt templates come from a
 //! [`DefaultResourceLoader`](crate::sdk::DefaultResourceLoader) attached with

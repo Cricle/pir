@@ -1,16 +1,41 @@
 use super::*;
 
+/// The typed rejection for a failed `SESSION_IDLE` run claim (a second
+/// concurrent prompt, or a prompt submitted while a compaction owns the
+/// session).
+///
+/// The upstream message rides inside; the SDK classifies on this type (a
+/// run-path precondition, not a session-storage failure) instead of matching
+/// message text, so a future wording change cannot silently reclassify it.
+#[derive(Debug)]
+pub struct SessionBusyError {
+    message: &'static str,
+}
+
+impl SessionBusyError {
+    fn new(message: &'static str) -> Self {
+        Self { message }
+    }
+}
+
+impl std::fmt::Display for SessionBusyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for SessionBusyError {}
+
 /// The rejection for a failed `SESSION_IDLE` run claim (the two session
 /// owners have distinct upstream messages).
 pub(super) fn run_claim_error(owner: u8) -> anyhow::Error {
-    if owner == SESSION_COMPACTING {
-        anyhow::anyhow!(
-            "Cannot submit a prompt while compaction is in progress. \
-             Wait for compaction to finish and retry."
-        )
+    let message = if owner == SESSION_COMPACTING {
+        "Cannot submit a prompt while compaction is in progress. \
+         Wait for compaction to finish and retry."
     } else {
-        anyhow::anyhow!("agent session is already streaming; queue with steer() instead")
-    }
+        "agent session is already streaming; queue with steer() instead"
+    };
+    anyhow::Error::new(SessionBusyError::new(message))
 }
 
 /// One prompt run's admission ([`AgentSession::try_claim_run`]): the session

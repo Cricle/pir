@@ -17,8 +17,8 @@ use super::interaction::{AuthInteraction, LoginOptions};
 use super::oauth::{OAuthCredential, OAuthFlow, OAuthFlowBox};
 use super::storage::{FileAuthStorage, StoredCredential};
 use crate::plugins::services::{
-    native_provider_auth_hooks, AuthPromptContext, ProviderAuth, ProviderAuthError,
-    ProviderAuthHooks,
+    native_provider_auth_hooks, native_provider_auth_hooks_for, AuthPromptContext, ProviderAuth,
+    ProviderAuthError, ProviderAuthHooks,
 };
 use pir_ai_types::error::{AiError, AiResult};
 use pir_ai_types::{ApiKeyCredential, AuthResult, ModelAuth};
@@ -52,14 +52,29 @@ pub fn oauth_expires_soon(credential: &OAuthCredential, minimum_validity_ms: i64
 /// persist the result before the lock is released (upstream
 /// `refreshStoredOAuthCredential`).
 ///
-/// The refresh runs in a detached task: caller cancellation cancels only the
-/// wait for the result, never the refresh+persist itself — once a refresh
-/// starts, the provider may already have rotated the refresh token, so the
-/// rotation is always persisted. `needs_refresh` is re-checked under the lock,
-/// so concurrent callers refresh only once. Resolves with the stored OAuth
-/// credential after the operation, or `None` when the provider no longer has
-/// an OAuth credential (logged out meanwhile).
+/// The refresh runs on a dedicated thread with its own tokio runtime:
+/// caller cancellation (and even shutting the caller's runtime down) cancels
+/// only the wait for the result, never the refresh+persist itself — once a
+/// refresh starts, the provider may already have rotated the refresh token, so
+/// the rotation is always persisted. `needs_refresh` is re-checked under the
+/// lock, so concurrent callers refresh only once. Resolves with the stored
+/// OAuth credential after the operation, or `None` when the provider no longer
+/// has an OAuth credential (logged out meanwhile).
 pub async fn refresh_stored_oauth_credential(
+    storage: Arc<FileAuthStorage>,
+    provider_id: &str,
+    oauth: OAuthFlowBox,
+    needs_refresh: impl Fn(&OAuthCredential) -> bool + Send + 'static,
+) -> AiResult<Option<OAuthCredential>> {
+    refresh_stored_oauth_credential_for_session(None, storage, provider_id, oauth, needs_refresh)
+        .await
+}
+
+/// [`refresh_stored_oauth_credential`] for one requester session: a native
+/// hook registered by THAT session wins over another live session's hook for
+/// the same provider (then the process-global hook, then the newest).
+pub async fn refresh_stored_oauth_credential_for_session(
+    session: Option<&crate::ai::provider::ProviderSessionKey>,
     storage: Arc<FileAuthStorage>,
     provider_id: &str,
     oauth: OAuthFlowBox,
@@ -69,11 +84,22 @@ pub async fn refresh_stored_oauth_credential(
     // Native hook precedence: a registered hook is consulted first and the
     // builtin/JS flow runs exactly once, only when the hook reports
     // `Unavailable`.
-    let hooks = native_provider_auth_hooks(provider_id);
+    let hooks = native_provider_auth_hooks_for(session, provider_id);
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let result = storage
-            .modify(provider.as_str(), |current| {
+    // A dedicated thread + runtime: the refresh must survive the caller's tokio
+    // runtime shutting down (the provider may already have rotated the refresh
+    // token, and the rotation must reach auth.json). `tokio::spawn` would be
+    // dropped with the caller's runtime.
+    let spawn = std::thread::Builder::new()
+        .name("pir-oauth-refresh".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async move {
+                    let result = storage
+                        .modify(provider.as_str(), |current| {
                 let provider = provider.clone();
                 let hooks = hooks.clone();
                 async move {
@@ -103,8 +129,35 @@ pub async fn refresh_stored_oauth_credential(
                                 return Ok(Some(StoredCredential::OAuth(next)));
                             }
                             // The hook cannot refresh here: run the one
-                            // builtin/JS fallback below.
-                            Ok(Err(ProviderAuthError::Unavailable)) => {}
+                            // builtin/JS fallback below. If the caller passed
+                            // the native adapter, use ITS builtin flow rather
+                            // than re-entering the same hook.
+                            Ok(Err(ProviderAuthError::Unavailable)) => {
+                                if let Some(builtin) = oauth.unavailable_fallback() {
+                                    let refreshed = tokio::time::timeout(
+                                        DEFAULT_OAUTH_REFRESH_TIMEOUT,
+                                        builtin.refresh(&credential),
+                                    )
+                                    .await;
+                                    return match refreshed {
+                                        Ok(Ok(next)) => Ok(Some(StoredCredential::OAuth(next))),
+                                        Ok(Err(error)) => Err(AiError::Authentication(format!(
+                                            "OAuth refresh failed for {provider}: {error}"
+                                        ))),
+                                        Err(_) => Err(AiError::Authentication(format!(
+                                            "OAuth refresh failed for {provider}: timed out after {}s",
+                                            DEFAULT_OAUTH_REFRESH_TIMEOUT.as_secs()
+                                        ))),
+                                    };
+                                }
+                                if oauth.is_native_hook_adapter() {
+                                    return Err(provider_auth_error(
+                                        &provider,
+                                        ProviderAuthError::Unavailable,
+                                    ));
+                                }
+                                // A JS/dynamic flow remains a real fallback.
+                            }
                             Ok(Err(error)) => {
                                 return Err(provider_auth_error(&provider, error));
                             }
@@ -139,9 +192,20 @@ pub async fn refresh_stored_oauth_credential(
                 Some(StoredCredential::OAuth(credential)) => Some(credential),
                 _ => None,
             });
-        // The caller may have cancelled; the persistence already happened.
-        let _ = result_tx.send(result);
-    });
+                    result
+                }),
+                Err(error) => Err(AiError::Authentication(format!(
+                    "OAuth refresh runtime failed: {error}"
+                ))),
+            };
+            // The caller may have cancelled; the persistence already happened.
+            let _ = result_tx.send(result);
+        });
+    if let Err(error) = spawn {
+        return Err(AiError::Authentication(format!(
+            "OAuth refresh task failed to start: {error}"
+        )));
+    }
     result_rx
         .await
         .map_err(|_| AiError::Authentication("OAuth refresh task failed".to_string()))?
@@ -196,10 +260,23 @@ pub async fn resolve_oauth_credential(
     flow: OAuthFlowBox,
     stored: OAuthCredential,
 ) -> AiResult<OAuthCredential> {
+    resolve_oauth_credential_for_session(None, storage, provider_id, flow, stored).await
+}
+
+/// [`resolve_oauth_credential`] scoped to one requester session: the refresh
+/// consults that session's native hook first (a live child's hook must not
+/// serve the parent).
+pub async fn resolve_oauth_credential_for_session(
+    session: Option<&crate::ai::provider::ProviderSessionKey>,
+    storage: Arc<FileAuthStorage>,
+    provider_id: &str,
+    flow: OAuthFlowBox,
+    stored: OAuthCredential,
+) -> AiResult<OAuthCredential> {
     if !oauth_expires_soon(&stored, DEFAULT_OAUTH_MINIMUM_VALIDITY_MS) {
         return Ok(stored);
     }
-    refresh_stored_oauth_credential(storage, provider_id, flow, |credential| {
+    refresh_stored_oauth_credential_for_session(session, storage, provider_id, flow, |credential| {
         oauth_expires_soon(credential, DEFAULT_OAUTH_MINIMUM_VALIDITY_MS)
     })
     .await?
@@ -446,7 +523,23 @@ pub async fn login_and_store(
     interaction: &dyn AuthInteraction,
     options: &LoginOptions,
 ) -> AiResult<ProviderAuth> {
-    if let Some(hooks) = native_provider_auth_hooks(provider_id) {
+    login_and_store_for_session(None, storage, provider_id, flow, interaction, options).await
+}
+
+/// [`login_and_store`] scoped to one requester session: that session's native
+/// hook wins over another live session's hook for the same provider, then the
+/// process-global hook, then the newest registration.
+pub async fn login_and_store_for_session(
+    session: Option<&crate::ai::provider::ProviderSessionKey>,
+    storage: &FileAuthStorage,
+    provider_id: &str,
+    flow: &dyn OAuthFlow,
+    interaction: &dyn AuthInteraction,
+    options: &LoginOptions,
+) -> AiResult<ProviderAuth> {
+    let mut fallback: Option<OAuthFlowBox> = None;
+    let mut hook_unavailable = false;
+    if let Some(hooks) = native_provider_auth_hooks_for(session, provider_id) {
         let context = AuthPromptContext {
             interaction,
             options,
@@ -454,17 +547,34 @@ pub async fn login_and_store(
         match hooks.login(context).await {
             Ok(auth) => {
                 let stored = provider_auth_to_stored(&auth)?;
-                storage.store(provider_id, stored)?;
+                storage.store_async(provider_id, stored).await?;
                 return Ok(auth);
             }
             Err(ProviderAuthError::Unavailable) => {
-                // Explicit fallback signal: run the builtin/JS flow once.
+                // Explicit fallback signal: run the flow once. If the caller
+                // passed the native adapter, its `unavailable_fallback` is the
+                // real builtin flow — re-entering the hook would ask the user
+                // twice and answer `Unavailable` again.
+                hook_unavailable = true;
+                fallback = flow.unavailable_fallback();
             }
             Err(error) => return Err(provider_auth_error(provider_id, error)),
         }
     }
-    let credential = flow.login(interaction, options).await?;
-    storage.store(provider_id, StoredCredential::OAuth(credential.clone()))?;
+    let credential = match fallback.as_deref() {
+        Some(builtin) => builtin.login(interaction, options).await?,
+        None if hook_unavailable && flow.is_native_hook_adapter() => {
+            // Hook-only provider: there is no builtin flow behind the adapter.
+            return Err(provider_auth_error(
+                provider_id,
+                ProviderAuthError::Unavailable,
+            ));
+        }
+        None => flow.login(interaction, options).await?,
+    };
+    storage
+        .store_async(provider_id, StoredCredential::OAuth(credential.clone()))
+        .await?;
     Ok(ProviderAuth::from_oauth(&credential))
 }
 
@@ -495,18 +605,26 @@ pub fn stored_status(storage: &FileAuthStorage, provider_id: &str) -> AiResult<S
 /// the hook directly first, so this adapter's methods are normally reached
 /// only by callers that invoke a flow outside those orchestrators. The one
 /// exception is a hook that answers `Unavailable`: the orchestrator then runs
-/// this flow as the fallback, which reports `Unavailable` again for a
-/// hook-only provider and never writes a credential.
+/// this flow as the fallback. For a builtin provider the adapter delegates to
+/// the builtin flow (not back into the same hook, which would report
+/// `Unavailable` forever); a hook-only provider reports the error.
 struct NativeProviderAuthFlow {
     provider_id: String,
     hooks: Arc<dyn ProviderAuthHooks>,
+    /// The builtin flow this hook augments, if the provider has one.
+    builtin: Option<OAuthFlowBox>,
 }
 
 impl NativeProviderAuthFlow {
-    fn new(provider_id: &str, hooks: Arc<dyn ProviderAuthHooks>) -> Self {
+    fn new(
+        provider_id: &str,
+        hooks: Arc<dyn ProviderAuthHooks>,
+        builtin: Option<OAuthFlowBox>,
+    ) -> Self {
         Self {
             provider_id: provider_id.to_string(),
             hooks,
+            builtin,
         }
     }
 }
@@ -520,22 +638,40 @@ impl OAuthFlow for NativeProviderAuthFlow {
         self.hooks.is_subscription()
     }
 
+    fn unavailable_fallback(&self) -> Option<OAuthFlowBox> {
+        self.builtin.clone()
+    }
+
+    fn is_native_hook_adapter(&self) -> bool {
+        true
+    }
+
     fn login<'a>(
         &'a self,
         interaction: &'a dyn AuthInteraction,
         options: &'a LoginOptions,
     ) -> Pin<Box<dyn Future<Output = AiResult<OAuthCredential>> + Send + 'a>> {
         let hooks = Arc::clone(&self.hooks);
+        let builtin = self.builtin.clone();
         let provider = self.provider_id.clone();
         Box::pin(async move {
             let context = AuthPromptContext {
                 interaction,
                 options,
             };
-            let auth = hooks
-                .login(context)
-                .await
-                .map_err(|error| provider_auth_error(&provider, error))?;
+            let auth = match hooks.login(context).await {
+                Ok(auth) => auth,
+                Err(ProviderAuthError::Unavailable) => match builtin {
+                    Some(flow) => return flow.login(interaction, options).await,
+                    None => {
+                        return Err(provider_auth_error(
+                            &provider,
+                            ProviderAuthError::Unavailable,
+                        ))
+                    }
+                },
+                Err(error) => return Err(provider_auth_error(&provider, error)),
+            };
             auth.as_oauth().ok_or_else(|| {
                 AiError::Authentication(format!(
                     "native provider auth hook for {provider} returned no OAuth credentials"
@@ -549,13 +685,23 @@ impl OAuthFlow for NativeProviderAuthFlow {
         credential: &'a OAuthCredential,
     ) -> Pin<Box<dyn Future<Output = AiResult<OAuthCredential>> + Send + 'a>> {
         let hooks = Arc::clone(&self.hooks);
+        let builtin = self.builtin.clone();
         let provider = self.provider_id.clone();
         let current = ProviderAuth::from_oauth(credential);
         Box::pin(async move {
-            let auth = hooks
-                .refresh(&current)
-                .await
-                .map_err(|error| provider_auth_error(&provider, error))?;
+            let auth = match hooks.refresh(&current).await {
+                Ok(auth) => auth,
+                Err(ProviderAuthError::Unavailable) => match builtin {
+                    Some(flow) => return flow.refresh(credential).await,
+                    None => {
+                        return Err(provider_auth_error(
+                            &provider,
+                            ProviderAuthError::Unavailable,
+                        ))
+                    }
+                },
+                Err(error) => return Err(provider_auth_error(&provider, error)),
+            };
             auth.as_oauth().ok_or_else(|| {
                 AiError::Authentication(format!(
                     "native provider auth refresh for {provider} returned no OAuth credentials"
@@ -579,11 +725,23 @@ impl OAuthFlow for NativeProviderAuthFlow {
 /// kimi-coding, xai, radius, meta).
 ///
 /// A registered native [`ProviderAuthHooks`] wins over the builtin flow for
-/// the same provider id and is returned as a [`NativeProviderAuthFlow`].
+/// the same provider id and is returned as a [`NativeProviderAuthFlow`]. That
+/// adapter keeps the builtin flow as its `Unavailable` fallback, so a hook
+/// that declines the request (outside its session, say) no longer re-enters
+/// itself through the fallback path.
 pub fn oauth_flow_for(provider_id: &str, gateway: Option<&str>) -> Option<OAuthFlowBox> {
+    let builtin = builtin_oauth_flow(provider_id, gateway);
     if let Some(hooks) = native_provider_auth_hooks(provider_id) {
-        return Some(Arc::new(NativeProviderAuthFlow::new(provider_id, hooks)));
+        return Some(Arc::new(NativeProviderAuthFlow::new(
+            provider_id,
+            hooks,
+            builtin,
+        )));
     }
+    builtin
+}
+
+fn builtin_oauth_flow(provider_id: &str, gateway: Option<&str>) -> Option<OAuthFlowBox> {
     let flow: OAuthFlowBox = match provider_id {
         "anthropic" => Arc::new(super::oauth::anthropic::AnthropicOAuth),
         "openai" => Arc::new(super::oauth::openai_chatgpt::OpenAiChatGptOAuth),

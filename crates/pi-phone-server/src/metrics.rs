@@ -12,11 +12,20 @@ pub struct Metrics {
     pub commands: AtomicU64,
     pub catalog_broadcasts: AtomicU64,
     pub ws_connections: AtomicU64,
+    pub push_sent: AtomicU64,
+    pub push_failed: AtomicU64,
+    pub push_pruned: AtomicU64,
+    pub replayed_frames: AtomicU64,
+    pub replay_gaps: AtomicU64,
 }
 
 impl Metrics {
     pub fn incr(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn add(counter: &AtomicU64, count: u64) {
+        counter.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -29,6 +38,11 @@ impl Metrics {
             commands: self.commands.load(Ordering::Relaxed),
             catalog_broadcasts: self.catalog_broadcasts.load(Ordering::Relaxed),
             ws_connections: self.ws_connections.load(Ordering::Relaxed),
+            push_sent: self.push_sent.load(Ordering::Relaxed),
+            push_failed: self.push_failed.load(Ordering::Relaxed),
+            push_pruned: self.push_pruned.load(Ordering::Relaxed),
+            replayed_frames: self.replayed_frames.load(Ordering::Relaxed),
+            replay_gaps: self.replay_gaps.load(Ordering::Relaxed),
         }
     }
 }
@@ -44,6 +58,11 @@ pub struct MetricsSnapshot {
     pub commands: u64,
     pub catalog_broadcasts: u64,
     pub ws_connections: u64,
+    pub push_sent: u64,
+    pub push_failed: u64,
+    pub push_pruned: u64,
+    pub replayed_frames: u64,
+    pub replay_gaps: u64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]

@@ -318,6 +318,43 @@
         "maxTokens": 32768
       }
     },
+    "ant-ling": {
+      "Ling-3.1-flash": {
+        "id": "Ling-3.1-flash",
+        "name": "Ling 3.1 Flash",
+        "api": "openai-completions",
+        "reasoning": true,
+        "thinkingLevelMap": {
+          "off": "off",
+          "minimal": null,
+          "low": null,
+          "medium": null,
+          "high": "high",
+          "xhigh": null,
+          "max": null
+        },
+        "input": [
+          "text"
+        ],
+        "cost": {
+          "input": 0.3,
+          "output": 0.9,
+          "cacheRead": 0.06,
+          "cacheWrite": 0
+        },
+        "compat": {
+          "maxTokensField": "max_tokens",
+          "supportsDeveloperRole": false,
+          "supportsLongCacheRetention": false,
+          "supportsReasoningEffort": false,
+          "supportsStore": false,
+          "supportsStrictMode": true,
+          "thinkingFormat": "deepseek"
+        },
+        "contextWindow": 1000000,
+        "maxTokens": 32768
+      }
+    },
     "cloudflare-ai-gateway": {
       "anthropic/claude-sonnet-4-6": {
         "id": "anthropic/claude-sonnet-4-6",
@@ -810,6 +847,54 @@
         },
         "contextWindow": 400000,
         "maxTokens": 128000
+      }
+    },
+    "opencode": {
+      "kimi-k3.1-pro": {
+        "id": "kimi-k3.1-pro",
+        "name": "Kimi K3.1 Pro",
+        "api": "openai-completions",
+        "reasoning": true,
+        "thinkingLevelMap": {
+          "off": null,
+          "minimal": null,
+          "low": "low",
+          "medium": null,
+          "high": "high",
+          "xhigh": null,
+          "max": "max"
+        },
+        "input": [
+          "text",
+          "image"
+        ],
+        "cost": {
+          "input": 2,
+          "output": 10,
+          "cacheRead": 0.2,
+          "cacheWrite": 2
+        },
+        "compat": {
+          "inputLimits": {
+            "images": {
+              "resize": {
+                "jpegQuality": 80,
+                "maxBytes": 4718592,
+                "maxHeight": 2000,
+                "maxWidth": 2000
+              }
+            }
+          },
+          "maxTokensField": "max_tokens",
+          "supportsDeveloperRole": false,
+          "supportsMidConvoSystemMessages": true,
+          "supportsMidConvoToolAdditions": true,
+          "supportsReasoningEffort": true,
+          "supportsStore": false,
+          "supportsStrictMode": true
+        },
+        "contextWindow": 1048576,
+        "maxTokens": 1048576
       }
     },
     "opencode-go": {

@@ -36,6 +36,9 @@ pub trait PhoneCapability: Send + Sync {
 
     fn has_live_session(&self) -> bool;
     fn has_pending_ui_request(&self, session_id: &str) -> bool;
+    /// Compact summary (`id`, `method`, `title`, `message`, ...) of the dialog
+    /// waiting on `session_id`, for catalog rows and the approval inbox.
+    fn pending_ui_request_info(&self, session_id: &str) -> Option<serde_json::Value>;
     fn has_bridge(&self) -> bool;
     fn has_published_snapshot(&self) -> bool;
 

@@ -734,9 +734,3 @@ pub fn results_by_agent(results: &[SingleResult]) -> BTreeMap<String, usize> {
     }
     counts
 }
-
-pir_plugin_api::builtin_plugin! {
-    plugin = SubagentPlugin,
-    name = pir_plugin_api::builtin_names::SUBAGENT,
-    factory = new_subagent_plugin,
-}

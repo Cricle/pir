@@ -86,6 +86,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/models", get(list_models))
         .route("/api/quota", get(quota))
         .route("/api/auth/ws-ticket", post(create_ws_ticket))
+        .route("/api/push/vapid", get(push_vapid))
+        .route(
+            "/api/push/subscribe",
+            post(push_subscribe).delete(push_unsubscribe),
+        )
+        .route("/api/push/subscriptions", get(push_subscriptions))
         .route("/ws", get(ws::client_ws))
         .route("/agent", get(ws::agent_ws))
         .fallback(static_handler)
@@ -143,6 +149,9 @@ async fn metrics_handler(State(state): State<AppState>, headers: HeaderMap) -> R
             "pendingCommands": registry.pending_commands(),
             "cacheBytes": registry.cache_bytes(),
             "cachedSessions": registry.cached_sessions(),
+            "slowClientEvictions": registry.slow_client_evictions(),
+            "pendingTimeouts": registry.pending_timeouts(),
+            "pendingFailures": registry.pending_failures(),
         }
     }))
     .into_response();
@@ -239,6 +248,135 @@ async fn list_devices(
         })
         .collect();
     Json(json!({ "devices": rows, "nextCursor": next_cursor, "hasMore": has_more })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PushSubscriptionRequest {
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushEndpointRequest {
+    endpoint: String,
+}
+
+async fn push_vapid(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_user(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    match state.push.as_ref() {
+        Some(push) => {
+            Json(json!({ "enabled": true, "publicKey": push.public_key() })).into_response()
+        }
+        None => Json(json!({ "enabled": false, "publicKey": Value::Null })).into_response(),
+    }
+}
+
+async fn push_subscribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PushSubscriptionRequest>,
+) -> Response {
+    let auth = match require_user(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if state.push.is_none() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "push-disabled",
+            "web push is not configured on this relay",
+        );
+    }
+    let endpoint = request.endpoint.trim();
+    if let Err(error) = crate::push::validate_push_endpoint(endpoint) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid-subscription", &error);
+    }
+    let p256dh = request.p256dh.trim();
+    let auth_secret = request.auth.trim();
+    if p256dh.is_empty() || p256dh.len() > 256 || auth_secret.is_empty() || auth_secret.len() > 128
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid-subscription",
+            "push subscription keys are missing or too long",
+        );
+    }
+    if let Err(error) = state.store.upsert_push_subscription(
+        &auth.user_id,
+        Some(&auth.token_id),
+        endpoint,
+        p256dh,
+        auth_secret,
+    ) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store-error",
+            &error.to_string(),
+        );
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn push_unsubscribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PushEndpointRequest>,
+) -> Response {
+    let auth = match require_user(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let endpoint = request.endpoint.trim();
+    if endpoint.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid-subscription",
+            "endpoint is required",
+        );
+    }
+    match state
+        .store
+        .remove_push_subscription(&auth.user_id, endpoint)
+    {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store-error",
+            &error.to_string(),
+        ),
+    }
+}
+
+async fn push_subscriptions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let auth = match require_user(&state, &headers) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let subscriptions = match state.store.list_push_subscriptions(&auth.user_id) {
+        Ok(rows) => rows,
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store-error",
+                &error.to_string(),
+            )
+        }
+    };
+    let rows: Vec<Value> = subscriptions
+        .iter()
+        .map(|row| {
+            json!({
+                "createdAt": row.created_at,
+                "lastError": row.last_error,
+            })
+        })
+        .collect();
+    Json(json!({ "enabled": state.push.is_some(), "count": rows.len(), "subscriptions": rows }))
+        .into_response()
 }
 
 async fn create_device(
@@ -483,10 +621,12 @@ async fn session_messages(
     {
         Ok(payload) => payload,
         Err(error) => {
-            let status = if error == "agent-offline" {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::BAD_GATEWAY
+            // A client-supplied id that does not exist (or belongs to an
+            // offline worker) is not a gateway failure.
+            let status = match error.as_str() {
+                "agent-offline" => StatusCode::SERVICE_UNAVAILABLE,
+                "session-not-found" => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_GATEWAY,
             };
             return error_response(status, &error, &error);
         }
@@ -651,7 +791,14 @@ async fn create_ws_ticket(State(state): State<AppState>, headers: HeaderMap) -> 
     response
 }
 
-async fn static_handler(uri: Uri) -> Response {
+async fn static_handler(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method-not-allowed",
+            "static assets only support GET and HEAD",
+        );
+    }
     let path = uri.path().trim_start_matches('/');
     // Never let an unknown API/WS path fall back to the SPA shell; clients
     // need a real 404 rather than HTML with status 200.
@@ -659,38 +806,103 @@ async fn static_handler(uri: Uri) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = if path.is_empty() { "index.html" } else { path };
-    let file = ASSETS
-        .get_file(path)
-        .or_else(|| ASSETS.get_file("index.html"));
-    let Some(file) = file else {
+    let exact = ASSETS.get_file(path);
+    // Unknown static paths still serve the shell (deep links keep working),
+    // but they must not be cached under the missing path.
+    let fallback = exact.is_none();
+    let Some(file) = exact.or_else(|| ASSETS.get_file("index.html")) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mime = mime_guess::from_path(file.path())
         .first_or_octet_stream()
         .to_string();
+    let asset_path = file.path().to_string_lossy();
+    let cache = if fallback {
+        "no-store"
+    } else if asset_path.ends_with(".html")
+        || asset_path.ends_with("sw.js")
+        || asset_path.ends_with(".webmanifest")
+        || asset_path.ends_with(".js")
+        || asset_path.ends_with(".mjs")
+        || asset_path.ends_with(".css")
+    {
+        "no-cache"
+    } else {
+        "public, max-age=300"
+    };
+    let etag = (!fallback).then(|| asset_etag(file.contents()));
+    if let Some(etag) = etag.as_deref() {
+        if etag_matches(headers.get(axum::http::header::IF_NONE_MATCH), etag) {
+            let mut response = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(value) = HeaderValue::from_str(etag) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::ETAG, value);
+            }
+            insert_static_cache_headers(&mut response, cache);
+            return response;
+        }
+    }
     let mut response = axum::body::Body::from(Bytes::from_static(file.contents())).into_response();
     if let Ok(content_type) = HeaderValue::from_str(&mime) {
         response
             .headers_mut()
             .insert(axum::http::header::CONTENT_TYPE, content_type);
     }
-    let path = file.path().to_string_lossy();
-    let cache = if path.ends_with(".html")
-        || path.ends_with("sw.js")
-        || path.ends_with(".webmanifest")
-        || path.ends_with(".js")
-        || path.ends_with(".mjs")
-        || path.ends_with(".css")
-    {
-        "no-cache"
-    } else {
-        "public, max-age=300"
-    };
+    insert_static_cache_headers(&mut response, cache);
+    if let Some(etag) = etag {
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::ETAG, value);
+        }
+    }
+    response
+}
+
+/// Cache headers for one embedded asset. Cloudflare rewrites `no-cache` to its
+/// Browser Cache TTL when caching static extensions, so `CDN-Cache-Control`
+/// keeps a previous deploy from being served at the edge to the service
+/// worker; the browser-side validator still makes reloads a cheap 304.
+fn insert_static_cache_headers(response: &mut Response, cache: &'static str) {
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static(cache),
     );
-    response
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("cdn-cache-control"),
+        HeaderValue::from_static("no-store"),
+    );
+}
+
+/// Strong validator for an embedded asset. Assets only change with a rebuild,
+/// so a content hash is enough and avoids stale-cache bugs between deploys.
+fn asset_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"{hash:016x}\"")
+}
+
+fn weak_etag(value: &str) -> &str {
+    let value = value.trim();
+    value.strip_prefix("W/").unwrap_or(value)
+}
+
+fn etag_matches(header: Option<&HeaderValue>, etag: &str) -> bool {
+    let Some(value) = header.and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    // RFC 9110: If-None-Match uses the weak comparison function. Cloudflare
+    // rewrites our strong validator to W/"..." at the edge, so an exact
+    // string compare would re-send the whole body on every public reload.
+    let target = weak_etag(etag);
+    value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || weak_etag(candidate) == target
+    })
 }
 
 #[allow(clippy::result_large_err)]

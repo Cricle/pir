@@ -403,7 +403,13 @@ impl AgentSession {
         let (session_id, session_path) = match &config.session {
             Some(session) => (
                 Some(session.id().to_owned()),
-                Some(session.path().to_path_buf()),
+                // `session_file()`, not `path()`: an in-memory session (the
+                // `session` feature off, or `no_session`) has no file, and
+                // `path()` returns the empty placeholder for it. Capturing
+                // that placeholder put `Some(PathBuf::new())` on the session,
+                // from which the mode host derived relative sidecar names
+                // (`.mode.json`, ...) that landed in the process's cwd.
+                session.session_file().map(Path::to_path_buf),
             ),
             None => (None, None),
         };
@@ -1966,9 +1972,9 @@ fn install_phone_plugin_adapter(host: &PluginHost) {
 fn phone_plugin_from_host(
     host: &PluginHost,
 ) -> Option<&dyn crate::plugins::capabilities::PhoneCapability> {
-    host.plugins()
-        .iter()
-        .find_map(|plugin| plugin.phone_capability())
+    // The host's surviving-plugin position, not a raw list walk: a rebuild
+    // that omitted the phone builtin must stop answering as the phone.
+    host.phone_capability()
 }
 
 #[cfg(feature = "phone")]
@@ -2138,6 +2144,16 @@ impl AgentSession {
             .is_some_and(|phone| phone.has_pending_ui_request(session_id))
     }
 
+    /// Compact summary of the dialog waiting on `session_id` (JSON null when
+    /// none). Published in status/catalog rows so the phone approval inbox can
+    /// show what is being asked even before the live event arrives.
+    #[cfg(feature = "phone")]
+    fn phone_pending_ui_request_info(&self, session_id: &str) -> serde_json::Value {
+        self.phone_plugin()
+            .and_then(|phone| phone.pending_ui_request_info(session_id))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
     /// Whether this session's plugin host contains the phone builtin (the
     /// adapter may still be unbound until [`Self::install_phone_host`]).
     pub fn has_phone_plugin(&self) -> bool {
@@ -2298,15 +2314,52 @@ impl AgentSession {
         }
     }
 
+    /// The plugin-host status cells worth showing on the phone: the mode host's
+    /// `MODE:`/`PHASE:` badges and the pending-approval count, by their raw key
+    /// and the label without the `MODE: `/`PHASE: ` prefix.
+    #[cfg(feature = "phone")]
+    fn phone_status_cells(&self) -> serde_json::Value {
+        let Some(plugins) = self.plugins.as_deref() else {
+            return serde_json::Value::Null;
+        };
+        let statuses = plugins.statuses();
+        if statuses.is_empty() {
+            return serde_json::Value::Null;
+        }
+        let mut cells = serde_json::Map::new();
+        for (key, text) in statuses {
+            let trimmed = text
+                .strip_prefix("MODE: ")
+                .or_else(|| text.strip_prefix("PHASE: "))
+                .or_else(|| text.strip_prefix("APPROVALS: "))
+                .unwrap_or(&text)
+                .trim()
+                .to_owned();
+            cells.insert(key, trimmed.into());
+        }
+        serde_json::Value::Object(cells)
+    }
+
     #[cfg(feature = "phone")]
     async fn phone_status_json(&self) -> serde_json::Value {
         let model = self.current_model();
         let streaming = self.is_streaming();
         let session_name = self.session_name().await;
         let pending = self.phone_pending_messages().await;
+        let message_count = self.message_count().await;
+        // Transcript time, not publish time: viewing a session must not make
+        // it look "just now" in every catalog row (nor fan out a catalog
+        // frame per view). Empty sessions have no timestamp yet.
+        let last_activity_at = self
+            .last_message_timestamp_ms()
+            .await
+            .unwrap_or_else(|| phone_now_ms() as i64);
         let session_file = self.session_path().map(|path| path.display().to_string());
         let has_pending_ui_request = self.phone_has_pending_ui_request("parent-session");
+        let pending_ui_request = self.phone_pending_ui_request_info("parent-session");
+        let status_cells = self.phone_status_cells();
         serde_json::json!({
+            "statusCells": status_cells,
             "cwd": self.cwd.display().to_string(),
             "sessionId": self.session_id(),
             "sessionPath": session_file,
@@ -2318,13 +2371,22 @@ impl AgentSession {
             "thinkingLevel": self.current_thinking().wire_key(),
             "isStreaming": streaming,
             "isCompacting": self.is_compacting(),
+            "steeringMode": self.steering_mode(),
+            "followUpMode": self.follow_up_mode(),
+            "autoCompactionEnabled": self.auto_compaction_enabled(),
+            "autoRetryEnabled": self.auto_retry_enabled(),
+            // The relay's catalog row and /api/sessions read this; without it
+            // every live parent session reported `messageCount: 0` while its
+            // snapshot reported the real count.
+            "messageCount": message_count,
             "pendingMessageCount": self.pending_message_count(),
             "pendingMessages": pending,
             "hasPendingUiRequest": has_pending_ui_request,
+            "pendingUiRequest": pending_ui_request,
             "sessionCount": 1,
             "childRunning": false,
             "lastError": "",
-            "lastActivityAt": phone_now_ms(),
+            "lastActivityAt": last_activity_at,
             "piCommand": "live cli",
         })
     }
@@ -2361,10 +2423,24 @@ impl AgentSession {
     /// snapshot window and adds `historyTruncated`/`totalMessageCount`, which
     /// is what the client's `load-earlier-messages` paging indexes into.
     #[cfg(feature = "phone")]
+    #[doc(hidden)]
+    pub async fn phone_snapshot_json_for_tests(&self) -> serde_json::Value {
+        self.phone_snapshot_json().await
+    }
+
+    /// The live-mirror snapshot body (`state`/`messages`/`commands`/...).
+    #[cfg(feature = "phone")]
     async fn phone_snapshot_json(&self) -> serde_json::Value {
         let model = self.current_model();
-        let messages = self.transcript_json().await;
-        let total = messages.len();
+        // The phone only ever shows the trailing window, but `total` must be
+        // the absolute count of the SAME whole-history projection
+        // `load-earlier-messages` slices into: a resident-window count on a
+        // paged manager points the client at the wrong page (or hides all
+        // earlier history when the window is <= the snapshot size). The
+        // helper widens paged managers once and returns both values from one
+        // lock, so an append between two reads cannot desynchronize them.
+        let window = crate::plugins::builtin::phone::session::SNAPSHOT_MESSAGE_WINDOW;
+        let (total, messages) = self.transcript_json_window(window).await;
         let stats = self.session_stats().await;
         let context_usage = self.context_usage().await;
         let session_name = self.session_name().await;
@@ -2382,6 +2458,10 @@ impl AgentSession {
                 "thinkingLevel": self.current_thinking().wire_key(),
                 "isStreaming": self.is_streaming(),
                 "isCompacting": self.is_compacting(),
+                "steeringMode": self.steering_mode(),
+                "followUpMode": self.follow_up_mode(),
+                "autoCompactionEnabled": self.auto_compaction_enabled(),
+                "autoRetryEnabled": self.auto_retry_enabled(),
                 "sessionFile": session_file,
                 "sessionId": self.session_id(),
                 "sessionName": session_name,
@@ -2396,9 +2476,17 @@ impl AgentSession {
                     "cacheRead": stats.tokens.cache_read,
                     "cacheWrite": stats.tokens.cache_write,
                 },
+                "statusCells": self.phone_status_cells(),
             }),
         );
         snapshot.insert("messages".to_owned(), serde_json::Value::Array(messages));
+        // The array above is already the tail window; the total lets the
+        // bridge keep its `historyTruncated`/`totalMessageCount` contract.
+        snapshot.insert(
+            "historyTruncated".to_owned(),
+            serde_json::Value::Bool(total > window),
+        );
+        snapshot.insert("totalMessageCount".to_owned(), serde_json::json!(total));
         snapshot.insert("liveAssistantMessage".to_owned(), serde_json::Value::Null);
         snapshot.insert("liveTools".to_owned(), serde_json::Value::Array(Vec::new()));
         snapshot.insert("commands".to_owned(), serde_json::Value::Array(commands));
@@ -2411,15 +2499,22 @@ impl AgentSession {
         let session_name = self.session_name().await;
         let label = session_name.unwrap_or_else(|| "Current CLI session".to_owned());
         let has_pending_ui_request = self.phone_has_pending_ui_request("parent-session");
+        let pending_ui_request = self.phone_pending_ui_request_info("parent-session");
+        let last_activity_at = self
+            .last_message_timestamp_ms()
+            .await
+            .unwrap_or_else(|| phone_now_ms() as i64);
         let mut sessions = vec![serde_json::json!({
             "id": "parent-session",
             "label": label,
             "kind": "parent",
             "sessionId": self.session_id(),
             "cwd": self.cwd.display().to_string(),
-            "lastActivityAt": phone_now_ms(),
+            "lastActivityAt": last_activity_at,
             "isStreaming": self.is_streaming(),
             "hasPendingUiRequest": has_pending_ui_request,
+            "pendingUiRequest": pending_ui_request,
+            "messageCount": self.message_count().await,
             "model": {
                 "id": model.id,
                 "name": model.name,
@@ -2437,6 +2532,7 @@ impl AgentSession {
                     "lastActivityAt": summary.last_activity_at,
                     "isStreaming": summary.is_streaming,
                     "hasPendingUiRequest": summary.has_pending_ui_request,
+                    "pendingUiRequest": summary.pending_ui_request,
                     "messageCount": summary.message_count,
                     "model": summary.model,
                 }));

@@ -4,10 +4,24 @@
 //! host-neutral: the WebSocket transport, session bridge and catalog
 //! subscription stay in the host.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// The bridge's default session id (the CLI parent session).
 pub const PARENT_SESSION_ID: &str = "parent-session";
+
+/// One workspace directory advertised in the agent `hello` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDescriptor {
+    /// Stable id; the resolved absolute path is used as the id.
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
 
 /// Capabilities advertised in the agent `hello` frame.
 pub const AGENT_CAPABILITIES: [&str; 5] = [
@@ -27,6 +41,7 @@ pub fn hello_frame(
     cwd: Option<&str>,
     has_pending_ui_request: bool,
     last_activity_at: i64,
+    workspaces: &[WorkspaceDescriptor],
 ) -> Value {
     json!({
         "type": "hello",
@@ -36,6 +51,7 @@ pub fn hello_frame(
         "platform": platform,
         "capabilities": AGENT_CAPABILITIES,
         "customEvents": ["phone.custom.*"],
+        "workspaces": workspaces,
         "sessions": [{
             "id": PARENT_SESSION_ID,
             "label": device_name,
@@ -53,7 +69,7 @@ pub fn session_upsert_frame(row: &Value) -> Option<Value> {
     if id == PARENT_SESSION_ID {
         return None;
     }
-    Some(json!({
+    let mut frame = json!({
         "type": "session-upsert",
         "session": {
             "id": id,
@@ -63,12 +79,18 @@ pub fn session_upsert_frame(row: &Value) -> Option<Value> {
             "cwd": row.get("cwd").cloned().unwrap_or(Value::Null),
             "model": row.get("model").cloned().unwrap_or(Value::Null),
             "thinkingLevel": row.get("thinkingLevel").cloned().unwrap_or(Value::Null),
-            "isStreaming": row.get("isStreaming").cloned().unwrap_or_else(|| json!(false)),
-            "hasPendingUiRequest": row.get("hasPendingUiRequest").cloned().unwrap_or_else(|| json!(false)),
+            "isStreaming": row.get("isStreaming").cloned().unwrap_or(Value::Bool(false)),
+            "hasPendingUiRequest": row.get("hasPendingUiRequest").cloned().unwrap_or(Value::Bool(false)),
             "lastActivityAt": row.get("lastActivityAt").cloned().unwrap_or(Value::Null),
             "messageCount": row.get("messageCount").cloned().unwrap_or_else(|| json!(0)),
         }
-    }))
+    });
+    if let Some(pending) = row.get("pendingUiRequest").filter(|value| !value.is_null()) {
+        if let Some(session) = frame.get_mut("session").and_then(Value::as_object_mut) {
+            session.insert("pendingUiRequest".to_owned(), pending.clone());
+        }
+    }
+    Some(frame)
 }
 
 /// A `session-remove` frame for one stale pool session.

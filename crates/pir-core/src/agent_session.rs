@@ -113,6 +113,11 @@ mod stats;
 // Gated on `sdk`: without the facade nothing else reaches these.
 #[cfg(feature = "sdk")]
 pub(crate) use stats::{add_stored_message_to_stats, add_usage_to_stats};
+// `settings.images.blockImages` request filtering (upstream
+// `convertToLlmWithBlockImages`): shared by the session and print hosts.
+// `#[doc(hidden)] pub`: the unit suite pins the pure transform.
+#[doc(hidden)]
+pub mod block_images;
 mod stream;
 mod tool_repair;
 mod tools;
@@ -220,6 +225,8 @@ pub use prompt_loop::trim_ephemeral_history;
 pub use prompt_loop::EphemeralTrim;
 pub use prompt_loop::PromptPreflight;
 pub use prompt_loop::RunAdmission;
+#[cfg(feature = "sdk")]
+pub(crate) use prompt_loop::SessionBusyError;
 pub use prompt_loop::{EPHEMERAL_HISTORY_MAX_MESSAGES, EPHEMERAL_HISTORY_MAX_TOKENS};
 pub use providers::serialize_scoped_models;
 pub use queue::ClearedQueue;
@@ -239,6 +246,7 @@ pub use session_commands::{
     record_session_command_action, take_session_command_actions, take_session_command_actions_for,
     NavigateSummaryBinding, NavigateSummaryOutcome, PreparedNavigateTree, SessionCommandAction,
     SessionCommandActionEntry, SessionCommandStep, SessionOrigin, SessionReloadOutcome,
+    SlashCommandResult,
 };
 #[doc(hidden)]
 pub use session_ctx::{fragment_cache_stats_for_test, reset_fragment_cache_stats_for_test};

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use pir::plugins::builtin::{builtin_names, instantiate_builtin};
 use pir::plugins::plugin::{AgentPlugin, PluginRegistrations, RegistrationContext, ToolBackend};
 use pir::plugins::registry::{PluginRegistry, RegisteredPlugin, RESERVED_KEYBINDING_IDS};
+use pir::plugins::{EventInterest, PluginEvent, PluginFuture, PluginHost};
 
 fn registered_plugin_for_test(
     plugin: std::sync::Arc<dyn AgentPlugin>,
@@ -20,6 +21,7 @@ fn registered_plugin_for_test(
     RegisteredPlugin {
         info: plugin.info().clone(),
         registrations,
+        source: 0,
     }
 }
 
@@ -257,24 +259,15 @@ fn cli_paths_come_first_then_project_then_global() {
         PathBuf::from("C:/u/.pi/agent/extensions"),
     ];
     let ordered = order_extension_paths(&cli, &defaults, false);
-    // Default-enabled factory builtins are appended AFTER the discovered file
-    // paths (upstream package-manager.ts:986-1001): `builtin:subagent` dedups
-    // into its CLI position, the default paths follow, then the remaining
-    // DEFAULT-ON builtins in factory order. The default plan is deliberately
-    // `subagent`, `mode` and the two mode plugins (`foreman`, `plan`), plus
-    // `todo` — every other builtin (`mcp`, `codemode`, `context-mode`,
-    // `tool-search`, `tool-repair`, `memory`, `phone`) is named-on-demand and
-    // therefore absent here.
-    assert_eq!(ordered.len(), 8);
+    // No builtin is default-enabled (upstream pi ships no default
+    // extensions): the ordered plan is the CLI path first, then the discovered
+    // defaults. An explicit `-e builtin:<name>` still dedups into its CLI
+    // position.
+    assert_eq!(ordered.len(), 4);
     assert_eq!(ordered[0], PathBuf::from("cli.ts"));
     assert_eq!(ordered[1], builtin("subagent"));
     assert_eq!(ordered[2], PathBuf::from("D:/proj/.pi/extensions"));
     assert_eq!(ordered[3], PathBuf::from("C:/u/.pi/agent/extensions"));
-
-    assert_eq!(ordered[4], builtin("mode"));
-    assert_eq!(ordered[5], builtin("foreman"));
-    assert_eq!(ordered[6], builtin("plan"));
-    assert_eq!(ordered[7], builtin("todo"));
 
     let cli_only = order_extension_paths(&cli, &defaults, true);
     assert_eq!(cli_only, cli);
@@ -305,7 +298,7 @@ fn compiled_out_builtins_name_their_cargo_feature() {
         ("tool-repair", "tool-repair"),
         ("tool-search", "tool-search"),
         ("mcp", "mcp"),
-        ("codemode", "extensions"),
+        ("codemode", "codemode"),
         ("todo", "todo"),
         ("memory", "memory"),
     ] {
@@ -480,6 +473,7 @@ fn candidate(info: PluginInfo) -> RegisteredPlugin {
     RegisteredPlugin {
         info,
         registrations: empty_registrations(),
+        source: 0,
     }
 }
 
@@ -598,4 +592,152 @@ fn package_path_match_is_case_insensitive_and_component_exact() {
     assert!(is_js_package_path(path, "pi-subagents"));
     // A partial component must not match.
     assert!(!is_js_package_path(path, "pi-subagent"));
+}
+
+// ---------------------------------------------------------------------------
+// Host build: same-path candidates are retained by SOURCE, not by path
+// ---------------------------------------------------------------------------
+
+/// A plugin whose registration can fail, with a configurable identity and an
+/// event recorder. Two instances can share one `info.path`, which is the
+/// ambiguity the host's dispatch retain must not resolve by path.
+struct TwinPlugin {
+    info: PluginInfo,
+    fail_register: bool,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl AgentPlugin for TwinPlugin {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, _ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        if self.fail_register {
+            return Err(std::io::Error::other("twin registration failed").into());
+        }
+        Ok(())
+    }
+
+    fn events(&self) -> EventInterest {
+        EventInterest::List(vec!["probe_event".to_owned()])
+    }
+
+    fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
+        let seen = std::sync::Arc::clone(&self.seen);
+        let name = event.name.to_string();
+        Box::pin(async move {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(name);
+            PluginEventOutcome::None
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_twin_sharing_a_path_is_not_retained_for_dispatch() {
+    let ok_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failed_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let twin_path = "<inline:same-path-twin>";
+    let ok = std::sync::Arc::new(TwinPlugin {
+        info: PluginInfo {
+            name: "ok-twin".to_owned(),
+            path: twin_path.to_owned(),
+            replaceable: false,
+        },
+        fail_register: false,
+        seen: std::sync::Arc::clone(&ok_seen),
+    });
+    let failed = std::sync::Arc::new(TwinPlugin {
+        info: PluginInfo {
+            name: "failed-twin".to_owned(),
+            path: twin_path.to_owned(),
+            replaceable: false,
+        },
+        fail_register: true,
+        seen: std::sync::Arc::clone(&failed_seen),
+    });
+
+    let host = PluginHost::build(None, vec![ok, failed]);
+    let mut payload = serde_json::json!({ "type": "probe_event" });
+    host.emit_native("probe_event", &mut payload).await;
+
+    assert_eq!(
+        *ok_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec!["probe_event".to_owned()]
+    );
+    assert!(
+        failed_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "a failed plugin must not receive events just because a sibling shares its path"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// mode_registry: `pi.registerMode` strings are interned across rebuilds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn register_mode_strings_are_interned_across_rebuilds() {
+    use pir::plugins::mode_registry::mode_definition_from_json;
+
+    let definition = serde_json::json!({
+        "label": "custom-label",
+        "section": "custom_section",
+        "evidence": { "tool": "submit_evidence", "judgeAgent": "reviewer" },
+        "allowedTools": ["read", "bash"],
+    });
+    let first = mode_definition_from_json(&definition).expect("first parse");
+    let second = mode_definition_from_json(&definition).expect("second parse");
+
+    let first_evidence = first.evidence.expect("evidence");
+    let second_evidence = second.evidence.expect("evidence");
+    assert!(
+        std::ptr::eq(first_evidence.tool, second_evidence.tool),
+        "the same evidence tool must reuse the interned static"
+    );
+    assert!(
+        std::ptr::eq(first_evidence.judge_agent, second_evidence.judge_agent),
+        "the same judge agent must reuse the interned static"
+    );
+    assert!(
+        std::ptr::eq(first.allowed_tools[0], second.allowed_tools[0]),
+        "the same allowed tool must reuse the interned static"
+    );
+    assert!(
+        std::ptr::eq(first.allowed_tools[1], second.allowed_tools[1]),
+        "the same allowed tool must reuse the interned static"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// check_handoff: the CLI `--check` handoff is one-shot and read-only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_handoff_is_one_shot_without_mutating_the_environment() {
+    let value = "pir-check-handoff-once-probe";
+    std::env::set_var("PIR_CHECK", value);
+    assert!(pir::check_handoff::check_handoff_pending());
+    assert_eq!(
+        pir::check_handoff::take_check_handoff().as_deref(),
+        Some(value)
+    );
+    assert!(
+        !pir::check_handoff::check_handoff_pending(),
+        "the same value is not handed out twice"
+    );
+    assert_eq!(pir::check_handoff::take_check_handoff(), None);
+    assert_eq!(
+        std::env::var("PIR_CHECK").as_deref(),
+        Ok(value),
+        "consumption must not remove the process variable"
+    );
+    std::env::remove_var("PIR_CHECK");
+    assert!(!pir::check_handoff::check_handoff_pending());
 }

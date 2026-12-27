@@ -572,7 +572,7 @@ fn builtin_agents_are_offered_only_when_no_agent_files_exist() {
 }
 
 #[test]
-fn builtin_reviewer_states_the_json_verdict_contract() {
+fn builtin_reviewer_states_the_verdict_contract() {
     let empty = TempDir::new("reviewer-contract");
     let user_dir = empty.0.join("user-agents");
     let builtins = discover_agents(&empty.0, AgentScope::User, &user_dir);
@@ -582,30 +582,32 @@ fn builtin_reviewer_states_the_json_verdict_contract() {
         .find(|agent| agent.name == "reviewer")
         .expect("the shipped agents include the reviewer");
 
-    // The foreman gate machine-reads the first line, so the shipped prompt
-    // must spell out the exact JSON contract instead of leaving the reviewer
-    // to invent its own format.
-    assert!(
-        reviewer.system_prompt.contains(
-            r#"{"verdict":"PASS"|"FAIL","visual":"verified"|"not_checked","evidence":"one sentence"}"#
-        ),
-        "reviewer.md must document the JSON verdict line: {}",
-        reviewer.system_prompt
-    );
-    assert!(
-        reviewer
-            .system_prompt
-            .contains("`visual` is `verified` only"),
-        "reviewer.md must define when visual=verified is allowed"
-    );
+    // The foreman gate reads the first line (a plain PASS/FAIL token, with the
+    // legacy JSON verdict still accepted by the parser), and the parent submits
+    // the verdict through `submit_evidence`. The shipped prompt must state that
+    // contract instead of leaving the reviewer to invent its own format.
     let prompt = &reviewer.system_prompt;
+    assert!(
+        prompt.contains("Output format (the first line is read by the parent agent):")
+            && prompt.contains("\nPASS\n")
+            && prompt.contains("\nFAIL\n"),
+        "reviewer.md must document the PASS/FAIL verdict line: {prompt}"
+    );
+    assert!(
+        prompt.contains("`visual: verified`") && prompt.contains("otherwise omit it"),
+        "reviewer.md must define when visual: verified is allowed: {prompt}"
+    );
+    assert!(
+        prompt.contains("`submit_evidence` tool") && prompt.contains("keep the verdict line exact"),
+        "reviewer.md must point at submit_evidence and the exact verdict line: {prompt}"
+    );
     for requirement in [
         "first execution cycle",
         "first scheduled callback after loading the page",
         "menu or idle frame before user input",
         "worker claims do not substitute for execution",
         "return FAIL and explain why",
-        "runtime command, its result, and the behavior you",
+        "runtime command, its result, and the\n  behavior you observed",
         "task's authorized build, test, and smoke commands",
         "not itself authorization",
         "Do NOT modify",
@@ -2215,20 +2217,30 @@ fn subagent_builtin_is_registered_and_replaceable() {
 }
 
 #[test]
-fn loader_enables_builtins_by_default_with_settings_exclusion() {
-    // Default: every factory builtin is on the path plan without -e.
+fn loader_keeps_the_default_plan_empty_and_settings_exclusion_works() {
+    // Default: no factory builtin is on the path plan without -e (upstream pi
+    // ships no default extensions; every builtin is named on demand).
     let ordered = pir::plugins::order_extension_paths(&[], &[], false);
-    // The default plan is `subagent`, `mode`, `todo`; `mcp` is default-off now
-    // (see the `pir-builtins` crate docs), so this fixture uses `todo` as the
-    // second default-on builtin instead.
-    assert!(ordered.contains(&PathBuf::from("builtin:subagent")));
-    assert!(ordered.contains(&PathBuf::from("builtin:todo")));
+    assert!(
+        ordered.is_empty(),
+        "the default plan must carry no builtins: {ordered:?}"
+    );
 
-    // Exclusion: disabledBuiltinExtensions removes a builtin even when the
-    // default enablement added it.
+    // An explicit `-e builtin:<name>` is the way to add one, and
+    // `disabledBuiltinExtensions` removes it again.
+    let named = pir::plugins::order_extension_paths(
+        &[
+            PathBuf::from("builtin:subagent"),
+            PathBuf::from("builtin:todo"),
+        ],
+        &[],
+        false,
+    );
+    assert!(named.contains(&PathBuf::from("builtin:subagent")));
+    assert!(named.contains(&PathBuf::from("builtin:todo")));
     let mut disabled = std::collections::BTreeSet::new();
     disabled.insert("subagent".to_owned());
-    let filtered = pir::plugins::filter_disabled_builtins(&ordered, &disabled);
+    let filtered = pir::plugins::filter_disabled_builtins(&named, &disabled);
     assert!(!filtered.contains(&PathBuf::from("builtin:subagent")));
     assert!(filtered.contains(&PathBuf::from("builtin:todo")));
 

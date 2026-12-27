@@ -4,6 +4,16 @@
 用独立 reviewer 为每个结果设闸门，并以有界返工循环收尾。三个设置在此默认之上
 叠加持久化、审批、隔离和脱离式运行。
 
+裁决是**提交的证据**，而不是解析出来的 reviewer 文字：模型调用 `submit_evidence` 工具
+提交 `verdict`（`pass`/`fail`）与 `summary`，只有当 judge agent 最近一次 `subagent`
+调用也成功时，门才接受 `pass`。foreman 通过 `EvidenceSpec::foreman()`（工具
+`submit_evidence`、judge `reviewer`）选用这套机制；它并不专属于 foreman —— 任何用
+`ModeDefinition::evidence(EvidenceSpec { tool, judge_agent })` 注册的模式，都会在
+自己的工具与 judge 名下获得同样的 worker 世代、三次提醒预算、journal 重放和交付报告。
+要定义自己的这类模式，用 `evidence_with_procedure(spec)`，共享流程就会按你的 judge 与
+工具来写；见[定义自己的证据模式](builtins.md#定义自己的证据模式)和可运行的
+`examples/evidence_mode.rs`。
+
 实现：`crates/pir-builtin-mode/`（纯域：`mode.rs` 的 `ModeId` label、`Phase`，
 `delegation.rs`、`settings.rs`、`approvals.rs`、`journal.rs`、`plan_file.rs`、
 `panel.rs`）、`crates/pir-core/src/plugins/builtin/mode/` 里的模式*宿主*，

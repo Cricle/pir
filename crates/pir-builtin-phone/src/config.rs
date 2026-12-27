@@ -31,7 +31,7 @@ pub const MAX_CUSTOM_EVENTS: usize = 32;
 pub const MAX_CUSTOM_EVENT_NAME_BYTES: usize = 128;
 
 /// Host events the bridge maps to phone envelopes.
-pub const PHONE_HOST_EVENT_NAMES: [&str; 16] = [
+pub const PHONE_HOST_EVENT_NAMES: [&str; 18] = [
     "agent_start",
     "agent_end",
     "message_start",
@@ -48,6 +48,10 @@ pub const PHONE_HOST_EVENT_NAMES: [&str; 16] = [
     "extension_ui_request",
     "response",
     "status",
+    // The phone `bash`/background surface: streamed shell output and the
+    // completion of a detached background tool call.
+    "bash_execution_update",
+    "background_tool_end",
 ];
 
 /// Resolved remote connection settings.
@@ -58,6 +62,9 @@ pub struct RemoteConfig {
     pub device_id: String,
     pub device_name: String,
     pub reconnect: bool,
+    /// Extra workspace directories advertised to the phone (`--workspace`).
+    /// The process working directory is always advertised first by the host.
+    pub workspaces: Vec<String>,
 }
 
 /// Device identity persisted in [`DEVICE_FILE`].
@@ -120,9 +127,12 @@ impl std::error::Error for ConfigError {}
 impl RemoteConfig {
     /// Resolve configuration from CLI arguments and host-provided inputs.
     ///
-    /// Precedence matches the engine copy: arguments beat environment values,
-    /// which beat stored state. A stored device id is only consulted when no
-    /// device id was supplied, and its name replaces an empty/default name.
+    /// Precedence: an argument beats an environment value, which beats stored
+    /// state. Both forms of the argument count — `--token <value>` / `--token=<value>`
+    /// and a bare positional token — so a positional token overwrites a token
+    /// inherited from `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` instead of being
+    /// dropped. A stored device id is only consulted when no device id was
+    /// supplied, and its name replaces an empty/default name.
     pub fn resolve(args: &str, inputs: &ConfigInputs) -> Result<Self, ConfigError> {
         let mut server_url = inputs.env_server_url.clone().unwrap_or_default();
         let mut token = inputs
@@ -136,6 +146,7 @@ impl RemoteConfig {
             .unwrap_or_else(|| inputs.default_device_name.clone());
         let mut device_id = inputs.env_device_id.clone().unwrap_or_default();
         let mut reconnect = true;
+        let mut workspaces: Vec<String> = Vec::new();
 
         let tokens: Vec<&str> = args.split_whitespace().collect();
         let mut index = 0;
@@ -156,6 +167,13 @@ impl RemoteConfig {
                 }
                 "--device-id" if index + 1 < tokens.len() => {
                     device_id = tokens[index + 1].to_owned();
+                    index += 2;
+                }
+                "--workspace" | "--cwd" if index + 1 < tokens.len() => {
+                    let workspace = tokens[index + 1].trim();
+                    if !workspace.is_empty() && !workspaces.iter().any(|entry| entry == workspace) {
+                        workspaces.push(workspace.to_owned());
+                    }
                     index += 2;
                 }
                 "--no-reconnect" => {
@@ -182,11 +200,25 @@ impl RemoteConfig {
                     device_id = value["--device-id=".len()..].to_owned();
                     index += 1;
                 }
+                value if value.starts_with("--workspace=") || value.starts_with("--cwd=") => {
+                    let workspace = value
+                        .split_once('=')
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    if !workspace.is_empty() && !workspaces.iter().any(|entry| entry == workspace) {
+                        workspaces.push(workspace.to_owned());
+                    }
+                    index += 1;
+                }
                 value if !value.starts_with('-') && is_server_url(value) => {
                     server_url = value.to_owned();
                     index += 1;
                 }
-                value if !value.starts_with('-') && token.is_empty() => {
+                // A bare positional token is an explicit argument, so it
+                // overwrites a token inherited from the environment. The
+                // device token can never be mistaken for a URL: `is_server_url`
+                // requires a `ws(s)://` / `http(s)://` scheme.
+                value if !value.starts_with('-') => {
                     token = value.to_owned();
                     index += 1;
                 }
@@ -225,6 +257,7 @@ impl RemoteConfig {
             device_id,
             device_name,
             reconnect,
+            workspaces,
         })
     }
 

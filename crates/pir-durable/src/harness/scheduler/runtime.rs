@@ -109,6 +109,24 @@ impl TaskRuntimeError {
     fn as_storage(&self) -> StorageError {
         StorageError::Request(crate::errors::StorageRequestError::new(self.to_string()))
     }
+
+    /// Whether this rejection is the expected lifecycle outcome (the
+    /// invocation ended, the task became terminal, an abort mark won, or the
+    /// session closed) rather than a fault of the commit itself.
+    ///
+    /// Phase handlers use this to distinguish "the scheduler already owns the
+    /// next transition" from `Invalid`/`Storage`, which must surface instead
+    /// of being silently discarded.
+    pub fn releases_task(&self) -> bool {
+        matches!(
+            self,
+            Self::Ended { .. }
+                | Self::Closed
+                | Self::Terminal { .. }
+                | Self::NotRunning { .. }
+                | Self::AbortMarked { .. }
+        )
+    }
 }
 
 // ─── Runtime ────────────────────────────────────────────────────────────────
@@ -476,7 +494,7 @@ impl TaskRuntime {
     ///
     /// Rejects for a task another task owns. The owner's own cleanup keeps a
     /// `restart` mark.
-    pub async fn abort_owned(&self, id: TaskId, _context: Context) -> Result<(), TaskRuntimeError> {
+    pub async fn abort_owned(&self, id: TaskId, context: Context) -> Result<(), TaskRuntimeError> {
         self.check_live()?;
         let Some(record) = self.inner.read_task(id).await? else {
             return Err(TaskRuntimeError::Invalid(format!(
@@ -493,7 +511,25 @@ impl TaskRuntime {
             return Ok(());
         }
         self.inner.abort(id, true).await?;
-        let _ = self.inner.wait_for_task(id).await?;
+        // The caller's abort must end the wait too: without the select, a
+        // cancelled run would keep waiting for a child the scheduler no
+        // longer advances, and the waiter entry would outlive the invocation.
+        let wait = self.inner.wait_for_task(id);
+        tokio::pin!(wait);
+        if let Some(signal) = context.signal() {
+            tokio::select! {
+                result = &mut wait => {
+                    let _ = result?;
+                }
+                _ = signal.cancelled() => {
+                    return Err(TaskRuntimeError::Invalid(
+                        "wait context was aborted".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            let _ = wait.await?;
+        }
         Ok(())
     }
 

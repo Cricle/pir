@@ -30,7 +30,9 @@ pub use service::{MemoryConfig, MemoryService, MemoryStoreMode, MemoryWriteMode}
 pub use tool::MemoryTool;
 // The builtin's identity strings are owned by the engine-free crate: the tool
 // name is also the persistence key, so a second copy could drift.
-pub use pir_builtin_memory::{COMMAND_NAME, PLUGIN_NAME, TOOL_NAME};
+pub use pir_builtin_memory::{COMMAND_NAME, TOOL_NAME};
+/// `builtin:memory` name (the `builtin:` prefix is added by [`PluginInfo`]).
+pub const PLUGIN_NAME: &str = pir_plugin_api::builtin_names::MEMORY;
 
 pub struct MemoryPlugin {
     info: PluginInfo,

@@ -403,10 +403,6 @@ fn help_lists_pi_environment_variables() {
         "PI_SKIP_VERSION_CHECK",
         "PI_TELEMETRY",
         "PI_SHARE_VIEWER_URL",
-        "PIR_TOKIO_WORKERS",
-        "PIR_TOKIO_MAX_BLOCKING",
-        "PIR_ENV_DAEMON_WORKERS",
-        "PIR_ENV_DAEMON_MAX_LONG_REQUESTS",
     ];
     for help_flag in ["--help", "-h"] {
         let output = run(&[help_flag]);
@@ -422,13 +418,20 @@ fn help_lists_pi_environment_variables() {
                 "pir {help_flag} omitted {variable}:\n{text}"
             );
         }
-        // The blocking-pool default is clamped to a floor of 4 (two per core
-        // on a 1-2 core device), not only capped at 32; the help must match
-        // `tokio_max_blocking_threads_from`.
-        assert!(
-            text.contains("min 4, max 32"),
-            "pir {help_flag} must state the blocking-pool floor and ceiling:\n{text}"
-        );
+        // Internal runtime sizing knobs (main tokio runtime and env-daemon
+        // workers) are documented in docs/environment-variables.md, not in the
+        // user-facing help: upstream pi's help section lists no such keys.
+        for internal in [
+            "PIR_TOKIO_WORKERS",
+            "PIR_TOKIO_MAX_BLOCKING",
+            "PIR_ENV_DAEMON_WORKERS",
+            "PIR_ENV_DAEMON_MAX_LONG_REQUESTS",
+        ] {
+            assert!(
+                !text.contains(internal),
+                "pir {help_flag} must not list internal knob {internal}:\n{text}"
+            );
+        }
     }
 }
 

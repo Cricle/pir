@@ -2,11 +2,190 @@ import { buildPromptPayload, clearAttachments, syncAttachmentsWithPrompt } from 
 import { replacePromptRange } from "./autocomplete.js";
 import { renderCommandSuggestions } from "./autocomplete-controller.js";
 import { LOCAL_COMMAND_NAMES, THINKING_LEVELS } from "./constants.js";
+import { openModelPicker } from "./picker.js";
 import { el, state } from "./state.js";
 import { openSheet } from "./sheet-navigation.js";
-import { refreshAll, requestReload, sendLocalCommand, sendRpc } from "./transport.js";
-import { autoResizeTextarea, renderHeader, setFollowLatest, showToast } from "./ui.js";
-import { clearSnapshotView, renderMessages } from "./messages.js";
+import { readSessionCursor, refreshAll, requestModels, requestReload, sendLocalCommand, sendRpc } from "./transport.js";
+import { autoResizeTextarea, renderHeader, setFollowLatest, showToast, updateComposerState } from "./ui.js";
+import { clearSnapshotView, renderMessages, renderPendingMessages } from "./messages.js";
+
+const DRAFT_PREFIX = "pi-phone-draft:";
+const OFFLINE_QUEUE_PREFIX = "pi-phone-offline:";
+let draftTimer = null;
+
+function draftKey(sessionId) {
+  return `${DRAFT_PREFIX}${sessionId || "none"}`;
+}
+
+/** Debounced draft save; bound to composer input. */
+export function scheduleDraftSave() {
+  if (draftTimer) clearTimeout(draftTimer);
+  // Capture the session now: switching within the debounce window must not
+  // write the old composer text into the new session's draft key.
+  const sessionId = state.activeSessionId;
+  draftTimer = window.setTimeout(() => {
+    draftTimer = null;
+    saveDraftNow(sessionId);
+  }, 250);
+}
+
+/** Persist the composer text for the active session (localStorage). */
+export function saveDraftNow(sessionId = state.activeSessionId) {
+  if (!el.promptInput) return;
+  try {
+    const text = el.promptInput.value;
+    if (text.trim()) localStorage.setItem(draftKey(sessionId), text);
+    else localStorage.removeItem(draftKey(sessionId));
+  } catch {
+    // Storage full or disabled: drafts are a convenience, never an error.
+  }
+}
+
+/** Restore a saved draft when switching sessions (optionally only if empty). */
+export function restoreDraftForSession(sessionId, { onlyIfEmpty = false } = {}) {
+  if (!el.promptInput) return false;
+  let text = "";
+  try {
+    text = localStorage.getItem(draftKey(sessionId)) || "";
+  } catch {
+    return false;
+  }
+  if (!text) return false;
+  // Attachments live in memory only. A draft restored after a reload can
+  // contain image tokens whose files are gone; never send those literally.
+  const validTokens = new Set((state.attachments || []).map((attachment) => attachment.token));
+  text = text.replace(/⟦img\d+⟧|\{img\d*\}/g, (token) => (validTokens.has(token) ? token : ""));
+  text = text.replace(/[ 	]{2,}/g, " ").trimStart();
+  if (!text) return false;
+  if (onlyIfEmpty && el.promptInput.value.trim()) return false;
+  el.promptInput.value = text;
+  autoResizeTextarea();
+  renderCommandSuggestions();
+  return true;
+}
+
+export function clearDraft(sessionId = state.activeSessionId) {
+  try {
+    localStorage.removeItem(draftKey(sessionId));
+  } catch {
+    // ignore
+  }
+}
+
+function offlineQueueKey(sessionId) {
+  return `${OFFLINE_QUEUE_PREFIX}${sessionId || "none"}`;
+}
+
+function readOfflineQueue(sessionId) {
+  try {
+    const raw = localStorage.getItem(offlineQueueKey(sessionId));
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry) => entry && typeof entry.text === "string" && entry.text.trim())
+      .map((entry) => ({
+        id: typeof entry.id === "string" && entry.id ? entry.id : `offline-${Math.random().toString(36).slice(2, 10)}`,
+        text: entry.text,
+        createdAt: Number(entry.createdAt) || 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineQueue(sessionId, queue) {
+  try {
+    if (queue.length) localStorage.setItem(offlineQueueKey(sessionId), JSON.stringify(queue));
+    else localStorage.removeItem(offlineQueueKey(sessionId));
+    return true;
+  } catch {
+    // Storage full or disabled: report failure so the caller keeps the draft
+    // instead of clearing the composer for a message that was not saved.
+    return false;
+  }
+}
+
+/** Load the active session's saved offline prompts into the composer strip. */
+export function loadOfflineQueue(sessionId = state.activeSessionId) {
+  state.offlineQueue = sessionId ? readOfflineQueue(sessionId) : [];
+  renderPendingMessages();
+}
+
+/** Save a prompt that could not be sent because the relay socket was down. */
+function queueOfflinePrompt(text, sessionId = state.activeSessionId) {
+  if (!sessionId || !String(text || "").trim()) return false;
+  const queue = readOfflineQueue(sessionId);
+  queue.push({
+    id: `offline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    text: String(text),
+    createdAt: Date.now(),
+  });
+  if (!writeOfflineQueue(sessionId, queue)) return false;
+  if (sessionId === state.activeSessionId) {
+    state.offlineQueue = queue;
+    renderPendingMessages();
+  }
+  return true;
+}
+
+/** Drop one saved offline prompt (explicit user action). */
+export function removeOfflinePrompt(id, sessionId = state.activeSessionId) {
+  if (!sessionId) return;
+  const queue = readOfflineQueue(sessionId).filter((entry) => entry.id !== id);
+  if (!writeOfflineQueue(sessionId, queue)) {
+    showToast("The saved-message queue could not be updated.", "error");
+    return;
+  }
+  if (sessionId === state.activeSessionId) {
+    state.offlineQueue = queue;
+    renderPendingMessages();
+  }
+}
+
+/**
+ * Send one saved offline prompt after a reconnect. Never called automatically:
+ * reconnecting must not run a prompt the user has not confirmed.
+ */
+export function sendOfflinePrompt(id, sessionId = state.activeSessionId) {
+  if (!sessionId || sessionId !== state.activeSessionId) {
+    showToast("Select the session that owns this message first.", "error");
+    return;
+  }
+  const entry = readOfflineQueue(sessionId).find((item) => item.id === id);
+  if (!entry) return;
+  if (state.socket?.readyState !== WebSocket.OPEN) {
+    showToast("Still offline. Reconnect before sending.", "error");
+    return;
+  }
+  if (state.selectionSocket !== state.socket) {
+    showToast("Still reconnecting to this session. Try again in a moment.", "error");
+    return;
+  }
+  const message = entry.text.trim();
+  const sent = sendRpc({ type: "prompt", message });
+  if (!sent) {
+    showToast("Could not send. The message is still saved.", "error");
+    return;
+  }
+  removeOfflinePrompt(id, sessionId);
+
+  const streaming = Boolean(state.status?.isStreaming || state.snapshotState?.isStreaming);
+  if (!streaming) {
+    state.messages.push({
+      id: `local-user-${Date.now()}`,
+      kind: "user",
+      meta: "just now",
+      text: message,
+      rawContent: message,
+      imageCount: 0,
+    });
+    setFollowLatest(true);
+    renderMessages({ forceScroll: true });
+  } else {
+    renderPendingMessages();
+  }
+  showToast("Sent saved message.");
+}
 
 function parseLocalCommandInput(text) {
   const match = String(text || "").match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
@@ -182,7 +361,7 @@ export function tryHandleLocalCommand(text, { hasAttachments = false } = {}) {
     if (args && THINKING_LEVELS.includes(args)) {
       sendRpc({ type: "set_thinking_level", level: args });
     } else {
-      openSheet("thinking");
+      openModelPicker();
     }
     return "handled";
   }
@@ -193,13 +372,11 @@ export function tryHandleLocalCommand(text, { hasAttachments = false } = {}) {
       if (match) {
         sendRpc({ type: "set_model", provider: match.provider, modelId: match.id });
       } else {
-        openSheet("models");
-        sendRpc({ type: "get_available_models" });
-        showToast("Model not found locally. Pick one from the sheet.", "error");
+        openModelPicker();
+        showToast("Model not found locally. Pick one from the list.", "error");
       }
     } else {
-      openSheet("models");
-      sendRpc({ type: "get_available_models" });
+      openModelPicker();
     }
     return "handled";
   }
@@ -255,16 +432,22 @@ export async function submitPrompt({ steer = false } = {}) {
       el.promptInput.value = "";
       autoResizeTextarea();
       renderCommandSuggestions();
+      clearDraft();
     }
     return;
   }
 
   let promptPayload = { message: rawPrompt, images: [] };
+  state.composerBusy = true;
+  updateComposerState();
   try {
     promptPayload = await buildPromptPayload(rawPrompt);
   } catch (error) {
     showToast(error instanceof Error ? error.message : "Failed to read images", "error");
     return;
+  } finally {
+    state.composerBusy = false;
+    updateComposerState();
   }
 
   const message = promptPayload.message.trim();
@@ -278,6 +461,7 @@ export async function submitPrompt({ steer = false } = {}) {
         autoResizeTextarea();
         renderCommandSuggestions();
         clearAttachments();
+        clearDraft();
       }
       return;
     }
@@ -288,12 +472,31 @@ export async function submitPrompt({ steer = false } = {}) {
   // and, once delivered, as a real message). Inserting it optimistically here
   // as well would show it twice.
   const willQueue = steer || streaming;
-  sendRpc({
+  const sent = sendRpc({
     type: "prompt",
     message,
     ...(steer ? { streamingBehavior: "steer" } : streaming ? { streamingBehavior: "followUp" } : {}),
     ...(images.length ? { images } : {}),
   });
+  // A disconnected socket means the prompt never left. Keep it as an explicit
+  // "Pending offline" chip instead of silently dropping it; attachments and
+  // remote slash commands stay in the draft because they need a live socket.
+  if (!sent) {
+    if (!steer && images.length === 0 && message && !remoteSlashCommand) {
+      if (queueOfflinePrompt(message, state.activeSessionId)) {
+        el.promptInput.value = "";
+        autoResizeTextarea();
+        renderCommandSuggestions();
+        clearDraft();
+        showToast("You're offline. Saved as Pending offline.");
+      } else {
+        showToast("Offline, and the saved-message queue is unavailable. Your draft was kept.", "error");
+      }
+    } else {
+      showToast("Not connected to Pi. Your draft was kept.", "error");
+    }
+    return;
+  }
 
   if (!willQueue) {
     state.messages.push({
@@ -311,6 +514,18 @@ export async function submitPrompt({ steer = false } = {}) {
   autoResizeTextarea();
   renderCommandSuggestions();
   clearAttachments();
+  clearDraft();
+}
+
+/** One session-select envelope, carrying the replay cursor when one exists. */
+export function sessionSelectFrame(sessionId) {
+  const frame = { kind: "session-select", sessionId };
+  const cursor = readSessionCursor(sessionId);
+  if (cursor) {
+    frame.afterSeq = cursor.seq;
+    frame.epoch = cursor.epoch;
+  }
+  return frame;
 }
 
 export function prepareSessionSelection(sessionId) {
@@ -318,12 +533,99 @@ export function prepareSessionSelection(sessionId) {
     showToast("Not connected to Pi.", "error");
     return false;
   }
+  const target = (state.activeSessions || []).find((session) => session.id === sessionId);
+  if (target && target.online === false) {
+    // Keep the current transcript: blanking it for a selection the relay will
+    // reject leaves the phone with an empty view and a stale offline banner.
+    showToast("This session's device is offline. Reconnect it with /phone-start.", "error");
+    return false;
+  }
 
+  // Persist the outgoing session's text, then clear the composer so the
+  // incoming session's draft can restore once the relay acknowledges the
+  // switch (`sessions/selected`). The active id is deliberately NOT set here:
+  // a rejected select would otherwise leave the UI stuck on a dead session.
+  if (draftTimer) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
+  }
+  saveDraftNow();
+  el.promptInput.value = "";
+  autoResizeTextarea();
+  renderCommandSuggestions();
   clearSnapshotView();
   setFollowLatest(true);
+  // Mode approvals belong to the outgoing session: their ids are meaningless
+  // to the incoming one, and a card left on screen would send its decision to
+  // the newly selected session. Drop the queue and any in-flight approvals
+  // request; the incoming session's get_commands fills it again.
+  state.modeApprovals = [];
+  state.modeApprovalsError = null;
+  state.modeApprovalsLoading = false;
+  state.pendingSessionDeletePath = null;
+  state.sessionDeleteBusy = false;
+  state.sessionDeleteTarget = null;
+  state.review = null;
+  state.reviewLoading = false;
+  state.reviewError = null;
+  if (state.reviewRequestTimer) {
+    clearTimeout(state.reviewRequestTimer);
+    state.reviewRequestTimer = null;
+  }
+  if (
+    state.pendingModeRequest?.kind === "approvals" ||
+    state.pendingModeRequest?.kind === "approval-decision"
+  ) {
+    state.pendingModeRequest = null;
+  }
   renderHeader();
   renderMessages({ forceScroll: true });
-  state.socket.send(JSON.stringify({ kind: "session-select", sessionId }));
+  state.pendingLatestScroll = true;
+  state.pendingLatestSessionId = sessionId;
+  state.socket.send(JSON.stringify(sessionSelectFrame(sessionId)));
+  // The relay only proxies RPCs once a session is selected, so ask for the
+  // command/model catalog after the select rather than only on socket open.
+  sendRpc({ type: "get_commands" });
+  requestModels();
+  return true;
+}
+
+/**
+ * Start a new parallel session in the folder chosen on the phone. The relay
+ * routes `session-spawn` through the currently selected session's device; the
+ * agent's pool spawns the child in `workspacePath`. The PWA selects the newly
+ * announced catalog row once the agent upserts it.
+ */
+export function startNewSessionTask(workspacePath, model, mode) {
+  if (state.socket?.readyState !== WebSocket.OPEN) {
+    showToast("Not connected to Pi.", "error");
+    return false;
+  }
+  if (!state.activeSessionId) {
+    showToast("Connect a device and select a session first.", "error");
+    return false;
+  }
+  const workspace = String(workspacePath || "").trim();
+  if (!workspace) {
+    showToast("Choose a workspace folder first.", "error");
+    return false;
+  }
+  state.pendingNewSession = true;
+  state.pendingSpawnedLocalId = null;
+  state.pendingPreferredModel = model?.provider && model?.id
+    ? { provider: model.provider, id: model.id, name: model.name || model.id }
+    : null;
+  const modeLabel = String(mode || "").trim().toLowerCase();
+  state.pendingPreferredMode = modeLabel && modeLabel !== "normal" ? modeLabel : null;
+  state.socket.send(JSON.stringify({ kind: "session-spawn", workspace }));
+  window.setTimeout(() => {
+    if (!state.pendingNewSession) return;
+    state.pendingNewSession = false;
+    state.pendingSpawnedLocalId = null;
+    state.pendingPreferredModel = null;
+    state.pendingPreferredMode = null;
+  }, 12_000);
+  showToast(`Starting a new session in ${workspace}…`);
   return true;
 }
 

@@ -758,6 +758,61 @@ async fn no_session_wins_over_an_explicit_options_session() {
     );
 }
 
+/// The runtime's `session_dir` is the storage the built session actually
+/// uses: an explicit `options.session` manager keeps its own directory
+/// instead of falling back to the default per-cwd session root.
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_session_dir_follows_an_explicit_options_session() {
+    let cwd = TempDir::new("runtime-dir-cwd");
+    let agent_dir = TempDir::new("runtime-dir-agent");
+    let session_dir = TempDir::new("runtime-dir-sessions");
+
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(IdleProvider));
+    let explicit = SessionManager::create(&cwd.0.display().to_string(), &session_dir.0)
+        .expect("create explicit session");
+    let explicit_path = explicit.path().to_path_buf();
+
+    let result = create_agent_session_runtime(CreateAgentSessionOptions {
+        cwd: Some(cwd.0.clone()),
+        agent_dir: Some(agent_dir.0.clone()),
+        model_registry: Some(ModelRegistry::from_registry(Arc::new(registry))),
+        model: Some(test_model()),
+        thinking_level: Some(ThinkingLevel::Off),
+        no_tools: true,
+        session: Some(explicit),
+        resource_loader: Some(
+            DefaultResourceLoader::new(cwd.0.clone(), agent_dir.0.clone())
+                .with_home(cwd.0.clone())
+                .with_project_trusted(false),
+        ),
+        ..Default::default()
+    })
+    .await
+    .expect("create runtime with explicit session");
+
+    assert_eq!(
+        result.runtime.session_dir(),
+        Some(session_dir.0.as_path()),
+        "the runtime must adopt the explicit manager's session directory"
+    );
+    assert_eq!(result.created.session.session_path(), Some(explicit_path));
+
+    // `new_session` creates the fresh file in that same directory.
+    result
+        .runtime
+        .new_session()
+        .await
+        .expect("new session in the explicit directory");
+    let fresh = result.created.session.session_path().expect("fresh path");
+    assert_eq!(
+        fresh.parent(),
+        Some(session_dir.0.as_path()),
+        "new_session must land in the explicit session directory"
+    );
+    result.runtime.dispose().await.expect("dispose");
+}
+
 /// it.
 #[tokio::test(flavor = "current_thread")]
 async fn from_services_prefers_the_services_session_over_the_options_session() {

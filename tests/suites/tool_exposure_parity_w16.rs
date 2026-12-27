@@ -329,27 +329,41 @@ fn exclude_only_declares_the_default_core_set_minus_the_excluded_tool() {
         "the no-flag declaration leaves powershell off: {default_declared:?}"
     );
 
-    // Exclude-only: the registration-active core set minus the excluded tool.
+    // Exclude-only: upstream's base is `DEFAULT_TOOL_NAMES` minus the excluded
+    // name (sdk.ts:292-303), plus the registration-active plugin tools.
     let excluded = print_tool_loadout(registry.clone(), None, &[], &names(&["bash"]), false, false)
         .expect("valid selection");
-    let mut expected = registration_active.clone();
-    expected.retain(|name| name != "bash");
+    let expected: Vec<String> = pir::config::settings::DEFAULT_TOOL_NAMES
+        .iter()
+        .filter(|name| **name != "bash")
+        .map(|name| (*name).to_owned())
+        .collect();
     let excluded_declared = sorted(excluded.declared.clone());
     for name in &expected {
         assert!(
             excluded_declared.iter().any(|declared| declared == name),
-            "{name} is registration-active and must stay declared: {excluded_declared:?}"
+            "{name} is a default tool and must stay declared: {excluded_declared:?}"
         );
     }
     assert!(
         !excluded_declared.iter().any(|name| name == "bash"),
         "the excluded tool is undeclared: {excluded_declared:?}"
     );
-    assert!(
-        !excluded_declared.iter().any(|name| name == "powershell"),
-        "powershell is default-inactive and must stay undeclared: {:?}",
-        excluded_declared
-    );
+    // Non-default core tools never join the base (upstream leaves them off;
+    // the old pir base turned every registration-active core tool on).
+    for name in ["powershell", "ls", "bg_status", "bg_abort"] {
+        assert!(
+            !excluded_declared.iter().any(|declared| declared == name),
+            "{name} is not a default tool and must stay undeclared: {excluded_declared:?}"
+        );
+    }
+    #[cfg(feature = "grep-find")]
+    for name in ["grep", "find"] {
+        assert!(
+            !excluded_declared.iter().any(|declared| declared == name),
+            "{name} is not a default tool and must stay undeclared: {excluded_declared:?}"
+        );
+    }
 
     // Same input, session host: the shared resolver yields the same declared
     // set (the host-parity contract the W13/W14 suites started).

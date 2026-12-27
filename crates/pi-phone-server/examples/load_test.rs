@@ -88,6 +88,7 @@ impl Env {
                         id: format!("session-{index}"),
                         session_id: None,
                         has_pending_ui_request: Some(false),
+                        pending_ui_request: None,
                         last_activity_at: None,
                         label: Some(format!("Load session {index}")),
                         kind: Some("parent".into()),

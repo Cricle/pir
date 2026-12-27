@@ -1582,6 +1582,8 @@ async fn compaction_fixture(
         runtime: None,
         session_events: Some(recording_sink(Arc::clone(&frames))),
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     let context = Arc::new(Context {
         system_prompt: Some("sys".into()),
@@ -1698,6 +1700,8 @@ async fn print_compaction_summary_ignores_another_sessions_shared_provider() {
         runtime: None,
         session_events: None,
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     let context = Arc::new(Context {
         system_prompt: Some("sys".into()),
@@ -1838,6 +1842,8 @@ async fn print_compaction_without_handlers_keeps_the_unchanged_context() {
         runtime: None,
         session_events: None,
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     let context = Arc::new(Context {
         system_prompt: Some("sys".into()),

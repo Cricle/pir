@@ -35,6 +35,54 @@ fn args_beat_environment() {
     assert!(config.reconnect);
 }
 
+/// A positional token is an explicit argument: it must overwrite a token
+/// inherited from `PI_PHONE_DEVICE_TOKEN` instead of being dropped silently.
+#[test]
+fn positional_token_beats_environment() {
+    let env = ConfigInputs {
+        env_device_token: Some("env-token".to_owned()),
+        ..inputs()
+    };
+    let config = RemoteConfig::resolve("ws://x positional-token", &env).expect("cfg");
+    assert_eq!(config.server_url, "ws://x/agent");
+    assert_eq!(config.token, "positional-token");
+}
+
+/// `--token` still wins over a positional token, and the last of the two wins
+/// when both forms are given.
+#[test]
+fn flag_token_overrides_positional_and_environment() {
+    let env = ConfigInputs {
+        env_device_token: Some("env-token".to_owned()),
+        ..inputs()
+    };
+    let flagged = RemoteConfig::resolve("ws://x positional --token flagged", &env).expect("cfg");
+    assert_eq!(flagged.token, "flagged");
+    let flagged_first =
+        RemoteConfig::resolve("--token=first ws://x positional", &env).expect("cfg");
+    assert_eq!(flagged_first.token, "positional");
+    let env_only = RemoteConfig::resolve("ws://x", &env).expect("cfg");
+    assert_eq!(env_only.token, "env-token");
+}
+
+#[test]
+fn workspace_flags_parse_and_dedup() {
+    let env = ConfigInputs {
+        env_server_url: Some("ws://env".to_owned()),
+        env_device_token: Some("tok".to_owned()),
+        ..inputs()
+    };
+    let config = RemoteConfig::resolve(
+        "--workspace /repo/app --workspace=/repo/lib --cwd /repo/app --workspace /repo/lib",
+        &env,
+    )
+    .expect("cfg");
+    assert_eq!(
+        config.workspaces,
+        vec!["/repo/app".to_owned(), "/repo/lib".to_owned()]
+    );
+}
+
 #[test]
 fn missing_fields_fail_with_typed_errors() {
     assert_eq!(
@@ -90,10 +138,11 @@ fn resync_skips_parent_select() {
 
 #[test]
 fn envelopes_have_stable_shapes() {
-    let hello = hello_frame("id", "name", "win-x64", Some("/w"), true, 5);
+    let hello = hello_frame("id", "name", "win-x64", Some("/w"), true, 5, &[]);
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["sessions"][0]["id"], PARENT_SESSION_ID);
     assert_eq!(hello["sessions"][0]["hasPendingUiRequest"], true);
+    assert_eq!(hello["workspaces"], json!([]));
     assert_eq!(AGENT_CAPABILITIES.len(), 5);
 
     assert!(session_upsert_frame(&json!({"id": PARENT_SESSION_ID})).is_none());
@@ -160,11 +209,4 @@ fn catalog_activity_index_skips_parent() {
     let index = catalog_activity_index(&catalog);
     assert_eq!(index.len(), 1);
     assert_eq!(index.get("child"), Some(&9));
-}
-
-#[test]
-fn plugin_identity_is_the_builtin_path() {
-    let plugin = PhonePlugin::new();
-    use pir_plugin_api::BuiltinPlugin;
-    assert_eq!(plugin.info().path, "builtin:phone");
 }

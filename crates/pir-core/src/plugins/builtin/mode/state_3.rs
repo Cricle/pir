@@ -25,17 +25,16 @@ impl ModeState {
                 );
                 self.notify_level(NotifyLevel::Warning, unverified_message);
             }
-            // The reviewer gate is the foreman mode's promise; a foreman run
-            // that exhausted it gets the delivery report with the reason and
-            // the next step. `emit_delivery_report` dedupes per (generation,
+            // The evidence/reviewer gate is the mode's promise; a run that
+            // exhausted it gets the delivery report with the reason and the
+            // next step. `emit_delivery_report` dedupes per (generation,
             // verdict), so a repeated settle or a resumed already-Unverified
             // run does not duplicate it, while a run that never got its report
             // (e.g. the process died between the phase write and the report)
             // still emits it here.
-            if self
-                .active_definition()
-                .is_some_and(|definition| definition.wants_settle_handler)
-            {
+            if self.active_definition().is_some_and(|definition| {
+                definition.wants_settle_handler || definition.evidence.is_some()
+            }) {
                 let reason = self.unverified_reason(payload);
                 self.emit_delivery_report(
                     payload,
@@ -73,6 +72,10 @@ impl ModeState {
     /// sidecar stores the mode; the transcript is the gate journal).
     pub(crate) fn reconstruct_gate(&self, context: &PluginContext) {
         self.reset_gate();
+        // The transcript is classified the way the live plugin classified it:
+        // the active mode's judge is the judge, everything else a worker.
+        let judge = self.judge_agent();
+        let judge = judge.as_str();
         let mut generation = 0u32;
         let mut last_reviewer = None;
         let mut last_worker = None;
@@ -83,11 +86,12 @@ impl ModeState {
         if let Some(entries) = session.entries() {
             if entries.as_array().is_some() {
                 for_each_transcript_message(&entries, |message| {
-                    scan_subagent_calls(
+                    scan_subagent_calls_as(
                         message,
                         &mut generation,
                         &mut last_reviewer,
                         &mut last_worker,
+                        judge,
                     );
                     scanned = true;
                 });
@@ -98,7 +102,7 @@ impl ModeState {
             // entries snapshot is preferred because it already follows the
             // active branch; this fallback keeps resume working on a host
             // that has not pushed the snapshot.
-            if let Some(path) = session.session_path() {
+            if let Some(path) = super::session_file_of(session) {
                 if let Ok(journal) = std::fs::read_to_string(path.as_ref()) {
                     for line in journal.lines() {
                         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -108,11 +112,12 @@ impl ModeState {
                             continue;
                         }
                         if let Some(message) = entry.get("message") {
-                            scan_subagent_calls(
+                            scan_subagent_calls_as(
                                 message,
                                 &mut generation,
                                 &mut last_reviewer,
                                 &mut last_worker,
+                                judge,
                             );
                         }
                     }
@@ -227,7 +232,7 @@ impl ModeState {
         let (mode, settings) = persisted_mode_settings(context);
         let journaled = context
             .session()
-            .and_then(|session| session.session_path())
+            .and_then(super::session_file_of)
             .and_then(|path| journal::read_state(path.as_ref()));
         if let Some(state) = journaled {
             self.restore_journal(state);
@@ -238,7 +243,9 @@ impl ModeState {
             // its own work rebuilds that gate from the transcript, anything
             // else starts clean at its declared entry phase.
             match self.definition(mode.label()) {
-                Some(definition) if definition.wants_settle_handler => {
+                Some(definition)
+                    if definition.wants_settle_handler || definition.evidence.is_some() =>
+                {
                     self.reconstruct_gate(context)
                 }
                 Some(definition) => {
@@ -365,9 +372,7 @@ impl ModeState {
             .map(|session| {
                 (
                     session.session_id().map(|id| id.to_string()),
-                    session
-                        .session_path()
-                        .map(|path| path.as_ref().to_path_buf()),
+                    super::session_file_of(session).map(|path| path.as_ref().to_path_buf()),
                 )
             })
             .unwrap_or((None, None));
@@ -598,6 +603,33 @@ impl ModeState {
                 };
             }
         }
+        // A recorded submission is authoritative: if the run still ended
+        // unverified with one on file, either the model submitted FAIL or the
+        // judge call it relies on never succeeded.
+        if let Some(record) = self.evidence_snapshot() {
+            // A `pass` that was held back by its own citations is the most
+            // specific reason available: name the rows that did not hold.
+            let failing: Vec<String> = record
+                .checks
+                .iter()
+                .filter_map(|check| {
+                    check
+                        .failure()
+                        .map(|reason| format!("{} ({reason})", check.claim))
+                })
+                .collect();
+            if record.pass && !failing.is_empty() {
+                return format!(
+                    "submitted evidence PASS rests on checks that do not hold: {}",
+                    failing.join("; ")
+                );
+            }
+            return if record.pass {
+                "submitted evidence PASS without a successful judge call".to_owned()
+            } else {
+                format!("evidence FAIL — {}", record.summary)
+            };
+        }
         let reviewer_call = self
             .last_reviewer_call_id
             .read()
@@ -659,7 +691,40 @@ impl ModeState {
         }
         let commands = self.report_checks();
         let baseline = self.report_baseline();
-        let collected = collect_report_evidence(payload, &commands, baseline.as_deref());
+        let judge_agent = self.judge_agent();
+        let mut collected =
+            collect_report_evidence(payload, &commands, baseline.as_deref(), &judge_agent);
+        // A recorded `submit_evidence` submission is the authoritative verdict:
+        // it names the mode's own judge instead of assuming `reviewer`, and its
+        // summary is the evidence line. Without a submission the payload-derived
+        // reviewer line (legacy modes, or a run that never submitted) stands.
+        if let Some(evidence) = self.evidence_snapshot() {
+            let visual = collected
+                .reviewer
+                .as_ref()
+                .map(|reviewer| reviewer.visual.clone())
+                .unwrap_or_else(|| "not_checked".to_owned());
+            collected.reviewer = Some(delivery_report::ReviewerLine {
+                pass: evidence.pass,
+                evidence: evidence.summary,
+                visual,
+            });
+            // Each cited claim is one row of the existing `Checks:` line, with
+            // the verdict the settle gate gave it. Rows the gate has not
+            // graded yet (a `fail`, or a run that never reached the gate)
+            // read as not run rather than guessed at.
+            for check in &evidence.checks {
+                collected.checks.push(delivery_report::CheckLine {
+                    command: check.claim.clone(),
+                    result: match &check.verdict {
+                        Some(Ok(())) => "passed",
+                        Some(Err(_)) => "failed",
+                        None => "not_run",
+                    }
+                    .to_owned(),
+                });
+            }
+        }
         let workers = if collected.workers.is_empty() {
             self.workers()
         } else {

@@ -57,15 +57,18 @@ pub async fn classify_with(
             ),
         );
     }
-    // Resolve auth once with request-env precedence, then hand the resolved
-    // key to the per-API classifiers (upstream merges provider-resolved auth
-    // with explicit options before dispatch).
+    // Resolve auth once with the same chain the chat/image paths use: an
+    // explicit key, the agent dir's stored credential (OAuth then API key),
+    // the request env map, then the process environment. Previously the
+    // classifier consulted env only, so `pir auth login` was invisible to it.
     let base = ClassifierOptions {
-        api_key: crate::ai::images::resolve_classifier_api_key_with_env(
+        api_key: crate::ai::images::resolve_provider_api_key(
             &model.provider,
             options.api_key.as_deref(),
             options.env.as_ref(),
-        ),
+            crate::ai::images::credential_storage(options.agent_dir.as_deref()),
+        )
+        .await,
         headers: options.headers.clone(),
         temperature: options.temperature,
     };

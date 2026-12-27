@@ -175,6 +175,9 @@ pub struct JournalState {
     pub allow_next_worker_ids: Vec<String>,
     /// The most recently submitted plan text (plan mode).
     pub submitted_plan: Option<String>,
+    /// The evidence judge the replayed mode names, so `Delegation` events
+    /// are classified the way the live plugin classified them.
+    pub judge_agent: Option<String>,
     /// Main-agent usage accumulated since the mode was entered.
     pub main_usage: MainUsage,
     /// The text of the last delivery report (verified or unverified), kept so
@@ -204,6 +207,7 @@ impl Default for JournalState {
             allow_next_worker_id: None,
             allow_next_worker_ids: Vec::new(),
             submitted_plan: None,
+            judge_agent: None,
             main_usage: MainUsage::default(),
             last_report: None,
             last_report_generation: None,
@@ -231,6 +235,7 @@ impl JournalState {
                 allow_next_worker_id,
                 allow_next_worker_ids,
                 submitted_plan,
+                judge_agent,
                 main_usage,
                 last_report,
                 last_report_generation,
@@ -258,21 +263,35 @@ impl JournalState {
                 self.allow_next_worker =
                     !self.allow_next_worker_ids.is_empty() || allow_next_worker;
                 self.submitted_plan = submitted_plan;
+                self.judge_agent = judge_agent;
                 self.main_usage = main_usage;
                 self.last_report = last_report;
                 self.last_report_generation = last_report_generation;
             }
-            JournalEvent::Mode { mode, settings } => {
+            JournalEvent::Mode {
+                mode,
+                settings,
+                judge_agent,
+            } => {
                 self.mode = ModeId::from_label(&mode);
                 self.settings = settings;
+                // The judge is what later `Delegation` events are classified
+                // against. Every mode event carries it; an older journal
+                // without the field keeps the built-in default.
+                self.judge_agent = judge_agent;
             }
             JournalEvent::Delegation { call, agents, .. } => {
                 // Mirror `record_subagent_agents`: only worker calls advance
-                // the generation. Reviewer-only calls must not invalidate the
+                // the generation. Judge-only calls must not invalidate the
                 // worker's gate state, otherwise a resumed session would
                 // re-nudge a run that was already under review.
-                let has_worker = agents.iter().any(|agent| agent != "reviewer");
-                let has_reviewer = agents.iter().any(|agent| agent == "reviewer");
+                //
+                // A journal written before the judge was recorded on the Mode
+                // event is replayed with the built-in judge (`None`): the only
+                // such journals are foreman's, whose judge is `reviewer`.
+                let judge = self.judge_agent.as_deref().unwrap_or("reviewer");
+                let has_worker = agents.iter().any(|agent| agent != judge);
+                let has_reviewer = agents.iter().any(|agent| agent == judge);
                 if has_worker {
                     self.generation = self.generation.saturating_add(1);
                     self.nudges = 0;
@@ -553,6 +572,9 @@ pub enum JournalEvent {
         allow_next_worker_ids: Vec<String>,
         #[serde(default)]
         submitted_plan: Option<String>,
+        /// The replayed mode's evidence judge (absent on older snapshots).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judge_agent: Option<String>,
         #[serde(default)]
         active_contract: Option<ExecutionContract>,
         #[serde(default)]
@@ -572,6 +594,11 @@ pub enum JournalEvent {
     Mode {
         mode: String,
         settings: ModeSettings,
+        /// The mode's evidence judge agent: what its `Delegation` events are
+        /// classified against on replay. Absent for the built-in modes (and for
+        /// journals written before this field existed), meaning `reviewer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judge_agent: Option<String>,
     },
     Delegation {
         call: String,
@@ -807,6 +834,7 @@ impl ForemanJournal {
                 allow_next_worker_id: state.allow_next_worker_id.clone(),
                 allow_next_worker_ids: state.allow_next_worker_ids.clone(),
                 submitted_plan: state.submitted_plan.clone(),
+                judge_agent: state.judge_agent.clone(),
                 active_contract: state.active_contract.clone(),
                 verification_passed_id: state.verification_passed_id.clone(),
                 verified_call: state.verified_call.clone(),
@@ -1109,6 +1137,7 @@ pub fn decide_approval_for_session(
                 JournalEvent::Mode {
                     mode: ModeId::normal().label().to_owned(),
                     settings: state.settings,
+                    judge_agent: None,
                 },
                 true,
             )

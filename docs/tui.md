@@ -249,15 +249,17 @@ hint follows the active mode.
   `awaiting approval` only while a decision is still queued. The checks segment reads `2 checks (plan)`: a plan's
   acceptance commands *are* the declared checks, so they are one segment rather than two counts of the same
   commands.
-- **Reviewer gate** — after any non-reviewer `subagent` call, the `agent_before_settle` boundary checks the latest
-  reviewer result. The preferred reviewer reply is a JSON object on its first line,
-  `{"verdict":"PASS"|"FAIL","evidence":"..."}`; the built-in reviewer also reports
-  `"visual":"verified"|"not_checked"`, which is advisory only — the gate reads `verdict`.
-  A plain `PASS`/`FAIL` first line is accepted for compatibility.
-  `FAIL`, an errored child, or no reviewer result injects a visible `FOREMAN GATE` message and continues the run.
-  A new worker invalidates an earlier PASS. The gate nudges at most 3 times per worker generation; when the
+- **Reviewer gate** — after any non-judge `subagent` call, the `agent_before_settle` boundary checks the latest
+  judge result. Foreman's judge is the `reviewer` agent, and the gate reads two independent signals rather than
+  the reviewer's prose: the model must submit a verdict with the `submit_evidence` tool (`verdict` `pass`/`fail`
+  plus a `summary`, optionally `checks[]` with the tool calls the claim rests on), and the latest reviewer call
+  must have completed without an error, non-zero exit or stderr. A plain `PASS`/`FAIL` first line plus evidence
+  bullets is the reviewer's recommended reply; it is quoted in the report, not parsed for the verdict.
+  A `fail` submission, an errored child, a failed reviewer call, or no submission injects a visible
+  `FOREMAN GATE` message and continues the run. A new worker invalidates both the submission and the earlier
+  reviewer call. The gate nudges at most 3 times per worker generation; when the
   budget is exhausted the run may settle but the footer becomes `PHASE: UNVERIFIED` and a warning is posted.
-  A `subagent` call runs in the background by default, so the verdict is read from both shapes the result takes:
+  A `subagent` call runs in the background by default, so the reviewer result is read from both shapes it takes:
   the synchronous `toolResult` (which only says "running in the background") and the later
   `backgroundToolResult` custom message, whose agent results sit at `details.details.results` and whose structured
   form survives the projection only in `contextEntries[].sourceEntry`.

@@ -26,7 +26,7 @@
 
 use crate::agent::tool_batch::{ToolExecutionMode, ToolResult};
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
+use crate::coding_agent::truncate::{tool_output_limits, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 
 use super::bash::{
     apply_session_env, apply_tree_kill_spawn_attributes, drive_shell_to_exit,
@@ -136,20 +136,29 @@ pub use super::bash::BashOperations as PowerShellOperations;
 
 pub struct PowerShellTool {
     operations: Option<std::sync::Arc<dyn PowerShellOperations>>,
+    /// The model-facing description, resolved once at construction so the
+    /// truncation budget it advertises matches `tool_output_limits()`.
+    description: String,
 }
 
 impl PowerShellTool {
     /// The built-in tool: a fresh `pwsh -Command` one-shot per call (or the
     /// `env_client` remote arm when configured).
     pub fn new() -> Self {
-        Self { operations: None }
+        let (lines, bytes) = tool_output_limits();
+        Self {
+            operations: None,
+            description: super::bash::shell_description_for_limits("PowerShell", lines, bytes),
+        }
     }
 
     /// The tool with an explicit execution backend (upstream
     /// `createPowerShellTool(cwd, { operations })`).
     pub fn with_operations(operations: std::sync::Arc<dyn PowerShellOperations>) -> Self {
+        let (lines, bytes) = tool_output_limits();
         Self {
             operations: Some(operations),
+            description: super::bash::shell_description_for_limits("PowerShell", lines, bytes),
         }
     }
 }
@@ -164,10 +173,10 @@ impl AgentTool for PowerShellTool {
     fn name(&self) -> &'static str {
         "powershell"
     }
-    fn description(&self) -> &'static str {
-        // Same reason as the bash tool: a `prefer pir grep|sed` hint steers
-        // the model to read files in ranges instead of with `read`.
-        "Execute a PowerShell command. Default sequential due to side effects."
+    fn description(&self) -> &str {
+        // Upstream shares the shell template (`bash.ts:295` with shellName
+        // "PowerShell", `powershell.ts:62`).
+        &self.description
     }
     fn prompt_snippet(&self) -> Option<String> {
         Some("Execute PowerShell commands".to_owned())
@@ -190,8 +199,8 @@ impl AgentTool for PowerShellTool {
         Some(serde_json::json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The PowerShell command to execute" },
-                "timeout": { "type": "number", "description": "Timeout in seconds (optional; when omitted, the tools.commandTimeoutMs setting applies, 120 seconds by default)" }
+                "command": { "type": "string", "description": "Shell command to execute" },
+                "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" }
             },
             "required": ["command"]
         }))

@@ -13,12 +13,12 @@ the engine — while embedders keep depending on exactly one crate.
 | `pir-session` | `crates/pir-session/src/` | Conversation storage: the append-only JSONL session tree, its projections, branch/session search, retention, the `memmap2` tail-page reader, and the compaction algorithms built on them. Depends only on `pir-ai-types`; the `session` feature drops the persistence plane (an in-memory manager remains). See `docs/crate-extraction.md`. |
 | `pir-tui` (lib `pir_tui`) | `crates/pir-tui/src/` | The terminal front end: crossterm event loop, renderers, editor, themes, clipboard. Depends on `pir-core`; the engine never depends on it. |
 | `pir-phone-server` | `crates/pi-phone-server/` | Standalone multi-user relay for pi-phone sessions. Does not depend on the agent engine. |
-| `pir-plugin-api` | `crates/pir-plugin-api/` | Engine-free builtin/plugin protocol: identity, lifecycle DTOs, catalog descriptors and runtime-neutral result types. It depends on no workspace crate. |
+| `pir-plugin-api` | `crates/pir-plugin-api/` | Engine-free builtin identity helpers: the name table, `builtin:<name>` path helpers and the narrow `SessionContextSnapshot`. It depends on no workspace crate. |
 | `pir-protocol` | `crates/pir-protocol/` | The wire protocol: the strict CBOR subset codec, the four-byte length-prefixed framing and the schema validators for every client/server envelope. Pure `serde` + `serde_json` + `ciborium` + `thiserror`; no engine types and no workspace dependencies. `pir-core` re-exports it as `pub use pir_protocol as protocol;`, so `crate::protocol::…` and `pir::protocol::…` are unchanged. Optional `server` feature (forwarded by `pir-core`'s same-named feature) for the typed-encoder helpers the RPC dispatch uses. |
 | `pir-telemetry` | `crates/pir-telemetry/` | Vendor-neutral observability core: spans, attributes, counters/histograms, W3C propagation, and the portable trace store. Pure `std` + `serde_json` + `uuid`; no engine types. `pir-core` re-exports it as `pir::telemetry` (and `crate::telemetry` internally). Optional `store` (default) and `testing` (test-only) features. |
 | `pir-ai-types` | `crates/pir-ai-types/` | Provider-neutral AI value types (`Message`, `Model`, `Usage`, `StreamOptions`, the assistant event stream), the AI error, the provider HTTP transport *seam*, the text truncation helpers, the on-disk session record types and summary constants, and the streaming tool-argument mirror. `pir-core` re-exports each at its historical `crate::ai::{types,error,transport,util,event_stream}`, `crate::text`, and `crate::session_manager::types` path (`projection` stayed in the engine: it is coupled to `SessionManager`). |
 | `pir-durable` | `crates/pir-durable/` | Durable conversation/task/document runtime (native port of `@earendil-works/pi-durable`): JSONL + memory + SQLite storage, the session kernel, the harness/scheduler and the pi-format bridge. Depends only on `pir-ai-types`/`pir-telemetry` — never on the engine — and is re-exported at `crate::durable` by the default-on `durable` feature. Own `sqlite` feature (default). |
-| `pir-builtins` | `crates/pir-builtins/` | The aggregate catalog: builtin registration order, default-enable flags and the host-feature mapping, projected from one `KNOWN_BUILTINS` table. It does not depend on `pir-core`. |
+| `pir-builtins` | `crates/pir-builtins/` | The builtin metadata table: registration order, default-enable flags and the host-feature mapping in one `KNOWN_BUILTINS` array. It depends only on `pir-plugin-api`, not on `pir-core` or any implementation crate. |
 | `pir-builtin-*` | `crates/pir-builtin-*/` | Independent builtin implementation packages. They depend on `pir-plugin-api` and third-party crates only; they do not depend on `pir`, `pir-sdk`, `pir-core` or `pir-tui`. |
 | `pir-native-shell` | `crates/pir-native-shell/` | Optional Native Shell/NSH front end. Its headless reducer/bridge depends on `pir-core`; `desktop` adds the GPUI window host; `mobile` exposes target-gated iOS UIKit/Android JNI adapter boundaries that reuse the same JSON state/command contract. |
 
@@ -35,7 +35,7 @@ pir-sdk ──▶ pir-core ──adapts──▶ pir-plugin-api
    │            │        ▲            │
    │            ├──▶ pir-durable ─────┤   (the whole durable runtime)
    │            ├──▶ pir-protocol     │
-   │            └──▶ pir-builtins ──▶ pir-builtin-*
+   │            └──▶ pir-builtins     (metadata only)
    └──▶ pir-tui ──▶ pir-core
 ```
 
@@ -69,11 +69,11 @@ formatting). The runtime halves — QuickJS, SQLite/FTS5, rmcp transports,
 each crate's modules at their historical `pir::plugins::...` paths, so no
 embedder had to change.
 
-The seam between the two layers is `crates/pir-core/src/plugins/builtin_bridge.rs`
-(`BuiltinPluginAdapter`): it presents an engine-free
-`pir_plugin_api::BuiltinPlugin` as an engine `AgentPlugin`, translating
-identity, the session snapshot and the event outcome, so the host needs no
-knowledge of any concrete builtin type. There is one builtin catalog:
+The two layers meet at runtime only through `pir-core`'s own `AgentPlugin`
+factories — there is no protocol-level plugin adapter. `pir_plugin_api` keeps
+the shared identity helpers (`builtin_names`, `builtin:<name>` path helpers,
+`SessionContextSnapshot`), and the pure crates expose plain functions and
+state; the engine wrapper owns the host surface. There is one builtin catalog:
 `pir_builtins::KNOWN_BUILTINS` owns every metadata fact (order, default-enable,
 replaceable, host feature) and `pir-core`'s `BUILTIN_EXTENSION_FACTORIES`
 supplies only the factory and rewire hooks for the compiled-in rows. Both read
@@ -229,7 +229,8 @@ headers.
 | `tui` | terminal UI: loop, editor, renderers, clipboard, themes |
 | `session` | `pir-session`'s JSONL persistence, tail-page reader, discovery; off, the in-memory session manager remains. `compaction` is an alias of this switch — see `docs/crate-extraction.md` |
 | `skills` | skill discovery/loading |
-| `extensions` | QuickJS, JS/TS + SWC, `node:*`, codemode, hooks/widgets |
+| `extensions` | QuickJS, JS/TS + SWC, `node:*`, hooks/widgets (implies `codemode`) |
+| `codemode` | the `codemode` sandbox alone: minimal QuickJS, no SWC/node:sqlite/node:zlib |
 | `context-mode` | `ctx_*` Code Mode + FTS5/BM25 (implies `extensions`) |
 | `mcp` / `mcp-sd` | MCP client + builtin / `pir mcp-sd` stdio server |
 | `server` / `client` | in-tree server / remote client |
@@ -253,24 +254,24 @@ headers.
 | `durable` | the `pir-durable` conversation/task/document runtime re-exported at `crate::durable`; default-on, and a slim embed can leave it off |
 | `sdk` | `pir::sdk` facade |
 | `sdk-testkit` | offline SDK test doubles (`pir::sdk::testing`); opt-in, not part of `full` |
-| `minimal` | marker only: the minimal profile is `--no-default-features` (it builds `pir-minimal`); naming this feature adds nothing |
 | `telemetry-testing` | test-only telemetry hooks (never a shipping surface); not part of `full` |
-| `full` | all shipping features; excludes `sdk-testkit`, `otel`, `js-jit`, `telemetry-testing` and `mimalloc-alloc`; the inert `minimal` marker is included but adds nothing |
+| `full` | all shipping features; excludes `sdk-testkit`, `otel`, `js-jit`, `telemetry-testing` and `mimalloc-alloc` |
 
 **Default tool loadout.** A full build with no `--tools` / `defaultTools`
-declares 12 tools: the core nine (`bg_abort`, `bg_status`, `bash`, `edit`,
-`find`, `grep`, `ls`, `read`, `write`; `powershell` is registered but inactive)
-plus the default-on builtins `todo`, `subagent`, `submit_plan`. Upstream pi
-declares four (`read`, `bash`, `edit`, `write`); pir lists those first, then the
-rest. `--no-extensions` leaves the core nine. `--perf-profile efficient` is the
-opt-in path to the upstream four; an explicit `--tools` wins.
+declares exactly upstream pi's four tools: `read`, `bash`, `edit`, `write`.
+The other core built-ins (`grep`, `find`, `ls`, `bg_status`, `bg_abort`,
+`powershell`) stay registered and callable but are not declared; no builtin
+plugin is loaded by default. An explicit `--tools` / `defaultTools` /
+`+name`/`-name` list wins, and `--tools <tool>` names the builtin owning that
+tool. `--perf-profile efficient` adds bounded output/turn budgets on top of
+the same four-tool surface.
 
 **Slim profiles:**
 
 | Profile | Feature set |
 |---|---|
 | `full` | `default = ["full"]` |
-| `minimal` | `--no-default-features`; builds `pir-minimal` (one OpenAI-compatible provider, `read_file`, in-memory session) |
+| `minimal` | `--no-default-features` (there is no feature of this name); builds `pir-minimal` (one OpenAI-compatible provider, `read_file`, in-memory session) |
 | `no-js` | `cli,tui,env,env-daemon,server,client,subagent,tool-repair,tool-search,todo,memory,context-mode,phone,provider-*,tools,grep-find,image-tools,session,skills` |
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | bare + the needed `provider-*` / `sdk` |
@@ -281,8 +282,8 @@ invocations: 96 root-package rows (67 library, 19 binary, 2 SDK-consumer,
 feature except `default`/`full` has its own
 `cargo check --lib --no-default-features --features <f>` row, apart from
 `js-jit` (covered by the `all-features` row), the test-only
-`telemetry-testing`, the opt-in test-double add-on `sdk-testkit`, and the
-inert `minimal` marker (the bare `minimal` row is that profile);
+`telemetry-testing` and the opt-in test-double add-on `sdk-testkit`
+(the bare `minimal` row is the `--no-default-features` profile);
 `mimalloc-alloc`'s switch lives in `src/main.rs`, so its row is
 `bin(cli,mimalloc-alloc)`.
 
@@ -351,32 +352,44 @@ types, constants and imports and re-exports its children with
 `agent_session.rs` + `agent_session/`); the child modules live in the
 same-named directory and start with `use super::*`. No `crates/*/src` file is
 above 5,000 lines as of this split. The former giants are now:
-`pir-tui/src/terminal.rs` 34.5k → 3.6k + 35 modules,
-`pir-core/src/plugins/builtin/mode/mod.rs` 7.9k → 3.6k + 18,
-`pir-core/src/coding_agent/print.rs` 7.8k → 3.8k + 11,
-`pir-session/src/session_manager/mod.rs` 7.7k → 3.2k + 12,
-`pir-core/src/plugins/builtin/mcp.rs` 5.7k → 4.7k + 14,
-`pir-tui/src/messages.rs` 5.8k → 0.9k + 15,
+`pir-tui/src/terminal.rs` 34.5k → 3.7k + 35 modules,
+`pir-core/src/plugins/builtin/mode/mod.rs` 7.9k → 1.8k + 29,
+`pir-core/src/coding_agent/print.rs` 7.8k → 1.5k + 16,
+`pir-session/src/session_manager/mod.rs` 7.7k → 0.5k + 32,
+`pir-core/src/plugins/builtin/mcp.rs` 5.7k → 0.5k + 23,
+`pir-tui/src/messages.rs` 5.8k → 1.0k + 15,
 `pir-tui/src/core.rs` 5.5k → 1.4k + 20,
 `pir-core/src/agent/agent_loop.rs` 5.5k → 2.9k + 13 and
-`pir-tui/src/altscreen_search.rs` 5.3k → 0.9k + 17.
+`pir-tui/src/altscreen_search.rs` 5.3k → 1.0k + 17.
 
-Twenty-seven source files are still over 3,000 lines (measured on this tree;
-`wc -l` over `crates/*/src` and `src`). The largest are
-`pir-core/src/plugins/builtin/mcp.rs` (4.7k),
-`pir-core/src/coding_agent/package_manager.rs` (4.5k),
-`pir-tui/src/terminal/event_loop.rs` (4.3k),
-`pir-durable/src/harness/tool.rs` (4.0k) and
-`pir-core/src/coding_agent/cli.rs` (3.9k).
+Four source files are still over 3,000 lines (measured on this tree;
+`wc -l` over `crates/*/src` and `src`):
+`pir-tui/src/terminal/event_loop.rs` (4.3k, one `run` function),
+`pir-tui/src/terminal.rs` (3.7k),
+`pir-tui/src/editor.rs` (3.6k) and
+`pir-core/src/plugins/host.rs` (3.2k). Each is a single giant function or
+inherent `impl`; splitting those is a separate, behaviour-sensitive change and
+is deliberately deferred rather than mixed into this mechanical pass.
 
-The second split pass took the next tier behind the same facade pattern:
-`pir-core/src/plugins/codemode.rs` 4.5k → 3.9k + 3,
-`pir-core/src/agent_session/plugin_services.rs` 4.3k → 3.5k + 1,
-`pir-tui/src/editor.rs` 4.3k → 3.6k + 2,
-`pir-core/src/plugins/host.rs` 4.1k → 3.2k + 4,
-`pir-core/src/agent_session/prompt_loop.rs` 4.0k → 3.3k + 5,
-`pir-core/src/sdk/agent.rs` 2.8k → 2.5k + 2 and
-`pir-core/src/coding_agent/package_manager.rs` 4.8k → 4.5k + 1.
+The later split passes took the next tier behind the same facade pattern:
+`pir-core/src/agent_session/plugin_services.rs` 3.5k → 0.4k + 6,
+`pir-core/src/plugins/builtin/context_mode/index.rs` 3.5k → 0.1k + 8,
+`pir-core/src/coding_agent/tools/shell_pool.rs` 3.3k → 0.2k + 5,
+`pir-tui/src/stdin_buffer.rs` 3.4k → 0.3k + 6,
+`pir-core/src/mcp/oauth.rs` 3.0k → 0.1k + 6,
+`pir-core/src/agent_session/providers.rs` 3.3k → 0.02k + 6,
+`pir-core/src/agent_session/session_ctx.rs` 3.3k → 0.05k + 6,
+`pir-core/src/agent_session/prompt_loop.rs` 3.3k → 0.04k + 10,
+`pir-durable/src/harness/generation.rs` 3.1k → 0.2k + 6,
+`pir-durable/src/harness/engine/mod.rs` (public path `harness::harness`)
+3.1k → 0.9k + 6,
+`pir-durable/src/harness/scheduler/mod.rs` 3.4k → 0.2k + 17,
+`pir-core/src/mcp/manager.rs` 3.1k → 0.1k + 6,
+`pir-core/src/plugins/builtin/mcp.rs` 3.2k → 0.5k + 23,
+`pir-session/src/session_manager/mod.rs` 3.2k → 0.5k + 32,
+`pir-core/src/plugins/codemode/settings.rs` 2.0k → 0.01k + 4,
+`pir-core/src/plugins/codemode/worker.rs` 1.8k → 0.09k + 4 and
+`pir-core/src/plugins/codemode/extension_route.rs` 1.1k → 0.03k + 8.
 
 **The rule for new work: do not add to these files.** Put new code in a new
 module and keep the large file down to the moved-out call sites. A few lines

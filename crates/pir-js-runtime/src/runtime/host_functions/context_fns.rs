@@ -203,6 +203,13 @@ pub(super) fn register_context_host_fns(
           -> () {
         crate::user_bash_sink::deliver_chunk(&token, &data);
     });
+    // Host-owned token for an exported `BashOperations.exec`. The prelude asks
+    // for one when a `user_bash` handler returns `{operations}`; only a minted
+    // token can be claimed by the executor, so a script cannot forge one or
+    // overwrite a live sink.
+    sync_fn!("mintBashOperationsToken", move || -> String {
+        crate::user_bash_sink::mint_token()
+    });
     {
         // Upstream `getAgentDir()`: the agent config directory this EXTENSION
         // RUNTIME belongs to. A host that started the runtime for an explicit
@@ -639,6 +646,46 @@ pub(super) fn register_context_host_fns(
                 // Definition-class write outside the export registry: move
                 // the host gate's generation only (see
                 // `registerProviderJson`).
+                s.defs_gen = s.defs_gen.wrapping_add(1);
+            }
+        });
+    }
+    // -- registerMode / unregisterMode -----------------------------------------
+    //
+    // A mode is a small static definition (label, a string prompt, an optional
+    // evidence spec), so it rides the same channel as providers and virtual
+    // models: written to runtime state, never the export registry. The plugin
+    // host imports it on the next registry rebuild. Upsert by label.
+    {
+        let st = state.clone();
+        sync_fn!("registerModeJson", move |json: String| -> () {
+            if let Ok(def) = serde_json::from_str::<JsonValue>(&json) {
+                let mut s = lock_state(&st);
+                let label = def
+                    .get("label")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from);
+                if let Some(label) = label.filter(|label| !label.is_empty()) {
+                    s.mode_defs.retain(|existing| {
+                        existing.get("label").and_then(JsonValue::as_str) != Some(label.as_str())
+                    });
+                    s.mode_defs.push(def);
+                    // Definition-class write outside the export registry (see
+                    // `registerProviderJson`).
+                    s.defs_gen = s.defs_gen.wrapping_add(1);
+                }
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        sync_fn!("unregisterMode", move |label: String| -> () {
+            let mut s = lock_state(&st);
+            let before = s.mode_defs.len();
+            s.mode_defs.retain(|existing| {
+                existing.get("label").and_then(JsonValue::as_str) != Some(label.as_str())
+            });
+            if s.mode_defs.len() != before {
                 s.defs_gen = s.defs_gen.wrapping_add(1);
             }
         });

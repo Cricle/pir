@@ -138,9 +138,9 @@ bash scripts/feature_matrix.sh
 
 - **136 rows** — `scripts/feature_matrix.sh` is the source of truth: its header
   comment names every row, and the asserted `EXPECTED_*` counts define the
-  matrix. Today: **67 library rows** (bare `minimal`, `minimal+cli`, one row
-  per selectable feature — the header names the documented exceptions — the
-  documented slim profiles, the high-risk pairs, `all-features`, `full`),
+  matrix. Today: **67 library rows** (bare zero-feature `minimal`, `minimal+cli`,
+  one row per selectable feature — the header names the documented exceptions —
+  the documented slim profiles, the high-risk pairs, `all-features`, `full`),
   **19 binary rows**, **2 `tests/sdk_consumer_*.rs`
   pins** checked against the bare crate plus `sdk`, **8 runtime-smoke rows**
   (six bin profiles, `full`, and the `rpc`-without-`export-html` off-arm), plus

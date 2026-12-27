@@ -17,7 +17,21 @@ export function sortCommandCategories(categories = []) {
   });
 }
 
+// Commands that only make sense on the desktop: they manage the phone bridge
+// itself or print tokens into the TUI, so the phone's "/" menu is better off
+// without them. Hidden with the same toggle as the local CLI commands.
+const CLI_ONLY_REMOTE_COMMANDS = new Set([
+  "phone-start",
+  "phone-stop",
+  "phone-status",
+  "phone-token",
+]);
+
 export function localCommandCatalog() {
+  // Hidden from autocomplete/pages by default: every one of these has a phone
+  // UI equivalent (pages, pickers, session switcher) and the CLI-only ones
+  // (/reload, /stats, /cost) only make sense on a terminal.
+  if (!state.showLocalCommands) return [];
   return LOCAL_COMMAND_DEFINITIONS.map((command) => ({
     name: command.name,
     description: command.description,
@@ -29,10 +43,12 @@ export function localCommandCatalog() {
 export function visibleCommandCatalog() {
   const localCommands = localCommandCatalog();
   const localNames = new Set(localCommands.map((command) => command.name));
-  return [
-    ...localCommands,
-    ...state.commands.filter((command) => !localNames.has(command.name)),
-  ];
+  const remoteCommands = state.commands.filter((command) => {
+    if (localNames.has(command.name)) return false;
+    if (!state.showLocalCommands && CLI_ONLY_REMOTE_COMMANDS.has(command.name)) return false;
+    return true;
+  });
+  return [...localCommands, ...remoteCommands];
 }
 
 export function findLocalCommandDefinition(name) {

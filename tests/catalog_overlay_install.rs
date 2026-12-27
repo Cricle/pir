@@ -222,6 +222,12 @@ fn catalog_overlay_install_end_to_end() {
             overlay.spawn_refresh_task(),
             "spawn must succeed inside a tokio runtime"
         );
+        // The registry owns the live overlay: dropping the local Arc must not
+        // stop refresh. Installing it in the table is the only strong owner
+        // from here on (the task holds a Weak overlay).
+        registry.install_remote_catalog_overlay("anthropic", Arc::clone(&overlay));
+        drop(overlay);
+        assert_eq!(registry.remote_catalog_overlay_count(), 1);
         assert!(
             mock.wait_for(Duration::from_secs(10), |requests| !requests.is_empty()),
             "the spawned overlay must eventually hit the catalog endpoint"
@@ -254,6 +260,25 @@ fn catalog_overlay_install_end_to_end() {
             "the next pass must revalidate with the stored ETag"
         );
 
+        // --- ownership: dropping the registry drops the overlay and aborts
+        // its refresh task, so nothing outlives the registry it serves.
+        let weak = Arc::downgrade(&registry);
+        drop(registry);
+        assert!(
+            weak.upgrade().is_none(),
+            "the overlay's Weak back-reference must not keep the registry alive"
+        );
+        // A poll may be in flight when the abort lands; give it a moment to
+        // finish before taking the quiet baseline.
+        std::thread::sleep(Duration::from_millis(100));
+        let quiet = mock.request_count();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            mock.request_count(),
+            quiet,
+            "no refresh may outlive the registry that owned it"
+        );
+
         // --- install function: every built-in catalog provider spawns an
         // overlay (no runtime -> spawn guard skips, so this stays inside
         // block_on), pointing at the mock base URL. A SECOND mock server
@@ -272,6 +297,25 @@ fn catalog_overlay_install_end_to_end() {
         assert_eq!(
             installed, catalog_providers,
             "one overlay per built-in catalog provider"
+        );
+        assert_eq!(
+            registry.remote_catalog_overlay_count(),
+            catalog_providers,
+            "the registry owns one live overlay per installed provider"
+        );
+        // A second install replaces each overlay instead of accumulating a
+        // second refresh loop per provider.
+        let reinstalled = install_remote_catalog_overlays_with(
+            &registry,
+            Some(install_mock.base.clone()),
+            &agent_dir,
+            false,
+        );
+        assert_eq!(reinstalled, catalog_providers);
+        assert_eq!(
+            registry.remote_catalog_overlay_count(),
+            catalog_providers,
+            "a repeated install must not double the overlay table"
         );
         // --- delayed first hop through a REAL install point: the overlays
         // installed via `ServerState::default()` (upstream

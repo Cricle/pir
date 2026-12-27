@@ -5,6 +5,19 @@ to workers through `subagent`, gates each result through an independent
 reviewer, and settles with a bounded rework loop. Three settings add durability,
 approvals, isolation and detached runs on top of that default.
 
+The verdict is **submitted evidence**, not parsed reviewer prose: the model
+calls the `submit_evidence` tool with `verdict` `pass`/`fail` and a `summary`,
+and the gate accepts `pass` only when the judge agent's latest `subagent` call
+also succeeded. Foreman opts in with `EvidenceSpec::foreman()` (tool
+`submit_evidence`, judge `reviewer`); the mechanism is not foreman-specific —
+any mode registered with
+`ModeDefinition::evidence(EvidenceSpec { tool, judge_agent })` gets the same
+worker generations, 3-nudge budget, journal replay and delivery report under its
+own tool and judge names. To define one, use
+`evidence_with_procedure(spec)` so the shared procedure is written for your
+judge and tool; see [define your own evidence mode](builtins.md#define-your-own-evidence-mode)
+and the runnable `examples/evidence_mode.rs`.
+
 Implementation: `crates/pir-builtin-mode/` (the engine-free domain:
 `mode.rs` — the `ModeId` label, `Phase`, `delegation.rs`, `settings.rs`,
 `approvals.rs`, `journal.rs`, `plan_file.rs`, `panel.rs`), the mode *host* in
@@ -70,8 +83,9 @@ surface of its own instead of three abbreviations on the shared status line:
   keeps it for `/foreman report` (also journaled, so it survives a resume
   without re-emitting the same generation's report). It lists the
   changed files the workers wrote/edited (from `write`/`edit`/`apply_patch`
-  tool calls), the reviewer verdict and evidence (`Verification: reviewer PASS
-  — "…" (visual: …)`), declared check results, worktree branch outcomes
+  tool calls), the submitted evidence verdict and summary (`Verification:
+  reviewer PASS — "…" (visual: …)`), declared check results, worktree branch
+  outcomes
   (`merged, worktree cleaned` / `kept at …` / `merge failed: …`), delegated
   (worker + reviewer) and main usage breakdowns, the total with cache-hit
   percentage and cost, and a `Next:` step. An `UNVERIFIED` report replaces the headline with `Reason:`

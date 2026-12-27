@@ -57,8 +57,9 @@ use crate::session_manager::projection::{user_text_message, user_text_message_ow
 pub use algorithm::{
     estimate_projected_context_tokens, estimate_projected_context_tokens_with_tail,
     estimate_request_projected_context_tokens, estimate_request_projected_context_tokens_floor,
-    estimate_request_projected_context_tokens_pair, find_projected_cut_point, is_cut_point_message,
-    is_turn_start_message, materialize_projected_tail, projection_cut_refs,
+    estimate_request_projected_context_tokens_pair,
+    estimate_request_projected_context_tokens_pair_pi, find_projected_cut_point,
+    is_cut_point_message, is_turn_start_message, materialize_projected_tail, projection_cut_refs,
     projection_materializations, reset_projection_materializations, should_compact,
     should_compact_tokens, CompactionConfig, CutEntry, CutEntryRef, CutPointResult, PathEntry,
     PathEntryMeta, PathEntryShared, ProjectedEntry, ProjectionEntryMeta,
@@ -136,17 +137,65 @@ tokio::task_local! {
     /// branch-summary run. Task-local so concurrent sessions never see each
     /// other's retries and no compaction signature carries session state.
     static SUMMARIZATION_RETRY_OBSERVER: SummarizationRetryObserver;
+    /// The agent-level retry policy this run's summarizer calls use (upstream
+    /// `completeSummarization` passes `this._retryPolicy()`). An installed
+    /// `None` means retries are disabled; a caller with no task-local (a
+    /// standalone compaction) keeps
+    /// [`pir_ai_types::util::AgentRetryPolicy::default`].
+    static SUMMARIZATION_RETRY_POLICY: Option<pir_ai_types::util::AgentRetryPolicy>;
+    /// The run's abort signal, so a backoff sleep is cancelled with the run
+    /// instead of sleeping through it (upstream `retryAssistantCall`'s
+    /// `signal`).
+    static SUMMARIZATION_RETRY_SIGNAL: Option<pir_ai_types::AbortSignal>;
 }
 
 /// Scope `future` with `observer` as the summarizer retry observer. The
 /// session wraps each compaction/branch-summary run, so every nested
 /// summarizer call (history + split-turn prefix + chunk folds) reports its
 /// retries to that run's session-event channel.
+///
+/// Retry policy and abort signal are explicitly scoped to their defaults
+/// ([`pir_ai_types::util::AgentRetryPolicy::default`], no signal); a session
+/// host that knows its settings/run signal uses
+/// [`with_summarization_retry_policy`] instead.
 pub async fn with_summarization_retry<F, T>(observer: SummarizationRetryObserver, future: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
-    SUMMARIZATION_RETRY_OBSERVER.scope(observer, future).await
+    SUMMARIZATION_RETRY_OBSERVER
+        .scope(
+            observer,
+            SUMMARIZATION_RETRY_POLICY.scope(
+                Some(pir_ai_types::util::AgentRetryPolicy::default()),
+                SUMMARIZATION_RETRY_SIGNAL.scope(None, future),
+            ),
+        )
+        .await
+}
+
+/// [`with_summarization_retry`] with the session's agent retry policy and the
+/// run's abort signal (upstream `completeSummarization`'s
+/// `retryAssistantCall(..., this._retryPolicy(), this._retrySignal)`).
+///
+/// `policy: None` means the retry settings are disabled: the summarizer gets
+/// exactly one attempt, like the agent loop's own disabled policy. `signal`
+/// cancels a backoff sleep as soon as the run aborts.
+pub async fn with_summarization_retry_policy<F, T>(
+    observer: SummarizationRetryObserver,
+    policy: Option<pir_ai_types::util::AgentRetryPolicy>,
+    signal: Option<pir_ai_types::AbortSignal>,
+    future: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SUMMARIZATION_RETRY_OBSERVER
+        .scope(
+            observer,
+            SUMMARIZATION_RETRY_POLICY
+                .scope(policy, SUMMARIZATION_RETRY_SIGNAL.scope(signal, future)),
+        )
+        .await
 }
 
 /// Re-exported from `pir_ai_types`: the result type stays available when the
@@ -1389,44 +1438,121 @@ pub async fn run_turn_prefix_summary<M: MessageSequence + ?Sized>(
 
 /// Shared choke point for every summarization call (upstream
 /// `completeSummarization` + `retryAssistantCall`, compaction.ts:619-639):
-/// wraps the single LLM call in ONE transient retry so a dropped stream
-/// (`complete` returning `Err`) does not fail the whole compaction on the
-/// first attempt. The first error is discarded only after the retry also
-/// fails; the retry's error is reported.
+/// wraps the LLM call in the session's agent retry policy — 3 retries with
+/// 2/4/8 s backoff by default, non-retryable errors fail fast, and a backoff
+/// sleep is cancelled by the run's abort signal. A dropped summarizer stream
+/// therefore no longer fails the whole compaction on one immediate retry.
+///
+/// The policy comes from the `SUMMARIZATION_RETRY_POLICY` task-local the
+/// session installs with [`with_summarization_retry_policy`]; a standalone
+/// compaction caller keeps the upstream defaults.
 pub async fn complete_summarization_with_retry(
     complete: &Arc<CompleteFn>,
     context: Context,
 ) -> Result<AssistantMessage, String> {
-    // The observer is installed by the session around the whole compaction /
-    // branch-summary run (`with_summarization_retry`); a standalone
-    // compaction caller has none and keeps the silent single retry.
+    // The observer/policy/signal are installed by the session around the whole
+    // compaction or branch-summary run (`with_summarization_retry[_policy]`);
+    // a standalone compaction caller has none and uses the upstream defaults.
     let observer = SUMMARIZATION_RETRY_OBSERVER.try_with(Clone::clone).ok();
-    match (complete)(context.clone()).await {
-        Ok(response) => Ok(response),
-        Err(first_error) => {
-            // Upstream `retryAssistantCall` (retry.ts:236-253): the scheduled
-            // notification fires before the backoff, the attempt-start after
-            // it, and the finished notification once when the retried call
-            // resolves. pir retries a dropped summarizer stream exactly once.
-            if let Some(observer) = observer.as_ref() {
-                observer(SummarizationRetryEvent::Scheduled {
-                    attempt: 1,
-                    max_attempts: 1,
-                    delay_ms: 0,
-                    error_message: first_error.clone(),
-                });
+    // An installed task-local always decodes the session's decision: `Some`
+    // is the configured policy, `None` means retries are disabled (one
+    // attempt). A standalone caller (no task-local) keeps the upstream
+    // default policy.
+    let policy = match SUMMARIZATION_RETRY_POLICY.try_with(Clone::clone) {
+        Ok(policy) => policy,
+        Err(_) => Some(pir_ai_types::util::AgentRetryPolicy::default()),
+    };
+    let signal = SUMMARIZATION_RETRY_SIGNAL
+        .try_with(Clone::clone)
+        .ok()
+        .flatten();
+    let max_retries = policy
+        .as_ref()
+        .map_or(0, |policy: &pir_ai_types::util::AgentRetryPolicy| {
+            policy.max_retries
+        });
+    let mut attempt: u32 = 0;
+    let mut retried = false;
+    loop {
+        match (complete)(context.clone()).await {
+            Ok(response) => {
+                if retried {
+                    if let Some(observer) = observer.as_ref() {
+                        observer(SummarizationRetryEvent::Finished);
+                    }
+                }
+                return Ok(response);
             }
-            tracing::warn!(
-                "summarization stream dropped ({first_error}); retrying once (upstream retryAssistantCall)"
-            );
-            if let Some(observer) = observer.as_ref() {
-                observer(SummarizationRetryEvent::AttemptStart);
+            Err(error) => {
+                // Upstream `retryAssistantCall`: a non-retryable error
+                // (quota/billing exhaustion, auth, a config problem) and an
+                // exhausted budget both return immediately.
+                if attempt >= max_retries
+                    || !pir_ai_types::util::is_retryable_provider_error_text(&error)
+                {
+                    if retried {
+                        if let Some(observer) = observer.as_ref() {
+                            observer(SummarizationRetryEvent::Finished);
+                        }
+                    }
+                    return Err(error);
+                }
+                attempt += 1;
+                let (base_delay_ms, max_agent_delay_ms) = policy.as_ref().map_or(
+                    (0, 0),
+                    |policy: &pir_ai_types::util::AgentRetryPolicy| {
+                        (policy.base_delay_ms, policy.max_agent_delay_ms)
+                    },
+                );
+                let delay_ms = pir_ai_types::util::retry_delay_ms(
+                    base_delay_ms,
+                    u64::from(attempt),
+                    Some(max_agent_delay_ms),
+                );
+                // The scheduled notification fires before the backoff and the
+                // attempt-start after it (upstream `onRetryScheduled` /
+                // `onRetryAttemptStart`).
+                if let Some(observer) = observer.as_ref() {
+                    observer(SummarizationRetryEvent::Scheduled {
+                        attempt,
+                        max_attempts: max_retries,
+                        delay_ms,
+                        error_message: error,
+                    });
+                }
+                tracing::warn!(
+                    "summarization stream dropped; retry {attempt}/{max_retries} in {delay_ms} ms (upstream retryAssistantCall)"
+                );
+                let delay = std::time::Duration::from_millis(delay_ms);
+                match signal.as_ref() {
+                    Some(signal) => {
+                        if signal.is_aborted() {
+                            if let Some(observer) = observer.as_ref() {
+                                observer(SummarizationRetryEvent::Finished);
+                            }
+                            return Err("request aborted".to_owned());
+                        }
+                        // Race the backoff against the run's abort without a
+                        // `select!` (this crate does not enable tokio's
+                        // `macros`): `timeout` resolving Ok means the signal
+                        // fired first.
+                        if tokio::time::timeout(delay, signal.cancelled())
+                            .await
+                            .is_ok()
+                        {
+                            if let Some(observer) = observer.as_ref() {
+                                observer(SummarizationRetryEvent::Finished);
+                            }
+                            return Err("request aborted".to_owned());
+                        }
+                    }
+                    None => tokio::time::sleep(delay).await,
+                }
+                if let Some(observer) = observer.as_ref() {
+                    observer(SummarizationRetryEvent::AttemptStart);
+                }
+                retried = true;
             }
-            let result = (complete)(context).await;
-            if let Some(observer) = observer.as_ref() {
-                observer(SummarizationRetryEvent::Finished);
-            }
-            result
         }
     }
 }
@@ -1854,13 +1980,13 @@ fn borrowed_preparation<'a, E: ProjectedEntry>(
 /// a transcript that alone exceeds the window. The floor only counts content
 /// actually sent, so the maximum is never below the real request size.
 ///
-/// Both numbers come from ONE traversal of the basis
-/// ([`estimate_request_projected_context_tokens_pair`], PIR-BIN-095): the
-/// transcript's per-message weight, the leading prompt's text and its JSON
+/// Both numbers come from ONE traversal of the basis under upstream pi's
+/// COMPACTION weight ([`estimate_request_projected_context_tokens_pair_pi`],
+/// PIR-BIN-095): `chars / 4` per message with CJK counted like ASCII, so a
+/// Chinese transcript compacts when pi would rather than four times earlier.
+/// The transcript's per-message weight, the leading prompt's text and its JSON
 /// tool declarations are each computed once per request, and no
-/// `Vec<&Message>` view is materialized — the previous shape called the two
-/// public estimators back to back, each re-walking the transcript and
-/// re-serializing `tools[]`. The decision is identical.
+/// `Vec<&Message>` view is materialized.
 pub fn should_compact_request_refs<E: ProjectedEntry, P: PathEntry>(
     projected: &[E],
     path_entries: &[P],
@@ -1869,7 +1995,7 @@ pub fn should_compact_request_refs<E: ProjectedEntry, P: PathEntry>(
     model: &Model,
     config: &CompactionConfig,
 ) -> bool {
-    let (estimate, floor) = estimate_request_projected_context_tokens_pair(
+    let (estimate, floor) = estimate_request_projected_context_tokens_pair_pi(
         projected,
         &[],
         path_entries,

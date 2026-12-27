@@ -1370,8 +1370,12 @@ impl ToolRegistry {
     /// (upstream `setActiveTools` semantics — exactly the requested registered
     /// names, hidden ones ignored and each name at most once: upstream
     /// `_applyToolLoadout` dedupes with `new Set(toolNames)`,
-    /// agent-session.ts:1580-1584), otherwise every tool whose exposure
-    /// activates on registration with its `default_active` flag.
+    /// agent-session.ts:1580-1584), otherwise the upstream default: the core
+    /// `DEFAULT_TOOL_NAMES` (`read`, `bash`, `edit`, `write`) that register
+    /// active, plus every extension/custom tool (a name outside
+    /// `CORE_TOOL_NAMES`) that activates on registration. Other core tools
+    /// (`grep`, `find`, `ls`, `powershell`, `bg_*`) stay registered but
+    /// undeclared unless named by a selection, matching upstream pi.
     pub fn active_names(&self, override_names: Option<&[String]>) -> Vec<String> {
         self.active_names_after(override_names, None)
     }
@@ -1423,34 +1427,40 @@ impl ToolRegistry {
                 active
             }
             None => {
-                let mut names: Vec<String> = self
-                    .inner
-                    .iter()
-                    .filter(|(_, tool)| {
+                let core = crate::config::settings::DEFAULT_TOOL_NAMES;
+                let core_names = crate::coding_agent::tools::CORE_TOOL_NAMES;
+                let mut names: Vec<String> = Vec::new();
+                // Upstream `baseActiveToolNames`: the four DEFAULT_TOOL_NAMES
+                // that are registered and activate on registration, in their
+                // canonical order (read, bash, edit, write).
+                for name in core {
+                    if self.get(name).is_some_and(|tool| {
                         tool.exposure()
                             .active_on_registration(tool.default_active())
+                    }) {
+                        names.push((*name).to_owned());
+                    }
+                }
+                // Upstream `includeAllExtensionTools`: every extension/custom
+                // tool (anything that is not a core built-in) that activates
+                // on registration joins the default active set. `self.inner`
+                // is a HashMap, so the extras are sorted by name first: the
+                // declared order reaches the provider request and the prompt,
+                // and must not change between runs.
+                let mut extras: Vec<String> = self
+                    .inner
+                    .iter()
+                    .filter(|(name, tool)| {
+                        !core_names.contains(&name.as_str())
+                            && !names.contains(name)
+                            && tool
+                                .exposure()
+                                .active_on_registration(tool.default_active())
                     })
                     .map(|(name, _)| name.clone())
                     .collect();
-                // Upstream's default order is `DEFAULT_TOOL_NAMES = read, bash,
-                // edit, write`; the rest of pir's larger default set is
-                // alphabetical after them. A pure `sort()` put `read` at
-                // position 21 of 23 once the `ctx_*`/`bg_*` tools were declared,
-                // while upstream lists it first — the model then reached for
-                // `bash` + `sed` for file inspection and never called `read` in
-                // two measured runs on the same task. Leading with the core
-                // four restores upstream's ordering cue without shrinking the
-                // loadout. An explicit `--tools` list still keeps its own order
-                // (the `Some` arm above).
-                let core = crate::config::settings::DEFAULT_TOOL_NAMES;
-                names.sort_by_key(|name| {
-                    (
-                        core.iter()
-                            .position(|core| core == name)
-                            .unwrap_or(core.len()),
-                        name.clone(),
-                    )
-                });
+                extras.sort();
+                names.extend(extras);
                 names
             }
         }
@@ -1520,14 +1530,14 @@ pub fn declared_tool_definitions(
     )
 }
 
-/// Profile-aware variant: `Balanced` keeps the historical "background on
-/// every schema" bytes; `Efficient` only advertises it on tools that actually
-/// support background execution.
+/// Profile-aware variant. Upstream pi's wire schema carries no scheduler-level
+/// `background` argument, so neither profile injects one; the scheduler still
+/// accepts an explicitly passed `background` field from callers.
 pub fn declared_tool_definitions_for_profile(
     declared: &[Arc<dyn AgentTool>],
     descriptions: &std::collections::BTreeMap<String, String>,
     hidden_declarations: &std::collections::BTreeSet<String>,
-    profile: crate::config::settings::PerformanceProfile,
+    _profile: crate::config::settings::PerformanceProfile,
 ) -> Vec<pir_ai_types::Tool> {
     declared
         .iter()
@@ -1538,50 +1548,12 @@ pub fn declared_tool_definitions_for_profile(
                 .get(tool.name())
                 .cloned()
                 .unwrap_or_else(|| tool.description().to_string()),
-            parameters: with_background_argument(
-                tool.parameters()
-                    .unwrap_or_else(|| serde_json::json!({"type": "object"})),
-                profile == crate::config::settings::PerformanceProfile::Balanced
-                    || tool.supports_background(),
-            ),
+            parameters: tool
+                .parameters()
+                .unwrap_or_else(|| serde_json::json!({"type": "object"})),
             constrained_sampling: tool.constrained_sampling(),
         })
         .collect()
-}
-
-/// Inject the shared `background` argument into one declared tool schema.
-///
-/// The argument is scheduler-level, not tool-level: the model passes it on
-/// every tool, and `prepare_calls` strips it before validation, so the tool
-/// itself never sees it. A non-object schema (a malformed declaration) is
-/// returned unchanged. `inject` is false on the efficient profile for tools
-/// that cannot run in the background.
-///
-/// The description is deliberately one short line. This key is copied into
-/// EVERY declared tool (~165 bytes each, ~1.5 KB across the default loadout)
-/// and it is the same sentence in all of them, so a longer wording is paid
-/// once per tool per request. `bg` is the short name the result and the
-/// status tools use for the same concept.
-fn with_background_argument(mut parameters: serde_json::Value, inject: bool) -> serde_json::Value {
-    if !inject {
-        return parameters;
-    }
-    let Some(object) = parameters.as_object_mut() else {
-        return parameters;
-    };
-    let properties = object
-        .entry("properties")
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(properties) = properties.as_object_mut() {
-        properties.insert(
-            "background".to_owned(),
-            serde_json::json!({
-                "type": "boolean",
-                "description": "Run in bg; the result arrives later as a message.",
-            }),
-        );
-    }
-    parameters
 }
 
 // ---------------------------------------------------------------------------
@@ -1835,13 +1807,31 @@ impl AgentTool for ExtensionTool {
             let result = runtime.call_tool(&tool_name, &tool_call_id, &args).await;
             match result {
                 Ok(result) => {
-                    let text = result
-                        .content
-                        .iter()
-                        .map(|item| item.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let mut tool_result = ToolResult::ok(text);
+                    // The runtime returns the full content-block shape (text +
+                    // image). `ToolResult` carries images separately from its
+                    // model-facing text, the same split `ToolCallOutcome` uses;
+                    // joining only `.text` here used to discard every image a JS
+                    // tool returned on the live scheduler path.
+                    let mut text_parts = Vec::new();
+                    let mut images = Vec::new();
+                    for item in &result.content {
+                        if item.kind == "image" {
+                            let Some(data) = item.data.clone() else {
+                                continue;
+                            };
+                            images.push(pir_ai_types::ImageContent {
+                                data,
+                                mime_type: item
+                                    .mime_type
+                                    .clone()
+                                    .unwrap_or_else(|| "image/png".to_owned()),
+                            });
+                        } else {
+                            text_parts.push(item.text.as_str());
+                        }
+                    }
+                    let mut tool_result = ToolResult::ok(text_parts.join("\n"));
+                    tool_result.images = images;
                     if !result.details.is_null() {
                         tool_result.details = Some(result.details);
                     }

@@ -333,6 +333,17 @@ impl Settings {
             .unwrap_or(true)
     }
 
+    /// Effective `images.blockImages` (upstream default `false`): every image
+    /// block in a user or tool-result message is replaced with the
+    /// `"Image reading is disabled."` placeholder before the request reaches
+    /// the provider (upstream `convertToLlmWithBlockImages`).
+    pub fn block_images(&self) -> bool {
+        self.images
+            .as_ref()
+            .and_then(|images| images.block_images)
+            .unwrap_or(false)
+    }
+
     /// The default settings (upstream `SETTINGS_DEFAULTS` fields that are part
     /// of the schema; unset otherwise).
     pub fn typed_defaults() -> Self {

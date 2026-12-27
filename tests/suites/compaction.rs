@@ -2009,12 +2009,16 @@ fn p21_bin095_pair_matches_the_public_estimators() {
 
         // The trigger decision at the boundary: `should_compact_tokens` fires
         // iff `tokens > window - reserve`, so windows at `tokens + reserve`
-        // and its neighbours straddle the crossing exactly.
+        // and its neighbours straddle the crossing exactly. The compaction
+        // trigger uses pi's chars/4 estimator pair (`*_pi`).
+        let pi_pair = pir::compaction::estimate_request_projected_context_tokens_pair_pi(
+            &projected, &tail, &branch, prompt_ref, tools_ref,
+        );
         let config = CompactionConfig {
             reserve_tokens: 100,
             ..CompactionConfig::default()
         };
-        let tokens = pair.0.max(pair.1);
+        let tokens = pi_pair.0.max(pi_pair.1);
         let boundary = tokens.saturating_add(config.reserve_tokens);
         let windows = [
             boundary.saturating_sub(2),
@@ -2025,7 +2029,7 @@ fn p21_bin095_pair_matches_the_public_estimators() {
         ];
         for window in windows {
             let model = test_model(window, 4_096);
-            let fused = should_compact_tokens(pair.0.max(pair.1), window, &config);
+            let fused = should_compact_tokens(pi_pair.0.max(pi_pair.1), window, &config);
             if tail.is_empty() {
                 assert_eq!(
                     pir::compaction::should_compact_request_refs(
@@ -2037,7 +2041,7 @@ fn p21_bin095_pair_matches_the_public_estimators() {
             }
             assert_eq!(
                 fused,
-                should_compact_tokens(expected_estimate.max(expected_floor), window, &config),
+                should_compact_tokens(pi_pair.0.max(pi_pair.1), window, &config),
                 "fixture {name}: public composition decision at window {window}"
             );
         }

@@ -271,3 +271,109 @@ fn unix_wait_expires_in_bounded_steps_without_a_worker_event() {
         "no step may block past the next flag check: {steps:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Windows idle wait: a native wake instead of a 1 ms flag tick
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+use pir::tui::terminal::WorkerWake;
+use pir::tui::terminal::{win_wait_chunk, win_wait_step, FALLBACK_IDLE_SLICE};
+
+/// The Windows wait makes the same decision as the shared Unix loop: ready
+/// input, then a queued worker event, then the deadline, then one bounded
+/// step. `batch_wait_step` stays the alias the Unix loop uses.
+#[test]
+fn windows_wait_step_keeps_the_shared_priority() {
+    assert_eq!(win_wait_step(1, false, false), BatchWaitStep::Ready);
+    assert_eq!(win_wait_step(0, true, false), BatchWaitStep::WorkerEvent);
+    assert_eq!(win_wait_step(0, false, true), BatchWaitStep::Expired);
+    assert_eq!(win_wait_step(0, false, false), BatchWaitStep::Idle);
+    // At/after the deadline a queued event is still a wake.
+    assert_eq!(win_wait_step(0, true, true), BatchWaitStep::WorkerEvent);
+    for (pending, worker, expired) in [(0, false, false), (0, true, false), (2, false, true)] {
+        assert_eq!(
+            batch_wait_step(pending, worker, expired),
+            win_wait_step(pending, worker, expired),
+            "the shared step and the Windows step cannot drift"
+        );
+    }
+}
+
+/// ONE blocking wait covers the whole remaining idle time when the native
+/// semaphore exists; the old 1 ms tick queried the console ~1000x/s. Without
+/// the semaphore the fallback is a bounded 50 ms slice, not a 1 ms spin.
+#[test]
+fn windows_idle_wait_blocks_once_and_falls_back_to_bounded_slices() {
+    assert_eq!(
+        win_wait_chunk(IDLE_POLL_TIMEOUT, true),
+        IDLE_POLL_TIMEOUT,
+        "idle + native wake: the whole remaining time in one wait"
+    );
+    assert_eq!(
+        win_wait_chunk(Duration::from_secs(30), true),
+        Duration::from_secs(30)
+    );
+    // Active cadence keeps the 1 ms typing step and never overshoots.
+    assert_eq!(
+        win_wait_chunk(ACTIVE_POLL_TIMEOUT, true),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        win_wait_chunk(Duration::from_micros(400), true),
+        Duration::from_micros(400)
+    );
+    assert_eq!(win_wait_chunk(Duration::ZERO, true), Duration::ZERO);
+    // No semaphore: bounded slices.
+    assert_eq!(
+        win_wait_chunk(IDLE_POLL_TIMEOUT, false),
+        FALLBACK_IDLE_SLICE
+    );
+    assert_eq!(FALLBACK_IDLE_SLICE, Duration::from_millis(50));
+    assert_eq!(
+        win_wait_chunk(Duration::from_secs(30), false),
+        FALLBACK_IDLE_SLICE
+    );
+}
+
+/// Windows-only thread test: a worker event pushed while an idle wait is
+/// blocked wakes it immediately (the semaphore), and the cleared flag leaves
+/// no stale permit behind.
+#[cfg(windows)]
+#[test]
+fn a_signaled_worker_wake_ends_an_idle_block_quickly() {
+    let wake = std::sync::Arc::new(WorkerWake::new());
+    if !wake.has_native_wake() {
+        // CreateSemaphoreW failed on this host: the bounded-slice fallback
+        // applies, and there is no native handle to pin.
+        return;
+    }
+    let signal = std::sync::Arc::clone(&wake);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        signal.signal();
+    });
+
+    let started = std::time::Instant::now();
+    assert!(
+        wake.wait_for_signal(Duration::from_millis(500)),
+        "the released semaphore must wake the blocked wait"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "the wake must not wait out the full timeout: {elapsed:?}"
+    );
+    assert!(wake.is_signaled());
+
+    // Clearing consumes the permit: the next wait times out instead of
+    // returning on a stale signal.
+    wake.clear();
+    assert!(!wake.is_signaled());
+    let started = std::time::Instant::now();
+    assert!(!wake.wait_for_signal(Duration::from_millis(30)));
+    assert!(
+        started.elapsed() >= Duration::from_millis(25),
+        "a stale permit must not short-circuit the next wait"
+    );
+}

@@ -482,14 +482,14 @@ pub fn default_builtin_paths_for(catalog: &BuiltinCatalog) -> Vec<PathBuf> {
 /// out of the host code and testable without a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionPlanMode {
-    /// Normal discovery: CLI paths, default builtins, settings/default paths,
-    /// installed packages.
+    /// Normal discovery: CLI paths, default-enabled builtins (none at
+    /// present), settings/default paths, installed packages.
     Default,
     /// `--no-extensions`: only explicit `-e` paths (builtin or on-disk).
     NoExtensions,
     /// `--only-builtin`: explicit `-e builtin:<name>` paths plus the
-    /// default-enabled builtin set; every on-disk path and package extension
-    /// is ignored (reported separately).
+    /// default-enabled builtin set (currently empty); every on-disk path and
+    /// package extension is ignored (reported separately).
     OnlyBuiltin,
 }
 

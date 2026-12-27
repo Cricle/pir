@@ -47,13 +47,15 @@ pub use pir_ai_types::{CompactionConfig, CompactionResult};
 /// Check whether compaction should trigger for this context and model
 /// (upstream `shouldCompact`): `contextTokens > contextWindow - reserveTokens`.
 ///
-/// The estimate is the FULL request: transcript messages plus the context's
-/// out-of-band `system_prompt` and `tools` when no usage record covers them.
-/// The predicate itself is `pir_ai_types::tokens::should_compact` (available
-/// with compaction compiled out); this wrapper supplies the config fields.
+/// The estimate is the FULL request under upstream pi's COMPACTION weight
+/// ([`pir_ai_types::estimate_request_context_tokens_pi`]): `chars / 4` per
+/// message with CJK counted like ASCII, exactly `compaction/compaction.ts`'s
+/// `estimateTokens`. The Unicode-aware estimator stays on the request path
+/// (the `max_tokens` clamp and the context-usage display), so compaction fires
+/// when pi would, not four times earlier on a CJK transcript.
 pub fn should_compact(context: &Context, model: &Model, config: &CompactionConfig) -> bool {
-    pir_ai_types::should_compact(
-        context,
+    pir_ai_types::should_compact_tokens(
+        pir_ai_types::estimate_request_context_tokens_pi(context).tokens,
         model.context_window,
         config.reserve_tokens,
         config.enabled,
@@ -499,7 +501,7 @@ pub fn find_projected_cut_point<E: ProjectedEntry>(
             .messages()
             .iter()
             .filter(|message| !matches!(message, Message::System(_)))
-            .map(estimate_message_tokens)
+            .map(pir_ai_types::estimate_message_tokens_pi)
             .sum();
         if message_tokens == 0 {
             continue;
@@ -969,6 +971,120 @@ pub fn estimate_request_projected_context_tokens_pair<E: ProjectedEntry, P: Path
                 tool_list_units,
             )),
     );
+    (estimated, floor)
+}
+
+/// [`estimate_request_projected_context_tokens_pair`] under upstream pi's
+/// COMPACTION weight: every message is `ceil(chars / 4)` with CJK counted like
+/// ASCII (`compaction/compaction.ts::estimateTokens`), rounded per message
+/// exactly like upstream's `estimateContextTokens`. The stale/system fallback
+/// charges the newest system message in full (upstream
+/// `estimateProjectedContextTokens`), and the content floor stays in the same
+/// weight so the two numbers the trigger takes the max of cannot disagree.
+///
+/// This is the estimator `should_compact_request_refs` and the paged trigger
+/// use; the Unicode-aware pair above stays for callers/tests that pin the
+/// request-path weighting.
+#[doc(hidden)]
+pub fn estimate_request_projected_context_tokens_pair_pi<E: ProjectedEntry, P: PathEntry>(
+    projected: &[E],
+    tail: &[Message],
+    branch_entries: &[P],
+    system_prompt: Option<&str>,
+    tools: Option<&[Tool]>,
+) -> (u64, u64) {
+    let projected_message_count: usize = projected.iter().map(|entry| entry.messages().len()).sum();
+    let mut floor_tokens = 0u64;
+    let mut floor_system_tokens = 0u64;
+    let mut content_tokens = 0u64;
+    let mut system_tokens: Option<u64> = None;
+    let mut trailing_tokens = 0u64;
+    let mut floor_system_message: Option<&Message> = None;
+    let mut usage_info: Option<(usize, &Usage)> = None;
+    let mut latest_prefix_timestamp = 0u64;
+    for (index, message) in projected
+        .iter()
+        .flat_map(|entry| entry.messages().iter())
+        .chain(tail.iter())
+        .enumerate()
+    {
+        let tokens = pir_ai_types::estimate_message_tokens_pi(message);
+        if matches!(message, Message::System(_)) {
+            system_tokens = Some(tokens);
+            if index < projected_message_count {
+                floor_system_message = Some(message);
+                floor_system_tokens = tokens;
+            }
+        } else {
+            if index < projected_message_count {
+                floor_tokens = floor_tokens.saturating_add(tokens);
+            }
+            content_tokens = content_tokens.saturating_add(tokens);
+        }
+        let timestamp = message_timestamp(message);
+        if let Some(usage) =
+            assistant_usage(message).filter(|_| timestamp >= latest_prefix_timestamp)
+        {
+            usage_info = Some((index, usage));
+            trailing_tokens = 0;
+        } else if usage_info.is_some() {
+            trailing_tokens = trailing_tokens.saturating_add(tokens);
+        }
+        if !matches!(message, Message::System(_)) {
+            latest_prefix_timestamp = latest_prefix_timestamp.max(timestamp);
+        }
+    }
+
+    let mut has_usage = false;
+    let mut estimated = 0u64;
+    if let Some((usage_index, usage)) = usage_info {
+        estimated = calculate_context_tokens(usage).saturating_add(trailing_tokens);
+        has_usage = true;
+        let mut message_index = 0usize;
+        let mut usage_entry_id: Option<&str> = None;
+        for entry in projected {
+            let next = message_index + entry.messages().len();
+            if usage_index < next {
+                usage_entry_id = entry.id();
+                break;
+            }
+            message_index = next;
+        }
+        let usage_entry_index = usage_entry_id.and_then(|id| {
+            branch_entries
+                .iter()
+                .position(|entry| entry.id() == Some(id))
+        });
+        let latest_invalidating_index = branch_entries
+            .iter()
+            .rposition(|entry| entry.is_context_edit() || entry.is_compaction());
+        let usage_index_i64 = usage_entry_index.map_or(-1, |index| index as i64);
+        let latest_i64 = latest_invalidating_index.map_or(-1, |index| index as i64);
+        let usage_in_tail = usage_index >= projected_message_count;
+        let synthetic_basis = usage_entry_id.is_none() && branch_entries.is_empty();
+        if !(usage_in_tail || usage_index_i64 > latest_i64 || synthetic_basis) {
+            has_usage = false;
+        }
+    }
+    if !has_usage {
+        // Upstream's stale/no-usage path: the newest system message in full
+        // plus every non-system message, per-message rounded.
+        estimated = system_tokens
+            .unwrap_or(0)
+            .saturating_add(content_tokens)
+            .saturating_add(pir_ai_types::estimate_prompt_tokens_pi(
+                system_prompt,
+                tools,
+            ));
+    }
+
+    let floor = floor_tokens
+        .saturating_add(floor_system_tokens)
+        .saturating_add(pir_ai_types::request_floor_prompt_units_pi(
+            floor_system_message,
+            system_prompt,
+            tools,
+        ));
     (estimated, floor)
 }
 

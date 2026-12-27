@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -507,7 +506,9 @@ struct OverlayState {
 /// 404/501 clear the overlay so the baseline catalog shows through again.
 pub struct RemoteCatalogOverlay {
     config: RemoteCatalogOverlayConfig,
-    registry: Arc<ProviderRegistry>,
+    /// Weak so the registry can own this overlay without a cycle; the
+    /// registry's table is the strong owner while the refresh task runs.
+    registry: std::sync::Weak<ProviderRegistry>,
     /// Baseline models from the built-in catalog (remote entries replace
     /// these by id, others are appended — upstream `mergeModels`).
     baseline: Vec<Model>,
@@ -523,7 +524,23 @@ pub struct RemoteCatalogOverlay {
     /// (compatibility path for overlays without a local generation time).
     local_generated_at: Option<u64>,
     state: RwLock<OverlayState>,
-    spawned: AtomicBool,
+    /// The background revalidation task, so dropping the overlay (which the
+    /// registry does when it is dropped or the provider is reinstalled) aborts
+    /// the loop instead of leaving it running until the next `Weak` upgrade.
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for RemoteCatalogOverlay {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl RemoteCatalogOverlay {
@@ -551,7 +568,7 @@ impl RemoteCatalogOverlay {
         };
         Ok(Self {
             config,
-            registry,
+            registry: Arc::downgrade(&registry),
             baseline,
             display_name,
             personalize,
@@ -561,7 +578,7 @@ impl RemoteCatalogOverlay {
             // remote catalogs here.
             local_generated_at: super::catalog::builtin_catalog_generated_at(),
             state: RwLock::new(OverlayState::default()),
-            spawned: AtomicBool::new(false),
+            task: std::sync::Mutex::new(None),
         })
     }
 
@@ -627,10 +644,17 @@ impl RemoteCatalogOverlay {
         if tokio::runtime::Handle::try_current().is_err() {
             return false;
         }
-        if self.spawned.swap(true, Ordering::SeqCst) {
+        let mut task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if task.is_some() {
             return false;
         }
-        let overlay = Arc::clone(self);
+        // The task holds only a weak overlay: the registry's table owns the
+        // overlay strongly, so dropping the registry (or replacing this
+        // provider's overlay) ends the loop on the next upgrade.
+        let overlay = Arc::downgrade(self);
         let interval = self
             .config
             .interval
@@ -647,11 +671,14 @@ impl RemoteCatalogOverlay {
             .and_then(|entry| entry.checked_at);
         let first_delay =
             remote_catalog_initial_delay(interval, checked_at, pir_ai_types::util::now_ms());
-        tokio::spawn(async move {
+        *task = Some(tokio::spawn(async move {
             tokio::time::sleep(first_delay).await;
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
+                let Some(overlay) = overlay.upgrade() else {
+                    return;
+                };
                 if let Err(error) = overlay.refresh_once().await {
                     tracing::warn!(
                         provider = %overlay.config.provider_id,
@@ -660,7 +687,7 @@ impl RemoteCatalogOverlay {
                     );
                 }
             }
-        });
+        }));
         true
     }
 
@@ -774,11 +801,13 @@ impl RemoteCatalogOverlay {
             }
             // Lock ordering is always state -> registry.dynamic (see
             // `apply_registration`), so a concurrent refresh cannot deadlock.
-            self.registry
-                .dynamic
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.config.provider_id);
+            if let Some(registry) = self.registry.upgrade() {
+                registry
+                    .dynamic
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.config.provider_id);
+            }
             self.persist_entry(|_| ModelsStoreEntry {
                 last_modified: Some(0),
                 ..ModelsStoreEntry::default()
@@ -1001,9 +1030,15 @@ impl RemoteCatalogOverlay {
     /// e.g. a provider-level `"api": "openai-responses"`, so every request for
     /// the provider failed with `Unknown api 'openai-responses' for provider …`.
     fn apply_registration(&self) {
+        // The registry that spawned this overlay may already be gone (the SDK
+        // rebuilt its environment). Nothing to reconcile then; the task exits
+        // on its next `Weak` upgrade.
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
         let merged = self.merged_models();
         if merged.is_empty() {
-            self.registry
+            registry
                 .dynamic
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1054,7 +1089,7 @@ impl RemoteCatalogOverlay {
                 return;
             }
         };
-        self.registry
+        registry
             .dynamic
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1372,6 +1407,11 @@ pub fn install_remote_catalog_overlays_with(
             }
         };
         if overlay.spawn_refresh_task() {
+            // The registry's table is the strong owner of a live overlay (the
+            // task itself holds only a `Weak`); without this insertion the
+            // overlay would drop here and its refresh task would exit on the
+            // next upgrade.
+            registry.install_remote_catalog_overlay(*provider_id, Arc::clone(&overlay));
             spawned += 1;
         }
     }

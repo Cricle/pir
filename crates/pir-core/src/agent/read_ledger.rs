@@ -15,10 +15,12 @@
 //! without a session environment (bare `ToolContext`, tool-level unit tests)
 //! never construct a ledger, so they keep the pre-existing behavior.
 //!
-//! The mode decides what a non-[`ReadCheck::Allowed`] result means: the
-//! default `edit-partial` lets `edit` proceed with a warning (the edit tool
-//! reads the current file and matches `oldText` itself) while `write` stays
-//! strict; `enforce` refuses both.
+//! The mode decides what a non-[`ReadCheck::Allowed`] result means. The
+//! default is `off`, matching upstream pi (which has no read ledger at all):
+//! every mutation is allowed and no warning is appended. `edit-partial` lets
+//! `edit` proceed with a warning (the edit tool reads the current file and
+//! matches `oldText` itself) while `write` stays strict; `enforce` refuses
+//! both.
 //!
 //! The mode comes from `PIR_READ_BEFORE_EDIT` and is resolved ONCE when the
 //! owning session is built ([`ReadBeforeEditMode::from_env`]); the ledger never
@@ -57,7 +59,7 @@ impl ReadBeforeEditMode {
     /// Resolve the process-level default: `PIR_READ_BEFORE_EDIT` accepts
     /// `off`, `warn`, `edit-warn`, `edit-partial` and `enforce`
     /// (case-insensitive; `0`/`false` also mean off). Unset or unrecognized
-    /// values fall back to [`Self::EditPartial`], the production default.
+    /// values fall back to [`Self::Off`], matching upstream pi.
     pub fn from_env() -> Self {
         Self::from_env_with_profile(
             crate::config::settings::PerformanceSettings::from_env().profile(),
@@ -66,13 +68,12 @@ impl ReadBeforeEditMode {
 
     /// Resolve the mode from an explicit performance profile. An explicit
     /// `PIR_READ_BEFORE_EDIT` value always wins; otherwise both `balanced` and
-    /// `efficient` use [`Self::EditPartial`] (partial reads may edit; writes
-    /// and stale targets stay strict).
+    /// `efficient` use [`Self::Off`] (no ledger warnings or refusals).
     pub fn from_env_with_profile(_profile: crate::config::settings::PerformanceProfile) -> Self {
         if let Ok(value) = std::env::var("PIR_READ_BEFORE_EDIT") {
             return Self::parse(Some(&value));
         }
-        Self::EditPartial
+        Self::Off
     }
 
     /// Parse one `PIR_READ_BEFORE_EDIT` value ([`Self::from_env`]'s rule).
@@ -83,7 +84,7 @@ impl ReadBeforeEditMode {
             Some("edit-warn" | "edit_warn") => Self::EditWarn,
             Some("edit-partial" | "edit_partial") => Self::EditPartial,
             Some("enforce" | "strict") => Self::Enforce,
-            _ => Self::EditPartial,
+            _ => Self::Off,
         }
     }
 
@@ -484,8 +485,8 @@ impl ReadLedger {
 }
 
 impl Default for ReadLedger {
-    /// The production default: enforcement on, mode resolved from the
-    /// environment once at construction.
+    /// The production default: mode resolved from the environment once
+    /// (unset means [`ReadBeforeEditMode::Off`]).
     fn default() -> Self {
         Self::from_env()
     }

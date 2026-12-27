@@ -1,6 +1,7 @@
 //! Remote-only phone transport state. The old embedded HTTP/WS server was
 //! removed; the plugin now always talks to the central `pir-phone-server`.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use serde_json::Value as JsonValue;
@@ -71,6 +72,10 @@ pub struct PhoneState {
     host_published: Arc<StdMutex<HostPublishedState>>,
     remote: StdMutex<Option<RemoteRuntime>>,
     pool: PhonePoolCell,
+    /// Canonical directories the phone may browse and spawn inside. Published
+    /// from the `--workspace` configuration when the remote link starts, and
+    /// read by [`super::LivePhoneHost`] on every file-picker/spawn command.
+    workspace_roots: Arc<StdMutex<Vec<PathBuf>>>,
     /// Child-process environment this phone owns, applied to every spawned
     /// pool child (see [`PhoneState::set_pool_child_env`]).
     pool_child_env: StdMutex<Vec<(String, String)>>,
@@ -86,12 +91,34 @@ impl PhoneState {
             host_published: Arc::new(StdMutex::new(HostPublishedState::default())),
             remote: StdMutex::new(None),
             pool: Arc::new(StdMutex::new(None)),
+            workspace_roots: Arc::new(StdMutex::new(Vec::new())),
             pool_child_env: StdMutex::new(Vec::new()),
         }
     }
 
     pub fn pool_cell(&self) -> PhonePoolCell {
         Arc::clone(&self.pool)
+    }
+
+    /// The shared root cell [`super::LivePhoneHost`] reads on every browse or
+    /// spawn command.
+    pub fn workspace_roots_cell(&self) -> Arc<StdMutex<Vec<PathBuf>>> {
+        Arc::clone(&self.workspace_roots)
+    }
+
+    /// Publish the canonical workspace roots the phone is confined to.
+    pub fn set_workspace_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .workspace_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = roots;
+    }
+
+    pub fn workspace_roots(&self) -> Vec<PathBuf> {
+        self.workspace_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Publish one environment entry for the pool child processes this phone
@@ -277,6 +304,16 @@ impl PhoneState {
             .is_some_and(|runtime| runtime.bridge.pending_ui_request(session_id))
     }
 
+    /// Summary of the dialog-class UI request waiting on `session_id`, read
+    /// from the bridge's pending-dialog tracker (None while none is waiting).
+    pub fn pending_ui_request_info(&self, session_id: &str) -> Option<JsonValue> {
+        self.bridge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|runtime| runtime.bridge.pending_ui_request_info(session_id))
+    }
+
     pub fn is_running(&self) -> bool {
         self.remote
             .lock()
@@ -308,6 +345,10 @@ impl PhoneState {
             );
         }
         let config = super::remote::parse_remote_config(args)?;
+        // The roots are exactly the workspaces advertised in the hello frame:
+        // the picker, `session-spawn`, and the advertised list cannot drift.
+        let cwd = std::env::current_dir().ok();
+        self.set_workspace_roots(super::remote::workspace_roots(&config, cwd.as_deref()));
         let host = self.host_commands().ok_or_else(|| {
             "the live phone host is not installed; this session cannot connect to a server"
                 .to_owned()

@@ -2,6 +2,461 @@
 
 ## Unreleased
 
+- **Seventh review pass: auth scope, approvals, checkpoints and Web Push.** A
+  read-only review of the uncommitted tree (TUI split verified mechanically
+  equivalent) found and fixed seven P2 defects. The phone snapshot's
+  `totalMessageCount` is now the absolute count of the same whole-history
+  projection `load-earlier-messages` slices into: a paged (tail-first or
+  live-trimmed) manager is widened for that one read instead of reporting its
+  resident window, which made the client request an ancient page or hide
+  earlier history entirely; total and tail also come from one lock. Checkpoint
+  retention now protects the snapshot it just created as well as the caller's
+  id, so a clock step or same-millisecond tie can no longer evict the new undo
+  point, and `restore`'s pre-image safety checkpoint survives the total-byte
+  budget (the restore itself stays undoable). The MCP media bound covers
+  embedded `resource` blobs too: an oversized image-MIME blob is replaced by
+  the text marker at the transport conversion AND at the model-facing result
+  sink, and `block_to_text` no longer base64-decodes an oversized blob just to
+  measure it. A pending plan resubmission with a corrected task list updates
+  the live approval record together with the `.plan.json` sidecar (an approval
+  used to install the old checklist while `plan_step` validated against the
+  new one), and an unchanged resubmission no longer rewrites anything. Web Push
+  endpoint validation parses the URL instead of matching a string prefix (no
+  userinfo, https or exact loopback only, no private/loopback IP literals), the
+  delivery client does not follow redirects, and a non-2xx response body is no
+  longer read, persisted as `lastError` or returned by the subscriptions API
+  (an authenticated SSRF read of whatever the target answered). Logout now
+  unsubscribes before clearing the credential, and revoking a user token (or a
+  device token) purges the push subscriptions registered with it through a
+  reverse index, so a lost phone stops receiving session titles and approval
+  text. The fully explicit agent-dir loader applies the same
+  `same_agent_dir` rule as the settings loader, closing the C3 gap on the
+  session/MCP/`has_auth` paths where `ANTHROPIC_*` still leaked into an explicit
+  directory.
+
+  Also fixed from the same pass: the 64-pending approval cap is enforced inside
+  the lock that inserts/reopens the record (a check-then-act race could reach
+  65), and the provider-auth hook table prunes dead owners, never evicts a live
+  session's registration for a new one, and no longer lets a session-scoped
+  lookup fall through to another session's hook.
+
+  The same review's remaining P3s were then fixed in a follow-up batch: the
+  push dedupe map is keyed by `(user, key)` (one user's constant tag can no
+  longer suppress another's notification) and has a hard 1024-entry cap;
+  VAPID key persistence writes a temp file + fsync + rename and refuses to
+  rotate a corrupt/unreadable key file, while the PWA compares
+  `applicationServerKey` and resubscribes when the relay's key changed; a
+  notification body is shrunk until the encoded payload fits one 4096-byte
+  `aes128gcm` record (and `encrypt` rejects anything larger); push
+  subscriptions use a `user_id` range scan and all redb reads/writes in
+  `notify` run on `spawn_blocking`; API-key login uses `store_async`; a native
+  hook that answers `Unavailable` now falls back to the BUILTIN flow for a
+  builtin provider — and `unavailable_fallback`/`is_native_hook_adapter` let
+  the orchestrator run that flow directly, so an interactive hook is never
+  consulted (or prompted) twice; the detached OAuth refresh now runs on its
+  own thread + runtime, so the rotation is persisted even when the caller's
+  tokio runtime is shut down mid-refresh; and the bridge trusts the host's
+  declared `totalMessageCount`/`historyTruncated`, so a bridge window larger
+  than the host's protocol window no longer erases the truncation markers.
+  Still documented as an accepted display-only limit: `phone_status_json`
+  reports the resident message count for a paged session (the snapshot total
+  is correct).
+
+- **Pi Phone daily-driver UI pass (v95).** The PWA now searches and exports the
+  full transcript (not just the 60-message chat window), jumps into older
+  history by paging `load-earlier-messages`, and merges a fresh snapshot tail
+  with already-loaded pages instead of discarding them. The composer is more
+  compact, disables Send when there is nothing to send, accepts pasted/dropped
+  images and a camera input on coarse pointers, and downscales large images
+  before base64 encoding. Plan/worker approval cards show their task list,
+  verification commands, timestamps and a deny-feedback box; non-JSON slash
+  command output (`/plan status`, `/foreman status`, `/check`, `/help`) opens a
+  Command result page. Login failures render inline, page transitions preserve
+  transcript scroll, connection state stays visible on pages, the reconnect
+  auto-select now sends the replay cursor, and the service worker matches
+  versioned asset URLs with `ignoreSearch`. UI tokens were consolidated and the
+  shell, sidebar, quick actions and mobile touch targets were tightened.
+
+- **Phone remote-control completeness.** The PWA can now delete a saved session
+  file (the TUI's trash-first implementation moved to `pir-core`, exposed as
+  `phone_delete_saved_session`, with current-session/outside-directory/live-pool
+  guards), review per-file `edit`/`write` diffs, search the loaded transcript,
+  export Markdown/JSON, and watch background calls update in real time. The
+  relay gained Web Push (hand-written RFC 8291 `aes128gcm` + VAPID ES256,
+  persisted `vapid.json`, redb subscriptions, approval/reply/background
+  triggers, 404/410 pruning) and per-session replay (`seq`/`epoch`, 256-frame /
+  2 MiB ring, `afterSeq` resume, `resume-gap` fallback). The PWA persists its
+  cursor, drops duplicate frames, and stores prompts submitted while offline as
+  **Pending offline** chips that are sent only when the user presses Send after
+  reconnecting. Protocol and operator docs were updated; relay tests, the TUI
+  delete regression, the replay round-trip test and both doc/PWA checks pass.
+
+- **Gate cleanup and remaining P2 fixes.** `pir print --check` works without an
+  extra `-e builtin:mode`: the CLI adds `builtin:mode` to exactly the runs whose
+  verification floor needs it (and still refuses `--no-extensions`, a
+  `disabledBuiltinExtensions` entry, a build without the plugin, or a replaced
+  mode). Manual foreman approvals now also gate reviewer/judge delegations, so
+  a reviewer carrying `bash` no longer runs in the main worktree on a worker's
+  approval alone; the approval prompt names the reviewer delegation. The
+  approval queue refuses a new request once 64 are pending instead of evicting
+  the oldest pending record (which could never be decided), and only terminal
+  history is trimmed. Resubmitting a denied plan reopens its approval record
+  instead of appending a duplicate, so one plan chain owns one record.
+  `load_pi_environment_with_settings` enables the process-global Claude Code
+  compatibility layer only when the manager's global dir is the
+  process-default agent dir, so an explicit SDK/embedder/TUI agent directory
+  no longer inherits ambient `ANTHROPIC_*`/`CLAUDE_CODE_*` models or base URLs.
+  The five embedded PWA scripts are now tracked and the tree is formatted.
+
+  Same pass, previously deferred P2s now fixed: MCP image/audio results over
+  the 4.5 MB wire budget are replaced by a text marker instead of being
+  forwarded whole; the checkpoint store enforces a 256 MiB total referenced-
+  blob budget by pruning the oldest unprotected checkpoints; a codemode
+  `acknowledge` consumes exactly one delivered result and can no longer claim
+  later deliveries; phone snapshots send only the last 60 messages plus
+  `totalMessageCount`/`historyTruncated`, and the client slices by the declared
+  total; native provider auth hooks are registered per session and resolve
+  caller-own → global → newest, so concurrent sessions no longer shadow each
+  other; and the two oversized TUI sources are split
+  (`terminal/{overlays,transcript_window}.rs`, `editor/{types,actions}.rs`,
+  with the existing glob re-exports preserving every path).
+
+- **Sixth review pass: modes, scheduler and phone boundaries.** The durable
+  scheduler gained the upstream `settleOutcome` hook: a scheduler-written
+  `faulted`/`aborted`/`orphaned` generation task now ends `pi.live.run` and
+  settles its inputs in the same commit, so a fault no longer leaves the
+  conversation permanently busy (`TaskSchedulerOptions::settle_outcome`,
+  `generation::settle_terminal_outcome`). Task-graph publications are queued
+  under the mount lock and delivered by one FIFO drainer, so a blocked
+  listener can no longer let an earlier revision overwrite a later settlement
+  (and `refresh_blocked` cannot be delivered after a delete). Reset
+  `TaskGraphWatch` now consumes the frame before calling its listener and
+  takes the listener out of its slot, so a listener may replace itself
+  reentrantly without deadlocking. Wake snapshots carry their deadline: a
+  later deadline never replaces an earlier timer, and a stale `None` rechecks
+  the live sleeping set before cancelling. Task/idle waiters register a
+  cancellation token and an RAII guard, so a timed-out or `select!`-cancelled
+  wait removes its entry; `abort_owned` also ends its wait when the caller's
+  abort signal fires. The dispatch epoch is poll-scoped (`Cell<u64>`) instead
+  of a lifetime stack, so overlapping dispatches cannot tag each other's side
+  effects, and `command_with_deadline_for` counts `pending_commands` only
+  after the mailbox accepted the send. A successful `BashOperations` reply is
+  never marked abandoned merely because the deadline was probed just after it
+  completed; unexecuted `user_bash` operation closures are released on claim
+  failure, a queued-abandoned command and an aborted handler result, and the
+  prelude's token table is capped at 64 with oldest-first eviction. A registry
+  rebuild now filters every raw-list walk (hosted events, `on_context`,
+  `on_session_context`, statuses, hidden/required tools, subagent rows, phone
+  capability) by the survivor set, while shutdown/reload still walk the full
+  list to release resources. `pi.registerMode` strings are interned across
+  rebuilds instead of leaked per pass. The CLI `--check` handoff is a
+  one-shot, read-only value (`check_handoff`) instead of a thread-unsafe
+  `remove_var`, and subagent/phone child processes clear `PIR_CHECK`
+  explicitly. The phone host confines folder browsing and `session-spawn` to
+  the advertised workspaces (canonicalized, so `..`/symlinks cannot escape),
+  restricts a `session_file` reference to the session directory, and caps
+  detached client commands per bridge (32 by default) with a `client-error`
+  over the cap.
+
+- **Fifth main-path review: ownership, cancellation and scope.** Durable
+  conversation/task-graph watches now consume a frame before invoking the
+  listener, so a reentrant advance or a competing consumer can no longer drop
+  the newest (collapsed) frame; a generation commit failure that is not a
+  lifecycle rejection faults the run with its real cause instead of being
+  swallowed. Login persistence awaits the auth lock instead of blocking the
+  executor for up to 30 s, and a device flow without `expires_in` is bounded
+  by a 15-minute default (`Some(0)` still means already expired). Remote
+  catalog overlays are owned by their `ProviderRegistry` (weak back-reference,
+  aborted task on drop), so SDK/env rebuilds stop leaking one refresh loop per
+  provider. `load_pi_environment_with_settings` now reads `models.json`, auth
+  and key templates from the manager's global dir; image and classifier
+  requests take an explicit `agent_dir` and share the same stored-credential
+  chain; attribution headers use the registry's recorded install-telemetry
+  setting. Tool/command/shortcut/`BashOperations` calls carry the caller's
+  dispatch epoch into the actor, so a caller timeout skips a still-queued
+  command and drops a running body's late `pi.*`/`ctx.ui.*` side effects;
+  `user_bash` operations tokens are host-minted and claimed once, and
+  cancellation is structured (`AbortError`/timeout) instead of inferred from
+  error text. A plugin registry rebuild re-derives the native event,
+  terminal-input and MCP dispatch tables from its survivor set (and retains
+  build candidates by source index, not path), so an omitted replaceable
+  builtin stops receiving events and a failed same-path twin is never kept.
+  On Windows the idle input wait blocks once on
+  `WaitForMultipleObjects([console, wake semaphore], remaining)` instead of
+  re-checking a flag every millisecond; without a semaphore it falls back to
+  bounded 50 ms slices.
+
+- **Phone QA pass: conditional static assets, honest offline rows, quieter
+  `/` menu.** The relay now sends a strong `ETag` for embedded assets and
+  answers `If-None-Match` with `304` (including `*`), so a reload only
+  downloads changed files; unknown static paths still fall back to the shell
+  but with `no-store` and no validator. The PWA hides desktop-only
+  `/phone-*` bridge commands and the local CLI aliases from `/` suggestions
+  and the Commands page unless Settings → CLI-only commands is enabled
+  (the Actions counter counts only visible commands). Offline catalog rows no
+  longer show their stale `working`/`needs input` flags in the sidebar,
+  session switcher, Sessions page or Tasks center — they read `offline`, and
+  the Activity/Tasks counters only consider live rows. The phone status object
+  now includes `messageCount`, so the relay catalog and `/api/sessions` stop
+  reporting 0 for a live parent session.
+
+- **Phone UX pass from browser QA.** The model popover no longer offers
+  thinking levels the current model cannot use (a non-reasoning model shows a
+  one-line note), and when the agent clamps a requested level the applied
+  level is shown with a toast instead of silently reverting. The
+  jump-to-latest button is shown whenever the transcript is not at the bottom
+  (including a boot at the top of a long history), and a forced jump scrolls
+  synchronously instead of waiting for a rAF that a throttled renderer may
+  never run. Short user messages
+  keep a content-sized bubble (the duplicate outer bubble/padding made a
+  five-letter message wrap one or two characters per line). The mobile footer
+  reserves room for Steer and ellipsizes the token pill instead of painting
+  the Steer label past the edge; the Saved-sessions heading and "Show more"
+  follow the active filter; non-chat pages hide the chat Ready pill; the shell
+  is hidden under the login view. Device presence refreshes when a catalog
+  row's online flag changes, which also clears the stale "device offline"
+  banner once that device returns.
+
+- **Deploy freshness.** Embedded assets now also send
+  `CDN-Cache-Control: no-store`, so a CDN cannot keep serving the previous
+  build at the edge; the service worker install prefetches with
+  `cache: "reload"` and runtime fetches revalidate (`cache: "no-cache"`),
+  with the cache name at `pi-phone-v80`. A reload therefore gets the new
+  modules instead of a CDN's Browser-Cache-TTL copy.
+
+- **Catalog rows track the transcript, not the viewer.** The phone status and
+  catalog now derive `lastActivityAt` from the newest transcript message
+  (falling back to the publish time only for an empty session), so
+  selecting/refreshing a session no longer reorders the list or labels a
+  dormant row "just now" (and no longer emits a timestamp-only catalog frame
+  per view). The relay also patches a session row's `messageCount` from the
+  authoritative snapshot state, closing the race where a status publish ran
+  before the session write left the row at 0 while `get_state` reported N.
+
+- **The phone can decide plan/worker approvals.** The mode plugin's
+  `/approvals` now accepts `--json` (a machine-readable pending queue) and
+  `approve <id>` / `deny <id>` (the same `decide_approval` + `apply_decision`
+  path as the TUI panel). The PWA's Approvals page fetches that queue and
+  renders plan/worker cards with Approve/Deny, so a plan submitted from the
+  phone is no longer stuck waiting for a desktop key; approving applies the
+  execution contract and leaves plan mode exactly like the TUI decision. The
+  Approvals page ignores requests whose device is offline (their flags are
+  stale and unanswerable), and the Actions entry stays openable even when the
+  extension-request count is zero, so a waiting mode approval is always
+  reachable.
+
+- **Remote-console parity and stability hardening.** The Shell page now
+  renders streamed `bash_execution_update` output while a command runs, and a
+  finished `background_tool_end` drops its row from the Background page (or
+  toasts elsewhere). Pool children accept the same `phone_read_file` /
+  `phone_list_dir` host reads as the parent, so Files works in parallel
+  sessions through one shared cwd-confined implementation (not the model
+  `read` tool; no transcript side effects). The gjl DeepSeek model is
+  configured `reasoning: true` with the DeepSeek thinking format, so
+  `set_thinking_level` is accepted instead of clamped to off. Stability: a
+  pending command that expires, loses its session or loses its device now
+  gets a client-visible `server/error` (command-timeout / session-gone /
+  agent-offline) and the PWA clears its loading latches; slow-consumer
+  evictions close the socket so the phone reconnects and reselects for a
+  snapshot; an agent hello that drops a session broadcasts `session-gone`;
+  the agent resets its reconnect backoff after a stable link; the PWA uses
+  exponential backoff + jitter and a 150 s ping watchdog; `/api/metrics`
+  exposes slow-client evictions and pending failures/timeouts.
+
+- **Static/API edge fixes.** `If-None-Match` now uses the RFC 9110 weak
+  comparison, so the `W/"…"` validator Cloudflare returns to public clients
+  still revalidates to 304 instead of resending the asset body. Unknown
+  `/api/sessions/{id}/messages` ids return 404 (not 502), non-GET/HEAD
+  requests to the static fallback return 405, and catalog rows always carry
+  `pendingUiRequest` (null when no dialog waits).
+
+- **Default model table, thinking-off and image blocking now match pi
+  1.8.0.** `DEFAULT_MODEL_PER_PROVIDER_ORDER` moves `ant-ling`, `mistral`,
+  `opencode`, `cloudflare-workers-ai` and `cloudflare-ai-gateway` to the
+  upstream ids (the two ids missing from the embedded snapshot are carried in
+  the checked-in catalogs). `settings.defaultThinkingLevel: "off"` is applied
+  verbatim on the print and SDK paths instead of being rewritten to `medium`.
+  `settings.images.blockImages` is enforced at every request exit: image
+  blocks in user/tool-result messages become the upstream
+  `"Image reading is disabled."` placeholder, consecutive placeholders
+  collapse, and the stored transcript keeps the real images. `read`/`bash`/
+  `powershell` descriptions now interpolate the real `tool_output_limits()`
+  budget instead of hard-coding 2000 lines / 50 KB under the efficient
+  profile.
+- **Builtin plumbing removed.** The unused protocol bridge
+  (`plugins/builtin_bridge.rs`), the `pir-builtins` descriptor/instantiate
+  projection and its ten optional implementation dependencies, the
+  `builtin_plugin!` identity shells in every `pir-builtin-*` crate, and the
+  `BuiltinPlugin`/`BuiltinDescriptor`/`PluginInfo`/`PluginEvent` machinery in
+  `pir-plugin-api` are gone. `pir-builtins` is now only the feature-independent
+  `KNOWN_BUILTINS` metadata table; `pir-plugin-api` keeps the shared name
+  table, `builtin:<name>` path helpers and `SessionContextSnapshot`.
+- **Surface convergence.** The inert `minimal` cargo feature (a marker in
+  `full` with no `cfg` and no code behind it) is removed from both
+  `Cargo.toml`s; the zero-feature profile is still `--no-default-features`
+  (it builds `pir-minimal`), and the bare matrix row keeps the name. The four
+  internal sizing knobs (`PIR_TOKIO_WORKERS`, `PIR_TOKIO_MAX_BLOCKING`,
+  `PIR_ENV_DAEMON_WORKERS`, `PIR_ENV_DAEMON_MAX_LONG_REQUESTS`) leave the
+  user-facing `pir --help` environment section and stay documented in
+  `docs/environment-variables.md`.
+- **codemode has its own cargo feature.** `codemode` now pulls only the
+  QuickJS engine (`pir-js-runtime/engine`); the SWC transpiler, node:sqlite,
+  node:zlib and the rest of the JS extension host stay behind `extensions`.
+  `extensions` still implies `codemode`, so the default/full surface is
+  unchanged, while a slim embed can build `codemode` alone. The root
+  `extensions`, `mcp`, `mcp-sd` and `context-mode` features forward it too, so
+  every profile that compiles the codemode builtin also keeps the hidden
+  worker entry. The hidden
+  `__codemode-worker` entry is gated on the same feature, and the builtin
+  catalog now reports `codemode` (not `extensions`) when the tool is missing.
+- **Main-path review fixes.** A stale MCP OAuth/store lock directory whose
+  `owner` marker is missing (a crash between `create_dir` and the marker write,
+  or a guard that removed the marker but failed to remove the directory) is
+  now reclaimed once old enough, instead of waiting the full lock deadline and
+  reporting `RefreshLockBusy` forever. The native provider auth-refresh
+  single-flight slot is cleared even when the refresh task cannot be spawned.
+  A `codemode` tool-selection diagnostic now names the `codemode` feature
+  rather than `extensions`.
+- **Second review pass fixes.** A provider-level `api` in `models.json` now
+  also applies to the catalog/base models (previously only explicit `models[]`
+  entries saw it). The provider-default fallback honors
+  `defaultThinkingLevel`/`modelThinkingLevels` on the SDK path. Cache warming
+  applies `images.blockImages` like the real request. JS extension tool image
+  blocks survive the `ExtensionTool` bridge instead of being dropped. JS
+  command and shortcut handlers that register tools/providers refresh the host
+  registry immediately. The TUI happy-path teardown restores the host's
+  original signal dispositions (SDK/interactive embedders keep their Ctrl-C).
+  The source-hygiene and unsafe-code allowlists follow the split module paths.
+- **Third review pass fixes.** Pooled shell script delivery now observes the
+  caller/abort/deadline gates while writing (a wedged member cannot hold the
+  slot or replay a partially delivered command). The codemode parent uses a
+  bounded half-line reader, an over-cap init frame no longer permanently
+  downgrades the worker, and transient handshake/spawn failures only memoize
+  after three consecutive failures. The bash post-exit drain honours abort.
+  A renewed OAuth token that still receives a 401 reports
+  `NeedsAuth`/`LoginRequired` instead of leaving a disconnected state.
+- **Fourth review pass fixes.** A startup `TerminalRestoreGuard` now covers
+  `App::new` (raw mode/alternate screen) before the normal guard and panic hook
+  exist. The phone relay subscribes the new session before unsubscribing the
+  old one, so a rejected `session-select` keeps the current subscription.
+  Ordered emits only run `on_init` once the service context is bound, matching
+  `emit_native`. MCP bounded startup discovery drains already-completed tasks
+  before reporting the rest as pending.
+- **First large-file split pass.** The next tier of files above 3,000 lines now
+  keeps its historical path as a thin facade over a same-named module
+  directory, with public paths unchanged through glob re-exports:
+  `phone/session.rs` 3.8k → 0.4k + 4, `cli.rs` 3.9k → 2.6k + 1,
+  `print.rs` 7.8k → 1.5k + 16, `codemode.rs` 4.5k → 0.4k + 7,
+  `harness/tool.rs` 4.0k → 0.8k + 4, `ai/provider.rs` 3.8k → 2.0k + 3,
+  `mode/mod.rs` 7.9k → 1.8k + 29, `package_manager.rs` 4.5k → 1.6k + 6,
+  `builtin/mcp.rs` 5.7k → 3.2k + 15 and `rpc.rs` 4.0k → 0.3k + 4.
+- **Second large-file split pass.** The remainder of the 3,000-line tier
+  (including the codemode runtime itself) now uses the same facade pattern:
+  `plugin_services.rs` 3.5k → 0.4k + 6, `context_mode/index.rs` 3.5k → 0.1k + 8,
+  `tools/bash.rs` 3.3k → 0.04k + 6, `tools/shell_pool.rs` 3.3k → 0.2k + 5,
+  `stdin_buffer.rs` 3.4k → 0.3k + 6, `mcp/oauth.rs` 3.0k → 0.1k + 6,
+  `mcp/manager.rs` 3.1k → 0.1k + 6, `agent_session/providers.rs` 3.3k → 0.02k + 6,
+  `agent_session/session_ctx.rs` 3.3k → 0.05k + 6,
+  `agent_session/prompt_loop.rs` 3.3k → 0.04k + 10,
+  `harness/generation.rs` 3.1k → 0.2k + 6, `harness/engine/mod.rs` 3.1k → 0.9k + 6,
+  `harness/scheduler/mod.rs` 3.4k → 0.2k + 17, `builtin/mcp.rs` 3.2k → 0.5k + 23,
+  `session_manager/mod.rs` 3.2k → 0.5k + 32,
+  `codemode/settings.rs` 2.0k → 0.01k + 4, `codemode/worker.rs` 1.8k → 0.09k + 4
+  and `codemode/extension_route.rs` 1.1k → 0.03k + 8. Four files remain over
+  3,000 lines (`terminal/event_loop.rs`, `terminal.rs`, `editor.rs`,
+  `plugins/host.rs`); each is one giant function or inherent `impl` and is
+  deliberately left for a separate behaviour-sensitive change. No behaviour
+  changed.
+- **Host assembly deduplicated.** The system-prompt override chain
+  (`--system-prompt` > `PIR_SYSTEM_PROMPT_FILE` > discovered `SYSTEM.md`, with
+  a CLI append list replacing the discovered `APPEND_SYSTEM.md`) now resolves
+  through one function (`coding_agent::overrides::resolve_prompt_overrides`)
+  shared by print, RPC and the TUI instead of three copies; `--append-system-prompt`
+  entry resolution and the `${VAR}`/`$VAR` credential interpolation
+  (`crate::util::interpolate_env_vars`) each have one implementation too
+  (the print host no longer carries its own private copies).
+
+- **Default surface now matches upstream pi 1.8.0.** A fresh `pir` declares
+  exactly `read`, `bash`, `edit`, `write`; no builtin extension is enabled by
+  default (`todo`, `subagent`, `mode`, `foreman`, `plan` and every other
+  builtin load on demand via `-e builtin:<name>`, `settings.extensions`,
+  `settings.defaultTools`, or `--tools <tool>`). The system prompt drops the
+  pir-only `<rules>` bullets (literal paths, broad search, final self-check),
+  the scheduler-level `background` argument is no longer injected into tool
+  schemas, and the read-before-edit ledger defaults to `off` (opt in with
+  `PIR_READ_BEFORE_EDIT`). Commands have no default timeout unless
+  `tools.commandTimeoutMs` is set; the TUI/SDK turn cap is 1000 like the other
+  hosts.
+- **Retries and compaction follow pi.** A transport failure with zero provider
+  retries keeps its original `RetryableTurn` verdict so the agent's own 3-step
+  ladder (2/4/8 s) re-issues it; reqwest connect/DNS wording and
+  "did not terminate" are classified as transient. Summarization retries use
+  the same settings-driven policy on every path — manual/threshold/overflow
+  compaction, `/tree` branch summaries, and print-mode compaction and
+  navigation summaries — so `retry.enabled: false` means one summarizer
+  attempt and the run's abort signal cancels a backoff sleep. Compaction
+  now estimates with pi's `chars / 4` weight (CJK included) and a zero
+  context window never triggers compaction.
+- **Custom model parameters are honored.** `models.json` / `registerProvider`
+  entries default `maxTokens` to 16384, reject non-positive
+  `contextWindow`/`maxTokens`, and carry `samplingParams`,
+  `samplingParamsByThinkingLevel` and `compat` (provider-level compat merges
+  under the model's). `settings.thinkingBudgets` reaches every session and
+  print request (prompt, compaction, branch summary).
+- **The phone stack's finishing pass.** A positional `/phone-start` token now
+  overrides an inherited `PI_PHONE_DEVICE_TOKEN` instead of being dropped
+  silently; `pir-phone-server user list` lists every account instead of
+  pointing at `/api/me`; the status and snapshot state carry
+  `steeringMode`/`followUpMode`/`autoCompactionEnabled`/`autoRetryEnabled`, and
+  the PWA exposes the queue modes, abort-retry and a background-calls page
+  (the auto-compaction/auto-retry toggles no longer read "off" before the agent
+  reports a value, and the service worker cache moves to v74).
+  `scripts/phone_server_check.sh` now also gates `pir-builtin-phone` and
+  `pir-sdk --features phone`, and `docs/phone.md` (+ zh) spells out the pi
+  boundary: session data and RPC stay pi-compatible, while the `/agent` relay
+  protocol is implemented only by the native pir builtin.
+- **The phone PWA's chat surface catches up with the desktop client.** The
+  full-page Models/Thinking pickers are gone: the model chip under the composer
+  opens a searchable popover grouped by provider with the thinking-level chips
+  in the same panel, and the topbar title opens a session switcher (live +
+  recently saved sessions). Code fences now syntax-highlight via a
+  dependency-free lexer with per-block copy buttons, tool output keeps ANSI
+  colors instead of stripping them, edit diffs/read previews reuse the same
+  highlighter, assistant images render, and messages get a copy action.
+  Streaming repaints are throttled to ~80ms and skipped when the transcript
+  signature is unchanged. The composer persists per-session drafts, no longer
+  clears on a failed send, and autocomplete supports Up/Down/Tab/Enter.
+  Icons moved from text glyphs to an inline SVG set, and the transcript design
+  tokens now come from a single source (`shell.css`) so the light/dark ramps
+  cannot drift.
+  The relay now drops agent-local `sessions` frames (they carry bare ids such
+  as `parent-session` and used to overwrite the device-prefixed catalog the
+  moment a live session was selected), and the PWA handles the relay's
+  `sessions/selected` acknowledgement so switching between devices actually
+  changes the active session. Tool output keeps raw ANSI through the wire
+  (display uses the colored text; copy still strips), a user-opened Thinking
+  section no longer collapses on the next streamed repaint, a page renderer
+  failure shows an inline error instead of leaving the previous page on
+  screen, and the extension dialog now owns Escape above any open popover.
+- **The phone PWA got a visual pass and a reconnect fix.** Richer dark/light
+  surfaces, calmer typography, card-like tool panels, bordered/zebra tables,
+  a solid composer bar with an accent send button, single-gutter sidebar, a
+  dimming backdrop behind the model/session popovers, and pool children shown
+  as `Session N` instead of the eight-character local id. The composer is one
+  input row plus one footer row (model chip · token/context readout · Steer),
+  which roughly halves its vertical footprint on a phone. Offline sessions can
+  no longer blank the transcript, and the phone client now bounds both the
+  relay connect and an idle read (15 s / 120 s) so a half-open tunnel socket
+  reconnects instead of leaving the device offline forever.
+  Hardening found by live testing: user-message image URLs are escaped before
+  reaching `src`, a debounced draft save can no longer write the previous
+  session's text into the newly selected session, an empty markdown parse is
+  accepted instead of spinning the 80 ms repaint loop, tool output copy reads
+  the output block rather than the command, session/tree/pending state resets
+  on a switch, page inputs keep focus and caret across snapshot pushes, the
+  model popover clamps itself to the space above the composer, and malformed
+  agent payloads are ignored per field instead of aborting a frame halfway.
+
 - **The RPC and server hosts now keep background tools alive and always answer
   a prompt.** Both hosts ran each prompt on a throw-away current-thread
   runtime without binding it to the session, so a `background: true` tool was

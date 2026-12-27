@@ -9,6 +9,10 @@ impl AgentPlugin for ModePlugin {
         // `submit_plan` is NOT registered here. It belongs to the mode that
         // accepts plans (`builtin:plan` registers it), so a build or a plan
         // without that plugin has no phantom plan tool in its available set.
+        // `submit_evidence` is the opposite: any mode may declare an evidence
+        // spec, so the mode host registers one tool and the `tool_call` gate
+        // enforces whether it is callable.
+        ctx.register_tool(Arc::new(SubmitEvidenceTool));
         let state = Arc::clone(&self.state);
         let handler: CommandHandler = Arc::new(move |args: &str| {
             let state = Arc::clone(&state);
@@ -127,10 +131,9 @@ impl AgentPlugin for ModePlugin {
             return !self.state.mode().is_normal() || self.state.active_contract().is_some();
         }
         event != "agent_before_settle"
-            || self
-                .state
-                .active_definition()
-                .is_some_and(|definition| definition.wants_settle_handler)
+            || self.state.active_definition().is_some_and(|definition| {
+                definition.wants_settle_handler || definition.evidence.is_some()
+            })
             || (self.state.mode().is_normal() && self.state.active_contract().is_some())
     }
 
@@ -168,6 +171,14 @@ impl AgentPlugin for ModePlugin {
             .state
             .active_definition()
             .is_some_and(|definition| definition.accepts_plans);
+        // The evidence tool exists only while a definition names it; the mode
+        // host registers the tool for every mode, so the declaration is the
+        // gate that keeps a normal/plan session from seeing it.
+        let evidence_tool = self
+            .state
+            .active_definition()
+            .and_then(|definition| definition.evidence)
+            .map(|spec| spec.tool);
         // The progress tool is a normal-mode surface under an approved plan.
         // In a restrictive mode the definition's fence decides; plan mode has
         // no contract anyway and foreman delegates.
@@ -181,6 +192,9 @@ impl AgentPlugin for ModePlugin {
                 // accepts plans; the hard gate refuses it everywhere else, so
                 // never advertise it there either.
                 if name == pir_builtin_mode::SUBMIT_PLAN_TOOL && !accepts_plans {
+                    return true;
+                }
+                if name == pir_builtin_mode::SUBMIT_EVIDENCE_TOOL && evidence_tool != Some(name) {
                     return true;
                 }
                 // The progress tool only means something while an approved
@@ -238,6 +252,18 @@ impl AgentPlugin for ModePlugin {
         {
             names.push(pir_builtin_mode::PLAN_STEP_TOOL.to_owned());
         }
+        // The evidence exit surface must stay active under a narrowing profile
+        // too: a mode whose gate demands a submission cannot have the one tool
+        // that submits it inactive.
+        if let Some(spec) = self
+            .state
+            .active_definition()
+            .and_then(|definition| definition.evidence)
+        {
+            if !names.iter().any(|name| name == spec.tool) {
+                names.push(spec.tool.to_owned());
+            }
+        }
         if names.is_empty() {
             None
         } else {
@@ -253,8 +279,21 @@ impl AgentPlugin for ModePlugin {
                     // has no sidecar and starts normal; a resumed/reloaded
                     // session restores foreman/plan and reconstructs the gate
                     // from its transcript.
+                    //
+                    // A host may start the session lazily on its first prompt,
+                    // after the embedder already switched modes (`Agent::set_mode`
+                    // is `/mode` on a not-yet-started session). That explicit
+                    // choice is newer than anything persisted, so `startup` must
+                    // not restore over it.
+                    let keep_live_mode = event.str_field("reason") == Some("startup")
+                        && self.state.user_chose_mode()
+                        && self.state.active_definition().is_some();
                     let context = self.state.context();
-                    if let Some(context) = context.as_ref().filter(|context| context.is_active()) {
+                    if keep_live_mode {
+                        self.state.refresh_mode_definitions();
+                    } else if let Some(context) =
+                        context.as_ref().filter(|context| context.is_active())
+                    {
                         self.state.restore_from_context(context);
                     } else {
                         self.state.close_journal();
@@ -450,8 +489,15 @@ impl AgentPlugin for ModePlugin {
                                 .unwrap_or_default();
                             let agents: Vec<String> =
                                 agents.into_iter().map(str::to_owned).collect();
+                            // A contract-backed Normal run keeps the built-in
+                            // judge: the contract gate is foreman's, so its
+                            // worker/judge split is too.
                             if pir_builtin_mode::has_worker(&agents) {
-                                self.state.record_subagent_agents(Some(&call_id), &agents);
+                                self.state.record_subagent_agents(
+                                    Some(&call_id),
+                                    &agents,
+                                    "reviewer",
+                                );
                             }
                         }
                         return PluginEventOutcome::None;
@@ -545,8 +591,27 @@ impl AgentPlugin for ModePlugin {
                                 terminate: false,
                             };
                         }
-                        let (id, created) =
-                            self.state.submit_plan(&call_id, &plan, verification, tasks);
+                        let (id, created) = match self.state.submit_plan(
+                            &call_id,
+                            &plan,
+                            verification,
+                            tasks,
+                        ) {
+                            ApprovalRequestOutcome::Accepted { id, created } => (id, created),
+                            ApprovalRequestOutcome::QueueFull => {
+                                return PluginEventOutcome::ToolCall {
+                                        block: true,
+                                        reason: Some(
+                                            "Foreman approval queue is full (64 pending). Decide pending \
+                                             approvals with `/approvals` (or ctrl+shift+m) before \
+                                             submitting another plan; this plan was NOT queued. End your \
+                                             turn until decisions arrive."
+                                                .to_owned(),
+                                        ),
+                                        terminate: false,
+                                    };
+                            }
+                        };
                         if created {
                             // Open the plan panel immediately so the user can
                             // decide without hunting for a chord. The plan
@@ -579,6 +644,108 @@ impl AgentPlugin for ModePlugin {
                             reason: Some(plan_approval_block_reason(&id)),
                             terminate: false,
                         };
+                    }
+                    // Evidence submission: a mode with an `EvidenceSpec`
+                    // requires the agent to submit its verdict through this
+                    // tool. Invalid shapes are blocked so the model can retry
+                    // in the same turn; a valid call is recorded and allowed to
+                    // run (the tool's own `run` only acknowledges).
+                    let evidence_spec = definition
+                        .as_ref()
+                        .and_then(|definition| definition.evidence);
+                    if tool == pir_builtin_mode::SUBMIT_EVIDENCE_TOOL
+                        || evidence_spec.is_some_and(|spec| spec.tool == tool)
+                    {
+                        if !evidence_spec.is_some_and(|spec| spec.tool == tool) {
+                            return PluginEventOutcome::ToolCall {
+                                block: true,
+                                reason: Some(
+                                    "submit_evidence is only available in a mode that requires \
+                                     submitted evidence (for example /mode foreman)."
+                                        .to_owned(),
+                                ),
+                                terminate: false,
+                            };
+                        }
+                        let input = event.payload.get("input").unwrap_or(&Value::Null);
+                        let verdict = input
+                            .get("verdict")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let summary = input
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .trim();
+                        let pass = match verdict {
+                            "pass" => true,
+                            "fail" => false,
+                            _ => {
+                                return PluginEventOutcome::ToolCall {
+                                    block: true,
+                                    reason: Some(
+                                        "submit_evidence requires `verdict` to be exactly \
+                                         \"pass\" or \"fail\"."
+                                            .to_owned(),
+                                    ),
+                                    terminate: false,
+                                };
+                            }
+                        };
+                        if summary.is_empty() {
+                            return PluginEventOutcome::ToolCall {
+                                block: true,
+                                reason: Some(
+                                    "submit_evidence requires a non-empty `summary`: what was \
+                                     actually run or inspected and what it proved."
+                                        .to_owned(),
+                                ),
+                                terminate: false,
+                            };
+                        }
+                        // `checks` are validated for shape here; whether each
+                        // cited call actually exists, succeeded and ran after
+                        // the last change is read from the transcript at the
+                        // settle gate (a `tool_call` carries no transcript).
+                        let mut checks = Vec::new();
+                        if let Some(rows) = input.get("checks").and_then(Value::as_array) {
+                            for row in rows {
+                                let claim = row
+                                    .get("claim")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_owned();
+                                if claim.is_empty() {
+                                    return PluginEventOutcome::ToolCall {
+                                        block: true,
+                                        reason: Some(
+                                            "submit_evidence: every entry in `checks` needs a \
+                                             non-empty `claim` saying what it proves."
+                                                .to_owned(),
+                                        ),
+                                        terminate: false,
+                                    };
+                                }
+                                let tool_call_ids: Vec<String> = row
+                                    .get("toolCallIds")
+                                    .and_then(Value::as_array)
+                                    .map(|ids| {
+                                        ids.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                checks.push(EvidenceCheck {
+                                    claim,
+                                    tool_call_ids,
+                                    verdict: None,
+                                });
+                            }
+                        }
+                        self.state.record_evidence(pass, summary, checks);
+                        return PluginEventOutcome::None;
                     }
                     // The definition draws the direct-tool fence. `None` is the
                     // baseline, which restricts nothing.
@@ -645,42 +812,91 @@ impl AgentPlugin for ModePlugin {
                             .into_iter()
                             .map(str::to_owned)
                             .collect();
-                        let has_worker = pir_builtin_mode::has_worker(&agents);
+                        let judge_agent = self.state.judge_agent();
+                        let has_worker =
+                            pir_builtin_mode::has_worker_other_than(&agents, &judge_agent);
                         let settings = self.state.settings();
                         let call_id = event.str_field("toolCallId").unwrap_or_default().to_owned();
                         let worker_input = event.payload.get("input").unwrap_or(&Value::Null);
                         let worker_approval_id = approval_id(worker_input);
-                        if has_worker
-                            && settings.approvals == ApprovalMode::Manual
+                        if settings.approvals == ApprovalMode::Manual
                             && !self.state.take_allow_for(&worker_approval_id)
                         {
-                            let (id, created) = self.state.request_approval(&call_id, worker_input);
+                            let (id, created) = match self
+                                .state
+                                .request_approval(&call_id, worker_input)
+                            {
+                                ApprovalRequestOutcome::Accepted { id, created } => (id, created),
+                                ApprovalRequestOutcome::QueueFull => {
+                                    // The cap is enforced inside the insert
+                                    // lock: never silently evict a pending
+                                    // approval to make room (the model would
+                                    // wait forever for a decision that no
+                                    // longer exists). Refuse this delegation.
+                                    return PluginEventOutcome::ToolCall {
+                                        block: true,
+                                        reason: Some(format!(
+                                            "Foreman approval queue is full (64 pending). Decide \
+                                             pending approvals with `/approvals` (or ctrl+shift+m) \
+                                             before delegating more; this {} call was NOT queued. \
+                                             End your turn until decisions arrive.",
+                                            if has_worker { "worker" } else { "reviewer" }
+                                        )),
+                                        terminate: false,
+                                    };
+                                }
+                            };
                             if created {
-                                self.state.notify_level(
-                                    NotifyLevel::Warning,
-                                    &format!(
+                                let message = if has_worker {
+                                    format!(
                                         "FOREMAN APPROVAL: worker delegation `{id}` is waiting. \
                                          Press ctrl+shift+m to decide (a/d/r), or run /approvals. \
                                          End your turn now; the decision arrives as a follow-up (no \
                                          sleeping/polling)."
-                                    ),
-                                );
+                                    )
+                                } else {
+                                    format!(
+                                        "REVIEWER APPROVAL: reviewer/judge delegation `{id}` is \
+                                         waiting (the judge may run bounded checks with bash). \
+                                         Press ctrl+shift+m to decide (a/d/r), or run /approvals. \
+                                         End your turn now; the decision arrives as a follow-up (no \
+                                         sleeping/polling)."
+                                    )
+                                };
+                                self.state.notify_level(NotifyLevel::Warning, &message);
                             }
+                            let reason = if has_worker {
+                                approval_block_reason(&id, settings)
+                            } else {
+                                format!(
+                                    "Reviewer approval pending ({id}, manual). Run /approvals in \
+                                     the TUI, or `pir foreman approve {id}` for a detached \
+                                     session. STOP now and end your turn: do not sleep, poll, or \
+                                     keep working. After approval a follow-up message starts a new \
+                                     run; retry the same reviewer delegation there."
+                                )
+                            };
                             return PluginEventOutcome::ToolCall {
                                 block: true,
-                                reason: Some(approval_block_reason(&id, settings)),
+                                reason: Some(reason),
                                 terminate: false,
                             };
                         }
                         if let Some(input) = event.tool_call_input_mut() {
                             apply_foreman_routing(input, settings, has_worker);
                             if !has_worker {
-                                // Reviewer-only calls skip approval entirely,
-                                // so they may never carry write-capable tools.
-                                force_reviewer_subagent_tools(input);
+                                // Judge-only calls run without approval in
+                                // AUTO mode and through the reviewer approval
+                                // above in MANUAL mode; either way they may
+                                // never carry write-capable tools. The
+                                // built-in reviewer gets its fixed set; a
+                                // mode's own judge keeps its agent file's
+                                // tools minus the write-capable ones.
+                                fence_judge_subagent_tools(input, &judge_agent);
                             }
                         }
-                        self.state.record_subagent_agents(Some(&call_id), &agents);
+                        self.state
+                            .record_subagent_agents(Some(&call_id), &agents, &judge_agent);
                     }
                     PluginEventOutcome::None
                 }
@@ -768,9 +984,7 @@ impl AgentPlugin for ModePlugin {
             .map(|session| {
                 (
                     session.session_id().map(|id| id.to_string()),
-                    session
-                        .session_path()
-                        .map(|path| path.as_ref().to_path_buf()),
+                    super::session_file_of(session).map(|path| path.as_ref().to_path_buf()),
                 )
             })
             .unwrap_or((None, None));

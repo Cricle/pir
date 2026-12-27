@@ -26,12 +26,13 @@
 //! [`finalize`]: SchedulerInner::finalize
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::context::Context;
-use crate::errors::{ReportInfo, StorageError};
+use crate::errors::{ReportInfo, ReportTask, StorageError};
 use crate::harness::scheduler::runtime::TaskRuntimeError;
 use crate::harness::scheduler::{
     checkpoint_of, failed_outcome, has_owned_live, json_equal, nearest_live_above, node_of,
@@ -44,6 +45,55 @@ use crate::ids::{ConversationId, TaskId};
 use crate::session::line::SessionState;
 use crate::session::Transaction;
 use crate::types::{JoinPolicy, TaskOutcome, TaskRecord, TaskState};
+
+/// Removes one registered task waiter when its wait future is dropped.
+///
+/// A caller-side timeout (or `select!` cancellation) drops the future without
+/// resolving the task, so without this guard the sender would stay in
+/// `task_waiters` until the task settles — one leaked entry per cancelled wait,
+/// and a wakeup send to a receiver nobody owns.
+pub(super) struct TaskWaitGuard {
+    inner: Arc<SchedulerInner>,
+    id: TaskId,
+    token: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for TaskWaitGuard {
+    fn drop(&mut self) {
+        // Set before locking: a registration job that has not pushed yet sees
+        // the flag under the same lock and skips, so no waiter can be added
+        // after this removal.
+        self.cancelled.store(true, Ordering::Release);
+        let mut waiters = self
+            .inner
+            .task_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entries) = waiters.get_mut(&self.id) {
+            entries.retain(|(token, _)| *token != self.token);
+            if entries.is_empty() {
+                waiters.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// [`TaskWaitGuard`] for the idle wait.
+pub(super) struct IdleWaitGuard {
+    inner: Arc<SchedulerInner>,
+    token: u64,
+}
+
+impl Drop for IdleWaitGuard {
+    fn drop(&mut self) {
+        self.inner
+            .idle_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(token, _, _)| *token != self.token);
+    }
+}
 
 impl SchedulerInner {
     // ─── Reconcile ──────────────────────────────────────────────────────────
@@ -240,6 +290,30 @@ impl SchedulerInner {
         let overlay = Overlay::of(tx);
         let busy =
             self.with_state(|indexes| has_owned_live(indexes, record.id, Some(&overlay), None));
+        // The outcome is decided even while held as `completing`: settle the
+        // run-control state it owned in THIS commit, so there is no window in
+        // which the task has finished but `pi.live.run` still holds the
+        // conversation (a permanently busy conversation after a fault/abort/
+        // orphan). A failing hook is reported; the terminal write still lands.
+        if let Some(settle) = self.settle_outcome.clone() {
+            let catalogue = self.catalogue.clone();
+            if let Err(error) = settle(tx, record, &outcome, &catalogue).await {
+                self.report(
+                    format!(
+                        "settling the run of task {} after a scheduler-decided outcome failed: {error}",
+                        record.id
+                    ),
+                    ReportInfo::TaskError {
+                        task: ReportTask {
+                            id: record.id,
+                            kind: record.kind.clone(),
+                            conversation_id: record.conversation_id,
+                        },
+                        extension: None,
+                    },
+                );
+            }
+        }
         let next = if busy {
             TaskState::Completing { outcome }
         } else {
@@ -624,6 +698,17 @@ impl SchedulerInner {
         self: &Arc<Self>,
         id: TaskId,
     ) -> Result<Arc<TaskRecord>, StorageError> {
+        let token = self.waiter_tokens.fetch_add(1, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // Constructed before registration: dropping this future (a caller
+        // timeout, `select!`) removes the entry, and the flag makes a
+        // registration job that has not pushed yet skip.
+        let _guard = TaskWaitGuard {
+            inner: Arc::clone(self),
+            id,
+            token,
+            cancelled: Arc::clone(&cancelled),
+        };
         let inner = self.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let slot = Arc::new(std::sync::Mutex::new(Some(sender)));
@@ -631,6 +716,7 @@ impl SchedulerInner {
             .read_on_line(move |state| {
                 let inner = inner.clone();
                 let slot = slot.clone();
+                let cancelled = Arc::clone(&cancelled);
                 Box::pin(async move {
                     if state.storage.is_closing() {
                         return Err(StorageError::closed("Session"));
@@ -649,13 +735,16 @@ impl SchedulerInner {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
                     if let Some(sender) = sender {
-                        inner
+                        let mut waiters = inner
                             .task_waiters
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .entry(id)
-                            .or_default()
-                            .push(sender);
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // The guard sets the flag under this same lock, so a
+                        // cancelled wait can never be registered afterwards.
+                        if cancelled.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        waiters.entry(id).or_default().push((token, sender));
                     }
                     Ok(true)
                 })
@@ -684,6 +773,7 @@ impl SchedulerInner {
         self: &Arc<Self>,
         conversation: Option<ConversationId>,
     ) -> Result<(), StorageError> {
+        let token = self.waiter_tokens.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         {
             let mut idle = self
@@ -693,18 +783,22 @@ impl SchedulerInner {
             if self.is_closing() {
                 return Err(StorageError::closed("Session"));
             }
-            idle.push((conversation, sender));
+            idle.push((token, conversation, sender));
             if self.idle(conversation) {
                 // Only this call's entry can be last: the lock was held since
                 // before the push, and a settle pass takes the whole vector
                 // under it. Dropping the sender with the entry settles nothing
                 // else.
-                let _ = idle.pop();
+                idle.retain(|(held, _, _)| *held != token);
                 return Ok(());
             }
         }
-        // The waiter is registered before this pass is queued, so the pass
-        // settles it; scheduling after the check loses no wake.
+        // Registered before the pass is queued, so the pass settles it. The
+        // guard removes the entry if this future is dropped while waiting.
+        let _guard = IdleWaitGuard {
+            inner: Arc::clone(self),
+            token,
+        };
         self.schedule_reconcile();
         receiver
             .await

@@ -214,6 +214,12 @@ MCP 服务器管理：`add`、`remove`、`check`、`login`、`logout`（[mcp.md]
 | `--no-mcp` | 跳过 MCP 服务器 |
 | `--help-extensions` | 加载扩展并列出它们注册的参数 |
 
+没有任何选择参数时，运行只声明上游 pi 的四个工具——`read`、`bash`、`edit`、
+`write`——且不加载任何 builtin 扩展。其余能力都需显式开启：`-e builtin:<名称>`
+加载一个 builtin（如 `-e builtin:todo` 或 `-e builtin:mode`），`--tools <名称>`
+选择工具并自动带上注册它的 builtin（`--tools todo`），`--exclude-tools` 从默认
+四个中减去。
+
 `--help` 从不执行扩展代码；只有 `--help-extensions` 会加载它们。
 
 ### 资源

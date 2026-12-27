@@ -121,6 +121,8 @@ struct Store {
     storage: Arc<MemoryStorage>,
     /// Committed documents by address id, kept by the commit listener.
     committed: Mutex<std::collections::HashMap<String, LoadedDocument>>,
+    /// Test seam: the next document stage fails with an invalid-state error.
+    fail_next_stage: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -271,6 +273,9 @@ impl GenerationStore for Store {
         kind: DocumentKind,
         value: JsonObject,
     ) -> Result<(), String> {
+        if self.fail_next_stage.swap(false, Ordering::AcqRel) {
+            return Err("injected stage failure".to_owned());
+        }
         self.stage(tx, conversation, kind, value)
     }
 
@@ -500,6 +505,8 @@ enum Reply {
     },
     /// A retryable provider error.
     Error(&'static str),
+    /// A deferred (async) response: the run parks and waits for a poll.
+    Deferred { poll_after_ms: u64 },
 }
 
 struct Models {
@@ -508,6 +515,12 @@ struct Models {
     #[allow(dead_code)]
     contexts: Mutex<Vec<Vec<Message>>>,
     deferred: Option<Arc<dyn DeferredPoll>>,
+    /// The world's store seam, attached after construction so a reply can arm
+    /// an injected document-stage failure at the right moment.
+    store: Mutex<Option<Arc<Store>>>,
+    /// Fail the first document stage issued after the next provider stream
+    /// starts.
+    fail_next_stage_after_stream: std::sync::atomic::AtomicBool,
 }
 
 impl Models {
@@ -517,6 +530,8 @@ impl Models {
             requests: AtomicUsize::new(0),
             contexts: Mutex::new(Vec::new()),
             deferred: None,
+            store: Mutex::new(None),
+            fail_next_stage_after_stream: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -526,7 +541,24 @@ impl Models {
             requests: AtomicUsize::new(0),
             contexts: Mutex::new(Vec::new()),
             deferred: Some(deferred),
+            store: Mutex::new(None),
+            fail_next_stage_after_stream: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Bind the store the world built (called by [`World::build`]).
+    fn attach_store(&self, store: Arc<Store>) {
+        *self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    /// Arm one injected document-stage failure for the commit that follows the
+    /// next provider stream (the deferred-checkpoint commit).
+    fn fail_next_stage_after_stream(&self) {
+        self.fail_next_stage_after_stream
+            .store(true, Ordering::Release);
     }
 
     fn requests(&self) -> usize {
@@ -574,6 +606,26 @@ fn call_message(call: ToolCall) -> AssistantMessage {
     }
 }
 
+fn deferred_message(poll_after_ms: u64) -> AssistantMessage {
+    AssistantMessage {
+        api: "mock".into(),
+        provider: "mock".into(),
+        model: "model-1".into(),
+        stop_reason: StopReason::Deferred,
+        timestamp: 1,
+        deferred: Some(Box::new(DeferredHandle {
+            provider: "mock".into(),
+            model_id: "model-1".into(),
+            api: "mock".into(),
+            id: "deferred-1".into(),
+            expires_at: None,
+            poll_after_ms: Some(poll_after_ms),
+            data: None,
+        })),
+        ..Default::default()
+    }
+}
+
 impl GenerationModels for Models {
     fn get_model(&self, provider: &str, model_id: &str) -> Option<Model> {
         (provider == "mock" && model_id == "model-1").then(mock_model)
@@ -587,6 +639,19 @@ impl GenerationModels for Models {
     ) -> AssistantMessageEventStream {
         self.requests.fetch_add(1, Ordering::SeqCst);
         self.contexts.lock().unwrap().push(context.messages.clone());
+        if self
+            .fail_next_stage_after_stream
+            .swap(false, Ordering::AcqRel)
+        {
+            if let Some(store) = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                store.fail_next_stage.store(true, Ordering::Release);
+            }
+        }
         let reply = self
             .replies
             .lock()
@@ -623,6 +688,12 @@ impl GenerationModels for Models {
                     output.push(AssistantMessageEvent::Done {
                         reason: pir_ai_types::TerminalReason::ToolUse,
                         message: call_message(call),
+                    });
+                }
+                Reply::Deferred { poll_after_ms } => {
+                    output.push(AssistantMessageEvent::Done {
+                        reason: pir_ai_types::TerminalReason::Deferred,
+                        message: deferred_message(poll_after_ms),
                     });
                 }
                 Reply::ToolCallDeltas {
@@ -906,7 +977,9 @@ impl World {
         let store = Arc::new(Store {
             storage: storage.clone(),
             committed: Mutex::new(Default::default()),
+            fail_next_stage: std::sync::atomic::AtomicBool::new(false),
         });
+        models.attach_store(store.clone());
         struct Observer;
         impl GenerationHooks for Observer {}
 
@@ -923,19 +996,32 @@ impl World {
             tools: Some(tools.clone() as Arc<dyn ToolTasks>),
         });
 
-        let mut tasks = vec![generation_task(harness)];
+        let mut tasks = vec![generation_task(harness.clone())];
         if let Some(extra) = extra_tasks {
             tasks.extend(extra);
         }
         let clock_for_now = clock.clone();
         let settings_for_scheduler = settings.clone();
         let report: ReportFn = Arc::new(|_, _| {});
+        // The production hook: a scheduler-written fault/abort/orphan settles
+        // the run this generation task owned in the same commit.
+        let settle_harness = harness.clone();
         let options = TaskSchedulerOptions {
             now: Some(Arc::new(move || clock_for_now.now())),
             settings: Some(Arc::new(move || {
                 settings_for_scheduler.lock().unwrap().clone()
             })),
             report: Some(report),
+            settle_outcome: Some(Arc::new(move |tx, record, outcome, catalogue| {
+                let harness = settle_harness.clone();
+                Box::pin(async move {
+                    pir_durable::harness::generation::settle_terminal_outcome(
+                        &harness, catalogue, tx, record, outcome,
+                    )
+                    .await
+                    .map_err(|error| pir_durable::errors::StorageError::Invalid(error.to_string()))
+                })
+            })),
             ..TaskSchedulerOptions::default()
         };
         let scheduler = TaskScheduler::open_with(options, storage.clone(), tasks)
@@ -2067,4 +2153,94 @@ async fn no_model_fails_before_any_request() {
         Some("no_model")
     );
     assert_eq!(models.requests(), 0);
+}
+
+/// A commit failure on the deferred-checkpoint commit must surface as a
+/// fault with the real cause, not be swallowed and re-reported as a model
+/// error or a "checkpoint unchanged" no-op.
+#[tokio::test]
+async fn a_failed_deferred_checkpoint_commit_settles_faulted() {
+    let models = Models::new(vec![Reply::Deferred { poll_after_ms: 50 }]);
+    let world = World::new(models.clone(), Arc::new(Tools::default()), base_settings()).await;
+    // The checkpoint commit is the first document stage after the provider
+    // stream starts; the open/identity commits happen before it.
+    models.fail_next_stage_after_stream();
+    let task = world
+        .create_with(json!({ "phase": "prepare", "attempt": 1 }))
+        .await;
+    let input = world.start_run(task).await;
+    world.scheduler.resume();
+
+    let record = world.wait_terminal(task).await;
+    let TaskOutcome::Faulted { error } = outcome_of(&record) else {
+        panic!("expected faulted, got {:?}", record.state);
+    };
+    assert!(
+        error.message.contains("deferred checkpoint commit failed"),
+        "the fault names the failed step: {}",
+        error.message
+    );
+    assert!(
+        error.message.contains("injected stage failure"),
+        "the commit cause is preserved: {}",
+        error.message
+    );
+
+    // D1: the scheduler-decided fault settles the run in the same commit.
+    // Leaving `pi.live.run` set made every later submission `ConversationBusy`
+    // for the life of the store.
+    let live = world.live().await;
+    assert!(
+        live.run.is_none(),
+        "a faulted generation task must not leave the conversation busy"
+    );
+    assert!(live.generation.is_none(), "generation presentation cleared");
+    assert!(live.tools.is_none(), "tool round cleared");
+    let submission = world.submission(input).await;
+    assert_eq!(
+        submission.status,
+        SubmissionStatus::Unanswered,
+        "the owned input is settled by the fault commit"
+    );
+    assert_eq!(submission.reason.as_deref(), Some("faulted"));
+}
+
+/// The orphan path: a generation task whose definition disappeared is settled
+/// by the scheduler's `orphaned` outcome, not left holding `pi.live.run`.
+#[tokio::test]
+async fn an_orphaned_generation_task_settles_its_run() {
+    use pir_durable::harness::scheduler::TaskCatalogue;
+
+    let models = Models::new(Vec::new());
+    let world = World::new(models, Arc::new(Tools::default()), base_settings()).await;
+    let task = world
+        .create_with(json!({ "phase": "prepare", "attempt": 1 }))
+        .await;
+    let input = world.start_run(task).await;
+    // No definition can take the record anymore: aborting it orphans the task
+    // instead of running an abort handler.
+    world
+        .scheduler
+        .catalogue()
+        .replace(TaskCatalogue::new(Vec::new()));
+    let result = world.scheduler.abort(task).await.expect("abort");
+    assert_eq!(
+        result,
+        pir_durable::harness::scheduler::AbortResult::Marked,
+        "abort settles the orphan in the same commit"
+    );
+
+    let record = world.record(task).await;
+    let TaskOutcome::Orphaned { reason } = outcome_of(&record) else {
+        panic!("expected orphaned, got {:?}", record.state);
+    };
+    assert_eq!(reason, "missing_task");
+    let live = world.live().await;
+    assert!(
+        live.run.is_none(),
+        "an orphaned generation task must not leave the conversation busy"
+    );
+    let submission = world.submission(input).await;
+    assert_eq!(submission.status, SubmissionStatus::Unanswered);
+    assert_eq!(submission.reason.as_deref(), Some("missing_task"));
 }

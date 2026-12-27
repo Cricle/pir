@@ -65,6 +65,10 @@ enum InboxCommand {
     /// Snapshot the queued messages without draining (upstream
     /// `getSteeringMessages` / `getFollowUpMessages`).
     Peek(tokio::sync::oneshot::Sender<Vec<agent_loop::PromptMessage>>),
+    /// Drop the FIRST queued message whose text equals the target: the
+    /// per-message recall a phone client offers on a queued chip (the
+    /// upstream queue has no addressable ids). Replies whether one matched.
+    Remove(String, tokio::sync::oneshot::Sender<bool>),
 }
 
 impl Inbox {
@@ -177,6 +181,20 @@ impl Inbox {
         }
     }
 
+    /// Drop the first queued message whose text equals `text` (per-message
+    /// recall). Same no-runtime degradation as [`Self::peek`].
+    pub(super) async fn remove_text(&self, text: &str) -> bool {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return false;
+        }
+        self.ensure_consumer();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let _ = self
+            .commands
+            .send(InboxCommand::Remove(text.to_owned(), reply));
+        answer.await.unwrap_or(false)
+    }
+
     /// Take everything queued (upstream `clearQueue`).
     pub(super) async fn drain_all(&self) -> Vec<agent_loop::PromptMessage> {
         // Same no-runtime degradation as [`Inbox::peek`].
@@ -236,6 +254,14 @@ async fn run_inbox_consumer(mut commands: mpsc::UnboundedReceiver<InboxCommand>)
             }
             InboxCommand::Peek(reply) => {
                 let _ = reply.send(queued.iter().cloned().collect());
+            }
+            InboxCommand::Remove(text, reply) => {
+                let removed = queued
+                    .iter()
+                    .position(|message| message.text_content() == text)
+                    .and_then(|index| queued.remove(index))
+                    .is_some();
+                let _ = reply.send(removed);
             }
         }
     }

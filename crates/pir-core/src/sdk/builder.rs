@@ -1681,10 +1681,7 @@ impl AgentBuilder {
                                     is_continuing,
                                     default_provider: settings.default_provider.as_deref(),
                                     default_model_id: settings.default_model.as_deref(),
-                                    // `defaultThinkingLevel` never means `off`.
-                                    default_thinking_level: settings
-                                        .default_thinking_level
-                                        .filter(|level| *level != pir_ai_types::ThinkingLevel::Off),
+                                    default_thinking_level: settings.default_thinking_level,
                                     model_thinking_levels,
                                     models: &models,
                                     has_auth: &has_auth,
@@ -2146,7 +2143,25 @@ impl AgentBuilder {
         // Deterministic declaration order: the base registry is a HashMap.
         defaults.sort();
         defaults.dedup();
-        let default_names: Vec<&str> = defaults.iter().map(String::as_str).collect();
+        // The default ACTIVE set is the four `DEFAULT_TOOL_NAMES` that
+        // activate on registration plus every non-core extension tool that
+        // activates on registration (upstream `sdk.ts:282-286` base plus
+        // `includeAllExtensionTools`, agent-session.ts:3608-3613). Other
+        // core builtins (`grep`, `find`, `ls`, `bg_*`, `powershell`) stay
+        // registered but undeclared unless a selection names them.
+        let core_names = crate::coding_agent::tools::CORE_TOOL_NAMES;
+        let default_base: Vec<String> = crate::config::settings::DEFAULT_TOOL_NAMES
+            .iter()
+            .filter(|name| defaults.iter().any(|known| known == *name))
+            .map(|name| (*name).to_owned())
+            .chain(
+                defaults
+                    .iter()
+                    .filter(|name| !core_names.contains(&name.as_str()))
+                    .cloned(),
+            )
+            .collect();
+        let default_names: Vec<&str> = default_base.iter().map(String::as_str).collect();
 
         // An explicitly empty `.tools([])` is an explicit empty allowlist,
         // not the absence of a selection. `.exclude_tools([])` never makes it
@@ -2168,13 +2183,13 @@ impl AgentBuilder {
             if self.tool_allowlist.is_empty() {
                 Some(crate::coding_agent::ToolSelection::default())
             } else {
-                let default_names: Vec<&str> = defaults.iter().map(String::as_str).collect();
+                let default_names: Vec<&str> = default_base.iter().map(String::as_str).collect();
                 let modifier_only = self
                     .tool_allowlist
                     .iter()
                     .all(|entry| crate::config::settings::is_tool_modifier(entry));
                 let resolve_available: &[String] = if modifier_only {
-                    &defaults
+                    &default_base
                 } else {
                     &available_tools
                 };
@@ -2216,7 +2231,7 @@ impl AgentBuilder {
                     .iter()
                     .all(|entry| crate::config::settings::is_tool_modifier(entry));
             let resolve_available: &[String] = if modifier_or_exclude_only {
-                &defaults
+                &default_base
             } else {
                 &available_tools
             };
@@ -2226,7 +2241,7 @@ impl AgentBuilder {
                 // explicit `.tools(...)`/`.no_tools()` still replaces it.
                 settings_default_tools
                     .as_deref()
-                    .or(Some(defaults.as_slice())),
+                    .or(Some(default_base.as_slice())),
                 &self.tool_allowlist,
                 &self.tool_denylist,
                 false,
@@ -2612,42 +2627,17 @@ fn install_remote_catalog_overlays_at(
     registry: &Arc<crate::ai::provider::ProviderRegistry>,
     agent_dir: &Path,
 ) -> usize {
-    if crate::config::env::is_offline() {
-        return 0;
-    }
+    // One implementation with the process-level install: the explicit agent
+    // dir is the only difference, so the registry-ownership and duplicate-install
+    // rules stay identical.
     let base = std::env::var("PI_CATALOG_BASE_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| crate::ai::providers::REMOTE_CATALOG_DEFAULT_BASE_URL.to_string());
-    let mut spawned = 0usize;
-    for (provider_id, _) in crate::ai::providers::catalog::CATALOG_FILES {
-        let config = crate::ai::providers::RemoteCatalogOverlayConfig {
-            provider_id: (*provider_id).to_string(),
-            catalog_url: format!(
-                "{base}/api/models/providers/{provider_id}?types=chat,image,classifier"
-            ),
-            agent_dir: agent_dir.to_path_buf(),
-            interval: None,
-        };
-        let overlay =
-            match crate::ai::providers::RemoteCatalogOverlay::new_with_provider_personalizer(
-                config,
-                Arc::clone(registry),
-            ) {
-                Ok(overlay) => Arc::new(overlay),
-                Err(error) => {
-                    tracing::warn!(
-                        provider = %provider_id,
-                        %error,
-                        "remote catalog overlay install failed; skipping provider"
-                    );
-                    continue;
-                }
-            };
-        if overlay.spawn_refresh_task() {
-            spawned += 1;
-        }
-    }
-    spawned
+        .filter(|value| !value.is_empty());
+    crate::ai::providers::install_remote_catalog_overlays_with(
+        registry,
+        base,
+        agent_dir,
+        crate::config::env::is_offline(),
+    )
 }

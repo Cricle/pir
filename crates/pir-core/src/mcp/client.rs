@@ -2341,23 +2341,29 @@ fn convert_content_block(block: rmcp::model::ContentBlock) -> ContentBlock {
             text: Some(text.text),
             ..ContentBlock::default()
         },
-        rmcp::model::ContentBlock::Image(image) => ContentBlock {
-            kind: "image".into(),
-            data: Some(image.data),
-            mime_type: Some(image.mime_type),
-            ..ContentBlock::default()
-        },
-        rmcp::model::ContentBlock::Audio(audio) => ContentBlock {
-            kind: "audio".into(),
-            data: Some(audio.data),
-            mime_type: Some(audio.mime_type),
-            ..ContentBlock::default()
-        },
-        rmcp::model::ContentBlock::Resource(embedded) => ContentBlock {
-            kind: "resource".into(),
-            resource: Some(convert_resource_contents(embedded.resource)),
-            ..ContentBlock::default()
-        },
+        rmcp::model::ContentBlock::Image(image) => {
+            super::protocol::confine_media_block(ContentBlock {
+                kind: "image".into(),
+                data: Some(image.data),
+                mime_type: Some(image.mime_type),
+                ..ContentBlock::default()
+            })
+        }
+        rmcp::model::ContentBlock::Audio(audio) => {
+            super::protocol::confine_media_block(ContentBlock {
+                kind: "audio".into(),
+                data: Some(audio.data),
+                mime_type: Some(audio.mime_type),
+                ..ContentBlock::default()
+            })
+        }
+        rmcp::model::ContentBlock::Resource(embedded) => {
+            super::protocol::confine_media_block(ContentBlock {
+                kind: "resource".into(),
+                resource: Some(convert_resource_contents(embedded.resource)),
+                ..ContentBlock::default()
+            })
+        }
         rmcp::model::ContentBlock::ResourceLink(resource) => ContentBlock {
             kind: "resource_link".into(),
             uri: Some(resource.uri),

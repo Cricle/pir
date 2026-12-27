@@ -36,7 +36,7 @@ deleted. The four flags all default to `false`.
 
 | Key | Purpose |
 |---|---|
-| `tools` | Per-tool execution settings. `commandTimeoutMs` (default 120000; `0` restores upstream's no-default timeout), `broadSearchGuard` (default true) |
+| `tools` | Per-tool execution settings. `commandTimeoutMs` (unset/`0` = no default timeout, matching upstream), `broadSearchGuard` (default true) |
 | `defaultTools` | Default tool selection (same as `--tools`) |
 | `performance` | `profile: "balanced" \| "efficient"` and its overrides ([settings.md](#performance-profiles)) |
 | `npmCommand` | argv form used for npm lookup/install |
@@ -110,6 +110,10 @@ deleted. The four flags all default to `false`.
 
 ## Performance profiles
 
+`thinkingBudgets` sets per-level thinking token budgets
+(`minimal`/`low`/`medium`/`high`) forwarded to providers that accept a
+thinking-budget field; unset uses each adapter's own defaults.
+
 `performance.profile` selects `balanced` (the default) or `efficient`.
 `efficient` is intended for cost/latency-sensitive unattended runs. It selects
 these defaults (each field can be overridden):
@@ -146,20 +150,20 @@ also shrink tool output.
 (default `true`) rejects whole-filesystem searches; set it to `false` only when
 a workflow intentionally needs them.
 
-`efficient` also changes the four pir-only `<rules>` bullets: it keeps the three
-that mirror hard gates (read-before-edit, literal paths, broad-search) and omits
-only the advisory final self-check ("Before finishing, re-read the task
-specification…"), which has no matching tool/agent gate. `performance.promptCache`
-(`auto` default, `off`) controls whether OpenAI-compatible providers receive
-cache hints.
+The `<rules>` section matches upstream pi 1.8.0: tool guidelines plus the two
+fixed tail bullets. pir-only bullets (literal paths, broad-search, final
+self-check) were removed — their gates live in the tools themselves.
+`performance.promptCache` (`auto` default, `off`) controls whether
+OpenAI-compatible providers receive cache hints.
 
-`PIR_READ_BEFORE_EDIT` controls the read gate in both profiles:
+`PIR_READ_BEFORE_EDIT` controls the read ledger in both profiles. Unset means
+`off` — upstream pi has no such gate — and an explicit value opts in:
 
 | Value | Behavior |
 |---|---|
-| `off` | no check |
+| `off` *(default)* | no check |
 | `warn` | proceed with a warning |
-| `edit-partial` *(default)* | partial/stale/never-read edit: warns; `write` strict |
+| `edit-partial` | partial/stale/never-read edit: warns; `write` strict |
 | `edit-warn` | partial and stale reads warn; `write` strict |
 | `enforce` | a full, fresh read is required for every edit |
 

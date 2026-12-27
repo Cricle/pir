@@ -274,6 +274,52 @@ impl AgentSession {
             follow_up,
         }
     }
+
+    /// Drop one still-queued steering or follow-up message whose text equals
+    /// `text` (the per-message recall behind `phone_cancel_pending_message`).
+    ///
+    /// Consults the steering queue first, then the follow-up queue, and removes
+    /// the FIRST match in each (the queue mirror keeps the same order). Keeps
+    /// the pending counter, the mirror and the wire event in step with the
+    /// removal, the same way [`Self::clear_queue`] does. `false` when nothing
+    /// matched: the message was already delivered or never queued.
+    pub async fn cancel_pending_message(&self, text: &str) -> bool {
+        let removed_steer = self.steering_inbox.remove_text(text).await;
+        let removed_follow_up = if removed_steer {
+            false
+        } else {
+            self.follow_up_inbox.remove_text(text).await
+        };
+        if !removed_steer && !removed_follow_up {
+            return false;
+        }
+        let _ = self
+            .pending_messages
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_sub(1))
+            });
+        let snapshot = {
+            let mut mirror = self
+                .queue_mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if removed_steer {
+                if let Some(index) = mirror.steering.iter().position(|queued| queued == text) {
+                    mirror.steering.remove(index);
+                }
+            } else if let Some(index) = mirror.follow_up.iter().position(|queued| queued == text) {
+                mirror.follow_up.remove(index);
+            }
+            (mirror.steering.clone(), mirror.follow_up.clone())
+        };
+        self.emit_session_event(SessionEvent::QueueUpdate {
+            steering: snapshot.0,
+            follow_up: snapshot.1,
+            delivered_steering: Vec::new(),
+            delivered_follow_up: Vec::new(),
+        });
+        true
+    }
 }
 
 /// Account delivered messages against the pending counter

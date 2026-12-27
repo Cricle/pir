@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::outbound::OutboundSender;
 use crate::protocol::{json_line, SessionDescriptor};
@@ -12,6 +12,8 @@ pub type ClientId = u64;
 // Status metadata is the only thing the relay caches. Transcripts, snapshots
 // and images are forwarded and then dropped; clients resync through the agent.
 const MAX_TOTAL_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const REPLAY_MAX_LINES: usize = 256;
+const REPLAY_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct DeviceRuntime {
     pub device_id: String,
@@ -23,7 +25,19 @@ pub struct DeviceRuntime {
     pub connection_id: u64,
     pub sessions: HashSet<String>,
     pub custom_events: HashSet<String>,
+    pub workspaces: Vec<crate::protocol::WorkspaceDescriptor>,
     pub last_seen: Instant,
+    /// Last mode-plugin approval count reported by status; used to push once
+    /// per 0→N transition.
+    pub last_approvals: u32,
+    /// Monotonic frame sequence for this agent epoch.
+    pub seq: u64,
+    /// Agent connection generation: a reconnect resets `seq` and the replay
+    /// ring, so cursors from an older connection cannot mix transcripts.
+    pub epoch: u64,
+    /// Bounded replay ring of sequenced session frames (events/snapshots).
+    pub replay: VecDeque<(u64, Arc<str>)>,
+    pub replay_bytes: usize,
 }
 
 pub struct SessionRuntime {
@@ -37,6 +51,17 @@ pub struct SessionRuntime {
     pub cached_status: Option<Arc<str>>,
     pub cache_size: usize,
     pub last_seen: Instant,
+    /// Last mode-plugin approval count reported by status; used to push once
+    /// per 0→N transition.
+    pub last_approvals: u32,
+    /// Monotonic frame sequence for this agent epoch.
+    pub seq: u64,
+    /// Agent connection generation: a reconnect resets `seq` and the replay
+    /// ring, so cursors from an older connection cannot mix transcripts.
+    pub epoch: u64,
+    /// Bounded replay ring of sequenced session frames (events/snapshots).
+    pub replay: VecDeque<(u64, Arc<str>)>,
+    pub replay_bytes: usize,
 }
 
 pub enum PendingReply {
@@ -61,6 +86,10 @@ pub struct ClientRuntime {
     pub user_id: String,
     pub tx: OutboundSender,
     pub subscriptions: HashSet<String>,
+    /// Closed when the relay evicted this client as a slow consumer. The
+    /// client loop breaks and the browser reconnects + reselects for a fresh
+    /// snapshot instead of looking connected while receiving no transcript.
+    pub close: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -80,6 +109,13 @@ pub struct Registry {
     /// 0 = no high-water eviction (historical behavior).
     max_resident_sessions: usize,
     max_pending_commands: usize,
+    /// Slow consumers disconnected because their outbound queue rejected a
+    /// session frame. Exposed by `/api/metrics` for the soak.
+    slow_client_evictions: usize,
+    /// In-flight commands whose agent never answered before the 90 s sweep.
+    pending_timeouts: usize,
+    /// In-flight commands dropped because their session/device disappeared.
+    pending_failures: usize,
 }
 
 impl Registry {
@@ -149,9 +185,33 @@ impl Registry {
                 user_id: user_id.to_owned(),
                 tx,
                 subscriptions: HashSet::new(),
+                close: None,
             },
         );
         id
+    }
+
+    /// Install the close signal for a client allocated by [`Self::alloc_client`]
+    /// (tests allocate clients without a socket and keep `None`).
+    pub fn set_client_close(
+        &mut self,
+        client_id: ClientId,
+        close: tokio::sync::oneshot::Sender<()>,
+    ) {
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.close = Some(close);
+        }
+    }
+
+    fn close_client(&mut self, client_id: ClientId) {
+        if let Some(close) = self
+            .clients
+            .get_mut(&client_id)
+            .and_then(|client| client.close.take())
+        {
+            self.slow_client_evictions = self.slow_client_evictions.saturating_add(1);
+            let _ = close.send(());
+        }
     }
 
     pub fn remove_client(&mut self, client_id: ClientId) {
@@ -187,6 +247,8 @@ impl Registry {
             catalog_ids.push(self.upsert_session(user_id, &device_id, descriptor, true).0);
         }
 
+        let mut stale = Vec::new();
+        let mut evicted_clients = Vec::new();
         if let Some(device) = self.devices.get_mut(&device_id) {
             // A reconnecting agent replaces the old socket. Close the old loop
             // before installing the new sender so it cannot linger indefinitely
@@ -195,9 +257,10 @@ impl Registry {
                 let _ = old_close.send(());
             }
             // A reconnecting agent replaces the old socket. Keep the session
-            // records but drop sessions the new hello no longer reports.
+            // records but drop sessions the new hello no longer reports, and
+            // tell their subscribers why the selection disappeared.
             let keep: HashSet<String> = catalog_ids.iter().cloned().collect();
-            let stale: Vec<String> = device
+            stale = device
                 .sessions
                 .iter()
                 .filter(|id| !keep.contains(*id))
@@ -217,6 +280,16 @@ impl Registry {
                     self.total_cache_bytes =
                         self.total_cache_bytes.saturating_sub(session.cache_size);
                     self.cache_order.retain(|cached| cached != id);
+                    // Same notification the generic `remove_session_id` path
+                    // sends; this branch removed the row directly.
+                    let mut subscribers = session.subscribers;
+                    let line = json_line(json!({
+                        "channel": "server",
+                        "event": "session-gone",
+                        "data": { "sessionId": id },
+                    }));
+                    let (_, evicted) = broadcast_to(&mut subscribers, &line);
+                    evicted_clients.extend(evicted);
                 }
             }
             device.user_id = user_id.to_owned();
@@ -237,8 +310,8 @@ impl Registry {
                 })
                 .cloned()
                 .collect();
+            device.workspaces = hello.workspaces.clone();
             device.last_seen = now;
-            return (catalog_ids, connection_id, stale);
         } else {
             self.devices.insert(
                 device_id.clone(),
@@ -262,12 +335,21 @@ impl Registry {
                         })
                         .cloned()
                         .collect(),
+                    workspaces: hello.workspaces.clone(),
                     last_seen: now,
+                    last_approvals: 0,
+                    seq: 0,
+                    epoch: 0,
+                    replay: VecDeque::new(),
+                    replay_bytes: 0,
                 },
             );
         }
+        for client_id in evicted_clients {
+            self.close_client(client_id);
+        }
 
-        (catalog_ids, connection_id, Vec::new())
+        (catalog_ids, connection_id, stale)
     }
 
     /// Remove a device connection. `connection_id = None` forces removal
@@ -289,6 +371,7 @@ impl Registry {
             }
             let mut cache_bytes = 0usize;
             let mut cached_count = 0usize;
+            let mut evicted_clients = Vec::new();
             let session_ids: Vec<String> = device.sessions.into_iter().collect();
             for session_id in &session_ids {
                 if let Some(session) = self.sessions.get_mut(session_id) {
@@ -309,8 +392,12 @@ impl Registry {
                     }));
                     let (_, evicted) = broadcast_to(&mut session.subscribers, &line);
                     self.subscriber_count_total =
-                        self.subscriber_count_total.saturating_sub(evicted);
+                        self.subscriber_count_total.saturating_sub(evicted.len());
+                    evicted_clients.extend(evicted);
                 }
+            }
+            for client_id in evicted_clients {
+                self.close_client(client_id);
             }
             self.total_cache_bytes = self.total_cache_bytes.saturating_sub(cache_bytes);
             self.cached_session_count = self.cached_session_count.saturating_sub(cached_count);
@@ -414,6 +501,11 @@ impl Registry {
                     cached_status: None,
                     cache_size: 0,
                     last_seen: now,
+                    last_approvals: 0,
+                    seq: 0,
+                    epoch: 0,
+                    replay: VecDeque::new(),
+                    replay_bytes: 0,
                 },
             );
             (true, if online { 1i32 } else { 0 })
@@ -485,7 +577,10 @@ impl Registry {
             // so the eviction count from this last broadcast must NOT be
             // subtracted again.
             let mut subscribers = session.subscribers;
-            let _ = broadcast_to(&mut subscribers, &line);
+            let (_, evicted) = broadcast_to(&mut subscribers, &line);
+            for client_id in evicted {
+                self.close_client(client_id);
+            }
         }
     }
 
@@ -582,8 +677,91 @@ impl Registry {
         } else {
             return 0;
         };
-        self.subscriber_count_total = self.subscriber_count_total.saturating_sub(evicted);
+        self.subscriber_count_total = self.subscriber_count_total.saturating_sub(evicted.len());
+        for client_id in evicted {
+            self.close_client(client_id);
+        }
         delivered
+    }
+
+    /// Sequence + broadcast one agent frame and append it to the replay ring.
+    /// A new agent connection (`epoch`) resets the sequence and cache.
+    pub fn broadcast_frame_sequenced(
+        &mut self,
+        session_id: &str,
+        payload: &Value,
+        epoch: u64,
+    ) -> usize {
+        let (delivered, evicted) = {
+            let Some(session) = self.sessions.get_mut(session_id) else {
+                return 0;
+            };
+            if session.epoch != epoch {
+                session.epoch = epoch;
+                session.seq = 0;
+                session.replay.clear();
+                session.replay_bytes = 0;
+            }
+            session.seq = session.seq.saturating_add(1);
+            let seq = session.seq;
+            let mut value = payload.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("seq".to_owned(), json!(seq));
+                object.insert("epoch".to_owned(), json!(epoch));
+            }
+            let line: Arc<str> = Arc::from(value.to_string());
+            session.replay.push_back((seq, Arc::clone(&line)));
+            session.replay_bytes = session.replay_bytes.saturating_add(line.len());
+            while session.replay.len() > REPLAY_MAX_LINES || session.replay_bytes > REPLAY_MAX_BYTES
+            {
+                let Some((_, dropped)) = session.replay.pop_front() else {
+                    break;
+                };
+                session.replay_bytes = session.replay_bytes.saturating_sub(dropped.len());
+            }
+            broadcast_to(&mut session.subscribers, &line)
+        };
+        self.subscriber_count_total = self.subscriber_count_total.saturating_sub(evicted.len());
+        for client_id in evicted {
+            self.close_client(client_id);
+        }
+        delivered
+    }
+
+    /// Cached frames newer than `after_seq` for `epoch`.
+    ///
+    /// `None` means the cursor is unusable (epoch changed, the client is ahead,
+    /// or the gap predates the ring): the caller must let the existing
+    /// resync/snapshot path repair the view.
+    pub fn replay_after(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+        epoch: u64,
+    ) -> Option<Vec<Arc<str>>> {
+        let session = self.sessions.get(session_id)?;
+        if session.epoch != epoch || after_seq > session.seq {
+            return None;
+        }
+        if after_seq == session.seq {
+            return Some(Vec::new());
+        }
+        let oldest = session
+            .replay
+            .front()
+            .map(|(seq, _)| *seq)
+            .unwrap_or(session.seq.saturating_add(1));
+        if after_seq.saturating_add(1) < oldest {
+            return None;
+        }
+        Some(
+            session
+                .replay
+                .iter()
+                .filter(|(seq, _)| *seq > after_seq)
+                .map(|(_, line)| Arc::clone(line))
+                .collect(),
+        )
     }
 
     pub fn next_forward_id(&mut self) -> String {
@@ -653,20 +831,86 @@ impl Registry {
         });
     }
 
+    /// Tell the originating phone why its in-flight command will never answer.
+    /// `try_send` keeps this usable while the registry lock is held; a full
+    /// queue will be evicted by the existing slow-consumer path, which is
+    /// itself a reason to reconnect.
+    fn reply_pending_error(&self, pending: &PendingCommand, code: &str, message: &str) {
+        let PendingReply::Client {
+            client_id,
+            original_id,
+        } = &pending.reply
+        else {
+            return;
+        };
+        let Some(client) = self.clients.get(client_id) else {
+            return;
+        };
+        let mut data = json!({ "code": code, "message": message });
+        if let Some(id) = original_id {
+            data["requestId"] = json!(id);
+        }
+        let _ = client.tx.try_send(json_line(
+            json!({ "channel": "server", "event": "error", "data": data }),
+        ));
+    }
+
     pub fn remove_pending_for_session(&mut self, session_id: &str) {
-        self.pending
-            .retain(|_, pending| pending.session_id != session_id);
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.session_id == session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(pending) = self.pending.remove(&id) {
+                self.pending_failures = self.pending_failures.saturating_add(1);
+                self.reply_pending_error(
+                    &pending,
+                    "session-gone",
+                    "The session is no longer available.",
+                );
+            }
+        }
     }
 
     pub fn remove_pending_for_device(&mut self, device_id: &str) {
-        self.pending
-            .retain(|_, pending| pending.device_id != device_id);
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.device_id == device_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(pending) = self.pending.remove(&id) {
+                self.pending_failures = self.pending_failures.saturating_add(1);
+                self.reply_pending_error(
+                    &pending,
+                    "agent-offline",
+                    "The device connection was replaced or went offline.",
+                );
+            }
+        }
     }
 
     pub fn expire_pending(&mut self, older_than: std::time::Duration) {
         let now = Instant::now();
-        self.pending
-            .retain(|_, pending| now.duration_since(pending.created_at) < older_than);
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.created_at) >= older_than)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(pending) = self.pending.remove(&id) {
+                self.pending_timeouts = self.pending_timeouts.saturating_add(1);
+                self.reply_pending_error(
+                    &pending,
+                    "command-timeout",
+                    "The agent did not answer the command in time.",
+                );
+            }
+        }
     }
 
     pub fn online_sessions(&self) -> usize {
@@ -695,6 +939,18 @@ impl Registry {
 
     pub fn pending_commands(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn slow_client_evictions(&self) -> usize {
+        self.slow_client_evictions
+    }
+
+    pub fn pending_timeouts(&self) -> usize {
+        self.pending_timeouts
+    }
+
+    pub fn pending_failures(&self) -> usize {
+        self.pending_failures
     }
 }
 
@@ -738,6 +994,16 @@ fn merge_descriptor(dst: &mut SessionDescriptor, src: &SessionDescriptor) -> boo
     merge_bool!(has_pending_ui_request);
     merge_bool!(is_streaming);
     merge_bool!(is_compacting);
+    // A pending-UI summary lives only while the flag is true: `false` clears
+    // it, a newer summary replaces it, and a missing one means "unchanged".
+    if src.has_pending_ui_request == Some(false) {
+        if dst.pending_ui_request.take().is_some() {
+            changed = true;
+        }
+    } else if src.pending_ui_request.is_some() && dst.pending_ui_request != src.pending_ui_request {
+        dst.pending_ui_request = src.pending_ui_request.clone();
+        changed = true;
+    }
     if let Some(value) = src.message_count {
         if dst.message_count != Some(value) {
             dst.message_count = Some(value);
@@ -757,7 +1023,7 @@ fn merge_descriptor(dst: &mut SessionDescriptor, src: &SessionDescriptor) -> boo
 fn broadcast_to(
     subscribers: &mut HashMap<ClientId, OutboundSender>,
     line: &Arc<str>,
-) -> (usize, usize) {
+) -> (usize, Vec<ClientId>) {
     let mut slow = Vec::new();
     let mut delivered = 0;
     for (id, tx) in subscribers.iter() {
@@ -767,9 +1033,8 @@ fn broadcast_to(
             delivered += 1;
         }
     }
-    let evicted = slow.len();
-    for id in slow {
-        subscribers.remove(&id);
+    for id in &slow {
+        subscribers.remove(id);
     }
-    (delivered, evicted)
+    (delivered, slow)
 }

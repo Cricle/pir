@@ -826,5 +826,11 @@ pub fn cleanup_terminal_surface(
     // Idempotent: `core.stop` closed the writer; this covers a stop that
     // returned early (empty frame) and documents the teardown order.
     core.terminal().close_writer();
+    // L10: the happy path bypasses `cleanup_terminal` (the restore guard is
+    // disarmed right after this call), so the host's original signal
+    // dispositions must be restored here too. Without this an in-process
+    // embedder keeps the TUI's handlers after `run` returns and its Ctrl-C is
+    // swallowed for the process lifetime.
+    restore_termination_signal_handlers();
     Ok(())
 }

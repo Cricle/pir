@@ -369,6 +369,33 @@ impl ExtensionRuntime {
         lock_state(&self.state).purge_abandoned_dispatch(epoch);
     }
 
+    /// Whether the caller already stopped waiting for `epoch`.
+    ///
+    /// The actor checks this as soon as it dequeues a tool/command/shortcut/
+    /// bash call: a caller-side timeout that fired while the command sat in
+    /// the mailbox must not start the JS body at all.
+    #[doc(hidden)]
+    pub fn is_dispatch_abandoned(&self, epoch: u64) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        lock_state(&self.state)
+            .abandoned_dispatch_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&epoch)
+    }
+
+    /// Forget an abandoned epoch that never reached JS (no `exitDispatch` will
+    /// run for it).
+    #[doc(hidden)]
+    pub fn clear_abandoned_dispatch(&self, epoch: u64) {
+        if epoch == 0 {
+            return;
+        }
+        lock_state(&self.state).exit_js_dispatch(epoch);
+    }
+
     pub(super) async fn refresh_registry(&self) -> anyhow::Result<()> {
         // Cheap early-out: when no JS registration moved the registry since
         // the last publication, the full export (JSON.stringify of every tool
@@ -483,6 +510,32 @@ impl ExtensionRuntime {
             .await
     }
 
+    pub(super) async fn invoke_native4(
+        &self,
+        name: &str,
+        a: &serde_json::Value,
+        b: &serde_json::Value,
+        c: &serde_json::Value,
+        d: &serde_json::Value,
+    ) -> rquickjs::Result<serde_json::Value> {
+        let a = a.clone();
+        let b = b.clone();
+        let c = c.clone();
+        let d = d.clone();
+        self.ctx
+            .async_with(async |ctx| {
+                let f: rquickjs::Function = ctx.globals().get(name)?;
+                let a = super::native_bridge::json_to_js_owned(&ctx, a)?;
+                let b = super::native_bridge::json_to_js_owned(&ctx, b)?;
+                let c = super::native_bridge::json_to_js_owned(&ctx, c)?;
+                let d = super::native_bridge::json_to_js_owned(&ctx, d)?;
+                let result: MaybePromise = f.call((a, b, c, d))?;
+                let value: rquickjs::Value = result.into_future().await?;
+                super::native_bridge::js_to_json(&value)
+            })
+            .await
+    }
+
     pub(super) async fn invoke_0(&self, name: &str) -> rquickjs::Result<String> {
         self.ctx
             .async_with(async |ctx| {
@@ -534,18 +587,19 @@ impl ExtensionRuntime {
             .await
     }
 
-    pub(super) async fn invoke_str4(
+    pub(super) async fn invoke_str5(
         &self,
         name: &str,
         a: String,
         b: String,
         c: String,
         d: String,
+        e: String,
     ) -> rquickjs::Result<String> {
         self.ctx
             .async_with(async |ctx| {
                 let f: rquickjs::Function = ctx.globals().get(name)?;
-                let result: MaybePromise = f.call((a, b, c, d))?;
+                let result: MaybePromise = f.call((a, b, c, d, e))?;
                 result.into_future::<String>().await
             })
             .await

@@ -141,6 +141,49 @@ async fn main() -> anyhow::Result<()> {
                     .and_then(Value::as_str)
                     .unwrap_or("prompt");
                 eprintln!("mock command: {command} id={id}");
+                if command == "get_available_models" {
+                    send_frame(
+                        &mut socket,
+                        json!({
+                            "channel": "rpc",
+                            "payload": {
+                                "type": "response",
+                                "id": id,
+                                "command": command,
+                                "success": true,
+                                "data": { "models": [
+                                    { "provider": "mock", "id": "mock-1", "name": "Mock Model" },
+                                    { "provider": "anthropic", "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5" },
+                                    { "provider": "openai", "id": "gpt-5-mini", "name": "GPT-5 mini" }
+                                ] }
+                            }
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
+                if command == "get_state" {
+                    send_frame(
+                        &mut socket,
+                        json!({
+                            "channel": "rpc",
+                            "payload": {
+                                "type": "response",
+                                "id": id,
+                                "command": command,
+                                "success": true,
+                                "data": {
+                                    "model": { "provider": "mock", "id": "mock-1", "name": "Mock Model" },
+                                    "thinkingLevel": "medium",
+                                    "isStreaming": false,
+                                    "isCompacting": false
+                                }
+                            }
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
                 if command == "get_messages" {
                     send_frame(
                         &mut socket,
@@ -178,7 +221,7 @@ async fn main() -> anyhow::Result<()> {
                         "role": "assistant",
                         "timestamp": timestamp + 1,
                         "model": "Mock Model",
-                        "content": [{ "type": "text", "text": "Hello from the mock central agent." }]
+                        "content": [{ "type": "text", "text": "Hello from the mock central agent.\n\n```rust\nfn main() {\n    println!(\"hi from the mock agent\");\n}\n```\n" }]
                     }));
                     timestamp + 1
                 } else {
@@ -209,7 +252,7 @@ async fn main() -> anyhow::Result<()> {
                                 "message": { "role": "assistant", "timestamp": assistant_timestamp },
                                 "assistantMessageEvent": {
                                     "type": "text_delta",
-                                    "delta": "Hello from the mock central agent."
+                                    "delta": "Hello from the mock central agent.\n\n```rust\nfn main() {\n    println!(\"hi from the mock agent\");\n}\n```\n"
                                 }
                             }
                         }),

@@ -24,6 +24,7 @@ session *metadata*, and forwards frames between phones and agents.
 - [Configuration](#configuration)
 - [Security model](#security-model)
 - [Limits](#limits)
+- [Compatibility with pi](#compatibility-with-pi)
 - [Development and benchmarks](#development-and-benchmarks)
 
 ## Why a relay instead of a port forward
@@ -100,10 +101,11 @@ does not tolerate a copied open file.
 for the CORS and WebSocket `Origin` checks — only needed when the PWA is served
 from a different origin than the relay.
 
-Two CLI rough edges worth knowing before you script against it: `user list` is a
-stub that prints a pointer to `/api/me` rather than listing users, and
-`token revoke` is a soft flag (`revoked_at`), not a delete — history stays in the
-database. There is no `user delete`; revoke that user's tokens instead.
+Two CLI behaviours worth knowing before you script against it: `user list`
+prints every account (`id  username  displayName  createdAt  disabled`) in
+creation order, and `token revoke` is a soft flag (`revoked_at`), not a delete —
+history stays in the database. There is no `user delete`; revoke that user's
+tokens instead.
 
 ## Pair a device
 
@@ -128,7 +130,10 @@ Then, in a `pir` session on that machine:
 The agent opens an outbound WebSocket to `/agent`. If the token was bound to a
 device created through the PWA or the API, pass `--device-id <device-id>` as
 well; an unbound device token lets the agent register its own stable id on first
-hello, which is persisted in `<agent-dir>/phone-device.json`.
+hello, which is persisted in `<agent-dir>/phone-device.json`. The PWA's
+**Devices** page prints the full `/phone-start <server> <token> --device-id <id>`
+command for a new token; omitting `--device-id` makes the relay reject the
+hello as `device-mismatch`, so the device never appears online.
 
 `/phone-start` refuses to run when a connection already exists. Use
 `/phone-stop` first — it tears the connection down and shuts down the session
@@ -141,47 +146,67 @@ they do not go through the JS extension runtime.
 
 | Command | Arguments | What it does |
 |---|---|---|
-| `/phone-start` | `<ws(s)://server> [device-token] [--device-name NAME] [--device-id ID] [--no-reconnect]` | Connect to the relay. Also accepts `--server=`, `--url=`, `--token=`, `--device-name=`, `--device-id=` |
+| `/phone-start` | `<ws(s)://server> [device-token] [--device-name NAME] [--device-id ID] [--workspace DIR]… [--no-reconnect]` | Connect to the relay. Also accepts `--server=`, `--url=`, `--token=`, `--device-name=`, `--device-id=`, `--workspace=`/`--cwd=` |
 | `/phone-stop` | none | Disconnect, stop the pool, mark the device offline |
 | `/phone-status` | none | One line of connection state |
 | `/phone-token` | none | Show the device token and device id currently in use |
 
-`/phone-start` resolves its arguments in this order: positional or flagged
-argument, then the environment (`PI_PHONE_SERVER_URL`, `PI_PHONE_DEVICE_TOKEN` /
+`/phone-start` resolves its arguments in this order: an argument, then the
+environment (`PI_PHONE_SERVER_URL`, `PI_PHONE_DEVICE_TOKEN` /
 `PI_PHONE_TOKEN`, `PI_PHONE_DEVICE_NAME`, `PI_PHONE_DEVICE_ID`, documented in
 [`environment-variables.md`](environment-variables.md)), then persisted state in
-`phone-device.json`. A missing URL or token is an error with an explanation, never
-a silent no-op.
-
-One parsing detail that has bitten people: the positional token slot is only
-consumed while the resolved token is still empty, so when `PI_PHONE_DEVICE_TOKEN`
-is set, a token passed positionally is **dropped silently**. If you keep a token
-in the environment, pass `--token <token>` instead of relying on the position.
+`phone-device.json`. Both argument forms count: `--token <value>` / `--token=<value>`
+and a bare positional token. A positional token **overrides** a token inherited
+from the environment; the last of the two forms given wins. A missing URL or
+token is an error with an explanation, never a silent no-op.
 
 `--no-reconnect` turns off the client's own reconnect loop, which is useful when
 a supervisor above it is already restarting things.
+
+`--workspace <dir>` advertises extra project folders to the phone (repeatable;
+relative paths resolve against the process working directory, which is always
+advertised first as the default). The PWA shows these folders in its **New
+session** page; a new session spawned there starts a parallel `pir --mode rpc`
+child with that folder as its `cwd`. The phone can also browse folders through
+the agent's `phone_browse_dirs` command (`{ "dirs": [...], "path": "...", "parent": "..." }`).
 
 ## What the PWA can do
 
 The PWA is served by the relay at `/` — open the server URL in a phone browser,
 enter the URL and your user token, and connect. On desktop it is a persistent
 sidebar; on a phone the sidebar becomes a drawer. Settings, devices, sessions,
-models, thinking and stats are centre-column pages, not modal sheets, so the
-transcript stays one back-button away.
+stats and the session tree are centre-column pages, not modal sheets; the
+model/thinking picker and the session switcher are popovers anchored to the
+composer and the topbar, so the transcript stays one tap away. Code fences are
+syntax highlighted with a copy button, tool output keeps its ANSI colors, and
+messages carry a copy action.
 
 | Page | What it does |
 |---|---|
-| Session | Transcript, prompt box, abort, steer, quota row, image attachments |
-| Settings | Account, connected devices, appearance, thinking visibility |
-| Devices | Pair, inspect and revoke devices; issue a device token |
-| Sessions | Saved sessions for the project, search, select, delete metadata |
-| Models | Choose the session's model |
-| Thinking | Reasoning depth for the session |
-| Commands | Installed commands, skills and prompt templates |
+| Session | Transcript, prompt box, abort, steer, quota row, image attachments (paste/drag/gallery/camera), full-transcript search, complete Markdown/JSON export from Actions |
+| Tasks | Live sessions across your devices, most urgent first (needs input → working → compacting → idle) |
+| Approvals | Pending dialog requests across sessions plus Plan/worker cards; tasks, verification, created time and optional deny feedback are shown |
+| New session | Pick a workspace folder (with folder browser), a model and a mode, then start a parallel session in that folder |
+| Settings | Account, connected devices, appearance, thinking visibility, CLI-only command visibility, system notifications and Web Push |
+| Devices | Pair, inspect and revoke devices; issue a device token and a ready-to-copy `/phone-start … --device-id …` command |
+| Sessions | Live sessions plus saved sessions for the project, search, select, truly delete a saved session file (trash-first, two-step confirm), delete relay metadata for a live session (the topbar title also opens a quick switcher) |
+| Review | Aggregate every `edit`/`write` tool call in the transcript into per-file diffs with added/removed counts and jump-to-message |
+| Background | Live background tool calls, their status, and abort actions; updates as `background_tool_end` arrives |
+| Models | Choose the session's model and thinking level: the model chip below the composer opens a searchable popover grouped by provider (the full-page picker is gone) |
+| Mode | Choose the session's mode (`/mode`) |
+| Thinking | Reasoning depth for the session (chips at the bottom of the same model popover) |
+| Commands | Installed commands, skills and prompt templates; desktop-only `/phone-*` bridge commands and the local CLI aliases are hidden unless Settings → CLI-only commands is on. Non-JSON slash output (`/plan status`, `/foreman status`, `/check`, `/help`) opens a Command result page. |
 | Session tree | Conversation branches, forks, branch navigation |
 
 What it sends to the agent is the same JSON Lines RPC surface a local client
 uses, plus a small set of phone-only commands:
+
+The sidebar's **Activity** block links Tasks and Approvals with live counts.
+Catalog rows carry a compact `pendingUiRequest` summary (`id`, `method`,
+`title`, `message`, `options`) while an agent has a blocking dialog waiting, so
+the inbox can show and answer requests that arrived before the phone
+reconnected. **System notifications** are opt-in in Settings and fire when a
+session starts waiting for input or a background task stops working.
 
 | Command | Effect |
 |---|---|
@@ -191,18 +216,27 @@ uses, plus a small set of phone-only commands:
 | `compact` | Compact the session, with optional custom instructions |
 | `reload` | Reload extensions, skills, prompts and themes |
 | `get_session_stats` | Token, cost and turn stats |
-| `get_available_models` / `get_commands` | Populate the model and command pages |
+| `get_available_models` / `get_commands` | Populate the model and command pages (models load once a session is selected; offline pages explain instead of spinning) |
+| `slash-command` | Run a plugin slash command; the PWA uses `/mode --json` to list modes and `/mode <label>` to switch |
 | `fork` | Fork at an entry |
 | `phone_get_tree` | Read the branch tree |
 | `phone_list_sessions` | List sessions, optionally including subagents |
+| `phone_delete_saved_session` | Delete one saved session file (`path`), trash-first; refuses the current session, paths outside the sessions directory, and live pool-child files |
 | `new_session` / `switch_session` | Start or switch sessions |
 | `set_session_name` | Rename the current session |
 | `refresh` | Ask the agent for a fresh snapshot |
 | `load_earlier_messages` | Page older history (up to 200 per page) |
-| `session-spawn` | Spawn a parallel session process |
+| `session-spawn` | Spawn a parallel session process (optional `workspace`/`cwd` working directory) |
 | `session-select` | Bind this client to a catalog session |
 | `session-parent-new` | Create a new mirrored parent session |
-| `extension_ui_response` | Answer a pending extension dialog |
+| `phone_browse_dirs` | List sub-directories for the workspace folder picker |
+| `phone_read_file` / `phone_list_dir` | Read a file (bounded, lines/bytes) or list a directory in the session workspace; paths outside it are refused |
+| `bash` / `abort_bash` | Run a user shell command (the `!` path: hooks, transcript record, streamed output) or stop it |
+| `background_calls` / `abort_background` / `abort_all_background` | List or abort in-flight background tool calls |
+| `cycle_model` / `cycle_thinking_level` | Step to the next model / thinking level |
+| `set_steering_mode` / `set_follow_up_mode` | Queue mode (`all` / `one-at-a-time`) |
+| `set_auto_compaction` / `set_auto_retry` / `abort_retry` | Toggle auto-compaction / auto-retry, cancel a retry wait |
+| `extension_ui_response` | Answer a pending extension dialog (JS or native, by its id) |
 
 Extension UI requests arriving from the agent are rendered as real dialogs for
 `notify`, `select`, `confirm`, `input`, `editor`, `setStatus`, `setTitle`,
@@ -217,6 +251,43 @@ Custom plugin events are opt-in: a plugin must be listed in
 forwarded, each frame is capped at 64 KiB, and the PWA re-emits accepted frames
 as a DOM `pi-phone-custom` event while keeping the last 100 in
 `state.customEvents`.
+
+## Weak networks, replay, and offline prompts
+
+The relay adds a top-level `seq` and `epoch` to every broadcast session frame
+(status, snapshot, agent events). The PWA stores the latest cursor per session
+in `localStorage` and sends it with `session-select` (`afterSeq` + `epoch`)
+after a reconnect. When the agent generation still matches and the gap is
+inside the per-session ring (256 frames / 2 MiB), the relay replays the missed
+frames before the normal resync snapshot; otherwise it answers
+`server/error` code `resume-gap` and the PWA clears the cursor and refreshes.
+Response frames stay origin-only and are not replayed. Duplicate or stale
+`seq` values are dropped by the PWA, and an authoritative snapshot replaces
+the transcript, so a replay cannot double-render a message. The relay's replay
+ring is in memory only; a relay restart falls back to a fresh snapshot.
+`/api/metrics` exposes `replayedFrames` and `replayGaps` (plus the push
+counters) for operators.
+
+The reconnect auto-select uses the same persisted cursor as manual selection, so a socket reconnect also resumes from `afterSeq`/`epoch`. Prompts submitted while the socket is down become **Pending offline** chips
+instead of being lost or auto-sent. They are stored per session in
+`localStorage` (`pi-phone-offline:<sessionId>`), survive reloads, and never
+replay automatically: after reconnecting the user presses **Send** on the chip
+(or `×` to discard), so a flaky link cannot run the same prompt twice.
+Attachments, steer messages and remote slash commands keep the normal draft
+instead.
+
+**Web Push** (Settings → Notifications) is optional and has no account system:
+the PWA fetches the relay's VAPID public key with its user token, subscribes at
+the browser push service, and POSTs the subscription to
+`/api/push/subscribe`. The relay pushes "Reply ready", "Approval needed" and
+"Background task finished" through RFC 8291 `aes128gcm`; subscription
+endpoints/keys are stored per user in the relay database and never returned by
+the API. A 404/410 from the push service prunes the subscription.
+`GET /api/push/vapid` returns `{enabled, publicKey}`;
+`GET /api/push/subscriptions` returns counts and last errors. If the browser
+denies notification permission or has no `PushManager`, the PWA keeps local
+notifications and shows the unsupported/denied state instead of pretending
+push is active.
 
 ## Session pool: several live sessions per device
 
@@ -255,6 +326,8 @@ Environment:
 | `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | `100000` | Resident session runtimes; online or subscribed sessions are never evicted |
 | `PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES` | `16777216` | Per-client outbound queue cap |
 | `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | `100000` | Cap on commands awaiting an agent reply |
+| `PIR_PHONE_VAPID_PRIVATE_KEY` | `<data-dir>/vapid.json` | Web Push VAPID private key (base64url P-256 scalar); the relay generates it on first start |
+| `PIR_PHONE_VAPID_SUBJECT` | `mailto:admin@localhost` | VAPID `sub` claim sent to the push service |
 | `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` | none | `/phone-start` device token default (the former wins) |
 | `PI_PHONE_DEVICE_NAME` | hostname | Device name default |
 | `PI_PHONE_DEVICE_ID` | generated | Device id default |
@@ -304,6 +377,37 @@ rotation event, not a backup loss.
 - A `pir` process registers its live parent session plus up to 16 pool children.
 - The legacy local HTTP server, embedded assets and Tailscale Serve management
   were removed. The plugin is remote-only.
+- The `/agent` relay protocol is implemented only by pir's native `phone`
+  builtin. Upstream `pi` (Node) has no relay agent client, so a stock `pi`
+  process cannot `/phone-start` to `pir-phone-server` — see
+  [Compatibility with pi](#compatibility-with-pi).
+
+## Compatibility with pi
+
+The phone stack sits on three compatibility layers, and they do not all reach
+upstream `pi` equally:
+
+- **Data and RPC: compatible.** Session files are the same version-3 JSONL that
+  `pi` writes, and the relay forwards the pi-style camelCase JSON-lines RPC
+  (`prompt`, `compact`, `fork`, `extension_ui_response`, …). The PWA was
+  originally ported from upstream `@malinamnam/pi-phone@0.0.13`'s `public/`
+  tree and then extended for the central relay; `clients/pi-phone-pwa/PROTOCOL.md`
+  records the provenance.
+- **Agent protocol: pir-only.** The `/agent` handshake (hello / frame / command
+  / resync) is implemented by `crates/pir-core/src/plugins/builtin/phone/remote.rs`.
+  Upstream `pi` ships no relay agent client, and the upstream JS package
+  `@malinamnam/pi-phone` is a different design — a local HTTP/WS server
+  extension, not an `/agent` client.
+- **Package policy: the JS package is disabled by default and shadowed.** pir
+  lists `@malinamnam/pi-phone` in `DEFAULT_DISABLED_PACKAGE_NAMES`
+  (`crates/pir-core/src/plugins/loader.rs`), and when the native `phone` builtin
+  is on the load plan the JS entry is dropped (`NATIVE_PRECEDENCE`), so two
+  phone servers can never run at once.
+
+The practical consequence: **`pir-phone-server` is a pir-to-phone relay today.**
+Bridging upstream `pi` into it would take a separate TypeScript extension that
+adapts pi's RPC surface to the `/agent` frame protocol; that client does not
+exist in this tree and is not planned here.
 
 ## Development and benchmarks
 

@@ -313,3 +313,51 @@ async fn rpc_line_reader_rejects_invalid_utf8_instead_of_coercing_it() {
         Err("invalid-utf8")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tool descriptions advertise the REAL truncation budget
+// ---------------------------------------------------------------------------
+
+/// `PIR_PERF_PROFILE` and `PIR_TOOL_OUTPUT_MAX_*` change the real limit
+/// (`tool_output_limits`); the model-facing `read`/`bash` descriptions must
+/// interpolate the same values instead of the old hard-coded
+/// "2000 lines or 50KB" (which was wrong under the efficient profile).
+#[test]
+fn tool_descriptions_interpolate_the_real_output_budget() {
+    use pir::coding_agent::tools::{read_description_for_limits, shell_description_for_limits};
+
+    let read = read_description_for_limits(1000, 24 * 1024);
+    assert!(
+        read.contains("1000 lines or 24KB"),
+        "read must advertise the passed budget: {read}"
+    );
+    assert!(
+        !read.contains("2000 lines or 50KB"),
+        "read must not keep the balanced-profile constants: {read}"
+    );
+
+    let bash = shell_description_for_limits("bash", 1000, 24 * 1024);
+    assert!(
+        bash.contains("last 1000 lines or 24KB"),
+        "bash must advertise the passed budget: {bash}"
+    );
+    assert!(
+        !bash.contains("last 2000 lines or 50KB"),
+        "bash must not keep the balanced-profile constants: {bash}"
+    );
+
+    let powershell = shell_description_for_limits("PowerShell", 2000, 50 * 1024);
+    assert!(powershell.contains("Execute a PowerShell command"));
+    assert!(powershell.contains("last 2000 lines or 50KB"));
+
+    // The constructors read the ambient limits: default profile -> 2000/50KB.
+    // (No assertion on ordering with other tests: `tool_output_limits` is a
+    // pure env read and both constructors resolve it the same way.)
+    let tool = pir::coding_agent::tools::ReadTool::new();
+    use pir::agent::tool_execution::AgentTool as _;
+    let description = tool.description().to_owned();
+    assert!(
+        description.contains("2000 lines or 50KB") || description.contains("1000 lines or 24KB"),
+        "description must carry one real budget: {description}"
+    );
+}

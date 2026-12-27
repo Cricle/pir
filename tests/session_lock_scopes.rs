@@ -323,6 +323,8 @@ async fn paged_compaction_releases_the_shared_session_lock() {
         runtime: None,
         session_events: None,
         provider_retry: Default::default(),
+        agent_retry: None,
+        thinking_budgets: None,
     });
     let context = Arc::new(Context {
         system_prompt: None,

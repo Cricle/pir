@@ -500,6 +500,7 @@ then never fires. Custom events use `pi.events.on` instead.
 |---|---|
 | `registerTool` | add a model-facing tool (`defaultActive`, `exposure`) |
 | `registerCommand` | add a slash command, optionally with flags |
+| `registerMode` | add a session mode, enterable with `/mode <label>`. The definition is data: `prompt` is a **string**, not a function (see [`builtins.md`](builtins.md#define-your-own-evidence-mode)) |
 | `registerMessageRenderer` / `registerEntryRenderer` / `registerMarkdownTransformer` | customize transcript rendering |
 | `registerProvider` / `registerVirtualModel` | add or route models (see [`providers.md`](providers.md#virtual-models)) |
 | `registerShortcut` | bind a keybinding |

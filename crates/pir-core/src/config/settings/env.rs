@@ -121,14 +121,13 @@ impl Default for ShellPrefs {
 }
 
 impl ShellPrefs {
-    /// The effective `tools.commandTimeoutMs` cap. Unset applies the pir
-    /// default ([`DEFAULT_COMMAND_TIMEOUT_MS`], a deliberate deviation from
-    /// upstream); `0` disables the cap (upstream semantics).
+    /// The effective `tools.commandTimeoutMs` cap. Unset means no default
+    /// timeout (upstream pi semantics); `Some(0)` disables it explicitly and
+    /// `Some(ms)` sets the cap. An explicit per-call `timeout` always wins.
     pub fn command_timeout(&self) -> Option<std::time::Duration> {
         match self.command_timeout_ms {
-            Some(0) => None,
+            None | Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
-            None => Some(std::time::Duration::from_millis(DEFAULT_COMMAND_TIMEOUT_MS)),
         }
     }
 

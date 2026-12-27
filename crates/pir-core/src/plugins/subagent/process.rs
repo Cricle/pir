@@ -147,6 +147,9 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
     {
         command.env(SUBAGENT_API_KEY_ENV, key);
     }
+    // A worker is its own invocation: the parent's `--check` handoff must not
+    // leak across the process boundary and gate the child's work.
+    command.env_remove("PIR_CHECK");
     #[cfg(unix)]
     {
         command.process_group(0);

@@ -347,6 +347,16 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             r"WSAECONNRESET",
             "远程主机强迫关闭了一个现有的连接",
             "fetch failed",
+            // The reqwest/hyper transport equivalents of "fetch failed": a
+            // connect or DNS failure surfaces as "error sending request for
+            // url (...)" and wraps "error trying to connect: ..." / "connect
+            // error: ...". Without these a bare transport failure (an
+            // unreachable port whose text lacks "connection refused", or a DNS
+            // blip) was classified non-retryable and the turn was abandoned
+            // after one request instead of using the agent retry policy.
+            "error sending request",
+            "error trying to connect",
+            "connect error",
             // node-fetch system errors, e.g. the Google ADC OAuth token
             // refresh used by google-vertex; the reason is often empty
             // (#10996, drift D37).
@@ -382,6 +392,12 @@ fn retryable_provider_error_pattern() -> &'static StaticRegex {
             "ended without",
             "stream ended before message_stop",
             "stream ended before a terminal response event",
+            // pir's completion seam reports a stream that ended with no
+            // terminal message as "summarization/completion stream did not
+            // terminate"; it is the same premature-ending shape as the two
+            // lines above, so the retry ladder (and the summarizer's retry)
+            // must treat it as transient.
+            "did not terminate",
             "http2 request did not get a response",
             // An OpenAI-compatible stream that ended with `finish_reason:
             // "error"`, which OpenRouter sends when its provider fails
@@ -482,11 +498,19 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     let Some(error_message) = &message.error_message else {
         return false;
     };
-    if non_retryable_provider_limit_pattern().is_match(error_message) {
+    is_retryable_provider_error_text(error_message)
+}
+
+/// [`is_retryable_assistant_error`] for a bare error string.
+///
+/// The string path a `Result<_, String>` call seam (for example `CompleteFn`'s
+/// summarizer) has to classify through: the same non-retryable-limit veto and
+/// the same transient-provider pattern set, including a retryable HTTP status.
+pub fn is_retryable_provider_error_text(text: &str) -> bool {
+    if non_retryable_provider_limit_pattern().is_match(text) {
         return false;
     }
-    retryable_provider_error_pattern().is_match(error_message)
-        || contains_retryable_status_code(error_message)
+    retryable_provider_error_pattern().is_match(text) || contains_retryable_status_code(text)
 }
 
 /// Per-attempt delay for the agent-level retry policy (upstream
@@ -516,6 +540,18 @@ pub struct AgentRetryPolicy {
     pub base_delay_ms: u64,
     /// Ceiling for one backoff (upstream `maxAgentDelayMs`, default 60 s).
     pub max_agent_delay_ms: u64,
+}
+
+impl Default for AgentRetryPolicy {
+    /// The upstream `SETTINGS_DEFAULTS.retry` values (3 retries, 2 s base,
+    /// 60 s cap), for callers with no settings snapshot of their own.
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay_ms: 2_000,
+            max_agent_delay_ms: DEFAULT_MAX_AGENT_RETRY_DELAY_MS,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

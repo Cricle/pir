@@ -35,7 +35,7 @@
 
 | 键 | 用途 |
 |---|---|
-| `tools` | 按工具的执行设置。`commandTimeoutMs`（默认 120000；`0` 恢复上游的“无默认超时”），`broadSearchGuard`（默认 true） |
+| `tools` | 按工具的执行设置。`commandTimeoutMs`（未设置/`0` = 无默认超时，与上游一致），`broadSearchGuard`（默认 true） |
 | `defaultTools` | 默认工具选择（同 `--tools`） |
 | `performance` | `profile: "balanced" \| "efficient"` 及其覆盖项（[settings.md](#性能预设)） |
 | `npmCommand` | 用于 npm 查找/安装的 argv 形式 |
@@ -109,6 +109,10 @@
 
 ## 性能预设
 
+`thinkingBudgets` 设置每个思考级别的 token 预算
+（`minimal`/`low`/`medium`/`high`），转发给接受 thinking-budget 字段的 provider；
+未设置时使用各 adapter 自己的默认值。
+
 `performance.profile` 选择 `balanced`（默认）或 `efficient`。`efficient` 面向
 成本/延迟敏感的无人工运行，选中以下默认值（每项都可覆盖）：
 
@@ -142,19 +146,19 @@ settings 文件形式只选择回合、token 与上下文预算，不影响工�
 `tools.broadSearchGuard`（默认 `true`）拒绝全文件系统搜索；只有工作流确实需要时
 才设为 `false`。
 
-`efficient` 还会改动四条 pir 独有的 `<rules>` 条目：保留对应硬门禁的三条
-（读前编辑、字面路径、广域搜索），只省略没有对应工具/agent 门禁的建议性最终
-自检（"Before finishing, re-read the task specification…"）。
+`<rules>` 与上游 pi 1.8.0 一致：工具 guidelines 加两条固定结尾。pir 独有的条目
+（字面路径、广域搜索、最终自检）已移除——对应门禁在工具自身。
 `performance.promptCache`（默认 `auto`，可选 `off`）控制 OpenAI 兼容 provider
 是否收到缓存提示。
 
-`PIR_READ_BEFORE_EDIT` 在两个预设中都控制读前门：
+`PIR_READ_BEFORE_EDIT` 控制读前账本；未设置即 `off`（上游 pi 没有该门），显式设置
+才启用：
 
 | 值 | 行为 |
 |---|---|
-| `off` | 不检查 |
+| `off` *（默认）* | 不检查 |
 | `warn` | 警告后继续 |
-| `edit-partial` *（默认）* | 部分/陈旧/从未读：edit 警告；`write` 严格 |
+| `edit-partial` | 部分/陈旧/从未读：edit 警告；`write` 严格 |
 | `edit-warn` | 部分读与陈旧读都警告；`write` 严格 |
 | `enforce` | 每次 edit 都要求完整、最新的读 |
 

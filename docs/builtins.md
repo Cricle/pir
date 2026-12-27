@@ -7,16 +7,16 @@ changing prompts or settings.
 
 | Builtin | Feature | Default | Registers |
 |---|---|---|---|
-| `subagent` | `subagent` | on | the `subagent` tool |
-| `mode` | `mode` | on | `/mode`, `/check`, `/approvals`, lane selection, the mode panel — the mode **host** |
-| `foreman` | `foreman` | on | the `foreman` mode definition, `/foreman`, `ctrl+shift+m`, `pir foreman` |
-| `plan` | `plan` | on | the `plan` mode definition, `submit_plan`, `plan_step`, `/plan`, `alt+m`, `ctrl+shift+n` |
+| `subagent` | `subagent` | off | the `subagent` tool |
+| `mode` | `mode` | off | `/mode`, `/check`, `/approvals`, lane selection, the mode panel — the mode **host** |
+| `foreman` | `foreman` | off | the `foreman` mode definition, `/foreman`, `ctrl+shift+m`, `pir foreman` |
+| `plan` | `plan` | off | the `plan` mode definition, `submit_plan`, `plan_step`, `/plan`, `alt+m`, `ctrl+shift+n` |
 | `mcp` | `mcp` | off | MCP clients and the `mcp` tool |
-| `codemode` | `extensions` | off | the `codemode` sandbox tool |
+| `codemode` | `codemode` | off | the `codemode` sandbox tool |
 | `context-mode` | `context-mode` | off | twelve `ctx_*` tools, two hooks |
 | `tool-search` | `tool-search` | off | `tool_search` |
 | `tool-repair` | `tool-repair` | off | no tool; repairs assistant messages and requests |
-| `todo` | `todo` | on | `todo` tool, `/todos`, dock widget |
+| `todo` | `todo` | off | `todo` tool, `/todos`, dock widget |
 | `memory` | `memory` | off | `memory` tool, `/memory`, auto-recall |
 | `phone` | `phone` | off | phone relay client |
 
@@ -26,18 +26,29 @@ the active mode, the approval queue, the journal, the execution contract, the
 `plan` are ordinary plugins that each contribute a *mode definition*: a label, a
 read-only allowlist, a prompt section, an initial phase. No engine code names
 either label, so a third-party native plugin registers its own mode with
-`ctx.register_mode(…)` and reaches it through `/mode <label>`. The `mode`
-feature pulls in both plugins; disabling `plan` leaves `/mode plan` reporting an
-unknown mode while `/mode foreman` keeps working, and vice versa.
+`ctx.register_mode(…)` and reaches it through `/mode <label>`. A definition may
+also declare an *evidence contract* —
+`ModeDefinition::evidence(EvidenceSpec { tool, judge_agent })` — which makes the
+settle gate require a submission through that tool and a successful call from
+that judge agent; foreman uses it with `submit_evidence` and `reviewer`. The
+contract does not have to be written by hand: `evidence_with_procedure(spec)`
+adds the shared delegate → judge → submit procedure ahead of the mode's own
+prompt, and a JS extension can register the same kind of mode with
+`pi.registerMode({ label, evidence: { tool, judgeAgent } })`. See
+[define your own evidence mode](#define-your-own-evidence-mode). The
+`mode` feature pulls in both plugins; disabling `plan` leaves `/mode plan`
+reporting an unknown mode while `/mode foreman` keeps working, and vice versa.
 
 Enable/disable with `--only-builtin` (load no JS extensions), `--no-extensions`
 (load no JS extensions or builtins), or the settings key
-`disabledBuiltinExtensions: ["todo", …]`. The default plan is the `on` rows;
-`mcp` joins on its own once `mcp.json` defines a server, and an `off` builtin
-joins when named — `-e builtin:<name>`, or `--tools <tool>` / `defaultTools`
-for the builtin owning that tool. A trimmed build reports a not-compiled
-diagnostic instead of silently missing the name. Builtins are `replaceable`: a
-user extension registering the same tool or command omits the builtin.
+`disabledBuiltinExtensions: ["todo", …]`. **No builtin is default-enabled** —
+upstream pi ships no default extensions, and a default-on builtin pays its
+`tools[]` schema on every request. Every builtin joins when named: `-e
+builtin:<name>`, or `--tools <tool>` / `defaultTools` for the builtin owning
+that tool. `mcp` additionally joins on its own once `mcp.json` defines a
+server. A trimmed build reports a not-compiled diagnostic instead of silently
+missing the name. Builtins are `replaceable`: a user extension registering the
+same tool or command omits the builtin.
 
 ## `todo`
 
@@ -264,6 +275,81 @@ suppresses the JS `pi-tool-repair` package.
   128 MiB). See [`extensions.md`](extensions.md).
 - **`phone`** — the native client for the central relay. See
   [`remote.md`](remote.md#phone-relay).
+
+### Define your own evidence mode
+
+An *evidence-driven* mode is one that cannot report done on its own word: the
+model must delegate the work, have an independent judge look at the result,
+and submit a verdict that the settle gate checks. Foreman is one such mode; the
+mechanism is not specific to it. A plugin defines another in a few lines:
+
+```rust
+ctx.register_mode(
+    ModeDefinition::new("audit", "audit_mode", |_| {
+        "<audit_mode>
+Cite the file and line for every finding.
+</audit_mode>".to_owned()
+    })
+    .read_only(&["read", "grep", "find", "ls"])
+    .delegates()
+    .evidence_with_procedure(EvidenceSpec {
+        tool: "submit_evidence",
+        judge_agent: "auditor",
+    }),
+);
+```
+
+What each part does:
+
+- `.delegates()` makes `subagent` children this mode's workers and lets a
+  worker delegation queue an approval, exactly as under foreman.
+- `evidence_with_procedure` turns on the gate and puts the shared procedure in
+  the prompt, written for **this mode's** judge and tool. The prompt you pass
+  only has to say what is different about the mode. To word the whole contract
+  yourself, use `.evidence(spec)` instead.
+- `judge_agent` is the name of an agent the `subagent` tool can run. Nothing in
+  the engine knows the name: it is whatever `auditor.md` in your agents
+  directory defines, and the judge's own tools come from that file. A
+  judge-only call never carries `write`, `edit` or `apply_patch` — it skips the
+  approval queue, so it must not be able to change the workspace.
+
+The gate then holds the run until **all** of these hold:
+
+1. the model called the judge (`subagent` with agent `auditor`) *after* the
+   last worker, and that call succeeded;
+2. the model submitted a verdict through `submit_evidence`;
+3. for a `pass`, every `checks` entry cites at least one tool call that exists,
+   did not error, and finished after the last change to the workspace.
+
+A run that tries to finish without them is sent back with a message naming the
+judge and the tool; after three attempts it may finish, but is reported
+`UNVERIFIED`. A failed or aborted worker can never be judged a pass.
+
+The judge agent replies with `PASS` or `FAIL` on its first line. A judge that
+needs a tool of its own (`todo`, a verifier) lists it in its `tools:`
+frontmatter; a mode that ships its own agents directory must also provide the
+`worker` agent, because a user agents directory replaces the built-in set.
+For a complete, runnable version see `examples/evidence_mode.rs`.
+
+From a JS extension the same mode is data, so `prompt` is a string:
+
+```js
+pi.registerMode({
+  label: "jsaudit",
+  readOnly: true,
+  allowedTools: ["read", "grep", "ls"],
+  subagent: "delegate",
+  evidence: { tool: "submit_evidence", judgeAgent: "auditor" },
+  prompt: "<js_audit>
+Cite the file and line.
+</js_audit>",
+});
+```
+
+A JS mode always gets the shared procedure; `prompt`, when given, follows it.
+A mode may be registered from `session_start` and is enterable in the same
+session. A prompt function is refused, because the host renders the prompt
+synchronously and cannot call back into JS.
 
 ## See also
 

@@ -163,7 +163,7 @@ impl ModeState {
         };
         let path = context
             .session()
-            .and_then(|session| session.session_path())
+            .and_then(super::session_file_of)
             .map(|path| path_for_suffix(path.as_ref(), LANE_SIDECAR_SUFFIX));
         let Some(path) = path else {
             return;
@@ -604,19 +604,21 @@ impl ModeState {
         true
     }
 
-    /// Take `--check` from the process environment, once.
+    /// Take `--check` from the process handoff, once.
     ///
     /// The CLI sets `PIR_CHECK` at startup (one process, one invocation),
     /// mirroring `PIR_PERF_PROFILE`. It is **consumed** here rather than read:
     /// a foreman worker is a child session in the same process, and it must
     /// not inherit the parent's check — a worker has its own job and gating it
     /// on the parent's command would stall it three nudges for nothing.
+    ///
+    /// Consumption goes through [`crate::check_handoff`], which remembers the
+    /// value instead of calling the thread-unsafe `remove_var`; child
+    /// PROCESSES clear the variable themselves.
     pub(crate) fn take_declared_checks_from_env() -> Vec<String> {
-        let Ok(raw) = std::env::var("PIR_CHECK") else {
+        let Some(raw) = crate::check_handoff::take_check_handoff() else {
             return Vec::new();
         };
-        // Consume: later sessions in this process must not see it.
-        std::env::remove_var("PIR_CHECK");
         raw.split('\n')
             .map(str::trim)
             .filter(|line| !line.is_empty())

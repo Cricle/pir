@@ -5,7 +5,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use pir::ai::auth::device_code::{poll_device_code_flow, DevicePoll};
+use pir::ai::auth::device_code::{
+    effective_expires_in, poll_device_code_flow, poll_device_code_flow_with_default, DevicePoll,
+    DEFAULT_DEVICE_CODE_TIMEOUT_SECONDS,
+};
 use pir::ai::auth::oauth::github_copilot::{
     base_url_from_token, copilot_base_url, normalize_domain, trusted_http_url,
 };
@@ -130,6 +133,60 @@ async fn device_flow_failure_message_surfaces() {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("denied"), "{error}");
+}
+
+#[test]
+fn a_missing_device_expiry_resolves_to_the_bounded_default() {
+    // RFC 8628 makes expires_in RECOMMENDED: a provider that omits it (or
+    // reports a value the platform clock cannot represent) must still get a
+    // finite deadline instead of polling forever.
+    assert_eq!(effective_expires_in(None, 900), 900);
+    assert_eq!(
+        effective_expires_in(None, DEFAULT_DEVICE_CODE_TIMEOUT_SECONDS),
+        900
+    );
+    assert_eq!(effective_expires_in(Some(60), 900), 60);
+    // Zero stays zero: the provider said it is already expired.
+    assert_eq!(effective_expires_in(Some(0), 900), 0);
+    // An overflowing duration falls back instead of panicking.
+    assert_eq!(effective_expires_in(Some(u64::MAX), 900), 900);
+}
+
+#[tokio::test]
+async fn a_missing_device_expiry_still_times_out() {
+    // The injectable default keeps this fast; without a deadline this loop
+    // would poll forever.
+    let error = poll_device_code_flow_with_default::<u8, _, _>(Some(1), None, false, 1, || async {
+        Ok(DevicePoll::Pending)
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("Device flow timed out"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_device_flow_never_polls() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let error =
+        poll_device_code_flow_with_default::<u8, _, _>(Some(1), Some(0), true, 900, move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { Ok(DevicePoll::Complete(1)) }
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Device flow timed out"),
+        "{error}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a provider-reported zero expiry is honored before the first poll"
+    );
 }
 
 // ---------------------------------------------------------------------------

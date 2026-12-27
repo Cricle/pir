@@ -78,6 +78,12 @@ impl Drop for TempDir {
     }
 }
 
+/// These tests spawn real shells and kill process trees. On a loaded host the
+/// kill/drain path can take >10s, so running them concurrently makes their
+/// latency assertions fail for reasons unrelated to timeout semantics.
+/// Serialize the module; the assertions themselves stay as-is.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn run_bash(settings_json: &str, label: &str, args: serde_json::Value) -> (bool, String) {
     let (is_error, content, _elapsed) = run_bash_timed(settings_json, label, args, false).await;
     (is_error, content)
@@ -120,15 +126,15 @@ async fn run_bash_timed(
     (result.is_error, result.content, started.elapsed())
 }
 
-/// Unset applies the pir default (120 s, the deliberate deviation from
-/// upstream); explicit `0` restores upstream's no-default-timeout semantics.
+/// Unset means NO default timeout (upstream pi semantics); explicit `0`
+/// spells the same thing, and a positive value sets the cap.
 #[test]
 fn command_timeout_setting_resolves_default_and_zero() {
     let settings = Settings::default();
     let prefs = shell_prefs_from(&settings, None);
     assert_eq!(prefs.command_timeout_ms, None);
-    assert_eq!(prefs.command_timeout(), Some(Duration::from_secs(120)));
-    assert_eq!(prefs.effective_command_timeout_ms(), 120_000);
+    assert_eq!(prefs.command_timeout(), None);
+    assert_eq!(prefs.effective_command_timeout_ms(), 0);
 
     let settings: Settings = serde_json::from_value(serde_json::json!({
         "tools": { "commandTimeoutMs": 1500 }
@@ -154,6 +160,7 @@ fn command_timeout_setting_resolves_default_and_zero() {
 /// that supplied it.
 #[tokio::test(flavor = "current_thread")]
 async fn omitted_timeout_kills_the_command_with_an_honest_error() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -186,6 +193,7 @@ async fn omitted_timeout_kills_the_command_with_an_honest_error() {
 /// An explicit per-call `timeout` wins over the settings default.
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_timeout_wins_over_the_setting() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -219,6 +227,7 @@ async fn explicit_timeout_wins_over_the_setting() {
 /// behavior: a command that outlives a small default runs to completion.
 #[tokio::test(flavor = "current_thread")]
 async fn zero_disables_the_default_timeout() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -242,6 +251,7 @@ async fn zero_disables_the_default_timeout() {
 /// the configured cap never shortens a caller's own deadline.
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_larger_timeout_is_honored() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -274,6 +284,7 @@ async fn explicit_larger_timeout_is_honored() {
 /// explicit per-call timeout may cap it.
 #[tokio::test(flavor = "current_thread")]
 async fn background_calls_skip_the_settings_default() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -298,6 +309,7 @@ async fn background_calls_skip_the_settings_default() {
 /// exemption covers the setting, not the caller's own deadline.
 #[tokio::test(flavor = "current_thread")]
 async fn background_calls_honor_an_explicit_timeout() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -333,6 +345,7 @@ async fn background_calls_honor_an_explicit_timeout() {
 /// here) instead of returning the moment the command itself exited.
 #[tokio::test(flavor = "current_thread")]
 async fn a_chatty_inherited_descendant_cannot_extend_the_drain() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -393,6 +406,7 @@ async fn a_chatty_inherited_descendant_cannot_extend_the_drain() {
 /// while the background loop still writes well past it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }
@@ -459,6 +473,7 @@ async fn a_shell_that_exited_before_a_chatty_descendant_is_reported_as_a_timeout
 /// and killed — and the turn could settle after the abort budget).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abort_while_waiting_for_a_pool_member_starts_nothing() {
+    let _serial = SERIAL.lock().await;
     if resolve_shell_config(None).is_err() {
         return; // no shell on this host
     }

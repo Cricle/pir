@@ -1896,14 +1896,7 @@ impl CompactionTaskError {
     /// task, so only the scheduler's rules may decide its state.
     fn releases_task(&self) -> bool {
         match self {
-            Self::Runtime(error) => matches!(
-                error,
-                TaskRuntimeError::Ended { .. }
-                    | TaskRuntimeError::Closed
-                    | TaskRuntimeError::Terminal { .. }
-                    | TaskRuntimeError::NotRunning { .. }
-                    | TaskRuntimeError::AbortMarked { .. }
-            ),
+            Self::Runtime(error) => error.releases_task(),
             _ => false,
         }
     }

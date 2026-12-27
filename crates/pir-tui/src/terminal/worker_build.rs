@@ -173,7 +173,10 @@ pub(crate) fn build_agent_session(
             // other host (upstream `getCompactionSettings`); the hard-coded
             // default made the TUI ignore `settings.compaction`.
             compaction: compaction_config,
-            max_turns: 100,
+            // The interactive default, not a hard-coded 100: upstream's loop
+            // has no turn cap, so the run must not stop after 100 model
+            // requests (one turn = one request).
+            max_turns: pir_core::config::defaults::INTERACTIVE_AGENT_MAX_TURNS,
             performance: configured
                 .settings
                 .performance
@@ -214,29 +217,14 @@ pub(crate) fn build_agent_session(
     // CLI entries. Project-level files are trust-gated like the resource
     // discovery above.
     let agent_dir = pir_core::coding_agent::context::agent_dir();
-    let system_prompt_file = std::env::var_os("PIR_SYSTEM_PROMPT_FILE")
-        .map(std::path::PathBuf::from)
-        .map(std::fs::read_to_string)
-        .transpose()?;
-    let discovered = pir_core::config::settings::discover_system_md(
+    let resolved_prompt = pir_core::coding_agent::overrides::resolve_prompt_overrides(
         &cwd,
         &agent_dir,
         pir_core::config::trust::resolve_cwd_trust(&cwd, &agent_dir),
-    );
-    let preamble_override = overrides
-        .system_prompt
-        .clone()
-        .or(system_prompt_file)
-        .or(discovered.0);
-    // A CLI append source replaces the discovered APPEND_SYSTEM.md (upstream
-    // resource-loader.ts:695-706); discovery only runs when none was supplied
-    // (PIR-BIN-065).
-    let append: Vec<String> = if overrides.append_system_prompt.is_empty() {
-        discovered.1.into_iter().collect()
-    } else {
-        overrides.append_system_prompt.clone()
-    };
-    agent_session.apply_prompt_overrides(preamble_override, append);
+        overrides.system_prompt.clone(),
+        overrides.append_system_prompt.clone(),
+    )?;
+    agent_session.apply_prompt_overrides(resolved_prompt.preamble, resolved_prompt.append);
     agent_session.set_event_interest(pir_core::agent::agent_loop::AgentEventInterest::UI);
     Ok(agent_session)
 }

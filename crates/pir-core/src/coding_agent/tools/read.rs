@@ -73,19 +73,33 @@ type ImageSupport = ();
 /// The tool description: the upstream text when `image-tools` can attach
 /// images, and a variant that says they cannot otherwise (the tool then never
 /// returns image content, so it must not claim to).
+///
+/// The truncation budget is interpolated from [`tool_output_limits`] instead
+/// of hard-coding the balanced-profile constants: the efficient profile and
+/// `PIR_TOOL_OUTPUT_MAX_*` change the real limit, and a model that plans for
+/// 2000 lines / 50 KB would misjudge the tools' actual output window. The
+/// body computes the same values per call, so the text and the behavior
+/// share one source of truth.
+pub fn description_for_limits(lines: usize, bytes: usize) -> String {
+    format!(
+        "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to {lines} lines or {}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+        bytes / 1024
+    )
+}
+
 #[cfg(feature = "image-tools")]
-fn read_description() -> &'static str {
-    // One truncation budget in the text, not one per performance profile:
-    // the pre-baked "1000 lines or 24KB in the efficient profile" clause
-    // doubled the sentence, and the actual limits are reported by the tool
-    // when it truncates. The model only needs to know that `offset`/`limit`
-    // exist for a file that comes back short.
-    "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete."
+fn read_description() -> String {
+    let (lines, bytes) = tool_output_limits();
+    description_for_limits(lines, bytes)
 }
 
 #[cfg(not(feature = "image-tools"))]
-fn read_description() -> &'static str {
-    "Read the contents of a file. Supports text files. Images (jpg, png, gif, webp, bmp) are recognized but not attached: this build was compiled without the `image-tools` feature, so reading an image reports its type and size only. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete."
+fn read_description() -> String {
+    let (lines, bytes) = tool_output_limits();
+    format!(
+        "Read the contents of a file. Supports text files. Images (jpg, png, gif, webp, bmp) are recognized but not attached: this build was compiled without the `image-tools` feature, so reading an image reports its type and size only. For text files, output is truncated to {lines} lines or {}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+        bytes / 1024
+    )
 }
 
 /// Upstream `readOutputSchema`: the structured output for programmatic
@@ -171,13 +185,20 @@ pub trait ReadOperations: Send + Sync {
 
 pub struct ReadTool {
     operations: Option<std::sync::Arc<dyn ReadOperations>>,
+    /// The model-facing description, resolved once at construction so the
+    /// truncation budget it advertises matches `tool_output_limits()` (the
+    /// same values the read body enforces).
+    description: String,
 }
 
 impl ReadTool {
     /// The built-in tool (local filesystem, or the `env_client` remote arm
     /// when configured).
     pub fn new() -> Self {
-        Self { operations: None }
+        Self {
+            operations: None,
+            description: read_description(),
+        }
     }
 
     /// The tool with an explicit read backend (upstream
@@ -186,6 +207,7 @@ impl ReadTool {
     pub fn with_operations(operations: std::sync::Arc<dyn ReadOperations>) -> Self {
         Self {
             operations: Some(operations),
+            description: read_description(),
         }
     }
 }
@@ -269,8 +291,8 @@ impl AgentTool for ReadTool {
     fn name(&self) -> &'static str {
         "read"
     }
-    fn description(&self) -> &'static str {
-        read_description()
+    fn description(&self) -> &str {
+        &self.description
     }
     fn prompt_snippet(&self) -> Option<String> {
         Some("Read file contents".to_owned())

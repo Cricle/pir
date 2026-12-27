@@ -317,7 +317,11 @@ impl AgentSession {
             // must never lag the slot by a whole transcript-sized pass.
             (
                 Some(slot_guard.id().to_owned()),
-                Some(slot_guard.path().to_path_buf()),
+                // `session_file()`, not `path()`: an in-memory replacement
+                // has no file, and `path()` returns the empty placeholder,
+                // which every sidecar path then treats as a relative name in
+                // the process's cwd (see `build.rs` for the same rule).
+                slot_guard.session_file().map(Path::to_path_buf),
             )
         };
         *self
@@ -690,10 +694,18 @@ impl AgentSession {
                 // subagent child sharing the registry cannot redirect the
                 // parent's `/tree` summary to its own extension runtime.
                 let complete = self.complete_fn_for_signal_session_scoped(&model, signal.clone());
-                let retry_observer = Some(self.summarization_retry_observer(
+                let retry_observer = self.summarization_retry_observer(
                     super::events::SummarizationRetrySource::BranchSummary,
-                ));
-                let result =
+                );
+                // Branch summarization is a summarizer call like compaction:
+                // upstream passes the session's retry policy and the branch
+                // summary abort signal to `retryAssistantCall`, so
+                // `settings.retry` governs its transient retries and a
+                // backoff sleep wakes on abort.
+                let result = compaction::with_summarization_retry_policy(
+                    retry_observer,
+                    self.session_settings().agent_retry_policy(),
+                    Some(signal.clone()),
                     compaction::branch_summarization::generate_branch_summary_with_observer(
                         &collected.entries,
                         &model,
@@ -701,9 +713,10 @@ impl AgentSession {
                         custom_instructions.as_deref(),
                         replace_instructions,
                         reserve_tokens,
-                        retry_observer,
-                    )
-                    .await;
+                        None,
+                    ),
+                )
+                .await;
                 if result.aborted || signal.is_aborted() {
                     // Upstream `{cancelled: true, aborted: true}`
                     // (agent-session.ts:4061-4063): the leaf, the transcript,
@@ -841,12 +854,23 @@ impl AgentSession {
     /// Run `f` with mutable access to the live session storage (upstream
     /// `/name`, `/session` read-write access to the session manager). `None`
     /// when no session storage is configured.
+    ///
+    /// A caller waiting >5s is reported: a wedged storage holder otherwise
+    /// looks like a silent agent (the phone socket stays up while every
+    /// command blocks here).
     pub async fn with_session_manager<R>(
         &self,
         f: impl FnOnce(&mut SessionManager) -> R,
     ) -> Option<R> {
         let session = self.session.as_ref()?;
-        let mut guard = session.lock().await;
+        let mut guard =
+            match tokio::time::timeout(std::time::Duration::from_secs(5), session.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    crate::ext_diag!("[session] storage lock wait >5s (held elsewhere)");
+                    session.lock().await
+                }
+            };
         Some(f(&mut guard))
     }
 

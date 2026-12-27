@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#0a0a0a" />
+    <meta name="theme-color" content="#0b0c0e" />
     <meta name="color-scheme" content="dark" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -16,7 +16,7 @@
         var dark = savedTheme === "dark" || (savedTheme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.dataset.theme = dark ? "dark" : "light";
         var themeMeta = document.querySelector('meta[name="theme-color"]');
-        if (themeMeta) themeMeta.setAttribute("content", dark ? "#0a0a0a" : "#fafaf8");
+        if (themeMeta) themeMeta.setAttribute("content", dark ? "#0b0c0e" : "#f5f5f1");
       } catch (_) {}
     </script>
     <script>
@@ -27,11 +27,11 @@
        */
       window.PI_PHONE_BASE = "/";
     </script>
-    <link rel="manifest" href="manifest.webmanifest?v=8" />
+    <link rel="manifest" href="manifest.webmanifest?v=10" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />
-    <link rel="stylesheet" href="styles.css?v=8" />
-    <link rel="stylesheet" href="shell.css?v=8" />
+    <link rel="stylesheet" href="styles.css?v=13" />
+    <link rel="stylesheet" href="shell.css?v=13" />
 
     <!--
       Critical CSS: instant dark background + composer anchoring before
@@ -67,6 +67,7 @@
     <link rel="modulepreload" href="app/messages.js" />
     <link rel="modulepreload" href="app/state.js" />
     <link rel="modulepreload" href="app/formatters.js" />
+    <link rel="modulepreload" href="app/full-transcript.js" />
     <link rel="modulepreload" href="app/markdown.js" />
     <link rel="modulepreload" href="app/tool-rendering.js" />
     <link rel="modulepreload" href="app/sheets-view.js" />
@@ -78,6 +79,11 @@
     <link rel="modulepreload" href="app/autocomplete-controller.js" />
     <link rel="modulepreload" href="app/attachments.js" />
     <link rel="modulepreload" href="app/constants.js" />
+    <link rel="modulepreload" href="app/highlight.js" />
+    <link rel="modulepreload" href="app/icons.js" />
+    <link rel="modulepreload" href="app/picker.js" />
+    <link rel="modulepreload" href="app/review.js" />
+    <link rel="modulepreload" href="app/session-switcher.js" />
   </head>
   <body>
     <div class="app-frame">
@@ -87,7 +93,7 @@
           <div class="brand-copy">
             <strong>Pi Phone</strong>
           </div>
-          <button id="sidebar-close-button" class="icon-button sidebar-close" aria-label="Close sidebar">×</button>
+          <button id="sidebar-close-button" class="icon-button sidebar-close" aria-label="Close sidebar" data-icon="close"></button>
         </div>
 
         <button type="button" id="sidebar-user" class="sidebar-user" aria-label="Open settings">
@@ -95,6 +101,7 @@
           <span>Not signed in</span>
         </button>
 
+        <div id="sidebar-nav" class="sidebar-section"></div>
         <div id="sidebar-sessions" class="sidebar-section"></div>
         <div id="sidebar-devices" class="sidebar-section"></div>
       </aside>
@@ -108,18 +115,54 @@
             aria-label="Open session browser"
             aria-expanded="false"
             title="Sessions"
-          >☰</button>
-          <button id="page-close-button" class="icon-button page-back hidden" aria-label="Back" title="Back">←</button>
+            data-icon="menu"
+          ></button>
+          <button id="page-close-button" class="icon-button page-back hidden" aria-label="Back" title="Back" data-icon="back"></button>
 
-          <button type="button" class="topbar-main" id="session-menu-button" aria-label="Session actions" title="Session actions">
+          <button type="button" class="topbar-main" id="session-menu-button" aria-label="Switch session" title="Switch session" aria-expanded="false">
             <span class="topbar-title" id="topbar-title">Pi</span>
             <span class="topbar-sub">
               <span id="status-dot" class="status-dot" aria-hidden="true"></span>
               <span id="connection-pill" class="connection-label">Connecting…</span>
+              <span id="topbar-device" class="topbar-device"></span>
             </span>
           </button>
 
+          <button
+            type="button"
+            id="topbar-actions-button"
+            class="icon-button topbar-actions"
+            aria-label="Session actions"
+            aria-expanded="false"
+            title="Session actions"
+            data-icon="more"
+          ><span id="topbar-actions-badge" class="topbar-badge hidden" aria-hidden="true"></span></button>
         </header>
+
+        <div id="topbar-menu" class="topbar-menu hidden" role="menu" aria-label="Session actions">
+          <button type="button" role="menuitem" data-topbar-action="refresh">Refresh snapshot</button>
+          <button type="button" role="menuitem" data-topbar-action="search">Search transcript…</button>
+          <button type="button" role="menuitem" data-topbar-action="approvals">Approvals<span id="topbar-menu-approvals" class="topbar-menu-count"></span></button>
+          <button type="button" role="menuitem" data-topbar-action="sessions">All sessions</button>
+          <button type="button" role="menuitem" data-topbar-action="files">Files</button>
+          <button type="button" role="menuitem" data-topbar-action="shell">Shell</button>
+          <button type="button" role="menuitem" data-topbar-action="actions">Session actions…</button>
+        </div>
+
+        <div id="session-switcher" class="session-switcher hidden" role="dialog" aria-label="Switch session">
+          <div class="switcher-head">
+            <span class="switcher-search-wrap">
+              <span class="switcher-search-icon" data-icon="search" aria-hidden="true"></span>
+              <input id="session-switcher-search" class="switcher-search" type="search" placeholder="Search sessions…" autocomplete="off" autocapitalize="none" spellcheck="false" />
+            </span>
+          </div>
+          <div id="session-switcher-list" class="switcher-list"></div>
+          <div class="switcher-foot">
+            <button type="button" class="secondary" data-switch-action="new">New session</button>
+            <button type="button" class="secondary" data-switch-action="all">All sessions</button>
+            <button type="button" class="secondary" data-switch-action="actions">Session actions</button>
+          </div>
+        </div>
 
         <div id="chat-view" class="chat-view">
         <div class="app-shell">
@@ -156,7 +199,7 @@
         </div>
       </section>
 
-      <section id="banner" class="banner hidden"></section>
+      <section id="banner" class="banner hidden" role="alert" aria-live="assertive"></section>
       <section id="widget-stack" class="widget-stack hidden"></section>
 
       <button id="load-earlier-button" class="load-earlier-button hidden" type="button">Load earlier messages</button>
@@ -176,10 +219,36 @@
     <section class="composer-wrap">
       <div class="composer">
         <input id="image-input" type="file" accept="image/*" multiple class="hidden" />
+        <input id="camera-input" type="file" accept="image/*" capture="environment" class="hidden" />
         <div id="attachment-strip" class="attachment-strip hidden"></div>
         <div id="pending-strip" class="pending-strip hidden"></div>
         <section id="command-strip" class="command-strip hidden"></section>
 
+        <div class="composer-box">
+          <div class="composer-input-row">
+          <button id="attach-image-button" class="icon-button attach-button" aria-label="Attach an image" title="Attach an image" data-icon="paperclip"></button>
+          <button id="camera-button" class="icon-button attach-button camera-button" aria-label="Take a photo" title="Take a photo" data-icon="camera"></button>
+          <textarea
+            id="prompt-input"
+            rows="1"
+            maxlength="20000"
+            placeholder="Message Pi…"
+            autocomplete="off"
+            autocapitalize="sentences"
+            spellcheck="true"
+            enterkeyhint="send"
+          ></textarea>
+          <button id="stop-button" class="composer-inline-button stop-button danger hidden" aria-label="Stop response" title="Stop response" data-icon="stop"></button>
+          <button id="send-button" class="composer-inline-button send-button" aria-label="Send message" title="Send message" data-icon="send"></button>
+          </div>
+        </div>
+
+        <div class="composer-footer">
+        <button type="button" id="model-button" class="model-quick hidden" aria-label="Choose model" title="Choose model">
+          <span class="model-quick-dot" aria-hidden="true"></span>
+          <span id="model-quick-label">Model</span>
+          <span class="model-quick-chevron" data-icon="chevronDown" aria-hidden="true"></span>
+        </button>
         <!-- Status strip: working-directory, context/tokens, quota. Sits ABOVE
              the bordered composer box (outside it) so the input keeps a clean
              single-line look; collapses when there is nothing to show. -->
@@ -193,34 +262,6 @@
             <span id="quota-secondary" class="quota-pill"></span>
           </div>
         </div>
-
-        <div class="composer-box">
-          <div class="composer-input-row">
-          <button id="attach-image-button" class="icon-button attach-button" aria-label="Attach an image" title="Attach an image">
-            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M13.4 7.3l-5.2 5.2a3.5 3.5 0 0 1-4.9-4.9l6-6a2.3 2.3 0 0 1 3.3 3.3l-6 6a1.2 1.2 0 0 1-1.7-1.7l5.2-5.2" />
-            </svg>
-          </button>
-          <textarea
-            id="prompt-input"
-            rows="1"
-            maxlength="20000"
-            placeholder="Message Pi…"
-            autocomplete="off"
-            autocapitalize="sentences"
-            spellcheck="true"
-            enterkeyhint="send"
-          ></textarea>
-          <button id="stop-button" class="composer-inline-button stop-button danger hidden" aria-label="Stop response" title="Stop response">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
-              <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
-            </svg>
-          </button>
-          <button id="send-button" class="composer-inline-button send-button" aria-label="Send message" title="Send message">↑</button>
-          </div>
-        </div>
-
-        <div class="composer-footer">
         <div class="composer-actions">
           <button id="steer-button" class="secondary hidden" title="Steer the current response">Steer</button>
         </div>
@@ -243,6 +284,27 @@
       </div>
     </div>
 
+<div id="model-picker" class="model-picker hidden" role="dialog" aria-label="Model and thinking level">
+  <div class="picker-head">
+    <span class="picker-search-wrap">
+      <span class="picker-search-icon" data-icon="search" aria-hidden="true"></span>
+      <input id="model-picker-search" class="picker-search" type="search" placeholder="Search models…" autocomplete="off" autocapitalize="none" spellcheck="false" />
+    </span>
+  </div>
+  <div id="model-picker-list" class="picker-list" role="listbox" aria-label="Models"></div>
+  <div class="picker-thinking">
+    <span class="picker-thinking-label">Thinking</span>
+    <div id="model-picker-thinking" class="thinking-grid" role="group" aria-label="Thinking level"></div>
+  </div>
+  <div class="picker-foot">
+    <button type="button" class="secondary picker-refresh" data-picker-action="refresh">
+      <span data-icon="refresh" aria-hidden="true"></span>
+      <span>Refresh</span>
+    </button>
+    <span id="model-picker-status" class="picker-status"></span>
+  </div>
+</div>
+
     <section id="login-modal" class="login-view hidden">
       <div class="login-brand">
         <div class="brand-mark" aria-hidden="true">π</div>
@@ -259,6 +321,7 @@
           <span>Access token</span>
           <input id="token-input" type="password" placeholder="pp_…" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" />
         </label>
+        <p id="login-error" class="login-error hidden" role="alert"></p>
         <button id="token-save-button" class="login-submit">Connect</button>
       </div>
     </section>
@@ -274,8 +337,8 @@
     </div>
 
     <button id="jump-to-latest-button" class="jump-to-latest-button hidden" type="button" aria-label="Jump to latest message">↓</button>
-    <div id="toast-host" class="toast-host"></div>
+    <div id="toast-host" class="toast-host" role="status" aria-live="polite"></div>
 
-    <script type="module" src="app.js?v=8"></script>
+    <script type="module" src="app.js?v=10"></script>
   </body>
 </html>

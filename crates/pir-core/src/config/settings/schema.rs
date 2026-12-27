@@ -379,6 +379,17 @@ pub struct ThinkingBudgetsSettings {
     pub high: Option<u64>,
 }
 
+impl From<&ThinkingBudgetsSettings> for pir_ai_types::ThinkingBudgets {
+    fn from(settings: &ThinkingBudgetsSettings) -> Self {
+        Self {
+            minimal: settings.minimal,
+            low: settings.low,
+            medium: settings.medium,
+            high: settings.high,
+        }
+    }
+}
+
 /// Markdown rendering settings (upstream `MarkdownSettings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

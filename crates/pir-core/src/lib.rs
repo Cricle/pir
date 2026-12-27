@@ -119,6 +119,9 @@ pub mod agent;
 pub mod agent_session;
 pub mod ai;
 pub mod cache_warmer;
+// The CLI `--check` handoff: one process-global value consumed by exactly one
+// session without mutating the process environment (see the module docs).
+pub mod check_handoff;
 // File-level checkpoint / undo for mutating tools (P0-3): per-session
 // content-addressed snapshots under `<session>.jsonl.checkpoints/`.
 pub mod checkpoints;

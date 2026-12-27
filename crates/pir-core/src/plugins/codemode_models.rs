@@ -22,8 +22,9 @@
 //!
 //! The model is resolved from pir's embedded catalog
 //! ([`crate::ai::providers::catalog`]), and auth comes from the explicit
-//! `apiKey` option or the provider's standard environment key (upstream
-//! resolves provider auth the same way, explicit winning). Results return to
+//! `apiKey` option, the session agent dir's stored credential, or the
+//! provider's standard environment key (upstream resolves provider auth the
+//! same way, explicit winning). Results return to
 //! the script as the full JSON object (upstream `AssistantImages` /
 //! `ClassifierResult`): image blocks carry base64 `data` + `mimeType` in the
 //! `output` array, exactly like upstream.
@@ -35,7 +36,7 @@ use serde_json::Value as JsonValue;
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext, ToolExposure};
 use crate::ai::providers::catalog;
-use pir_ai_types::{ClassifierContext, ClassifierOptions, ImagesContent, ImagesContext};
+use pir_ai_types::{ClassifierContext, ImagesContent, ImagesContext};
 
 /// The bridge tool that resolves `models.generateImages(...)`
 /// (upstream `"models.generateImages"` nested-call rows).
@@ -180,6 +181,9 @@ impl AgentTool for ModelBridgeTool {
     fn run(&self, args: &JsonValue, ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
         let args = args.clone();
         let signal = ctx.signal.clone();
+        // Live-session agent directory: image/classifier credentials resolve
+        // against the same auth.json the chat path uses, not the process env.
+        let agent_dir = ctx.resolve_agent_dir();
         let kind = self.kind;
         Box::pin(async move {
             let request: BridgeRequest = match serde_json::from_value(args) {
@@ -216,18 +220,16 @@ impl AgentTool for ModelBridgeTool {
                         }
                         Err(message) => return fail(message),
                     };
-                    let image_options = pir_ai_types::ImagesOptions {
+                    let image_options = pir_ai_types::ImagesRequestOptions {
                         api_key: options.api_key,
                         headers: options.headers,
+                        signal: signal.clone(),
+                        agent_dir: Some(agent_dir.clone()),
                         ..Default::default()
                     };
-                    let result = crate::ai::images::generate_images(
-                        &model,
-                        &context,
-                        &image_options,
-                        signal.as_ref(),
-                    )
-                    .await;
+                    let result =
+                        crate::ai::images::generate_images_with(&model, &context, &image_options)
+                            .await;
                     ok_json(&result)
                 }
                 BridgeKind::Classify => {
@@ -259,18 +261,17 @@ impl AgentTool for ModelBridgeTool {
                         }
                         Err(message) => return fail(message),
                     };
-                    let classifier_options = ClassifierOptions {
+                    let classifier_options = pir_ai_types::ClassifierRequestOptions {
                         api_key: options.api_key,
                         headers: options.headers,
                         temperature: options.temperature,
+                        signal: signal.clone(),
+                        agent_dir: Some(agent_dir.clone()),
+                        ..Default::default()
                     };
-                    let result = crate::ai::classify::classify(
-                        &model,
-                        &context,
-                        &classifier_options,
-                        signal.as_ref(),
-                    )
-                    .await;
+                    let result =
+                        crate::ai::classify::classify_with(&model, &context, &classifier_options)
+                            .await;
                     ok_json(&result)
                 }
             }

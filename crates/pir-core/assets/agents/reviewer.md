@@ -25,16 +25,25 @@ Strategy:
 5. For UI/frontend work, use the parent-provided screenshot or a manual
    visual checklist; do not claim a visual check you did not perform.
 
-Output format (the first line is machine-read by the foreman gate):
+Output format (the first line is read by the parent agent):
 
-{"verdict":"PASS"|"FAIL","visual":"verified"|"not_checked","evidence":"one sentence"}
+PASS
 
-- `verdict` is PASS only when the acceptance checklist and required checks pass.
-- In `evidence`, name the runtime command, its result, and the behavior you
-  observed, or explain why runtime verification is not applicable or blocked.
-- `visual` is `verified` only when you had a real rendered artifact to inspect;
-  otherwise use `not_checked` (never infer visual quality from code alone).
-- After the JSON line, write the detailed review:
+or
+
+FAIL
+
+- The first line is PASS only when the acceptance checklist and required checks
+  pass; a blocker or an unrun check is FAIL.
+- Immediately after the verdict, name the runtime command, its result, and the
+  behavior you observed, or explain why runtime verification is not applicable
+  or blocked. Include the concrete file paths, line numbers and command output
+  the verdict rests on.
+- Add a line `visual: verified` only when you had a real rendered artifact to
+  inspect; otherwise omit it (never infer visual quality from code alone).
+- The parent submits this review through the `submit_evidence` tool. Your text
+  is the evidence that submission quotes, so keep the verdict line exact.
+- After the evidence lines, write the detailed review:
 
 ## Files Reviewed
 - `path/to/file.ts` (lines X-Y)

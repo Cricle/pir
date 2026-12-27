@@ -1568,6 +1568,11 @@ impl Agent {
     /// `None` clears it. Returns the normalized name the session reports back
     /// (upstream warns when it differs from the input); `None` when cleared.
     ///
+    /// Every set and clear goes through the session's one name mutator, so
+    /// `SessionInfoChanged` is emitted for both (a clear carries
+    /// `name: None` and appends the empty `session_info` entry on a persisted
+    /// session, exactly like the TUI/RPC/extension paths).
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -1581,35 +1586,13 @@ impl Agent {
     /// # }
     /// ```
     pub async fn set_session_name(&self, name: Option<&str>) -> Result<Option<String>, SdkError> {
-        match name {
-            Some(name) => {
-                let normalized = self
-                    .inner
-                    .session
-                    .set_session_name(name)
-                    .await
-                    .map_err(SdkError::from_anyhow)?;
-                Ok(normalized.filter(|name| !name.trim().is_empty()))
-            }
-            None => {
-                if let Some(manager) = self.inner.session.session_manager() {
-                    manager
-                        .lock()
-                        .await
-                        .set_session_name(None)
-                        .map_err(SdkError::from_anyhow)?;
-                } else {
-                    // Ephemeral session: store an empty name, which the
-                    // accessor above reports as cleared.
-                    self.inner
-                        .session
-                        .set_session_name("")
-                        .await
-                        .map_err(SdkError::from_anyhow)?;
-                }
-                Ok(None)
-            }
-        }
+        let normalized = self
+            .inner
+            .session
+            .set_session_name_opt(name)
+            .await
+            .map_err(SdkError::from_anyhow)?;
+        Ok(normalized.filter(|name| !name.trim().is_empty()))
     }
 
     /// Reject a session switch while a run OR a compaction owns the session.
@@ -2037,6 +2020,86 @@ impl Agent {
         Ok(effective)
     }
 
+    /// Switch the session's mode through the `mode` builtin's slash command
+    /// (`/mode <label>`), returning its display text.
+    ///
+    /// `None` or `Some("normal")` returns to the baseline. The command itself
+    /// validates the label against the modes the loaded plugins define and
+    /// applies the definition's prompt, tool fence and settle gate; this method
+    /// adds no second path. Fails when no `builtin:mode` host is loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), pir_core::sdk::SdkError> {
+    /// # let agent = pir_core::sdk::AgentBuilder::new()
+    /// #     .no_session()
+    /// #     .build()
+    /// #     .await?;
+    /// agent.set_mode(Some("foreman")).await?;
+    /// assert_eq!(agent.current_mode().as_deref(), Some("foreman"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn set_mode(
+        &self,
+        label: Option<&str>,
+    ) -> Result<crate::extensions::CommandOutcome, SdkError> {
+        self.dispatch_command("mode", label.unwrap_or("normal"))
+            .await
+    }
+
+    /// The session's active mode label: `"normal"` for the baseline, otherwise
+    /// the label exactly as its plugin registered it (so the value can be
+    /// handed straight back to [`Agent::set_mode`]).
+    ///
+    /// Read from the mode host's status cell (the same cell the TUI band
+    /// renders), so it reports what the gate is actually enforcing rather than
+    /// a cached SDK copy. `None` when no plugin host is attached or the host
+    /// has no `builtin:mode` plugin — nothing owns a mode then.
+    pub fn current_mode(&self) -> Option<String> {
+        let host = self.inner.session.plugin_host()?;
+        // The mode host publishes `MODE: <UPPERCASE LABEL>` only while a
+        // plugin-defined mode is active; the baseline has no cell. So an
+        // absent cell means "normal" — but only once a mode host is known to
+        // be loaded, which is what its `/mode` command proves. Without it no
+        // plugin owns a mode and there is nothing to report.
+        let has_mode_host = self
+            .inner
+            .session
+            .native_plugin_command_specs()
+            .iter()
+            .any(|(name, _)| name == "mode");
+        if !has_mode_host {
+            return None;
+        }
+        let badge = host
+            .statuses()
+            .into_iter()
+            .find(|(key, _)| key == "mode")
+            .map(|(_, text)| text);
+        let Some(badge) = badge else {
+            return Some("normal".to_owned());
+        };
+        let Some(label) = badge.strip_prefix("MODE: ") else {
+            // The cell belongs to a plugin that is not the mode host (a
+            // foreign writer on the same key); the mode host published no
+            // mode, so the baseline stands.
+            return Some("normal".to_owned());
+        };
+        // The badge is upper-cased for display; the registry holds the
+        // label's real spelling, which is what `/mode` accepts.
+        let registry = host.current_mode_registry();
+        Some(
+            registry
+                .labels()
+                .into_iter()
+                .find(|candidate| candidate.to_ascii_uppercase() == label)
+                .unwrap_or(label)
+                .to_owned(),
+        )
+    }
+
     /// Names of the native (Rust backend) plugin slash commands registered
     /// on the session's plugin host, with their registry descriptions:
     /// `(invocation name, description)` pairs, sorted by name. Both the plain
@@ -2241,15 +2304,19 @@ impl Agent {
     ///
     /// The prefix scan reads the session file, so on a paged session this
     /// call performs blocking file IO on the caller's task (bounded memory,
-    /// but not offloaded). A host on a latency-sensitive async task should
+    /// but not offloaded), and it runs while the session's storage lock is
+    /// held: the snapshot of the paged window and the bytes it names must
+    /// stay consistent against a concurrent rewrite (compaction/live-trim
+    /// replace the file). A host on a latency-sensitive async task should
     /// call it from a blocking context for a pathologically large history.
     pub async fn session_stats(&self) -> SessionStats {
         let Some(manager) = self.inner.session.session_manager() else {
             return self.inner.session.session_stats().await;
         };
-        // Stream the skipped prefix without holding the session lock across
-        // the resident read (the file scan re-opens the session file, so it
-        // must not run under the manager mutex).
+        // Stream the skipped prefix in one consistent snapshot: the storage
+        // lock is held for the whole scan, because the byte offsets of the
+        // paged prefix and the file contents they point at must not change
+        // (a concurrent rewrite would desynchronize them).
         let prefix = {
             let manager = manager.lock().await;
             if manager.is_paged() {

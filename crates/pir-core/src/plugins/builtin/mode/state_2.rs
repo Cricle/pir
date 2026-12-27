@@ -179,6 +179,9 @@ impl ModeState {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            judge_agent: self
+                .active_definition()
+                .and_then(|definition| definition.evidence.map(|spec| spec.judge_agent.to_owned())),
             active_contract: self.active_contract(),
             verification_passed_id: self.verification_passed_id(),
             verified_call: self.verified_call(),
@@ -204,7 +207,7 @@ impl ModeState {
         let Some(session) = context.session() else {
             return;
         };
-        let Some(path) = session.session_path() else {
+        let Some(path) = super::session_file_of(session) else {
             return;
         };
         match journal::ForemanJournal::open(path.as_ref()) {
@@ -249,6 +252,17 @@ impl ModeState {
             .review_passed_generation
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state.review_passed_generation;
+        // A replayed judge keeps classifying replayed delegations the way the
+        // process that wrote them did, even when the mode's plugin is absent
+        // in this build (that case is coerced to the baseline just below).
+        *self
+            .restored_judge_agent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state.judge_agent;
+        self.judge_pass_replayed.store(
+            state.review_passed_generation == Some(state.generation) && state.generation > 0,
+            Ordering::SeqCst,
+        );
         *self
             .approvals
             .write()
@@ -335,6 +349,15 @@ impl ModeState {
     pub(crate) fn reset_gate(&self) {
         self.worker_generation.store(0, Ordering::SeqCst);
         self.gate_nudges.store(0, Ordering::SeqCst);
+        *self
+            .restored_judge_agent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.judge_pass_replayed.store(false, Ordering::SeqCst);
+        *self
+            .evidence
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // A reset starts a new gate; a report deduped against generation 0
         // from the previous run must not suppress this one.
         *self
@@ -347,6 +370,10 @@ impl ModeState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .review_passed_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .evidence
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
@@ -367,10 +394,20 @@ impl ModeState {
     }
 
     /// Record one `subagent` tool call. Worker calls start a new generation
-    /// (invalidating any earlier PASS); reviewer calls remember their call id.
-    pub(crate) fn record_subagent_agents(&self, call_id: Option<&str>, agents: &[String]) {
-        let has_worker = pir_builtin_mode::has_worker(agents);
-        let has_reviewer = pir_builtin_mode::has_reviewer(agents);
+    /// (invalidating any earlier PASS); judge calls remember their call id.
+    ///
+    /// `judge_agent` is the active mode's evidence judge (`"reviewer"` for the
+    /// built-in modes); every other agent counts as a worker.
+    pub(crate) fn record_subagent_agents(
+        &self,
+        call_id: Option<&str>,
+        agents: &[String],
+        judge_agent: &str,
+    ) {
+        let has_worker = pir_builtin_mode::has_worker_other_than(agents, judge_agent);
+        let has_reviewer = pir_builtin_mode::has_named_agent(agents, judge_agent);
+        // A live delegation supersedes whatever a resumed journal replayed.
+        self.judge_pass_replayed.store(false, Ordering::SeqCst);
         if has_worker {
             self.worker_generation.fetch_add(1, Ordering::SeqCst);
             self.gate_nudges.store(0, Ordering::SeqCst);
@@ -381,6 +418,12 @@ impl ModeState {
                 call_id.filter(|id| !id.is_empty()).map(str::to_owned);
             *self
                 .review_passed_generation
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            // A submission describes the generation it verified; new worker
+            // output makes it describe the wrong code.
+            *self
+                .evidence
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             *self
@@ -408,6 +451,13 @@ impl ModeState {
                 .review_passed_generation
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            // The earlier submission described a verdict this new judge call
+            // is about to replace; it must not be quoted as the reason or the
+            // report line for whatever the new judge decides.
+            *self
+                .evidence
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             if let Some(call_id) = call_id.filter(|call_id| !call_id.is_empty()) {
                 *self
                     .last_reviewer_call_id
@@ -429,20 +479,92 @@ impl ModeState {
         self.journal_maybe_compact();
     }
 
+    /// The evidence judge agent for the active mode (`"reviewer"` when the
+    /// mode declares no evidence spec of its own, or when only a restored
+    /// journal names one).
+    pub(crate) fn judge_agent(&self) -> String {
+        if let Some(spec) = self
+            .active_definition()
+            .and_then(|definition| definition.evidence)
+        {
+            return spec.judge_agent.to_owned();
+        }
+        self.restored_judge_agent
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "reviewer".to_owned())
+    }
+
+    /// The newest `submit_evidence` submission, if any.
+    pub(crate) fn evidence_snapshot(&self) -> Option<EvidenceRecord> {
+        self.evidence
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Record one `submit_evidence` submission.
+    ///
+    /// A `pass` marks the current worker generation as review-passed — the
+    /// exact field the legacy reviewer-text path set — so generation
+    /// invalidation and journal recovery work unchanged. A `fail` supersedes
+    /// an earlier pass: an agent cannot pass, fail, and still settle.
+    pub(crate) fn record_evidence(&self, pass: bool, summary: &str, checks: Vec<EvidenceCheck>) {
+        self.judge_pass_replayed.store(false, Ordering::SeqCst);
+        let generation = self.worker_generation.load(Ordering::SeqCst);
+        *self
+            .evidence
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EvidenceRecord {
+            pass,
+            summary: summary.trim().to_owned(),
+            checks,
+        });
+        *self
+            .review_passed_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pass.then_some(generation);
+        // Journal the submission so a resume replays it as the authoritative
+        // verdict for this generation (the same shape the text path wrote).
+        self.journal_append(
+            JournalEvent::Review {
+                call: self
+                    .last_reviewer_call_id
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .unwrap_or_default(),
+                pass,
+            },
+            false,
+        );
+    }
+
     /// Ask for one more turn when a settled run has not met its completion
-    /// contract. Two independent gates share the same 3-nudge budget:
-    ///   - Foreman: a worker exists but the reviewer result is missing/FAIL.
+    /// contract. Three gates share the same 3-nudge budget:
+    ///   - Evidence modes: a worker exists but no accepted `submit_evidence`
+    ///     submission backs the current generation.
+    ///   - Legacy gated modes (`wants_settle_handler` without an evidence
+    ///     spec): the reviewer's own PASS text is the verdict.
     ///   - Plan contract: an approved plan with verification criteria but no
     ///     successful verification tool result.
     ///
     /// A plain Normal run with no contract is never gated.
     pub(crate) fn gate_continuation(&self, payload: &Value) -> Option<Value> {
         let mode = self.mode();
-        if self
-            .definition(mode.label())
+        let definition = self.definition(mode.label());
+        if let Some(spec) = definition
+            .as_ref()
+            .and_then(|definition| definition.evidence)
+        {
+            return self.evidence_gate_continuation(payload, Some(spec));
+        }
+        if definition
+            .as_ref()
             .is_some_and(|definition| definition.wants_settle_handler)
         {
-            return self.foreman_gate_continuation(payload);
+            return self.evidence_gate_continuation(payload, None);
         }
         if mode.is_normal() {
             return self.contract_gate_continuation(payload);
@@ -450,8 +572,19 @@ impl ModeState {
         None
     }
 
-    /// Foreman reviewer gate (unchanged semantics).
-    pub(crate) fn foreman_gate_continuation(&self, payload: &Value) -> Option<Value> {
+    /// The reviewer/evidence gate: a worker was delegated and the run may only
+    /// settle once independent evidence accepts it.
+    ///
+    /// `Some(spec)` is the tool-submission contract: an accepted `pass`
+    /// submission for this worker generation plus a successful call from
+    /// `spec.judge_agent`. `None` is the legacy text contract: the reviewer's
+    /// own PASS text is the verdict. Both paths share the worker-failure fence,
+    /// the nudge budget and the Verified block.
+    pub(crate) fn evidence_gate_continuation(
+        &self,
+        payload: &Value,
+        spec: Option<crate::plugins::mode_registry::EvidenceSpec>,
+    ) -> Option<Value> {
         if self.worker_generation.load(Ordering::SeqCst) == 0 {
             return None;
         }
@@ -462,62 +595,175 @@ impl ModeState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        // The built-in texts say FOREMAN and reviewer; a mode with its own
+        // judge gets the same messages in its own terms.
+        let judge = spec.map(|spec| spec.judge_agent).unwrap_or("reviewer");
+        let worker_failure_message = worker_failure_message_for(judge);
+        let unverified_message = unverified_message_for(judge);
         if worker_call_id
             .as_deref()
             .is_some_and(|call_id| worker_failed(payload, call_id))
         {
             return self.gate_nudge(
                 payload,
-                WORKER_FAILURE_GATE_MESSAGE,
+                &worker_failure_message,
                 GATE_CUSTOM_TYPE,
-                UNVERIFIED_MESSAGE,
+                &unverified_message,
             );
         }
         let generation = self.worker_generation.load(Ordering::SeqCst);
-        if self
+        let review_passed = *self
             .review_passed_generation
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            == Some(&generation)
-        {
-            self.set_phase(Phase::Verified);
-            return None;
-        }
+            == Some(generation);
         let reviewer_call_id = self
             .last_reviewer_call_id
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if reviewer_call_id
-            .as_deref()
-            .is_some_and(|call_id| reviewer_passed(payload, call_id))
-        {
-            self.set_phase(Phase::Verified);
-            *self
-                .review_passed_generation
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
-            if let Some(call_id) = reviewer_call_id {
-                self.journal_append(
-                    JournalEvent::Review {
-                        call: call_id,
-                        pass: true,
-                    },
-                    false,
-                );
+        match spec {
+            Some(spec) => {
+                // The submission is the verdict; the judge's successful call
+                // is the proof it was actually adjudicated. Neither half is
+                // parsed from text.
+                //
+                // When the judge's call has a result in this payload, that
+                // result decides: a failed, errored or judge-less row keeps
+                // the gate shut no matter what was submitted.
+                //
+                // A resumed session is the one case with no result to read:
+                // the journal replays the verdict but the settle payload
+                // carries no row for the judge call that justified it. Only a
+                // verdict the journal itself replayed (`judge_pass_replayed`,
+                // cleared by any live delegation or submission) may stand on
+                // its own; everything else without a judge row stays gated.
+                let judge_ok = reviewer_call_id.as_deref().is_some_and(|call_id| {
+                    match subagent_result(payload, call_id) {
+                        Some(_) => judge_succeeded(payload, call_id, spec.judge_agent),
+                        None => self.judge_pass_replayed.load(Ordering::SeqCst),
+                    }
+                });
+                if review_passed && judge_ok {
+                    // The judge accepted the work and the model submitted a
+                    // pass. What is left is the submission's own citations:
+                    // a `pass` that rests on a tool call which is missing,
+                    // errored, still running, or older than the last change to
+                    // the workspace is not evidence, so the run stays gated.
+                    let rejected = self.grade_submission(payload, spec.judge_agent);
+                    if let Some(reason) = rejected {
+                        return self.gate_nudge(
+                            payload,
+                            &reason,
+                            GATE_CUSTOM_TYPE,
+                            &unverified_message,
+                        );
+                    }
+                    return self.mark_verified(payload, reviewer_call_id);
+                }
             }
+            None => {
+                if review_passed {
+                    self.set_phase(Phase::Verified);
+                    return None;
+                }
+                if reviewer_call_id
+                    .as_deref()
+                    .is_some_and(|call_id| reviewer_passed(payload, call_id))
+                {
+                    *self
+                        .review_passed_generation
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
+                    return self.mark_verified(payload, reviewer_call_id);
+                }
+            }
+        }
+        let gate_message = match spec {
+            Some(spec) => gate_message_for(spec.judge_agent, spec.tool),
+            None => GATE_MESSAGE.to_owned(),
+        };
+        self.gate_nudge(
+            payload,
+            &gate_message,
+            GATE_CUSTOM_TYPE,
+            &unverified_message,
+        )
+    }
+
+    /// Grade the current submission's cited checks against the transcript.
+    ///
+    /// Returns the gate message to send when a `pass` rests on a check that
+    /// does not hold, or `None` when the submission may stand. The verdicts
+    /// are written back onto the record so the delivery report and the
+    /// unverified reason can name the failing rows.
+    fn grade_submission(&self, payload: &Value, judge_agent: &str) -> Option<String> {
+        let mut record = self.evidence_snapshot()?;
+        let before: Vec<Option<Result<(), String>>> = record
+            .checks
+            .iter()
+            .map(|check| check.verdict.clone())
+            .collect();
+        grade_evidence_checks(payload, &mut record.checks, judge_agent);
+        let graded = before
+            != record
+                .checks
+                .iter()
+                .map(|check| check.verdict.clone())
+                .collect::<Vec<_>>();
+        if graded {
+            *self
+                .evidence
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record.clone());
+        }
+        // Only a `pass` is held to its citations: a `fail` is the honest
+        // answer and needs no proof.
+        if !record.pass {
+            return None;
+        }
+        let failing: Vec<String> = record
+            .checks
+            .iter()
+            .filter_map(|check| {
+                check
+                    .failure()
+                    .map(|reason| format!("{} ({reason})", check.claim))
+            })
+            .collect();
+        if failing.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "EVIDENCE GATE: the submitted verdict cites evidence that does not hold. Re-run the \
+             work so each claim rests on a tool call that finished successfully after the last \
+             change to the workspace, then submit again with those tool-call ids:\n- {}",
+            failing.join("\n- ")
+        ))
+    }
+
+    /// Enter Verified and publish the existing records (journal, snapshot,
+    /// delivery report). `set_phase` de-duplicates a repeated phase write.
+    fn mark_verified(&self, payload: &Value, reviewer_call_id: Option<String>) -> Option<Value> {
+        self.set_phase(Phase::Verified);
+        if let Some(call_id) = reviewer_call_id {
             self.journal_append(
-                JournalEvent::Phase {
-                    phase: Phase::Verified.label().to_owned(),
+                JournalEvent::Review {
+                    call: call_id,
+                    pass: true,
                 },
                 false,
             );
-            self.journal_snapshot(false);
-            self.emit_delivery_report(payload, delivery_report::Verdict::Verified, None);
-            return None;
         }
-        self.gate_nudge(payload, GATE_MESSAGE, GATE_CUSTOM_TYPE, UNVERIFIED_MESSAGE)
+        self.journal_append(
+            JournalEvent::Phase {
+                phase: Phase::Verified.label().to_owned(),
+            },
+            false,
+        );
+        self.journal_snapshot(false);
+        self.emit_delivery_report(payload, delivery_report::Verdict::Verified, None);
+        None
     }
 
     /// Execution-contract verification gate for Normal runs carrying an
@@ -560,9 +806,12 @@ impl ModeState {
         // signal that survives: each settle gets its own projection, so the
         // earlier failed RESULT is gone by the time it passes.
         let failed_earlier = self.gate_nudges.load(Ordering::SeqCst) > 0;
-        if let Some(call_id) =
-            verification_evidence_passed(payload, verification.commands(), baseline)
-        {
+        if let Some(call_id) = verification_evidence_passed(
+            payload,
+            verification.commands(),
+            baseline,
+            &self.judge_agent(),
+        ) {
             // The gate is satisfied, but HOW it became satisfied matters: a
             // check that already failed once and only passed after the model
             // wrote files is either a real fix or a manufactured input. The
@@ -648,4 +897,35 @@ impl ModeState {
             unverified_message,
         )
     }
+}
+
+/// Whether the judge agent's latest `subagent` call completed and produced a
+/// non-failed result row for that agent.
+///
+/// This is the structural half of the evidence contract: a `pass` submission
+/// is only credible when the named judge actually ran. The check reuses the
+/// payload normalization (`subagent_result`) and the per-row failure rules
+/// (`result_row_failed`) the worker fence already trusts; no reviewer text is
+/// parsed.
+fn judge_succeeded(payload: &Value, call_id: &str, judge_agent: &str) -> bool {
+    let Some(result) = subagent_result(payload, call_id) else {
+        return false;
+    };
+    if result.is_error {
+        return false;
+    }
+    if result
+        .status
+        .is_some_and(|status| !status.eq_ignore_ascii_case("ok"))
+    {
+        return false;
+    }
+    let Some(results) = result.results else {
+        return false;
+    };
+    results
+        .iter()
+        .rev()
+        .find(|row| row.get("agent").and_then(Value::as_str) == Some(judge_agent))
+        .is_some_and(|row| !result_row_failed(row))
 }

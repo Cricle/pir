@@ -32,8 +32,25 @@ pub(super) struct NativeEventIndex {
 
 impl NativeEventIndex {
     pub(super) fn build(plugins: &[Arc<dyn AgentPlugin>]) -> Self {
+        Self::build_positions(plugins, 0..plugins.len())
+    }
+
+    /// Build the index for a registry survivor subset of `plugins`.
+    ///
+    /// The positions stay indices into the FULL `plugins` slice (dispatch code
+    /// indexes that slice directly), so a rebuild can exclude an omitted
+    /// plugin without compacting the host's plugin list.
+    pub(super) fn build_survivors(plugins: &[Arc<dyn AgentPlugin>], survivors: &[usize]) -> Self {
+        Self::build_positions(plugins, survivors.iter().copied())
+    }
+
+    fn build_positions(
+        plugins: &[Arc<dyn AgentPlugin>],
+        positions: impl Iterator<Item = usize>,
+    ) -> Self {
         let mut index = Self::default();
-        for (position, plugin) in plugins.iter().enumerate() {
+        for position in positions {
+            let plugin = &plugins[position];
             if is_js_adapter(plugin) {
                 index.js_adapters.push(position);
                 continue;
@@ -155,6 +172,110 @@ impl Iterator for DispatchIndices<'_> {
 /// been dispatched to the plugin faces (see
 /// [`PluginHost::set_session_event_flush`]).
 pub type SessionEventFlush = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// One immutable snapshot of every native dispatch table: the event index,
+/// the terminal-input fast-path flag, the surviving MCP builtin position and
+/// the survivor count.
+///
+/// The host swaps this as ONE `Arc` after a registry build/rebuild, so a
+/// dispatch can never read a half-updated combination (an event index from
+/// one registration pass with an MCP position from another). A plugin omitted
+/// by a rebuild stops receiving native events and terminal input even though
+/// the host's plugin list is not compacted — the positions index that list.
+pub(super) struct NativeDispatch {
+    pub(super) events: NativeEventIndex,
+    pub(super) terminal_input: bool,
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    pub(super) mcp_plugin_index: Option<usize>,
+    #[cfg_attr(not(feature = "phone"), allow(dead_code))]
+    pub(super) phone_plugin_index: Option<usize>,
+    /// Survivors that are not the JS adapter.
+    pub(super) native_plugin_count: usize,
+    /// Liveness by position in the host's (uncompacted) plugin list: `true`
+    /// exactly for the registry survivors of the latest build/rebuild. Raw
+    /// walks over `host.plugins` must consult this so a plugin omitted by a
+    /// rebuild stops answering lifecycle/status/declaration queries even
+    /// though it stays in the list (shutdown/reload deliberately keep walking
+    /// the full list to release resources).
+    live: Vec<bool>,
+}
+
+impl NativeDispatch {
+    /// Snapshot a compact plugin list where every position is a survivor.
+    pub(super) fn build(plugins: &[Arc<dyn AgentPlugin>]) -> Self {
+        let events = NativeEventIndex::build(plugins);
+        Self {
+            terminal_input: events.has_native_handlers(plugins, "terminal_input"),
+            mcp_plugin_index: Self::mcp_index(plugins, 0..plugins.len()),
+            phone_plugin_index: Self::phone_index(plugins, 0..plugins.len()),
+            native_plugin_count: plugins.len().saturating_sub(events.js_adapters.len()),
+            live: vec![true; plugins.len()],
+            events,
+        }
+    }
+
+    /// Snapshot a survivor subset of the UNCOMPACTED `plugins` list.
+    pub(super) fn build_survivors(plugins: &[Arc<dyn AgentPlugin>], survivors: &[usize]) -> Self {
+        let events = NativeEventIndex::build_survivors(plugins, survivors);
+        let mut live = vec![false; plugins.len()];
+        for index in survivors {
+            if let Some(slot) = live.get_mut(*index) {
+                *slot = true;
+            }
+        }
+        Self {
+            terminal_input: events.has_native_handlers(plugins, "terminal_input"),
+            mcp_plugin_index: Self::mcp_index(plugins, survivors.iter().copied()),
+            phone_plugin_index: Self::phone_index(plugins, survivors.iter().copied()),
+            native_plugin_count: survivors.len().saturating_sub(events.js_adapters.len()),
+            live,
+            events,
+        }
+    }
+
+    /// Whether the plugin at `index` survived the latest registry pass.
+    pub(super) fn is_live(&self, index: usize) -> bool {
+        self.live.get(index).copied().unwrap_or(false)
+    }
+
+    fn mcp_index(
+        plugins: &[Arc<dyn AgentPlugin>],
+        positions: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        #[cfg(feature = "mcp")]
+        {
+            positions.into_iter().find(|index| {
+                plugins
+                    .get(*index)
+                    .is_some_and(|plugin| plugin.mcp_capability().is_some())
+            })
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            let _ = (plugins, positions);
+            None
+        }
+    }
+
+    fn phone_index(
+        plugins: &[Arc<dyn AgentPlugin>],
+        positions: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
+        #[cfg(feature = "phone")]
+        {
+            positions.into_iter().find(|index| {
+                plugins
+                    .get(*index)
+                    .is_some_and(|plugin| plugin.phone_capability().is_some())
+            })
+        }
+        #[cfg(not(feature = "phone"))]
+        {
+            let _ = (plugins, positions);
+            None
+        }
+    }
+}
 
 /// Shared nesting state for native `ui_prompt_start` / `ui_prompt_end`:
 /// depth, the outermost prompt's `(kind, title)`, and whether that prompt's

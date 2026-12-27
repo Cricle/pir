@@ -962,6 +962,40 @@ impl AgentSession {
         self.extensions.as_ref()
     }
 
+    /// Answer one pending `ctx.ui.select/confirm/input/editor` dialog by its
+    /// wire id, whichever face opened it.
+    ///
+    /// A JS `ctx.ui.*` dialog takes an id from the runtime's small counter and
+    /// resolves through [`ExtensionHandle::respond_dialog`]. A NATIVE
+    /// `UiService` dialog uses the top half of the u64 space
+    /// ([`NativeDialogCell::is_native_dialog_id`]) and resolves through the
+    /// plugin host's [`NativeDialogCell`](crate::plugins::host::NativeDialogCell);
+    /// the extension handle does not know about it. Phone and RPC answers both
+    /// travel as `extension_ui_response` with the id as text, so the routing
+    /// belongs here next to the handle accessor. Returns whether a dialog
+    /// claimed the reply (an unknown id is a harmless `false`).
+    pub fn respond_dialog(&self, id: &str, reply: serde_json::Value) -> bool {
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        if let Ok(numeric) = id.parse::<u64>() {
+            if crate::plugins::host::NativeDialogCell::is_native_dialog_id(numeric) {
+                if let Some(host) = self.plugins.as_ref() {
+                    return host.native_dialogs().respond(numeric, reply);
+                }
+                return false;
+            }
+        }
+        match self.extensions.as_ref() {
+            Some(runtime) => {
+                runtime.respond_dialog(id, reply);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The JS runtime used for EVENT dispatch: `None` when this session is a
     /// subagent child riding its parent's shared handle (see
     /// [`Self::disable_js_event_dispatch`]). Tool execution, commands,
@@ -1106,6 +1140,48 @@ impl AgentSession {
         // swapping storage or reloading plugins under a live run is unsafe.
         self.apply_idle_plugin_actions(&mut outcome).await;
         Ok(outcome)
+    }
+
+    /// Run a `/name args` text the way a phone or RPC client means it.
+    ///
+    /// A leading `/` naming a REGISTERED plugin command dispatches it and
+    /// returns the handler text; any other slash text (`/skill:name`, prompt
+    /// templates) is returned as [`SlashCommandResult::Prompt`] so the caller
+    /// runs it through its own prompt path (which expands those).
+    pub async fn run_slash_command(&self, text: &str) -> Result<SlashCommandResult, String> {
+        let trimmed = text.trim();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return Ok(SlashCommandResult::Prompt {
+                text: text.to_owned(),
+            });
+        };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let args = parts.next().unwrap_or("").trim();
+        let is_plugin_command = self.plugins.as_ref().is_some_and(|plugins| {
+            plugins
+                .registry()
+                .resolved_commands()
+                .iter()
+                .any(|command| command.def.name == name || command.invocation_name == name)
+        });
+        if !is_plugin_command {
+            return Ok(SlashCommandResult::Prompt {
+                text: text.to_owned(),
+            });
+        }
+        let outcome = self
+            .dispatch_plugin_command(name, args)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !outcome.ok {
+            return Err(outcome
+                .error
+                .unwrap_or_else(|| format!("command `/{name}` failed")));
+        }
+        Ok(SlashCommandResult::Plugin {
+            text: outcome.error,
+        })
     }
 
     /// Apply the session-control actions a plugin command/shortcut handler
@@ -1560,6 +1636,18 @@ where
     }
 }
 
+/// What [`AgentSession::run_slash_command`] decided about a `/text`.
+#[derive(Debug, Clone)]
+pub enum SlashCommandResult {
+    /// A registered plugin command ran; `text` is its notice (the `CommandOutcome`
+    /// error channel carries informational text on success too: `/mode --json`,
+    /// `/todos`, a switch notice).
+    Plugin { text: Option<String> },
+    /// Not a plugin command: the caller runs this as a prompt so `/skill:name`,
+    /// prompt templates and plain text reach the normal prompt path.
+    Prompt { text: String },
+}
+
 #[cfg(feature = "phone")]
 fn phone_image_blocks(images: &[JsonValue]) -> Vec<ContentBlock> {
     images
@@ -1762,11 +1850,7 @@ impl AgentSession {
                 PhoneCommand::Compact {
                     custom_instructions,
                 } => self.phone_compact_command(custom_instructions),
-                PhoneCommand::Reload => Err(
-                    "reload is not supported by the live native session host: no session \
-                     reload seam for phone-initiated reloads. Run /reload in the CLI."
-                        .to_owned(),
-                ),
+                PhoneCommand::Reload => self.phone_reload_command().await,
                 PhoneCommand::GetSessionStats => {
                     let stats = self.session_stats().await;
                     Ok(HostReply::data(phone_stats_json(&stats)))
@@ -1916,6 +2000,22 @@ impl AgentSession {
         self.publish_phone_state_now().await;
         Ok(HostReply::data(serde_json::json!({
             "level": applied,
+        })))
+    }
+
+    /// Phone-initiated reload, through the same `AgentSession::reload` the CLI
+    /// `/reload` uses. A run in flight is refused by `reload` itself with the
+    /// actionable "wait for it to finish" message, which rides back as the
+    /// command error.
+    async fn phone_reload_command(self: &Arc<Self>) -> Result<HostReply, String> {
+        phone_plugin_note_write(self);
+        let outcome = self.reload().await.map_err(|error| error.to_string())?;
+        // The rebuilt plugin list may have changed the catalog/status (a mode
+        // plugin came or went), so republish what the phone sees.
+        self.publish_phone_state_now().await;
+        Ok(HostReply::data(serde_json::json!({
+            "extensionsReloaded": outcome.extensions_reloaded,
+            "nativePluginsReloaded": outcome.native_plugins_reloaded,
         })))
     }
 
@@ -2170,6 +2270,86 @@ impl AgentSession {
             "get_available_thinking_levels" => Ok(HostReply::data(serde_json::json!({
                 "levels": self.available_thinking_levels(),
             }))),
+            // -- model/thinking cycling + queue/auto settings (the RPC surface) --
+            "cycle_model" => {
+                phone_plugin_note_write(self);
+                let cycle = self
+                    .cycle_model()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(
+                    cycle
+                        .map(|cycle| serde_json::to_value(&cycle).unwrap_or(JsonValue::Null))
+                        .unwrap_or(JsonValue::Null),
+                ))
+            }
+            "cycle_thinking_level" => {
+                phone_plugin_note_write(self);
+                let level = self.cycle_thinking_level().await;
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(match level {
+                    Some(level) => serde_json::json!({ "level": level }),
+                    None => JsonValue::Null,
+                }))
+            }
+            "set_steering_mode" => {
+                phone_plugin_note_write(self);
+                let mode: SteeringMode = command
+                    .get("mode")
+                    .cloned()
+                    .ok_or_else(|| "set_steering_mode requires a 'mode' field".to_owned())
+                    .and_then(|value| {
+                        serde_json::from_value(value)
+                            .map_err(|error| format!("invalid 'mode' value: {error}"))
+                    })?;
+                self.set_steering_mode(mode);
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(serde_json::json!({ "mode": mode })))
+            }
+            "set_follow_up_mode" => {
+                phone_plugin_note_write(self);
+                let mode: FollowUpMode = command
+                    .get("mode")
+                    .cloned()
+                    .ok_or_else(|| "set_follow_up_mode requires a 'mode' field".to_owned())
+                    .and_then(|value| {
+                        serde_json::from_value(value)
+                            .map_err(|error| format!("invalid 'mode' value: {error}"))
+                    })?;
+                self.set_follow_up_mode(mode);
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(serde_json::json!({ "mode": mode })))
+            }
+            "set_auto_compaction" => {
+                let enabled = command
+                    .get("enabled")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        "set_auto_compaction requires a boolean 'enabled' field".to_owned()
+                    })?;
+                phone_plugin_note_write(self);
+                self.set_auto_compaction_enabled(enabled);
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(serde_json::json!({ "enabled": enabled })))
+            }
+            "set_auto_retry" => {
+                let enabled = command
+                    .get("enabled")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| {
+                        "set_auto_retry requires a boolean 'enabled' field".to_owned()
+                    })?;
+                phone_plugin_note_write(self);
+                self.set_auto_retry_enabled(enabled);
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(serde_json::json!({ "enabled": enabled })))
+            }
+            "abort_retry" => {
+                phone_plugin_note_write(self);
+                self.abort_retry();
+                Ok(HostReply::data(serde_json::json!({ "aborted": true })))
+            }
             // A phone client answering a dialog must resolve the same JS
             // `ctx.ui.*` wait the RPC mode resolves (extension_ui_response).
             "extension_ui_response" => {
@@ -2184,13 +2364,13 @@ impl AgentSession {
                         _ => JsonValue::Null,
                     },
                 };
-                if !request_id.is_empty() {
-                    if let Some(runtime) = self.extensions_handle() {
-                        runtime.respond_dialog(request_id, reply);
-                    }
-                }
+                let delivered = self.respond_dialog(request_id, reply);
                 Ok(HostReply::data(serde_json::json!({
+                    // `answered` keeps the historical meaning ("the command carried
+                    // a dialog id") the relay/PWA and tests already read;
+                    // `delivered` reports whether a waiting dialog claimed it.
                     "answered": !request_id.is_empty(),
+                    "delivered": delivered,
                 })))
             }
             "clear_queue" => {
@@ -2289,11 +2469,186 @@ impl AgentSession {
             "path_suggestions" | "path-suggestions" => {
                 Ok(HostReply::data(phone_path_suggestions(&self.cwd, command)))
             }
-            "phone_cancel_pending_message" => Ok(HostReply::data(serde_json::json!({
-                "cancelled": false,
-                "message": "Queued messages cannot be recalled individually once handed \
-                            to the session; use /compact or wait for delivery.",
-            }))),
+            // File viewer: bounded read / list confined to the session cwd.
+            "phone_read_file" => {
+                let requested = command
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let offset = command
+                    .get("offset")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|value| usize::try_from(value).ok());
+                let limit = command
+                    .get("limit")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|value| usize::try_from(value).ok());
+                Ok(HostReply::data(
+                    crate::plugins::builtin::phone::session::phone_read_file_json(
+                        &self.cwd, requested, offset, limit,
+                    ),
+                ))
+            }
+            "phone_list_dir" => {
+                let requested = command
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                Ok(HostReply::data(
+                    crate::plugins::builtin::phone::session::phone_list_dir_json(
+                        &self.cwd, requested,
+                    ),
+                ))
+            }
+            // Saved-session delete from the phone. The PWA only offers it for
+            // the parent session (the live host rejects a child target), and
+            // this handler enforces the storage boundary: inside the sessions
+            // directory, not the current session file, validated as a real pi
+            // session before the shared trash-first delete runs.
+            "phone_delete_saved_session" => {
+                let requested = command
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if requested.is_empty() {
+                    return Err("phone_delete_saved_session requires a 'path' field".to_owned());
+                }
+                let sessions_dir = self.sessions_dir();
+                let root = std::fs::canonicalize(&sessions_dir).map_err(|error| {
+                    format!(
+                        "session directory is not accessible: {}: {error}",
+                        sessions_dir.display()
+                    )
+                })?;
+                let target = std::fs::canonicalize(std::path::Path::new(requested))
+                    .map_err(|error| format!("session file is not accessible: {error}"))?;
+                if !target.starts_with(&root) {
+                    return Err("session file is outside the session directory".to_owned());
+                }
+                if let Some(current) = self.session_path() {
+                    let current = std::fs::canonicalize(&current).unwrap_or(current);
+                    if current == target {
+                        return Err("cannot delete the current session".to_owned());
+                    }
+                }
+                phone_plugin_note_write(self);
+                let method = crate::coding_agent::session_delete::delete_session(&target)?;
+                // Refresh the saved-session listing the phone showed; the
+                // catalog itself only carries live sessions.
+                let _ = self.phone_list_sessions_command(false).await;
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(serde_json::json!({
+                    "deleted": true,
+                    "method": method.wire_name(),
+                })))
+            }
+            "phone_browse_dirs" => {
+                let requested = command
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty());
+                let path = match requested {
+                    Some(path) if std::path::Path::new(path).is_absolute() => {
+                        std::path::PathBuf::from(path)
+                    }
+                    Some(path) => self.cwd.to_path_buf().join(path),
+                    None => self.cwd.to_path_buf(),
+                };
+                // Same confinement as `phone_list_dir`: the picker may only
+                // walk this session's workspace, never an arbitrary path the
+                // client names.
+                let root = std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+                Ok(HostReply::data(
+                    crate::plugins::builtin::phone::session::browse_dirs_confined_json(
+                        &[root],
+                        &path,
+                    ),
+                ))
+            }
+            "phone_cancel_pending_message" => {
+                let text = command
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Ok(HostReply::data(serde_json::json!({
+                        "cancelled": false,
+                        "message": "phone_cancel_pending_message requires the queued message text.",
+                    })));
+                }
+                let cancelled = self.cancel_pending_message(text).await;
+                if cancelled {
+                    self.publish_phone_state_now().await;
+                }
+                Ok(HostReply::data(serde_json::json!({
+                    "cancelled": cancelled,
+                    "message": if cancelled {
+                        "Queued message removed."
+                    } else {
+                        "No queued message matched; it may already have been delivered."
+                    },
+                })))
+            }
+            // -- shell + background tool calls (the RPC `bash` surface) --------
+            // A phone-initiated shell command is a real user `!` command: it
+            // runs through `user_bash` hooks, is recorded in the transcript,
+            // and its output streams back as `bash_execution_update`.
+            "bash" | "shell" => {
+                let shell = command
+                    .get("command")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "bash requires a 'command' field".to_owned())?;
+                let exclude = command
+                    .get("excludeFromContext")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let id = command.get("id").and_then(JsonValue::as_str);
+                phone_plugin_note_write(self);
+                let result = self.run_user_bash_command(shell, exclude, id).await?;
+                Ok(HostReply::data(
+                    serde_json::to_value(&result).unwrap_or(JsonValue::Null),
+                ))
+            }
+            "abort_bash" => {
+                phone_plugin_note_write(self);
+                self.abort_bash();
+                Ok(HostReply::data(serde_json::json!({ "aborted": true })))
+            }
+            "background_calls" => {
+                let calls: Vec<JsonValue> = self
+                    .background_calls()
+                    .into_iter()
+                    .map(|call| {
+                        let mut entry = serde_json::json!({
+                            "callId": call.call_id,
+                            "toolName": call.tool_name,
+                        });
+                        if let Some(parent) = call.parent_call_id {
+                            entry["parentToolCallId"] = JsonValue::String(parent);
+                        }
+                        entry
+                    })
+                    .collect();
+                Ok(HostReply::data(JsonValue::Array(calls)))
+            }
+            "abort_background" => {
+                let call_id = command
+                    .get("callId")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "abort_background requires a 'callId' field".to_owned())?;
+                phone_plugin_note_write(self);
+                Ok(HostReply::data(serde_json::json!({
+                    "inFlight": self.abort_background(call_id),
+                })))
+            }
+            "abort_all_background" => {
+                phone_plugin_note_write(self);
+                Ok(HostReply::data(serde_json::json!(
+                    self.abort_all_background()
+                )))
+            }
             other => Err(format!(
                 "Command `{other}` is not supported by the live native session host."
             )),
@@ -2306,40 +2661,21 @@ impl AgentSession {
         images: Vec<JsonValue>,
         streaming_behavior: Option<String>,
     ) -> Result<HostReply, String> {
-        let trimmed = text.trim();
-        let Some(rest) = trimmed.strip_prefix('/') else {
-            return self.phone_prompt_command(text.to_owned(), images, streaming_behavior);
-        };
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let name = parts.next().unwrap_or("");
-        let args = parts.next().unwrap_or("").trim();
-        let is_plugin_command = self.plugins.as_ref().is_some_and(|plugins| {
-            plugins
-                .registry()
-                .resolved_commands()
-                .iter()
-                .any(|command| command.def.name == name || command.invocation_name == name)
-        });
-        if !is_plugin_command {
+        match self.run_slash_command(text).await? {
             // `/skill:name` and prompt templates are expanded by the session's
             // own prompt path.
-            return self.phone_prompt_command(text.to_owned(), images, streaming_behavior);
+            SlashCommandResult::Prompt { text } => {
+                self.phone_prompt_command(text, images, streaming_behavior)
+            }
+            SlashCommandResult::Plugin { text } => {
+                phone_plugin_note_write(self);
+                self.publish_phone_state_now().await;
+                Ok(HostReply::data(serde_json::json!({
+                    "source": "extension",
+                    "text": text,
+                })))
+            }
         }
-        phone_plugin_note_write(self);
-        let outcome = self
-            .dispatch_plugin_command(name, args)
-            .await
-            .map_err(|error| error.to_string())?;
-        if !outcome.ok {
-            return Err(outcome
-                .error
-                .unwrap_or_else(|| format!("command `/{name}` failed")));
-        }
-        self.publish_phone_state_now().await;
-        Ok(HostReply::data(serde_json::json!({
-            "source": "extension",
-            "text": outcome.error,
-        })))
     }
 
     async fn phone_state_json(&self) -> JsonValue {
@@ -2354,6 +2690,7 @@ impl AgentSession {
             "sessionId": self.session_id(),
             "sessionName": self.session_name().await,
             "autoCompactionEnabled": self.auto_compaction_enabled(),
+            "autoRetryEnabled": self.auto_retry_enabled(),
             "messageCount": self.message_count().await,
             "pendingMessageCount": self.pending_message_count(),
         })

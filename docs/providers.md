@@ -3,7 +3,7 @@
 pir ships a frozen provider catalog and resolves every request through the same
 four layers: CLI flags, settings, `models.json`, and the built-in catalog. This
 page covers model resolution, custom gateways, credentials, and the Claude Code
-environment. The 43-provider / 1,780-entry catalog is pinned by
+environment. The 43-provider / 1,782-entry catalog is pinned by
 `tests/suites/ai_catalog_full_w10.rs`.
 
 ## Resolution order
@@ -160,6 +160,13 @@ wholesale, while `modelOverrides` patches one field without restating the model.
 `apiKey` accepts a literal, `$ENV`, `${ENV}`, or `!command`. An omitted `api`
 falls back to the provider, then a catalog default for that model id, then
 `openai-chat`; pir never probes the endpoint to discover the protocol.
+
+An omitted `maxTokens` defaults to 16384 (upstream pi's default) and an omitted
+`contextWindow` to 128000; a present value must be a positive integer. A model
+entry may also carry `samplingParams` (sent verbatim with every request),
+`samplingParamsByThinkingLevel` (per-level overrides applied on top of
+`samplingParams`), and its own `compat` block, which is merged field-by-field
+under the provider-level `compat`.
 
 ### Adapters
 

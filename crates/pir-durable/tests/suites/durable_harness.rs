@@ -1458,6 +1458,80 @@ async fn conversation_watch_tracks_committed_documents() {
     harness.close().await.expect("close");
 }
 
+/// A frame consumed by someone else while the listener runs must not cost the
+/// frame that follows it: the drain removes the delivered frame before the
+/// callback, not by position afterwards.
+#[tokio::test]
+async fn conversation_watch_delivers_the_frame_after_a_competing_consume() {
+    let clock = Clock::new(5_350);
+    let harness = open_harness(&clock, Arc::new(MemoryStorage::new())).await;
+    let ctx = Context::background();
+    let id = harness
+        .create_conversation(ConversationOwnership::Ownerless, ctx.clone())
+        .await
+        .expect("create")
+        .id();
+    let handle = conversation(&harness, id);
+    let watch = Arc::new(handle.watch(&ctx).await.expect("watch"));
+
+    // Three undelivered revisions: with no listener the watch only buffers.
+    for status in ["first", "second", "third"] {
+        let status = status.to_owned();
+        harness
+            .doc(
+                conversation_address("pi.live", id),
+                (*pir_durable::harness::live::LIVE_DEFINITION).clone(),
+                ctx.clone(),
+                move |value| {
+                    value.insert("status".to_owned(), json!(status.clone()));
+                },
+            )
+            .await
+            .expect("write pi.live");
+    }
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let competing = watch.clone();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_first = first.clone();
+    watch.start(move |frame| {
+        if is_first.swap(false, Ordering::AcqRel) {
+            // A competing consumer takes the next undelivered frame.
+            assert!(
+                competing.next_frame().is_some(),
+                "the middle frame was still queued"
+            );
+        }
+        let status = frame
+            .value
+            .doc("pi.live")
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .expect("the frame carries the committed status");
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(status);
+        true
+    });
+
+    assert_eq!(
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        vec!["first".to_owned(), "third".to_owned()],
+        "the listener saw its frame and the newest one, not the consumed one"
+    );
+    assert!(
+        watch.next_frame().is_none(),
+        "the queue is empty after delivery"
+    );
+
+    watch.stop();
+    harness.close().await.expect("close");
+}
+
 // ── graph and documents ────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -2149,4 +2223,69 @@ fn conversation_address(kind: &str, conversation: ConversationId) -> ResolvedAdd
         None,
     )
     .expect("a conversation document")
+}
+
+/// A panicking listener must not wedge the watch: the drain's single-flight
+/// guard resets, and a replacement listener receives the frames that were
+/// still queued when the panic unwound.
+#[tokio::test]
+async fn a_panicking_conversation_listener_can_be_replaced() {
+    let clock = Clock::new(5_450);
+    let harness = open_harness(&clock, Arc::new(MemoryStorage::new())).await;
+    let ctx = Context::background();
+    let id = harness
+        .create_conversation(ConversationOwnership::Ownerless, ctx.clone())
+        .await
+        .expect("create")
+        .id();
+    let handle = conversation(&harness, id);
+    let watch = Arc::new(handle.watch(&ctx).await.expect("watch"));
+
+    for status in ["first", "second"] {
+        let status = status.to_owned();
+        harness
+            .doc(
+                conversation_address("pi.live", id),
+                (*pir_durable::harness::live::LIVE_DEFINITION).clone(),
+                ctx.clone(),
+                move |value| {
+                    value.insert("status".to_owned(), json!(status.clone()));
+                },
+            )
+            .await
+            .expect("write pi.live");
+    }
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        watch.start(|_| panic!("listener exploded"));
+    }));
+    assert!(
+        panicked.is_err(),
+        "the listener panic propagates to the start caller"
+    );
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    watch.start(move |frame| {
+        let status = frame
+            .value
+            .doc("pi.live")
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            .expect("status");
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(status.to_owned());
+        true
+    });
+    assert_eq!(
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        vec!["second".to_owned()],
+        "the frame behind the panicking delivery is still delivered"
+    );
+
+    watch.stop();
+    harness.close().await.expect("close");
 }

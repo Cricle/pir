@@ -18,6 +18,7 @@ fn tenant_isolation_and_session_pagination() -> anyhow::Result<()> {
                 id: format!("session-{index}"),
                 session_id: None,
                 has_pending_ui_request: None,
+                pending_ui_request: None,
                 last_activity_at: None,
                 label: Some(format!("Alice session {index}")),
                 kind: Some("parent".into()),
@@ -39,6 +40,7 @@ fn tenant_isolation_and_session_pagination() -> anyhow::Result<()> {
             id: "session-0".into(),
             session_id: None,
             has_pending_ui_request: None,
+            pending_ui_request: None,
             last_activity_at: None,
             label: Some("Bob session".into()),
             kind: Some("parent".into()),
@@ -69,6 +71,27 @@ fn tenant_isolation_and_session_pagination() -> anyhow::Result<()> {
     let second_page = store.list_sessions(&alice.id, 2, 2, None, None)?;
     assert_eq!(second_page.len(), 1);
 
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+/// `user list` reads every account back in creation order with its display
+/// name, so the CLI can print them without reaching for a per-user API.
+#[test]
+fn list_users_returns_all_users_sorted() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("pir-phone-users-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&dir)?;
+    let first = store.create_user("alice", Some("Alice A"))?;
+    let second = store.create_user("bob", None)?;
+    let users = store.list_users()?;
+    assert_eq!(users.len(), 2, "both users must be listed");
+    assert_eq!(users[0].username, "alice");
+    assert_eq!(users[0].display_name.as_deref(), Some("Alice A"));
+    assert_eq!(users[0].id, first.id);
+    assert_eq!(users[1].username, "bob");
+    assert_eq!(users[1].display_name, None);
+    assert_eq!(users[1].id, second.id);
+    assert!(users.iter().all(|user| user.disabled_at.is_none()));
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }

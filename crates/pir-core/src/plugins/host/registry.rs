@@ -180,6 +180,19 @@ pub(super) fn js_virtual_model_fingerprints(js: &ExtensionHandle) -> Vec<String>
     fingerprints
 }
 
+/// One full-definition fingerprint per `pi.registerMode` definition, sorted
+/// (see [`JsDefFingerprints::modes`]). The whole definition is the
+/// fingerprint: a mode's prompt or evidence spec changing is a real change.
+pub(super) fn js_mode_fingerprints(js: &ExtensionHandle) -> Vec<String> {
+    let mut fingerprints: Vec<String> = js
+        .mode_defs()
+        .iter()
+        .map(|definition| definition.to_string())
+        .collect();
+    fingerprints.sort();
+    fingerprints
+}
+
 /// The JS runtime's current definition snapshot — every class
 /// [`JsExtensionsPlugin::register`] imports, in the shape
 /// [`PluginHost::refresh_registry_if_changed`] compares and
@@ -193,9 +206,15 @@ pub(super) fn js_def_fingerprints(js: &ExtensionHandle) -> JsDefFingerprints {
         providers: js_provider_fingerprints(js),
         mcp_servers: js_mcp_server_fingerprints(js),
         virtual_models: js_virtual_model_fingerprints(js),
+        modes: js_mode_fingerprints(js),
     }
 }
 /// Register every plugin and build the registry.
+///
+/// `plugins` pairs each candidate with its SOURCE index in the host's plugin
+/// list. The index is what lets [`PluginHost::build`](super::PluginHost::build)
+/// and the rebuild path retain/select survivors by identity instead of by
+/// `info.path` (two candidates can share one path).
 ///
 /// Returns the registry plus the registration-failure ledger for THIS pass.
 /// The ledger must be computed here, before
@@ -210,11 +229,11 @@ pub(super) fn js_def_fingerprints(js: &ExtensionHandle) -> JsDefFingerprints {
 /// back into the ledger by [`registrations_failed`], so seeding is how the
 /// ledger and the registry diagnostics stay one set instead of two.
 pub(super) fn build_registry(
-    plugins: &[Arc<dyn AgentPlugin>],
+    plugins: &[(usize, Arc<dyn AgentPlugin>)],
     diagnostics: &mut Vec<PluginDiagnostic>,
 ) -> (PluginRegistry, Vec<RegistrationFailure>) {
     let mut candidates: Vec<RegisteredPlugin> = Vec::with_capacity(plugins.len());
-    for plugin in plugins {
+    for (source, plugin) in plugins {
         let mut registrations = crate::plugins::plugin::PluginRegistrations::default();
         let result = {
             let mut ctx = RegistrationContext::new(&mut registrations);
@@ -256,6 +275,7 @@ pub(super) fn build_registry(
                 candidates.push(RegisteredPlugin {
                     info: plugin.info().clone(),
                     registrations,
+                    source: *source,
                 })
             }
             Err(error) => diagnostics.push(PluginDiagnostic {

@@ -190,6 +190,59 @@ fn per_model_thinking_levels_apply_to_defaults() {
     assert_eq!(result.thinking_level, ThinkingLevel::XHigh);
 }
 
+/// `defaultThinkingLevel: "off"` is a real upstream setting
+/// (`model-resolver.ts:571,584` applies it verbatim); it must not be rewritten
+/// to the shared `medium` default on either the scoped or the saved-default
+/// step.
+#[test]
+fn default_thinking_level_off_is_honored() {
+    let models = catalog();
+    let empty_scope: Vec<ScopedModel> = Vec::new();
+
+    // Scoped-model path: no suffix, no per-model override, default Off.
+    let (scoped, _) = resolve_model_scope(&["gpt-5.5".to_string()], &models);
+    let result = find_initial_model(InitialModelOptions {
+        scoped_models: &scoped,
+        default_thinking_level: Some(ThinkingLevel::Off),
+        models: &models,
+        has_auth: &always_auth,
+        ..InitialModelOptions::default()
+    })
+    .expect("resolve");
+    assert_eq!(result.thinking_level, ThinkingLevel::Off);
+
+    // Saved-defaults path: `defaultProvider`/`defaultModel` with Off.
+    let result = find_initial_model(InitialModelOptions {
+        default_provider: Some("openai"),
+        default_model_id: Some("gpt-5.5"),
+        default_thinking_level: Some(ThinkingLevel::Off),
+        scoped_models: &empty_scope,
+        models: &models,
+        has_auth: &always_auth,
+        ..InitialModelOptions::default()
+    })
+    .expect("resolve");
+    assert_eq!(result.model.expect("model").id, "gpt-5.5");
+    assert_eq!(result.thinking_level, ThinkingLevel::Off);
+
+    // Provider-default fallback: no saved default provider/model, the
+    // settings default still applies to the chosen provider-default model.
+    let result = find_initial_model(InitialModelOptions {
+        default_thinking_level: Some(ThinkingLevel::Off),
+        scoped_models: &empty_scope,
+        models: &models,
+        has_auth: &always_auth,
+        ..InitialModelOptions::default()
+    })
+    .expect("resolve");
+    assert_eq!(
+        result.model.expect("model").id,
+        "claude-opus-4-8",
+        "the provider-default fallback model"
+    );
+    assert_eq!(result.thinking_level, ThinkingLevel::Off);
+}
+
 #[test]
 fn glob_matches_patterns() {
     assert!(glob_matches("anthropic/*", "anthropic/claude"));
@@ -226,13 +279,10 @@ fn default_model_map_matches_upstream_v180() {
         ("moonshotai-cn", "kimi-k2.7-code"),
         ("huggingface", "moonshotai/Kimi-K2.7-Code"),
         ("baseten", "zai-org/GLM-5.3"),
-        ("opencode", "kimi-k2.7-code"),
+        ("opencode", "kimi-k3.1-pro"),
         ("opencode-go", "kimi-k3.1-pro"),
-        ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
-        (
-            "cloudflare-ai-gateway",
-            "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-        ),
+        ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+        ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
         ("qwen-token-plan", "qwen3.8-max"),
         ("qwen-token-plan-cn", "qwen3.8-max"),
         ("qwen-token-plan-individual", "qwen3.8-max"),
@@ -356,7 +406,7 @@ fn known_provider_fallback_uses_upstream_declaration_order() {
     let models = vec![
         model(ModelSpec {
             provider: "mistral",
-            id: "devstral-medium-latest",
+            id: "mistral-medium-latest",
             name: "Devstral",
             api: "mistral-conversations",
             base_url: "https://api.mistral.ai",

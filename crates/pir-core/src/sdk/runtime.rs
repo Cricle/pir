@@ -119,7 +119,9 @@ pub struct CreateAgentSessionOptions {
     /// (`Option` distinguishes "unset" from an explicit `None` is not
     /// possible here; use the `enabled` flag.)
     pub compaction: Option<CompactionConfig>,
-    /// Maximum loop turns per prompt. Default: 100.
+    /// Maximum loop turns per prompt. Default: 1000
+    /// ([`crate::config::defaults::DEFAULT_AGENT_MAX_TURNS`], the same guard
+    /// the CLI and [`crate::sdk::AgentBuilder::max_turns`] use).
     pub max_turns: Option<usize>,
     /// Caller-supplied system prompt. Default: the derived prompt.
     ///
@@ -228,12 +230,19 @@ pub async fn create_agent_session_runtime(
     let cwd = resolve_cwd(&options);
     let agent_dir = resolve_agent_dir(&options);
     let no_session = options.no_session;
+    let created = create_agent_session(options).await?;
+    // The runtime's session root is the storage the built session actually
+    // uses: a fresh default session lands in the default per-cwd directory,
+    // while an explicit `options.session` manager keeps the directory it was
+    // created/opened with. `no_session` is the only storage-less shape.
     let session_dir = if no_session {
         None
     } else {
-        Some(default_session_dir(&agent_dir, &cwd))
+        match created.session.session_manager() {
+            Some(manager) => Some(manager.lock().await.session_dir().to_path_buf()),
+            None => Some(default_session_dir(&agent_dir, &cwd)),
+        }
     };
-    let created = create_agent_session(options).await?;
     let runtime =
         AgentSessionRuntime::new(Arc::clone(&created.session), cwd, agent_dir, session_dir);
     Ok(CreateAgentSessionRuntimeResult { runtime, created })
@@ -747,7 +756,12 @@ async fn build_from_services(
             tools,
             session,
             compaction: Some(options.compaction.take().unwrap_or_default()),
-            max_turns: options.max_turns.unwrap_or(100),
+            // The SDK shares the hosts' runaway guard, not the old 100-turn
+            // truncation: upstream's loop has no cap, so a caller that does
+            // not pass `max_turns` gets the same 1000 the CLI/SDK builder use.
+            max_turns: options
+                .max_turns
+                .unwrap_or(crate::config::defaults::DEFAULT_AGENT_MAX_TURNS),
             performance: crate::config::settings::PerformanceSettings::from_env(),
             system_prompt: options.system_prompt.take(),
             cwd: Some(cwd.clone()),

@@ -33,7 +33,6 @@
 pub use pir_plugin_api as plugin_api;
 
 pub mod builtin;
-pub mod builtin_bridge;
 // The capability traits are tiny and hold no state; each is gated on the
 // feature that can implement it, so the module itself is compiled whenever any
 // of them is (and it costs nothing when none is). `subagent` is one of those
@@ -46,7 +45,7 @@ pub mod builtin_bridge;
     feature = "subagent"
 ))]
 pub mod capabilities;
-#[cfg(feature = "extensions")]
+#[cfg(feature = "codemode")]
 pub mod codemode;
 // The shared host-service contract: `PluginContext` (the bound service
 // facade) and the service traits it exposes. Canonical home; `plugin`
@@ -78,8 +77,7 @@ pub use builtin::{
     builtin_catalog, builtin_extension_def, builtin_names, instantiate_builtin, BuiltinCatalog,
     BuiltinExtensionDef, BUILTIN_EXTENSION_FACTORIES,
 };
-pub use builtin_bridge::{adapt_builtin, BuiltinPluginAdapter};
-#[cfg(feature = "extensions")]
+#[cfg(feature = "codemode")]
 pub use codemode::{
     CodemodeConfig, CodemodePlugin, CodemodeScope, CodemodeTool, DEFAULT_INLINE_BUDGET,
 };

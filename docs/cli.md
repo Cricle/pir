@@ -242,6 +242,13 @@ Accepted by every subcommand (`global = true`).
 | `--no-mcp` | Skip MCP servers |
 | `--help-extensions` | Load extensions and list the flags they registered |
 
+With no selection flag the run declares upstream pi's four tools — `read`,
+`bash`, `edit`, `write` — and loads no builtin extension. Everything else is
+opt-in: `-e builtin:<name>` loads one builtin (for example `-e builtin:todo` or
+`-e builtin:mode`), `--tools <name>` selects a tool and pulls in the builtin
+that registers it (`--tools todo`), and `--exclude-tools` subtracts from the
+default four.
+
 `--help` never executes extension code; only `--help-extensions` loads them.
 
 ### Resources

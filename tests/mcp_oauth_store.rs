@@ -429,3 +429,35 @@ fn the_takeover_decision_requires_both_age_and_a_gone_owner() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A crash between `create_dir` and the `owner` write (or a guard that removed
+/// the marker but failed to remove the directory) leaves a marker-less lock.
+/// The old takeover decision returned `None` for it, so every later acquire
+/// waited the full deadline and reported `RefreshLockBusy` forever.
+#[tokio::test]
+async fn a_markerless_stale_lock_directory_is_reclaimed() {
+    use pir::mcp::oauth::acquire_lock_for_test;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pir-mcp-lock-markerless-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    ));
+    let lock = dir.join("mcp-auth.json.lock");
+    std::fs::create_dir_all(&lock).expect("lock dir");
+
+    assert!(
+        acquire_lock_for_test(&lock, Duration::from_millis(250), Duration::from_millis(0)).await,
+        "a marker-less stale lock directory must be reclaimed"
+    );
+    assert!(
+        !lock.exists(),
+        "the test acquire must release the reclaimed lock on drop"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

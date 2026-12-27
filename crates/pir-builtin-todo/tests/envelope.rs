@@ -100,14 +100,3 @@ fn state_wire_shape_is_persisted_shape() {
     let round_tripped: TodoState = serde_json::from_value(wire).expect("deserialize");
     assert_eq!(round_tripped, state);
 }
-
-#[test]
-fn converts_to_the_plugin_api_result() {
-    let state = TodoState::empty();
-    let op = TodoOp::Clear { count: 0 };
-    let response = build_response("clear", &json!({ "action": "clear" }), &state, &op);
-    let plugin: pir_plugin_api::ToolResult = response.into();
-    assert_eq!(plugin.content, "Cleared 0 tasks");
-    assert_eq!(plugin.details["nextId"], json!(1));
-    assert!(!plugin.is_error);
-}

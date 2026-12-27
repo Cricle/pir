@@ -180,7 +180,7 @@ fn sections_are_ordered_and_xml_wrapped() {
         !tools.contains("Extra detail line"),
         "only first line of description"
     );
-    assert!(tools.contains("In addition to the tools above"));
+    assert!(tools.contains("Additional tools may be available."));
 
     let rules = sections.get(SystemPromptSection::Rules).unwrap();
     // Per-tool guidelines precede the fixed rules. The fixture declares only
@@ -192,14 +192,18 @@ fn sections_are_ordered_and_xml_wrapped() {
         "{rules}"
     );
     assert!(rules.contains("- Use read to examine files instead of cat or sed."));
-    assert!(rules.contains(
-        "- You can inspect PI_* environment variables for current model and session details."
-    ));
-    assert!(rules.contains(
-        "- Run shell commands from the current working directory; never scan /, /tmp, the home directory, or an entire drive"
-    ));
     assert!(rules.contains("- Be concise in your responses"));
     assert!(rules.contains("- Show file paths clearly when working with files"));
+    // Upstream pi 1.8.0 has no pir-only rule bullets (literal paths, broad
+    // search guard, self-check).
+    assert!(
+        !rules.contains("Pass literal filesystem paths"),
+        "no pir-only rules: {rules}"
+    );
+    assert!(
+        !rules.contains("never scan /"),
+        "no pir-only rules: {rules}"
+    );
 
     let addendum = sections.get(SystemPromptSection::Addendum).unwrap();
     assert_eq!(
@@ -306,7 +310,7 @@ fn tools_without_snippets_are_not_listed() {
         "a tool without a promptSnippet is omitted: {tools_section}"
     );
     assert!(tools_section.contains("(none)"));
-    assert!(tools_section.contains("In addition to the tools above"));
+    assert!(tools_section.contains("Additional tools may be available."));
 }
 
 #[test]

@@ -49,8 +49,9 @@ historical `crate::…` path still resolves.
 ## Features
 
 `default = ["full"]` builds every optional surface. A slim embed turns them off
-(`--no-default-features`, then add back what it needs); `minimal` is the
-zero-optional-feature profile that is still a runnable agent. `Cargo.toml`
+(`--no-default-features`, then add back what it needs); `--no-default-features`
+is the zero-optional-feature profile that is still a runnable agent (`minimal`
+is that profile's name in the docs, not a cargo feature). `Cargo.toml`
 `[features]` is the authoritative list.
 
 ## Documentation

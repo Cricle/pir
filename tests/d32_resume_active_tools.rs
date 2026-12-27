@@ -566,15 +566,18 @@ async fn resume_without_a_recorded_loadout_keeps_the_settings_base() {
 
 /// A session with no transcript at all (a fresh start) keeps the base, so the
 /// restore never fires outside a resume.
+/// A session with no transcript at all (a fresh start) keeps the upstream
+/// default base — `DEFAULT_TOOL_NAMES` — so the restore never fires outside a
+/// resume. `grep` is registered but not default-declared (it is a core tool
+/// outside `DEFAULT_TOOL_NAMES`).
 #[tokio::test(flavor = "current_thread")]
 async fn fresh_session_keeps_the_base() {
     let dir = TempDir::new("fresh");
     let fixture = session_with(&dir.0, REGISTERED, None, None);
-    assert_eq!(declared_tools(&fixture).await, {
-        let mut all = names(REGISTERED);
-        all.sort();
-        all
-    });
+    assert_eq!(
+        declared_tools(&fixture).await,
+        names(&["bash", "edit", "read", "write"])
+    );
 }
 
 // ---------------------------------------------------------------------------

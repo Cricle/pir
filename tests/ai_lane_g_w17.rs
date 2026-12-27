@@ -1961,3 +1961,49 @@ async fn available_models_lists_only_providers_the_session_can_reach() {
     );
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+// ---------------------------------------------------------------------------
+// Install-telemetry attribution scope
+// ---------------------------------------------------------------------------
+
+/// `ProviderRegistry::with_install_telemetry` decides the default attribution
+/// headers for a registry with no identity. Header assembly must consult that
+/// recorded setting instead of re-reading the process agent dir, so an
+/// SDK/embedder registry built for an explicit directory reports that
+/// directory's choice.
+#[tokio::test]
+async fn registry_install_telemetry_field_controls_attribution_headers() {
+    for enabled in [false, true] {
+        let mut registry = registry_with(
+            store_with_key("openrouter", "secret"),
+            Arc::new(pir::ai::auth::EnvAuthContext::new()),
+        );
+        registry = registry.with_install_telemetry(enabled);
+        let mock = MockProvider {
+            api_key_auth: key_auth(),
+            ..MockProvider::new("openrouter", vec![model("m")])
+        };
+        let captured = mock.captured.clone();
+        registry.set_provider(boxed_provider(mock));
+
+        let mut request_model = model("m");
+        request_model.provider = "openrouter".to_string();
+        request_model.base_url = "https://openrouter.ai/api/v1".to_string();
+        registry
+            .stream(request_model, Context::default(), StreamOptions::default())
+            .drain_and_result()
+            .await
+            .expect("done");
+        let captured = captured
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .expect("stream options captured");
+        let headers = captured.headers.as_ref();
+        assert_eq!(
+            headers.and_then(|headers| pir::ai::types::header_value(Some(headers), "HTTP-Referer")),
+            enabled.then_some("https://pi.dev"),
+            "install_telemetry={enabled} must decide the OpenRouter attribution"
+        );
+    }
+}

@@ -28,6 +28,7 @@ pub mod prompt_templates;
 pub mod resources;
 #[cfg(feature = "rpc")]
 pub mod rpc;
+pub mod session_delete;
 pub mod session_resolve;
 #[cfg(all(feature = "durable", feature = "session"))]
 pub mod task;

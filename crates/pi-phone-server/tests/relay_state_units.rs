@@ -19,6 +19,7 @@ fn hello(device_id: &str, sessions: Vec<SessionDescriptor>) -> AgentHello {
         device_name: None,
         platform: None,
         sessions,
+        workspaces: Vec::new(),
         capabilities: Vec::new(),
         custom_events: Vec::new(),
     }
@@ -43,6 +44,7 @@ fn descriptor(id: &str) -> SessionDescriptor {
         id: id.to_owned(),
         session_id: None,
         has_pending_ui_request: None,
+        pending_ui_request: None,
         last_activity_at: None,
         label: None,
         kind: None,
@@ -54,6 +56,53 @@ fn descriptor(id: &str) -> SessionDescriptor {
         message_count: None,
         last_error: None,
     }
+}
+
+#[test]
+fn pending_ui_summary_clears_when_the_flag_turns_false() {
+    let mut registry = Registry::new();
+    let mut with_request = descriptor("parent-session");
+    with_request.has_pending_ui_request = Some(true);
+    with_request.pending_ui_request = Some(pir_phone_server::protocol::PendingUiRequestInfo {
+        id: "req-1".to_owned(),
+        method: "confirm".to_owned(),
+        title: "Run command?".to_owned(),
+        message: "rm -rf build".to_owned(),
+        options: Vec::new(),
+        placeholder: String::new(),
+    });
+    let (tx, _rx) = outbound_channel(4, 1024);
+    let (_close, _close_rx) = tokio::sync::oneshot::channel();
+    registry.register_device(
+        "user",
+        &hello("device", vec![with_request.clone()]),
+        tx,
+        Some(_close),
+    );
+    let id = "device:parent-session";
+    assert_eq!(
+        registry.sessions[id]
+            .descriptor
+            .pending_ui_request
+            .as_ref()
+            .map(|pending| pending.id.as_str()),
+        Some("req-1"),
+    );
+
+    let answered = SessionDescriptor {
+        has_pending_ui_request: Some(false),
+        pending_ui_request: None,
+        ..with_request
+    };
+    registry.upsert_session("user", "device", &answered, true);
+    assert!(registry.sessions[id]
+        .descriptor
+        .pending_ui_request
+        .is_none());
+    assert_eq!(
+        registry.sessions[id].descriptor.has_pending_ui_request,
+        Some(false),
+    );
 }
 
 #[test]

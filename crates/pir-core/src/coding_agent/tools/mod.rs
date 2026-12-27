@@ -236,6 +236,12 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
 // remote selection.
 #[cfg(feature = "tool-bash")]
 pub use bash::{BashExecOptions, BashOperations, BashTool};
+// The shell description template with the real output budget interpolated
+// (upstream `bash.ts:295`): public so the text/budget agreement is asserted
+// directly (integration tests live in `tests/`).
+#[cfg(feature = "tool-bash")]
+#[doc(hidden)]
+pub use bash::shell_description_for_limits;
 #[cfg(feature = "tool-edit")]
 pub use edit::{EditOperations, EditTool};
 #[cfg(feature = "grep-find")]
@@ -250,6 +256,11 @@ pub use powershell::windows_powershell_exit_suffix;
 pub use powershell::{PowerShellOperations, PowerShellTool};
 #[cfg(feature = "tool-read")]
 pub use read::{ReadOperations, ReadTool};
+// The read description template with the real output budget interpolated:
+// public so the text/budget agreement is asserted directly.
+#[cfg(feature = "tool-read")]
+#[doc(hidden)]
+pub use read::description_for_limits as read_description_for_limits;
 #[cfg(feature = "tool-write")]
 pub use write::{WriteOperations, WriteTool};
 

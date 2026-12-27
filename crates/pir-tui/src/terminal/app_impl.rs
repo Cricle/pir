@@ -53,6 +53,11 @@ impl App {
         // sequence lives in `startup_terminal_modes`, so a recorder test pins
         // the order without needing a real console (P3-新-2).
         startup_terminal_modes(&mut RealTerminalModeOps)?;
+        // The surface is ours from here on. The startup guard in the event
+        // loop (created before this call, so it also covers an `App::new`
+        // panic) only cleans up when this flag is set; a failure before raw
+        // mode leaves it false and emits no teardown sequences.
+        mark_tui_thread_owns_terminal();
         let mut out = std::io::stdout();
         // Upstream `tuiMode`: fullscreen (default) owns the alternate screen;
         // regular keeps the main screen so the terminal's native scrollback

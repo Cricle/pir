@@ -331,6 +331,8 @@ def main() -> int:
         except Unbalanced as finding:
             findings.append(str(finding))
 
+    check_html_and_sw()
+
     if findings:
         for finding in findings:
             print(f"FAIL {finding}")
@@ -338,6 +340,46 @@ def main() -> int:
         return 1
     print(f"pwa check: OK ({len(modules)} modules, {len(cache)} imports resolved)")
     return 0
+
+
+ROOT = APP.parent
+SW = ROOT / "sw.js"
+INDEX = ROOT / "index.html"
+
+
+def check_html_and_sw() -> None:
+    """Check the shell inventory the JS-only graph check cannot see.
+
+    include_dir! serves whatever is on disk, so a missing precache entry or a
+    typo in a module preload only shows up as a broken cold load in the browser.
+    """
+    if not SW.is_file() or not INDEX.is_file():
+        findings.append("missing sw.js or index.html")
+        return
+    sw_source = SW.read_text(encoding="utf-8")
+    index_source = INDEX.read_text(encoding="utf-8")
+
+    for asset in re.findall(r'^\s*"(/[^"]+)",\s*$', sw_source, re.M):
+        cleaned = asset.split("?", 1)[0]
+        target = INDEX if cleaned == "/" else ROOT / cleaned.lstrip("/")
+        if not target.is_file():
+            findings.append(f"sw.js precaches missing asset {asset}")
+
+    for attr in ("src", "href"):
+        for value in re.findall(rf'\b{attr}="([^"]+)"', index_source):
+            if value.startswith(("http://", "https://", "//", "#", "data:")):
+                continue
+            cleaned = value.split("?", 1)[0].split("#", 1)[0]
+            if not cleaned:
+                continue
+            target = ROOT / cleaned.lstrip("./")
+            if not target.is_file():
+                findings.append(f"index.html references missing file {value}")
+
+    ids = re.findall(r'\bid="([^"]+)"', index_source)
+    duplicates = sorted({value for value in ids if ids.count(value) > 1})
+    for value in duplicates:
+        findings.append(f"index.html has duplicate id {value!r}")
 
 
 if __name__ == "__main__":

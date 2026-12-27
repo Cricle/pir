@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use pir::plugins::codemode::worker::{
-    read_event_line, settle_tool_tasks, ToolTaskSet, MAX_FRAME_LINE_BYTES,
+    read_event_line, read_event_line_bounded, settle_tool_tasks, BoundedLines, ToolTaskSet,
+    MAX_FRAME_LINE_BYTES,
 };
 
 /// A stand-in long-running tool task: sleeps far past the drain budget.
@@ -164,6 +165,21 @@ async fn read_event_line_rejects_oversized_frames() {
     writer.await.unwrap();
 }
 
+/// The production reader refuses the half-line as soon as `cap + 1` bytes
+/// arrive, without waiting for a newline/EOF (the `Lines` adapter above only
+/// reaches its verdict when the line completes, so a foreign child could grow
+/// the parent's buffer without bound in the meantime).
+#[tokio::test]
+async fn bounded_reader_rejects_an_over_cap_half_line_before_eof() {
+    let oversized = vec![b'x'; MAX_FRAME_LINE_BYTES + 1];
+    let mut lines = BoundedLines::new(oversized.as_slice(), MAX_FRAME_LINE_BYTES);
+    let result = read_event_line_bounded(&mut lines).await;
+    assert!(
+        result.is_err(),
+        "an over-cap half line must be refused before a newline arrives"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Sandbox thread lifecycle (E-2/E11)
 // ---------------------------------------------------------------------------
@@ -272,4 +288,21 @@ async fn a_second_concurrent_poll_is_refused_instead_of_parking() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Delivery and acknowledgement are separate ordinals: a burst of results
+/// can be delivered before the VM applies them, so acknowledging one result
+/// must not claim every delivered result. `onIdle`/`during` read these counts.
+#[test]
+fn acknowledging_one_result_does_not_claim_later_deliveries() {
+    let probe = pir::plugins::codemode::progress_ordering_probe_for_tests;
+    assert_eq!(probe(3, 0), (3, 0));
+    assert_eq!(probe(3, 1), (3, 1), "one ack consumes exactly one result");
+    assert_eq!(probe(3, 2), (3, 2));
+    assert_eq!(
+        probe(3, 5),
+        (3, 3),
+        "duplicate acks can never exceed the delivered count"
+    );
+    assert_eq!(probe(0, 2), (0, 0));
 }

@@ -6,16 +6,16 @@ pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每�
 
 | 内置能力 | Feature | 默认 | 注册内容 |
 |---|---|---|---|
-| `subagent` | `subagent` | 开 | `subagent` 工具 |
-| `mode` | `mode` | 开 | `/mode`、`/approvals`、分道选择、模式面板 —— 模式**宿主** |
-| `foreman` | `foreman` | 开 | `foreman` 模式定义、`/foreman`、`ctrl+shift+m`、`pir foreman` |
-| `plan` | `plan` | 开 | `plan` 模式定义、`submit_plan`、`/plan`、`ctrl+shift+n` |
+| `subagent` | `subagent` | 关 | `subagent` 工具 |
+| `mode` | `mode` | 关 | `/mode`、`/approvals`、分道选择、模式面板 —— 模式**宿主** |
+| `foreman` | `foreman` | 关 | `foreman` 模式定义、`/foreman`、`ctrl+shift+m`、`pir foreman` |
+| `plan` | `plan` | 关 | `plan` 模式定义、`submit_plan`、`/plan`、`ctrl+shift+n` |
 | `mcp` | `mcp` | 关 | MCP 客户端与 `mcp` 工具 |
-| `codemode` | `extensions` | 关 | `codemode` 沙箱工具 |
+| `codemode` | `codemode` | 关 | `codemode` 沙箱工具 |
 | `context-mode` | `context-mode` | 关 | 十二个 `ctx_*` 工具、两个钩子 |
 | `tool-search` | `tool-search` | 关 | `tool_search` |
 | `tool-repair` | `tool-repair` | 关 | 无工具；修复 assistant 消息与请求 |
-| `todo` | `todo` | 开 | `todo` 工具、`/todos`、dock 组件 |
+| `todo` | `todo` | 关 | `todo` 工具、`/todos`、dock 组件 |
 | `memory` | `memory` | 关 | `memory` 工具、`/memory`、自动回忆 |
 | `phone` | `phone` | 关 | 手机中继客户端 |
 
@@ -23,15 +23,22 @@ pir 把上游扩展包的原生 Rust 移植编译在 cargo feature 之后。每�
 journal、执行契约、`mode`/`mode_phase` 状态栏单元格、band 与面板；`foreman` 与
 `plan` 则是普通插件，各自贡献一条*模式定义*：label、只读工具白名单、prompt 段、
 初始 phase。引擎代码不提这两个 label，所以第三方原生插件用
-`ctx.register_mode(…)` 就能定义自己的模式，并通过 `/mode <label>` 进入。
-`mode` feature 会拉起两个插件；禁用 `plan` 后 `/mode plan` 报未知模式而
+`ctx.register_mode(…)` 就能定义自己的模式，并通过 `/mode <label>` 进入。模式定义还可以
+声明一份*证据契约* —— `ModeDefinition::evidence(EvidenceSpec { tool, judge_agent })`
+—— 它让 settle 门要求模型通过该工具提交裁决，并且指定 judge 的调用已成功；foreman
+用的就是 `submit_evidence` 与 `reviewer`。这份契约不必手写：
+`evidence_with_procedure(spec)` 会把共享的“委派 → 评审 → 提交”流程放在模式自己的
+prompt 之前，JS 扩展也能用
+`pi.registerMode({ label, evidence: { tool, judgeAgent } })` 注册同类模式。见
+[定义自己的证据模式](#定义自己的证据模式)。`mode` feature 会拉起两个插件；禁用 `plan` 后 `/mode plan` 报未知模式而
 `/mode foreman` 照常工作，反之亦然。
 
 启用/禁用：`--only-builtin`（不加载 JS 扩展）、`--no-extensions`（JS 与内置都不
-加载），或设置 `disabledBuiltinExtensions: ["todo", …]`。默认计划就是“开”的那几
-行；`mcp` 在 `mcp.json` 定义了服务器后自动加入，“关”的内置能力需显式点名才加
-入 —— `-e builtin:<名称>`，或对拥有该工具的 builtin 用 `--tools <工具>` /
-`defaultTools`。裁剪构建会报告“未编译”诊断，而不是静默缺失。内置能力是
+加载），或设置 `disabledBuiltinExtensions: ["todo", …]`。**没有 builtin 默认启用**
+——上游 pi 不附带任何默认扩展，而默认启用的 builtin 每次请求都要支付
+`tools[]` schema。所有 builtin 都需显式点名才加入：`-e builtin:<名称>`，或对拥有
+该工具的 builtin 用 `--tools <工具>` / `defaultTools`。`mcp` 另外会在 `mcp.json`
+定义了服务器后自动加入。裁剪构建会报告“未编译”诊断，而不是静默缺失。内置能力是
 `replaceable`：用户扩展注册同名工具或命令时，内置实现会让位。
 
 ## `todo`
@@ -218,6 +225,74 @@ id 自动启用恢复）。文件不可读或无法解析时保持默认值并�
   `PIR_CODEMODE_MAX_OUTPUT_CHARS`、`PIR_CODEMODE_MAX_OUTPUT_ITEMS` 与
   `codemode.sandboxMemoryMb`（默认 128 MiB）。见 [`extensions.md`](extensions.md)。
 - **`phone`** — 中央中继的原生客户端。见 [`remote.md`](remote.md#手机中继)。
+
+### 定义自己的证据模式
+
+*证据驱动*的模式不能凭模型自己的一句话就说完成了：模型必须把工作委派出去，让一个独立的
+judge 检查结果，再提交一份由 settle 门核验的裁决。foreman 是这样一种模式，但这套机制并
+不专属于它。插件用几行就能定义另一个：
+
+```rust
+ctx.register_mode(
+    ModeDefinition::new("audit", "audit_mode", |_| {
+        "<audit_mode>
+每条结论都引用文件和行号。
+</audit_mode>".to_owned()
+    })
+    .read_only(&["read", "grep", "find", "ls"])
+    .delegates()
+    .evidence_with_procedure(EvidenceSpec {
+        tool: "submit_evidence",
+        judge_agent: "auditor",
+    }),
+);
+```
+
+各部分的作用：
+
+- `.delegates()` 让 `subagent` 子会话成为这个模式的 worker，并允许 worker 委派进入审批
+  队列，与 foreman 下完全一致。
+- `evidence_with_procedure` 打开这道门，并把共享流程写进 prompt —— 用的是**这个模式
+  自己的** judge 与工具名。你传入的 prompt 只需说明这个模式的不同之处。想自己措辞整份
+  契约，改用 `.evidence(spec)`。
+- `judge_agent` 是 `subagent` 工具能运行的一个 agent 的名字。引擎里没有任何代码认识这个
+  名字：它就是你的 agents 目录里 `auditor.md` 定义的那个，judge 自己的工具也来自该文件。
+  仅含 judge 的调用永远不会带上 `write`、`edit` 或 `apply_patch` —— 它跳过审批队列，
+  所以不能有能力修改工作区。
+
+随后这道门会拦住运行，直到**以下全部**成立：
+
+1. 模型在最后一个 worker *之后*调用了 judge（`subagent`，agent 为 `auditor`），且该调用
+   成功；
+2. 模型通过 `submit_evidence` 提交了裁决；
+3. 对于 `pass`，每条 `checks` 至少引用一个存在、未出错、且在最后一次工作区修改之后完成
+   的工具调用。
+
+缺少其中任何一项就试图结束的运行会被一条点名 judge 与工具的消息送回；三次之后可以结束，
+但会被报告为 `UNVERIFIED`。失败或中止的 worker 永远不可能被判为通过。
+
+judge agent 在首行回复 `PASS` 或 `FAIL`。需要自带工具的 judge（`todo`、某个校验器）在其
+`tools:` frontmatter 中列出；自带 agents 目录的模式必须同时提供 `worker` agent，因为用户
+的 agents 目录会替换内置的那一套。完整可运行的版本见 `examples/evidence_mode.rs`。
+
+在 JS 扩展里，同样的模式是数据，所以 `prompt` 是字符串：
+
+```js
+pi.registerMode({
+  label: "jsaudit",
+  readOnly: true,
+  allowedTools: ["read", "grep", "ls"],
+  subagent: "delegate",
+  evidence: { tool: "submit_evidence", judgeAgent: "auditor" },
+  prompt: "<js_audit>
+引用文件和行号。
+</js_audit>",
+});
+```
+
+JS 模式总是获得共享流程；如果给了 `prompt`，它排在流程之后。模式可以在 `session_start`
+中注册，并在同一会话里进入。prompt 函数会被拒绝，因为宿主是同步渲染 prompt 的，无法
+回调 JS。
 
 ## 另见
 

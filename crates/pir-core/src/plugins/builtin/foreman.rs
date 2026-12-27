@@ -13,7 +13,7 @@
 //! execution contract, the status cells, the band and panel — stays in
 //! `builtin:mode`, because those must have exactly one owner.
 
-use crate::plugins::mode_registry::ModeDefinition;
+use crate::plugins::mode_registry::{EvidenceSpec, ModeDefinition};
 use crate::plugins::plugin::AgentPlugin;
 use crate::plugins::source::PluginInfo;
 use crate::plugins::RegistrationContext;
@@ -60,14 +60,16 @@ Your job is to act as the foreman/router:
   first execution cycle. Require independent execution on the delivered version,
   not syntax-only evidence or a worker's report. If no safe command is
   available, report the blocker; do not settle with a PASS.
-- The reviewer must reply with a JSON object on its first line:
-  {"verdict":"PASS"|"FAIL","visual":"verified"|"not_checked","evidence":"..."}.
-  `visual` may be `verified` only when a rendered artifact/screenshot was
-  actually inspected; otherwise it must be `not_checked`. A plain `PASS` or
-  `FAIL` first line is accepted for compatibility. Treat only `PASS` as
-  accepted.
-- On `FAIL`, an errored reviewer, or no reviewer result, delegate concrete
-  fixes and verify again. Do not report completion in those states.
+- The reviewer must reply with `PASS` or `FAIL` on its first line, followed by
+  the concrete evidence it checked (paths and line numbers, commands run and
+  their output). Treat only `PASS` as accepted.
+- The reviewer's verdict is evidence, not the submission: after a passing
+  review, call the `submit_evidence` tool with verdict "pass", a one-sentence
+  summary, and the tool calls the claim rests on. A run without a submitted
+  verdict and a successful reviewer call does not settle.
+- On `FAIL`, an errored reviewer, or no reviewer result, submit verdict "fail"
+  or delegate concrete fixes and verify again. Do not report completion in
+  those states.
 - If you try to finish without a passing reviewer, the settle gate sends you
   back (at most three times). Treat each gate message as a required next step.
   If the gate limit is reached, the UI marks the run UNVERIFIED.
@@ -93,6 +95,10 @@ pub fn foreman_definition() -> ModeDefinition {
     .read_only(pir_builtin_mode::FOREMAN_ALLOWED_TOOLS)
     .delegates()
     .wants_settle_handler()
+    // The evidence contract is what makes this mode a router rather than just
+    // a read-only fence: a worker's output is not accepted until the model has
+    // submitted a verdict and the reviewer's call succeeded.
+    .evidence(EvidenceSpec::foreman())
     .initial_phase(pir_builtin_mode::Phase::Planning)
     .switch_message(
         "Foreman mode enabled. Direct mutations are blocked; delegate via subagent and obtain an \

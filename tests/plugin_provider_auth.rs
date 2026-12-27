@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pir::ai::auth::cli::logout_stored;
 use pir::ai::auth::{
@@ -281,6 +282,53 @@ async fn native_login_stores_key_and_provider_is_usable() {
     .expect("stored credential resolves")
     .expect("provider is configured");
     assert_eq!(resolved.auth.api_key.as_deref(), Some("native-key"));
+
+    service.unregister_auth_hooks(PROVIDER);
+}
+
+/// The login persistence path must yield while the auth-file lock is held by a
+/// concurrent writer: a synchronous lock wait inside an async login would park
+/// the executor thread for up to the 30s lock timeout and starve the holder,
+/// turning a short wait into a timeout. One thread, one writer, a login.
+#[tokio::test(flavor = "current_thread")]
+async fn login_persistence_yields_while_the_auth_lock_is_held() {
+    const PROVIDER: &str = "async-store-test";
+    let (_dir, storage) = temp_storage("async-store.json");
+    let service = TestProviderService;
+    let hooks = Arc::new(FakeHooks::login_ok(ProviderAuth::api_key("async-key")));
+    service.register_auth_hooks(PROVIDER, hooks.clone());
+
+    let fallback = CountingFlow::default();
+    let interaction = TestInteraction;
+    let options = LoginOptions::default();
+
+    let hold = storage.modify(PROVIDER, |current| async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Ok(current)
+    });
+    let login = login_and_store(
+        storage.as_ref(),
+        PROVIDER,
+        &fallback,
+        &interaction,
+        &options,
+    );
+    let started = std::time::Instant::now();
+    let (held, auth) = tokio::join!(hold, login);
+    held.expect("the concurrent writer finishes");
+    let auth = auth.expect("login waits on the runtime instead of blocking the executor");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "login must not serialize into the 30s lock timeout (took {:?})",
+        started.elapsed()
+    );
+    assert_eq!(auth.api_key.as_deref(), Some("async-key"));
+    match storage.read_stored(PROVIDER).unwrap() {
+        Some(StoredCredential::ApiKey(credential)) => {
+            assert_eq!(credential.key.as_deref(), Some("async-key"));
+        }
+        other => panic!("expected a stored api-key credential, got {other:?}"),
+    }
 
     service.unregister_auth_hooks(PROVIDER);
 }
@@ -586,4 +634,236 @@ fn provider_auth_error_variants_are_typed() {
     ];
     assert!(errors.iter().all(|error| !error.to_string().is_empty()));
     let _: AiError = AiError::Authentication(ProviderAuthError::Cancelled.to_string());
+}
+
+/// Native hooks carry the registering session: a live child's hook must not
+/// shadow the parent's for the parent's own login/refresh, while a
+/// session-less CLI lookup still reaches a plugin-provided hook (global first,
+/// then the newest registration).
+#[test]
+fn session_registered_hooks_do_not_shadow_each_other() {
+    use pir::plugins::services::{native_provider_auth_hooks_for, provider_auth_hook_registry};
+
+    const PROVIDER: &str = "native-session-scope-test";
+    let registry = pir::ai::provider::ProviderRegistry::default();
+    let parent = registry.standalone_provider_session();
+    let child = registry.standalone_provider_session();
+    let parent_hooks: Arc<dyn ProviderAuthHooks> = Arc::new(FakeHooks::default());
+    let child_hooks: Arc<dyn ProviderAuthHooks> = Arc::new(FakeHooks::default());
+
+    provider_auth_hook_registry().register_for(Some(parent.key()), PROVIDER, parent_hooks.clone());
+    provider_auth_hook_registry().register_for(Some(child.key()), PROVIDER, child_hooks.clone());
+
+    let parent_lookup = native_provider_auth_hooks_for(Some(parent.key()), PROVIDER)
+        .expect("parent hook is visible to the parent");
+    assert!(
+        Arc::ptr_eq(&parent_lookup, &parent_hooks),
+        "a child registration must not shadow the parent's own hook"
+    );
+    let child_lookup = native_provider_auth_hooks_for(Some(child.key()), PROVIDER)
+        .expect("child hook is visible to the child");
+    assert!(Arc::ptr_eq(&child_lookup, &child_hooks));
+
+    // Session-less (CLI) lookup: no global hook yet, so the newest session
+    // registration remains reachable.
+    let fallback = native_provider_auth_hooks_for(None, PROVIDER)
+        .expect("a plugin-provided hook is reachable without a session");
+    assert!(Arc::ptr_eq(&fallback, &child_hooks));
+
+    // Once a global hook exists it wins for session-less callers, while each
+    // session still resolves its own.
+    let global: Arc<dyn ProviderAuthHooks> = Arc::new(FakeHooks::default());
+    provider_auth_hook_registry().register(PROVIDER, global.clone());
+    let cli = native_provider_auth_hooks_for(None, PROVIDER).expect("global hook");
+    assert!(Arc::ptr_eq(&cli, &global));
+    let parent_lookup =
+        native_provider_auth_hooks_for(Some(parent.key()), PROVIDER).expect("parent hook");
+    assert!(Arc::ptr_eq(&parent_lookup, &parent_hooks));
+
+    // Removing the parent's own registration falls through to the GLOBAL
+    // hook, never to the child's.
+    assert!(provider_auth_hook_registry().unregister_for(Some(parent.key()), PROVIDER));
+    let parent_lookup =
+        native_provider_auth_hooks_for(Some(parent.key()), PROVIDER).expect("global fallback");
+    assert!(Arc::ptr_eq(&parent_lookup, &global));
+
+    assert!(provider_auth_hook_registry().unregister_for(Some(child.key()), PROVIDER));
+    assert!(provider_auth_hook_registry().unregister(PROVIDER));
+    assert!(native_provider_auth_hooks_for(None, PROVIDER).is_none());
+}
+
+/// A session-scoped lookup must never fall through to another session's hook.
+/// (The session-less CLI path may still reach the newest live registration.)
+#[test]
+fn a_session_never_falls_back_to_another_sessions_hook() {
+    use pir::plugins::services::ProviderAuthHookRegistry;
+
+    const PROVIDER: &str = "native-cross-session-test";
+    let registry = ProviderAuthHookRegistry::new();
+    let providers = pir::ai::provider::ProviderRegistry::default();
+    let parent = providers.standalone_provider_session();
+    let child = providers.standalone_provider_session();
+    let child_hooks: Arc<dyn ProviderAuthHooks> = Arc::new(FakeHooks::default());
+    registry.register_for(Some(child.key()), PROVIDER, child_hooks);
+
+    assert!(
+        registry.get_for(Some(parent.key()), PROVIDER).is_none(),
+        "the parent must not run the child's hook"
+    );
+    assert!(
+        registry.get_for(None, PROVIDER).is_some(),
+        "a session-less lookup still reaches the newest live hook"
+    );
+    assert!(registry.unregister_for(Some(child.key()), PROVIDER));
+}
+
+/// The global cap must not silently evict a LIVE session's hook: global
+/// registrations are evictable (they can be re-registered), live sessions are
+/// not. Dead owners are pruned so a finished child stops occupying a slot.
+#[test]
+fn live_session_hooks_are_not_evicted_and_dead_owners_are_pruned() {
+    use pir::plugins::services::{ProviderAuthHookRegistry, MAX_PROVIDER_AUTH_HOOKS};
+
+    let registry = ProviderAuthHookRegistry::new();
+    let providers = pir::ai::provider::ProviderRegistry::default();
+    let mut scopes: Vec<_> = (0..MAX_PROVIDER_AUTH_HOOKS)
+        .map(|_| providers.standalone_provider_session())
+        .collect();
+    for (index, scope) in scopes.iter().enumerate() {
+        registry.register_for(
+            Some(scope.key()),
+            &format!("cap-provider-{index}"),
+            Arc::new(FakeHooks::default()) as Arc<dyn ProviderAuthHooks>,
+        );
+    }
+    assert_eq!(registry.len(), MAX_PROVIDER_AUTH_HOOKS);
+    let first_provider = "cap-provider-0".to_owned();
+    assert!(registry
+        .get_for(Some(scopes[0].key()), &first_provider)
+        .is_some());
+
+    // A 65th LIVE registration is refused instead of evicting a live session.
+    let extra = providers.standalone_provider_session();
+    registry.register_for(
+        Some(extra.key()),
+        "cap-provider-extra",
+        Arc::new(FakeHooks::default()) as Arc<dyn ProviderAuthHooks>,
+    );
+    assert_eq!(
+        registry.len(),
+        MAX_PROVIDER_AUTH_HOOKS,
+        "no live registration may be evicted"
+    );
+    assert!(
+        registry
+            .get_for(Some(scopes[0].key()), &first_provider)
+            .is_some(),
+        "the oldest live hook is still there"
+    );
+    assert!(
+        registry
+            .get_for(Some(extra.key()), "cap-provider-extra")
+            .is_none(),
+        "the over-cap registration was refused"
+    );
+
+    // Dropping one owner frees its slot (pruned on the next access), so the
+    // refused registration succeeds afterwards.
+    scopes.remove(0);
+    assert_eq!(registry.len(), MAX_PROVIDER_AUTH_HOOKS - 1);
+    registry.register_for(
+        Some(extra.key()),
+        "cap-provider-extra",
+        Arc::new(FakeHooks::default()) as Arc<dyn ProviderAuthHooks>,
+    );
+    assert_eq!(registry.len(), MAX_PROVIDER_AUTH_HOOKS);
+    assert!(registry
+        .get_for(Some(extra.key()), "cap-provider-extra")
+        .is_some());
+}
+
+/// A flow whose refresh is slow enough to observe the caller going away.
+struct SlowRefreshFlow {
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl OAuthFlow for SlowRefreshFlow {
+    fn name(&self) -> &str {
+        "slow-refresh"
+    }
+
+    fn login<'a>(
+        &'a self,
+        _interaction: &'a dyn AuthInteraction,
+        _options: &'a LoginOptions,
+    ) -> Pin<Box<dyn Future<Output = AiResult<OAuthCredential>> + Send + 'a>> {
+        Box::pin(async { Err(AiError::Authentication("login unused".to_string())) })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        _credential: &'a OAuthCredential,
+    ) -> Pin<Box<dyn Future<Output = AiResult<OAuthCredential>> + Send + 'a>> {
+        Box::pin(async move {
+            self.started.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(OAuthCredential::new(
+                "rotated-access",
+                "rotated-refresh",
+                now_ms() + 3_600_000,
+            ))
+        })
+    }
+
+    fn to_auth(&self, credential: &OAuthCredential) -> AiResult<ModelAuth> {
+        Ok(ModelAuth {
+            api_key: Some(credential.access.clone()),
+            headers: None,
+            base_url: None,
+        })
+    }
+}
+
+/// The refresh+persist must survive the CALLER'S runtime being dropped: the
+/// provider may already have rotated the refresh token, so losing the rotation
+/// forces a full re-login.
+#[test]
+fn a_detached_refresh_survives_the_caller_runtime_shutdown() {
+    const PROVIDER: &str = "detached-refresh-runtime-test";
+    let (_dir, storage) = temp_storage("detached-refresh.json");
+    let old = OAuthCredential::new("old-access", "old-refresh", now_ms() - 1_000);
+    storage
+        .store(PROVIDER, StoredCredential::OAuth(old))
+        .unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let flow: pir::ai::auth::OAuthFlowBox = Arc::new(SlowRefreshFlow {
+        started: Arc::clone(&started),
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("caller runtime");
+    runtime.block_on(async {
+        let storage = Arc::clone(&storage);
+        let handle = tokio::spawn(async move {
+            let _ = refresh_stored_oauth_credential(storage, PROVIDER, flow, |_| true).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("the refresh must start");
+        // Simulate the caller going away mid-refresh.
+        handle.abort();
+    });
+    drop(runtime);
+
+    // The refresh now runs on its own thread/runtime; give it time to finish
+    // and persist.
+    std::thread::sleep(Duration::from_millis(800));
+    let stored = stored_oauth(storage.as_ref(), PROVIDER);
+    assert_eq!(
+        stored.access, "rotated-access",
+        "the rotation must be persisted even after the caller's runtime is gone"
+    );
+    assert_eq!(stored.refresh, "rotated-refresh");
 }

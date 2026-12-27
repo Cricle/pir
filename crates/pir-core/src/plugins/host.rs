@@ -123,6 +123,21 @@ impl AgentPlugin for JsExtensionsPlugin {
         for definition in self.handle.virtual_model_defs() {
             ctx.register_virtual_model(definition);
         }
+        // `pi.registerMode` definitions. A definition that does not parse
+        // into a mode registers nothing: it is an extension author's error,
+        // reported in the session log, not a session failure.
+        for definition in self.handle.mode_defs() {
+            match super::mode_registry::mode_definition_from_json(&definition) {
+                Ok(mode) => ctx.register_mode(mode),
+                Err(error) => {
+                    let label = definition
+                        .get("label")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("?");
+                    crate::ext_diag!("js registerMode({label}) ignored: {error}");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -262,8 +277,11 @@ impl JsExtensionsPlugin {
 /// dispatch.
 pub struct PluginHost {
     plugins: Vec<Arc<dyn AgentPlugin>>,
-    /// Cached per-event dispatch table over the immutable `plugins` list.
-    native_events: NativeEventIndex,
+    /// The native dispatch snapshot (event index, terminal-input flag, MCP
+    /// builtin position), rebuilt from the registry survivors on build and on
+    /// every registry rebuild and swapped atomically as one `Arc`. The plugin
+    /// list itself is not compacted: the snapshot's positions index it.
+    native_dispatch: RwLock<Arc<NativeDispatch>>,
     /// The JS runtime (also present in `plugins` through the adapter).
     js: Option<ExtensionHandle>,
     /// Whether this host owns the JS runtime lifecycle. `false` only for a
@@ -293,10 +311,6 @@ pub struct PluginHost {
     ui_prompt: Mutex<UiPromptScopeState>,
     /// Native `ctx.ui.onTerminalInput` subscriptions (raw terminal input).
     terminal_input: Arc<TerminalInputRegistry>,
-    /// Whether a non-JS plugin declared `terminal_input` interest at build
-    /// time. The plugin list is immutable after [`PluginHost::build`], so this
-    /// is a plain `bool`: the TUI's per-key fast path must not walk plugins.
-    native_terminal_input: bool,
     /// Per-call deadline for native (Rust) event/tool/command handlers, in
     /// milliseconds; `0` disables the deadline. See
     /// [`PluginHost::set_native_call_timeout`].
@@ -313,6 +327,12 @@ pub struct PluginHost {
     /// objects. `Release`/`Acquire` pairs with the snapshot read so a cache
     /// that observes a new generation also observes that rebuild's registry.
     registry_generation: AtomicU64,
+    /// Serializes registry rebuilds. Two concurrent rebuilds would otherwise
+    /// be able to interleave their registry and native-dispatch writes and
+    /// leave a dispatch snapshot from the earlier pass paired with the later
+    /// registry. One rebuild at a time keeps each `(registry, dispatch)` pair
+    /// a single committed snapshot.
+    rebuild_lock: tokio::sync::Mutex<()>,
     cwd: PathBuf,
     /// Last JS-runtime definition snapshot (skip no-op rebuilds). The JS
     /// adapter is the only plugin whose registered definitions move at runtime
@@ -340,11 +360,6 @@ pub struct PluginHost {
     /// `None` and every read is a no-op.
     #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     mcp_manager: Option<McpManagerHandle>,
-    /// Position of the surviving `mcp` builtin in `plugins`. The refresh tail
-    /// consults the plugin on every emit; a cached position keeps that an
-    /// O(1) lookup instead of a downcast scan of the whole list.
-    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
-    mcp_plugin_index: Option<usize>,
     /// One-shot guard for [`PluginHost::shutdown`]: the first call runs every
     /// plugin's `on_shutdown`; later calls (session teardown racing a child
     /// run's own teardown) are no-ops.
@@ -353,14 +368,15 @@ pub struct PluginHost {
     /// ONE context per host, replaced wholesale on rebind; plugins receive
     /// identity-scoped clones through `on_context`.
     context: RwLock<Option<PluginContext>>,
-    /// The modes the loaded plugins defined, merged once at build time.
+    /// The modes the loaded plugins defined, merged from the plugin list.
     ///
-    /// Kept on the host (not in the context) because it is derived from the
-    /// registry, and re-deriving it on every `bind_context` would let a
-    /// rebind observe a half-merged registry. `bind_context` attaches it to
-    /// every context it hands out, so a plugin reads it through
-    /// [`PluginContext::modes`](crate::plugins::PluginContext::modes).
-    mode_registry: RwLock<Arc<super::mode_registry::ModeRegistry>>,
+    /// One shared handle for the life of the host. `bind_context` attaches it
+    /// to every context it hands out, so a plugin reads it through
+    /// [`PluginContext::modes`](crate::plugins::PluginContext::modes); the
+    /// handle lets a later merge (a JS `pi.registerMode` after the bind) reach
+    /// contexts that are already bound without a rebind. See
+    /// [`SharedModeRegistry`](super::mode_registry::SharedModeRegistry).
+    mode_registry: super::mode_registry::SharedModeRegistry,
     /// The last [`SessionContextSnapshot`] pushed through
     /// [`PluginHost::update_session_context`], retained so native plugins and
     /// the live session service read the exact payload instead of rebuilding
@@ -540,6 +556,9 @@ struct JsDefFingerprints {
     /// One full virtual-model definition JSON per `pi.registerVirtualModel`,
     /// sorted by definition text (the runtime upserts by (provider, id)).
     virtual_models: Vec<String>,
+    /// One full mode definition JSON per `pi.registerMode`, sorted by
+    /// definition text (the runtime upserts by label).
+    modes: Vec<String>,
 }
 
 impl PluginHost {
@@ -717,17 +736,26 @@ impl PluginHost {
             }
         }
 
-        let (registry, registration_failures) = build_registry(&plugins, &mut diagnostics);
+        let indexed: Vec<(usize, Arc<dyn AgentPlugin>)> = plugins
+            .iter()
+            .enumerate()
+            .map(|(source, plugin)| (source, Arc::clone(plugin)))
+            .collect();
+        let (registry, registration_failures) = build_registry(&indexed, &mut diagnostics);
         // The dispatch list keeps only the registry survivors: plugins that
         // failed to load or were omitted as replaceable (upstream
-        // omitReplacedExtensions) never run. Borrowed paths: no per-plugin
-        // `String` clone at startup.
-        let kept: std::collections::HashSet<&str> = registry
-            .plugins()
-            .iter()
-            .map(|plugin| plugin.info.path.as_str())
+        // omitReplacedExtensions) never run. Survivors are identified by their
+        // SOURCE index, not by `info.path`: two candidates can share one path
+        // (an inline plugin and its on-disk twin), and a path-keyed retain kept
+        // the failed twin because the successful one shared its path.
+        let survivors: std::collections::HashSet<usize> =
+            registry.survivor_sources().into_iter().collect();
+        plugins = plugins
+            .into_iter()
+            .enumerate()
+            .filter(|(source, _)| survivors.contains(source))
+            .map(|(_, plugin)| plugin)
             .collect();
-        plugins.retain(|plugin| kept.contains(plugin.info().path.as_str()));
 
         // Only a SURVIVING mcp builtin owns the host's manager: a replaced
         // one is omitted entirely and must not stay wired in. The capability
@@ -739,12 +767,6 @@ impl PluginHost {
             .map(super::capabilities::McpCapability::mcp_manager_handle);
         #[cfg(not(feature = "mcp"))]
         let mcp_manager: Option<McpManagerHandle> = None;
-        #[cfg(feature = "mcp")]
-        let mcp_plugin_index = plugins
-            .iter()
-            .position(|plugin| plugin.mcp_capability().is_some());
-        #[cfg(not(feature = "mcp"))]
-        let mcp_plugin_index: Option<usize> = None;
         // The definition snapshot the build's registration pass just consumed.
         // It is committed WITHOUT a generation (the probe below is installed
         // only after it), so the first gate check re-reads the defs and latches
@@ -780,18 +802,14 @@ impl PluginHost {
             None => None,
         };
 
-        // Snapshot the event interests ONCE: the plugin list never changes
-        // after build (the same invariant `native_terminal_input` documents),
-        // so every later fan-out can use the cached table instead of asking
-        // each plugin `events()` per event.
-        let native_events = NativeEventIndex::build(&plugins);
-        // Whether a non-JS plugin declared `terminal_input` interest at build
-        // time — read from the same table the dispatch uses.
-        let native_terminal_input = native_events.has_native_handlers(&plugins, "terminal_input");
+        // Snapshot every native dispatch table from the retained list (all
+        // survivors, so positions are compact) as ONE value: dispatch reads it
+        // through a single Arc clone, never a half-updated combination.
+        let native_dispatch = NativeDispatch::build(&plugins);
 
         let host = Self {
             plugins,
-            native_events,
+            native_dispatch: RwLock::new(Arc::new(native_dispatch)),
             js,
             js_owned: AtomicBool::new(true),
             js_event_dispatch: AtomicBool::new(true),
@@ -799,21 +817,22 @@ impl PluginHost {
             native_notifications: Mutex::new(VecDeque::new()),
             ui_prompt: Mutex::new(UiPromptScopeState::default()),
             terminal_input: Arc::new(TerminalInputRegistry::default()),
-            native_terminal_input,
             native_call_timeout_ms: AtomicU64::new(
                 u64::try_from(DEFAULT_NATIVE_CALL_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
             registry: RwLock::new(Arc::new(registry)),
             registry_generation: AtomicU64::new(0),
+            rebuild_lock: tokio::sync::Mutex::new(()),
             cwd,
             js_defs: RwLock::new(js_defs),
             js_def_gen,
             js_def_reads: AtomicU64::new(js_def_reads),
             mcp_manager,
-            mcp_plugin_index,
             shut_down: AtomicBool::new(false),
             context: RwLock::new(None),
-            mode_registry: RwLock::new(Arc::new(super::mode_registry::ModeRegistry::new())),
+            mode_registry: super::mode_registry::SharedModeRegistry::new(
+                super::mode_registry::ModeRegistry::new(),
+            ),
             session_context: RwLock::new(None),
             session_entries: RwLock::new(None),
             bind_lock: Mutex::new(()),
@@ -852,9 +871,12 @@ impl PluginHost {
     pub fn subagent_run_rows(&self) -> Vec<JsonValue> {
         #[cfg(feature = "subagent")]
         {
+            let live = self.native_dispatch_snapshot();
             self.plugins
                 .iter()
-                .filter_map(|plugin| plugin.subagent_capability())
+                .enumerate()
+                .filter(|(index, _)| live.is_live(*index))
+                .filter_map(|(_, plugin)| plugin.subagent_capability())
                 // One capability per host in practice; the loop keeps a
                 // replacement builtin additive instead of last-wins.
                 .flat_map(|capability| capability.subagent_run_rows())
@@ -890,6 +912,17 @@ impl PluginHost {
         self.terminal_input.register(handler)
     }
 
+    /// The native dispatch snapshot: one `Arc` clone under a short read lock.
+    /// Callers index [`Self::plugins`] with its positions.
+    fn native_dispatch_snapshot(&self) -> Arc<NativeDispatch> {
+        Arc::clone(
+            &self
+                .native_dispatch
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// Whether any face registered a raw-terminal-input handler.
     ///
     /// O(1) and lock-free: two atomic loads plus the build-time native
@@ -898,7 +931,7 @@ impl PluginHost {
     /// pre-hook input path.
     pub fn has_terminal_input_handlers(&self) -> bool {
         self.terminal_input.has_handlers()
-            || self.native_terminal_input
+            || self.native_dispatch_snapshot().terminal_input
             || self
                 .js
                 .as_ref()
@@ -956,7 +989,7 @@ impl PluginHost {
         // A terminal chunk can be the first dispatched event of a host (TUI
         // startup before any prompt). Run the one-shot init hooks first so
         // `on_init` always precedes the first event on this entry too.
-        if !self.init_hooks_ran() {
+        if !self.init_hooks_ran() && self.context().is_some() {
             let _ = self.run_init_hooks().await;
         }
         // Cow, not `to_owned()`: this runs for every terminal input chunk
@@ -995,7 +1028,11 @@ impl PluginHost {
         // the ordered plugin list (the path plan may put it first). A native
         // consume therefore short-circuits before the JS face runs, matching
         // upstream's single listener list rule for later listeners.
-        for index in self.native_events.dispatch_indices("terminal_input", false) {
+        for index in self
+            .native_dispatch_snapshot()
+            .events
+            .dispatch_indices("terminal_input", false)
+        {
             let plugin = &self.plugins[index];
             // Same isolation boundary as every other native event fan-out: a
             // panic or a handler that never returns must not unwind/pin the
@@ -1113,16 +1150,22 @@ impl PluginHost {
             .context_epoch
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        // Attach the merged mode registry before the context is stored, so a
-        // plugin's `on_context` can already resolve every mode this host
-        // loaded. The registry is rebuilt from the current plugin list on each
-        // bind: a `/reload` can add or drop a mode plugin, and a stale registry
-        // would keep advertising a mode nobody defines.
+        // Attach the mode registry before the context is stored, so a plugin's
+        // `on_context` can already resolve every mode this host loaded. The
+        // merge is rebuilt from the current plugin list on each bind: a
+        // `/reload` can add or drop a mode plugin, and a stale registry would
+        // keep advertising a mode nobody defines.
+        //
+        // The context gets the host's SHARED handle, not the merged snapshot:
+        // a mode registered after this bind (a JS `pi.registerMode`) is
+        // published into the handle and reaches contexts already bound, which
+        // a snapshot taken here could not.
+        // Called for its publish, into the handle the context gets below.
+        let _ = self.current_mode_registry();
         let bound = ctx
             .with_epoch(Arc::clone(&self.context_epoch), epoch)
-            .with_mode_service(
-                self.current_mode_registry() as Arc<dyn crate::plugins::services::ModeService>
-            );
+            .with_mode_service(Arc::new(self.mode_registry.clone())
+                as Arc<dyn crate::plugins::services::ModeService>);
         // Store before notifying: an `on_context` implementation may consult
         // `host.context()` (e.g. to hand the context to a worker) and must
         // observe the new binding.
@@ -1130,7 +1173,13 @@ impl PluginHost {
             .context
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound.clone());
+        // A rebuild can omit a replaceable plugin while leaving it in the
+        // uncompacted list; it must not receive lifecycle calls anymore.
+        let live = self.native_dispatch_snapshot();
         for (order, plugin) in self.plugins.iter().enumerate() {
+            if !live.is_live(order) {
+                continue;
+            }
             let plugin_ctx = bound.with_identity(PluginIdentity::from_plugin(plugin.info(), order));
             // A panicking `on_context` is isolated like every other plugin
             // callback: the remaining plugins (and the caller) keep running.
@@ -1138,12 +1187,16 @@ impl PluginHost {
         }
     }
 
-    /// The modes the loaded plugins define, merged from the live registry.
+    /// The modes the loaded plugins define, merged from the live registry, and
+    /// published to every bound context.
     ///
-    /// Rebuilt on each call rather than cached: the plugin list changes only on
-    /// `/reload`, and the merge is a handful of map inserts, so a cache would
-    /// buy nothing and could go stale. Duplicate labels resolve first-wins
-    /// (dispatch order), matching tools and commands.
+    /// The merge itself is rebuilt on each call rather than cached — it is a
+    /// handful of map inserts — but the result goes into the host's one shared
+    /// handle, which is what bound contexts read. Call it after a rebuild that
+    /// can add a mode without a rebind (a JS `pi.registerMode`): a caller that
+    /// only wants to read should take the handle and `load()` it, not merge
+    /// again. Duplicate labels resolve first-wins (dispatch order), matching
+    /// tools and commands.
     pub fn current_mode_registry(&self) -> Arc<super::mode_registry::ModeRegistry> {
         let mut merged = super::mode_registry::ModeRegistry::new();
         let registry = self.registry();
@@ -1156,10 +1209,10 @@ impl PluginHost {
             }
         }
         let merged = Arc::new(merged);
-        *self
-            .mode_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&merged);
+        // Publish into the one shared handle, so contexts that are already
+        // bound (and the mode host's snapshot, once it refreshes) see this
+        // merge. The caller still gets its own snapshot to read.
+        self.mode_registry.publish(Arc::clone(&merged));
         merged
     }
 
@@ -1203,7 +1256,11 @@ impl PluginHost {
     /// with the remaining plugins' entries instead of unwinding the caller.
     pub fn statuses(&self) -> Vec<(String, String)> {
         let mut statuses: Vec<(String, String)> = Vec::new();
-        for plugin in &self.plugins {
+        let live = self.native_dispatch_snapshot();
+        for (index, plugin) in self.plugins.iter().enumerate() {
+            if !live.is_live(index) {
+                continue;
+            }
             let Some(mut entries) = run_isolated_sync(plugin, "statuses", || plugin.statuses())
             else {
                 continue;
@@ -1369,7 +1426,11 @@ impl PluginHost {
             return Vec::new();
         }
         let mut failures: Vec<(String, String)> = Vec::new();
-        for plugin in &self.plugins {
+        let live = self.native_dispatch_snapshot();
+        for (index, plugin) in self.plugins.iter().enumerate() {
+            if !live.is_live(index) {
+                continue;
+            }
             match self.run_lifecycle_hook(plugin.on_init()).await {
                 Ok(()) => {}
                 Err(error) => {
@@ -1536,7 +1597,8 @@ impl PluginHost {
         {
             return true;
         }
-        self.native_events
+        self.native_dispatch_snapshot()
+            .events
             .has_active_native_handlers(&self.plugins, event, Some(model))
     }
 
@@ -1556,7 +1618,9 @@ impl PluginHost {
         // `events()` walk (which allocated a `Vec<String>` per `List`
         // plugin). The per-candidate `handles_event_now` probe keeps a
         // stateful plugin's idle declaration from forcing payload work.
-        self.native_events.has_native_handlers(&self.plugins, event)
+        self.native_dispatch_snapshot()
+            .events
+            .has_native_handlers(&self.plugins, event)
     }
 
     /// Tool declarations native plugins currently require the host to omit
@@ -1564,9 +1628,12 @@ impl PluginHost {
     /// ([`AgentPlugin::hidden_tool_declarations`]), deduplicated in name
     /// order.
     pub fn hidden_tool_declarations(&self) -> Vec<String> {
+        let live = self.native_dispatch_snapshot();
         self.plugins
             .iter()
-            .flat_map(|plugin| plugin.hidden_tool_declarations())
+            .enumerate()
+            .filter(|(index, _)| live.is_live(*index))
+            .flat_map(|(_, plugin)| plugin.hidden_tool_declarations())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -1582,9 +1649,12 @@ impl PluginHost {
     /// how the mode says "not this one", and it is consulted only on a
     /// default-tools session so an explicit `--tools` stays authoritative.
     pub fn required_active_tools(&self) -> Vec<String> {
+        let live = self.native_dispatch_snapshot();
         self.plugins
             .iter()
-            .filter_map(|plugin| plugin.required_active_tools())
+            .enumerate()
+            .filter(|(index, _)| live.is_live(*index))
+            .filter_map(|(_, plugin)| plugin.required_active_tools())
             .flatten()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -1599,7 +1669,9 @@ impl PluginHost {
     /// tells the agent loop to build the full reference payload per delta;
     /// the caller must be a plugin that actually reads the accumulated reply.
     pub fn wants_message_update_content(&self) -> bool {
-        self.native_events.message_update_full_content
+        self.native_dispatch_snapshot()
+            .events
+            .message_update_full_content
     }
 
     /// Dispatch one event to the NATIVE (non-JS) plugin fan-out only: every
@@ -1635,7 +1707,11 @@ impl PluginHost {
             let _ = self.run_init_hooks().await;
         }
         let mut acc = MergedEmit::new();
-        for index in self.native_events.dispatch_indices(event, false) {
+        for index in self
+            .native_dispatch_snapshot()
+            .events
+            .dispatch_indices(event, false)
+        {
             let plugin = &self.plugins[index];
             // A mutation-only handler (`None`) must only be pulled back into
             // the merged result when an EARLIER handler already produced one;
@@ -1754,7 +1830,7 @@ impl PluginHost {
         // Lifecycle: `on_init` runs exactly once, before the first ordered
         // dispatch (the trait contract). The atomic load keeps the per-token
         // hot path free of a compare-and-swap after the first run.
-        if !self.init_hooks_ran() {
+        if !self.init_hooks_ran() && self.context().is_some() {
             let _ = self.run_init_hooks().await;
         }
         // `PI_TIMING=1`: one line per interesting lifecycle event, measured
@@ -1768,7 +1844,11 @@ impl PluginHost {
         .flatten();
         let mut acc = MergedEmit::new();
         let include_js = self.js_event_dispatch_enabled();
-        for index in self.native_events.dispatch_indices(event, include_js) {
+        for index in self
+            .native_dispatch_snapshot()
+            .events
+            .dispatch_indices(event, include_js)
+        {
             let plugin = &self.plugins[index];
             // A runtime with no handler for this event must not pay a mailbox
             // round trip (same gate `dispatch_with_runtime` uses). The
@@ -1916,7 +1996,7 @@ impl PluginHost {
         if Self::flushes_session_event_backlog(event) {
             self.flush_session_event_backlog().await;
         }
-        if !self.init_hooks_ran() {
+        if !self.init_hooks_ran() && self.context().is_some() {
             let _ = self.run_init_hooks().await;
         }
         let event_started = matches!(
@@ -1927,7 +2007,8 @@ impl PluginHost {
         .flatten();
         let mut acc = MergedEmit::new();
         let include_js = self.js_event_dispatch_enabled();
-        let js_in_list = !self.native_events.js_adapters.is_empty();
+        let native_dispatch = self.native_dispatch_snapshot();
+        let js_in_list = !native_dispatch.events.js_adapters.is_empty();
         // A caller-supplied handle the host does not own (a plan-only host, or
         // the print/SDK bridge) runs before the native list, preserving the
         // historical JS→native merge for that shape.
@@ -1948,11 +2029,17 @@ impl PluginHost {
         // The index list is tiny (at most one entry per plugin), so
         // materializing it keeps the body single-sourced.
         let indices: Vec<usize> = if respect_native_interest {
-            self.native_events
+            native_dispatch
+                .events
                 .dispatch_indices(event, include_js)
                 .collect()
         } else {
-            (0..self.plugins.len()).collect()
+            // The historical unfiltered walk still honors registry liveness: a
+            // plugin omitted by a rebuild must not keep receiving hosted
+            // events through this seam either.
+            (0..self.plugins.len())
+                .filter(|index| native_dispatch.is_live(*index))
+                .collect()
         };
         for index in indices {
             if acc.stop {
@@ -2049,7 +2136,7 @@ impl PluginHost {
     /// instead — a plugin that wants the event declares it in
     /// [`AgentPlugin::events`](crate::plugins::AgentPlugin::events).
     pub fn has_non_js_plugins(&self) -> bool {
-        self.plugins.len() > self.native_events.js_adapters.len()
+        self.native_dispatch_snapshot().native_plugin_count > 0
     }
 
     /// Dispatch an informational event whose handler return value no consumer
@@ -2087,7 +2174,7 @@ impl PluginHost {
         // `session_tree` can be the first dispatched event (tree navigation
         // before any prompt). Keep the one-shot init contract for this entry
         // too, so `on_init` precedes every dispatch entry point.
-        if !self.init_hooks_ran() {
+        if !self.init_hooks_ran() && self.context().is_some() {
             let _ = self.run_init_hooks().await;
         }
         // The JS adapter is handed the pre-rendered text by value. Count the
@@ -2095,18 +2182,24 @@ impl PluginHost {
         // text by move: with the usual single adapter there is no clone at
         // all. `has_handlers` is consulted once here instead of once per JS
         // plugin in the loop.
+        let native_dispatch = self.native_dispatch_snapshot();
         let js_dispatches = if self.js_event_dispatch_enabled()
             && self.js.as_ref().is_some_and(|js| js.has_handlers(event))
         {
-            self.native_events.js_adapters.len()
+            native_dispatch.events.js_adapters.len()
         } else {
             0
         };
         let mut js_seen = 0usize;
         let mut rust_visited = false;
-        for index in self.native_events.dispatch_indices(event, true) {
+        for index in native_dispatch.events.dispatch_indices(event, true) {
             let plugin = &self.plugins[index];
-            if self.native_events.js_adapters.binary_search(&index).is_ok() {
+            if native_dispatch
+                .events
+                .js_adapters
+                .binary_search(&index)
+                .is_ok()
+            {
                 if js_dispatches == 0 {
                     continue;
                 }
@@ -2163,6 +2256,11 @@ impl PluginHost {
     /// (the one [`Self::refresh_registry_if_changed`] compared); `None` reads
     /// a fresh one, which is the always-fresh path `/reload` takes.
     async fn rebuild_registry_with(&self, read: Option<JsDefSnapshot>) {
+        // One rebuild at a time: the registry and its native-dispatch
+        // snapshot are committed by different fields, so concurrent passes
+        // could otherwise pair a dispatch from pass A with the registry from
+        // pass B.
+        let _rebuild = self.rebuild_lock.lock().await;
         // Seed the pass with the STANDING failures (see
         // [`Self::standing_registration_failures`]): a rebuild re-runs
         // `register()` for the DISPATCH list only, and `build` removed every
@@ -2201,7 +2299,13 @@ impl PluginHost {
             }
             (None, None) => None,
         };
-        let (registry, registration_failures) = build_registry(&self.plugins, &mut diagnostics);
+        let indexed: Vec<(usize, Arc<dyn AgentPlugin>)> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .map(|(source, plugin)| (source, Arc::clone(plugin)))
+            .collect();
+        let (registry, registration_failures) = build_registry(&indexed, &mut diagnostics);
         // The pass re-derived the ledger from the seeds above plus its own
         // results: a standing failure is still there, a dispatch-list path
         // that registers cleanly this time is gone, and a new error is
@@ -2216,14 +2320,31 @@ impl PluginHost {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         }
+        let survivors = registry.survivor_sources();
         *self
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(registry);
+        // Re-derive every native dispatch table from THIS pass's survivor set
+        // and swap it as one `Arc`. A plugin omitted or failed by the rebuild
+        // (a replaceable builtin) stops receiving native events, terminal
+        // input and MCP refreshes immediately; the plugin list itself is not
+        // compacted, so positions stay valid for later passes.
+        let dispatch = NativeDispatch::build_survivors(&self.plugins, &survivors);
+        *self
+            .native_dispatch
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(dispatch);
         // Publish the snapshot before moving the generation (Release): a
         // reader that observes this generation with `Acquire` is guaranteed
         // to see the registry the rebuild just stored.
         self.registry_generation.fetch_add(1, Ordering::Release);
+        // A rebuild is the only way a mode registered since the last bind
+        // reaches the registry (a JS `pi.registerMode` is imported by the pass
+        // above). Re-merge so the shared handle every bound context reads
+        // carries it; without this the mode would exist in the registry and be
+        // invisible to `/mode` until the next bind.
+        let _ = self.current_mode_registry();
     }
 
     /// Consume the change signals and rebuild the registry when any moved,
@@ -2407,13 +2528,31 @@ impl PluginHost {
         self.mcp_manager.as_ref()
     }
 
+    /// The `phone` builtin's capability, when a surviving plugin offers one.
+    ///
+    /// A rebuild that omits the phone builtin stops returning it here; an
+    /// adapter already installed on a live session slot keeps that slot until
+    /// a reload/rebind replaces it (the slot is a Weak session handle, not a
+    /// registry entry).
+    #[cfg(feature = "phone")]
+    pub fn phone_capability(&self) -> Option<&dyn super::capabilities::PhoneCapability> {
+        let index = self.native_dispatch_snapshot().phone_plugin_index?;
+        self.plugins.get(index)?.phone_capability()
+    }
+
     /// The `mcp` builtin's capability, when it is loaded — the rebuild-time
     /// `mcp_servers_change` flush ([`Self::reload`] and
     /// [`Self::refresh_registry_if_changed`]) reaches the builtin through this
     /// instead of a concrete downcast.
+    ///
+    /// A rebuild that OMITS the builtin (a replaceable-plugin conflict) clears
+    /// the dispatch position, so the omitted instance stops receiving the
+    /// flush. The shared [`Self::mcp_manager`] handle stays attached: a
+    /// replacement builtin shares it, and detaching it here would tear down
+    /// connections the replacement still owns.
     #[cfg(feature = "mcp")]
     fn mcp_plugin(&self) -> Option<&dyn super::capabilities::McpCapability> {
-        let index = self.mcp_plugin_index?;
+        let index = self.native_dispatch_snapshot().mcp_plugin_index?;
         self.plugins.get(index)?.mcp_capability()
     }
 
@@ -2606,13 +2745,22 @@ impl PluginHost {
                 // reach the second `dup` handler. The `extId` from the wire
                 // registration plus the resolved invocation name make both
                 // the target and the name visible to the JS handler's ctx.
-                js.dispatch_command_for_ext(
-                    &command.def.name,
-                    args,
-                    command.def.ext_id,
-                    &command.invocation_name,
-                )
-                .await
+                let outcome = js
+                    .dispatch_command_for_ext(
+                        &command.def.name,
+                        args,
+                        command.def.ext_id,
+                        &command.invocation_name,
+                    )
+                    .await;
+                // The runtime refreshes its own def snapshot after a command;
+                // the HOST registry (and its generation) must do the same so a
+                // command that registers a tool/provider is visible to the
+                // very next run instead of waiting for an unrelated emit.
+                if outcome.is_ok() {
+                    self.refresh_registry_if_changed().await;
+                }
+                outcome
             }
         }
     }
@@ -2644,7 +2792,13 @@ impl PluginHost {
                 let Some(js) = &self.js else {
                     anyhow::bail!("shortcut `{key}` has no JS runtime");
                 };
-                js.invoke_shortcut(key).await
+                let outcome = js.invoke_shortcut(key).await;
+                // Same host-registry refresh as `dispatch_command`'s JS arm: a
+                // shortcut may register tools/providers too.
+                if outcome.is_ok() {
+                    self.refresh_registry_if_changed().await;
+                }
+                outcome
             }
         }
     }
@@ -3025,7 +3179,11 @@ impl PluginHost {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Arc::clone(&snapshot.entries));
-        for plugin in &self.plugins {
+        let live = self.native_dispatch_snapshot();
+        for (index, plugin) in self.plugins.iter().enumerate() {
+            if !live.is_live(index) {
+                continue;
+            }
             // Isolated like the event fan-out: a panicking context observer
             // must not keep the snapshot from later plugins (or the JS face).
             let _ = run_isolated_sync(plugin, "on_session_context", || {

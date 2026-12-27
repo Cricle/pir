@@ -1,5 +1,4 @@
 use pir_builtin_memory::*;
-use pir_plugin_api::BuiltinPlugin;
 
 #[test]
 fn memory_text_is_escaped_inside_the_envelope() {
@@ -31,7 +30,6 @@ fn xml_escape_covers_all_three_metacharacters() {
 
 #[test]
 fn plugin_identity() {
-    assert_eq!(MemoryPlugin::new().info().path, "builtin:memory");
     assert_eq!(TOOL_NAME, "memory");
     assert_eq!(COMMAND_NAME, "memory");
 }

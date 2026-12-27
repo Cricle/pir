@@ -627,8 +627,8 @@ fn max_turns_defaults_to_1000_and_accepts_positive_env_overrides() {
     assert_eq!(pir::config::defaults::DEFAULT_AGENT_MAX_TURNS, 1_000);
     assert_eq!(
         pir::config::defaults::INTERACTIVE_AGENT_MAX_TURNS,
-        100,
-        "the TUI's upstream-semantics default stays at the original 100"
+        1_000,
+        "the TUI uses the same runaway guard as the non-interactive hosts"
     );
     assert_eq!(Config::default().max_turns, 1_000);
 

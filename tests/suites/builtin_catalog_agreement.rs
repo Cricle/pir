@@ -15,7 +15,7 @@ use pir::plugins::builtin::{
     builtin_extension_def, builtin_names, BUILTIN_EXTENSION_FACTORIES, KNOWN_BUILTINS,
 };
 use pir::plugins::plugin_api::builtin_names as builtin;
-use pir::plugins::plugin_api::{is_builtin_path, BuiltinPlugin};
+use pir::plugins::plugin_api::is_builtin_path;
 use pir::plugins::AgentPlugin;
 
 #[test]
@@ -82,16 +82,9 @@ fn default_plan_flags_match_the_catalog() {
         .collect();
     assert_eq!(
         default_on,
-        BTreeSet::from([
-            builtin::SUBAGENT,
-            builtin::MODE,
-            builtin::FOREMAN,
-            builtin::PLAN,
-            builtin::TODO,
-        ]),
-        "the default plan is todo, subagent, mode and its two mode plugins: every \
-         other builtin must be named by a flag, a setting or a tool selection, \
-         because its schema is paid for on every request"
+        BTreeSet::new(),
+        "no builtin is default-enabled: upstream pi ships no default extensions, \
+         so every builtin must be named by a flag, a setting or a tool selection"
     );
 }
 

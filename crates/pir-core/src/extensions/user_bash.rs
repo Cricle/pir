@@ -8,7 +8,7 @@
 //! (`{ operations: { "__pirBashOperations": <token> } }`). This module is the
 //! host-side execution path shared by every `!`-command surface:
 //!
-//! 1. register the chunk sink for the token (the sync
+//! 1. claim the host-minted token for the chunk sink (the sync
 //!    `__pir_host.bashOperationData` host fn appends here);
 //! 2. call `__pir_runBashOperations(token, {command, cwd, ...})`, which awaits
 //!    the handler's `exec` and resolves `{exitCode}`;
@@ -32,7 +32,8 @@ use super::ExtensionHandle;
 // table. A second copy here would compile and stay silently empty — the
 // regression that made a custom `BashOperations.exec` return no output.
 pub use pir_js_runtime::user_bash_sink::{
-    deliver_chunk, register_sink_for_test, OPERATIONS_TOKEN_KEY,
+    claim_sink, deliver_chunk, mint_token, register_sink_for_test, BashOperationsError,
+    BashOperationsErrorKind, ClaimError, OPERATIONS_TOKEN_KEY,
 };
 
 /// Outcome of executing one exported `BashOperations.exec`.
@@ -79,7 +80,11 @@ local execution)"
     let token = token.to_owned();
     let output = Arc::new(Mutex::new(String::new()));
     let output_for_sink = Arc::clone(&output);
-    let _registration = pir_js_runtime::user_bash_sink::register_sink_for_test(
+    // Claim the host-minted token exactly once: an unminted token (a JS
+    // random string, a stale operations object) and a second concurrent exec
+    // for the same token are both rejected instead of silently sharing or
+    // overwriting the running sink.
+    let _registration = match pir_js_runtime::user_bash_sink::claim_sink(
         &token,
         Arc::new(move |data: &str| {
             output_for_sink
@@ -88,7 +93,18 @@ local execution)"
                 .push_str(data);
             on_chunk(data);
         }),
-    );
+    ) {
+        Ok(registration) => registration,
+        Err(error) => {
+            // The host will not run this closure; release it now instead of
+            // leaving it for the prelude's bounded table to evict.
+            handle.release_bash_operations(&token).await;
+            return BashOperationsResult {
+                error: Some(error.to_string()),
+                ..BashOperationsResult::default()
+            };
+        }
+    };
     let request = serde_json::json!({
         "command": command,
         "cwd": cwd.to_string_lossy(),
@@ -109,16 +125,14 @@ local execution)"
             cancelled: false,
             error: None,
         },
-        Err(error) => {
-            let cancelled = error.contains("abort")
-                || error.contains("interrupt")
-                || error.contains("cancelled");
-            BashOperationsResult {
-                output: collected,
-                exit_code: None,
-                cancelled,
-                error: Some(error),
-            }
-        }
+        Err(error) => BashOperationsResult {
+            output: collected,
+            exit_code: None,
+            // Structured: only an AbortError or the hook deadline cancels the
+            // command. A real failure whose text happens to say "abort" must
+            // not be reported as a user cancellation.
+            cancelled: error.is_cancellation(),
+            error: Some(error.to_string()),
+        },
     }
 }

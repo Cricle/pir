@@ -18,16 +18,18 @@ pub const HTTP_IDLE_TIMEOUT_MS: u64 = 300_000;
 /// prompt hit the old 100 cap exactly and never produced a final answer).
 ///
 /// 1000 keeps the old guard's intent while giving a 100-call prompt ~10×
-/// headroom for retries/follow-up requests. The interactive TUI keeps the
-/// smaller [`INTERACTIVE_AGENT_MAX_TURNS`] because a user can steer a stuck
-/// run; non-interactive hosts cannot. `PIR_MAX_TURNS` overrides this value
-/// for every non-interactive host (see [`crate::config::env::max_turns`]).
+/// headroom for retries/follow-up requests. The interactive TUI uses the same
+/// cap ([`INTERACTIVE_AGENT_MAX_TURNS`]): upstream's loop has no cap and a
+/// 100-turn limit truncated ordinary long sessions. `PIR_MAX_TURNS` overrides
+/// this value for every non-interactive host (see [`crate::config::env::max_turns`]).
 pub const DEFAULT_AGENT_MAX_TURNS: usize = 1_000;
 
-/// The interactive TUI's per-prompt turn cap: pir's original 100-turn
-/// runaway guard (upstream's loop itself has no cap). Unchanged on purpose —
-/// the non-interactive raise must not silently extend an interactive run.
-pub const INTERACTIVE_AGENT_MAX_TURNS: usize = 100;
+/// The interactive TUI's per-prompt turn cap. Same value as the
+/// non-interactive hosts: upstream's loop has no cap at all, and the old
+/// 100-turn interactive limit truncated ordinary long sessions (one turn is
+/// one model request, so a 100-call prompt hit it and never produced a final
+/// answer). It stays a runaway guard, not a budget.
+pub const INTERACTIVE_AGENT_MAX_TURNS: usize = 1_000;
 
 /// Upstream `SETTINGS_DEFAULTS` (settings-defaults.ts:4-66).
 ///

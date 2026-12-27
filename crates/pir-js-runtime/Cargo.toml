@@ -127,8 +127,12 @@ windows-sys = { version = "0.52", features = [
 # (SWC), the embedded shims, the QuickJS host and the C-ABI bridge. The split
 # exists so a future pure-`pir-node` embedder can take the builtin ops alone.
 default = ["js-engine"]
+# The QuickJS engine only. This is the surface `codemode` needs: it runs its
+# own minimal sandbox and never touches the Node shims, SWC transpiler,
+# node:sqlite or node:zlib. `js-engine` includes it.
+engine = ["dep:rquickjs"]
 js-engine = [
-    "dep:rquickjs",
+    "engine",
     "dep:swc_ecma_parser",
     "dep:swc_ecma_codegen",
     "dep:swc_ecma_ast",

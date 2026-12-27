@@ -15,34 +15,25 @@ unsafe_code = "deny"
 
 [dependencies]
 pir-plugin-api = { workspace = true }
-pir-builtin-subagent = { workspace = true, optional = true }
-pir-builtin-mode = { workspace = true, optional = true }
-pir-builtin-mcp = { workspace = true, optional = true }
-pir-builtin-codemode = { workspace = true, optional = true }
-pir-builtin-context-mode = { workspace = true, optional = true }
-pir-builtin-tool-search = { workspace = true, optional = true }
-pir-builtin-tool-repair = { workspace = true, optional = true }
-pir-builtin-todo = { workspace = true, optional = true }
-pir-builtin-memory = { workspace = true, optional = true }
-pir-builtin-phone = { workspace = true, optional = true }
 
 [features]
 default = ["full"]
-subagent = ["dep:pir-builtin-subagent"]
-mode = ["dep:pir-builtin-mode"]
-# The two mode plugins are engine-side (their definitions carry a prompt
-# builder and an allowlist), so the catalog only needs the empty domain crate
-# for their rows.
-foreman = ["dep:pir-builtin-mode"]
-plan = ["dep:pir-builtin-mode"]
-mcp = ["dep:pir-builtin-mcp"]
-codemode = ["dep:pir-builtin-codemode"]
-context-mode = ["dep:pir-builtin-context-mode"]
-tool-search = ["dep:pir-builtin-tool-search"]
-tool-repair = ["dep:pir-builtin-tool-repair"]
-todo = ["dep:pir-builtin-todo"]
-memory = ["dep:pir-builtin-memory"]
-phone = ["dep:pir-builtin-phone"]
+# Historical feature names are kept as empty flags: `pir-core` and the facade
+# forward them, and `feature_matrix` enumerates them, but the catalog itself
+# now projects every row regardless of features (the metadata is
+# feature-independent by design).
+subagent = []
+mode = []
+foreman = []
+plan = []
+mcp = []
+codemode = []
+context-mode = []
+tool-search = []
+tool-repair = []
+todo = []
+memory = []
+phone = []
 full = [
     "subagent",
     "mode",

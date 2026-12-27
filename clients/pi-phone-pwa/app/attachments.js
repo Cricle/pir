@@ -1,7 +1,7 @@
 import { insertTextAtCursor } from "./autocomplete.js";
 import { escapeHtml, formatBytes } from "./formatters.js";
 import { el, state } from "./state.js";
-import { autoResizeTextarea, scheduleComposerLayoutSync } from "./ui.js";
+import { autoResizeTextarea, scheduleComposerLayoutSync, showToast, updateComposerState } from "./ui.js";
 
 function currentPromptText() {
   return String(el.promptInput?.value || "");
@@ -123,22 +123,73 @@ export function renderAttachmentStrip() {
   `).join("");
   el.attachmentStrip.classList.remove("hidden");
   scheduleComposerLayoutSync();
+  updateComposerState();
 }
 
-export function addAttachments(files) {
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const COMPRESS_EDGE = 2048;
+const COMPRESS_TARGET_BYTES = 5 * 1024 * 1024;
+
+async function compressImageFile(file) {
+  if (!file || !file.type.startsWith("image/")) return null;
+  if (file.size > MAX_IMAGE_BYTES) {
+    showToast(`${file.name} is larger than 20 MB.`, "error");
+    return null;
+  }
+  // Animated GIFs lose their animation through canvas; leave small ones alone.
+  if (file.type === "image/gif" && file.size <= COMPRESS_TARGET_BYTES) return file;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
+  try {
+    if (bitmap.width <= COMPRESS_EDGE && bitmap.height <= COMPRESS_EDGE && file.size <= COMPRESS_TARGET_BYTES) {
+      return file;
+    }
+    const scale = Math.min(1, COMPRESS_EDGE / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) return file;
+    context.drawImage(bitmap, 0, 0, width, height);
+    // Preserve transparent PNGs when they are already small enough.
+    const type = file.type === "image/png" && file.size <= 2 * 1024 * 1024 ? "image/png" : "image/jpeg";
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, 0.85));
+    if (!blob) return file;
+    const name = type === "image/png" ? file.name : file.name.replace(/\.[^.]+$/, "") + ".jpg";
+    return new File([blob], name, { type, lastModified: Date.now() });
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+export async function addAttachments(files) {
   const incoming = Array.from(files || []).filter((file) => file.type.startsWith("image/"));
   if (!incoming.length) return;
-
-  const added = incoming.map((file) => createAttachmentRecord(file));
-  state.attachments.push(...added);
-
-  const insertion = buildTokenInsertion(added.map((attachment) => attachment.token));
-  if (insertion) {
-    insertTextAtCursor(insertion);
+  state.composerBusy = true;
+  updateComposerState();
+  try {
+    const normalized = [];
+    for (const file of incoming) {
+      const compressed = await compressImageFile(file);
+      if (compressed) normalized.push(compressed);
+    }
+    if (!normalized.length) return;
+    const added = normalized.map((file) => createAttachmentRecord(file));
+    state.attachments.push(...added);
+    const insertion = buildTokenInsertion(added.map((attachment) => attachment.token));
+    if (insertion) insertTextAtCursor(insertion);
+    syncAttachmentsWithPrompt();
+    renderAttachmentStrip();
+  } finally {
+    state.composerBusy = false;
+    updateComposerState();
   }
-
-  syncAttachmentsWithPrompt();
-  renderAttachmentStrip();
 }
 
 export function removeAttachment(id) {
@@ -228,6 +279,11 @@ export async function buildPromptPayload(promptText = currentPromptText()) {
       mimeType: attachment.type || "image/png",
     })),
   );
+  const encodedBytes = images.reduce((total, image) => total + image.data.length, 0);
+  // The relay caps one WebSocket frame at 8 MiB; base64 inflates by ~33%.
+  if (encodedBytes > 6 * 1024 * 1024) {
+    throw new Error("The selected images are too large to send together. Remove one or choose a smaller image.");
+  }
 
   return { message: rawPrompt, images };
 }

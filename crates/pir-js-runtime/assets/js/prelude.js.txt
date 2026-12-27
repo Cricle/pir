@@ -85,6 +85,11 @@ const state = {
   // command through `__pir_runBashOperations` and receives each output chunk
   // through the `__pir_host.bashOperationData` host fn.
   bashOperationsHooks: {},
+  // Registration order, so the bounded table can evict its OLDEST entry. A
+  // plain object cannot provide that: the host-minted tokens are numeric
+  // strings, which JavaScript enumerates as array indices (numeric order),
+  // not insertion order.
+  bashOperationsOrder: [],
   nextBashOperationsId: 0,
   // `ctx.newSession/fork/switchSession` `withSession` callbacks (upstream
   // ReplacedSessionContext, extensions/types.ts:437-452): the callback is a JS
@@ -3133,6 +3138,66 @@ function makePi(extId) {
       __pir_host.unregisterVirtualModel(provider, id);
     },
 
+    // `pi.registerMode(definition)`: contribute a session mode (`/mode <label>`).
+    //
+    // The definition is DATA, not code: `prompt` is a string, because the host
+    // renders a mode's prompt synchronously and cannot call back into JS for
+    // it. Leave `prompt` out to get the shared evidence procedure on its own
+    // (see `evidence` below). A prompt function is rejected here rather than
+    // silently dropped by JSON.stringify.
+    //
+    // `evidence: {tool, judgeAgent}` makes the mode an evidence-driven one: the
+    // model cannot finish until it submits `tool` and the agent `judgeAgent`
+    // has judged the work. With an `evidence` spec and a `prompt`, the shared
+    // procedure is put first and the `prompt` is appended as the mode's own
+    // rules.
+    registerMode(definition) {
+      assertActive(extId);
+      if (!definition || typeof definition !== "object" || Array.isArray(definition)) {
+        throw new TypeError("registerMode requires a definition object");
+      }
+      if (typeof definition.label !== "string" || !definition.label.trim()) {
+        throw new TypeError("registerMode: label must be a non-empty string");
+      }
+      if (/\s/.test(definition.label) || definition.label === "normal") {
+        throw new TypeError(
+          `registerMode(${definition.label}): label must be one word and not \`normal\``);
+      }
+      if (definition.prompt !== undefined && typeof definition.prompt !== "string") {
+        throw new TypeError(
+          `registerMode(${definition.label}): prompt must be a string; a prompt function ` +
+          `cannot be called synchronously by the host`);
+      }
+      if (definition.section !== undefined && typeof definition.section !== "string") {
+        throw new TypeError(`registerMode(${definition.label}): section must be a string`);
+      }
+      if (definition.evidence !== undefined) {
+        const evidence = definition.evidence;
+        if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)
+            || typeof evidence.tool !== "string" || !evidence.tool
+            || typeof evidence.judgeAgent !== "string" || !evidence.judgeAgent) {
+          throw new TypeError(
+            `registerMode(${definition.label}): evidence must be {tool, judgeAgent}, both non-empty strings`);
+        }
+      }
+      // The enumerated fields are checked here, not only when the host builds
+      // the mode: an unknown value there is logged and dropped, which would
+      // leave the author with a call that silently did nothing.
+      const policies = ["unrestricted", "readOnlyChildren", "delegate"];
+      if (definition.subagent !== undefined && !policies.includes(definition.subagent)) {
+        throw new TypeError(
+          `registerMode(${definition.label}): subagent must be one of ${policies.join(", ")}`);
+      }
+      const phases = ["idle", "planning", "delegating", "review", "rework", "verified", "unverified"];
+      if (definition.initialPhase !== undefined && !phases.includes(definition.initialPhase)) {
+        throw new TypeError(
+          `registerMode(${definition.label}): initialPhase must be one of ${phases.join(", ")}`);
+      }
+      const ext = extRecord(extId);
+      ext.modes.add(definition.label);
+      __pir_host.registerModeJson(JSON.stringify({ ...definition, source: `plugin:${ext.path}` }));
+    },
+
     getPhysicalModel(provider, id) {
       assertActive(extId);
       if (typeof provider !== "string" || !provider || typeof id !== "string" || !id) {
@@ -3592,6 +3657,7 @@ globalThis.__pir_loadExtension = async (extIdRaw, moduleName, path) => {
     flags: {},
     shortcuts: {},
     virtualModels: new Set(),
+    modes: new Set(),
     eventUnsubs: [],
   };
   state.extensions[extId] = ext;
@@ -3679,6 +3745,11 @@ globalThis.__pir_loadExtension = async (extIdRaw, moduleName, path) => {
         __pir_host.unregisterVirtualModel(key.slice(0, slash), key.slice(slash + 1));
       }
     }
+    // A mode its extension registered is withdrawn with the extension, so a
+    // failed load cannot leave a `/mode <label>` that nobody defines.
+    for (const label of ext.modes) {
+      __pir_host.unregisterMode(label);
+    }
     // JS-owned callbacks of the failed extension are discarded too (parity
     // with the toolLoadoutHooks cleanup above).
     unindexExtensionHandlers(extId);
@@ -3714,6 +3785,7 @@ globalThis.__pir_loadExtension = async (extIdRaw, moduleName, path) => {
     ext.flags = {};
     ext.shortcuts = {};
     ext.virtualModels.clear();
+    ext.modes.clear();
     ext.eventUnsubs.length = 0;
     // Clear JS-owned provider callback slots owned by this extension.
     for (const table of [
@@ -3810,10 +3882,23 @@ function exportUserBashResult(result) {
   if (result.operations === undefined) return result;
   const exec = result.operations && result.operations.exec;
   if (typeof exec !== "function") return result;
-  // Runtime-unique: the host's sink registry is process-wide, so two
-  // concurrent runtimes must never mint the same token.
-  const token = `bash-op-${Math.random().toString(36).slice(2)}-${++state.nextBashOperationsId}`;
+  // Host-owned token: only a token minted by `mintBashOperationsToken` can be
+  // claimed by the executor, so two runtimes cannot collide and a script
+  // cannot mint a token over one of its own.
+  const token = String(__pir_host.mintBashOperationsToken());
   state.bashOperationsHooks[token] = { exec };
+  state.bashOperationsOrder.push(token);
+  // Bounded table: a handler that exports operations the host never executes
+  // (an aborted command, a caller that stopped waiting, a flood of handler
+  // results) must not pin closures for the runtime's lifetime. Evict the
+  // oldest registration once the cap is exceeded; a token evicted before its
+  // execution reports the honest "no custom bash operations registered"
+  // failure instead of running a closure forever retained.
+  const BASH_OPERATIONS_HOOK_CAP = 64;
+  while (state.bashOperationsOrder.length > BASH_OPERATIONS_HOOK_CAP) {
+    const oldest = state.bashOperationsOrder.shift();
+    delete state.bashOperationsHooks[oldest];
+  }
   return { operations: { __pirBashOperations: token } };
 }
 
@@ -3824,7 +3909,8 @@ function exportUserBashResult(result) {
 // synchronously through the `bashOperationData` host fn (a plain sink
 // append — no re-entry into the extension actor), so `onData` keeps its
 // streaming contract.
-globalThis.__pir_runBashOperations = async (token, requestJson) => {
+globalThis.__pir_runBashOperations = async (token, requestJson, dispatchEpoch) =>
+  withDispatchEpoch(dispatchEpoch, async () => {
   const entry = state.bashOperationsHooks[token];
   if (!entry || typeof entry.exec !== "function") {
     return JSON.stringify({ error: `No custom bash operations registered for token ${token}` });
@@ -3861,11 +3947,18 @@ globalThis.__pir_runBashOperations = async (token, requestJson) => {
     const exitCode = out && typeof out.exitCode === "number" ? out.exitCode : null;
     return JSON.stringify({ exitCode });
   } catch (error) {
-    return JSON.stringify({ error: error && error.message ? error.message : String(error) });
+    // Structured cancellation: only an AbortError counts. A generic error
+    // whose text happens to mention "abort" is a real failure, not a caller
+    // cancellation.
+    const cancelled = !!(error && error.name === "AbortError");
+    return JSON.stringify({
+      error: error && error.message ? error.message : String(error),
+      cancelled,
+    });
   } finally {
     delete state.bashOperationsHooks[token];
   }
-};
+  });
 
 // Release an exported operations token without running it (the host aborted
 // before execution): the closure must not stay reachable for the runtime's
@@ -3874,6 +3967,45 @@ globalThis.__pir_releaseBashOperations = (token) => {
   delete state.bashOperationsHooks[token];
   return "";
 };
+
+// Test probe: how many exported operations closures are currently retained.
+globalThis.__pir_bashOperationCount = () =>
+  Object.keys(state.bashOperationsHooks).length;
+
+// Run `fn` with a dispatch epoch on the host's epoch stack for the WHOLE async
+// body (awaits included). The host's caller-side timeout marks the epoch
+// abandoned, so a continuation that resumes after the caller stopped waiting
+// still tags its `pi.*` / `ctx.ui.*` side effects with that epoch and the host
+// drops them instead of applying them to a later run.
+async function withDispatchEpoch(dispatchEpoch, fn) {
+  // The tool entry passes a number; the string entries pass the decimal form
+  // (their rquickjs signatures are string-only). Accept both.
+  const parsed =
+    typeof dispatchEpoch === "number" ? dispatchEpoch : Number(dispatchEpoch);
+  const epoch = Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+  const track =
+    epoch !== 0 &&
+    typeof __pir_host !== "undefined" &&
+    typeof __pir_host.enterDispatch === "function";
+  if (track) {
+    try {
+      __pir_host.enterDispatch(epoch);
+    } catch {
+      // Side-effect tagging is best-effort; dispatch behavior is not.
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (track) {
+      try {
+        __pir_host.exitDispatch(epoch);
+      } catch {
+        // Best-effort, same as the enter call.
+      }
+    }
+  }
+}
 
 // One handler invocation, timed for `PI_TIMING=1` and tagged with its
 // dispatch epoch. The elapsed time includes every `await` inside the handler
@@ -5036,14 +5168,17 @@ globalThis.__pir_callTool = async (toolName, toolCallId, paramsJson) =>
 
 // Native (JSON-free) tool entry: params arrive as a live object and the result
 // object goes back through the value bridge, no stringify/parse at the seam.
-globalThis.__pir_nativeCallTool = async (toolName, toolCallId, params) =>
-  await callToolCore(toolName, toolCallId, params);
+// `dispatchEpoch` tags the whole tool body (awaits included) so a caller-side
+// timeout drops its late side effects.
+globalThis.__pir_nativeCallTool = async (toolName, toolCallId, params, dispatchEpoch) =>
+  withDispatchEpoch(dispatchEpoch, async () => await callToolCore(toolName, toolCallId, params));
 
 // ---------------------------------------------------------------------------
 // Command dispatch (first registration wins)
 // ---------------------------------------------------------------------------
 
-globalThis.__pir_dispatchCommand = async (name, args, extIdJson, invocationName) => {
+globalThis.__pir_dispatchCommand = async (name, args, extIdJson, invocationName, dispatchEpoch) =>
+  withDispatchEpoch(dispatchEpoch, async () => {
   let entry = null;
   let extId = null;
   // The unified host registry resolves duplicate command names to
@@ -5078,7 +5213,7 @@ globalThis.__pir_dispatchCommand = async (name, args, extIdJson, invocationName)
     const message = error && error.message ? error.message : String(error);
     return JSON.stringify({ ok: false, error: message, extId: Number(extId) });
   }
-};
+  });
 
 // ---------------------------------------------------------------------------
 // `withSession` callback invocation (upstream ReplacedSessionContext,
@@ -5151,7 +5286,8 @@ globalThis.__pir_callSessionSetup = async (tokenJson) =>
 // registrant for the key — upstream getShortcuts overwrites, runner.ts:712).
 // ---------------------------------------------------------------------------
 
-globalThis.__pir_dispatchShortcut = async (key) => {
+globalThis.__pir_dispatchShortcut = async (key, dispatchEpoch) =>
+  withDispatchEpoch(dispatchEpoch, async () => {
   const meta = state.shortcutMeta[key];
   const metaExt = meta !== undefined ? state.extensions[meta.extId] : undefined;
   const entry = metaExt && metaExt.status === "active" ? metaExt.shortcuts[key] : undefined;
@@ -5168,7 +5304,7 @@ globalThis.__pir_dispatchShortcut = async (key) => {
     const message = error && error.message ? error.message : String(error);
     return JSON.stringify({ ok: false, error: message, extId: Number(extId) });
   }
-};
+  });
 
 // ---------------------------------------------------------------------------
 // Renderer + completion callbacks (TUI consumption of registerMessageRenderer

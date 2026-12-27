@@ -46,7 +46,6 @@ use crate::session_manager::types::ms_from_iso;
 use crate::session_manager::{ContextEditEntry, FileEntry, SessionManager};
 use pir_ai_types::{Message, Model, Usage};
 
-use super::algorithm::estimate_message_tokens;
 use super::{
     compute_file_lists, extract_file_ops_from_messages, format_file_operations, CompactionConfig,
     CompleteFn, FileOperations,
@@ -328,7 +327,7 @@ pub fn prepare_branch_entries(entries: &[FileEntry], token_budget: u64) -> Branc
         // Extract file ops from assistant messages (tool calls).
         extract_file_ops_from_messages(std::slice::from_ref(&message), &mut file_ops);
 
-        let tokens = estimate_message_tokens(&message);
+        let tokens = pir_ai_types::estimate_message_tokens_pi(&message);
 
         // Check the budget before adding.
         if token_budget > 0 && total_tokens + tokens > token_budget {

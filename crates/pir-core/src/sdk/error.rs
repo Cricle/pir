@@ -124,8 +124,13 @@ impl SdkError {
             // the session both reject before the run starts, and both are
             // reported as the catch-all `Other` so a caller matching
             // `SdkError::Session` keeps meaning "the transcript could not be
-            // opened/read/written".
-            if text.contains("already streaming") || text.contains("compaction is in progress") {
+            // opened/read/written". The typed `SessionBusyError` the session
+            // claim returns carries the distinction (walk the chain, so a
+            // context layer cannot hide it).
+            if error
+                .chain()
+                .any(|cause| cause.is::<crate::agent_session::SessionBusyError>())
+            {
                 return Self::Other(text);
             }
             return Self::Session(text);

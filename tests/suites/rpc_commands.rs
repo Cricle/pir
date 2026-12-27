@@ -506,6 +506,72 @@ fn rpc_get_commands_lists_native_builtin_commands() {
     wait_or_kill(&mut child);
 }
 
+/// The RPC `reload` command reaches `AgentSession::reload` and answers the
+/// outcome flags instead of `Unknown command`.
+#[test]
+fn rpc_reload_runs_the_session_reload() {
+    let (mut child, mut reader, mut stdin) = spawn_rpc_with_args(&[
+        "--only-builtin",
+        "-e",
+        "builtin:todo",
+        "--no-session",
+        "--no-context-files",
+    ]);
+    send(&mut stdin, r#"{"type":"create","id":"c-reload"}"#);
+    let created = read_response(&mut reader, "create");
+    assert_eq!(created["success"], true, "{created}");
+    send(&mut stdin, r#"{"type":"reload","id":"r1"}"#);
+    let response = read_response(&mut reader, "reload");
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(
+        response["data"]["nativePluginsReloaded"], true,
+        "{response}"
+    );
+    assert!(
+        response["data"].get("extensionsReloaded").is_some(),
+        "{response}"
+    );
+    // The session survived the reload: another control command still answers.
+    send(&mut stdin, r#"{"type":"abort","id":"r2"}"#);
+    let after = read_response(&mut reader, "abort");
+    assert_eq!(after["success"], true, "{after}");
+    drop(stdin);
+    wait_or_kill(&mut child);
+}
+
+/// The RPC `slash-command` runs a registered plugin command and answers the
+/// phone-shaped `{source, text}` payload (the pool child's `/mode` path).
+#[test]
+fn rpc_slash_command_runs_a_plugin_command() {
+    let (mut child, mut reader, mut stdin) = spawn_rpc_with_args(&[
+        "--only-builtin",
+        "-e",
+        "builtin:phone",
+        "--no-session",
+        "--no-context-files",
+    ]);
+    send(&mut stdin, r#"{"type":"create","id":"c-slash"}"#);
+    let created = read_response(&mut reader, "create");
+    assert_eq!(created["success"], true, "{created}");
+    // `/phone-status` is a native builtin command with no UI dependency; the
+    // reply carries the phone-shaped `{source,text}` payload.
+    send(
+        &mut stdin,
+        r#"{"type":"slash-command","id":"s1","text":"/phone-status"}"#,
+    );
+    let response = read_response(&mut reader, "slash_command");
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["source"], "extension", "{response}");
+    assert!(
+        response["data"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Pi Phone")),
+        "{response}"
+    );
+    drop(stdin);
+    wait_or_kill(&mut child);
+}
+
 #[test]
 fn rpc_set_model_and_bash_report_errors_not_crashes() {
     let (mut child, mut reader, mut stdin) = spawn_rpc();

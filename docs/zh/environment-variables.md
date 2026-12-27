@@ -37,13 +37,13 @@
 |---|---|
 | `PIR_TOOL_EXECUTION` / `PIR_MAX_PARALLEL_TOOLS` / `PIR_FAIL_FAST` | 工具执行模式覆盖 / 并行工具批次上限 / 工具批次快速失败 |
 | `PI_BASH_COMMAND` | 由 pir 设置，不作为用户配置读取。Windows 的 Git Bash 下解析出的 `ShellConfig` 用 `env` 命令传输：长命令追加到 argv 会撑爆 Win32 命令行，所以 shell 以 `-c` runner 启动，先 eval 这个变量再 unset，子进程因此永不继承该命令。其他 shell 直接把命令作为末尾的 `-c` 参数。该传输上的排队 job spec 不带 `command`，命令文本改由这个变量交接（见 [sessions-and-jobs.md](sessions-and-jobs.md)） |
-| `PIR_MAX_TURNS` | print/RPC/server 的每 prompt 轮次上限（默认 1000；一个轮次 = 一次模型请求，而非一次 tool call）。只接受正整数；`0`/无效值保持默认。SDK 的 `AgentBuilder` 有自己的固定 1000 默认值，原生 `CreateAgentSessionOptions` 默认为 100；两者都不读此变量。TUI 忽略它，保持其 100 轮上限 |
+| `PIR_MAX_TURNS` | print/RPC/server 的每 prompt 轮次上限（默认 1000；一个轮次 = 一次模型请求，而非一次 tool call）。只接受正整数；`0`/无效值保持默认。SDK 的 `AgentBuilder` 与原生 `CreateAgentSessionOptions` 都默认 1000；两者都不读此变量。TUI 忽略它，使用同样的 1000 轮上限 |
 | `PIR_CODEMODE_WORKER=0` | 禁用 codemode worker 进程（改用线程回退） |
 | `PI_CODEMODE_MAX_WORKERS` | 整个进程中所有 session 同时存活的最大 codemode worker 进程数（默认 `2`）。正整数覆盖；`0`、负数或无效值保持默认。每次准入时都会读取，因此宿主可在运行时提高。后续脚本会等待空闲 worker；当一个进程运行多个 session（例如进程内 subagent）时应提高该值 |
 | `PIR_CODEMODE_TIMEOUT_MS` / `PIR_CODEMODE_MAX_OUTPUT_CHARS` / `PIR_CODEMODE_MAX_OUTPUT_ITEMS` | Codemode 沙箱限制 |
 | `PIR_CODEMODE_MEMORY_MB` | Codemode 沙箱堆上限覆盖（`0` = 不设上限；默认 128） |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | `edit`、图像解码和 grep 上下文读取的整文件源代码上限（默认 67108864 = 64 MiB；`read` 为流式读取，不受此限）。正整数覆盖；`0`/格式错误时回退而非禁用该保护 |
-| `PIR_READ_BEFORE_EDIT` | 对已存在文件的 `edit`/`write` 门控：`off`（不检查）、`warn`（继续但给出警告）、`edit-warn`（对部分/过期读取，edit 可继续但给出警告；write 保持严格）、`edit-partial`（部分、过期或从未读取时 edit 继续但给出警告；`write` 保持严格；默认），或 `enforce`（拒绝任何不完整读取）。不区分大小写；`0`/`false`/`disabled` = `off`，`warning` = `warn`；未设置/无法识别 = balanced 和 efficient 下均为 `edit-partial`。部分读取仍须未被修改（mtime/size）；新文件写入绕过该检查；成功的写入/编辑会刷新台账；在 session 构建时解析一次 |
+| `PIR_READ_BEFORE_EDIT` | 对已存在文件的 `edit`/`write` 门控：`off`（不检查）、`warn`（继续但给出警告）、`edit-warn`（对部分/过期读取，edit 可继续但给出警告；write 保持严格）、`edit-partial`（部分、过期或从未读取时 edit 继续但给出警告；`write` 保持严格；默认），或 `enforce`（拒绝任何不完整读取）。不区分大小写；`0`/`false`/`disabled` = `off`，`warning` = `warn`；未设置/无法识别 = balanced 和 efficient 下均为 `off`。部分读取仍须未被修改（mtime/size）；新文件写入绕过该检查；成功的写入/编辑会刷新台账；在 session 构建时解析一次 |
 | `PIR_TOOL_OUTPUT_MAX_LINES` / `PIR_TOOL_OUTPUT_MAX_BYTES` | `read`/`bash` 输出截断上限。正整数覆盖；否则 `PIR_PERF_PROFILE=efficient` 使用 1,000 行 / 24 KiB，其他 profile 使用历史的 2,000 行 / 50 KiB。`read` 的继续提示脚注和 `bash` 的尾部脚注会报告生效的限制 |
 | `PIR_NATIVE_FALLBACK=0` | 禁用 `pir grep\|sed` 回退到系统工具（`0`/`false`；未设置或任何其他值保持启用） |
 | `PIR_CONTEXT_MODE_ROUTING` / `PIR_CONTEXT_MODE_INDEX_RESULTS` | `context-mode` 的 `tool_call` 路由 / `tool_result` 自动索引。两者默认开启；由 `0`、`false`、`off` 或 `no` 禁用（未设置或任何其他值保持开启） |
@@ -154,6 +154,8 @@
 | `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | 同时驻留内存的 session 数上限（默认 `100000`）。正整数覆盖；格式错误保持默认 |
 | `PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES` | 每客户端出站队列上限（默认 `16777216` = 16 MiB） |
 | `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | 等待 agent 回复的命令上限（默认 `100000`） |
+| `PIR_PHONE_VAPID_PRIVATE_KEY` | 可选的 Web Push VAPID P-256 私钥（base64url 标量）。未设置时 relay 首次启动生成并写入 `<data-dir>/vapid.json` |
+| `PIR_PHONE_VAPID_SUBJECT` | 可选的 VAPID `sub` 声明（`mailto:` 地址或 URL），默认 `mailto:admin@localhost` |
 
 ## 诊断（内部）
 

@@ -10,6 +10,7 @@ export function clearAutocompleteSuggestions() {
   }
   state.autocompleteContext = null;
   state.autocompleteItems = [];
+  state.autocompleteIndex = 0;
   el.commandStrip.classList.add("hidden");
   el.commandStrip.innerHTML = "";
   scheduleComposerLayoutSync();
@@ -19,19 +20,22 @@ export function renderAutocompleteItems(items = []) {
   state.autocompleteItems = items;
 
   if (!items.length) {
+    state.autocompleteIndex = 0;
     el.commandStrip.classList.add("hidden");
     el.commandStrip.innerHTML = "";
     scheduleComposerLayoutSync();
     return;
   }
 
+  state.autocompleteIndex = Math.max(0, Math.min(state.autocompleteIndex || 0, items.length - 1));
   el.commandStrip.innerHTML = items.map((item, index) => `
-    <button class="command-chip secondary" data-autocomplete-index="${index}" title="${escapeAttribute(item.title || item.description || item.label || "")}">
+    <button class="command-chip secondary${index === state.autocompleteIndex ? " is-active" : ""}" data-autocomplete-index="${index}" title="${escapeAttribute(item.title || item.description || item.label || "")}">
       <span>${escapeHtml(item.label || "")}</span>
       <span class="source">${escapeHtml(item.badge || "")}</span>
     </button>
   `).join("");
   el.commandStrip.classList.remove("hidden");
+  el.commandStrip.querySelector(".is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   scheduleComposerLayoutSync();
 }
 

@@ -79,13 +79,13 @@ impl AgentTool for WriteTool {
         "write"
     }
     fn description(&self) -> &'static str {
-        "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Set append:true to add to an existing file instead. Automatically creates parent directories."
+        "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
     }
     fn prompt_snippet(&self) -> Option<String> {
         Some("Create or overwrite files".to_owned())
     }
     fn prompt_guidelines(&self) -> Vec<String> {
-        vec!["Use write for new files or complete rewrites; set append:true to add to an existing file.".to_owned()]
+        vec!["Use write only for new files or complete rewrites.".to_owned()]
     }
     fn is_mutation_tool(&self) -> bool {
         true
@@ -98,8 +98,7 @@ impl AgentTool for WriteTool {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Path to the file to write (relative or absolute)" },
-                "content": { "type": "string", "description": "Content to write to the file" },
-                "append": { "type": "boolean", "description": "Append to the existing file instead of replacing it (creates the file when missing)" }
+                "content": { "type": "string", "description": "Content to write to the file" }
             },
             "required": ["path", "content"]
         }))
@@ -118,10 +117,6 @@ impl AgentTool for WriteTool {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let append = args
-            .get("append")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
         // Read-before-edit: overwriting an existing regular file requires a
         // full, unchanged read in this session. Creating a new file is always
         // allowed (the gate helper stats the target and skips missing paths).
@@ -148,11 +143,6 @@ impl AgentTool for WriteTool {
         Box::pin(async move {
             if aborted {
                 return ToolResult::error("Operation aborted");
-            }
-            if append && (operations.is_some() || remote.is_some()) {
-                return ToolResult::error(
-                    "append is only supported for the local filesystem write path",
-                );
             }
             if let Some(operations) = operations {
                 let result = write_with_operations(operations, &cwd, &path, &content, signal).await;
@@ -188,58 +178,8 @@ impl AgentTool for WriteTool {
                     ));
                 }
             };
-            let payload: std::borrow::Cow<'_, [u8]> = if append {
-                use tokio::io::AsyncReadExt;
-                // Do not let append materialize an arbitrarily large existing
-                // file just to add a suffix. The resulting file must fit the
-                // same source ceiling as edit/read paths.
-                let limit = super::util::max_source_bytes();
-                let mut existing = Vec::new();
-                match target.open_read() {
-                    Ok(file) => {
-                        match file.metadata() {
-                            Ok(metadata) if metadata.len() > limit => {
-                                return ToolResult::error(format!(
-                                    "Cannot append to '{path}': {}",
-                                    super::util::source_limit_error(metadata.len())
-                                ));
-                            }
-                            Err(error) => {
-                                return ToolResult::error(format!(
-                                    "Cannot append to '{path}': {}",
-                                    error
-                                ));
-                            }
-                            _ => {}
-                        }
-                        if let Err(error) = tokio::fs::File::from_std(file)
-                            .read_to_end(&mut existing)
-                            .await
-                        {
-                            return ToolResult::error(format!(
-                                "Cannot append to '{path}': {}",
-                                error
-                            ));
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return ToolResult::error(format!("Cannot append to '{path}': {}", error))
-                    }
-                }
-                if existing.len().saturating_add(content.len()) as u64 > limit {
-                    return ToolResult::error(format!(
-                        "Cannot append to '{path}': resulting file exceeds {} bytes",
-                        limit
-                    ));
-                }
-                existing.extend_from_slice(content.as_bytes());
-                std::borrow::Cow::Owned(existing)
-            } else {
-                // `content` is already owned; only the append path needs a
-                // second buffer, so the overwrite path borrows it.
-                std::borrow::Cow::Borrowed(content.as_bytes())
-            };
+            let payload: std::borrow::Cow<'_, [u8]> =
+                std::borrow::Cow::Borrowed(content.as_bytes());
             checkpoint_before_mutation(&checkpoint_ctx, "write", &mutation_paths).await;
             match target
                 .write_atomically(&payload, signal.as_ref(), LOCAL_WRITE_CHUNK_BYTES)
@@ -261,9 +201,8 @@ impl AgentTool for WriteTool {
                             ),
                         }
                     }
-                    let verb = if append { "appended to" } else { "wrote to" };
                     super::util::append_read_gate_warning(
-                        ToolResult::ok(format!("Successfully {verb} {path}")),
+                        ToolResult::ok(format!("Successfully wrote to {path}")),
                         gate_warning,
                     )
                 }

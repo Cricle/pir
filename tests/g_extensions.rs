@@ -9,6 +9,10 @@ mod codemode_strict;
 mod codemode_worker;
 #[path = "suites/extensions_audit_fixes.rs"]
 mod extensions_audit_fixes;
+// Caller-side budgets must bound the JS body (dispatch epochs), not only the
+// mailbox wait.
+#[path = "suites/extension_command_epochs.rs"]
+mod extension_command_epochs;
 #[path = "suites/extensions_events.rs"]
 mod extensions_events;
 #[path = "suites/extensions_jit.rs"]

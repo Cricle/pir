@@ -821,14 +821,12 @@ pub fn settings_schema() -> Value {
                 "commandTimeoutMs": non_negative_safe_integer(
                     Some(
                         "Default timeout in milliseconds for a bash/powershell command that \
-                         does not pass its own timeout. Unset applies 120000 (120 seconds), a \
-                         deliberate deviation from upstream's no-default-timeout so one hung \
-                         command cannot consume an entire run; set 0 to restore upstream \
-                         semantics. An explicit per-call timeout always wins. When exceeded, \
-                         the command's process tree is killed and the tool returns an error \
-                         naming this setting.",
+                         does not pass its own timeout. Unset (or 0) means no default timeout, \
+                         matching upstream pi. An explicit per-call timeout always wins. When \
+                         exceeded, the command's process tree is killed and the tool returns an \
+                         error naming this setting.",
                     ),
-                    Some(crate::config::settings::DEFAULT_COMMAND_TIMEOUT_MS),
+                    Some(0),
                 ),
                 "broadSearchGuard": bool_prop_with_default(
                     "Reject obvious whole-filesystem searches (`find /`, recursive grep/rg over /tmp or the home directory) before spawning a shell. Default true; set false to disable the guard.",

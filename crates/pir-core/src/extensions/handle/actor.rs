@@ -239,13 +239,29 @@ pub(super) fn run_actor(
                         name,
                         call_id,
                         params,
+                        epoch,
                         reply,
                     } => {
                         let runtime = current_runtime(&runtime);
                         match runtime {
                             Some(runtime) => {
-                                let _ =
-                                    reply.send(runtime.call_tool(&name, &call_id, &params).await);
+                                // A command whose caller stopped waiting while
+                                // it sat in the mailbox must not run its JS at
+                                // all: the epoch is already abandoned.
+                                if runtime.is_dispatch_abandoned(epoch) {
+                                    runtime.clear_abandoned_dispatch(epoch);
+                                    let _ = reply.send(Err(anyhow::anyhow!(
+                                        "tool `{name}` was abandoned before it started"
+                                    )));
+                                } else {
+                                    let result = crate::extensions::runtime::with_dispatch_epoch(
+                                        epoch,
+                                        runtime.call_tool_with_epoch(&name, &call_id, &params, epoch),
+                                    )
+                                    .await;
+                                    runtime.purge_abandoned_dispatch(epoch);
+                                    let _ = reply.send(result);
+                                }
                             }
                             None => {
                                 let _ = reply
@@ -299,18 +315,45 @@ pub(super) fn run_actor(
                     Command::CallBashOperations {
                         token,
                         request,
+                        epoch,
                         reply,
                     } => {
                         let runtime = current_runtime(&runtime);
                         match runtime {
                             Some(runtime) => {
-                                let _ = reply
-                                    .send(runtime.call_bash_operations(&token, &request).await);
+                                if runtime.is_dispatch_abandoned(epoch) {
+                                    runtime.clear_abandoned_dispatch(epoch);
+                                    // The JS body never ran, so its `finally`
+                                    // cannot drop the exported closure: release
+                                    // it before reporting the abandonment.
+                                    runtime.release_bash_operations(&token).await;
+                                    let _ = reply.send(Err(
+                                        pir_js_runtime::user_bash_sink::BashOperationsError::timed_out(
+                                            "custom bash operations were abandoned before they started",
+                                        ),
+                                    ));
+                                } else {
+                                    let result = crate::extensions::runtime::with_dispatch_epoch(
+                                        epoch,
+                                        runtime.call_bash_operations_with_epoch(&token, &request, epoch),
+                                    )
+                                    .await;
+                                    runtime.purge_abandoned_dispatch(epoch);
+                                    let _ = reply.send(result);
+                                }
                             }
                             None => {
-                                let _ =
-                                    reply.send(Err("extension runtime is reloading".to_owned()));
+                                let _ = reply.send(Err(
+                                    pir_js_runtime::user_bash_sink::BashOperationsError::unavailable(
+                                        "extension runtime is reloading",
+                                    ),
+                                ));
                             }
+                        }
+                    }
+                    Command::ReleaseBashOperations { token } => {
+                        if let Some(runtime) = current_runtime(&runtime) {
+                            runtime.release_bash_operations(&token).await;
                         }
                     }
                     Command::RunSlash {
@@ -318,21 +361,32 @@ pub(super) fn run_actor(
                         args,
                         ext_id,
                         invocation_name,
+                        epoch,
                         reply,
                     } => {
                         let runtime = current_runtime(&runtime);
                         match runtime {
                             Some(runtime) => {
-                                let _ = reply.send(
-                                    runtime
-                                        .dispatch_command_for_ext(
+                                if runtime.is_dispatch_abandoned(epoch) {
+                                    runtime.clear_abandoned_dispatch(epoch);
+                                    let _ = reply.send(Err(anyhow::anyhow!(
+                                        "command `{name}` was abandoned before it started"
+                                    )));
+                                } else {
+                                    let result = crate::extensions::runtime::with_dispatch_epoch(
+                                        epoch,
+                                        runtime.dispatch_command_for_ext_with_epoch(
                                             &name,
                                             &args,
                                             ext_id,
                                             &invocation_name,
-                                        )
-                                        .await,
-                                );
+                                            epoch,
+                                        ),
+                                    )
+                                    .await;
+                                    runtime.purge_abandoned_dispatch(epoch);
+                                    let _ = reply.send(result);
+                                }
                             }
                             None => {
                                 let _ = reply
@@ -340,11 +394,24 @@ pub(super) fn run_actor(
                             }
                         }
                     }
-                    Command::InvokeShortcut { key, reply } => {
+                    Command::InvokeShortcut { key, epoch, reply } => {
                         let runtime = current_runtime(&runtime);
                         match runtime {
                             Some(runtime) => {
-                                let _ = reply.send(runtime.invoke_shortcut(&key).await);
+                                if runtime.is_dispatch_abandoned(epoch) {
+                                    runtime.clear_abandoned_dispatch(epoch);
+                                    let _ = reply.send(Err(anyhow::anyhow!(
+                                        "shortcut `{key}` was abandoned before it started"
+                                    )));
+                                } else {
+                                    let result = crate::extensions::runtime::with_dispatch_epoch(
+                                        epoch,
+                                        runtime.invoke_shortcut_with_epoch(&key, epoch),
+                                    )
+                                    .await;
+                                    runtime.purge_abandoned_dispatch(epoch);
+                                    let _ = reply.send(result);
+                                }
                             }
                             None => {
                                 let _ = reply

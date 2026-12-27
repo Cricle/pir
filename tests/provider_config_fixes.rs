@@ -19,8 +19,9 @@ use pir::ai::providers::config_value::{
     clear_config_value_cache, execute_command_with_timeout, resolve_config_value_in,
 };
 use pir::ai::providers::{
-    catalog, load_pi_config_with, load_pi_config_with_in, load_pi_environment_in, merge_pi_config,
-    parse_models_json_layer_at, parse_pi_config, CatalogProviderEntry,
+    catalog, load_pi_config_with, load_pi_config_with_in, load_pi_environment_in,
+    load_pi_environment_with_settings, merge_pi_config, parse_models_json_layer_at,
+    parse_pi_config, take_models_json_load_warning, CatalogProviderEntry,
 };
 use pir::ai::types::{Model, ModelCost, ModelCostRates};
 
@@ -1251,4 +1252,174 @@ async fn copilot_fetches_model_catalog_and_enables_policy_models() {
             .map(|ids| ids.len()),
         Some(2)
     );
+}
+
+// ---------------------------------------------------------------------------
+// The environment loader follows the manager's agent dir
+// ---------------------------------------------------------------------------
+
+/// `load_pi_environment_with_settings` must resolve `models.json`, the
+/// `!command`/`$ENV` key templates, and the auth store from the settings
+/// manager's global dir. It previously re-resolved the process agent dir, so
+/// an explicit manager (SDK/embedder/TUI started with `--agent-dir`) loaded
+/// the process environment's model configuration instead of its own.
+#[test]
+fn environment_with_settings_reads_the_managers_global_dir() {
+    let dir = temp_dir("settings-manager-global");
+    let project = temp_dir("settings-manager-project");
+    std::fs::write(dir.join("manager-key.txt"), "manager-dir-key").expect("write key file");
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"defaultProvider":"manager-scope","defaultModel":"manager-scope-large"}"#,
+    )
+    .expect("write settings.json");
+    std::fs::write(
+        dir.join("models.json"),
+        r#"{
+  "defaultProvider": "manager-scope",
+  "defaultModel": "manager-scope-large",
+  "providers": {
+    "manager-scope": {
+      "name": "Manager Scope",
+      "apiKey": "!cat \"$PIR_AGENT_DIR/manager-key.txt\"",
+      "models": [{ "id": "manager-scope-large", "name": "Manager Large" }]
+    }
+  }
+}"#,
+    )
+    .expect("write models.json");
+
+    let manager =
+        pir::config::settings::SettingsManager::load(&dir, &project.join(".pi"), &project, false);
+    let environment =
+        load_pi_environment_with_settings(&manager).expect("environment load must not fail");
+
+    assert_eq!(
+        environment.settings.default_provider.as_deref(),
+        Some("manager-scope")
+    );
+    assert!(
+        environment
+            .models
+            .iter()
+            .any(|model| model.provider == "manager-scope" && model.id == "manager-scope-large"),
+        "the manager's models.json must provide the model"
+    );
+    assert_eq!(
+        environment
+            .api_keys
+            .get("manager-scope")
+            .map(String::as_str),
+        Some("manager-dir-key"),
+        "the !command key template runs against the manager's agent dir"
+    );
+
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A malformed manager `models.json` reports the path that was actually read,
+/// not the process agent dir's.
+#[test]
+fn environment_with_settings_reports_the_managers_models_json_path() {
+    if crate::common::skip_without_nextest("provider_config_fixes::environment_models_json_path") {
+        return;
+    }
+    let dir = temp_dir("settings-manager-malformed");
+    let project = temp_dir("settings-manager-malformed-project");
+    std::fs::write(dir.join("models.json"), "{ this is not json").expect("write models.json");
+    let manager =
+        pir::config::settings::SettingsManager::load(&dir, &project.join(".pi"), &project, false);
+    // A typo degrades to the empty layer (PIR-BIN-098); the recorded warning
+    // names the explicit file.
+    let _environment =
+        load_pi_environment_with_settings(&manager).expect("environment load must not fail");
+    let warning = take_models_json_load_warning().expect("a malformed models.json is recorded");
+    assert!(
+        warning.contains(&dir.join("models.json").display().to_string()),
+        "the diagnostic must name the manager's file: {warning}"
+    );
+
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Claude Code compatibility bootstrap reads PROCESS variables, so it
+/// describes the process-default agent scope only. An explicit manager dir
+/// (SDK/embedder/TUI `--agent-dir`, test scratch dir) must not let ambient
+/// `ANTHROPIC_*` values override its models or base URL.
+#[test]
+fn explicit_manager_dir_ignores_the_process_claude_environment() {
+    if crate::common::skip_without_nextest(
+        "provider_config_fixes::explicit_manager_ignores_claude_env",
+    ) {
+        return;
+    }
+    let _pin = crate::common::ProcessEnvPin::isolate(
+        &[
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+        ],
+        &[
+            ("ANTHROPIC_BASE_URL", "https://claude.invalid"),
+            ("ANTHROPIC_MODEL", "claude-env-only-model"),
+        ],
+    );
+    let dir = temp_dir("settings-manager-claude-env");
+    let project = temp_dir("settings-manager-claude-env-project");
+    let manager =
+        pir::config::settings::SettingsManager::load(&dir, &project.join(".pi"), &project, false);
+    let environment =
+        load_pi_environment_with_settings(&manager).expect("environment load must not fail");
+
+    assert!(
+        !environment
+            .models
+            .iter()
+            .any(|model| model.id == "claude-env-only-model"),
+        "an explicit manager dir must not add the process ANTHROPIC_MODEL: {:?}",
+        environment
+            .models
+            .iter()
+            .filter(|model| model.provider == "anthropic")
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        environment
+            .models
+            .iter()
+            .filter(|model| model.provider == "anthropic")
+            .all(|model| model.base_url != "https://claude.invalid"),
+        "an explicit manager dir must not inherit ANTHROPIC_BASE_URL"
+    );
+
+    // The fully explicit loader (session runtime, MCP auth, has_auth checks)
+    // must apply the SAME rule: the directory is explicit, so the process
+    // Claude Code variables do not describe it.
+    let explicit = pir::ai::providers::load_pi_environment_in(&dir, Some(&project))
+        .expect("explicit environment load must not fail");
+    assert!(
+        !explicit
+            .models
+            .iter()
+            .any(|model| model.id == "claude-env-only-model"),
+        "load_pi_environment_in must not add the process ANTHROPIC_MODEL for an explicit dir"
+    );
+    assert!(
+        explicit
+            .models
+            .iter()
+            .filter(|model| model.provider == "anthropic")
+            .all(|model| model.base_url != "https://claude.invalid"),
+        "load_pi_environment_in must not inherit ANTHROPIC_BASE_URL for an explicit dir"
+    );
+
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&dir);
 }

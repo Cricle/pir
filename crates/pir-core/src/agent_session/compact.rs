@@ -224,8 +224,10 @@ impl AgentSession {
         let retry_observer = self.summarization_retry_observer(
             super::events::SummarizationRetrySource::Compaction { reason: "manual" },
         );
-        match compaction::with_summarization_retry(
+        match compaction::with_summarization_retry_policy(
             retry_observer,
+            self.session_settings().agent_retry_policy(),
+            Some(compaction_signal.clone()),
             self.compact_inner(custom_instructions, request_id, compaction_signal.clone()),
         )
         .await
@@ -834,6 +836,12 @@ impl AgentSession {
         // path, whose run-identity gate re-checks the storage before a
         // compaction can start.
         let snapshot_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // The session's settings directories, captured like every other read
+        // this closure needs: a `move` closure cannot borrow `self`, and
+        // `session_settings()` is a fresh load per call anyway (the same
+        // resolved settings the manual path reads).
+        let settings_agent_dir = self.agent_dir.clone();
+        let settings_cwd = self.cwd.clone();
         // The per-session slot `abort_compaction()` fires for a THRESHOLD
         // compaction; armed fresh at every trigger (see the body).
         let auto_cancel = Arc::clone(&self.auto_compaction_cancel);
@@ -875,6 +883,8 @@ impl AgentSession {
             let auto_cancel = Arc::clone(&auto_cancel);
             let gate = gate.clone();
             let run_session_id = run_session_id.clone();
+            let settings_agent_dir = settings_agent_dir.clone();
+            let settings_cwd = settings_cwd.clone();
             let live_session = live_session.clone();
             let fallback_complete = Arc::clone(&fallback_complete);
             Box::pin(async move {
@@ -1355,8 +1365,19 @@ impl AgentSession {
                                 reason: "threshold",
                             },
                         );
-                        match compaction::with_summarization_retry(
+                        match compaction::with_summarization_retry_policy(
                             retry_observer,
+                            super::runtime_loader::load_settings_for_in(
+                                &settings_agent_dir,
+                                &settings_cwd,
+                            )
+                            .agent_retry_policy(),
+                            // The summarizer request stops on EITHER signal;
+                            // the backoff sleep must wake on the same ones.
+                            Some(pir_ai_types::AbortSignal::any([
+                                signal.clone(),
+                                auto_signal.clone(),
+                            ])),
                             compaction::compact_with_preparation_refs(
                                 prepared, &model, complete, None,
                             ),

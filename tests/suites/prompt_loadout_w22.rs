@@ -243,11 +243,7 @@ fn modifier_and_exclude_selections_keep_the_active_set_order() {
 ///
 /// There is no read-before-write bullet: upstream pi has none, and the gate it
 /// would describe (`PIR_READ_BEFORE_EDIT`) is enforced by the tool itself.
-const PIR_ONLY_RULES: [&str; 3] = [
-    "Pass literal filesystem paths to read/edit/write; never use shell substitutions such as $(pwd) or backticks in path arguments",
-    "Run shell commands from the current working directory; never scan /, /tmp, the home directory, or an entire drive to find project files, and do not run recursive searches outside the project",
-    "Before finishing, re-read the task specification and verify it against the acceptance criteria the task itself states: the commands it names, the tests it references, and the edge cases its specification lists. Run those tests, not only the visible ones, and stop once they pass instead of expanding verification past what the task asks for",
-];
+const PIR_ONLY_RULES: [&str; 0] = [];
 
 fn rules_of(tools: &[ToolInfo]) -> Vec<String> {
     rules_of_with_rules(tools, PromptRuleOptions::default())
@@ -280,19 +276,20 @@ fn tool(name: &'static str) -> ToolInfo {
     ToolInfo::new(name, "probe tool")
 }
 
-/// read + bash + edit + write: all three bulge in, in this order, after the
-/// per-tool guidelines and before the two upstream fixed bullets.
+/// Upstream pi 1.8.0 `buildRules` has no pir-only bullets: the prompt carries
+/// the tool guidelines plus the two fixed tail bullets, and nothing else.
 #[test]
-fn pir_only_rules_appear_exactly_once_for_the_core_four() {
+fn pir_only_rules_are_absent_from_the_prompt() {
     let rules = rules_of(&[tool("read"), tool("bash"), tool("edit"), tool("write")]);
-    for rule in PIR_ONLY_RULES {
-        assert_eq!(
-            rules
-                .iter()
-                .filter(|candidate| candidate.as_str() == rule)
-                .count(),
-            1,
-            "`{rule}` must appear exactly once: {rules:#?}"
+    for removed in [
+        "Pass literal filesystem paths to read/edit/write",
+        "Run shell commands from the current working directory; never scan",
+        "Before finishing, re-read the task specification",
+        "Never sleep, spin, or busy-wait",
+    ] {
+        assert!(
+            !rules.iter().any(|rule| rule.contains(removed)),
+            "the pir-only bullet `{removed}` must not be rendered: {rules:#?}"
         );
     }
     // The upstream tail stays last (upstream `buildRules` ends with these two).
@@ -303,42 +300,7 @@ fn pir_only_rules_appear_exactly_once_for_the_core_four() {
     );
 }
 
-/// Tool-set gating: the read-gate pair needs a reader AND a mutation tool; the
-/// cwd rule needs a shell; the finish rule needs a mutation tool or a shell.
-/// A read-only selection must not pay for the mutation/shell rules (upstream
-/// gates its conditional rule the same way).
-#[test]
-fn pir_only_rules_are_gated_on_the_tools_that_trigger_them() {
-    // read only: none of the three (no mutation tool, no shell).
-    let read_only = rules_of(&[tool("read")]);
-    for rule in PIR_ONLY_RULES {
-        assert!(
-            !read_only.iter().any(|candidate| candidate == rule),
-            "a read-only selection must not carry `{rule}`: {read_only:#?}"
-        );
-    }
-
-    // bash only: the cwd rule and the finish rule.
-    let bash_only = rules_of(&[tool("bash")]);
-    assert!(bash_only.iter().any(|rule| rule == PIR_ONLY_RULES[1]));
-    assert!(bash_only.iter().any(|rule| rule == PIR_ONLY_RULES[2]));
-    assert!(!bash_only.iter().any(|rule| rule == PIR_ONLY_RULES[0]));
-
-    // read + edit: the literal-path rule and the finish rule, no shell rule.
-    let read_edit = rules_of(&[tool("read"), tool("edit")]);
-    assert!(read_edit.iter().any(|rule| rule == PIR_ONLY_RULES[0]));
-    assert!(read_edit.iter().any(|rule| rule == PIR_ONLY_RULES[2]));
-    assert!(!read_edit.iter().any(|rule| rule == PIR_ONLY_RULES[1]));
-}
-
 /// No read-before-write bullet, in any profile or tool set.
-///
-/// Upstream pi's `<rules>` has no such bullet, and pirate's old wording ("read
-/// it completely, no offset/limit") was obeyed literally on a measured bug
-/// hunt: whole 48 KB and 35 KB files entered the transcript, driving repeated
-/// compaction. The constraint itself still holds where it matters — `write` to
-/// a never-read file is refused by `PIR_READ_BEFORE_EDIT` — so the prose was
-/// pure cost with no gate behind it.
 #[test]
 fn no_read_before_write_bullet_is_rendered() {
     const REMOVED: &str = "Before overwriting a file with write, read it completely";
@@ -359,78 +321,14 @@ fn no_read_before_write_bullet_is_rendered() {
     }
 }
 
-/// The no-blind-wait efficiency rule is global: it applies to every tool set,
-/// including read-only and empty ones, because sleeping never helps anywhere.
+/// `PromptRuleOptions` no longer changes the rendered text: upstream
+/// `buildRules` has no profile-dependent bullet.
 #[test]
-fn no_blind_wait_rule_is_always_present_before_the_upstream_tail() {
-    const RULE: &str = "Never sleep, spin, or busy-wait to wait for unknown work or an external event; if a tool runs in the background, end your turn and wait for its result notification instead of wasting time, and otherwise use the available status tool or stop";
-    for tools in [
-        vec![],
-        vec![tool("read")],
-        vec![tool("bash"), tool("edit")],
-        vec![tool("bg_status"), tool("subagent")],
-    ] {
-        let rules = rules_of(&tools);
-        assert!(
-            rules.iter().any(|r| r == RULE),
-            "missing rule for {tools:?}: {rules:#?}"
-        );
-        let pos = rules.iter().position(|r| r == RULE).unwrap();
-        assert_eq!(
-            rules[rules.len() - 2],
-            "Be concise in your responses",
-            "upstream tail must stay last: {rules:#?}"
-        );
-        assert!(
-            pos < rules.len() - 2,
-            "rule must precede the tail: {rules:#?}"
-        );
-    }
-}
-
-/// The `efficient` performance profile omits ONLY the advisory finish rule.
-///
-/// The other two pir-only bullets mirror a hard tool/agent gate and must stay
-/// in every profile. The finish rule is purely advisory, and upstream
-/// `buildRules` (`system-prompt.ts:88-127`) has no equivalent bullet at all.
-/// `balanced` (the `PromptRuleOptions::default`) stays byte-identical.
-#[test]
-fn efficient_profile_omits_only_the_advisory_finish_rule() {
+fn prompt_rule_options_do_not_change_the_rendered_rules() {
     let core = [tool("read"), tool("bash"), tool("edit"), tool("write")];
     let balanced = rules_of_with_rules(&core, PromptRuleOptions { self_check: true });
     let efficient = rules_of_with_rules(&core, PromptRuleOptions { self_check: false });
-
-    for rule in &PIR_ONLY_RULES[..2] {
-        assert_eq!(
-            balanced
-                .iter()
-                .filter(|candidate| candidate.as_str() == *rule)
-                .count(),
-            1,
-            "balanced must keep the enforced rule `{rule}`: {balanced:#?}"
-        );
-        assert_eq!(
-            efficient
-                .iter()
-                .filter(|candidate| candidate.as_str() == *rule)
-                .count(),
-            1,
-            "efficient must keep the enforced rule `{rule}`: {efficient:#?}"
-        );
-    }
-    assert_eq!(
-        balanced
-            .iter()
-            .filter(|candidate| candidate.as_str() == PIR_ONLY_RULES[2])
-            .count(),
-        1,
-        "balanced must keep the advisory finish rule: {balanced:#?}"
-    );
-    assert!(
-        !efficient.iter().any(|rule| rule == PIR_ONLY_RULES[2]),
-        "efficient must omit the advisory finish rule: {efficient:#?}"
-    );
-    assert_eq!(efficient.len() + 1, balanced.len());
+    assert_eq!(balanced, efficient);
     assert_eq!(
         efficient[efficient.len() - 2],
         "Be concise in your responses"

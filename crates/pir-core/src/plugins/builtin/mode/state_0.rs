@@ -1,5 +1,51 @@
 use super::*;
 
+/// Pending approvals one mode may hold. At the cap a NEW request is refused
+/// with an actionable block reason; a pending record is never evicted to make
+/// room (the model would wait forever for a decision that no longer exists).
+const MAX_PENDING_APPROVALS: usize = 64;
+
+/// Total approval records kept in memory. The journal remains the full
+/// history; this only bounds the live vector, and trimming drops the oldest
+/// TERMINAL records first, never a pending one.
+const MAX_APPROVAL_RECORDS: usize = 256;
+
+/// The atomic outcome of asking for an approval.
+///
+/// The pending cap is checked inside the same `approvals` write lock that
+/// inserts (or reopens) the record, so concurrent nested/codemode dispatches
+/// cannot both pass a check-then-act race and exceed
+/// [`MAX_PENDING_APPROVALS`].
+pub(crate) enum ApprovalRequestOutcome {
+    Accepted {
+        id: String,
+        created: bool,
+    },
+    /// The queue is full; nothing was inserted and no existing record was
+    /// modified. The caller builds the actionable block reason.
+    QueueFull,
+}
+
+/// Trim terminal approval history down to [`MAX_APPROVAL_RECORDS`].
+///
+/// Pending records are always kept: they are live decisions the user still
+/// owes. Only when the vector is over the cap are the oldest terminal
+/// (approved/denied/expired) records dropped.
+fn trim_approval_history(approvals: &mut Vec<ApprovalRecord>) {
+    if approvals.len() <= MAX_APPROVAL_RECORDS {
+        return;
+    }
+    let mut excess = approvals.len() - MAX_APPROVAL_RECORDS;
+    approvals.retain(|record| {
+        if excess > 0 && !record.is_pending() {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 impl ModeState {
     pub(crate) fn new() -> Self {
         Self {
@@ -19,6 +65,9 @@ impl ModeState {
             approvals: RwLock::new(Vec::new()),
             allow_next_worker_ids: RwLock::new(HashSet::new()),
             submitted_plan: RwLock::new(None),
+            evidence: RwLock::new(None),
+            restored_judge_agent: RwLock::new(None),
+            judge_pass_replayed: AtomicBool::new(false),
             active_contract: RwLock::new(None),
             verification_passed_id: RwLock::new(None),
             verified_call: RwLock::new(None),
@@ -103,7 +152,9 @@ impl ModeState {
             return None;
         }
         let definition = self.definition(mode.label())?;
-        Some(u8::from(definition.wants_settle_handler))
+        Some(u8::from(
+            definition.wants_settle_handler || definition.evidence.is_some(),
+        ))
     }
 
     /// The mode with the strongest guarantee this host defines.
@@ -116,7 +167,8 @@ impl ModeState {
             let Some(definition) = self.definition(&label) else {
                 continue;
             };
-            let strength = u8::from(definition.wants_settle_handler);
+            let strength =
+                u8::from(definition.wants_settle_handler || definition.evidence.is_some());
             if strength == 0 {
                 continue;
             }
@@ -167,6 +219,9 @@ impl ModeState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
+            // An empty base is the in-memory placeholder: no transcript means
+            // no plan sidecar (and a relative `.plan.json` in the cwd).
+            .filter(|path| !path.as_os_str().is_empty())
             .map(|path| pir_builtin_mode::plan_path(path))
     }
 
@@ -349,6 +404,45 @@ impl ModeState {
         labels
     }
 
+    /// Re-read the registry a bound context shares, for a mode registered
+    /// since the last refresh.
+    ///
+    /// [`Self::refresh_mode_definitions`] also drops an active mode whose
+    /// definition went away, which is right after a `/reload` and wrong here:
+    /// this runs while the session is live, and must never move the user out
+    /// of a mode because of when it happened to look. It only ADDS to the
+    /// snapshot — a label that is gone stays until a bind or reload cleans up.
+    pub(crate) fn adopt_late_modes(&self) {
+        let definitions = self.late_mode_snapshot();
+        let mut snapshot = self
+            .mode_definitions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (label, definition) in definitions.into_iter().flatten() {
+            // First wins, as in the registry: a late duplicate cannot
+            // replace a definition a session already resolved.
+            snapshot.entry(label).or_insert(definition);
+        }
+    }
+
+    /// The registry behind the bound context's shared handle, as it is now.
+    fn late_mode_snapshot(
+        &self,
+    ) -> Option<std::collections::BTreeMap<Arc<str>, crate::plugins::mode_registry::ModeDefinition>>
+    {
+        self.context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|context| context.modes_arc())
+            .and_then(|service| {
+                service
+                    .as_any()
+                    .downcast_ref::<crate::plugins::mode_registry::SharedModeRegistry>()
+                    .map(|handle| handle.load().snapshot())
+            })
+    }
+
     /// Refresh the snapshot from the bound context.
     ///
     /// Called on bind and on `/reload`: the registry is derived from the
@@ -363,8 +457,11 @@ impl ModeState {
             .and_then(|service| {
                 service
                     .as_any()
-                    .downcast_ref::<crate::plugins::mode_registry::ModeRegistry>()
-                    .map(|registry| registry.snapshot())
+                    // The shared handle, not the registry inside it: it reads
+                    // the registry as it is NOW, so a mode registered after
+                    // the bind (a JS `pi.registerMode`) is visible here.
+                    .downcast_ref::<crate::plugins::mode_registry::SharedModeRegistry>()
+                    .map(|handle| handle.load().snapshot())
             })
             .unwrap_or_default();
         *self
@@ -450,21 +547,34 @@ impl ModeState {
     }
 
     /// Add a requested approval, deduplicating by the stable approval id.
-    /// Returns the record id and whether this call created a new request.
-    pub(crate) fn request_approval(&self, call: &str, input: &Value) -> (String, bool) {
+    ///
+    /// The pending cap is enforced HERE, under the same write lock that
+    /// inserts/reopens, so concurrent callers cannot race past it.
+    pub(crate) fn request_approval(&self, call: &str, input: &Value) -> ApprovalRequestOutcome {
         let id = approval_id(input);
         let mut approvals = self
             .approvals
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let summary = approval_summary(input);
+        let pending = approvals
+            .iter()
+            .filter(|record| record.is_pending())
+            .count();
         if let Some(existing) = approvals.iter_mut().find(|record| record.id == id) {
             if existing.is_pending() {
-                return (existing.id.clone(), false);
+                return ApprovalRequestOutcome::Accepted {
+                    id: existing.id.clone(),
+                    created: false,
+                };
             }
             // A terminal (denied/approved/expired) request with the same stable
             // id is REOPENED, not deduped: otherwise a denied worker could never
             // be re-requested and the delegation was permanently blocked.
+            // Reopening adds a pending record, so the cap applies.
+            if pending >= MAX_PENDING_APPROVALS {
+                return ApprovalRequestOutcome::QueueFull;
+            }
             existing.state = ApprovalState::Requested;
             existing.created_at_ms = now_ms();
             existing.call = call.to_owned();
@@ -494,17 +604,17 @@ impl ModeState {
             );
             self.journal_snapshot(true);
             self.refresh_approval_status();
-            return (id, true);
+            return ApprovalRequestOutcome::Accepted { id, created: true };
+        }
+        if pending >= MAX_PENDING_APPROVALS {
+            return ApprovalRequestOutcome::QueueFull;
         }
         approvals.push(ApprovalRecord::requested(
             id.clone(),
             call.to_owned(),
             summary.clone(),
         ));
-        if approvals.len() > 64 {
-            let excess = approvals.len() - 64;
-            approvals.drain(0..excess);
-        }
+        trim_approval_history(&mut approvals);
         drop(approvals);
         self.journal_append(
             JournalEvent::Approval {
@@ -521,7 +631,7 @@ impl ModeState {
             true,
         );
         self.refresh_approval_status();
-        (id, true)
+        ApprovalRequestOutcome::Accepted { id, created: true }
     }
 
     pub(crate) fn decide_approval(&self, id: &str, approved: bool) -> Option<ApprovalRecord> {
@@ -585,56 +695,105 @@ impl ModeState {
         plan: &str,
         verification: Option<Verification>,
         tasks: Vec<pir_builtin_mode::PlanTask>,
-    ) -> (String, bool) {
+    ) -> ApprovalRequestOutcome {
         let id = plan_approval_id(plan, verification.as_ref());
-        *self
-            .submitted_plan
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan.to_owned());
-        // The plan of record is a file, not just a journal line: it is the one
-        // artefact that survives compaction, resume and a plugin reload, so it
-        // is written at submission time rather than when someone asks for it.
-        self.write_plan_file(plan, verification.as_ref(), &tasks, Some(&id));
+        let summary = plan_summary(plan);
         let mut approvals = self
             .approvals
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if approvals
+        let pending = approvals
             .iter()
-            .any(|record| record.id == id && record.is_pending())
-        {
-            return (id, false);
+            .filter(|record| record.is_pending())
+            .count();
+        // How the accepted submission is journaled afterwards.
+        let mut new_submission = false;
+        let mut reopened = false;
+        let mut snapshot_after = false;
+        // One record per plan id. A terminal (denied/approved/expired) record
+        // is REOPENED in place instead of pushing a second record with the
+        // same id: decisions, `/approvals` and the plan panel all address a
+        // record by id, and a duplicate made the displayed history disagree
+        // with the journal replay (which already merges by id).
+        if let Some(existing) = approvals.iter_mut().find(|record| record.id == id) {
+            if existing.is_pending() {
+                // A pending resubmission that only changes the task list must
+                // update the record too, or an approval installs the OLD
+                // checklist while `plan_step` validates against the NEW one.
+                // Unchanged content stays a pure dedupe (and leaves the
+                // sidecar untouched).
+                let unchanged = existing.tasks == tasks
+                    && existing.plan.as_deref() == Some(plan)
+                    && existing.verification == verification;
+                if unchanged {
+                    return ApprovalRequestOutcome::Accepted { id, created: false };
+                }
+                existing.summary = summary.clone();
+                existing.plan = Some(plan.to_owned());
+                existing.verification = verification.clone();
+                existing.tasks = tasks.clone();
+                existing.created_at_ms = now_ms();
+                snapshot_after = true;
+            } else {
+                // Reopening a terminal record adds a pending request, so the
+                // cap applies inside this same lock acquisition.
+                if pending >= MAX_PENDING_APPROVALS {
+                    return ApprovalRequestOutcome::QueueFull;
+                }
+                existing.state = ApprovalState::Requested;
+                existing.call = call.to_owned();
+                existing.summary = summary.clone();
+                existing.plan = Some(plan.to_owned());
+                existing.verification = verification.clone();
+                existing.tasks = tasks.clone();
+                existing.created_at_ms = now_ms();
+                reopened = true;
+            }
+        } else {
+            if pending >= MAX_PENDING_APPROVALS {
+                return ApprovalRequestOutcome::QueueFull;
+            }
+            approvals.push(
+                ApprovalRecord::plan_with_verification(
+                    id.clone(),
+                    call.to_owned(),
+                    summary.clone(),
+                    plan.to_owned(),
+                    verification.clone(),
+                )
+                .with_tasks(tasks.clone()),
+            );
+            trim_approval_history(&mut approvals);
+            new_submission = true;
         }
-        let summary = plan_summary(plan);
-        approvals.push(
-            ApprovalRecord::plan_with_verification(
-                id.clone(),
-                call.to_owned(),
-                summary.clone(),
-                plan.to_owned(),
-                verification.clone(),
-            )
-            .with_tasks(tasks.clone()),
-        );
-        if approvals.len() > 64 {
-            let excess = approvals.len() - 64;
-            approvals.drain(0..excess);
-        }
+        let created = new_submission || reopened;
+        // The plan of record is a file, not just a journal line: it is the one
+        // artefact that survives compaction, resume and a plugin reload. Write
+        // it only for an ACCEPTED submission (a full queue must not overwrite
+        // the plan of record), while the approvals lock still holds the record
+        // the sidecar must agree with.
+        *self
+            .submitted_plan
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan.to_owned());
+        self.write_plan_file(plan, verification.as_ref(), &tasks, Some(&id));
         drop(approvals);
-        self.journal_append(
-            JournalEvent::PlanSubmitted {
-                id: id.clone(),
-                plan: plan.to_owned(),
-                verification: verification.clone(),
-            },
-            true,
-        );
+        if new_submission {
+            self.journal_append(
+                JournalEvent::PlanSubmitted {
+                    id: id.clone(),
+                    plan: plan.to_owned(),
+                    verification: verification.clone(),
+                },
+                true,
+            );
+        }
         self.journal_append(
             JournalEvent::Approval {
                 id: id.clone(),
                 call: call.to_owned(),
                 state: ApprovalState::Requested.label().to_owned(),
-                summary: summary.clone(),
+                summary,
                 kind: ApprovalKind::Plan,
                 plan: Some(plan.to_owned()),
                 verification: verification.clone(),
@@ -643,11 +802,15 @@ impl ModeState {
             },
             true,
         );
-        // Do NOT snapshot here: the append-only PlanSubmitted/Approval events
-        // are the durable record of the submission; a snapshot would fold them
-        // away and make "submitted" unobservable to readers/inspection.
+        if snapshot_after {
+            self.journal_snapshot(true);
+        }
+        // Do NOT snapshot for a fresh submission: the append-only
+        // PlanSubmitted/Approval events are the durable record of the
+        // submission; a snapshot would fold them away and make "submitted"
+        // unobservable to readers/inspection.
         self.refresh_approval_status();
-        (id, true)
+        ApprovalRequestOutcome::Accepted { id, created }
     }
 
     /// A plan was revised: clear the submitted copy so it is no longer shown

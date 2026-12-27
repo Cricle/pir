@@ -564,64 +564,61 @@ impl ExtensionHandle {
         crate::extensions::runtime::lock_state(&self.state).call_timeout
     }
 
-    /// Send one command and wait for its reply under the caller-side budget
-    /// (`extensionLimits.callTimeoutMs` / `PI_EXT_CALL_TIMEOUT_MS`).
+    /// Send one command and wait for its reply under an explicit caller-side
+    /// budget, optionally tagged with a dispatch epoch.
     ///
     /// The mailbox send and the reply wait share one deadline: while the
     /// actor is wedged in a long synchronous JS turn it stops draining the
     /// channel, so a full mailbox would otherwise block the caller in `send`
     /// forever — the agent loop must not hang on an unresponsive extension.
-    /// This is a caller-side fallback only: it does not interrupt the JS
-    /// command already executing (its side effects may land after the
-    /// timeout). When the command was actually queued, the actor's own
-    /// completion path releases the `pending_commands` slot; calling
-    /// [`Self::command_cancelled`] here would decrement it a second time.
-    async fn command_with_deadline<T>(
-        &self,
-        send: impl std::future::Future<Output = Result<(), mpsc::error::SendError<Command>>>,
-        reply_rx: oneshot::Receiver<T>,
-    ) -> Result<T, CommandWaitError> {
-        self.command_with_deadline_for(self.event_timeout(), send, reply_rx)
-            .await
-    }
-
-    /// [`Self::command_with_deadline`] with an explicit caller-side budget
-    /// (used by reserved-prefix hook dispatch, whose runtime-side deadline is
-    /// the long hook timeout rather than the per-call timeout).
+    /// Used by tool/command/shortcut/bash calls (whose runtime-side deadline is
+    /// the long hook timeout or the per-call timeout), reserved-prefix hook
+    /// dispatch, and the deferred session callbacks.
+    ///
+    /// With an epoch, the helper arms an [`AbandonOnDrop`] guard after the
+    /// command is queued: a caller that stops waiting — its own timeout or an
+    /// external drop — marks the epoch abandoned, so the actor skips the JS
+    /// body if it has not started and drops the side effects of one that
+    /// outlives the caller.
     async fn command_with_deadline_for<T>(
         &self,
         timeout: Duration,
+        epoch: Option<u64>,
         send: impl std::future::Future<Output = Result<(), mpsc::error::SendError<Command>>>,
         reply_rx: oneshot::Receiver<T>,
     ) -> Result<T, CommandWaitError> {
-        self.command_queued();
-        let mut sent = false;
         let result = tokio::time::timeout(timeout, async {
+            // `Sender::send` is cancel-safe: a timeout while the mailbox is
+            // full drops the future without queueing the command. Count the
+            // slot only once the actor's mailbox ACCEPTED it, like `emit`, so
+            // the actor's completion path is the sole owner of the release and
+            // a caller dropped while waiting cannot leak a `pending_commands`
+            // slot.
             send.await.map_err(|_| CommandWaitError::NotRunning)?;
-            sent = true;
-            reply_rx.await.map_err(|_| CommandWaitError::ReplyDropped)
+            self.command_queued();
+            let mut guard = epoch.map(|epoch| {
+                let mut guard = AbandonOnDrop::new(
+                    &self.abandoned_dispatch_epochs,
+                    &self.preempt_background_at_ms,
+                    epoch,
+                );
+                guard.arm();
+                guard
+            });
+            let reply = reply_rx.await.map_err(|_| CommandWaitError::ReplyDropped);
+            if let Some(guard) = guard.as_mut() {
+                guard.disarm();
+            }
+            reply
         })
         .await;
         match result {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => {
-                // Only a failed send leaves the command out of the actor's
-                // hands; a dropped reply means the actor already completed it.
-                if matches!(error, CommandWaitError::NotRunning) {
-                    self.command_cancelled();
-                }
-                Err(error)
-            }
-            Err(_) => {
-                // The timeout may fire mid-`send`: tokio's `send` is
-                // cancel-safe, so the command was never queued and the slot
-                // must be released here. A timeout after the send accepted
-                // the command is the actor's slot to release.
-                if !sent {
-                    self.command_cancelled();
-                }
-                Err(CommandWaitError::TimedOut(timeout))
-            }
+            // A failed send never queued the command; a dropped reply means
+            // the actor completed it (and released the slot). Neither path
+            // leaves a `pending_commands` count behind.
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(CommandWaitError::TimedOut(timeout)),
         }
     }
 
@@ -755,12 +752,19 @@ impl ExtensionHandle {
             ));
         };
         let (reply_tx, reply_rx) = oneshot::channel();
+        // Allocate the epoch on the caller's side (the pattern `emit` uses):
+        // the caller's timeout can abandon this call's JS side effects, and
+        // the actor skips a body whose caller already gave up.
+        let epoch = self.next_dispatch_epoch.fetch_add(1, Ordering::SeqCst);
         let result = self
-            .command_with_deadline(
+            .command_with_deadline_for(
+                self.event_timeout(),
+                Some(epoch),
                 tx.send(Command::CallTool {
                     name: tool_name.to_owned(),
                     call_id: tool_call_id.to_owned(),
                     params: params.clone(),
+                    epoch,
                     reply: reply_tx,
                 }),
                 reply_rx,
@@ -822,13 +826,17 @@ impl ExtensionHandle {
             });
         };
         let (reply_tx, reply_rx) = oneshot::channel();
+        let epoch = self.next_dispatch_epoch.fetch_add(1, Ordering::SeqCst);
         let result = self
-            .command_with_deadline(
+            .command_with_deadline_for(
+                self.event_timeout(),
+                Some(epoch),
                 tx.send(Command::RunSlash {
                     name: name.to_owned(),
                     args: args.to_owned(),
                     ext_id,
                     invocation_name: invocation_name.to_owned(),
+                    epoch,
                     reply: reply_tx,
                 }),
                 reply_rx,
@@ -864,10 +872,14 @@ impl ExtensionHandle {
             });
         };
         let (reply_tx, reply_rx) = oneshot::channel();
+        let epoch = self.next_dispatch_epoch.fetch_add(1, Ordering::SeqCst);
         let result = self
-            .command_with_deadline(
+            .command_with_deadline_for(
+                self.event_timeout(),
+                Some(epoch),
                 tx.send(Command::InvokeShortcut {
                     key: key.to_owned(),
+                    epoch,
                     reply: reply_tx,
                 }),
                 reply_rx,
@@ -947,21 +959,30 @@ impl ExtensionHandle {
             ));
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.command_queued();
-        if let Err(error) = tx
-            .send(Command::CallSessionCallback {
-                token,
-                reply: reply_tx,
-            })
-            .await
-        {
-            self.command_cancelled();
-            let _ = error;
-            return Err(anyhow::anyhow!("extension actor is not running"));
-        }
-        reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("extension actor dropped the withSession callback reply"))?
+        let result = self
+            .command_with_deadline_for(
+                self.event_timeout(),
+                None,
+                tx.send(Command::CallSessionCallback {
+                    token,
+                    reply: reply_tx,
+                }),
+                reply_rx,
+            )
+            .await;
+        result
+            .map_err(|error| match error {
+                CommandWaitError::NotRunning => {
+                    anyhow::anyhow!("extension actor is not running")
+                }
+                CommandWaitError::ReplyDropped => {
+                    anyhow::anyhow!("extension actor dropped the withSession callback reply")
+                }
+                CommandWaitError::TimedOut(timeout) => anyhow::anyhow!(
+                    "the withSession callback timed out after {timeout:?} \
+                     (the extension actor is unresponsive)"
+                ),
+            })?
             .map_err(anyhow::Error::msg)
     }
 
@@ -975,21 +996,30 @@ impl ExtensionHandle {
             ));
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.command_queued();
-        if let Err(error) = tx
-            .send(Command::CallSessionSetup {
-                token,
-                reply: reply_tx,
-            })
-            .await
-        {
-            self.command_cancelled();
-            let _ = error;
-            return Err(anyhow::anyhow!("extension actor is not running"));
-        }
-        reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("extension actor dropped the setup callback reply"))?
+        let result = self
+            .command_with_deadline_for(
+                self.event_timeout(),
+                None,
+                tx.send(Command::CallSessionSetup {
+                    token,
+                    reply: reply_tx,
+                }),
+                reply_rx,
+            )
+            .await;
+        result
+            .map_err(|error| match error {
+                CommandWaitError::NotRunning => {
+                    anyhow::anyhow!("extension actor is not running")
+                }
+                CommandWaitError::ReplyDropped => {
+                    anyhow::anyhow!("extension actor dropped the setup callback reply")
+                }
+                CommandWaitError::TimedOut(timeout) => anyhow::anyhow!(
+                    "the setup callback timed out after {timeout:?} \
+                     (the extension actor is unresponsive)"
+                ),
+            })?
             .map_err(anyhow::Error::msg)
     }
 
@@ -1151,6 +1181,14 @@ impl ExtensionHandle {
             .clone()
     }
 
+    /// Snapshot of the extension-registered mode definitions
+    /// (`pi.registerMode`).
+    pub fn mode_defs(&self) -> Vec<JsonValue> {
+        crate::extensions::runtime::lock_state(&self.state)
+            .mode_defs
+            .clone()
+    }
+
     /// Remove an extension-registered virtual-model definition
     /// (`pi.unregisterVirtualModel`). Returns whether one existed.
     pub fn remove_virtual_model(&self, provider: &str, id: &str) -> bool {
@@ -1192,6 +1230,7 @@ impl ExtensionHandle {
         let result = self
             .command_with_deadline_for(
                 timeout,
+                None,
                 tx.send(Command::PrepareLoadout {
                     name: tool_name.to_owned(),
                     loadout: loadout.clone(),
@@ -1220,32 +1259,60 @@ impl ExtensionHandle {
         &self,
         token: &str,
         request: &JsonValue,
-    ) -> Result<JsonValue, String> {
+    ) -> Result<JsonValue, pir_js_runtime::user_bash_sink::BashOperationsError> {
+        use pir_js_runtime::user_bash_sink::BashOperationsError;
         // Plan-only handle: no JS handler could have supplied operations.
         let Some(tx) = self.tx.clone() else {
-            return Err("the extension runtime is not running".to_owned());
+            return Err(BashOperationsError::unavailable(
+                "the extension runtime is not running",
+            ));
         };
         let (reply_tx, reply_rx) = oneshot::channel();
+        // A `BashOperations.exec` body runs under the LONG hook budget on both
+        // sides: the caller must not cut the wait at the short per-call
+        // timeout first, and a timeout must still abandon the JS body.
+        let epoch = self.next_dispatch_epoch.fetch_add(1, Ordering::SeqCst);
+        let timeout = crate::extensions::runtime::lock_state(&self.state).hook_timeout;
         let result = self
-            .command_with_deadline(
+            .command_with_deadline_for(
+                timeout,
+                Some(epoch),
                 tx.send(Command::CallBashOperations {
                     token: token.to_owned(),
                     request: request.clone(),
+                    epoch,
                     reply: reply_tx,
                 }),
                 reply_rx,
             )
             .await;
         result.map_err(|error| match error {
-            CommandWaitError::NotRunning => "extension actor is not running".to_owned(),
-            CommandWaitError::ReplyDropped => {
-                "extension actor dropped the bash operations reply".to_owned()
+            CommandWaitError::NotRunning => {
+                BashOperationsError::unavailable("extension actor is not running")
             }
-            CommandWaitError::TimedOut(timeout) => format!(
+            CommandWaitError::ReplyDropped => {
+                BashOperationsError::failed("extension actor dropped the bash operations reply")
+            }
+            CommandWaitError::TimedOut(timeout) => BashOperationsError::timed_out(format!(
                 "bash operations `{token}` timed out after {timeout:?} \
                  (the extension actor is unresponsive)"
-            ),
+            )),
         })?
+    }
+
+    /// Release a `user_bash` handler's exported `BashOperations.exec` without
+    /// running it (a `{operations}` result the host aborted or never
+    /// executed). Best-effort: the prelude's table is bounded, so a lost
+    /// release only delays one eviction.
+    pub async fn release_bash_operations(&self, token: &str) {
+        let Some(tx) = self.tx.clone() else {
+            return;
+        };
+        let _ = tx
+            .send(Command::ReleaseBashOperations {
+                token: token.to_owned(),
+            })
+            .await;
     }
 }
 

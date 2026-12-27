@@ -151,9 +151,7 @@ pub fn resolve_model(
         is_continuing: overrides.is_continuing,
         default_provider: settings.default_provider.as_deref(),
         default_model_id: settings.default_model.as_deref(),
-        default_thinking_level: settings
-            .default_thinking_level
-            .filter(|level| *level != ThinkingLevel::Off),
+        default_thinking_level: settings.default_thinking_level,
         model_thinking_levels: settings
             .model_thinking_levels
             .as_ref()
@@ -266,4 +264,53 @@ pub fn resolve_text_or_file(entry: &str) -> crate::Result<String> {
         return Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned());
     }
     Ok(entry.to_string())
+}
+
+/// Resolve every `--append-system-prompt` entry (text or `@file` path).
+pub fn resolve_append_entries(entries: &[String]) -> crate::Result<Vec<String>> {
+    entries
+        .iter()
+        .map(|entry| resolve_text_or_file(entry))
+        .collect()
+}
+
+/// The system-prompt overrides one host session installs: the preamble
+/// replacement and the append sections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedPromptOverrides {
+    /// Replaces the derived preamble (`None` keeps the base prompt).
+    pub preamble: Option<String>,
+    /// Append sections after the preamble.
+    pub append: Vec<String>,
+}
+
+/// The ONE system-prompt override chain every host (print, RPC, TUI, and the
+/// SDK's derived-prompt path) resolves: an explicit `--system-prompt` (already
+/// resolved to text) wins, then the `PIR_SYSTEM_PROMPT_FILE` env file, then a
+/// discovered `SYSTEM.md` (project copy trust-gated). A non-empty CLI append
+/// list replaces the discovered `APPEND_SYSTEM.md` (upstream
+/// `resource-loader.ts:695-706`, PIR-BIN-065); discovery fills only an empty
+/// list.
+///
+/// A `PIR_SYSTEM_PROMPT_FILE` that exists but cannot be read is a hard error
+/// (the explicit env request wins); discovery skips unreadable files itself.
+pub fn resolve_prompt_overrides(
+    cwd: &std::path::Path,
+    agent_dir: &std::path::Path,
+    project_trusted: bool,
+    cli_system_prompt: Option<String>,
+    cli_append_system_prompt: Vec<String>,
+) -> crate::Result<ResolvedPromptOverrides> {
+    let system_prompt_file = std::env::var_os("PIR_SYSTEM_PROMPT_FILE")
+        .map(std::path::PathBuf::from)
+        .map(std::fs::read_to_string)
+        .transpose()?;
+    let discovered = crate::config::settings::discover_system_md(cwd, agent_dir, project_trusted);
+    let preamble = cli_system_prompt.or(system_prompt_file).or(discovered.0);
+    let append: Vec<String> = if cli_append_system_prompt.is_empty() {
+        discovered.1.into_iter().collect()
+    } else {
+        cli_append_system_prompt
+    };
+    Ok(ResolvedPromptOverrides { preamble, append })
 }

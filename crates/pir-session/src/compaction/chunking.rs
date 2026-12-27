@@ -34,7 +34,7 @@
 
 use pir_ai_types::{Message, Model};
 
-use super::algorithm::{estimate_message_tokens, MessageSequence, CHARS_PER_TOKEN};
+use super::algorithm::{MessageSequence, CHARS_PER_TOKEN};
 
 /// Context window assumed when the model declares none (upstream
 /// `model.contextWindow || 128000`).
@@ -149,12 +149,12 @@ pub fn chunk_estimated_tokens(chunk: &SummarizationChunk) -> u64 {
     chunk.weight_units.div_ceil(4)
 }
 
-/// Estimated tokens of a whole span under the same chars/4 weighting the
-/// compaction trigger uses (the "does this span fit" answer without the
-/// split).
+/// Estimated tokens of a whole span under upstream pi's compaction weight
+/// (`chars / 4`, CJK included) — the same weighting the compaction trigger
+/// uses, so the "does this span fit" answer is the one pi would give.
 pub fn span_estimated_tokens<M: MessageSequence + ?Sized>(messages: &M) -> u64 {
     (0..messages.message_count())
-        .map(|index| estimate_message_tokens(messages.message_at(index)))
+        .map(|index| pir_ai_types::estimate_message_tokens_pi(messages.message_at(index)))
         .sum()
 }
 

@@ -753,10 +753,11 @@ pub async fn resolve_image_api_key(
     model: &ImageModel,
     options: &ImagesRequestOptions,
 ) -> Option<String> {
-    resolve_image_api_key_for_test(
-        model,
-        options,
-        std::sync::Arc::new(crate::ai::auth::FileAuthStorage::default_storage()),
+    resolve_provider_api_key(
+        &model.provider,
+        options.api_key.as_deref(),
+        options.env.as_ref(),
+        credential_storage(options.agent_dir.as_deref()),
     )
     .await
 }
@@ -773,25 +774,49 @@ pub async fn resolve_image_api_key_for_test(
     options: &ImagesRequestOptions,
     storage: std::sync::Arc<crate::ai::auth::FileAuthStorage>,
 ) -> Option<String> {
-    if let Some(key) = options
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-    {
+    resolve_provider_api_key(
+        &model.provider,
+        options.api_key.as_deref(),
+        options.env.as_ref(),
+        storage,
+    )
+    .await
+}
+
+/// The credential storage a request reads: an explicit agent directory's
+/// `auth.json`, else the process-wide default.
+pub(crate) fn credential_storage(
+    agent_dir: Option<&std::path::Path>,
+) -> std::sync::Arc<crate::ai::auth::FileAuthStorage> {
+    std::sync::Arc::new(match agent_dir {
+        Some(agent_dir) => crate::ai::auth::FileAuthStorage::in_agent_dir(agent_dir),
+        None => crate::ai::auth::FileAuthStorage::default_storage(),
+    })
+}
+
+/// The provider-level credential chain shared by image and classifier
+/// requests: an explicit key, the stored credential (OAuth token first, then
+/// API key), the request-scoped env map, then the process environment.
+pub(crate) async fn resolve_provider_api_key(
+    provider_id: &str,
+    explicit: Option<&str>,
+    env: Option<&ProviderEnv>,
+    storage: std::sync::Arc<crate::ai::auth::FileAuthStorage>,
+) -> Option<String> {
+    if let Some(key) = explicit.map(str::trim).filter(|key| !key.is_empty()) {
         return Some(key.to_owned());
     }
     // Stored credentials / OAuth: build a throwaway provider that advertises the
     // provider's env-key names, then reuse the standard auth resolution.
     let auth = crate::ai::auth::ApiKeyAuth::new(
-        model.provider.clone(),
-        provider_env_keys(&model.provider)
+        provider_id.to_owned(),
+        provider_env_keys(provider_id)
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
     );
     let provider = StoredAuthKeyProvider {
-        id: model.provider.clone(),
+        id: provider_id.to_owned(),
         auth,
     };
     // A stored OAuth entry must be honoured here exactly as `pir auth login`
@@ -803,14 +828,14 @@ pub async fn resolve_image_api_key_for_test(
     // API key for provider" for every image model.
     use crate::ai::provider::Provider as _;
     if let Ok(Some(crate::ai::auth::StoredCredential::OAuth(credential))) =
-        storage.read_stored(&model.provider)
+        storage.read_stored(provider_id)
     {
         // Same shape as the text path: no OAuth handler means unconfigured
         // (no env fallback), and a refresh failure is a real auth error.
         if let Some(flow) = provider.oauth_flow() {
             match crate::ai::auth::resolve::resolve_oauth_credential(
                 storage.clone(),
-                &model.provider,
+                provider_id,
                 flow.clone(),
                 credential,
             )
@@ -833,7 +858,7 @@ pub async fn resolve_image_api_key_for_test(
     }
     // `read` belongs to the `CredentialStore` trait, so bring it into scope.
     use crate::ai::auth::CredentialStore as _;
-    let credential = storage.read(&model.provider).ok().flatten();
+    let credential = storage.read(provider_id).ok().flatten();
     let ctx = <crate::ai::auth::EnvAuthContext as Default>::default();
     if let Ok(Some(resolved)) =
         crate::ai::auth::resolve_provider_auth(&provider, credential.as_ref(), &ctx).await
@@ -843,7 +868,7 @@ pub async fn resolve_image_api_key_for_test(
         }
     }
     // Provider-scoped env overrides, then the process environment.
-    resolve_api_key_with_env(&model.provider, None, options.env.as_ref())
+    resolve_api_key_with_env(provider_id, None, env)
 }
 
 /// A minimal [`Provider`] whose only job is to carry the provider's env-key

@@ -44,23 +44,12 @@ fn registry_names(registry: &ToolRegistry) -> Vec<String> {
 fn no_flag_registry_declares_the_full_core_set() {
     let registry = core_registry();
     assert_eq!(registry_names(&registry), sorted(tools(CORE_TOOL_NAMES)));
-    // The REGISTRY declares every core tool (the `--exclude-tools` base and
-    // the modifier availability set above), but the no-flag ACTIVE set is
-    // the upstream default: `DEFAULT_TOOL_NAMES` (read/bash/edit/write) plus
-    // pir's registered-and-active core trio (grep/find/ls), with `powershell`
-    // registered-but-inactive exactly like upstream (DEFAULT_TOOL_NAMES has
-    // no powershell; tests/suites/powershell_tool.rs pins the same rule).
+    // The REGISTRY holds every core tool, but the no-flag ACTIVE set is
+    // upstream pi's default: only `DEFAULT_TOOL_NAMES` (read, bash, edit,
+    // write). grep/find/ls and powershell stay registered but undeclared
+    // unless a selection names them.
     let active = registry.active_names(None);
-    assert!(
-        !active.iter().any(|name| name == "powershell"),
-        "powershell must stay out of the no-flag active set: {active:?}"
-    );
-    for expected in ["bash", "edit", "read", "write", "grep", "find", "ls"] {
-        assert!(
-            active.iter().any(|name| name == expected),
-            "{expected} should be active by default: {active:?}"
-        );
-    }
+    assert_eq!(active, vec!["read", "bash", "edit", "write"]);
 }
 
 #[test]
@@ -85,11 +74,13 @@ fn exclude_bash_keeps_the_rest_of_the_core_registry() {
         "a denylist must never activate default-off powershell: {:?}",
         selection.enabled
     );
-    let expected: Vec<String> = sorted(tools(CORE_TOOL_NAMES))
-        .into_iter()
-        .filter(|name| name != "bash" && name != "powershell")
-        .collect();
-    assert_eq!(sorted(selection.enabled.clone()), expected);
+    // Upstream's exclude-only base is DEFAULT_TOOL_NAMES (sdk.ts:292-303), not
+    // every registered core tool: grep/find/ls stay registered but undeclared.
+    assert_eq!(
+        sorted(selection.enabled.clone()),
+        sorted(tools(&["read", "edit", "write"])),
+        "the exclude-only base must be the four defaults minus the excluded name"
+    );
 
     // Applying the selection like the print host does (drop non-enabled from
     // the registry, then take the active override) keeps the same rule:

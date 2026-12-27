@@ -369,3 +369,99 @@ fn session_auto_retry_off_beats_the_settings_budget() {
     assert_eq!(options.max_retries, Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// `settings.images.blockImages` pure transform (upstream
+// `convertToLlmWithBlockImages`, `core/sdk.ts:297-330`)
+// ---------------------------------------------------------------------------
+
+fn block_images_text(value: &str) -> ContentBlock {
+    ContentBlock::Text(TextContent {
+        text: value.to_owned(),
+        text_signature: None,
+    })
+}
+
+fn block_images_image() -> ContentBlock {
+    ContentBlock::Image(pir::ai::types::ImageContent {
+        data: "aGVsbG8=".to_owned(),
+        mime_type: "image/png".to_owned(),
+    })
+}
+
+#[test]
+fn block_images_replaces_images_and_collapses_consecutive_placeholders() {
+    use pir::agent_session::block_images::{block_images_in_context, IMAGE_READING_DISABLED_TEXT};
+    use pir::ai::types::{Context, ToolResultMessage, ToolResultRole};
+
+    let context = Context {
+        system_prompt: None,
+        messages: vec![
+            user_message("before", vec![block_images_image(), block_images_image()]),
+            Message::ToolResult(ToolResultMessage {
+                role: ToolResultRole::ToolResult,
+                tool_call_id: "call-1".to_owned(),
+                tool_name: "read".to_owned(),
+                content: vec![block_images_image()],
+                details: None,
+                usage: None,
+                added_tool_names: Vec::new(),
+                structured_content: None,
+                nested_calls: None,
+                is_error: false,
+                duration_ms: None,
+                timestamp: 1,
+            }),
+        ],
+        tools: None,
+    };
+    let blocked = block_images_in_context(&context).expect("images were present");
+    let Message::User(message) = &blocked.messages[0] else {
+        panic!("first message stays a user message");
+    };
+    assert_eq!(
+        message.content,
+        vec![
+            block_images_text("before"),
+            block_images_text(IMAGE_READING_DISABLED_TEXT)
+        ],
+        "two consecutive image placeholders collapse to one"
+    );
+    let Message::ToolResult(result) = &blocked.messages[1] else {
+        panic!("second message stays a tool result");
+    };
+    assert_eq!(
+        result.content,
+        vec![block_images_text(IMAGE_READING_DISABLED_TEXT)]
+    );
+    // The source transcript keeps the real images.
+    let Message::User(original) = &context.messages[0] else {
+        panic!("original user message");
+    };
+    assert!(original
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image(_))));
+}
+
+#[test]
+fn block_images_leaves_text_only_and_non_user_messages_alone() {
+    use pir::agent_session::block_images::block_images_in_context;
+    use pir::ai::types::Context;
+
+    let context = Context {
+        system_prompt: Some("sys".to_owned()),
+        messages: vec![
+            user_message("plain", Vec::new()),
+            Message::Assistant(AssistantMessage {
+                content: vec![block_images_image()],
+                ..AssistantMessage::default()
+            }),
+        ],
+        tools: None,
+    };
+    assert!(
+        block_images_in_context(&context).is_none(),
+        "no user/tool-result image means the context passes through untouched"
+    );
+}

@@ -371,15 +371,15 @@ const EXPECT_SITE_ALLOWLIST: [(&str, u32); 23] = [
     ("crates/pir-core/src/agent_session/phone_child.rs", 43),
     ("crates/pir-durable/src/harness/documents.rs", 128),
     ("crates/pir-durable/src/harness/documents.rs", 145),
-    ("crates/pir-durable/src/harness/generation.rs", 315),
-    // The task definition build, the `pi.user` draft and the
-    // `pi.assistant` draft: same invariants as before, shifted by the
-    // handoff/continuation and streamed-projection edits above them, then by
-    // the incremental-partial clone fix (2525 → 2736 → 2740,
-    // 2752 → 2965 → 2969).
-    ("crates/pir-durable/src/harness/generation.rs", 609),
-    ("crates/pir-durable/src/harness/generation.rs", 2738),
-    ("crates/pir-durable/src/harness/generation.rs", 2966),
+    // The generation split moved the four durable-harness definition /
+    // draft sites into their child modules; the invariants are unchanged.
+    (
+        "crates/pir-durable/src/harness/generation/checkpoint.rs",
+        181,
+    ),
+    ("crates/pir-durable/src/harness/generation/contract.rs", 287),
+    ("crates/pir-durable/src/harness/generation/settle.rs", 387),
+    ("crates/pir-durable/src/harness/generation/settle.rs", 618),
     ("crates/pir-durable/src/harness/inbox.rs", 289),
     ("crates/pir-durable/src/harness/live.rs", 320),
     ("crates/pir-durable/src/harness/prompt.rs", 197),

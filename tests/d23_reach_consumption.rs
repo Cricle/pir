@@ -2008,3 +2008,33 @@ async fn d23_session_wait_hook_waits_for_a_js_tools_server() {
     );
     session.shutdown().await;
 }
+
+/// A JS tool's image blocks must survive the `ExtensionTool` bridge. The
+/// runtime already returns the full content-block shape; joining only `.text`
+/// dropped every image on the live scheduler path.
+#[tokio::test(flavor = "current_thread")]
+async fn js_tool_images_cross_the_extension_tool_bridge() {
+    const JS_IMAGE_TOOL: &str = r#"
+export default function (pi) {
+  pi.registerTool({
+    name: "js_image_tool",
+    description: "Returns one image.",
+    parameters: { type: "object", properties: {} },
+    async execute() {
+      return { content: [{ type: "image", data: "aW1n", mimeType: "image/png" }] };
+    },
+  });
+}
+"#;
+    let temp = TempDir::new("js-image-tool");
+    let runtime = load_runtime(&temp, "js-image", JS_IMAGE_TOOL).await;
+    let mut registry = ToolRegistry::new();
+    merge_extension_tools(&mut registry, &runtime);
+    let tool = registry.get("js_image_tool").expect("registered JS tool");
+    let ctx = ToolContext::new(temp.0.clone());
+    let result = tool.run(&json!({}), &ctx).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(result.images.len(), 1, "one image block");
+    assert_eq!(result.images[0].data, "aW1n");
+    assert_eq!(result.images[0].mime_type, "image/png");
+}

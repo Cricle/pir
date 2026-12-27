@@ -89,34 +89,27 @@ fn every_builtin_loads_explicitly_and_exposes_its_surface() {
 }
 
 #[test]
-fn default_plan_is_todo_subagent_and_mode_only() {
+fn default_plan_is_empty() {
     let plan = pir::plugins::order_extension_paths(&[], &[], false);
     let host = host_for(&plan);
     let (plugins, tools, _) = names(&host);
-    // The default plan used to carry every builtin but `phone`. It is now
-    // deliberately small: their tools cost more `tools[]` schema on every
-    // request than the model recovers by having them (see the `pir-builtins`
-    // crate docs and the W22 prompt-loadout audit §4). Each still loads on
-    // demand — `-e builtin:<name>`, `settings.extensions`, or a `--tools`
-    // entry naming one of its tools.
-    assert_eq!(
-        plugins,
-        vec![
-            "builtin:subagent",
-            "builtin:mode",
-            "builtin:foreman",
-            "builtin:plan",
-            "builtin:todo"
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>()
+    // Upstream pi ships no default extensions; the default plan carries no
+    // builtin. Each one still loads on demand — `-e builtin:<name>`,
+    // `settings.extensions`, or a `--tools` entry naming one of its tools.
+    assert!(
+        plugins.is_empty(),
+        "the default plan must carry no builtins: {plugins:?}"
     );
-    for tool in ["subagent", "submit_plan", "todo"] {
-        assert!(tools.iter().any(|t| t == tool), "missing {tool}: {tools:?}");
-    }
-    // Nothing default-off may quietly reappear through the default plan.
-    for tool in ["ctx_execute", "codemode", "tool_search", "memory"] {
+    // No builtin tool may quietly reappear through the default plan.
+    for tool in [
+        "subagent",
+        "submit_plan",
+        "todo",
+        "ctx_execute",
+        "codemode",
+        "tool_search",
+        "memory",
+    ] {
         assert!(
             !tools.iter().any(|t| t == tool),
             "{tool} must not be on the default plan: {tools:?}"
@@ -273,37 +266,24 @@ fn wire_tools(
 }
 
 #[test]
-fn print_default_wire_surface_is_the_small_default_plan() {
+fn print_default_wire_surface_is_the_core_four() {
     let (port, bodies) = spawn_mock();
     let dir = std::env::temp_dir().join(format!("pir-zz-builtin-a-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    // `builtin:mode` is off: its first-prompt lane sizing narrows the
-    // DECLARED surface (`foreman.md` "What a lane declares"), and this test
-    // pins the WIDE default plan the selection itself resolves. The lane's
-    // narrowing has its own end-to-end regression
-    // (`print_mode::first_print_request_honours_the_lane_declaration`).
-    write_agent(
-        &dir,
-        port,
-        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
-    );
+    write_agent(&dir, port, "{}");
     let tools = wire_tools(&dir, &bodies, &[]);
-    // The core four plus the default-on builtins' tools.
-    for expected in ["read", "bash", "edit", "write", "todo", "subagent"] {
-        assert!(
-            tools.iter().any(|t| t == expected),
-            "missing {expected}: {tools:?}"
-        );
-    }
-    // Every default-off builtin stays off the wire until something names it.
-    for expected in ["ctx_execute", "ctx_search", "tool_search"] {
-        assert!(
-            !tools.iter().any(|t| t == expected),
-            "{expected} must not be default-declared: {tools:?}"
-        );
-    }
-    assert!(!tools.iter().any(|t| t == "codemode"), "{tools:?}");
-    assert!(!tools.iter().any(|t| t.starts_with("phone")), "{tools:?}");
+    // Upstream pi's default surface: read, bash, edit, write. No builtin is
+    // loaded by default, so no builtin tool can be declared.
+    assert_eq!(
+        tools,
+        vec![
+            "read".to_owned(),
+            "bash".to_owned(),
+            "edit".to_owned(),
+            "write".to_owned()
+        ],
+        "the default print wire surface must be the core four: {tools:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -405,26 +385,41 @@ fn print_explicit_e_builtin_each_loads_without_error() {
 }
 
 #[test]
+fn tools_flag_alone_loads_the_builtin_that_registers_the_tool() {
+    let (port, bodies) = spawn_mock();
+    let dir = std::env::temp_dir().join(format!("pir-zz-builtin-g-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_agent(&dir, port, "{}");
+    // No `-e`: `--tools todo` must resolve the default-off builtin on its own.
+    let tools = wire_tools(&dir, &bodies, &["--tools", "todo"]);
+    assert_eq!(
+        tools,
+        vec!["todo".to_owned()],
+        "--tools todo must enable the builtin that registers it: {tools:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn print_no_tools_flags_keep_extension_tool_semantics() {
     let (port, bodies) = spawn_mock();
     let dir = std::env::temp_dir().join(format!("pir-zz-builtin-f-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    write_agent(
-        &dir,
-        port,
-        r#"{"disabledBuiltinExtensions":["mode","plan"]}"#,
-    );
-    let tools = wire_tools(&dir, &bodies, &["--no-builtin-tools"]);
+    // `todo` is default-off, so it must be named on the path plan — the
+    // `--no-builtin-tools` / `--tools todo` cases below are about the
+    // SELECTION, not about a default-on builtin.
+    write_agent(&dir, port, "{}");
+    let tools = wire_tools(&dir, &bodies, &["-e", "builtin:todo", "--no-builtin-tools"]);
     assert!(
         tools.iter().any(|t| t == "todo"),
         "--no-builtin-tools dropped extension tool: {tools:?}"
     );
     assert!(!tools.iter().any(|t| t == "bash"), "{tools:?}");
     bodies.lock().unwrap().clear();
-    let tools = wire_tools(&dir, &bodies, &["--no-tools"]);
+    let tools = wire_tools(&dir, &bodies, &["-e", "builtin:todo", "--no-tools"]);
     assert!(tools.is_empty(), "--no-tools declared tools: {tools:?}");
     bodies.lock().unwrap().clear();
-    let tools = wire_tools(&dir, &bodies, &["--tools", "todo"]);
+    let tools = wire_tools(&dir, &bodies, &["-e", "builtin:todo", "--tools", "todo"]);
     assert_eq!(tools, vec!["todo".to_owned()], "{tools:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

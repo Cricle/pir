@@ -1122,6 +1122,22 @@ pub async fn dispatch_user_bash_with_host(
             if !outcome.errors.is_empty()
                 || outcome.result.get("aborted").and_then(JsonValue::as_bool) == Some(true)
             {
+                // A handler may have exported a `BashOperations.exec` closure
+                // and then thrown (or returned an invalid shape). The host
+                // refuses the command, so release the closure instead of
+                // pinning it until the prelude's bounded table evicts it.
+                if let (Some(runtime), Some(token)) = (
+                    runtime,
+                    outcome
+                        .result
+                        .get("operations")
+                        .and_then(|operations| {
+                            operations.get(pir_js_runtime::user_bash_sink::OPERATIONS_TOKEN_KEY)
+                        })
+                        .and_then(JsonValue::as_str),
+                ) {
+                    runtime.release_bash_operations(token).await;
+                }
                 return UserBashOutcome::Aborted {
                     errors: outcome.errors,
                 };

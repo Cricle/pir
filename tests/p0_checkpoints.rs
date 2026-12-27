@@ -385,6 +385,147 @@ fn retention_keeps_only_the_newest_checkpoints() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The count/per-file ceilings alone still allow 20 x 64 MiB per session. The
+/// total-byte budget prunes the OLDEST checkpoints (never the one just
+/// created) until the unique blob bytes fit.
+#[test]
+fn total_byte_budget_prunes_the_oldest_checkpoints() {
+    let dir = temp_dir("byte-budget");
+    let session = session_file(&dir);
+    let store = CheckpointStore::for_session_file(&session)
+        .expect("store")
+        .with_max_checkpoints(20)
+        .with_max_total_bytes(2_500)
+        .with_orphan_blob_grace(Duration::ZERO);
+    let target = dir.join("budget.txt");
+    let mut ids = Vec::new();
+    for content in [b'a', b'b', b'c', b'd'] {
+        std::fs::write(&target, vec![content; 1_000]).expect("write content");
+        ids.push(
+            store
+                .snapshot("write", std::slice::from_ref(&target))
+                .expect("snapshot")
+                .id,
+        );
+        // Retention orders by wall-clock milliseconds with a random-UUID
+        // tie-break. Distinct timestamps make "the oldest two" deterministic;
+        // the just-created protection itself is pinned separately below.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let listed = store.list(0);
+    assert_eq!(
+        listed.len(),
+        2,
+        "the 2.5 KiB budget keeps two 1 KiB blobs: {listed:?}"
+    );
+    assert!(
+        listed.iter().any(|cp| cp.id == ids[2]),
+        "the second-newest checkpoint is retained"
+    );
+    assert!(
+        listed.iter().any(|cp| cp.id == ids[3]),
+        "the newest checkpoint is protected and retained"
+    );
+    assert!(
+        !store.root().join(&ids[0]).exists() && !store.root().join(&ids[1]).exists(),
+        "the two oldest checkpoint directories are pruned"
+    );
+    assert_eq!(
+        blob_files(&store).len(),
+        2,
+        "only the retained checkpoints' blobs survive"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clock step (or a same-millisecond tie) must never make retention delete
+/// the checkpoint it was just asked to create: that checkpoint is the undo
+/// point for the mutation that triggered it.
+#[test]
+fn the_just_created_checkpoint_survives_a_skewed_budget_prune() {
+    let dir = temp_dir("protect-new");
+    let session = session_file(&dir);
+    let store = CheckpointStore::for_session_file(&session)
+        .expect("store")
+        .with_max_total_bytes(150)
+        .with_orphan_blob_grace(Duration::ZERO);
+    // A future-dated checkpoint sorts NEWEST, so the snapshot created below
+    // sorts oldest; only explicit protection keeps it alive.
+    let future = CheckpointMeta {
+        version: 1,
+        id: "cp-ffffffff-0000-0000-0000-000000000000".to_owned(),
+        created_at_ms: SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0)
+            .saturating_add(3_600_000),
+        tool: "seed".to_owned(),
+        files: vec![CheckpointFile {
+            path: "seed.txt".to_owned(),
+            existed: true,
+            hash: Some("f".repeat(64)),
+            bytes: 100,
+        }],
+    };
+    pir::checkpoints::write_meta_for_tests(&store.root().join(&future.id), &future)
+        .expect("seed meta");
+
+    let target = dir.join("note.txt");
+    std::fs::write(&target, vec![b'x'; 100]).expect("write target");
+    let created = store
+        .snapshot("write", std::slice::from_ref(&target))
+        .expect("snapshot");
+
+    assert!(
+        store.root().join(&created.id).exists(),
+        "the just-created checkpoint must survive a skewed budget prune"
+    );
+    assert!(
+        !store.root().join(&future.id).exists(),
+        "the older unprotected checkpoint is the one evicted"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `restore` snapshots the current state as `restore-preimage` so the restore
+/// itself is undoable. That safety snapshot must survive the byte budget even
+/// when the restore target is protected and the two together exceed it.
+#[test]
+fn restore_preimage_survives_the_total_byte_budget() {
+    let dir = temp_dir("restore-preimage");
+    let session = session_file(&dir);
+    let store = CheckpointStore::for_session_file(&session)
+        .expect("store")
+        .with_workspace_root(dir.clone())
+        .with_max_checkpoints(20)
+        .with_max_total_bytes(10_000)
+        .with_orphan_blob_grace(Duration::ZERO);
+    let target = dir.join("note.txt");
+    std::fs::write(&target, vec![b'a'; 1_000]).expect("write a");
+    let first = store
+        .snapshot("edit", std::slice::from_ref(&target))
+        .expect("first");
+    std::fs::write(&target, vec![b'b'; 1_000]).expect("write b");
+    store
+        .snapshot("edit", std::slice::from_ref(&target))
+        .expect("second");
+
+    // A clone with a budget smaller than the target + pre-image pair: the
+    // pre-image is the only unprotected record, so the old code evicted it.
+    let tight = store.clone().with_max_total_bytes(1_500);
+    let report = tight.restore(&first.id, false).expect("restore");
+    assert_eq!(report.restored, 1, "report: {report:?}");
+    assert!(
+        tight
+            .list(0)
+            .iter()
+            .any(|meta| meta.tool == "restore-preimage"),
+        "the restore safety checkpoint must survive retention"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn read_only_or_missing_session_is_refused() {
     let dir = temp_dir("read-only");

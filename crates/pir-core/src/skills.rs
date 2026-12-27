@@ -928,8 +928,8 @@ pub fn available_skills_xml(skills: &[SkillInfo], file_read_tool: SkillFileReadT
         String::new(),
         "The following skills provide specialized instructions for specific tasks.".to_string(),
         read_hint.to_string(),
-        "When a skill file references a relative path, resolve it against the skill directory \
-(parent of SKILL.md / dirname of the path) and use that absolute path in tool commands."
+        "Resolve relative paths against the skill's directory (parent of SKILL.md). Use \
+absolute paths in tool calls."
             .to_string(),
         String::new(),
         "<available_skills>".to_string(),

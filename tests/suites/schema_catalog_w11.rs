@@ -1180,8 +1180,8 @@ fn catalog_files_load_through_the_production_loader() {
         chat_models += provider.models.len();
     }
     assert_eq!(
-        chat_models, 1674,
-        "the snapshot exposes 1674 chat models to the registry"
+        chat_models, 1676,
+        "the snapshot exposes 1676 chat models to the registry"
     );
 }
 

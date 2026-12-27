@@ -528,7 +528,7 @@ impl ToolSearchPlugin {
     pub fn new() -> Self {
         // Replaceable: a user extension registering a `tool_search` tool
         // omits this builtin (upstream `replaceable` factory flag).
-        let info = super::builtin_plugin_info(pir_builtin_tool_search::PLUGIN_NAME);
+        let info = super::builtin_plugin_info(pir_plugin_api::builtin_names::TOOL_SEARCH);
         Self {
             info,
             context: Arc::new(std::sync::RwLock::new(None)),

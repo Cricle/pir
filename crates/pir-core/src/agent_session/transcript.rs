@@ -354,6 +354,53 @@ impl AgentSession {
         }
     }
 
+    /// The trailing `limit` messages of [`Self::transcript_json`] together
+    /// with the TOTAL message count of the same projection.
+    ///
+    /// The phone snapshot only ever carries [`SNAPSHOT_MESSAGE_WINDOW`] (60)
+    /// trailing messages, but its `totalMessageCount` is the absolute index
+    /// space `load-earlier-messages` slices into (the host widens the session
+    /// there). A resident-window count would therefore point the client at a
+    /// page from the wrong part of the transcript, and a window as small as
+    /// the snapshot flag would hide earlier history entirely. Paged managers
+    /// are widened exactly like every other whole-history reader (`total` and
+    /// the tail MUST describe the same projection); an unpaged manager keeps
+    /// its resident fast path.
+    ///
+    /// [`SNAPSHOT_MESSAGE_WINDOW`]: crate::plugins::builtin::phone::session::SNAPSHOT_MESSAGE_WINDOW
+    pub async fn transcript_json_window(&self, limit: usize) -> (usize, Vec<JsonValue>) {
+        let limit = limit.max(1);
+        match &self.session {
+            Some(session) => {
+                // Mutated only by the `session`-gated widen below.
+                #[cfg_attr(not(feature = "session"), allow(unused_mut))]
+                let mut manager = session.lock().await;
+                #[cfg(feature = "session")]
+                if manager.is_paged() {
+                    let _ = manager.widen_to_full();
+                }
+                let mut all = crate::session_manager::projection::build_session_context_json(
+                    manager.resident_entries(),
+                    manager.leaf_id(),
+                    !manager.is_paged(),
+                );
+                let total = all.len();
+                let start = total.saturating_sub(limit);
+                all.drain(..start);
+                (total, all)
+            }
+            None => {
+                let history = self.history_snapshot();
+                let total = history.len();
+                let start = total.saturating_sub(limit);
+                (
+                    total,
+                    history.iter().skip(start).map(message_json).collect(),
+                )
+            }
+        }
+    }
+
     /// The COMPLETE session message view (upstream `session.messages`): the
     /// compaction-aware branch projection with every message record in its
     /// own upstream role, not the LLM-flattened projection.
@@ -466,6 +513,40 @@ impl AgentSession {
     /// `session.pendingMessageCount`).
     pub fn pending_message_count(&self) -> usize {
         self.pending_messages.load(Ordering::SeqCst)
+    }
+
+    /// Epoch milliseconds of the newest transcript message, or `None` when the
+    /// session has no messages yet.
+    ///
+    /// The phone status used to stamp `now` on every publish, so merely viewing
+    /// a session bumped its catalog `lastActivityAt` and fanned out a
+    /// timestamp-only catalog frame. This reads the last message's own
+    /// timestamp instead; the resident list is walked by reference, so no
+    /// message bodies are cloned.
+    pub async fn last_message_timestamp_ms(&self) -> Option<i64> {
+        match &self.session {
+            Some(session) => {
+                let session = session.lock().await;
+                session
+                    .resident_entries()
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match entry.as_ref() {
+                        pir_ai_types::session::types::FileEntry::Message(message) => {
+                            crate::session_manager::ms_from_iso(&message.timestamp)
+                                .map(|value| value as i64)
+                        }
+                        _ => None,
+                    })
+            }
+            None => self.history_snapshot().last().map(|message| match message {
+                pir_ai_types::Message::User(message)
+                | pir_ai_types::Message::System(message)
+                | pir_ai_types::Message::Developer(message) => message.timestamp as i64,
+                pir_ai_types::Message::Assistant(message) => message.timestamp as i64,
+                pir_ai_types::Message::ToolResult(message) => message.timestamp as i64,
+            }),
+        }
     }
 
     /// The text of the last assistant message (upstream

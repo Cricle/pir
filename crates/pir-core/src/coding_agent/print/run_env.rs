@@ -465,15 +465,17 @@ pub async fn run_print_with_environment(
     }
     // PIR-BIN-122: the `mode` builtin is the only owner of the `--check`
     // verification floor — it consumes the CLI's `PIR_CHECK` handoff and arms
-    // the contract at the next prompt boundary. If the env var is still set
-    // after `session_start`, no mode plugin ran (the plan excluded it, a
-    // non-replaceable extension replaced it, or this build has no plugin at
-    // all), so the declared check would be silently ignored and this host
+    // the contract at the next prompt boundary. If the handoff is still
+    // UNCONSUMED after `session_start`, no mode plugin ran (the plan excluded
+    // it, a non-replaceable extension replaced it, or this build has no plugin
+    // at all), so the declared check would be silently ignored and this host
     // would report success. Fail loudly instead: a caller must never read
     // "claimed done" as "verified done". The CLI refuses the common flag
     // combinations earlier with the same message; this is the host-level
-    // backstop for every other composition.
-    if std::env::var("PIR_CHECK").is_ok_and(|value| !value.trim().is_empty()) {
+    // backstop for every other composition. `check_handoff_pending` reads the
+    // one-shot handoff (the variable itself is never mutated: that would race
+    // other threads' environment reads).
+    if crate::check_handoff::check_handoff_pending() {
         return Err(anyhow::anyhow!(
             "--check requires the `mode` builtin, which owns the verification floor, but this \
              run's plugin host did not load it: the declared check could never run and the run \
@@ -798,16 +800,6 @@ pub async fn run_print_with_environment(
     } else {
         crate::coding_agent::context::resolve_context_files(&cwd)
     };
-    let system_prompt_file = std::env::var_os("PIR_SYSTEM_PROMPT_FILE")
-        .map(std::path::PathBuf::from)
-        .map(std::fs::read_to_string)
-        .transpose()?;
-    let discovered = crate::config::settings::discover_system_md(
-        &cwd,
-        &crate::coding_agent::context::agent_dir(),
-        // Same run-wide decision as the resource discovery above.
-        trusted,
-    );
     // `--system-prompt` wins, then the env/file discovery chain. The flag
     // value follows upstream `resolvePromptInput` (resource-loader.ts:167-182):
     // the CLI value becomes the resource loader's `systemPromptSource`
@@ -819,22 +811,26 @@ pub async fn run_print_with_environment(
     // both `--system-prompt` and `--append-system-prompt` (which pir already
     // resolves text-or-file). A read failure warns and falls back to the
     // literal value, like upstream.
-    let preamble_override = match options.system_prompt_override.as_deref() {
-        Some(value) => Some(resolve_prompt_input(value)),
-        None => system_prompt_file.or(discovered.0),
-    };
+    let tool_agent_dir = crate::coding_agent::context::agent_dir();
+    let preamble_input = options
+        .system_prompt_override
+        .as_deref()
+        .map(resolve_prompt_input);
     // Upstream `resource-loader.ts:695-706`: a CLI append source REPLACES the
     // discovered APPEND_SYSTEM.md; discovery only runs when no source was
-    // supplied. The old shape stacked both (PIR-BIN-065).
-    let append: Vec<String> = if options.append_system_prompt.is_empty() {
-        discovered.1.into_iter().collect()
-    } else {
-        options
-            .append_system_prompt
-            .iter()
-            .map(|entry| resolve_text_or_file(entry))
-            .collect::<crate::Result<Vec<_>>>()?
-    };
+    // supplied. The old shape stacked both (PIR-BIN-065). The shared resolver
+    // owns the env-file and discovery precedence so print, RPC and the TUI can
+    // never drift apart.
+    let resolved_prompt = crate::coding_agent::overrides::resolve_prompt_overrides(
+        &cwd,
+        &tool_agent_dir,
+        // Same run-wide decision as the resource discovery above.
+        trusted,
+        preamble_input,
+        crate::coding_agent::overrides::resolve_append_entries(&options.append_system_prompt)?,
+    )?;
+    let preamble_override = resolved_prompt.preamble;
+    let append = resolved_prompt.append;
     // The package asset dir is resolved once here (upstream `getPackageDir`);
     // the builder itself never reads the process environment.
     let package_dir = crate::config::env::package_dir();
@@ -1075,6 +1071,18 @@ pub async fn run_print_with_environment(
     // cannot split one turn's requests across two budgets. Absent fields stay
     // `None` (the transport defaults, unchanged).
     let provider_retry_overrides = print_provider_retry_overrides(&environment.settings);
+    // The run's agent-level retry policy, resolved once: the prompt loop, the
+    // threshold summarizer and a `/tree` branch summary all retry under the
+    // same `settings.retry` snapshot.
+    let agent_retry = print_retry_policy(&environment.settings);
+    // Per-level thinking token budgets (upstream sdk.ts:436
+    // `thinkingBudgets: settingsManager.getThinkingBudgets()`) for every
+    // request of this print run, prompt and summary alike.
+    let thinking_budgets = environment
+        .settings
+        .thinking_budgets
+        .as_ref()
+        .map(pir_ai_types::ThinkingBudgets::from);
     // The `tool-repair` builtin's assistant `message_end` repair hook, sourced
     // from the same host (agent_session/tool_repair.rs `host_tool_repair_hook`,
     // the session's `AgentSession::tool_repair_hook` twin): print drives the
@@ -1101,6 +1109,7 @@ pub async fn run_print_with_environment(
             let complete_options = pir_ai_types::StreamOptions {
                 api_key: api_key.clone(),
                 reasoning: Some(thinking_level),
+                thinking_budgets,
                 hooks: transport_hooks.clone(),
                 ..Default::default()
             };
@@ -1274,6 +1283,7 @@ pub async fn run_print_with_environment(
                 &session_dir_path,
                 Some(&navigate_summary),
                 print_session_events.clone(),
+                agent_retry,
             )
             .await
             {
@@ -1296,6 +1306,7 @@ pub async fn run_print_with_environment(
                 &session_dir_path,
                 Some(&navigate_summary),
                 print_session_events.clone(),
+                agent_retry,
             )
             .await
             {
@@ -1370,6 +1381,7 @@ pub async fn run_print_with_environment(
             let mut options = pir_ai_types::StreamOptions {
                 api_key: api_key.clone(),
                 reasoning: Some(thinking_level),
+                thinking_budgets,
                 hooks: transport_hooks.clone(),
                 ..Default::default()
             };
@@ -1728,6 +1740,7 @@ pub async fn run_print_with_environment(
                 let mut options = pir_ai_types::StreamOptions {
                     api_key: api_key.clone(),
                     reasoning: Some(thinking_level),
+                    thinking_budgets,
                     hooks: transport_hooks.clone(),
                     // Upstream `buildBaseOptions` resolves the model default
                     // before the adapter sees the request
@@ -1896,6 +1909,8 @@ pub async fn run_print_with_environment(
                     runtime: extensions.clone(),
                     session_events: print_session_events.clone(),
                     provider_retry: provider_retry_overrides,
+                    thinking_budgets,
+                    agent_retry,
                 },
                 run_signal.clone(),
             ))
@@ -2055,6 +2070,7 @@ pub async fn run_print_with_environment(
                             let mut options = pir_ai_types::StreamOptions {
                                 api_key: api_key.clone(),
                                 reasoning: Some(thinking_level),
+                                thinking_budgets,
                                 hooks: transport_hooks.clone(),
                                 // Same effective budget / provider session
                                 // identity the deps' own stream carries (see
@@ -2070,6 +2086,7 @@ pub async fn run_print_with_environment(
                             print_apply_provider_retry(&mut options, provider_retry_overrides);
                             options
                         },
+                        settings.block_images(),
                     )),
                     // Threshold compaction over the turn's projection snapshot;
                     // the hook persists the compaction entry to session

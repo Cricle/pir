@@ -202,7 +202,17 @@ impl AgentSession {
         // next one. `maxRetries` resolves the upstream `?? 0` default, so an
         // unconfigured session sends one provider attempt per turn and the
         // agent-level retry ladder owns transient 408/409/429/5xx statuses.
-        let provider_retry = self.session_settings().provider_retry_overrides();
+        let session_settings = self.session_settings();
+        let provider_retry = session_settings.provider_retry_overrides();
+        // Per-request thinking token budgets (upstream sdk.ts:436
+        // `thinkingBudgets: settingsManager.getThinkingBudgets()`): carried
+        // on every session request so budget-based providers can cap
+        // reasoning tokens per thinking level.
+        let thinking_budgets = session_settings
+            .settings
+            .thinking_budgets
+            .as_ref()
+            .map(pir_ai_types::ThinkingBudgets::from);
         let request_session_id = self.request_session_id();
         let transport_metadata = self.transport_metadata();
         // Per-request transport hooks (upstream `emitBeforeProviderRequest` /
@@ -388,6 +398,7 @@ impl AgentSession {
             // session-affinity headers all degrade to "no session".
             session_id: request_session_id,
             metadata: transport_metadata,
+            thinking_budgets,
             hooks,
             ..StreamOptions::default()
         }

@@ -149,7 +149,6 @@ pub use view::{
 /// The upstream `harness` layout, compiled as `engine` so the module is not a
 /// child of itself; `harness::harness` remains the public path.
 #[doc(hidden)]
-#[path = "harness.rs"]
 pub mod engine;
 pub use engine as harness;
 pub mod provider;

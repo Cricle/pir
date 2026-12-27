@@ -93,13 +93,15 @@ pub use stream::{
 pub use tokens::{
     calculate_context_tokens, char_token_units, estimate_context_tokens,
     estimate_context_tokens_conservative, estimate_message_tokens,
-    estimate_message_tokens_conservative, estimate_prompt_tokens,
-    estimate_prompt_tokens_conservative, estimate_request_context_tokens,
-    estimate_request_context_tokens_conservative, estimate_request_messages_tokens,
+    estimate_message_tokens_conservative, estimate_message_tokens_pi, estimate_prompt_tokens,
+    estimate_prompt_tokens_conservative, estimate_prompt_tokens_pi,
+    estimate_request_context_tokens, estimate_request_context_tokens_conservative,
+    estimate_request_context_tokens_pi, estimate_request_messages_tokens,
     estimate_request_messages_tokens_floor, estimate_text_tokens,
-    estimate_text_tokens_conservative, should_compact, should_compact_tokens, text_token_units,
-    CompactionConfig, CompactionResult, ContextUsageEstimate, MessageSequence, CHARS_PER_TOKEN,
-    CONSERVATIVE_CHARS_PER_TOKEN, ESTIMATED_IMAGE_CHARS,
+    estimate_text_tokens_conservative, request_floor_prompt_units_pi, should_compact,
+    should_compact_tokens, text_pi_units, text_token_units, CompactionConfig, CompactionResult,
+    ContextUsageEstimate, MessageSequence, CHARS_PER_TOKEN, CONSERVATIVE_CHARS_PER_TOKEN,
+    ESTIMATED_IMAGE_CHARS,
 };
 pub use transcript::{
     collapse_system_messages, content_text, create_initial_system_message,

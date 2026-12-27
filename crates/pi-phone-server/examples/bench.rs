@@ -242,6 +242,7 @@ async fn bench_store_catalog(iterations: usize) -> anyhow::Result<Stats> {
             id: format!("session-{index}"),
             session_id: None,
             has_pending_ui_request: None,
+            pending_ui_request: None,
             last_activity_at: None,
             label: Some(format!("Session {index}")),
             kind: Some("parent".into()),

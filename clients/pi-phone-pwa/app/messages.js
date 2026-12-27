@@ -1,6 +1,7 @@
 import { el, state } from "./state.js";
 import {
   assistantParts,
+  contentToRawText,
   contentToText,
   countImages,
   escapeAttribute,
@@ -9,6 +10,7 @@ import {
   formatTimestamp,
   stripTerminalControlSequences,
 } from "./formatters.js";
+import { icon, toolIcon } from "./icons.js";
 import { renderMarkdownLite } from "./markdown.js";
 import { getToolPath, isToolPanelOpen, rememberToolPanelState, renderRichToolContent, renderToolBadge, summarizeCommand, truncateLabel } from "./tool-rendering.js";
 import { scrollMessagesToBottom, showToast, updateJumpToLatestButton } from "./ui.js";
@@ -83,7 +85,7 @@ function renderUserContent(content, fallbackText = "") {
     const alt = part.name || `Attached image ${imageIndex}`;
     blocks.push(`
       <div class="user-message-image-wrap">
-        <img class="user-message-image" src="${src}" alt="${escapeAttribute(alt)}" loading="lazy" />
+        <img class="user-message-image" src="${escapeAttribute(src)}" alt="${escapeAttribute(alt)}" loading="lazy" />
       </div>
     `);
   }
@@ -127,6 +129,7 @@ export function transformMessage(message, index) {
       text: parts.text,
       thinking: parts.thinking,
       toolCalls: parts.toolCalls,
+      images: parts.images,
       details: message.usage || message.stopReason ? {
         usage: message.usage,
         stopReason: message.stopReason,
@@ -146,6 +149,7 @@ export function transformMessage(message, index) {
       title: message.toolName || "tool",
       status: message.isError ? "error" : "done",
       text: contentToText(message.content),
+      rawText: contentToRawText(message.content),
       rawContent: message.content,
       meta: formatTimestamp(message.timestamp),
       details: message.details,
@@ -164,6 +168,7 @@ export function transformMessage(message, index) {
       args: { command: message.command || "" },
       status: message.cancelled ? "cancelled" : "done",
       text: message.output || "",
+      rawText: message.output || "",
       meta: formatTimestamp(message.timestamp),
       details: {
         exitCode: message.exitCode,
@@ -195,6 +200,9 @@ export function transformMessage(message, index) {
       meta: formatTimestamp(message.timestamp),
       details: message.details,
       imageCount: countImages(message.content),
+      images: Array.isArray(message.content)
+        ? message.content.filter((part) => part?.type === "image")
+        : [],
     }];
   }
 
@@ -285,8 +293,12 @@ function isDetailOpen(messageId, title, defaultOpen = false) {
  * reader starts scrolling the reasoning — fighting them here made the section
  * snap shut every few hundred milliseconds while streaming.
  */
+function thinkingLabel() {
+  return state.hiddenThinkingLabel || "Thinking";
+}
+
 function syncThinkingDisclosure(item) {
-  const key = detailStateKey(item.id, "Thinking");
+  const key = detailStateKey(item.id, thinkingLabel());
 
   // A manual toggle always wins: once the user opens or closes the section we
   // stop managing it.
@@ -341,7 +353,7 @@ function renderAssistantDetails(item) {
   const sections = [];
   if (state.showThinking && item.thinking) {
     syncThinkingDisclosure(item);
-    sections.push(renderDetailSection(state.hiddenThinkingLabel || "Thinking", item.thinking, {
+    sections.push(renderDetailSection(thinkingLabel(), item.thinking, {
       markdown: true,
       messageId,
       // Live reasoning starts expanded; the sync above records the collapse.
@@ -361,7 +373,7 @@ function renderAssistantDetails(item) {
  */
 function userOpenedThinking(item) {
   if (!item?.id) return false;
-  if (state.thinkingUserToggled?.has(detailStateKey(item.id, "Thinking"))) return true;
+  if (state.thinkingUserToggled?.has(detailStateKey(item.id, thinkingLabel()))) return true;
   const liveItem = item.live ? state.liveAssistant : null;
   const expandedId = state.userExpandedThinkingId;
   if (!expandedId) return false;
@@ -376,15 +388,47 @@ function userOpenedThinking(item) {
  * nothing at all, so tapping Steer looked like it did nothing and there was no
  * way to take it back. These chips make the queue visible and cancellable.
  */
-function renderPendingMessages() {
+export function renderPendingMessages() {
   const pending = Array.isArray(state.pendingMessages) ? state.pendingMessages : [];
-  if (!pending.length) {
+  const offline = Array.isArray(state.offlineQueue) ? state.offlineQueue : [];
+  if (!pending.length && !offline.length) {
     el.pendingStrip.classList.add("hidden");
     el.pendingStrip.innerHTML = "";
     return;
   }
 
-  el.pendingStrip.innerHTML = pending.map((entry) => {
+  // Offline prompts are never auto-replayed after a reconnect: they are a
+  // draft queue, and the user presses Send on the chip so a flaky network can
+  // never run the same prompt twice.
+  // A prompt is only routable after the relay acknowledged this socket's
+  // session selection; a just-reopened socket that has not re-selected yet
+  // would otherwise drop the chip on a no-session error.
+  const online =
+    state.socket?.readyState === WebSocket.OPEN && state.selectionSocket === state.socket;
+  const offlineHtml = offline.map((entry) => {
+    const text = entry.text || "";
+    return `
+      <div class="pending-chip pending-chip-offline">
+        <span class="pending-chip-kind">Pending offline</span>
+        <span class="pending-chip-text" title="${escapeAttribute(text)}">${escapeHtml(text)}</span>
+        <button
+          class="pending-chip-send"
+          data-send-offline="${escapeHtml(entry.id)}"
+          ${online ? "" : "disabled"}
+          aria-label="Send saved message"
+          title="${online ? "Send this message" : "Reconnect to send"}"
+        >Send</button>
+        <button
+          class="pending-chip-cancel"
+          data-cancel-offline="${escapeHtml(entry.id)}"
+          aria-label="Discard saved message"
+          title="Discard saved message"
+        >×</button>
+      </div>
+    `;
+  }).join("");
+
+  const pendingHtml = pending.map((entry) => {
     const label = entry.kind === "steer" ? "steer" : "follow-up";
     const images = entry.imageCount > 0 ? `${entry.imageCount} image${entry.imageCount === 1 ? "" : "s"}` : "";
     // Image-only queued messages have no text; showing "(no text)" looked like
@@ -394,7 +438,7 @@ function renderPendingMessages() {
     return `
       <div class="pending-chip">
         <span class="pending-chip-kind">${escapeHtml(label)}</span>
-        <span class="pending-chip-text">${escapeHtml(parts || "(empty)")}</span>
+        <span class="pending-chip-text" title="${escapeAttribute(parts || "")}">${escapeHtml(parts || "(empty)")}</span>
         <button
           class="pending-chip-cancel"
           data-cancel-pending="${escapeHtml(entry.id)}"
@@ -405,6 +449,7 @@ function renderPendingMessages() {
       </div>
     `;
   }).join("");
+  el.pendingStrip.innerHTML = offlineHtml + pendingHtml;
   el.pendingStrip.classList.remove("hidden");
 }
 
@@ -713,7 +758,7 @@ function renderSingleTool(item) {
       <details class="tool-panel tool-panel-single" data-tool-panel="${escapeHtml(item.panelKey || item.key || item.id)}" ${isOpen ? "open" : ""}>
         <summary class="tool-panel-summary">
           <div class="tool-panel-summary-copy">
-            <div class="tool-panel-eyebrow">${escapeHtml(label)}</div>
+            <div class="tool-panel-eyebrow"><span class="tool-icon">${icon(toolIcon(item.toolName || item.title || ""))}</span>${escapeHtml(label)}</div>
             <div class="tool-panel-path mono">${target}</div>
           </div>
           <div class="tool-panel-badges">${statusBadge}${duration}</div>
@@ -794,6 +839,7 @@ function renderToolGroup(group) {
       <details class="tool-group-item" data-tool-panel="${escapeHtml(childKey)}" ${childOpen ? "open" : ""}>
         <summary class="tool-group-row">
           <span class="tool-group-chevron" aria-hidden="true"></span>
+          <span class="tool-icon">${icon(toolIcon(label))}</span>
           <span class="tool-group-name">${escapeHtml(label)}</span>
           ${target
             ? `<span class="tool-group-target mono"><span class="cmd-program">${escapeHtml(target.program)}</span>${target.rest ? " " + escapeHtml(target.rest) : ""}</span>`
@@ -879,13 +925,25 @@ function renderMessage(item, options = {}) {
       ? renderedUser.html
       : renderMarkdownLite(item.text || ""));
 
-  // A body that renders to nothing (empty user text, assistant turn with only
-  // tool calls) must not leave an empty padded shell in the transcript.
-  const bodyHasContent = Boolean(String(bodyMain).trim());
+  // Images attached to assistant / extension messages (content parts the
+  // text-only path used to drop entirely).
+  const messageImages = item.kind !== "user" && Array.isArray(item.images) && item.images.length
+    ? `<div class="message-images">${item.images.map((part, imageIndex) => {
+        const src = imageSource(part);
+        if (!src) return "";
+        const alt = part?.name || `Image ${imageIndex + 1}`;
+        return `<div class="user-message-image-wrap"><img class="user-message-image" src="${escapeAttribute(src)}" alt="${escapeAttribute(alt)}" loading="lazy" /></div>`;
+      }).join("")}</div>`
+    : "";
 
   // Only assistant messages carry a secondary section (Thinking). Tool results
   // and summaries no longer render a raw "Details" JSON dump.
   const extraDetails = item.kind === "assistant" ? renderAssistantDetails(item) : "";
+
+  // A body that renders to nothing (empty user text, assistant turn with only
+  // tool calls) must not leave an empty padded shell in the transcript — but a
+  // reasoning-only turn still has its Thinking block to show.
+  const bodyHasContent = Boolean(String(bodyMain).trim()) || Boolean(messageImages) || Boolean(extraDetails);
 
   // Assistant output shows the "Pi / model · time" line only on its FIRST
   // message after a user turn. Repeating it before every assistant message was
@@ -898,14 +956,22 @@ function renderMessage(item, options = {}) {
       </div>`
     : "";
 
+  const actions = (item.kind === "user" || (item.kind === "assistant" && !item.live))
+    ? `<div class="message-actions">
+        <button type="button" class="message-copy" data-copy-message aria-label="Copy message" title="Copy message">${icon("copy")}</button>
+      </div>`
+    : "";
+
   return `
-    <article class="message ${item.kind}">
+    <article class="message ${item.kind}" data-message-id="${escapeAttribute(item.id)}">
       ${header}
       ${bodyHasContent ? `
       <div class="message-body">
         ${bodyMain}
+        ${messageImages}
         ${richTool ? "" : renderMessageMeta(item, { suppressImageCount: renderedUser.renderedImages > 0 })}
         ${extraDetails}
+        ${actions}
       </div>
       ` : ""}
     </article>
@@ -979,34 +1045,88 @@ export function clearTransientState() {
   state.liveAssistant = null;
   state.liveTools.clear();
   state.userExpandedThinkingId = null;
+  lastRenderSignature = "";
+  lastRenderIds = [];
 }
 
 let streamRenderQueued = false;
+let streamRenderTimer = null;
+let lastStreamFlushAt = 0;
+let lastRenderSignature = "";
+let lastRenderIds = [];
+const STREAM_RENDER_MIN_MS = 80;
+
+function renderSignature(items) {
+  const pending = (state.pendingMessages || [])
+    .map((message) => `${message.id || ""}:${(message.text || "").length}`)
+    .join(",");
+  return [
+    state.showThinking ? "1" : "0",
+    state.hiddenThinkingLabel || "",
+    pending,
+    ...items.map((item) => {
+      const text = String(item.text || "");
+      const groupDigest = item.kind === "toolgroup"
+        ? (item.tools || []).map((tool) => [
+            tool.id || "",
+            tool.status || "",
+            tool.durationMs || 0,
+            String(tool.text || "").length,
+          ].join(",")).join(";")
+          + `#${item.errorCount || 0}#${(item.notes || []).length}`
+        : "";
+      return [
+        item.id || "",
+        item.kind || "",
+        item.status || "",
+        item.live ? "1" : "0",
+        text.length,
+        text ? text.charCodeAt(text.length - 1) : 0,
+        (item.thinking || "").length,
+        item.toolCalls?.length || 0,
+        item.images?.length || 0,
+        item.durationMs || 0,
+        item.firstOfTurn ? "1" : "0",
+        item.meta || "",
+        item.title || "",
+        groupDigest,
+      ].join(":");
+    }),
+  ].join("|");
+}
 
 /**
- * Coalesce streaming re-renders to one per animation frame.
+ * Coalesce streaming re-renders to a bounded cadence.
  *
  * Each text/thinking delta and tool update used to rebuild the entire
  * transcript (innerHTML over up to 60 messages, tool groups included). At
  * token rates that is dozens of full DOM rebuilds per second on a phone —
- * visible jank and battery burn. Batching to a single frame keeps the stream
- * smooth and cuts client CPU sharply.
+ * visible jank and battery burn. One flush per ~80ms keeps the stream smooth
+ * and cuts client CPU sharply; `renderMessages` additionally skips the rebuild
+ * when the transcript signature did not change.
  */
 export function scheduleStreamRender() {
   if (streamRenderQueued) return;
   streamRenderQueued = true;
+  const wait = Math.max(0, STREAM_RENDER_MIN_MS - (performance.now() - lastStreamFlushAt));
   const flush = () => {
+    streamRenderTimer = null;
     streamRenderQueued = false;
+    lastStreamFlushAt = performance.now();
     renderMessages();
   };
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(flush);
-  else setTimeout(flush, 16);
+  streamRenderTimer = setTimeout(flush, wait);
 }
 
 // When the lazy markdown parser arrives, repaint the transcript once: early
 // frames rendered with the escaped-text fallback, and this upgrades them to
-// real markdown (code fences, lists, tables…) without any user action.
-document.addEventListener("pi-phone:markdown-ready", () => scheduleStreamRender());
+// real markdown (code fences, lists, tables…) without any user action. The
+// render signature must be invalidated first, or the identical item text
+// would be skipped as "nothing changed".
+document.addEventListener("pi-phone:markdown-ready", () => {
+  lastRenderSignature = "";
+  scheduleStreamRender();
+});
 
 /**
  * The live assistant item is about to become its committed transcript entry.
@@ -1024,6 +1144,10 @@ export function clearSnapshotView() {
   state.snapshotState = null;
   state.snapshotWorkerId = null;
   state.messages = [];
+  state.pendingMessages = [];
+  state.tree = null;
+  state.backgroundCalls = [];
+  state.backgroundRecent = [];
   // Windowing bookkeeping resets with the transcript.
   state.historyTruncated = false;
   state.totalMessageCount = 0;
@@ -1099,7 +1223,7 @@ export function prependEarlierMessages(olderItems) {
 
   state.messages = [...olderItems, ...state.messages];
   state.loadedMessageCount = state.messages.length;
-  renderMessages({ forceScroll: false });
+  renderMessages({ forceFull: true });
 
   // Restore the reading position: keep the message the user was looking at
   // in place by offsetting by however much the list grew.
@@ -1136,6 +1260,7 @@ export function setHistoryWindow({ truncated, total, loaded }) {
  * the previous render's state and the auto-collapse would never take effect.
  */
 function syncDetailStateFromDom() {
+  const thinkingTitle = thinkingLabel();
   for (const details of el.messages.querySelectorAll("details[data-detail-message]")) {
     const messageId = details.getAttribute("data-detail-message");
     const title = details.getAttribute("data-detail-title");
@@ -1146,12 +1271,12 @@ function syncDetailStateFromDom() {
     // last DOM sync but before this one) must register as user intent even if
     // it matches a value the auto behaviour wrote earlier — otherwise the
     // streaming auto-collapse would close it right back.
-    if (title === "Thinking" && details.open && state.detailOpen.get(key) !== true) {
+    if (title === thinkingTitle && details.open && state.detailOpen.get(key) !== true) {
       state.userExpandedThinkingId = messageId;
     }
     // The user collapsed the section themselves: reading is over, so the
     // auto behaviour may manage the message again.
-    if (title === "Thinking" && !details.open && state.userExpandedThinkingId === messageId) {
+    if (title === thinkingTitle && !details.open && state.userExpandedThinkingId === messageId) {
       state.userExpandedThinkingId = null;
     }
 
@@ -1172,16 +1297,24 @@ function syncDetailStateFromDom() {
   }
 }
 
-export function renderMessages({ forceScroll = false, streaming = hasLiveItems() } = {}) {
+export function renderMessages({ forceScroll = false, forceFull = false, streaming = hasLiveItems() } = {}) {
   const items = currentItems();
   if (!items.length) {
+    renderPendingMessages();
     el.messages.innerHTML = `
       <article class="empty-state">
         <div class="empty-mark" aria-hidden="true">π</div>
         <h2>How can Pi help?</h2>
-        <p>Ask about your code, run a command, or switch sessions from the menu.</p>
+        <p>Ask about your code, run a command, or pick up an earlier session.</p>
+        <div class="empty-actions">
+          <button type="button" data-empty-action="new-session">New session</button>
+          <button type="button" data-empty-action="sessions">Browse sessions</button>
+          <button type="button" data-empty-action="files">Files</button>
+          <button type="button" data-empty-action="search">Search</button>
+        </div>
       </article>
     `;
+    lastRenderIds = [];
     updateJumpToLatestButton();
     renderLoadEarlier();
     renderWorkingIndicator();
@@ -1204,7 +1337,37 @@ export function renderMessages({ forceScroll = false, streaming = hasLiveItems()
     return { ...item, firstOfTurn };
   });
 
-  el.messages.innerHTML = decorated.map((item) => renderMessage(item, { firstOfTurn: item.firstOfTurn })).join("");
+  // Streaming deltas fire faster than the DOM can usefully rebuild; skip the
+  // whole-transcript replacement when nothing visible changed.
+  const signature = renderSignature(decorated);
+  if (!forceFull && !forceScroll && signature === lastRenderSignature) {
+    updateJumpToLatestButton();
+    renderWorkingIndicator();
+    return;
+  }
+  lastRenderSignature = signature;
+
+  const nextIds = decorated.map((item) => item.id);
+  const sameStructure =
+    nextIds.length === lastRenderIds.length &&
+    nextIds.every((id, index) => id === lastRenderIds[index]) &&
+    el.messages.querySelectorAll(".message").length === decorated.length;
+  const rendered = decorated.map((item) => renderMessage(item, { firstOfTurn: item.firstOfTurn }));
+
+  if (!forceFull && !forceScroll && sameStructure) {
+    // A streaming delta changes one live item, not the whole transcript.
+    // Replacing only that node keeps the user's text selection and scroll
+    // position in every other message intact.
+    const nodes = [...el.messages.querySelectorAll(".message")];
+    for (let index = 0; index < rendered.length; index += 1) {
+      if (nodes[index]?.outerHTML !== rendered[index]) {
+        nodes[index].outerHTML = rendered[index];
+      }
+    }
+  } else {
+    el.messages.innerHTML = rendered.join("");
+    lastRenderIds = nextIds;
+  }
   updateJumpToLatestButton();
   renderLoadEarlier();
   renderWorkingIndicator();
@@ -1218,17 +1381,47 @@ export function renderMessages({ forceScroll = false, streaming = hasLiveItems()
  * the moment the agent settles. Lives OUTSIDE the #messages innerHTML rebuild
  * so it never flickers or resets across the per-frame re-renders.
  */
+let workingFrameTimer = 0;
+let workingFrameIndex = 0;
+let workingFramesKey = "";
+
 function renderWorkingIndicator() {
   if (!el.workingIndicator) return;
   // Latched for the whole turn: agent_start sets it, agent_end clears it.
   // hasLiveItems() alone blinks off during inter-call snapshot gaps, and the
   // queued-before-first-message window has no live items at all.
   const working = state.workingUntilSettled === true && state.workingVisible !== false;
+  const frames = Array.isArray(state.workingFrames) && state.workingFrames.length
+    ? state.workingFrames
+    : null;
   const label = el.workingIndicator.querySelector(".working-label");
   if (label) {
-    label.textContent = state.workingFrames?.[0] || state.workingMessage || "Working";
+    label.textContent = frames
+      ? frames[workingFrameIndex % frames.length]
+      : state.workingMessage || "Working";
   }
   el.workingIndicator.classList.toggle("hidden", !working);
+  const framesKey = frames ? frames.join("") : "";
+  if (!working || !frames || frames.length < 2) {
+    if (workingFrameTimer) {
+      window.clearInterval(workingFrameTimer);
+      workingFrameTimer = 0;
+    }
+    workingFramesKey = framesKey;
+    return;
+  }
+  // Streaming renders happen every ~80ms; restarting the interval on every
+  // render would mean the frames never advance.
+  if (workingFramesKey !== framesKey) {
+    workingFramesKey = framesKey;
+    workingFrameIndex = 0;
+    if (workingFrameTimer) window.clearInterval(workingFrameTimer);
+    workingFrameTimer = window.setInterval(() => {
+      workingFrameIndex = (workingFrameIndex + 1) % frames.length;
+      const current = el.workingIndicator?.querySelector(".working-label");
+      if (current) current.textContent = frames[workingFrameIndex];
+    }, 900);
+  }
 }
 
 export function renderWidgets() {

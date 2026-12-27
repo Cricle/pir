@@ -1,6 +1,7 @@
 import { THEME_CSS_VARIABLES } from "./constants.js";
 import { storeStoredToken } from "./config.js";
-import { formatCwdDisplay, formatTokenCount, stripTerminalControlSequences } from "./formatters.js";
+import { formatCwdDisplay, formatTokenCount, sessionDisplayLabel, stripTerminalControlSequences } from "./formatters.js";
+import { icon } from "./icons.js";
 import { el, state } from "./state.js";
 
 let composerLayoutFrame = 0;
@@ -72,15 +73,13 @@ function contextPillClassName(percent) {
 }
 
 function currentContextUsage() {
-  const snapshot = state.snapshotState;
-  if (!snapshot || typeof snapshot !== "object") return null;
-
-  const contextWindow = Number(snapshot.contextUsage?.contextWindow ?? snapshot.model?.contextWindow);
+  const snapshot = state.snapshotState && typeof state.snapshotState === "object" ? state.snapshotState : {};
+  const usage = snapshot.contextUsage || state.status?.contextUsage || null;
+  const model = snapshot.model || state.status?.model || null;
+  const contextWindow = Number(usage?.contextWindow ?? model?.contextWindow);
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return null;
 
-  const percent = typeof snapshot.contextUsage?.percent === "number"
-    ? snapshot.contextUsage.percent
-    : null;
+  const percent = typeof usage?.percent === "number" ? usage.percent : null;
   const percentDisplay = percent === null ? "?" : `${percent.toFixed(1)}%`;
 
   return {
@@ -122,7 +121,10 @@ export function isNearBottom(threshold = NEAR_BOTTOM_THRESHOLD) {
 export function updateJumpToLatestButton() {
   if (!el.jumpToLatestButton) return;
   const hasMessages = Boolean(state.messages.length || state.liveAssistant || state.liveTools.size);
-  const shouldShow = hasMessages && !isAnyModalOpen() && !state.followLatest && !isNearBottom();
+  // Position, not the follow flag: the page can boot at the top of a long
+  // transcript with followLatest still true, and then the only way back down
+  // used to be a button that was hidden.
+  const shouldShow = hasMessages && !isAnyModalOpen() && !isNearBottom();
   el.jumpToLatestButton.classList.toggle("hidden", !shouldShow);
 }
 
@@ -135,9 +137,73 @@ export function setFollowLatest(value) {
   updateJumpToLatestButton();
 }
 
+function applyMessageScroll(nextScroll) {
+  if (isAnyModalOpen()) {
+    updateJumpToLatestButton();
+    return;
+  }
+
+  syncComposerReserve();
+  const root = scrollingElement();
+  if (!root) {
+    updateJumpToLatestButton();
+    return;
+  }
+
+  if (!nextScroll.force && !state.followLatest && !isNearBottom()) {
+    updateJumpToLatestButton();
+    return;
+  }
+
+  const scrollTop = typeof window.scrollY === "number" ? window.scrollY : root.scrollTop;
+  const viewportHeight = window.innerHeight || root.clientHeight || 0;
+  const targetTop = Math.max(0, root.scrollHeight - viewportHeight);
+  const now = Date.now();
+  const heightDelta = Math.abs(root.scrollHeight - state.lastAutoFollowHeight);
+
+  if (!nextScroll.force && nextScroll.streaming) {
+    if (state.lastAutoFollowAt && now - state.lastAutoFollowAt < STREAM_FOLLOW_INTERVAL_MS) {
+      updateJumpToLatestButton();
+      return;
+    }
+    if (state.lastAutoFollowHeight && heightDelta < STREAM_FOLLOW_MIN_HEIGHT_DELTA) {
+      updateJumpToLatestButton();
+      return;
+    }
+  }
+
+  if (Math.abs(targetTop - scrollTop) < 2) {
+    state.lastAutoFollowAt = now;
+    state.lastAutoFollowHeight = root.scrollHeight;
+    state.followLatest = true;
+    updateJumpToLatestButton();
+    return;
+  }
+
+  state.ignoreScrollTrackingUntil = now + PROGRAMMATIC_SCROLL_GUARD_MS;
+  window.scrollTo({ top: targetTop, behavior: nextScroll.behavior });
+  state.lastAutoFollowAt = now;
+  state.lastAutoFollowHeight = root.scrollHeight;
+  state.followLatest = true;
+  updateJumpToLatestButton();
+}
+
 export function scrollMessagesToBottom({ force = false, streaming = false, behavior = "smooth" } = {}) {
   if (isAnyModalOpen()) {
     updateJumpToLatestButton();
+    return;
+  }
+
+  // A forced jump (the down-arrow button) must not wait for a frame: a
+  // background/throttled renderer never fires rAF, which used to hide the
+  // button without moving the transcript.
+  if (force) {
+    if (messageScrollFrame) {
+      cancelAnimationFrame(messageScrollFrame);
+      messageScrollFrame = 0;
+    }
+    pendingMessageScroll = { force: false, streaming: false, behavior: "smooth" };
+    applyMessageScroll({ force, streaming, behavior });
     return;
   }
 
@@ -152,55 +218,7 @@ export function scrollMessagesToBottom({ force = false, streaming = false, behav
     messageScrollFrame = 0;
     const nextScroll = pendingMessageScroll;
     pendingMessageScroll = { force: false, streaming: false, behavior: "smooth" };
-
-    if (isAnyModalOpen()) {
-      updateJumpToLatestButton();
-      return;
-    }
-
-    syncComposerReserve();
-    const root = scrollingElement();
-    if (!root) {
-      updateJumpToLatestButton();
-      return;
-    }
-
-    if (!nextScroll.force && !state.followLatest && !isNearBottom()) {
-      updateJumpToLatestButton();
-      return;
-    }
-
-    const scrollTop = typeof window.scrollY === "number" ? window.scrollY : root.scrollTop;
-    const viewportHeight = window.innerHeight || root.clientHeight || 0;
-    const targetTop = Math.max(0, root.scrollHeight - viewportHeight);
-    const now = Date.now();
-    const heightDelta = Math.abs(root.scrollHeight - state.lastAutoFollowHeight);
-
-    if (!nextScroll.force && nextScroll.streaming) {
-      if (state.lastAutoFollowAt && now - state.lastAutoFollowAt < STREAM_FOLLOW_INTERVAL_MS) {
-        updateJumpToLatestButton();
-        return;
-      }
-      if (state.lastAutoFollowHeight && heightDelta < STREAM_FOLLOW_MIN_HEIGHT_DELTA) {
-        updateJumpToLatestButton();
-        return;
-      }
-    }
-
-    if (Math.abs(targetTop - scrollTop) < 2) {
-      state.lastAutoFollowAt = now;
-      state.lastAutoFollowHeight = root.scrollHeight;
-      state.followLatest = true;
-      updateJumpToLatestButton();
-      return;
-    }
-
-    state.ignoreScrollTrackingUntil = now + PROGRAMMATIC_SCROLL_GUARD_MS;
-    window.scrollTo({ top: targetTop, behavior: nextScroll.behavior });
-    state.lastAutoFollowAt = now;
-    state.lastAutoFollowHeight = root.scrollHeight;
-    state.followLatest = true;
-    updateJumpToLatestButton();
+    applyMessageScroll(nextScroll);
   });
 }
 
@@ -220,8 +238,10 @@ export function showBanner(text, kind = "info") {
 export function showToast(text, kind = "info") {
   const cleanText = stripTerminalControlSequences(text || "").trim();
   if (!cleanText) return;
+  if ([...el.toastHost.children].some((node) => node.textContent === cleanText)) return;
   const toast = document.createElement("div");
   toast.className = `toast ${kind === "error" ? "error" : ""}`;
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
   toast.textContent = cleanText;
   el.toastHost.appendChild(toast);
   setTimeout(() => toast.remove(), 3500);
@@ -322,19 +342,26 @@ export function renderQuota() {
   scheduleComposerLayoutSync();
 }
 
-function updateComposerState() {
+export function updateComposerState() {
   const streaming = Boolean(state.status?.isStreaming || state.snapshotState?.isStreaming);
   const sendLabel = streaming ? "Queue message" : "Send message";
+  const hasPayload = Boolean(String(el.promptInput?.value || "").trim() || state.attachments.length);
 
   el.abortButton.disabled = !streaming;
   if (el.stopButton) {
     el.stopButton.disabled = !streaming;
     el.stopButton.classList.toggle("hidden", !streaming);
   }
-  el.sendButton.textContent = streaming ? "⏎" : "↑";
-  el.sendButton.setAttribute("aria-label", sendLabel);
-  el.sendButton.setAttribute("title", sendLabel);
+  if (el.sendButton) {
+    el.sendButton.innerHTML = icon(streaming ? "queue" : "send");
+    el.sendButton.setAttribute("aria-label", sendLabel);
+    el.sendButton.setAttribute("title", sendLabel);
+    // Offline is allowed: submitPrompt turns it into an explicit Pending
+    // offline chip. No text/attachment or no selected session is not.
+    el.sendButton.disabled = !hasPayload || !state.activeSessionId || state.composerBusy;
+  }
   el.steerButton.classList.toggle("hidden", !streaming);
+  el.steerButton.disabled = !hasPayload || state.composerBusy;
   scheduleComposerLayoutSync();
 }
 
@@ -342,43 +369,107 @@ export function renderHeader() {
   const connected = state.socket?.readyState === WebSocket.OPEN;
   const status = state.status || state.health || {};
   const streaming = Boolean(status.isStreaming || state.snapshotState?.isStreaming);
+  const showingPage = Boolean(!el.pageView?.classList.contains("hidden") && state.pageTitle);
 
   el.connectionPill.textContent = connected ? (streaming ? "Working…" : "Ready") : "Offline";
   el.connectionPill.classList.toggle("offline", !connected);
+  // Keep the connection/working state visible on every page: an agent going
+  // offline while Settings is open must not look like a healthy connection.
+  el.connectionPill.classList.remove("hidden");
   if (el.statusDot) {
     el.statusDot.classList.toggle("online", connected && !streaming);
     el.statusDot.classList.toggle("busy", connected && streaming);
     el.statusDot.classList.toggle("offline", !connected);
+    el.statusDot.classList.remove("hidden");
   }
 
   applyThemePalette(status.theme || state.health?.theme || null);
-  const snapshotMatchesActive = !state.snapshotWorkerId || !state.activeSessionId || state.snapshotWorkerId === state.activeSessionId;
+  const activeLocalId = String(state.activeSessionId || "").split(":").pop();
+  const snapshotMatchesActive = !state.snapshotWorkerId || !state.activeSessionId
+    || state.snapshotWorkerId === state.activeSessionId
+    || state.snapshotWorkerId === activeLocalId;
   const snapshot = snapshotMatchesActive ? (state.snapshotState || {}) : {};
   const activeSession = state.activeSessions.find((session) => session.id === state.activeSessionId) || null;
-  const sessionLabel = snapshot.sessionName || snapshot.sessionId || activeSession?.label || "Current session";
+  const sessionLabel = (activeSession && sessionDisplayLabel(activeSession))
+    || snapshot.sessionName
+    || snapshot.sessionId
+    || "Current session";
   const modelLabel = snapshot.model?.name || snapshot.model?.id || activeSession?.model?.name || "Default";
 
   if (el.topbarTitle) {
-    const showingPage = !el.pageView?.classList.contains("hidden") && state.pageTitle;
     el.topbarTitle.textContent = showingPage ? state.pageTitle : sessionLabel;
     el.topbarTitle.title = showingPage ? state.pageTitle : `${sessionLabel} · ${modelLabel}`;
+  }
+
+  // The device that owns the active session, shown beside the connection
+  // state so multi-device accounts can tell which machine a session runs on.
+  if (el.topbarDevice) {
+    const activeDeviceId = String(state.activeSessionId || "").split(":")[0];
+    const device = (state.devices || []).find((entry) => entry.id === activeDeviceId);
+    el.topbarDevice.textContent = !showingPage && device?.name ? `· ${device.name}` : "";
+    el.topbarDevice.title = device?.name || "";
   }
 
   el.cwdValue.textContent = status.cwd || "—";
   el.sessionValue.textContent = sessionLabel;
   el.modelValue.textContent = modelLabel;
+  if (el.modelQuickLabel) el.modelQuickLabel.textContent = modelLabel;
+  if (el.modelButton) {
+    const showModelButton = Boolean(state.activeSessionId);
+    el.modelButton.classList.toggle("hidden", !showModelButton);
+    el.modelButton.title = `Model: ${modelLabel}. Tap to switch.`;
+  }
   el.thinkingValue.textContent = snapshot.thinkingLevel || "—";
   const owner = status.controlOwner || "cli";
   el.streamingValue.textContent = `${streaming ? "Streaming" : "Idle"} · ${owner}`;
   el.serverValue.textContent = status.serverUrl || status.publicUrl || state.serverBase || "—";
+
+  const approvalIds = new Set();
+  for (const session of state.activeSessions || []) {
+    if (session.online === false || !session.hasPendingUiRequest) continue;
+    approvalIds.add(session.pendingUiRequest?.id || session.id);
+  }
+  for (const request of state.uiRequests || []) {
+    if (request?.id) approvalIds.add(request.id);
+  }
+  const approvalCount = approvalIds.size + (Array.isArray(state.modeApprovals) ? state.modeApprovals.length : 0);
+  if (el.topbarActionsBadge) {
+    el.topbarActionsBadge.classList.toggle("hidden", approvalCount === 0);
+    el.topbarActionsBadge.title = approvalCount ? `${approvalCount} approval${approvalCount === 1 ? "" : "s"} waiting` : "";
+  }
+  if (el.topbarMenuApprovals) {
+    el.topbarMenuApprovals.textContent = approvalCount ? `${approvalCount} waiting` : "";
+  }
   updateComposerState();
   renderQuota();
 }
 
 export function autoResizeTextarea() {
   el.promptInput.style.height = "auto";
-  el.promptInput.style.height = `${Math.min(el.promptInput.scrollHeight, 220)}px`;
+  el.promptInput.style.height = `${Math.min(el.promptInput.scrollHeight, 168)}px`;
   scheduleComposerLayoutSync();
+}
+
+export function renderLoginState() {
+  const error = document.querySelector("#login-error");
+  if (error) {
+    error.textContent = state.loginError || "";
+    error.classList.toggle("hidden", !state.loginError);
+  }
+  if (el.tokenSaveButton) {
+    el.tokenSaveButton.disabled = state.loginBusy;
+    el.tokenSaveButton.textContent = state.loginBusy ? "Connecting…" : "Connect";
+  }
+}
+
+export function setLoginError(message) {
+  state.loginError = String(message || "");
+  renderLoginState();
+}
+
+export function setLoginBusy(busy) {
+  state.loginBusy = Boolean(busy);
+  renderLoginState();
 }
 
 export function openTokenModal() {
@@ -386,6 +477,10 @@ export function openTokenModal() {
     el.tokenInput.value = state.token;
     if (el.serverInput) el.serverInput.value = state.serverBase;
   }
+  // The login view is opaque, but hiding the shell as well keeps a half
+  // rendered transcript/sidebar from peeking through during a logout on
+  // browsers that composite the fixed layer late.
+  document.body.classList.add("logged-out");
   el.loginModal.classList.remove("hidden");
   setTimeout(() => {
     if (el.serverInput && !el.serverInput.value) el.serverInput.focus();
@@ -394,8 +489,13 @@ export function openTokenModal() {
 }
 
 export function closeTokenModal() {
+  document.body.classList.remove("logged-out");
   el.loginModal.classList.add("hidden");
 }
+
+let activeUiModalDismiss = null;
+let uiModalReturnFocus = null;
+let uiModalQueue = [];
 
 export function clearUiModal() {
   state.pendingUiRequest = null;
@@ -404,11 +504,57 @@ export function clearUiModal() {
   el.uiModalButtons.innerHTML = "";
   el.uiModalInput.value = "";
   el.uiModalInput.classList.add("hidden");
+  activeUiModalDismiss = null;
+  const target = uiModalReturnFocus;
+  uiModalReturnFocus = null;
+  target?.focus?.({ preventScroll: true });
+  if (uiModalQueue.length) {
+    const next = uiModalQueue.shift();
+    window.setTimeout(() => openUiModalForRequest(next.request, next.onResponse), 0);
+  }
 }
 
+// Escape cancels the open extension dialog; Tab stays inside it.
+document.addEventListener("keydown", (event) => {
+  if (el.uiModal.classList.contains("hidden")) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    // Keep the same Escape from also closing a popover behind the dialog (the
+    // other document-level listener would see the modal already hidden).
+    event.stopImmediatePropagation();
+    activeUiModalDismiss?.();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = [...el.uiModal.querySelectorAll("button, textarea, input, select, a[href]")]
+    .filter((node) => !node.disabled && node.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
 export function openUiModalForRequest(request, onResponse) {
+  if (state.pendingUiRequest && !el.uiModal.classList.contains("hidden")
+    && state.pendingUiRequest.id !== request.id) {
+    if (!uiModalQueue.some((entry) => entry.request?.id === request.id)) {
+      uiModalQueue.push({ request, onResponse });
+    }
+    return;
+  }
+  if (el.uiModal.classList.contains("hidden")) {
+    uiModalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   state.pendingUiRequest = request;
-  el.uiModalTitle.textContent = request.title || "Action required";
+  activeUiModalDismiss = () => onResponse({ id: request.id, cancelled: true });
+  const more = uiModalQueue.length ? ` · ${uiModalQueue.length} more` : "";
+  el.uiModalTitle.textContent = `${request.title || "Action required"}${more}`;
   el.uiModalMessage.textContent = request.message || "";
   el.uiModalOptions.innerHTML = "";
   el.uiModalButtons.innerHTML = "";
@@ -425,10 +571,14 @@ export function openUiModalForRequest(request, onResponse) {
 
   if (request.method === "select") {
     for (const option of request.options || []) {
+      // Wire options may be plain strings or {value,label} (a native
+      // UiService select: the answer is the opaque value, not the label).
+      const value = option && typeof option === "object" ? String(option.value ?? option.label ?? "") : String(option);
+      const label = option && typeof option === "object" ? String(option.label ?? option.value ?? "") : String(option);
       const button = document.createElement("button");
-      button.textContent = option;
+      button.textContent = label;
       button.className = "secondary";
-      button.addEventListener("click", () => onResponse({ id: request.id, value: option }));
+      button.addEventListener("click", () => onResponse({ id: request.id, value }));
       el.uiModalOptions.appendChild(button);
     }
     addCancel();

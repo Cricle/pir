@@ -725,7 +725,40 @@ impl AgentSession {
     pub(super) fn ensure_session_event_bridge(&self) {
         if let Some(plugins) = &self.plugins {
             install_native_session_event_bridge(&self.session_events, plugins);
+            self.install_native_dialog_observer(plugins);
         }
+    }
+
+    /// Forward every dialog pushed onto the presentation queue to the native
+    /// plugin fan-out as an `extension_ui_request` event, on BOTH `has_ui`
+    /// and headless hosts.
+    ///
+    /// On a headless host the existing `mirror_presentation_notifications_to_native`
+    /// drain already projects the queue (and a headless runtime never
+    /// produces a `DialogRequest` because the dialog host fn fails closed). On
+    /// a `has_ui` host (TUI, RPC) the UI owns the queue and drains it itself,
+    /// so a native plugin never saw the dialog. An observer on the queue
+    /// catches the push for both faces — JS `ctx.ui.*` and the native
+    /// `UiService` (whose dialog is the foreman approval picker) — without
+    /// consuming the request the UI still needs to render.
+    fn install_native_dialog_observer(&self, plugins: &Arc<PluginHost>) {
+        let Some(handle) = self.extensions.as_ref() else {
+            return;
+        };
+        if !plugins.has_non_js_plugins() {
+            return;
+        }
+        let events = Arc::downgrade(&self.session_events);
+        let plugins = Arc::downgrade(plugins);
+        let observer: crate::extensions::runtime::DialogObserver = Arc::new(move |notification| {
+            let (Some(events), Some(plugins)) = (events.upgrade(), plugins.upgrade()) else {
+                return;
+            };
+            if let Some((event, payload)) = native_notification_event(notification) {
+                push_native_notification_event(&events, &plugins, event, payload);
+            }
+        });
+        handle.set_dialog_observer(Some(observer));
     }
 
     /// Mirror the presentation-class extension notifications a HEADLESS

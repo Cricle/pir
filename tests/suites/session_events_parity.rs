@@ -1235,8 +1235,9 @@ async fn transport_retry_lifecycle_reaches_session_event_subscribers() {
 
 /// Summarizer retry lifecycle (upstream `summarization_retry_scheduled` /
 /// `_attempt_start` / `_finished`, agent-session.ts:223-236,3781-3804): a
-/// dropped summarizer stream is retried once and the session's event channel
-/// carries the three upstream-shaped frames with the compaction source/reason.
+/// dropped summarizer stream is retried by the session's retry policy (the
+/// upstream default 3 retries, 2 s base) and the session's event channel
+/// carries the upstream-shaped frames with the compaction source/reason.
 #[tokio::test]
 async fn summarization_retry_lifecycle_reaches_session_event_subscribers() {
     let temp = TempDir::new("summarization-retry-events");
@@ -1281,7 +1282,10 @@ async fn summarization_retry_lifecycle_reaches_session_event_subscribers() {
         .prompt(&format!("again-{}", "y".repeat(400)), noop)
         .await
         .expect("seed 2");
-    let result = agent.compact(None).await.expect("compaction retries once");
+    let result = agent
+        .compact(None)
+        .await
+        .expect("compaction retries the drop");
     assert_eq!(result.summary, "RECOVERED SUMMARY");
     assert_eq!(
         summary_calls.load(Ordering::SeqCst),
@@ -1302,8 +1306,8 @@ async fn summarization_retry_lifecycle_reaches_session_event_subscribers() {
             serde_json::json!({
                 "type": "summarization_retry_scheduled",
                 "attempt": 1,
-                "maxAttempts": 1,
-                "delayMs": 0,
+                "maxAttempts": 3,
+                "delayMs": 2000,
                 "errorMessage": "summarization stream did not terminate",
             }),
             serde_json::json!({

@@ -672,6 +672,18 @@ async fn emit_tool_input(host: &PluginHost, tool: &str, call_id: &str, input: Va
     outcome.result
 }
 
+/// Submit evidence through the gate the way a foreman model does.
+async fn submit_evidence(host: &PluginHost, call_id: &str, verdict: &str, summary: &str) {
+    let result = emit_tool_input(
+        host,
+        "submit_evidence",
+        call_id,
+        json!({ "verdict": verdict, "summary": summary }),
+    )
+    .await;
+    assert_ne!(result, true, "submit_evidence must be accepted: {result}");
+}
+
 fn worker_input() -> Value {
     json!({ "agent": "worker", "task": "write the file" })
 }
@@ -763,6 +775,17 @@ async fn gate_after_reviewer_text(text: &str) -> bool {
         .expect("enable foreman");
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    // The reviewer's prose is no longer machine-read: the parent submits the
+    // verdict. Derive the submission from the same text so the fixture keeps
+    // exercising "what a reviewer would write".
+    let pass = text.trim_start().starts_with("PASS");
+    submit_evidence(
+        &host,
+        "call-evidence",
+        if pass { "pass" } else { "fail" },
+        text,
+    )
+    .await;
     let result = emit_settle(
         &host,
         completed_turn(vec![reviewer_tool_result("call-review", text)]),
@@ -778,15 +801,16 @@ fn mode_builtin_registers_a_command_not_a_tool() {
     let mut ctx = RegistrationContext::new(&mut registrations);
     plugin.register(&mut ctx).expect("register mode plugin");
 
-    // The mode/foreman/approvals surfaces are commands, never model tools, and
-    // the host registers NO tool: `submit_plan` belongs to `builtin:plan`, so a
-    // build without it has no phantom plan tool in its available set.
+    // The mode/foreman/approvals surfaces are commands, never model tools. The
+    // one tool the host registers is `submit_evidence`, the evidence mode's
+    // exit surface; `submit_plan` belongs to `builtin:plan`, so a build
+    // without it has no phantom plan tool in its available set.
     let tool_names: Vec<&str> = registrations
         .tools
         .iter()
         .map(|(def, _)| def.name.as_str())
         .collect();
-    assert!(tool_names.is_empty(), "{tool_names:?}");
+    assert_eq!(tool_names, vec!["submit_evidence"]);
     // mode / foreman / approvals / check — all commands, never tools.
     assert_eq!(registrations.commands.len(), 4);
     let names: Vec<&str> = registrations
@@ -1162,8 +1186,9 @@ async fn foreman_reviewer_only_call_loses_write_capable_tools() {
         .await
         .expect("enable foreman");
 
-    // Reviewer-only calls are exempt from manual approval, so the plugin must
-    // strip write-capable tools even when the caller asks for them.
+    // Auto approvals let a reviewer-only call through without a prompt; the
+    // plugin must still strip write-capable tools even when the caller asks
+    // for them. (Manual approvals gate the reviewer call first.)
     let mut payload = json!({
         "type": "tool_call",
         "toolCallId": "call-reviewer-tools",
@@ -1190,63 +1215,87 @@ async fn foreman_reviewer_only_call_loses_write_capable_tools() {
     assert!(!tools.contains(&"edit"), "{tools:?}");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn reviewer_structured_verdicts_win_over_text() {
-    assert!(
-        !gate_after_reviewer_text(r#"{"verdict":"PASS","evidence":"all checks pass"}"#).await,
-        "structured PASS must finish"
+/// The delivery report still parses a reviewer's text verdict, preferring the
+/// structured JSON form over prose. The settle gate no longer reads this text
+/// (it reads the submitted evidence), but legacy transcripts and the report's
+/// `Verification:` line do.
+#[test]
+fn report_reviewer_verdict_prefers_structured_json_over_text() {
+    fn reviewer(text: &str) -> Option<(bool, String)> {
+        let payload = json!({
+            "context": { "llmMessages": [{
+                "role": "toolResult",
+                "toolCallId": "call-review",
+                "toolName": "subagent",
+                "isError": false,
+                "details": { "results": [{
+                    "agent": "reviewer",
+                    "task": "review",
+                    "exitCode": 0,
+                    "messages": [{ "role": "assistant", "content": [
+                        { "type": "text", "text": text }
+                    ] }],
+                    "usage": {},
+                    "stopReason": "stop"
+                }] }
+            }] }
+        });
+        pir::plugins::builtin::mode::report_evidence_for_tests(&payload, &[], None).1
+    }
+    assert_eq!(
+        reviewer(r#"{"verdict":"PASS","evidence":"all checks pass"}"#),
+        Some((true, "all checks pass".to_owned())),
+        "a structured PASS reports its evidence clause"
     );
-    assert!(
-        gate_after_reviewer_text(r#"{"verdict":"FAIL","evidence":"PASS was claimed but wrong"}"#)
-            .await,
-        "structured FAIL must win even when the evidence contains PASS"
+    assert_eq!(
+        reviewer(r#"{"verdict":"FAIL","evidence":"PASS was claimed but wrong"}"#),
+        Some((false, "PASS was claimed but wrong".to_owned())),
+        "a structured FAIL wins even when its evidence contains PASS"
     );
-    assert!(
-        !gate_after_reviewer_text("```json\n{\"verdict\":\"PASS\",\"evidence\":\"ok\"}\n```").await,
-        "a fenced JSON verdict must parse"
+    assert_eq!(
+        reviewer("```json\n{\"verdict\":\"PASS\",\"evidence\":\"ok\"}\n```"),
+        Some((true, "ok".to_owned())),
+        "a fenced JSON verdict parses"
     );
-    assert!(
-        !gate_after_reviewer_text("PASS - plain text fallback").await,
+    assert_eq!(
+        reviewer("PASS - plain text fallback").map(|(pass, _)| pass),
+        Some(true),
         "plain PASS remains accepted"
     );
-    assert!(
-        gate_after_reviewer_text("FAIL - plain text fallback").await,
+    assert_eq!(
+        reviewer("FAIL - plain text fallback").map(|(pass, _)| pass),
+        Some(false),
         "plain FAIL remains rejected"
     );
-    assert!(
-        !gate_after_reviewer_text("PASS {not valid json").await,
+    assert_eq!(
+        reviewer("PASS {not valid json").map(|(pass, _)| pass),
+        Some(true),
         "malformed JSON must fall back to the text verdict"
     );
-    assert!(
-        gate_after_reviewer_text("The review would not PASS; see issues").await,
-        "negated PASS must never be read as a successful verdict"
-    );
-    assert!(
-        gate_after_reviewer_text("not PASS").await,
-        "leading negation must be rejected"
-    );
-    assert!(
-        gate_after_reviewer_text("PASS criteria not met, verdict FAIL").await,
-        "a leading PASS token with reversal markers on the same line is a FAIL"
-    );
-    assert!(
-        gate_after_reviewer_text("PASS verdict FAIL after recheck").await,
-        "a PASS followed by an explicit FAIL verdict must not be read as success"
-    );
+    for text in [
+        "The review would not PASS; see issues",
+        "not PASS",
+        "PASS criteria not met, verdict FAIL",
+        "PASS verdict FAIL after recheck",
+    ] {
+        assert_eq!(
+            reviewer(text).map(|(pass, _)| pass),
+            Some(false),
+            "{text:?} must not be read as a successful verdict"
+        );
+    }
     // `visual` reports the evidence available to the reviewer; it must never
     // override the verdict itself.
-    assert!(
-        !gate_after_reviewer_text(
-            r#"{"verdict":"PASS","visual":"not_checked","evidence":"no UI artifact"}"#
-        )
-        .await,
+    assert_eq!(
+        reviewer(r#"{"verdict":"PASS","visual":"not_checked","evidence":"no UI artifact"}"#)
+            .map(|(pass, _)| pass),
+        Some(true),
         "visual=not_checked must not downgrade a structured PASS"
     );
-    assert!(
-        gate_after_reviewer_text(
-            r#"{"verdict":"FAIL","visual":"verified","evidence":"screenshot shows overlap"}"#
-        )
-        .await,
+    assert_eq!(
+        reviewer(r#"{"verdict":"FAIL","visual":"verified","evidence":"screenshot shows overlap"}"#)
+            .map(|(pass, _)| pass),
+        Some(false),
         "visual=verified must not upgrade a structured FAIL"
     );
 }
@@ -1485,6 +1534,181 @@ async fn foreman_approval_queue_journals_and_resumes_the_next_worker() {
     let outcome = host.emit("tool_call", &mut retry).await.expect("retry");
     assert_ne!(outcome.result["block"], true, "{:?}", outcome.result);
     assert_eq!(retry["input"]["executor"], "process");
+}
+
+/// Manual approvals cover judge-only calls too: the reviewer carries `bash`
+/// and runs without a worktree, so approving the reviewer is its own decision
+/// instead of riding on the worker approval.
+#[tokio::test(flavor = "current_thread")]
+async fn foreman_manual_approval_gates_a_reviewer_call() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    host.dispatch_command("foreman", "approvals manual")
+        .await
+        .expect("manual approvals");
+
+    let mut payload = json!({
+        "type": "tool_call",
+        "toolCallId": "call-reviewer",
+        "toolName": "subagent",
+        "input": reviewer_input(),
+    });
+    let outcome = host
+        .emit("tool_call", &mut payload)
+        .await
+        .expect("emit reviewer call");
+    assert_eq!(outcome.result["block"], true, "{:?}", outcome.result);
+    let reason = outcome.result["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("Reviewer approval pending"), "{reason}");
+
+    let listed = host
+        .dispatch_command("approvals", "--json")
+        .await
+        .expect("approvals --json");
+    let pending: Value =
+        serde_json::from_str(&listed.error.unwrap_or_default()).expect("approvals json");
+    let approvals = pending["approvals"].as_array().expect("approvals array");
+    assert_eq!(approvals.len(), 1, "{pending}");
+    assert!(
+        approvals[0]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("reviewer")),
+        "the queue must name the reviewer delegation: {pending}"
+    );
+    let id = approvals[0]["id"].as_str().expect("approval id").to_owned();
+
+    let approved = host
+        .dispatch_command("approvals", &format!("approve {id}"))
+        .await
+        .expect("approve reviewer");
+    assert!(approved.ok, "{:?}", approved.error);
+
+    let mut retry = json!({
+        "type": "tool_call",
+        "toolCallId": "call-reviewer-2",
+        "toolName": "subagent",
+        "input": reviewer_input(),
+    });
+    let outcome = host
+        .emit("tool_call", &mut retry)
+        .await
+        .expect("retry reviewer");
+    assert_ne!(outcome.result["block"], true, "{:?}", outcome.result);
+    let tools: Vec<&str> = retry["input"]["tools"]
+        .as_array()
+        .expect("reviewer tools")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(tools, vec!["read", "grep", "find", "ls", "bash"]);
+}
+
+/// The pending cap refuses NEW requests instead of evicting an older pending
+/// one: an evicted request can never be decided, so the model would wait
+/// forever for a decision that no longer exists.
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_approval_queue_refuses_new_requests_without_dropping_pending() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let (host, _plugin) = host_with(session, Arc::new(FakeStatus::default()));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    host.dispatch_command("foreman", "approvals manual")
+        .await
+        .expect("manual approvals");
+
+    let worker_input = |task: String| json!({ "agent": "worker", "task": task });
+    for index in 0..64 {
+        let mut payload = json!({
+            "type": "tool_call",
+            "toolCallId": format!("call-fill-{index}"),
+            "toolName": "subagent",
+            "input": worker_input(format!("task {index}")),
+        });
+        let outcome = host
+            .emit("tool_call", &mut payload)
+            .await
+            .expect("fill approval queue");
+        assert_eq!(
+            outcome.result["block"], true,
+            "request {index} must be queued: {:?}",
+            outcome.result
+        );
+    }
+
+    let listed = host
+        .dispatch_command("approvals", "--json")
+        .await
+        .expect("approvals --json");
+    let pending: Value =
+        serde_json::from_str(&listed.error.unwrap_or_default()).expect("approvals json");
+    let approvals = pending["approvals"].as_array().expect("approvals array");
+    assert_eq!(approvals.len(), 64, "{pending}");
+    assert!(
+        approvals.iter().any(|record| record["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("task 0"))),
+        "the oldest pending request must still be decidable: {pending}"
+    );
+
+    let mut overflow = json!({
+        "type": "tool_call",
+        "toolCallId": "call-overflow",
+        "toolName": "subagent",
+        "input": worker_input("task overflow".to_owned()),
+    });
+    let outcome = host
+        .emit("tool_call", &mut overflow)
+        .await
+        .expect("overflow request");
+    assert_eq!(outcome.result["block"], true, "{:?}", outcome.result);
+    let reason = outcome.result["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("queue is full"), "{reason}");
+
+    // Refusing the overflow neither added nor evicted a request.
+    let listed = host
+        .dispatch_command("approvals", "--json")
+        .await
+        .expect("approvals --json after overflow");
+    let pending: Value =
+        serde_json::from_str(&listed.error.unwrap_or_default()).expect("approvals json");
+    assert_eq!(
+        pending["approvals"].as_array().map(Vec::len),
+        Some(64),
+        "{pending}"
+    );
+
+    // A decision frees exactly one slot for the next request.
+    let first_id = pending["approvals"][0]["id"]
+        .as_str()
+        .expect("first approval id")
+        .to_owned();
+    let approved = host
+        .dispatch_command("approvals", &format!("approve {first_id}"))
+        .await
+        .expect("approve first");
+    assert!(approved.ok, "{:?}", approved.error);
+    let mut after = json!({
+        "type": "tool_call",
+        "toolCallId": "call-after-free",
+        "toolName": "subagent",
+        "input": worker_input("task after free".to_owned()),
+    });
+    let outcome = host
+        .emit("tool_call", &mut after)
+        .await
+        .expect("request after freeing a slot");
+    assert_eq!(outcome.result["block"], true, "{:?}", outcome.result);
+    let reason = outcome.result["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("approval pending"),
+        "a freed slot must queue the next request: {reason}"
+    );
+    assert!(!reason.contains("queue is full"), "{reason}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2172,8 +2396,16 @@ async fn foreman_gate_requires_a_reviewer_after_a_worker() {
         ui.notices()
     );
 
-    // A passing reviewer ends the gate without another notice.
+    // A passing reviewer plus the submitted verdict ends the gate without
+    // another notice.
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "the reviewer confirmed the worker output",
+    )
+    .await;
     let result = emit_settle(
         &host,
         completed_turn(vec![reviewer_tool_result("call-review", "PASS")]),
@@ -2202,6 +2434,13 @@ async fn reviewer_pass_after_a_worker_allows_settle() {
 
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "the worker output is correct",
+    )
+    .await;
 
     let result = emit_settle(
         &host,
@@ -2289,7 +2528,7 @@ async fn reviewer_first_frame_failure_keeps_the_gate() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn reviewer_result_without_details_falls_back_to_content() {
+async fn a_pass_submission_without_a_structured_judge_result_keeps_the_gate() {
     let session = FakeSession::new(true, &["subagent", "read"]);
     let status = Arc::new(FakeStatus::default());
     let (host, _plugin) = host_with(session, status);
@@ -2298,7 +2537,10 @@ async fn reviewer_result_without_details_falls_back_to_content() {
         .expect("enable foreman");
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    submit_evidence(&host, "call-evidence", "pass", "looks good").await;
 
+    // The verdict alone is not evidence: without a structured result row for
+    // the judge agent, the gate cannot prove the review ran, so it stays shut.
     let result = emit_settle(
         &host,
         completed_turn(vec![json!({
@@ -2310,7 +2552,7 @@ async fn reviewer_result_without_details_falls_back_to_content() {
         })]),
     )
     .await;
-    assert_ne!(result["continue"], true, "{result}");
+    assert_eq!(result["continue"], true, "{result}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2324,6 +2566,7 @@ async fn a_new_worker_invalidates_an_earlier_reviewer_pass() {
 
     emit_tool_input(&host, "subagent", "call-worker-1", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    submit_evidence(&host, "call-evidence", "pass", "reviewer says PASS").await;
     let passed = completed_turn(vec![reviewer_tool_result("call-review", "PASS")]);
     let result = emit_settle(&host, passed.clone()).await;
     assert_ne!(result["continue"], true, "{result}");
@@ -2344,6 +2587,7 @@ async fn a_fresh_reviewer_in_the_same_generation_clears_an_earlier_pass() {
 
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review-1", reviewer_input()).await;
+    submit_evidence(&host, "call-evidence", "pass", "first review passed").await;
     let passed = completed_turn(vec![reviewer_tool_result("call-review-1", "PASS")]);
     let result = emit_settle(&host, passed.clone()).await;
     assert_ne!(result["continue"], true, "the first PASS settles: {result}");
@@ -2856,6 +3100,145 @@ async fn denying_a_plan_keeps_plan_mode_and_asks_for_revision() {
     let sent = messages.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].0.contains("PLAN DENIED"), "{}", sent[0].0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Re-submitting the SAME plan after a denial reopens its record instead of
+/// pushing a duplicate with the same id (decisions and the plan panel address
+/// records by id; a duplicate made the panel and the journal replay disagree).
+#[tokio::test(flavor = "current_thread")]
+async fn resubmitting_a_denied_plan_reopens_its_record() {
+    let dir = plan_dir("deny-resubmit");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("deny:");
+    let messages = Arc::new(FakeMessages::default());
+    let (host, plugin) = host_with_plan(session, status, ui, messages);
+
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let plan = "1. do the thing";
+    emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan-1",
+        submit_plan_input_with_verification(plan, "cargo test"),
+    )
+    .await;
+    host.dispatch_command("approvals", "")
+        .await
+        .expect("deny through the panel");
+
+    // The denial must actually make the record terminal: otherwise the
+    // resubmission below would take the pending-dedupe branch and the
+    // one-record assertion would prove nothing about reopening.
+    let after_denial = host
+        .dispatch_command("approvals", "--json")
+        .await
+        .expect("approvals --json");
+    let after_denial: Value =
+        serde_json::from_str(&after_denial.error.unwrap_or_default()).expect("approvals json");
+    assert_eq!(
+        after_denial["approvals"].as_array().map(Vec::len),
+        Some(0),
+        "the denial must leave no pending record: {after_denial}"
+    );
+
+    // Same text + verification => same stable id; the record is reopened.
+    emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan-2",
+        submit_plan_input_with_verification(plan, "cargo test"),
+    )
+    .await;
+
+    let listed = host
+        .dispatch_command("approvals", "--json")
+        .await
+        .expect("approvals --json");
+    let pending: Value =
+        serde_json::from_str(&listed.error.unwrap_or_default()).expect("approvals json");
+    assert_eq!(
+        pending["approvals"].as_array().map(Vec::len),
+        Some(1),
+        "the resubmission must be one pending record: {pending}"
+    );
+
+    let mode = plugin
+        .as_any()
+        .and_then(|plugin| plugin.downcast_ref::<pir::plugins::builtin::mode::ModePlugin>())
+        .expect("mode plugin");
+    assert_eq!(
+        mode.approval_record_count_for_tests(),
+        1,
+        "a same-id resubmission must reopen the one record, not duplicate it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PENDING resubmission with the same plan text but a different task list
+/// rewrites the sidecar (the source of truth for `plan_step`) and must update
+/// the live record to match it. Leaving the record on the old checklist makes
+/// approval install tasks that the plan panel/sidecar no longer contain.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_resubmission_with_new_tasks_updates_record_and_sidecar() {
+    let dir = plan_dir("pending-tasks");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::selecting("deny:");
+    let messages = Arc::new(FakeMessages::default());
+    let (host, plugin) = host_with_plan(session, status, ui, messages);
+
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let plan = "1. do the thing";
+    let first = json!({
+        "plan": plan,
+        "verification": ["cargo test"],
+        "tasks": [{"subject": "old task", "status": "pending"}],
+    });
+    emit_tool_input(&host, "submit_plan", "call-plan-1", first).await;
+
+    // Same text + verification (same stable id), corrected checklist while the
+    // first request is still pending.
+    let second = json!({
+        "plan": plan,
+        "verification": ["cargo test"],
+        "tasks": [
+            {"subject": "corrected task A", "status": "pending"},
+            {"subject": "corrected task B", "status": "pending"},
+        ],
+    });
+    emit_tool_input(&host, "submit_plan", "call-plan-2", second).await;
+
+    let mode = plugin
+        .as_any()
+        .and_then(|plugin| plugin.downcast_ref::<pir::plugins::builtin::mode::ModePlugin>())
+        .expect("mode plugin");
+    let pending = mode.pending_plan_tasks_for_tests();
+    assert_eq!(pending.len(), 1, "one record per plan id: {pending:?}");
+    assert_eq!(
+        pending[0].1,
+        vec!["corrected task A".to_owned(), "corrected task B".to_owned()],
+        "the pending record must carry the resubmitted checklist"
+    );
+    let sidecar = pir_builtin_mode::PlanFile::read(&pir_builtin_mode::plan_path(&path))
+        .expect("plan sidecar")
+        .expect("plan sidecar exists");
+    assert_eq!(
+        sidecar
+            .tasks
+            .iter()
+            .map(|task| task.subject.clone())
+            .collect::<Vec<_>>(),
+        vec!["corrected task A".to_owned(), "corrected task B".to_owned()],
+        "the sidecar and the record must agree"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5389,6 +5772,13 @@ async fn a_verified_run_delivers_one_report_with_changes_evidence_and_usage() {
         }
     });
     let verdict = r#"{"verdict":"PASS","evidence":"cargo test passed, the panel renders","visual":"verified"}"#;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "cargo test passed, the panel renders",
+    )
+    .await;
     let messages = completed_turn(vec![
         worker_result,
         reviewer_tool_result("call-review", verdict),
@@ -7151,6 +7541,7 @@ async fn a_failed_worker_write_is_not_reported_as_changed() {
         }
     });
     let verdict = "PASS\nEvidence: ok.rs written.";
+    submit_evidence(&host, "call-evidence", "pass", "ok.rs written").await;
     let result = emit_settle(
         &host,
         completed_turn(vec![
@@ -7206,6 +7597,7 @@ async fn a_report_is_deduped_per_generation_and_verdict() {
     // A late reviewer PASS for the same generation still delivers the
     // VERIFIED report (the verdict is part of the dedupe key).
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    submit_evidence(&host, "call-evidence", "pass", "ok").await;
     let result = emit_settle(
         &host,
         completed_turn(vec![reviewer_tool_result(
@@ -7242,6 +7634,7 @@ async fn a_resumed_settle_does_not_duplicate_the_last_report() {
         .expect("enable foreman");
     emit_tool_input(&host1, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host1, "subagent", "call-review", reviewer_input()).await;
+    submit_evidence(&host1, "call-evidence", "pass", "ok").await;
     let result = emit_settle(
         &host1,
         completed_turn(vec![reviewer_tool_result(
@@ -7537,4 +7930,940 @@ fn a_restored_report_line_keeps_file_names_reason_and_skips_the_tail_count() {
         line.changed_files
     );
     assert_eq!(line.reason.as_deref(), Some("reviewer FAIL — missing test"));
+}
+
+// ---------------------------------------------------------------------------
+// Cross-review regressions: a mode whose judge is not `reviewer`
+// ---------------------------------------------------------------------------
+
+const AUDITOR_SECTION: &str = "auditor_mode";
+
+/// An evidence mode judged by `auditor`, not `reviewer`. Every classification
+/// path — live tool gate, transcript reconstruct, journal replay — has to
+/// agree that `auditor` is the judge and everything else is a worker.
+struct AuditorModePlugin;
+
+impl AgentPlugin for AuditorModePlugin {
+    fn info(&self) -> &pir::plugins::PluginInfo {
+        static INFO: std::sync::OnceLock<pir::plugins::PluginInfo> = std::sync::OnceLock::new();
+        INFO.get_or_init(|| pir::plugins::PluginInfo::builtin("auditor-mode"))
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        ctx.register_mode(
+            pir::plugins::mode_registry::ModeDefinition::new("audited", AUDITOR_SECTION, |_| {
+                "<auditor_mode>\nDelegate, then have the auditor judge it.\n</auditor_mode>"
+                    .to_owned()
+            })
+            .read_only(&["read", "grep", "find", "ls", "subagent"])
+            .delegates()
+            .evidence(pir::plugins::mode_registry::EvidenceSpec {
+                tool: "submit_evidence",
+                judge_agent: "auditor",
+            })
+            .switch_message("Audited mode enabled."),
+        );
+        Ok(())
+    }
+
+    fn events(&self) -> EventInterest {
+        EventInterest::None
+    }
+}
+
+fn audited_host(
+    session: Arc<FakeSession>,
+    status: Arc<FakeStatus>,
+) -> (PluginHost, Arc<dyn AgentPlugin>) {
+    let plugins: Vec<Arc<dyn AgentPlugin>> = vec![
+        instantiate_builtin("mode").expect("mode builtin"),
+        Arc::new(AuditorModePlugin),
+    ];
+    let plugin = Arc::clone(&plugins[0]);
+    let host = PluginHost::build(None, plugins);
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status)
+            .build(),
+    );
+    (host, plugin)
+}
+
+fn auditor_input() -> Value {
+    json!({ "agent": "auditor", "task": "audit the result" })
+}
+
+fn judge_row(call_id: &str, agent: &str, text: &str) -> Value {
+    let mut row = reviewer_tool_result(call_id, text);
+    row["details"]["results"][0]["agent"] = json!(agent);
+    row
+}
+
+fn temp_dir_for(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-mode-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// A judge that is not `reviewer` must not be mistaken for a worker, and the
+/// nudge must send the model to the mode's own judge: a `reviewer` call is a
+/// worker here, so it would open a generation the model could never close.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judge_is_not_a_worker_and_the_nudge_names_it() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = audited_host(session, Arc::clone(&status));
+    host.dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host, "subagent", "call-auditor", auditor_input()).await;
+    // A pass without the judge's result stays gated, and the nudge names the
+    // judge and the tool the mode actually declared.
+    submit_evidence(&host, "call-evidence", "pass", "auditor accepted").await;
+    let gated = emit_settle(&host, completed_turn(Vec::new())).await;
+    assert_eq!(gated["continue"], true, "{gated}");
+    let nudge = gated["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(
+        nudge.contains("\"auditor\""),
+        "the nudge must name the judge: {nudge}"
+    );
+    assert!(nudge.contains("`submit_evidence`"), "{nudge}");
+    assert!(
+        !nudge.contains("\"reviewer\""),
+        "a reviewer call would be a worker here: {nudge}"
+    );
+
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![judge_row("call-auditor", "auditor", "PASS")]),
+    )
+    .await;
+    assert_ne!(result["continue"], true, "{result}");
+}
+
+/// Resume through the journal: `Delegation` and `Review` are replayed with the
+/// judge the `Mode` event recorded, so the auditor call stays a judge call and
+/// the journaled pass still verifies its own generation.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judge_survives_a_journal_replay() {
+    let dir = temp_dir_for("auditor-journal");
+    let path = dir.join("session.jsonl");
+
+    let session1 = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status1 = Arc::new(FakeStatus::default());
+    let (host1, _p1) = audited_host(session1, status1);
+    host1
+        .dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+    emit_tool_input(&host1, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host1, "subagent", "call-auditor", auditor_input()).await;
+    submit_evidence(&host1, "call-evidence", "pass", "auditor accepted").await;
+
+    let replayed = pir_builtin_mode::read_state(&path).expect("journal");
+    assert_eq!(replayed.generation, 1, "the auditor is not a worker");
+    assert_eq!(replayed.reviewer.as_deref(), Some("call-auditor"));
+    assert_eq!(replayed.judge_agent.as_deref(), Some("auditor"));
+    assert_eq!(replayed.review_passed_generation, Some(1));
+
+    // Resume: a fresh plugin restores from that journal. The judge's result is
+    // not in a resumed settle payload, so the journaled pass is what stands.
+    let session2 = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status2 = Arc::new(FakeStatus::default());
+    let (host2, _p2) = audited_host(session2, Arc::clone(&status2));
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    host2
+        .emit("session_start", &mut start)
+        .await
+        .expect("resume");
+    assert_eq!(status2.text("mode").as_deref(), Some("MODE: AUDITED"));
+    let result = emit_settle(&host2, completed_turn(Vec::new())).await;
+    assert_ne!(
+        result["continue"], true,
+        "a journaled pass must verify its own generation after resume: {result}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Transcript reconstruct (entries present, no journal yet) classifies the
+/// same way: the auditor call is the judge, not a worker.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judge_is_the_judge_in_the_transcript_reconstruct() {
+    let dir = temp_dir_for("auditor-entries");
+    let path = dir.join("session.jsonl");
+
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    session.set_entries(json!([
+        {
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-worker",
+                "name": "subagent",
+                "arguments": { "agent": "worker", "task": "write" }
+            }]
+        },
+        {
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "call-auditor",
+                "name": "subagent",
+                "arguments": { "agent": "auditor", "task": "audit" }
+            }]
+        }
+    ]));
+    // Only a mode sidecar, no journal: a journal would take the replay branch
+    // instead of the transcript reconstruct this case is about.
+    std::fs::write(
+        mode_sidecar(&path),
+        json!({ "version": 1, "mode": "audited", "settings": {} }).to_string(),
+    )
+    .expect("write mode sidecar");
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = audited_host(session, status.clone());
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("resume");
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: REVIEW"),
+        "the auditor call leaves the gate under review, not delegating"
+    );
+
+    // The reconstructed gate needs a fresh submission for this judge call.
+    emit_tool_input(&host, "subagent", "call-auditor-2", auditor_input()).await;
+    submit_evidence(&host, "call-evidence", "pass", "auditor accepted").await;
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![judge_row("call-auditor-2", "auditor", "PASS")]),
+    )
+    .await;
+    assert_ne!(result["continue"], true, "{result}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fail-closed: a `pass` submission with no judge result in a live session is
+/// not evidence. The resume allowance only covers a pass the journal recorded,
+/// which a live session does not have when its judge call produced nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_pass_submission_without_a_judge_result_stays_gated() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    // No reviewer call at all: there is no judge that could have succeeded.
+    submit_evidence(&host, "call-evidence", "pass", "trust me").await;
+    let result = emit_settle(&host, completed_turn(Vec::new())).await;
+    assert_eq!(
+        result["continue"], true,
+        "a pass with no judge call must never settle: {result}"
+    );
+}
+
+/// A new judge call supersedes the earlier submission: the stale summary is
+/// not quoted as the reason when the new judge keeps the gate shut.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_judge_call_drops_the_earlier_submission() {
+    let dir = temp_dir_for("stale-evidence");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, status, Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host, "subagent", "call-review-1", reviewer_input()).await;
+    submit_evidence(&host, "call-evidence", "pass", "FIRST-PASS-SUMMARY").await;
+
+    // A second reviewer in the same generation re-opens the verdict.
+    emit_tool_input(&host, "subagent", "call-review-2", reviewer_input()).await;
+    let failed = completed_turn(vec![reviewer_tool_result("call-review-2", "FAIL")]);
+    for _ in 0..3 {
+        let result = emit_settle(&host, failed.clone()).await;
+        assert_eq!(result["continue"], true, "{result}");
+    }
+    let _ = emit_settle(&host, failed).await;
+    let report = ui
+        .notices()
+        .into_iter()
+        .find(|notice| notice.contains("FOREMAN REPORT · UNVERIFIED"))
+        .expect("unverified report");
+    assert!(
+        !report.contains("FIRST-PASS-SUMMARY"),
+        "the superseded submission must not be quoted: {report}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An evidence mode is a gated mode for the purposes of a mid-run switch: a
+/// plain `/mode <other>` is refused while a run is in flight, exactly as it is
+/// for foreman. (`/mode normal --force` stays the documented emergency exit.)
+#[tokio::test(flavor = "current_thread")]
+async fn an_evidence_mode_cannot_be_switched_away_from_mid_run() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = audited_host(Arc::clone(&session), Arc::clone(&status));
+    host.dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+    session.set_idle(false);
+
+    let outcome = host
+        .dispatch_command("mode", "normal")
+        .await
+        .expect("command resolves");
+    assert!(
+        !outcome.ok,
+        "a gated mode must refuse a plain mid-run switch: {outcome:?}"
+    );
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("run is in progress")),
+        "the refusal must be the busy one: {outcome:?}"
+    );
+    assert_eq!(status.text("mode").as_deref(), Some("MODE: AUDITED"));
+}
+
+// ---------------------------------------------------------------------------
+// Cited evidence: `checks[].toolCallIds` are graded against the transcript
+// ---------------------------------------------------------------------------
+
+/// A `checks` array with one claim citing `ids`.
+fn checks_input(claim: &str, ids: &[&str]) -> Value {
+    json!([{ "claim": claim, "toolCallIds": ids }])
+}
+
+/// Submit a pass whose single claim cites `ids`.
+async fn submit_evidence_citing(host: &PluginHost, claim: &str, ids: &[&str]) -> Value {
+    emit_tool_input(
+        host,
+        "submit_evidence",
+        "call-evidence",
+        json!({
+            "verdict": "pass",
+            "summary": "the delivered work was checked",
+            "checks": checks_input(claim, ids)
+        }),
+    )
+    .await
+}
+
+/// A foreman host with a worker and a passing reviewer already in place, so
+/// each case only has to supply the cited tool calls and settle.
+async fn host_ready_for_evidence() -> (PluginHost, Arc<FakeUi>) {
+    let dir = temp_dir_for("cited-evidence");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], path);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, status, Arc::clone(&ui));
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
+    (host, ui)
+}
+
+/// A passing reviewer plus a pass whose claim cites a tool call that really
+/// ran, succeeded, and came after the worker settles the run, and the report
+/// carries the claim as a passed check.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pass_with_valid_citations_settles_and_reports_the_claims() {
+    let (host, ui) = host_ready_for_evidence().await;
+    let submitted = submit_evidence_citing(&host, "cargo test passes", &["c-test"]).await;
+    assert_ne!(submitted["block"], json!(true), "{submitted:?}");
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![
+            reviewer_tool_result("call-review", "PASS"),
+            check_call("c-test", "cargo test"),
+            check_result("c-test", "all tests passed", 0, false),
+        ]),
+    )
+    .await;
+    assert_ne!(result["continue"], true, "{result}");
+    let report = ui
+        .notices()
+        .into_iter()
+        .find(|notice| notice.contains("FOREMAN REPORT · VERIFIED"))
+        .expect("verified report");
+    assert!(
+        report.contains("cargo test passes — passed"),
+        "the claim is a check row with its verdict: {report}"
+    );
+}
+
+/// A claim that cites a tool call which never happened keeps the gate shut,
+/// and the nudge names the claim and the reason.
+#[tokio::test(flavor = "current_thread")]
+async fn a_citation_to_a_missing_tool_call_keeps_the_gate() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    submit_evidence_citing(&host, "lint is clean", &["never-ran"]).await;
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![reviewer_tool_result("call-review", "PASS")]),
+    )
+    .await;
+    assert_eq!(result["continue"], true, "{result}");
+    let nudge = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(nudge.contains("lint is clean"), "names the claim: {nudge}");
+    assert!(nudge.contains("never-ran"), "names the call: {nudge}");
+    assert!(nudge.contains("not a tool call"), "says why: {nudge}");
+}
+
+/// A claim citing a tool call that ended in an error is not evidence.
+#[tokio::test(flavor = "current_thread")]
+async fn a_citation_to_an_errored_tool_call_keeps_the_gate() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    submit_evidence_citing(&host, "build succeeds", &["c-build"]).await;
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![
+            reviewer_tool_result("call-review", "PASS"),
+            check_call("c-build", "cargo build"),
+            check_result("c-build", "error: could not compile", 101, false),
+        ]),
+    )
+    .await;
+    assert_eq!(result["continue"], true, "{result}");
+    let nudge = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(nudge.contains("ended in an error"), "{nudge}");
+}
+
+/// A check that ran BEFORE the last change to the workspace does not describe
+/// the delivered work, so citing it keeps the gate shut.
+#[tokio::test(flavor = "current_thread")]
+async fn a_citation_older_than_the_last_change_keeps_the_gate() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    submit_evidence_citing(&host, "tests pass", &["c-early"]).await;
+    let mut messages = completed_turn(vec![reviewer_tool_result("call-review", "PASS")]);
+    // The check, then a later edit: the check no longer describes the files.
+    messages.insert(1, check_call("c-early", "cargo test"));
+    messages.insert(2, check_result("c-early", "ok", 0, false));
+    messages.insert(
+        3,
+        json!({
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": "c-edit",
+                "name": "edit",
+                "arguments": { "path": "src/lib.rs" }
+            }]
+        }),
+    );
+    let result = emit_settle(&host, messages).await;
+    assert_eq!(result["continue"], true, "{result}");
+    let nudge = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(
+        nudge.contains("before the last change"),
+        "the reason is the ordering one: {nudge}"
+    );
+}
+
+/// A background call's synchronous result is only a "running in the
+/// background" shell. It looks successful and carries no exit code, so a
+/// claim may not rest on it: the real outcome has not arrived.
+#[tokio::test(flavor = "current_thread")]
+async fn a_citation_to_a_background_placeholder_keeps_the_gate() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    submit_evidence_citing(&host, "long build finished", &["c-bg"]).await;
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![
+            reviewer_tool_result("call-review", "PASS"),
+            check_call("c-bg", "cargo build --release"),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "c-bg",
+                "toolName": "bash",
+                "isError": false,
+                "content": [{ "type": "text", "text":
+                    "Tool 'bash' is running in the background (callId: c-bg)" }],
+                "details": { "background": true, "callId": "c-bg", "toolName": "bash" }
+            }),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        result["continue"], true,
+        "a still-running command is not evidence: {result}"
+    );
+    let nudge = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(nudge.contains("no finished result"), "{nudge}");
+}
+
+/// The background outcome, once it arrives as a `backgroundToolResult` entry
+/// in `contextEntries[].sourceEntry`, IS a result: an `ok` one settles the
+/// run and an `error` one does not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_finished_background_result_counts_by_its_status() {
+    for (status, settles) in [("ok", true), ("error", false)] {
+        let (host, _ui) = host_ready_for_evidence().await;
+        submit_evidence_citing(&host, "release build", &["c-bg"]).await;
+        let mut payload = settle_payload(completed_turn(vec![
+            reviewer_tool_result("call-review", "PASS"),
+            check_call("c-bg", "cargo build --release"),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "c-bg",
+                "toolName": "bash",
+                "isError": false,
+                "content": [{ "type": "text", "text":
+                    "Tool 'bash' is running in the background (callId: c-bg)" }],
+                "details": { "background": true, "callId": "c-bg", "toolName": "bash" }
+            }),
+        ]));
+        payload["context"]["contextEntries"] = json!([{
+            "sourceEntry": {
+                "type": "custom_message",
+                "customType": "backgroundToolResult",
+                "details": { "callId": "c-bg", "toolName": "bash", "status": status }
+            }
+        }]);
+        let outcome = host
+            .emit("agent_before_settle", &mut payload)
+            .await
+            .expect("settle");
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(
+            outcome.result["continue"] == true,
+            !settles,
+            "status `{status}`: {:?}",
+            outcome.result
+        );
+    }
+}
+
+/// A claim that cites nothing at all proves nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_claim_with_no_citations_keeps_the_gate() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    submit_evidence_citing(&host, "everything is fine", &[]).await;
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![reviewer_tool_result("call-review", "PASS")]),
+    )
+    .await;
+    assert_eq!(result["continue"], true, "{result}");
+    let nudge = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(nudge.contains("cites no tool calls"), "{nudge}");
+}
+
+/// A `fail` is the honest answer and is never held to its citations: it is
+/// recorded, and the run simply does not verify.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fail_verdict_is_not_held_to_its_citations() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    let submitted = emit_tool_input(
+        &host,
+        "submit_evidence",
+        "call-evidence",
+        json!({
+            "verdict": "fail",
+            "summary": "the build is broken",
+            "checks": checks_input("build is broken", &["never-ran"])
+        }),
+    )
+    .await;
+    assert_ne!(submitted["block"], json!(true), "{submitted:?}");
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![reviewer_tool_result("call-review", "PASS")]),
+    )
+    .await;
+    // A fail never marks the generation as passed, so the gate asks again —
+    // but for the missing pass, never with a "citations" complaint.
+    assert_eq!(result["continue"], true, "{result}");
+    let nudge = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(
+        !nudge.contains("cites evidence that does not hold"),
+        "a fail is not graded: {nudge}"
+    );
+}
+
+/// A malformed `checks` entry is refused at the tool gate so the model can fix
+/// it in the same turn.
+#[tokio::test(flavor = "current_thread")]
+async fn a_check_without_a_claim_is_refused_at_the_tool_gate() {
+    let (host, _ui) = host_ready_for_evidence().await;
+    let result = emit_tool_input(
+        &host,
+        "submit_evidence",
+        "call-evidence",
+        json!({
+            "verdict": "pass",
+            "summary": "checked",
+            "checks": [{ "claim": "  ", "toolCallIds": ["c-1"] }]
+        }),
+    )
+    .await;
+    assert_eq!(result["block"], json!(true), "{result:?}");
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("non-empty `claim`"),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A mode with its own judge: the judge-only fence and the gate texts
+// ---------------------------------------------------------------------------
+
+fn tools_of(payload: &Value) -> Vec<String> {
+    payload["input"]["tools"]
+        .as_array()
+        .expect("tools present")
+        .iter()
+        .map(|tool| tool.as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// A judge-only call skips the approval queue, so it may never carry a tool
+/// that can change the workspace. The built-in `reviewer` gets a fixed set,
+/// but a mode's own judge keeps the tools its caller or agent file asks for —
+/// a judge may need `todo` or a verifier of its own — minus the write-capable
+/// ones.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judge_keeps_its_tools_but_loses_the_write_capable_ones() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = audited_host(session, status);
+    host.dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+
+    let mut payload = json!({
+        "type": "tool_call",
+        "toolCallId": "call-auditor",
+        "toolName": "subagent",
+        "input": {
+            "agent": "auditor",
+            "task": "audit the result",
+            "tools": ["todo", "read", "write", "edit", "apply_patch", "bash"],
+        }
+    });
+    let outcome = host
+        .emit("tool_call", &mut payload)
+        .await
+        .expect("emit auditor call");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        tools_of(&payload),
+        vec!["todo", "read", "bash"],
+        "the judge keeps its own tools and loses only the write-capable ones"
+    );
+}
+
+/// The fence must not turn a judge-only call into a worker by leaving a task
+/// with write tools, so the per-task lists of the parallel and chain forms
+/// are stripped as well as the call's own list.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judge_loses_write_tools_in_each_task_too() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = audited_host(session, status);
+    host.dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+
+    let mut payload = json!({
+        "type": "tool_call",
+        "toolCallId": "call-auditor",
+        "toolName": "subagent",
+        "input": {
+            "agent": "auditor",
+            "tasks": [
+                { "task": "audit a", "tools": ["read", "edit"] },
+                { "task": "audit b", "tools": ["todo", "write"] }
+            ],
+            "chain": [
+                { "task": "audit c", "tools": ["apply_patch", "grep"] }
+            ],
+        }
+    });
+    let outcome = host
+        .emit("tool_call", &mut payload)
+        .await
+        .expect("emit auditor call");
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        payload["input"]["tasks"][0]["tools"],
+        json!(["read"]),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["input"]["tasks"][1]["tools"],
+        json!(["todo"]),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["input"]["chain"][0]["tools"],
+        json!(["grep"]),
+        "{payload}"
+    );
+}
+
+/// A judge-only call that names no tools leaves the choice to the judge's
+/// agent file. The fence strips tools; it must not invent a list, because a
+/// list written here would override that file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judge_call_with_no_tool_list_gets_none() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = audited_host(session, status);
+    host.dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+
+    let payload = emit_tool_input(&host, "subagent", "call-auditor", auditor_input()).await;
+    assert!(
+        payload["input"].get("tools").is_none(),
+        "the agent file decides: {payload}"
+    );
+}
+
+/// The built-in `reviewer` is the one judge with a fixed tool set. Its
+/// behaviour is the approval-exempt fence that has always applied, and a mode
+/// that names another judge must not change it.
+#[test]
+fn the_builtin_reviewer_keeps_its_fixed_tool_set() {
+    // In the audited mode `reviewer` counts as a worker, so the judge-only
+    // path is exercised on the pure fence, not through a host.
+    let mut input = json!({
+        "agent": "reviewer",
+        "task": "review",
+        "tools": ["todo", "read", "write"],
+        "tasks": [{ "task": "a", "tools": ["edit"] }],
+    });
+    pir_builtin_mode::fence_judge_subagent_tools(&mut input, "reviewer");
+    let tools: Vec<&str> = input["tools"]
+        .as_array()
+        .expect("tools overridden")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(tools, vec!["read", "grep", "find", "ls", "bash"], "{input}");
+}
+
+/// The texts a third-party mode shows the model and the user name that mode's
+/// judge. "FOREMAN" and "reviewer" would send the model to a call this gate
+/// counts as a worker, and would describe the run as something it is not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_judges_gate_and_cap_texts_name_that_judge() {
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let plugins: Vec<Arc<dyn AgentPlugin>> = vec![
+        instantiate_builtin("mode").expect("mode builtin"),
+        Arc::new(AuditorModePlugin),
+    ];
+    let host = PluginHost::build(None, plugins);
+    // Clone while the type is still concrete, then let each argument coerce
+    // to its trait object: `Arc::clone` typed at the argument would demand a
+    // trait-object arc before it clones.
+    let status_for_host = Arc::clone(&status);
+    let ui_for_host = Arc::clone(&ui);
+    host.bind_context(
+        PluginServices::new()
+            .with_session(session)
+            .with_status(status_for_host)
+            .with_ui(ui_for_host)
+            .build(),
+    );
+    host.dispatch_command("mode", "audited")
+        .await
+        .expect("enter audited");
+
+    // A worker with no judge yet: the nudge is the mode's gate text.
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    let gated = emit_settle(&host, completed_turn(Vec::new())).await;
+    assert_eq!(gated["continue"], true, "{gated}");
+    let nudge = gated["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(nudge.starts_with("EVIDENCE GATE:"), "{nudge}");
+    assert!(nudge.contains("\"auditor\""), "{nudge}");
+    assert!(nudge.contains("`submit_evidence`"), "{nudge}");
+    assert!(
+        !nudge.contains("FOREMAN") && !nudge.contains("reviewer"),
+        "third-party text must not speak of the foreman: {nudge}"
+    );
+
+    // A failed worker is reported in the mode's terms as well.
+    let mut failed = reviewer_tool_result("call-worker", "PASS");
+    failed["isError"] = json!(true);
+    failed["details"]["results"][0]["agent"] = json!("worker");
+    let result = emit_settle(
+        &host,
+        completed_turn(vec![failed, judge_row("call-auditor", "auditor", "PASS")]),
+    )
+    .await;
+    let reason = result["entries"][0]["content"].as_str().unwrap_or_default();
+    assert!(reason.contains("EVIDENCE GATE:"), "{reason}");
+    assert!(reason.contains("\"auditor\""), "{reason}");
+    assert!(
+        !reason.contains("FOREMAN") && !reason.contains("reviewer"),
+        "{reason}"
+    );
+
+    // Spend the rest of the nudge budget: the cap warning is the mode's, too.
+    // The worker-failure nudge above used one, so settle until the gate
+    // stops continuing instead of assuming how many are left.
+    let mut final_result = Value::Null;
+    for _ in 0..=pir::plugins::builtin::mode::MAX_GATE_NUDGES {
+        final_result = emit_settle(&host, completed_turn(Vec::new())).await;
+        if final_result["continue"] != true {
+            break;
+        }
+    }
+    assert_ne!(final_result["continue"], true, "{final_result}");
+    let notices = ui.notices();
+    let capped = notices
+        .iter()
+        .find(|notice| notice.contains("UNVERIFIED"))
+        .unwrap_or_else(|| panic!("no cap notice in {notices:?}"));
+    assert!(capped.contains("EVIDENCE UNVERIFIED:"), "{capped}");
+    assert!(capped.contains("\"auditor\""), "{capped}");
+    assert!(
+        !capped.contains("FOREMAN") && !capped.contains("reviewer"),
+        "{capped}"
+    );
+}
+
+/// The built-in foreman texts are unchanged: same judge, same words.
+#[test]
+fn the_builtin_foreman_texts_are_unchanged() {
+    use pir::plugins::builtin::mode;
+    assert_eq!(
+        mode::gate_message_for("reviewer", "submit_evidence"),
+        mode::GATE_MESSAGE
+    );
+    assert_eq!(
+        mode::unverified_message_for("reviewer"),
+        mode::UNVERIFIED_MESSAGE
+    );
+    assert_eq!(
+        mode::worker_failure_message_for("reviewer"),
+        mode::WORKER_FAILURE_GATE_MESSAGE
+    );
+    assert!(mode::GATE_MESSAGE.starts_with("FOREMAN GATE:"));
+    assert!(mode::UNVERIFIED_MESSAGE.starts_with("FOREMAN UNVERIFIED:"));
+}
+
+// ---------------------------------------------------------------------------
+// Regression: an in-memory session must not scatter sidecars in the cwd
+// ---------------------------------------------------------------------------
+
+/// Restore the process working directory when the test ends.
+struct CwdGuard {
+    previous: PathBuf,
+}
+
+impl CwdGuard {
+    fn enter(dir: &std::path::Path) -> Self {
+        let previous = std::env::current_dir().expect("read cwd");
+        std::env::set_current_dir(dir).expect("enter fixture cwd");
+        Self { previous }
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
+/// A session with no transcript file (an in-memory manager) reports the empty
+/// placeholder path. The mode host hangs its sidecars off the session path, so
+/// handing it the placeholder wrote `.mode.json`, `.foreman.jsonl` and
+/// `.lane.json` as bare relative names — into the process's working directory.
+#[tokio::test(flavor = "current_thread")]
+async fn an_in_memory_session_does_not_write_mode_sidecars_into_the_cwd() {
+    let cwd = std::env::temp_dir().join(format!(
+        "pir-mode-cwd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&cwd).expect("create fixture cwd");
+    let _guard = CwdGuard::enter(&cwd);
+
+    // `Some(PathBuf::new())` is what an in-memory manager handed the plugin
+    // layer before the fix (through `session.path()`).
+    let session = FakeSession::with_path(true, &["subagent", "read"], PathBuf::new());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+    emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
+    emit_settle(&host, completed_turn(Vec::new())).await;
+
+    for name in [
+        ".mode.json",
+        ".foreman.jsonl",
+        ".lane.json",
+        ".attempts.json",
+    ] {
+        assert!(
+            !cwd.join(name).exists(),
+            "an in-memory session must not write {name} into the cwd"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// The fix must not silence the sidecars: a session that *has* a file still
+/// records its mode beside that file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_backed_session_still_writes_its_mode_sidecar_beside_the_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "pir-mode-file-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let session_file = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read"], session_file.clone());
+    let status = Arc::new(FakeStatus::default());
+    let (host, _plugin) = host_with(session, status);
+
+    host.dispatch_command("mode", "foreman")
+        .await
+        .expect("enable foreman");
+
+    let sidecar = mode_sidecar(&session_file);
+    let persisted = std::fs::read_to_string(&sidecar).expect("read mode sidecar");
+    assert!(persisted.contains("\"foreman\""), "{persisted}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

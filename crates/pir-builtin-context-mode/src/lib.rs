@@ -66,9 +66,3 @@ pub fn truncate_chars_trimmed(text: &str, max: usize) -> String {
         None => text.to_owned(),
     }
 }
-
-pir_plugin_api::builtin_plugin! {
-    plugin = ContextModePlugin,
-    name = pir_plugin_api::builtin_names::CONTEXT_MODE,
-    factory = new_context_mode_plugin,
-}

@@ -18,7 +18,7 @@ pub fn lock_state<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (bounded) so the runtime stays usable; the broken continuations are
 /// discarded. Shared by [`ExtensionRuntime::recover_after_interrupt`] and the
 /// `codemode` sandbox (which runs its own minimal QuickJS runtime).
-#[cfg(feature = "js-engine")]
+#[cfg(any(feature = "js-engine", feature = "engine"))]
 pub async fn recover_interrupted(
     ctx: &rquickjs::AsyncContext,
     js_runtime: &rquickjs::AsyncRuntime,
@@ -74,6 +74,7 @@ impl RuntimeState {
             provider_defs: Vec::new(),
             mcp_server_defs: Vec::new(),
             virtual_model_defs: Vec::new(),
+            mode_defs: Vec::new(),
 
             config,
             ui_fail_fast: false,
@@ -99,6 +100,7 @@ impl RuntimeState {
             load_paths: Vec::new(),
             reloading: false,
             notifications: Vec::new(),
+            dialog_observer: None,
             settings: JsonValue::Null,
             builtin_commands: Vec::new(),
             authenticated_providers: Vec::new(),
@@ -171,6 +173,7 @@ impl RuntimeState {
         self.provider_defs.clear();
         self.mcp_server_defs.clear();
         self.virtual_model_defs.clear();
+        self.mode_defs.clear();
 
         self.registered_ext_ids.clear();
         self.ext_identities.clear();
@@ -205,14 +208,16 @@ impl RuntimeState {
         // Tag the side effect with the dispatch that produced it.
         //
         // Preferred source: the Rust-side epoch of the dispatch future that is
-        // currently executing on this thread (`with_dispatch_epoch`, scoped to
-        // the future, so interleaved commands never see each other's epoch).
+        // currently being polled on this thread (`with_dispatch_epoch`, scoped
+        // to one poll, so interleaved commands never see each other's epoch).
         // Fallback: the JS-side epoch stack, which still holds an entry for a
         // handler whose dispatch was abandoned while the handler was suspended
         // — that is exactly the background continuation this rule must catch.
-        // The fallback is only consulted when NO command task is executing, so
-        // a tool/command running in parallel is never mistaken for a late
-        // handler continuation.
+        // The fallback is only consulted when NO command task is executing AND
+        // exactly one dispatch is pending: with several interleaved handlers a
+        // continuation cannot be attributed safely, and tagging it with the
+        // wrong epoch would drop live work (or keep abandoned work). Tag 0 in
+        // that ambiguous case.
         let current = super::current_dispatch_epoch();
         let epoch = if current != 0 {
             current
@@ -220,11 +225,9 @@ impl RuntimeState {
             .commands_in_flight
             .load(std::sync::atomic::Ordering::Relaxed)
             == 0
-            && !self.js_dispatch_epochs.is_empty()
+            && self.js_dispatch_epochs.len() == 1
         {
-            // A background continuation: attribute to the innermost pending
-            // dispatch epoch (0 when that handler has already settled).
-            self.js_dispatch_epochs.last().copied().unwrap_or(0)
+            self.js_dispatch_epochs[0]
         } else {
             0
         };
@@ -255,6 +258,17 @@ impl RuntimeState {
             // At the cap: one coalescing pass makes room for this push (and
             // the next `NOTIFICATION_QUEUE_TRIM - 1` pushes).
             self.enforce_notification_cap(&notification);
+        }
+        // Tell the host about a dialog request BEFORE it is queued: the UI
+        // host that drains this queue (TUI) keeps ownership of the request,
+        // so an observer that waited for the drain would never see it. The
+        // observer is read-only on this state (`&Notification`), keeps the
+        // notification queued, and runs under the state lock — it must be
+        // cheap and must not call back into this runtime.
+        if let (Notification::DialogRequest { .. }, Some(observer)) =
+            (&notification, self.dialog_observer.as_ref())
+        {
+            observer(&notification);
         }
         self.notifications.push((epoch, notification));
     }

@@ -284,8 +284,8 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "Default timeout in milliseconds for a bash/powershell command that does not pass its own timeout. Unset applies 120000 (120 seconds), a deliberate deviation from upstream's no-default-timeout so one hung command cannot consume an entire run; set 0 to restore upstream semantics. An explicit per-call timeout always wins. When exceeded, the command's process tree is killed and the tool returns an error naming this setting.",
-          "default": 120000
+          "description": "Default timeout in milliseconds for a bash/powershell command that does not pass its own timeout. Unset (or 0) means no default timeout, matching upstream pi. An explicit per-call timeout always wins. When exceeded, the command's process tree is killed and the tool returns an error naming this setting.",
+          "default": 0
         },
         "broadSearchGuard": {
           "type": "boolean",

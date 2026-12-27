@@ -253,6 +253,22 @@ fn context_mode_tools_are_diagnosed_even_when_compiled_out() {
 }
 
 #[test]
+fn codemode_is_diagnosed_with_its_own_feature() {
+    // `codemode` is independent of `extensions`; a codemode-only build must
+    // not claim the `extensions` feature is off.
+    assert_eq!(
+        compiled_out_tool_feature_with("codemode", false),
+        (!cfg!(feature = "codemode")).then_some("codemode"),
+        "the diagnostic must follow the codemode feature, not extensions"
+    );
+    assert_eq!(
+        compiled_out_tool_message("codemode"),
+        (!cfg!(feature = "codemode")).then(|| unavailable_tool_message("codemode", "codemode")),
+        "`codemode` diagnostic must match the actual build feature"
+    );
+}
+
+#[test]
 fn genuinely_unknown_names_stay_silent() {
     // The helper knows no feature for an unknown name ...
     assert!(compiled_out_tool_message("definitely-not-a-tool").is_none());
@@ -471,20 +487,30 @@ fn host_available_tools_prefers_core_then_builtin_then_runtime() {
 /// builtin tools with the same registration facts.
 #[test]
 fn extension_plan_available_tools_matches_builtin_plan_available_tools() {
-    let plan = pir::plugins::order_extension_paths(&[], &[], false);
+    // The default plan carries no builtins (upstream pi default), so pin the
+    // agreement on an explicit `-e builtin:subagent` plan.
+    let plan = pir::plugins::order_extension_paths(
+        &[std::path::PathBuf::from("builtin:subagent")],
+        &[],
+        false,
+    );
     let mut disabled = std::collections::BTreeSet::new();
     // `--no-mcp` composes into the disabled set before the plan is built; the
     // plan helper filters it too, so add it on both sides.
     disabled.insert("mcp".to_string());
     let filtered_plan = pir::plugins::filter_disabled_builtins(&plan, &disabled);
     let from_plan = extension_plan_available_tools(&filtered_plan);
-    let from_cli = builtin_plan_available_tools(&[], false, &disabled);
+    let from_cli = builtin_plan_available_tools(
+        &[std::path::PathBuf::from("builtin:subagent")],
+        false,
+        &disabled,
+    );
     assert_eq!(
         from_plan, from_cli,
         "the final-plan helper and the CLI-input helper must describe the same builtins"
     );
     assert!(
         from_plan.iter().any(|tool| tool.name == "subagent"),
-        "the default extension plan carries its builtin tools"
+        "an explicit builtin entry carries its builtin tools"
     );
 }

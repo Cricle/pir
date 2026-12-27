@@ -10,7 +10,10 @@ import {
   formatBytes,
   formatDuration,
   normalizeNewlines,
+  renderTerminalHtml,
 } from "./formatters.js";
+import { highlightCode } from "./highlight.js";
+import { icon, toolIcon } from "./icons.js";
 import { renderMarkdownLite } from "./markdown.js";
 
 /**
@@ -75,7 +78,7 @@ export function getToolPath(item) {
   return typeof item?.args?.path === "string" ? item.args.path : "";
 }
 
-function parseNumberedDiffLines(diffText = "") {
+export function parseNumberedDiffLines(diffText = "") {
   const normalized = normalizeNewlines(diffText);
   if (!normalized.trim()) return [];
 
@@ -98,7 +101,7 @@ function parseNumberedDiffLines(diffText = "") {
     .filter((line) => line.kind !== "meta" || line.text.trim());
 }
 
-function buildEditPreviewLines(oldText = "", newText = "") {
+export function buildEditPreviewLines(oldText = "", newText = "") {
   const oldLines = normalizeNewlines(oldText).split("\n");
   const newLines = normalizeNewlines(newText).split("\n");
 
@@ -143,7 +146,7 @@ function buildEditPreviewLines(oldText = "", newText = "") {
   return lines;
 }
 
-function computeDiffStats(lines = []) {
+export function computeDiffStats(lines = []) {
   return lines.reduce((stats, line) => {
     if (line.kind === "added") stats.added += 1;
     if (line.kind === "removed") stats.removed += 1;
@@ -169,7 +172,7 @@ function renderDiffLine(line) {
   `;
 }
 
-function renderDiffPreview(lines, { limit = 80 } = {}) {
+export function renderDiffPreview(lines, { limit = 80 } = {}) {
   if (!lines.length) {
     return '<div class="tool-panel-note">No diff preview available.</div>';
   }
@@ -198,7 +201,7 @@ function splitToolNotice(text = "") {
   return { body: lines.join("\n"), notice: "" };
 }
 
-function renderCodePreview(text = "", { limit = 24, startLine = 1, emptyLabel = "Empty file." } = {}) {
+function renderCodePreview(text = "", { limit = 24, startLine = 1, emptyLabel = "Empty file.", lang = "" } = {}) {
   const { body, notice } = splitToolNotice(text);
   const allLines = normalizeNewlines(body).split("\n");
   if (allLines.length > 1 && allLines[allLines.length - 1] === "") {
@@ -217,7 +220,7 @@ function renderCodePreview(text = "", { limit = 24, startLine = 1, emptyLabel = 
       ${visible.map((line, index) => `
         <div class="tool-code-line">
           <span class="tool-code-gutter mono">${escapeHtml(String(startLine + index))}</span>
-          <span class="tool-code-content mono">${escapeHtml(line === "" ? " " : line)}</span>
+          <span class="tool-code-content mono">${highlightCode(line === "" ? " " : line, lang)}</span>
         </div>
       `).join("")}
     </div>
@@ -251,7 +254,11 @@ function renderTerminalPreview(text = "", { limit = 80 } = {}) {
   const terminalText = visible.length ? visible.join("\n") : "(no output)";
 
   return `
-    <pre class="tool-terminal-block mono">${escapeHtml(terminalText)}</pre>
+    <div class="tool-terminal-head">
+      <span class="tool-terminal-label">Output</span>
+      <button type="button" class="code-copy" data-copy-code aria-label="Copy output" title="Copy output">${icon("copy")}</button>
+    </div>
+    <pre class="tool-terminal-block mono">${renderTerminalHtml(terminalText)}</pre>
     ${hiddenCount > 0 ? `<div class="tool-preview-truncated">… ${hiddenCount} more output line${hiddenCount === 1 ? "" : "s"}</div>` : ""}
     ${notice ? `<div class="tool-panel-note">${escapeHtml(notice)}</div>` : ""}
   `;
@@ -502,7 +509,7 @@ function renderWriteToolContent(item) {
     path: truncateLabel(path),
     badges,
     note: "Preview from the content sent to write.",
-    content: renderCodePreview(content, { limit: item.live ? 30 : 24 }),
+    content: renderCodePreview(content, { limit: item.live ? 30 : 24, lang: languageLabel }),
     defaultOpen: false,
   });
 }
@@ -532,6 +539,7 @@ function renderReadToolContent(item) {
           limit: item.live ? 60 : 32,
           startLine,
           emptyLabel: "No readable text returned.",
+          lang: languageLabel,
         }));
 
   return renderToolPanel(item, {
@@ -574,7 +582,7 @@ function renderBashToolContent(item) {
     // The summary line is truncated, so repeat the verbatim command here where
     // there is room to wrap it.
     content: `<pre class="tool-command-full">${escapeHtml(rawCommand)}</pre>`
-      + renderTerminalPreview(item.text || "", { limit: item.live ? 140 : 100 }),
+      + renderTerminalPreview(item.rawText ?? item.text ?? "", { limit: item.live ? 140 : 100 }),
     defaultOpen: false,
   });
 }

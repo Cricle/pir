@@ -892,7 +892,7 @@ mod shim_deflate {
         ),
         (
             "pi_ai_providers_all_shim.js.txt",
-            "91f8e7b8a8400ffe01077da0e31297dd62ed4c202374ddcf321f6f302519eb3b",
+            "0159a1865229b74eff0e86f2a0c0f333cf6ac39c320694b8709ba2415f86e85d",
         ),
         (
             "pi_ai_shim.js.txt",
@@ -980,7 +980,14 @@ mod shim_deflate {
             // are published on `globalThis`.
             // PIR-BIN-158: `registerCommand` now rejects a handler-less
             // command at registration time (upstream `loader.ts`).
-            "564a537a9325c8e7c62060ca2d2d571d86959dc85015e773636779830b4d2682",
+            // DISPATCH-EPOCH: tool/command/shortcut/bash entries accept the
+            // caller's dispatch epoch (`withDispatchEpoch`), and `user_bash`
+            // operations tokens are host-minted (`mintBashOperationsToken`).
+            // BASH-OPS-RELEASE: the exported-`exec` table is capped at 64
+            // (oldest evicted) and `__pir_releaseBashOperations` /
+            // `__pir_bashOperationCount` let the host release an unexecuted
+            // closure.
+            "3a7e9a8755afb26fab1a2ab5871813cf8cbde0d7827ba1f2bd9e02a390886b8b",
         ),
         (
             "process_global_stub.js.txt",

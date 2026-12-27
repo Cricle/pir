@@ -2545,6 +2545,11 @@ async fn init_and_shutdown_hooks_run_exactly_once() {
                 reload: Arc::clone(&reload),
             }) as Arc<dyn AgentPlugin>],
         );
+        // The implicit-init gate runs only for a BOUND host (the contract the
+        // comment above states: a host whose service context is attached). An
+        // unbound pre-bind dispatch belongs to startup assembly and leaves
+        // `on_init` to the first bound entry point.
+        host.bind_context(pir::plugins::plugin::services::PluginServices::new().build());
         if event == "session_tree" {
             host.emit_read_only_json("session_tree", "{}".to_owned(), None)
                 .await;

@@ -116,7 +116,7 @@ from assistant text. The `#[non_exhaustive]` enum still supports exhaustive `mat
 | `exclude_tools([...])` / `no_tools()` | Denylist on top of the default set (and any `tools` allowlist; unmatched ignored) / declare and execute no tools. |
 | `on_event(name, closure)` | One plugin per call: observe/transform a unified-dispatch event (`input`, `before_agent_start`, `tool_call`, `tool_result`, `session_start`, `model_select`, `thinking_level_select`, `turn_end`, `agent_before_settle`, `session_before_compact`/`fork`/`switch`, …). The closure receives `&mut serde_json::Value` and may return `()` or a `PluginEventOutcome`. Handlers run in registration order. |
 | `with_plugin(Arc<dyn AgentPlugin>)` | Attach a full Rust plugin (tools, commands, event handlers). |
-| `builtin(name)` / `builtins([...])` | Attach a compiled-in builtin (`"subagent"`, `"mode"`, `"tool-repair"`, `"tool-search"`, `"todo"`, `"memory"`, `"mcp"`, `"context-mode"`, `"codemode"`). `builtin:`-prefixed and bare names are equivalent. `tool-search` is model-only and its `tool_search` tool is default-inactive: also add `.tools(["+tool_search"])` (exposure is then the model's call surface); deferred tools load on demand. |
+| `builtin(name)` / `builtins([...])` | Attach a compiled-in builtin (`"subagent"`, `"mode"`, `"foreman"`, `"plan"`, `"phone"`, `"tool-repair"`, `"tool-search"`, `"todo"`, `"memory"`, `"mcp"`, `"context-mode"`, `"codemode"`). `builtin:`-prefixed and bare names are equivalent. `tool-search` is model-only and its `tool_search` tool is default-inactive: also add `.tools(["+tool_search"])` (exposure is then the model's call surface); deferred tools load on demand. |
 | `extension_paths(paths)` / `only_builtin(bool)` | Load JS extensions from files or `builtin:<name>` pseudo-paths (requires `extensions`) / filter to `builtin:<name>` only: on-disk paths ignored with one diagnostic, no QuickJS actor (the CLI `--only-builtin` shape), no default-injection — attach builtins with `builtin()`/`builtins()`. |
 | `proxy(ProxyProvider, Model)` | Route requests through an application proxy server. Registers the provider in a private registry and pins the model exactly like `with_registry` (which it is mutually exclusive with, along with `endpoint`/`model*`). |
 | `hermetic()` | Preset: `no_session()` + `no_compaction()` + `thinking_level(Off)`. One request, one answer, no state outside the process. Any later setter still wins. |
@@ -448,15 +448,16 @@ MiB, +0.063 MiB/round).
 | `pending_message_count()` | Queued steering plus follow-up messages not yet delivered. |
 | `tools()` / `take_notifications()` | The tools the next run declares (`ToolInfo { name, description, parameters }`, sorted; hidden/deferred excluded) / drain presentation-class extension notifications (headless hosts). |
 | `on_session_event(handler)` | Subscribe to the out-of-loop `SessionEvent`s (`QueueUpdate`, `CompactionStart`/`CompactionEnd`, `EntryAppended`, `SessionInfoChanged`, `ThinkingLevelChanged`, `BashExecutionUpdate`, retries, `BackgroundToolEnd`, `AgentSettled`); project with `SdkEvent::from_session_event`. See "Event subscription". |
-| `session_path()` / `session_id()` / `session_name()` / `set_session_name(Option<&str>)` / `session_dir()` / `agent_dir()` | Live session identity and display name; build-bound session root and agent config directory. |
+| `session_path()` / `session_id()` / `session_name()` / `set_session_name(Option<&str>)` / `session_dir()` / `agent_dir()` | Live session identity and display name; build-bound session root and agent config directory. `set_session_name(Some(..))` persists the normalized name (or keeps it in memory ephemerally) and emits `SessionInfoChanged`; `set_session_name(None)` clears it the same way (an empty `session_info` entry on a persisted session, `SessionInfoChanged { name: None }`). |
 | `new_session()` / `attach_session(path)` / `continue_session()` / `reset()` | Start fresh storage, resume an explicit file, resume the directory's most recent session, or replace the transcript with an empty in-memory one. All require session storage and an idle agent (except `reset`, which also requires storage); usage totals follow the switch. |
 | `transcript()` / `transcript_json()` / `ephemeral_transcript()` | Current branch messages (or the in-memory history when there is no storage). All three are `async`; call `agent.transcript().await`, `agent.transcript_json().await`, etc. |
 | `is_paged_session()` / `paged_window()` / `transcript_cursor()` / `older_transcript_messages(cursor, bytes, entries)` / `next_older_page(cursor)` / `older_transcript_json(...)` | Whether a large attached session holds only a resident tail window and that `PagedWindow`'s bounds; walk the skipped prefix one bounded page at a time. All paged reads are `async` (`paged_window().await`, `older_transcript_messages(..).await`, ...). |
 | `history_trimmed_messages()` | Total messages the EPHEMERAL history cap has dropped on this store-less agent (1024 messages / 100 000 estimated tokens). Always 0 for a store-backed agent. Each trim also emits `SdkEvent::HistoryTrimmed` with the delta, the retained count and which cap forced it — an embedded app has no stderr reader, so the event is its only drop signal. |
-| `session_stats()` / `context_usage()` | Whole-session token/cost/message totals (`SessionStats`; paged prefix included without widening) and current `ContextUsage`. Both are `async`: `session_stats().await`, `context_usage().await`. |
+| `session_stats()` / `context_usage()` | Whole-session token/cost/message totals (`SessionStats`; paged prefix included without widening) and current `ContextUsage`. Both are `async`: `session_stats().await`, `context_usage().await`. On a paged session the prefix is streamed synchronously while the session's storage lock is held (blocking file IO, not offloaded; offload to `spawn_blocking` for a pathologically large history). |
 | `clear_queue()` / `queued_messages()` / `steering_messages()` / `follow_up_messages()` | Drain or peek the queued steering/follow-up messages; `clear_queue` returns `ClearedQueue`. |
 | `steering_mode()` / `set_steering_mode(mode)` / `follow_up_mode()` / `set_follow_up_mode(mode)` | Queue delivery-order mode (`SteeringMode` / `FollowUpMode`) for steering and follow-ups. |
 | `commands()` / `dispatch_command(name, args)` | List native plugin slash commands and dispatch one (falls back to the JS runtime); returns `CommandOutcome`. |
+| `set_mode(label)` / `current_mode()` | Switch the session's mode through the `mode` builtin (`None`/`"normal"` clears it) and read the active label back from the host's status cell; the mode's prompt, tool fence and settle gate come from its `ModeDefinition`. |
 | `usage_totals()` / `model()` / `thinking_level()` | `UsageSnapshot { turns, total_tokens }`, `ModelRef { provider, id }`, and the effective (clamped) thinking level. |
 | `set_model(model)` / `set_thinking_level(level)` | Switch for subsequent runs; the effective thinking level is clamped to what the model supports (also after `set_model`). |
 | `set_tool_hooks(hooks)` / `tool_hooks()` | Read or replace the per-tool `ToolHooks` bundle installed for subsequent runs (`None` clears). |
@@ -701,8 +702,7 @@ let _ = terminal;
 Known gaps: the raw factories do not repeat `Agent::attach_session`'s "restore the model recorded on an existing
 session" step — pass storage and set the model explicitly, or use `Agent::attach_session`; JS `withSession`
 callbacks are a host/JS bridge, so a Rust embedder calls `AgentSessionRuntime::new_session` / `switch_session` then
-runs its own setup. `CreateAgentSessionOptions::max_turns` keeps the raw-factory default of 100 while
-`AgentBuilder::max_turns` defaults to 1000; set it explicitly when the raw path needs the higher cap.
+runs its own setup. `CreateAgentSessionOptions::max_turns` and `AgentBuilder::max_turns` both default to 1000.
 Upstream `CreateAgentSessionOptions.sessionStartEvent` is intentionally not exposed: the raw factory does not
 classify session lifecycle reasons (its first prompt always dispatches `session_start {reason:"startup"}`); use
 `Agent::attach_session` / `new_session` (or the runtime's switch/fork), which emit `resume` / `new` / `fork` with
@@ -764,8 +764,14 @@ Recommended combinations:
 | Explicit HTTP `Endpoint` (OpenAI-compatible) | `sdk,provider-openai` |
 | Built-in coding tools | `sdk,tools` (or individual `tool-*` leaves) |
 | Compiled-in builtins | `sdk,subagent` / `sdk,tool-repair` / `sdk,tool-search` / `sdk,todo` / `sdk,memory` |
-| JS extensions / `codemode` | `sdk,extensions` |
+| JS extensions / `codemode` | `sdk,extensions` (codemode alone: `sdk,codemode`) |
 | Full CLI-equivalent surface | `full` (an embed rarely needs it) |
+
+`codemode` runs each script in a worker process by default (the hidden
+`__codemode-worker` entry of the `pir` binary). An embed whose own binary does
+not implement that entry should set `PIR_CODEMODE_WORKER=off` to use the
+in-process sandbox directly; otherwise the first run spends up to the 10 s
+handshake timeout probing it, then falls back for the rest of the process.
 
 There is no standalone `sqlite` feature (the node:sqlite/better-sqlite3 host shims ride `extensions`). `tui`,
 `env`, `server`, `cli`, and `mcp-sd` are host features an embed does not need; [`docs/architecture.md#features`](architecture.md#features)

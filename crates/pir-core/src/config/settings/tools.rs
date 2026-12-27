@@ -2,12 +2,10 @@
 // Tool execution defaults (pir-only)
 // ---------------------------------------------------------------------------
 
-/// Default foreground shell-command timeout when `tools.commandTimeoutMs` is
-/// absent (120 s). This is a deliberate deviation from upstream's
-/// no-default-timeout semantics: a harness that kills a run at its own ceiling
-/// otherwise loses the whole run to a single hung command. An explicit
-/// per-call `timeout` always wins, and `tools.commandTimeoutMs: 0` restores
-/// upstream behavior exactly.
+/// Historical default foreground shell-command timeout. Upstream pi 1.8.0 has
+/// no default timeout, and pir now matches that: unset `tools.commandTimeoutMs`
+/// leaves foreground commands unbounded. The constant is retained for API
+/// compatibility and for callers that explicitly opt into a cap.
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000;
 
 // ---------------------------------------------------------------------------

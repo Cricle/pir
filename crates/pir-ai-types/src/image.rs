@@ -481,6 +481,11 @@ pub struct ImagesRequestOptions {
     pub max_retries: Option<u32>,
     /// Cap on a server-requested retry delay, in milliseconds.
     pub max_retry_delay_ms: Option<u64>,
+    /// Agent directory whose `auth.json` supplies stored credentials for the
+    /// request. `None` resolves the process-wide default storage; a live
+    /// session passes its own directory so an embedder or test never reads the
+    /// environment's credentials.
+    pub agent_dir: Option<std::path::PathBuf>,
 }
 
 impl From<&ImagesOptions> for ImagesRequestOptions {
@@ -652,6 +657,11 @@ pub struct ClassifierRequestOptions {
     pub max_retries: Option<u32>,
     /// Cap on a server-requested retry delay, in milliseconds.
     pub max_retry_delay_ms: Option<u64>,
+    /// Agent directory whose `auth.json` supplies stored credentials for the
+    /// request. `None` resolves the process-wide default storage; a live
+    /// session passes its own directory so an embedder or test never reads the
+    /// environment's credentials.
+    pub agent_dir: Option<std::path::PathBuf>,
 }
 
 impl From<&ClassifierOptions> for ClassifierRequestOptions {

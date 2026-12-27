@@ -16,6 +16,10 @@ const MINIMUM_INTERVAL_MS: u64 = 1000;
 const DEFAULT_POLL_INTERVAL_SECONDS: u64 = 5;
 /// RFC 8628 section 3.5: `slow_down` increases the interval by 5 seconds.
 const SLOW_DOWN_INTERVAL_INCREMENT_MS: u64 = 5000;
+/// RFC 8628 section 3.2 makes `expires_in` RECOMMENDED, not required. A
+/// provider that omits it must not turn the login into an unbounded wait;
+/// 15 minutes matches the device-flow constants used by the other providers.
+pub const DEFAULT_DEVICE_CODE_TIMEOUT_SECONDS: u64 = 900;
 
 /// An incomplete poll outcome (upstream `OAuthDeviceCodeIncompletePollResult`).
 pub enum DevicePoll<T> {
@@ -55,18 +59,60 @@ pub async fn poll_device_code_flow<T, F, Fut>(
     interval_seconds: Option<u64>,
     expires_in_seconds: Option<u64>,
     wait_before_first_poll: bool,
+    poll: F,
+) -> AiResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = AiResult<DevicePoll<T>>>,
+{
+    poll_device_code_flow_with_default(
+        interval_seconds,
+        expires_in_seconds,
+        wait_before_first_poll,
+        DEFAULT_DEVICE_CODE_TIMEOUT_SECONDS,
+        poll,
+    )
+    .await
+}
+
+/// The `expires_in` a flow actually runs with: the provider's value when it
+/// fits the platform clock, otherwise the bounded default. `Some(0)` stays
+/// zero, which means "already expired".
+#[doc(hidden)]
+pub fn effective_expires_in(expires_in_seconds: Option<u64>, default_seconds: u64) -> u64 {
+    let now = Instant::now();
+    expires_in_seconds
+        .filter(|seconds| now.checked_add(Duration::from_secs(*seconds)).is_some())
+        .unwrap_or(default_seconds)
+}
+
+/// The effective deadline: a provider's `expires_in` when it fits, otherwise
+/// the bounded default. `Some(0)` intentionally means "already expired".
+#[doc(hidden)]
+pub fn device_deadline(expires_in_seconds: Option<u64>, default_seconds: u64) -> Instant {
+    let now = Instant::now();
+    now.checked_add(Duration::from_secs(effective_expires_in(
+        expires_in_seconds,
+        default_seconds,
+    )))
+    .unwrap_or_else(|| now + Duration::from_secs(default_seconds))
+}
+
+/// [`poll_device_code_flow`] with an injectable default, so the
+/// missing-`expires_in` timeout is testable without waiting 15 minutes.
+#[doc(hidden)]
+pub async fn poll_device_code_flow_with_default<T, F, Fut>(
+    interval_seconds: Option<u64>,
+    expires_in_seconds: Option<u64>,
+    wait_before_first_poll: bool,
+    default_timeout_seconds: u64,
     mut poll: F,
 ) -> AiResult<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = AiResult<DevicePoll<T>>>,
 {
-    // `expires_in` is provider-controlled. `Instant + Duration` panics on
-    // overflow, so an absurd value (which a server could always omit to get
-    // the same no-deadline behavior) degrades to "no deadline" instead of
-    // crashing the login flow.
-    let deadline = expires_in_seconds
-        .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
+    let deadline = device_deadline(expires_in_seconds, default_timeout_seconds);
     let mut interval_ms = interval_seconds
         .unwrap_or(DEFAULT_POLL_INTERVAL_SECONDS)
         .saturating_mul(1000)
@@ -74,23 +120,16 @@ where
     let mut slow_downs: u32 = 0;
 
     if wait_before_first_poll {
-        let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-        match remaining {
-            Some(remaining) if remaining.is_zero() => return Err(timeout_error(slow_downs)),
-            Some(remaining) => {
-                tokio::time::sleep(remaining.min(Duration::from_millis(interval_ms))).await;
-            }
-            None => {
-                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
-            }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error(slow_downs));
         }
+        tokio::time::sleep(remaining.min(Duration::from_millis(interval_ms))).await;
     }
 
     loop {
-        if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
-                return Err(timeout_error(slow_downs));
-            }
+        if Instant::now() >= deadline {
+            return Err(timeout_error(slow_downs));
         }
         match poll().await? {
             DevicePoll::Complete(value) => return Ok(value),
@@ -110,14 +149,10 @@ where
             }
             DevicePoll::Pending => {}
         }
-        if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(timeout_error(slow_downs));
-            }
-            tokio::time::sleep(remaining.min(Duration::from_millis(interval_ms))).await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_error(slow_downs));
         }
+        tokio::time::sleep(remaining.min(Duration::from_millis(interval_ms))).await;
     }
 }

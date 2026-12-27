@@ -249,6 +249,22 @@ impl ExtensionHandle {
             .any(|(_, notification)| predicate(notification))
     }
 
+    /// Install (or clear) the observer told about each `DialogRequest` as it
+    /// is pushed onto the presentation queue, BEFORE any UI drain takes it.
+    ///
+    /// The observer observes only: the notification stays queued for the UI
+    /// host that owns it. Used by the session to forward a dialog (JS
+    /// `ctx.ui.*` or a native `UiService` call) to the native plugin fan-out
+    /// as an `extension_ui_request` event on a `has_ui` host whose TUI drain
+    /// would otherwise keep it to itself. Runs under the runtime state lock,
+    /// so it must be cheap and must not re-enter the runtime.
+    pub fn set_dialog_observer(
+        &self,
+        observer: Option<crate::extensions::runtime::DialogObserver>,
+    ) {
+        crate::extensions::runtime::lock_state(&self.state).dialog_observer = observer;
+    }
+
     /// Queue one host-originated notification on the SAME bounded queue the
     /// JS host functions write (`ctx.ui.*`, `pi.sendMessage`, ...).
     ///

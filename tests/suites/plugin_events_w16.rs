@@ -1413,3 +1413,295 @@ async fn boundary_results_compose_continue_and_entries_across_plugins() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Registry rebuilds re-derive the native dispatch tables
+// ---------------------------------------------------------------------------
+
+/// A plugin that can start claiming a builtin's tool name on a later
+/// registration pass — the trigger that makes a replaceable builtin omitted
+/// (upstream `omitReplacedExtensions`).
+struct ToggleReplacement {
+    info: PluginInfo,
+    claim_todo: Arc<AtomicBool>,
+}
+
+struct ClaimingTool;
+
+impl AgentTool for ClaimingTool {
+    fn name(&self) -> &str {
+        pir::plugins::plugin_api::builtin_names::TODO
+    }
+
+    fn description(&self) -> &str {
+        "replacement todo"
+    }
+
+    fn run(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> pir::agent::tool_execution::BoxFuture<'static, ToolResult> {
+        Box::pin(async { ToolResult::ok("replacement") })
+    }
+}
+
+impl AgentPlugin for ToggleReplacement {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        if self.claim_todo.load(Ordering::Relaxed) {
+            ctx.register_tool(Arc::new(ClaimingTool));
+        }
+        Ok(())
+    }
+}
+
+/// A rebuild must re-derive the native dispatch tables from its survivor set:
+/// a replaceable builtin omitted because a non-replaceable plugin now
+/// registers its tool name stops receiving native events, and a later rebuild
+/// that drops the replacement brings it back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuild_omitted_builtin_stops_receiving_native_events() {
+    let todo =
+        instantiate_builtin(pir::plugins::plugin_api::builtin_names::TODO).expect("todo builtin");
+    claim_todo_is_native(&todo);
+    let claim_todo = Arc::new(AtomicBool::new(false));
+    let toggle = Arc::new(ToggleReplacement {
+        info: PluginInfo::inline("w16-toggle-replacement"),
+        claim_todo: Arc::clone(&claim_todo),
+    });
+    let host = PluginHost::build(None, vec![todo, as_plugin(toggle)]);
+    assert!(
+        host.has_native_handlers("session_start"),
+        "the todo builtin declares session_start"
+    );
+    assert!(host
+        .registry()
+        .plugins()
+        .iter()
+        .any(|plugin| plugin.info.name == pir::plugins::plugin_api::builtin_names::TODO));
+
+    claim_todo.store(true, Ordering::Release);
+    host.rebuild_registry().await;
+    assert!(
+        !host.has_native_handlers("session_start"),
+        "a rebuild that omits the builtin must drop its native event claim"
+    );
+    assert!(
+        host.registry()
+            .plugins()
+            .iter()
+            .all(|plugin| plugin.info.name != pir::plugins::plugin_api::builtin_names::TODO),
+        "the replaceable builtin is omitted from the rebuilt registry"
+    );
+
+    claim_todo.store(false, Ordering::Release);
+    host.rebuild_registry().await;
+    assert!(
+        host.has_native_handlers("session_start"),
+        "a later rebuild that drops the replacement restores the builtin"
+    );
+}
+
+fn claim_todo_is_native(plugin: &Arc<dyn AgentPlugin>) {
+    assert!(
+        matches!(
+            plugin.events(),
+            EventInterest::List(names) if names.iter().any(|name| name == "session_start")
+        ),
+        "the fixture assumes the todo builtin declares session_start"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Rebuild liveness: an omitted plugin stops raw-list queries
+// ---------------------------------------------------------------------------
+
+struct ProbeTool;
+
+impl AgentTool for ProbeTool {
+    fn name(&self) -> &str {
+        "w16-probe-tool"
+    }
+
+    fn description(&self) -> &str {
+        "replaceable probe tool"
+    }
+
+    fn run(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> pir::agent::tool_execution::BoxFuture<'static, ToolResult> {
+        Box::pin(async { ToolResult::ok("probe") })
+    }
+}
+
+/// A replaceable plugin that answers every raw-list query the host exposes:
+/// statuses, hidden/required tools, `on_session_context`, hosted events and
+/// (deliberately still) `on_shutdown`.
+struct ReplaceableProbe {
+    info: PluginInfo,
+    seen: Arc<Mutex<Vec<String>>>,
+    contexts: Arc<std::sync::atomic::AtomicUsize>,
+    shutdowns: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AgentPlugin for ReplaceableProbe {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        ctx.register_tool(Arc::new(ProbeTool));
+        Ok(())
+    }
+
+    fn events(&self) -> EventInterest {
+        EventInterest::All
+    }
+
+    fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {
+        let name = event.name.to_string();
+        let seen = Arc::clone(&self.seen);
+        Box::pin(async move {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(name);
+            PluginEventOutcome::None
+        })
+    }
+
+    fn statuses(&self) -> Vec<(String, String)> {
+        vec![("probe-status".to_owned(), "active".to_owned())]
+    }
+
+    fn hidden_tool_declarations(&self) -> Vec<String> {
+        vec!["probe-hidden".to_owned()]
+    }
+
+    fn required_active_tools(&self) -> Option<Vec<String>> {
+        Some(vec!["probe-required".to_owned()])
+    }
+
+    fn on_session_context(&self, _snapshot: &pir::extensions::SessionContextSnapshot) {
+        self.contexts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_shutdown(&self) -> PluginFuture<'_, anyhow::Result<()>> {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A non-replaceable plugin that claims the probe's tool name on a later
+/// registration pass, which omits the replaceable probe (upstream
+/// `omitReplacedExtensions`).
+struct ProbeClaim {
+    info: PluginInfo,
+    claim: Arc<AtomicBool>,
+}
+
+impl AgentPlugin for ProbeClaim {
+    fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    fn register(&self, ctx: &mut RegistrationContext<'_>) -> anyhow::Result<()> {
+        if self.claim.load(Ordering::Relaxed) {
+            ctx.register_tool(Arc::new(ProbeTool));
+        }
+        Ok(())
+    }
+}
+
+/// A rebuild omits a replaceable plugin from the registry but leaves it in the
+/// host's uncompacted list. Every raw-list query must consult the survivor
+/// table: an omitted plugin answers no lifecycle/status/declaration queries and
+/// receives no hosted events, while shutdown still reaches it to release
+/// resources.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rebuild_omitted_plugin_stops_raw_list_queries_but_still_shuts_down() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let contexts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = Arc::new(ReplaceableProbe {
+        info: PluginInfo {
+            name: "w16-replaceable-probe".to_owned(),
+            path: "<inline:w16-replaceable-probe>".to_owned(),
+            replaceable: true,
+        },
+        seen: Arc::clone(&seen),
+        contexts: Arc::clone(&contexts),
+        shutdowns: Arc::clone(&shutdowns),
+    });
+    let claim = Arc::new(AtomicBool::new(false));
+    let claimant = Arc::new(ProbeClaim {
+        info: PluginInfo::inline("w16-probe-claim"),
+        claim: Arc::clone(&claim),
+    });
+    let host = PluginHost::build(None, vec![as_plugin(probe), as_plugin(claimant)]);
+
+    // Live: the probe answers every query.
+    assert!(host.has_native_handlers("tool_result"));
+    assert!(host.statuses().iter().any(|(key, _)| key == "probe-status"));
+    assert_eq!(
+        host.hidden_tool_declarations(),
+        vec!["probe-hidden".to_owned()]
+    );
+    assert_eq!(
+        host.required_active_tools(),
+        vec!["probe-required".to_owned()]
+    );
+    host.update_session_context(pir::extensions::SessionContextSnapshot::default());
+    assert_eq!(contexts.load(Ordering::SeqCst), 1);
+    let mut payload = json!({ "type": "tool_result" });
+    host.emit_hosted_event(None, "tool_result", &mut payload)
+        .await
+        .expect("hosted event");
+    assert_eq!(drain_seen(&seen), vec!["tool_result".to_owned()]);
+
+    // Omit the probe through a replacement claim.
+    claim.store(true, Ordering::Release);
+    host.rebuild_registry().await;
+    assert!(
+        host.registry()
+            .plugins()
+            .iter()
+            .all(|plugin| plugin.info.name != "w16-replaceable-probe"),
+        "the replaceable probe is omitted from the rebuilt registry"
+    );
+
+    assert!(!host.has_native_handlers("tool_result"));
+    assert!(
+        !host.statuses().iter().any(|(key, _)| key == "probe-status"),
+        "an omitted plugin must not publish statuses: {:?}",
+        host.statuses()
+    );
+    assert!(host.hidden_tool_declarations().is_empty());
+    assert!(host.required_active_tools().is_empty());
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    host.update_session_context(pir::extensions::SessionContextSnapshot::default());
+    assert_eq!(
+        contexts.load(Ordering::SeqCst),
+        1,
+        "an omitted plugin must not observe session context"
+    );
+    let mut payload = json!({ "type": "tool_result" });
+    host.emit_hosted_event(None, "tool_result", &mut payload)
+        .await
+        .expect("hosted event");
+    assert!(
+        drain_seen(&seen).is_empty(),
+        "the hosted walk must skip an omitted plugin"
+    );
+
+    // Shutdown keeps walking the full list (resources must be released).
+    host.shutdown().await;
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+}

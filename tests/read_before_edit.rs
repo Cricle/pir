@@ -157,15 +157,6 @@ async fn write(ctx: &ToolContext, path: &str, content: &str) -> ToolResult {
         .await
 }
 
-async fn append(ctx: &ToolContext, path: &str, content: &str) -> ToolResult {
-    WriteTool::new()
-        .run(
-            &serde_json::json!({ "path": path, "content": content, "append": true }),
-            ctx,
-        )
-        .await
-}
-
 fn assert_refused_mentioning(result: &ToolResult, needle: &str) {
     assert!(
         result.is_error,
@@ -465,32 +456,15 @@ async fn edit_batched_with_a_read_of_the_same_file_still_succeeds() {
 }
 
 #[tokio::test]
-async fn append_creates_or_extends_a_file() {
-    let dir = TempDir::new("append");
-    let ctx = tool_context(
-        dir.path(),
-        Arc::new(ReadLedger::new(ReadBeforeEditMode::EditPartial)),
-    );
-
-    let first = append(&ctx, "built.txt", "one\n").await;
-    assert!(!first.is_error, "append failed: {}", first.content);
-    assert_eq!(dir.read("built.txt"), "one\n");
-
-    let second = append(&ctx, "built.txt", "two\n").await;
-    assert!(!second.is_error, "append failed: {}", second.content);
-    assert_eq!(dir.read("built.txt"), "one\ntwo\n");
-}
-
-#[tokio::test]
-async fn append_to_an_unread_existing_file_is_refused() {
-    let dir = TempDir::new("append-unread");
+async fn write_over_an_unread_existing_file_is_refused_under_edit_partial() {
+    let dir = TempDir::new("write-unread");
     dir.write("note.txt", "alpha\n");
     let ctx = tool_context(
         dir.path(),
         Arc::new(ReadLedger::new(ReadBeforeEditMode::EditPartial)),
     );
 
-    let result = append(&ctx, "note.txt", "beta\n").await;
+    let result = write(&ctx, "note.txt", "beta\n").await;
     assert_refused_mentioning(&result, "has not been read in this session");
     assert_eq!(dir.read("note.txt"), "alpha\n");
 }

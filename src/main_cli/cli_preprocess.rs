@@ -121,15 +121,14 @@ fn resolve_extension_paths_in(
         })
         .collect();
     // A `--tools` / `defaultTools` entry naming a tool that a NON-default
-    // builtin registers has to bring that builtin with it. The default plan is
-    // `todo`, `subagent`, `mode` only, so `--tools codemode` alone selects a
-    // tool nothing registered: the declared surface comes out empty and the
-    // request quietly loses the tool the user asked for. Appending the
-    // builtin here keeps the selection meaningful without re-enabling the
-    // whole default set. Entries already present are deduped by
-    // `order_extension_paths`, and `--no-extensions` still wins (it drops
-    // every default, but an explicit CLI path survives — which is exactly what
-    // this is).
+    // builtin registers has to bring that builtin with it. No builtin is on
+    // the default plan, so `--tools codemode` alone selects a tool nothing
+    // registered: the declared surface comes out empty and the request quietly
+    // loses the tool the user asked for. Appending the builtin here keeps the
+    // selection meaningful without loading the whole set again. Entries
+    // already present are deduped by `order_extension_paths`, and
+    // `--no-extensions` still wins (it drops every default, but an explicit CLI
+    // path survives — which is exactly what this is).
     let mut cli_extension_paths = cli_extension_paths;
     if !cli.no_extensions {
         let mut requested = cli.tools_entries();
@@ -154,9 +153,10 @@ fn resolve_extension_paths_in(
     }
     // `--only-builtin` short-circuits discovery entirely: no settings scope
     // expansion, no auto-directory probing, no installed-package scan. The
-    // plan is CLI `builtin:<name>` entries plus the default builtins, and any
-    // on-disk `-e` path is ignored (returned for the host's one-line
-    // diagnostic). `--no-extensions` takes precedence when both are set.
+    // plan is CLI `builtin:<name>` entries plus any default-enabled builtins
+    // (none at present), and any on-disk `-e` path is ignored (returned for
+    // the host's one-line diagnostic). `--no-extensions` takes precedence when
+    // both are set.
     let plan_mode = pir::plugins::extension_plan_mode(cli.no_extensions, cli.only_builtin);
     let (ordered, only_builtin_ignored) = if plan_mode
         == pir::plugins::ExtensionPlanMode::OnlyBuiltin

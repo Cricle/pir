@@ -1501,6 +1501,17 @@ impl ProviderRequestClient {
                         attempt += 1;
                         continue;
                     }
+                    // Zero transport retries means the host did not ask THIS
+                    // layer to retry (upstream providers default to
+                    // `maxRetries ?? 0`): return the original error so it keeps
+                    // its structural class (`Io`/`Http` → `RetryableTurn`) and
+                    // the agent loop's own 3-attempt 2/4/8 s turn retry can
+                    // re-issue it. Wrapping it in `RetryExhausted` here made
+                    // the agent treat the failure as a spent transport budget
+                    // (`TransportExhausted`) and stop after one request.
+                    if max_retries == 0 {
+                        return Err(error);
+                    }
                     return Err(AiError::RetryExhausted {
                         attempts: attempt + 1,
                         message: error.to_string(),

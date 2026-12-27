@@ -22,7 +22,32 @@ const SESSIONS_BY_USER: TableDefinition<&str, &str> = TableDefinition::new("sess
 const SESSIONS_BY_USER_UPDATED: TableDefinition<&str, &str> =
     TableDefinition::new("sessions_by_user_updated");
 const SESSIONS_BY_DEVICE: TableDefinition<&str, &str> = TableDefinition::new("sessions_by_device");
+const PUSH_SUBSCRIPTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("push_subscriptions");
+/// Reverse index `token_id\x1fuser_id\x1fendpoint -> user_id\x1fendpoint`.
+/// A separate table (instead of a new field in the bincode row) keeps existing
+/// subscription rows decodable while letting token revocation purge exactly
+/// the pushes registered with that credential.
+const PUSH_BY_TOKEN: TableDefinition<&str, &str> = TableDefinition::new("push_by_token");
 const AUDIT: TableDefinition<&str, &[u8]> = TableDefinition::new("audit");
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushSubscriptionRow {
+    pub user_id: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub created_at: i64,
+    pub last_error: Option<String>,
+}
+
+fn push_subscription_key(user_id: &str, endpoint: &str) -> String {
+    format!("{user_id}\u{1f}{endpoint}")
+}
+
+fn push_token_key(token_id: &str, user_id: &str, endpoint: &str) -> String {
+    format!("{token_id}\u{1f}{user_id}\u{1f}{endpoint}")
+}
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +150,8 @@ impl Store {
             txn.open_table(SESSIONS_BY_USER)?;
             txn.open_table(SESSIONS_BY_USER_UPDATED)?;
             txn.open_table(SESSIONS_BY_DEVICE)?;
+            txn.open_table(PUSH_SUBSCRIPTIONS)?;
+            txn.open_table(PUSH_BY_TOKEN)?;
             txn.open_table(AUDIT)?;
         }
         txn.commit()?;
@@ -213,6 +240,20 @@ impl Store {
         drop(names);
         drop(read);
         self.find_user_by_id(&id)
+    }
+
+    /// Every account, oldest first (the order `init`/`user create` minted
+    /// them). Backs the `user list` CLI subcommand.
+    pub fn list_users(&self) -> anyhow::Result<Vec<UserRow>> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(USERS)?;
+        let mut rows = Vec::new();
+        for item in table.iter()? {
+            let (_, value) = item?;
+            rows.push(serde_json::from_slice(value.value())?);
+        }
+        rows.sort_by_key(|row: &UserRow| row.created_at);
+        Ok(rows)
     }
 
     pub fn create_token(
@@ -312,6 +353,9 @@ impl Store {
         }
         row.revoked_at = Some(now_ms());
         self.put_token(&row)?;
+        // A revoked credential must not keep receiving lock-screen
+        // notifications: remove the push subscriptions registered with it.
+        let _ = self.purge_push_subscriptions_for_token(token_id);
         Ok(true)
     }
 
@@ -470,6 +514,9 @@ impl Store {
                 let mut token = token;
                 token.revoked_at = Some(now_ms());
                 self.put_token(&token)?;
+                // The device's credentials are revoked; its push
+                // subscriptions go with them.
+                let _ = self.purge_push_subscriptions_for_token(&token.id);
             }
         }
         Ok(true)
@@ -756,6 +803,142 @@ impl Store {
                 .then_with(|| right.id.cmp(&left.id))
         });
         Ok(rows.into_iter().skip(offset).take(limit).collect())
+    }
+
+    pub fn upsert_push_subscription(
+        &self,
+        user_id: &str,
+        token_id: Option<&str>,
+        endpoint: &str,
+        p256dh: &str,
+        auth: &str,
+    ) -> anyhow::Result<()> {
+        let row = PushSubscriptionRow {
+            user_id: user_id.to_owned(),
+            endpoint: endpoint.to_owned(),
+            p256dh: p256dh.to_owned(),
+            auth: auth.to_owned(),
+            created_at: now_ms(),
+            last_error: None,
+        };
+        let key = push_subscription_key(user_id, endpoint);
+        let bytes = bincode::serialize(&row)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(PUSH_SUBSCRIPTIONS)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+            if let Some(token_id) = token_id {
+                let mut by_token = txn.open_table(PUSH_BY_TOKEN)?;
+                let token_key = push_token_key(token_id, user_id, endpoint);
+                let target = key.clone();
+                by_token.insert(token_key.as_str(), target.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn list_push_subscriptions(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<PushSubscriptionRow>> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(PUSH_SUBSCRIPTIONS)?;
+        let prefix = format!("{user_id}\u{1f}");
+        let upper = format!("{prefix}\u{10FFFF}");
+        let mut rows = Vec::new();
+        // Keys are `user_id\x1fendpoint`, so a range scan touches only this
+        // user's subscriptions instead of every row in the table.
+        for item in table.range::<&str>(prefix.as_str()..upper.as_str())? {
+            let (_, value) = item?;
+            rows.push(bincode::deserialize(value.value())?);
+        }
+        Ok(rows)
+    }
+
+    pub fn remove_push_subscription(&self, user_id: &str, endpoint: &str) -> anyhow::Result<bool> {
+        let key = push_subscription_key(user_id, endpoint);
+        let txn = self.db.begin_write()?;
+        let removed = {
+            let mut table = txn.open_table(PUSH_SUBSCRIPTIONS)?;
+            let removed = table.remove(key.as_str())?.is_some();
+            removed
+        };
+        // Drop the reverse-index entries that pointed at this subscription.
+        // A few tokens may have registered the same endpoint; all of them are
+        // stale once the subscription row is gone.
+        let index_keys: Vec<String> = {
+            let by_token = txn.open_table(PUSH_BY_TOKEN)?;
+            let mut keys = Vec::new();
+            for entry in by_token.iter()? {
+                let (index_key, value) = entry?;
+                if value.value() == key.as_str() {
+                    keys.push(index_key.value().to_owned());
+                }
+            }
+            keys
+        };
+        {
+            let mut by_token = txn.open_table(PUSH_BY_TOKEN)?;
+            for index_key in &index_keys {
+                by_token.remove(index_key.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
+    }
+
+    /// Remove every push subscription registered with `token_id` (used when a
+    /// user token is revoked: the phone must stop receiving notifications even
+    /// though its browser subscription still exists).
+    pub fn purge_push_subscriptions_for_token(&self, token_id: &str) -> anyhow::Result<usize> {
+        let prefix = format!("{token_id}\u{1f}");
+        let txn = self.db.begin_write()?;
+        let mut targets: Vec<(String, String)> = Vec::new();
+        {
+            let by_token = txn.open_table(PUSH_BY_TOKEN)?;
+            for entry in by_token.iter()? {
+                let (index_key, value) = entry?;
+                if index_key.value().starts_with(&prefix) {
+                    targets.push((index_key.value().to_owned(), value.value().to_owned()));
+                }
+            }
+        }
+        {
+            let mut by_token = txn.open_table(PUSH_BY_TOKEN)?;
+            let mut subscriptions = txn.open_table(PUSH_SUBSCRIPTIONS)?;
+            for (index_key, subscription_key) in &targets {
+                by_token.remove(index_key.as_str())?;
+                subscriptions.remove(subscription_key.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(targets.len())
+    }
+
+    pub fn mark_push_error(
+        &self,
+        user_id: &str,
+        endpoint: &str,
+        error: &str,
+    ) -> anyhow::Result<()> {
+        let key = push_subscription_key(user_id, endpoint);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(PUSH_SUBSCRIPTIONS)?;
+            let Some(value) = table.get(key.as_str())? else {
+                return Ok(());
+            };
+            let mut row: PushSubscriptionRow = bincode::deserialize(value.value())?;
+            drop(value);
+            // Bound what is persisted and later returned by the API; callers
+            // must never be able to store a full remote response body here.
+            row.last_error = Some(error.chars().take(200).collect());
+            let bytes = bincode::serialize(&row)?;
+            table.insert(key.as_str(), bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     pub fn soft_delete_session(&self, user_id: &str, session_id: &str) -> anyhow::Result<bool> {

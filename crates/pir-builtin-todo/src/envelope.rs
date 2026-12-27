@@ -26,16 +26,6 @@ impl TodoResponse {
     }
 }
 
-impl From<TodoResponse> for pir_plugin_api::ToolResult {
-    fn from(response: TodoResponse) -> Self {
-        Self {
-            content: response.content,
-            details: response.details,
-            is_error: response.is_error,
-        }
-    }
-}
-
 /// Build the tool result. `action_name` is a string so an unknown raw action
 /// can be echoed back in `details.action` without inventing a `TaskAction`.
 pub fn build_response(

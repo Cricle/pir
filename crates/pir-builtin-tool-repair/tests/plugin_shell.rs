@@ -5,7 +5,7 @@ use serde_json::json;
 
 use pir_builtin_tool_repair::ToolRepairPlugin;
 
-use pir_plugin_api::{BuiltinPlugin, PluginInfo, SessionContextSnapshot};
+use pir_plugin_api::SessionContextSnapshot;
 
 fn snapshot(model: serde_json::Value) -> SessionContextSnapshot {
     SessionContextSnapshot {
@@ -14,15 +14,6 @@ fn snapshot(model: serde_json::Value) -> SessionContextSnapshot {
         cwd: None,
         project_trusted: false,
     }
-}
-
-#[test]
-fn the_shell_reports_the_builtin_identity() {
-    let plugin = ToolRepairPlugin::new();
-    let info: &PluginInfo = plugin.info();
-    assert_eq!(info.name, "tool-repair");
-    assert_eq!(info.path, "builtin:tool-repair");
-    assert!(info.replaceable);
 }
 
 #[test]

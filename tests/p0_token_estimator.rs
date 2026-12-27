@@ -161,14 +161,13 @@ fn conservative_estimate_is_never_lower_than_normal() {
 }
 
 #[test]
-fn compaction_trigger_counts_cjk_tokens_not_ascii_chars() {
-    // 20k Han characters are ~20k tokens, but only ~5k under chars/4. With a
-    // 16k window and a 4k reserve, the old estimator stayed far below the
-    // trigger; the shared estimator must trigger.
-    let messages = vec![user_message(&"漢".repeat(20_000))];
-    let context = Context {
+fn compaction_trigger_uses_pi_char_quarters_for_cjk_and_ascii() {
+    // Upstream compaction estimates with `chars / 4` (UTF-16 units) for every
+    // script, so 20k Han characters and 20k ASCII characters weigh the same
+    // (~5k tokens). With a 16k window and a 4k reserve neither triggers.
+    let cjk = Context {
         system_prompt: None,
-        messages,
+        messages: vec![user_message(&"漢".repeat(20_000))],
         tools: None,
     };
     let model = fake_model(16_384);
@@ -178,8 +177,8 @@ fn compaction_trigger_counts_cjk_tokens_not_ascii_chars() {
         keep_recent_tokens: 2_000,
     };
     assert!(
-        compaction::should_compact(&context, &model, &config),
-        "20k CJK chars must exceed a 12,288-token usable window"
+        !compaction::should_compact(&cjk, &model, &config),
+        "20k CJK chars are ~5k tokens under chars/4 and stay below 12,288"
     );
 
     let short = Context {
@@ -188,8 +187,27 @@ fn compaction_trigger_counts_cjk_tokens_not_ascii_chars() {
         tools: None,
     };
     assert!(
-        !compaction::should_compact(&short, &fake_model(16_384), &config),
+        !compaction::should_compact(&short, &model, &config),
         "20k ASCII chars are ~5k tokens and must not trigger"
+    );
+
+    // 60k chars are ~15k tokens under chars/4: above the 12,288 usable window.
+    let long = Context {
+        system_prompt: None,
+        messages: vec![user_message(&"漢".repeat(60_000))],
+        tools: None,
+    };
+    assert!(
+        compaction::should_compact(&long, &model, &config),
+        "60k CJK chars are ~15k tokens under chars/4 and must trigger"
+    );
+
+    // A zero context window never compacts (upstream `_exceedsCompactionThreshold`).
+    let mut zero = model.clone();
+    zero.context_window = 0;
+    assert!(
+        !compaction::should_compact(&long, &zero, &config),
+        "a zero context window must never trigger compaction"
     );
 }
 

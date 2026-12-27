@@ -976,7 +976,8 @@ fn usage_assistant(usage_tokens: u64) -> AssistantMessage {
 
 /// The summarizer double: the first request answers an ENDED stream with no
 /// terminal message — the "summarization stream did not terminate" shape the
-/// summarizer retries once — and every later request answers a stop message.
+/// summarizer's retry ladder treats as transient — and every later request
+/// answers a stop message.
 struct SummarizerProvider {
     model: Model,
     calls: Arc<AtomicUsize>,
@@ -1035,7 +1036,11 @@ struct ThresholdProbe {
 /// Run the production threshold-compaction hook directly with a JSON-mode
 /// sink: the context crosses the gate, the hook runs the resident pipeline and
 /// persists the compaction entry into a real (in-memory) session.
-async fn run_threshold_compaction_probe(label: &str, drop_first: bool) -> ThresholdProbe {
+async fn run_threshold_compaction_probe(
+    label: &str,
+    drop_first: bool,
+    agent_retry: Option<pir::ai::util::AgentRetryPolicy>,
+) -> ThresholdProbe {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(AtomicUsize::new(0));
     let model = threshold_test_model();
@@ -1072,6 +1077,8 @@ async fn run_threshold_compaction_probe(label: &str, drop_first: bool) -> Thresh
         runtime: None,
         session_events: Some(recording_sink(Arc::clone(&frames))),
         provider_retry: Default::default(),
+        agent_retry,
+        thinking_budgets: None,
     });
     let context = Arc::new(Context {
         system_prompt: None,
@@ -1118,13 +1125,19 @@ fn summarization_retry_frames(frames: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// A dropped summarizer stream is retried ONCE by the summarizer's own budget,
-/// and that lifecycle reaches the JSON session-event sink as the upstream
-/// `summarization_retry_*` triple between the compaction pair, with
-/// `source: "compaction"` and `reason: "threshold"`.
+/// A dropped summarizer stream is retried by the summarizer's own budget (the
+/// upstream 3-retry / 2 s-base policy), and that lifecycle reaches the JSON
+/// session-event sink as the upstream `summarization_retry_*` triple between
+/// the compaction pair, with `source: "compaction"` and
+/// `reason: "threshold"`.
 #[tokio::test]
 async fn print_json_threshold_compaction_retry_emits_the_summarization_lifecycle() {
-    let probe = run_threshold_compaction_probe("retry", true).await;
+    let probe = run_threshold_compaction_probe(
+        "retry",
+        true,
+        Some(pir::ai::util::AgentRetryPolicy::default()),
+    )
+    .await;
     assert!(
         probe.compacted,
         "the recovered summary must complete the compaction (frames: {:?}, calls: {})",
@@ -1147,8 +1160,8 @@ async fn print_json_threshold_compaction_retry_emits_the_summarization_lifecycle
         json!({
             "type": "summarization_retry_scheduled",
             "attempt": 1,
-            "maxAttempts": 1,
-            "delayMs": 0,
+            "maxAttempts": 3,
+            "delayMs": 2000,
             "errorMessage": "summarization stream did not terminate",
         })
     );
@@ -1173,12 +1186,44 @@ async fn print_json_threshold_compaction_retry_emits_the_summarization_lifecycle
     );
 }
 
+/// `retry.enabled: false` resolves no policy (`None`), so the summarizer gets
+/// exactly one attempt: a dropped stream fails the compaction instead of
+/// retrying under the upstream default.
+#[tokio::test]
+async fn print_json_threshold_compaction_with_retries_disabled_does_not_retry() {
+    let probe = run_threshold_compaction_probe("no-retry", true, None).await;
+    assert_eq!(
+        probe.calls, 1,
+        "retries disabled means one summarizer attempt"
+    );
+    assert!(
+        !probe.compacted,
+        "the dropped stream must fail the compaction (frames: {:?})",
+        probe.frames
+    );
+    assert_eq!(probe.stored_compactions, 0);
+    assert!(
+        summarization_retry_frames(&probe.frames).is_empty(),
+        "a zero retry budget emits no summarization_retry_*: {:?}",
+        probe.frames
+    );
+    assert_eq!(
+        probe.frames.last().map(|frame| frame["type"].clone()),
+        Some(json!("compaction_end"))
+    );
+}
+
 /// A summarizer that succeeds on its first attempt emits NO
 /// `summarization_retry_*` frame: the observer is installed but the retry
 /// budget never fires, and the compaction pair still brackets the run.
 #[tokio::test]
 async fn print_json_threshold_compaction_without_retry_emits_no_summarization_frames() {
-    let probe = run_threshold_compaction_probe("clean", false).await;
+    let probe = run_threshold_compaction_probe(
+        "clean",
+        false,
+        Some(pir::ai::util::AgentRetryPolicy::default()),
+    )
+    .await;
     assert!(
         probe.compacted,
         "frames: {:?}, calls: {}",
@@ -1218,7 +1263,9 @@ fn dropped_then_recovered_complete(calls: Arc<AtomicUsize>) -> Arc<CompleteFn> {
 
 /// H8's `navigateTree({summarize})` retry path keeps reporting
 /// `source: "branchSummary"` and exactly three frames — the threshold
-/// compaction's new install point cannot double-report or relabel it.
+/// compaction's install point cannot double-report or relabel it. The budget
+/// is the summarizer's default policy (3 retries, 2 s base), so the first
+/// retry waits 2 s.
 #[tokio::test]
 async fn print_branch_summary_retry_events_keep_the_branch_summary_source() {
     let dir = TempDir::new("branch-summary-retry");
@@ -1265,7 +1312,8 @@ async fn print_branch_summary_retry_events_keep_the_branch_summary_source() {
     let outcome = generate_navigation_summary_with_retry_events(
         &plan,
         &binding,
-        recording_sink(Arc::clone(&frames)),
+        Some(recording_sink(Arc::clone(&frames))),
+        Some(pir::ai::util::AgentRetryPolicy::default()),
     )
     .await
     .expect("the retried branch summary must succeed");
@@ -1281,8 +1329,8 @@ async fn print_branch_summary_retry_events_keep_the_branch_summary_source() {
             json!({
                 "type": "summarization_retry_scheduled",
                 "attempt": 1,
-                "maxAttempts": 1,
-                "delayMs": 0,
+                "maxAttempts": 3,
+                "delayMs": 2000,
                 "errorMessage": "summarization stream did not terminate",
             }),
             json!({

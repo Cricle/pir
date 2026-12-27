@@ -14,12 +14,12 @@ pir 是一个小型 Cargo 工作区。引擎、终端前端和公共 facade 是�
 | `pir-js-runtime` | `crates/pir-js-runtime/src/` | 内嵌 QuickJS runtime 与 Node 兼容 shims（exec、child_process、node:sqlite 等）、预加载 JS prelude。由 `pir-core` 的 `extensions` feature 以 `pir_node` 路径重新导出；无引擎依赖。 |
 | `pir-tui`（lib `pir_tui`） | `crates/pir-tui/src/` | 终端前端：crossterm 事件循环、渲染器、编辑器、主题、剪贴板。依赖 `pir-core`；引擎从不依赖它。 |
 | `pir-phone-server` | `crates/pi-phone-server/` | 独立的 pi-phone session 多用户中继。不依赖 agent 引擎。 |
-| `pir-plugin-api` | `crates/pir-plugin-api/` | 无引擎的 builtin/plugin 协议：身份、生命周期 DTO、catalog 描述符和运行时中立的结果类型。不依赖任何工作区 crate。 |
+| `pir-plugin-api` | `crates/pir-plugin-api/` | 无引擎的 builtin 身份助手：名称表、`builtin:<name>` 路径助手和窄化的 `SessionContextSnapshot`。不依赖任何工作区 crate。 |
 | `pir-protocol` | `crates/pir-protocol/` | 线协议：严格的 CBOR 子集编解码器、四字节长度前缀分帧，以及每个 client/server 信封的 schema 校验器。纯 `serde` + `serde_json` + `ciborium` + `thiserror`；无引擎类型，也无工作区依赖。`pir-core` 将其重新导出为 `pub use pir_protocol as protocol;`，因此 `crate::protocol::…` 和 `pir::protocol::…` 保持不变。可选 `server` feature（由 `pir-core` 的同名 feature 转发）为 RPC 分发所用的类型化编码器助手提供支持。 |
 | `pir-telemetry` | `crates/pir-telemetry/` | 厂商中立的可观测性核心：span、属性、counter/histogram、W3C 传播以及可移植的 trace store。纯 `std` + `serde_json` + `uuid`；无引擎类型。`pir-core` 将其重新导出为 `pir::telemetry`（内部为 `crate::telemetry`）。可选 `store`（默认）和 `testing`（仅测试）feature。 |
 | `pir-ai-types` | `crates/pir-ai-types/` | Provider 中立的 AI 值类型（`Message`、`Model`、`Usage`、`StreamOptions`、assistant 事件流）、AI 错误、provider HTTP 传输*接缝*、文本截断助手、磁盘 session 记录类型与摘要常量，以及流式工具参数镜像。`pir-core` 在其历史 `crate::ai::{types,error,transport,util,event_stream}`、`crate::text` 和 `crate::session_manager::types` 路径上逐一重新导出（`projection` 留在引擎中：它与 `SessionManager` 耦合）。 |
 | `pir-durable` | `crates/pir-durable/` | 持久化对话/任务/文档运行时（`@earendil-works/pi-durable` 的原生移植）：JSONL + memory + SQLite 存储、session 内核、harness/scheduler 以及 pi 格式桥。仅依赖 `pir-ai-types`/`pir-telemetry`——绝不依赖引擎——并由默认开启的 `durable` feature 在 `crate::durable` 重新导出。自带 `sqlite` feature（默认）。 |
-| `pir-builtins` | `crates/pir-builtins/` | 聚合 catalog：builtin 注册顺序、默认启用标志和宿主 feature 映射，从一张 `KNOWN_BUILTINS` 表投影而来。不依赖 `pir-core`。 |
+| `pir-builtins` | `crates/pir-builtins/` | builtin 元数据表：注册顺序、默认启用标志和宿主 feature 映射，全部在一张 `KNOWN_BUILTINS` 数组中。只依赖 `pir-plugin-api`，不依赖 `pir-core` 或任何实现 crate。 |
 | `pir-builtin-*` | `crates/pir-builtin-*/` | 独立的 builtin 实现包。仅依赖 `pir-plugin-api` 和第三方 crate；不依赖 `pir`、`pir-sdk`、`pir-core` 或 `pir-tui`。 |
 | `pir-native-shell` | `crates/pir-native-shell/` | 可选的 Native Shell/NSH 前端。其无头 reducer/bridge 依赖 `pir-core`；`desktop` 增加 GPUI 窗口宿主；`mobile` 暴露按目标设闸的 iOS UIKit/Android JNI 适配器边界，复用相同的 JSON 状态/命令契约。 |
 
@@ -37,7 +37,7 @@ pir-sdk ──▶ pir-core ──adapts──▶ pir-plugin-api
    │            ├──▶ pir-durable ─────┤   (the whole durable runtime)
    │            ├──▶ pir-js-runtime   │   (embedded QuickJS + node shims)
    │            ├──▶ pir-protocol     │
-   │            └──▶ pir-builtins ──▶ pir-builtin-*
+   │            └──▶ pir-builtins     (仅元数据)
    └──▶ pir-tui ──▶ pir-core
 ```
 
@@ -68,10 +68,10 @@ fetch/chunk 助手、MCP 命名规则、agent 发现和结果
 `AgentSession`、工具注册——留在 `pir-core`。`pir-core` 在其历史 `pir::plugins::...` 路径重新导出
 每个 crate 的模块，因此没有任何嵌入方需要改动。
 
-两层之间的接缝是 `crates/pir-core/src/plugins/builtin_bridge.rs`
-（`BuiltinPluginAdapter`）：它把无引擎的
-`pir_plugin_api::BuiltinPlugin` 呈现为引擎的 `AgentPlugin`，转换
-身份、session 快照和事件结果，因此宿主无需了解任何具体的 builtin 类型。
+两层在运行时只通过 `pir-core` 自己的 `AgentPlugin` factory 交汇——没有
+协议层的插件适配器。`pir_plugin_api` 只保留共享的身份助手
+（`builtin_names`、`builtin:<name>` 路径助手、`SessionContextSnapshot`），
+纯逻辑 crate 暴露普通函数与状态，宿主表面由引擎包装层拥有。
 内置 catalog 只有一份：`pir_builtins::KNOWN_BUILTINS` 拥有全部元数据
 （顺序、默认启用、replaceable、宿主 feature），`pir-core` 的
 `BUILTIN_EXTENSION_FACTORIES` 只为已编译的行提供 factory 与 rewire 钩子。
@@ -225,7 +225,8 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `tui` | 终端 UI：事件循环、编辑器、渲染器、剪贴板、主题 |
 | `session` | JSONL 持久化、尾页读取、发现 |
 | `skills` | 技能发现/加载 |
-| `extensions` | QuickJS、JS/TS + SWC、`node:*`、codemode、钩子/组件 |
+| `extensions` | QuickJS、JS/TS + SWC、`node:*`、钩子/组件（隐含 `codemode`） |
+| `codemode` | 仅 `codemode` 沙箱：最小 QuickJS，不拉 SWC/node:sqlite/node:zlib |
 | `context-mode` | `ctx_*` Code Mode + FTS5/BM25（隐含 `extensions`） |
 | `mcp` / `mcp-sd` | MCP 客户端 + 内置能力 / `pir mcp-sd` stdio 服务 |
 | `server` / `client` | 内置服务端 / 远程客户端 |
@@ -249,23 +250,22 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 | `durable` | `pir-durable` 会话/任务/文档运行时，再导出为 `crate::durable`；默认开启，精简嵌入可关闭 |
 | `sdk` | `pir::sdk` facade |
 | `sdk-testkit` | 离线 SDK test doubles（`pir::sdk::testing`）；opt-in，不属于 `full` |
-| `minimal` | 仅标记：最小 profile 是 `--no-default-features`（构建 `pir-minimal`），点名这个 feature 不会改变任何东西 |
 | `telemetry-testing` | 仅测试用的 telemetry 钩子（从不是发行表面） |
-| `full` | 所有发行 feature；排除 `sdk-testkit`、`otel`、`js-jit`、`telemetry-testing`、`mimalloc-alloc`；`minimal` 标记包含在内但无实际作用 |
+| `full` | 所有发行 feature；排除 `sdk-testkit`、`otel`、`js-jit`、`telemetry-testing`、`mimalloc-alloc` |
 
-**默认工具装载。** 没有 `--tools` / `defaultTools` 的 full 构建声明 12 个工具：
-核心九个（`bg_abort`、`bg_status`、`bash`、`edit`、`find`、`grep`、`ls`、`read`、
-`write`；`powershell` 注册但不激活）加默认启用的内置工具 `todo`、`subagent`、
-`submit_plan`。上游 pi 声明四个（`read`、`bash`、`edit`、`write`）；pir 先列这
-四个，再列其余。`--no-extensions` 留下核心九个。`--perf-profile efficient`
-是选择上游四个的显式路径；显式 `--tools` 优先。
+**默认工具装载。** 没有 `--tools` / `defaultTools` 的 full 构建只声明上游 pi 的
+四个工具：`read`、`bash`、`edit`、`write`。其余核心内建工具（`grep`、`find`、
+`ls`、`bg_status`、`bg_abort`、`powershell`）保持注册、可调用但不声明；默认不加载
+任何 builtin 插件。显式 `--tools` / `defaultTools` / `+名称`/`-名称` 优先，
+`--tools <工具>` 会按需带上拥有该工具的 builtin。`--perf-profile efficient`
+在同样的四工具面上加输出/回合预算。
 
 **精简 profile：**
 
 | Profile | Feature 集 |
 |---|---|
 | `full` | `default = ["full"]` |
-| `minimal` | `--no-default-features`；构建 `pir-minimal`（一个 OpenAI 兼容 provider、`read_file`、内存会话） |
+| `minimal` | `--no-default-features`（没有同名的 feature）；构建 `pir-minimal`（一个 OpenAI 兼容 provider、`read_file`、内存会话） |
 | `no-js` | `cli,tui,env,env-daemon,server,client,subagent,tool-repair,tool-search,todo,memory,context-mode,phone,provider-*,tools,grep-find,image-tools,session,skills` |
 | `tui-slim` | `cli,tui,tools,provider-openai,provider-anthropic,session,skills` |
 | `sdk-headless` | 裸核心 + 所需 `provider-*` / `sdk` |
@@ -275,7 +275,7 @@ feature。关闭 feature 的构建必须可用：命令缺失或返回文档化�
 除 `default`/`full` 外，每个可选根包 feature 都有自己的
 `cargo check --lib --no-default-features --features <f>` 行；例外是 `js-jit`
 （由 `all-features` 行覆盖）、仅测试用的 `telemetry-testing`、opt-in 的测试替身
-add-on `sdk-testkit`，以及不改变任何东西的 `minimal` 标记（裸 `minimal` 行就是该 profile）。
+add-on `sdk-testkit`（裸 `minimal` 行就是 `--no-default-features` profile）。
 `mimalloc-alloc` 的开关在 `src/main.rs`，所以它的行是 `bin(cli,mimalloc-alloc)`。
 
 各行按 `MATRIX_JOBS`（默认 4）分片并行，每片有自己的 target 目录；
@@ -315,23 +315,43 @@ facade，承载类型、常量与 imports，并用 `pub use <child>::*` 再导�
 （与 `markdown.rs` + `markdown/`、`agent_session.rs` + `agent_session/` 同一布局）；
 子模块放在同名目录中，以 `use super::*` 开头。拆分后 `crates/*/src` 中已无
 超过 5,000 行的文件。原先的巨无霸现在是：
-`pir-tui/src/terminal.rs` 34.5k → 3.6k + 35 个模块、
-`pir-core/src/plugins/builtin/mode/mod.rs` 7.9k → 3.6k + 18、
-`pir-core/src/coding_agent/print.rs` 7.8k → 3.8k + 11、
-`pir-session/src/session_manager/mod.rs` 7.7k → 3.2k + 12、
-`pir-core/src/plugins/builtin/mcp.rs` 5.7k → 4.7k + 14、
-`pir-tui/src/messages.rs` 5.8k → 0.9k + 15、
+`pir-tui/src/terminal.rs` 34.5k → 3.7k + 35 个模块、
+`pir-core/src/plugins/builtin/mode/mod.rs` 7.9k → 1.8k + 29、
+`pir-core/src/coding_agent/print.rs` 7.8k → 1.5k + 16、
+`pir-session/src/session_manager/mod.rs` 7.7k → 0.5k + 32、
+`pir-core/src/plugins/builtin/mcp.rs` 5.7k → 0.5k + 23、
+`pir-tui/src/messages.rs` 5.8k → 1.0k + 15、
 `pir-tui/src/core.rs` 5.5k → 1.4k + 20、
 `pir-core/src/agent/agent_loop.rs` 5.5k → 2.9k + 13 以及
-`pir-tui/src/altscreen_search.rs` 5.3k → 0.9k + 17。
+`pir-tui/src/altscreen_search.rs` 5.3k → 1.0k + 17。
 
-仍有二十七个源文件超过 3,000 行（在此树上测量；`wc -l` 覆盖
-`crates/*/src` 和 `src`）。最大的是
-`pir-core/src/coding_agent/package_manager.rs`（4.8k）、
-`pir-core/src/plugins/builtin/mcp.rs`（4.7k）、
-`pir-core/src/plugins/codemode.rs`（4.5k）、
-`pir-core/src/agent_session/plugin_services.rs`（4.3k）
-以及 `pir-tui/src/editor.rs`（4.3k）。
+仍有四个源文件超过 3,000 行（在此树上测量；`wc -l` 覆盖
+`crates/*/src` 和 `src`）：
+`pir-tui/src/terminal/event_loop.rs`（4.3k，单个 `run` 函数）、
+`pir-tui/src/terminal.rs`（3.7k）、
+`pir-tui/src/editor.rs`（3.6k）以及
+`pir-core/src/plugins/host.rs`（3.2k）。它们都是单个巨型函数或固有
+`impl`；拆分属于独立且对行为敏感的工作，刻意不混入这次机械性批次。
+
+后续的拆分批次用同样的 facade 模式处理了下一层：
+`pir-core/src/agent_session/plugin_services.rs` 3.5k → 0.4k + 6、
+`pir-core/src/plugins/builtin/context_mode/index.rs` 3.5k → 0.1k + 8、
+`pir-core/src/coding_agent/tools/shell_pool.rs` 3.3k → 0.2k + 5、
+`pir-tui/src/stdin_buffer.rs` 3.4k → 0.3k + 6、
+`pir-core/src/mcp/oauth.rs` 3.0k → 0.1k + 6、
+`pir-core/src/agent_session/providers.rs` 3.3k → 0.02k + 6、
+`pir-core/src/agent_session/session_ctx.rs` 3.3k → 0.05k + 6、
+`pir-core/src/agent_session/prompt_loop.rs` 3.3k → 0.04k + 10、
+`pir-durable/src/harness/generation.rs` 3.1k → 0.2k + 6、
+`pir-durable/src/harness/engine/mod.rs`（公开路径 `harness::harness`）
+3.1k → 0.9k + 6、
+`pir-durable/src/harness/scheduler/mod.rs` 3.4k → 0.2k + 17、
+`pir-core/src/mcp/manager.rs` 3.1k → 0.1k + 6、
+`pir-core/src/plugins/builtin/mcp.rs` 3.2k → 0.5k + 23、
+`pir-session/src/session_manager/mod.rs` 3.2k → 0.5k + 32、
+`pir-core/src/plugins/codemode/settings.rs` 2.0k → 0.01k + 4、
+`pir-core/src/plugins/codemode/worker.rs` 1.8k → 0.09k + 4 以及
+`pir-core/src/plugins/codemode/extension_route.rs` 1.1k → 0.03k + 8。
 
 **针对新工作的规则：不要向这些文件添加内容。** 把新代码放入新
 模块，并让大文件只保留被移出的调用点。让现有 `impl` 保持连贯的几行

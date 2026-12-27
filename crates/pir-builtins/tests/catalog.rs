@@ -1,7 +1,7 @@
-//! The catalog's order, default set and feature mapping are the product
-//! contract; they must match the historical in-core builtin table exactly.
+//! The catalog's order and default set are the product contract; they must
+//! match the historical in-core builtin table exactly.
 
-use pir_builtins::*;
+use pir_builtins::{known, known_or_panic, KnownBuiltin, KNOWN_BUILTINS};
 
 const EXPECTED_ORDER: [&str; 12] = [
     "subagent",
@@ -25,44 +25,19 @@ fn known_table_is_the_historical_order() {
 }
 
 #[test]
-fn catalog_order_is_stable() {
-    assert_eq!(names(), EXPECTED_ORDER.to_vec());
-}
-
-#[test]
-fn descriptors_are_a_projection_of_the_known_table() {
-    for entry in descriptors() {
-        let row = known(entry.name).expect("every descriptor has a known row");
-        assert_eq!(entry.feature, row.host_feature, "{}", entry.name);
-        assert_eq!(entry.default_enabled, row.default_enabled, "{}", entry.name);
-        assert_eq!(entry.replaceable, row.replaceable, "{}", entry.name);
-        assert!(entry.replaceable, "{} must stay replaceable", entry.name);
-    }
-    // ... and nothing in the table is silently missing from a full build.
-    assert_eq!(
-        names(),
-        EXPECTED_ORDER.to_vec(),
-        "full build projects every row"
-    );
-}
-
-#[test]
 fn known_or_panic_agrees_with_known() {
     for row in KNOWN_BUILTINS {
         assert_eq!(known_or_panic(row.name), row);
         assert_eq!(known(row.name), Some(row));
     }
-    assert!(known_or_panic("todo").default_enabled);
+    assert!(!known_or_panic("todo").default_enabled);
     assert!(known_or_panic("phone").replaceable);
 }
 
 #[test]
-fn only_the_mode_plugins_and_todo_are_default_on() {
-    let defaults = default_names();
-    assert_eq!(
-        defaults,
-        vec!["subagent", "mode", "foreman", "plan", "todo"]
-    );
+fn no_builtin_is_default_on() {
+    // Upstream pi ships no default extensions: every builtin loads only when
+    // named (`-e builtin:<name>`, `settings.extensions`, or `--tools`).
     let off: Vec<&str> = KNOWN_BUILTINS
         .iter()
         .filter(|row| !row.default_enabled)
@@ -70,35 +45,38 @@ fn only_the_mode_plugins_and_todo_are_default_on() {
         .collect();
     assert_eq!(
         off,
-        vec![
-            "mcp",
-            "codemode",
-            "context-mode",
-            "tool-search",
-            "tool-repair",
-            "memory",
-            "phone"
-        ],
-        "the default plan is deliberately small: a builtin turns default-on only \
-         when a measurement justifies its schema cost on every request"
+        EXPECTED_ORDER.to_vec(),
+        "every builtin is named-on-demand; a default-on builtin pays its schema          cost on every request and upstream pi's default surface has four tools"
     );
 }
 
 #[test]
-fn every_descriptor_instantiates_with_its_builtin_identity() {
-    for entry in descriptors() {
-        let plugin = (entry.factory)();
-        assert_eq!(plugin.info().path, format!("builtin:{}", entry.name));
+fn feature_names_are_the_row_names() {
+    for KnownBuiltin {
+        name,
+        host_feature,
+        feature,
+        ..
+    } in KNOWN_BUILTINS
+    {
+        assert_eq!(feature, name, "the feature gate follows the name");
+        assert!(!host_feature.is_empty());
     }
+    assert!(known("nope").is_none());
 }
 
 #[test]
-fn lookup_and_instantiate_agree() {
-    for name in names() {
-        assert!(descriptor(name).is_some(), "{name}");
-        assert!(instantiate(name).is_some(), "{name}");
+fn replaceable_is_uniform_and_description_matches() {
+    // Every row stays replaceable, and the row's identity is its literal name:
+    // a rename must touch the table, the `builtin_names` constant and the
+    // factories together.
+    for row in KNOWN_BUILTINS {
+        assert!(row.replaceable, "{} must stay replaceable", row.name);
+        // The row's name must stay a `&'static str` (a literal/static), not a
+        // heap-allocated String: a type-level check is stronger than comparing
+        // `size_of_val` of a reference (which measured the reference, not the
+        // name).
+        fn assert_static_str(_: &'static str) {}
+        assert_static_str(row.name);
     }
-    assert!(descriptor("nope").is_none());
-    assert!(instantiate("nope").is_none());
-    assert!(known("nope").is_none());
 }

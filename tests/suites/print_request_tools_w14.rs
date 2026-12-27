@@ -573,37 +573,33 @@ fn assert_declares(names: &[String], expected: &str) {
     );
 }
 
-/// The core tools every default run declares (the pre-fix body carried exactly
-/// these nine, `powershell` being `default_active: false`).
+/// The tools every default run declares: upstream pi's `DEFAULT_TOOL_NAMES`.
+/// The other core built-ins (grep/find/ls/bg_*/powershell) stay registered but
+/// undeclared, and no builtin plugin is default-enabled.
 fn assert_core_declared(names: &[String]) {
-    for core in [
-        "read",
-        "bash",
-        "edit",
-        "write",
-        "ls",
-        "bg_status",
-        "bg_abort",
-    ] {
+    for core in ["read", "bash", "edit", "write"] {
         assert_declares(names, core);
     }
+    // Not declared by default (upstream's default surface is exactly four).
+    for undeclared in ["ls", "bg_status", "bg_abort", "powershell"] {
+        assert!(
+            !names.iter().any(|name| name == undeclared),
+            "`{undeclared}` must stay undeclared on the default run: {names:?}"
+        );
+    }
     #[cfg(feature = "grep-find")]
-    for core in ["grep", "find"] {
-        assert_declares(names, core);
+    for undeclared in ["grep", "find"] {
+        assert!(
+            !names.iter().any(|name| name == undeclared),
+            "`{undeclared}` must stay undeclared on the default run: {names:?}"
+        );
     }
 }
 
-/// The builtin-plugin tools a DEFAULT run declares, each gated on the cargo
-/// feature that compiles it in.
-///
-/// `context-mode` used to be in this list. It is now default-off (see the
-/// `pir-builtins` crate docs), so a default `pir print` declares no `ctx_*`
-/// tool; the explicit-`-e` case below covers them instead.
+/// The builtin-plugin tools a DEFAULT run declares: none (no builtin is
+/// default-enabled). An explicit `-e builtin:<name>` case below covers the
+/// plugin surface.
 fn assert_plugin_tools_declared(names: &[String]) {
-    #[cfg(feature = "todo")]
-    assert_declares(names, "todo");
-    #[cfg(feature = "subagent")]
-    assert_declares(names, "subagent");
     // `submit_plan` is the plan-mode exit and `builtin:plan` registers it, but a
     // print run starts in the baseline mode, where the mode contract hides the
     // declaration (the tool stays registered; the hard gate refuses a guessed
@@ -613,8 +609,10 @@ fn assert_plugin_tools_declared(names: &[String]) {
         !names.iter().any(|name| name == "submit_plan"),
         "a normal-mode print run must not declare the plan-mode-only `submit_plan`: {names:?}"
     );
-    // The default-off builtins must NOT be on the default wire surface.
+    // No builtin tools on the default wire surface.
     for absent in [
+        "todo",
+        "subagent",
         "ctx_execute",
         "ctx_search",
         "codemode",
@@ -632,52 +630,25 @@ fn assert_plugin_tools_declared(names: &[String]) {
 // 1. Default `pir print`
 // ---------------------------------------------------------------------------
 
-/// Regression for defect 1: print must declare the core tools AND the builtin
-/// plugin tools. Before the `merge_plugin_tools` call the captured body carried
-/// exactly the nine default-active core tools.
+/// Regression for defect 1's post-fix shape: print declares the core four and
+/// NOTHING else — upstream pi's default surface. Plugin tools stay registered
+/// and callable (the explicit `-e` cases below prove it).
 #[test]
-fn default_print_declares_core_and_builtin_plugin_tools() {
-    // `builtin:mode` (and its `plan` companion) is off so the first-prompt
-    // lane sizing does not narrow the declared surface: this test pins what `merge_plugin_tools` makes
-    // available to a default plan. The lane narrowing itself is pinned by
-    // `print_mode::first_print_request_honours_the_lane_declaration`
-    // (PIR-BIN-117).
-    let case = run_case(
-        "default",
-        0,
-        json!({ "disabledBuiltinExtensions": ["mode", "plan"] }),
-        &[],
-    );
+fn default_print_declares_exactly_the_core_four() {
+    let case = run_case("default", 0, json!({}), &[]);
     assert_success(&case);
     let names = declared_tools(&case);
     assert_core_declared(&names);
     assert_plugin_tools_declared(&names);
-
-    // The pre-fix body was exactly the nine core names; a run that never merged
-    // the plugin host can never reach this count. Only the default-ON builtins
-    // contribute here — `context-mode`'s twelve tools no longer count toward a
-    // default run.
-    let plugin_count = {
-        let mut count = 0;
-        #[cfg(feature = "todo")]
-        {
-            count += 1;
-        }
-        #[cfg(feature = "subagent")]
-        {
-            count += 1;
-        }
-        #[cfg(feature = "mode")]
-        {
-            count += 1;
-        }
-        count
-    };
-    assert!(
-        names.len() >= 9 + plugin_count,
-        "the merged plugin tools are missing: {} declared, at least {} expected ({names:?})",
-        names.len(),
-        9 + plugin_count
+    assert_eq!(
+        names,
+        vec![
+            "bash".to_owned(),
+            "edit".to_owned(),
+            "read".to_owned(),
+            "write".to_owned()
+        ],
+        "the default print request must declare exactly the four default tools: {names:?}"
     );
 }
 
@@ -710,11 +681,13 @@ fn tools_allowlist_declares_exactly_the_named_tool() {
 /// left nothing.
 #[test]
 fn no_builtin_tools_keeps_plugin_tools_and_drops_core() {
+    // `todo` is default-off (upstream pi ships no default extensions), so the
+    // extension this flag must preserve is named explicitly.
     let case = run_case(
         "no-builtin",
         0,
-        json!({ "disabledBuiltinExtensions": ["mode", "plan"] }),
-        &["--no-builtin-tools"],
+        json!({}),
+        &["-e", "builtin:todo", "--no-builtin-tools"],
     );
     assert_success(&case);
     let names = declared_tools(&case);
@@ -741,7 +714,10 @@ fn no_builtin_tools_keeps_plugin_tools_and_drops_core() {
             "`--no-builtin-tools` must drop the core tool `{core}`: {names:?}"
         );
     }
-    assert_plugin_tools_declared(&names);
+    // The extension tool stays declared: `--no-builtin-tools` drops built-ins
+    // only (upstream `noTools: "builtin"` keeps `includeAllExtensionTools`).
+    #[cfg(feature = "todo")]
+    assert_declares(&names, "todo");
 }
 
 // ---------------------------------------------------------------------------
@@ -750,33 +726,26 @@ fn no_builtin_tools_keeps_plugin_tools_and_drops_core() {
 
 /// Regression for defect 3 (the registry half) plus the declared-set contract.
 ///
-/// Declared set: the shared selection rule's exclude-only base is every tool
-/// that activates on registration in the host's available set, so `bash` is
-/// gone, the other registration-active core tools survive, and the
-/// registration-active plugin tools (`ctx_*`, `todo`, ...) are
-/// declared too (`src/coding_agent/tool_selection.rs:318-339`) — the same set
-/// a session declares, pinned by `tests/suites/print_callability_w13.rs`.
+/// Declared set: upstream's exclude-only base is `DEFAULT_TOOL_NAMES` minus the
+/// excluded name (sdk.ts:292-303), so `bash` is gone and read/edit/write
+/// survive; the registration-active extension tool (`todo`, named via `-e`)
+/// joins them. Core tools outside `DEFAULT_TOOL_NAMES` (`ls`, `grep`, ...)
+/// stay registered but undeclared.
 ///
 /// Registry: the fix is that plugin tools stay REGISTERED. A request capture
 /// cannot read a registry, so the mock answers the first request with a call to
 /// `todo` — a plugin tool the old core-only base pruned from the registry and
-/// made un-callable. (The corrected base also declares `todo`, since it
-/// activates on registration; the call pins the merged plugin tool's
-/// end-to-end callability.) If a host still filtered its registry, the batch
-/// would answer "Tool todo not found"
+/// made un-callable. If a host still filtered its registry, the batch would
+/// answer "Tool todo not found"
 /// (`src/agent/tool_scheduler/prepare.rs`); with the fix the second request
 /// carries a real todo tool result.
 #[test]
 fn exclude_tools_bash_keeps_plugin_tools_registered() {
-    // The lane hides `todo` from the declaration on a small default task; the
-    // callability probe below needs the plugin tool declared so `declared_tools`
-    // can show it, and the registry half is lane-independent. Turn the lane
-    // host off to isolate the merge-registry contract.
     let case = run_case(
         "exclude",
         1,
-        json!({ "disabledBuiltinExtensions": ["mode", "plan"] }),
-        &["--exclude-tools", "bash"],
+        json!({}),
+        &["-e", "builtin:todo", "--exclude-tools", "bash"],
     );
     assert_success(&case);
     let names = declared_tools(&case);
@@ -785,9 +754,17 @@ fn exclude_tools_bash_keeps_plugin_tools_registered() {
         !names.iter().any(|name| name == "bash"),
         "`--exclude-tools bash` must not declare `bash`: {names:?}"
     );
-    for core in ["read", "edit", "write", "ls"] {
+    for core in ["read", "edit", "write"] {
         assert_declares(&names, core);
     }
+    for undeclared in ["ls", "bg_status", "bg_abort", "powershell"] {
+        assert!(
+            !names.iter().any(|name| name == undeclared),
+            "`{undeclared}` is not part of the default base and must stay undeclared: {names:?}"
+        );
+    }
+    #[cfg(feature = "todo")]
+    assert_declares(&names, "todo");
 
     // The callability probe: the todo call the mock issued reached a registry
     // that still holds the plugin tool. Wait (bounded) for the follow-up turn
@@ -867,15 +844,16 @@ fn no_extensions_declares_no_plugin_tools() {
 
 /// The settings-driven builtin gate reaches print: `print_plugin_host` applies
 /// `restrict_plan_for_builtins` (the same helper the session host uses), so the
-/// `builtin:context-mode` entry is dropped before its tools register.
+/// explicitly named `builtin:context-mode` entry is dropped before its tools
+/// register, while another named builtin survives.
 #[cfg(feature = "context-mode")]
 #[test]
 fn disabled_builtin_extension_context_mode_declares_no_ctx_tools() {
     let case = run_case(
         "disabled-context-mode",
         0,
-        json!({ "disabledBuiltinExtensions": ["context-mode", "mode", "plan"] }),
-        &[],
+        json!({ "disabledBuiltinExtensions": ["context-mode"] }),
+        &["-e", "builtin:context-mode", "-e", "builtin:todo"],
     );
     assert_success(&case);
     let names = declared_tools(&case);
@@ -887,6 +865,4 @@ fn disabled_builtin_extension_context_mode_declares_no_ctx_tools() {
     // The rest of the plan is untouched.
     #[cfg(feature = "todo")]
     assert_declares(&names, "todo");
-    #[cfg(feature = "subagent")]
-    assert_declares(&names, "subagent");
 }

@@ -1897,3 +1897,118 @@ fn sd_tool_declaration_carries_the_documented_schema() {
     assert_eq!(schema["properties"]["paths"]["type"], json!("array"));
     assert!(tool.output_schema.is_some(), "the result shape is declared");
 }
+
+/// MCP servers can return an arbitrary base64 blob; one tools/call must not
+/// pin hundreds of megabytes in the transcript and every provider request.
+#[test]
+fn oversized_mcp_media_is_replaced_by_a_text_marker() {
+    use pir::mcp::protocol::{confine_media_block, MAX_MCP_MEDIA_BYTES};
+
+    // Base64: 3 decoded bytes per 4 chars. This encodes just over the cap.
+    let oversized_len = MAX_MCP_MEDIA_BYTES / 3 * 4 + 8;
+    for kind in ["image", "audio"] {
+        let block = ContentBlock {
+            kind: kind.to_owned(),
+            data: Some("A".repeat(oversized_len)),
+            mime_type: Some(format!("{kind}/png")),
+            ..ContentBlock::default()
+        };
+        let bounded = confine_media_block(block);
+        assert_eq!(bounded.kind, "text", "{kind} over the cap becomes text");
+        let text = bounded.text.expect("marker text");
+        assert!(text.contains("MCP media limit"), "{text}");
+        assert!(text.contains(kind), "{text}");
+    }
+
+    // At/under the cap the block is untouched.
+    let under_len = MAX_MCP_MEDIA_BYTES / 3 * 4;
+    let small = confine_media_block(ContentBlock {
+        kind: "image".to_owned(),
+        data: Some("A".repeat(under_len)),
+        mime_type: Some("image/png".to_owned()),
+        ..ContentBlock::default()
+    });
+    assert_eq!(small.kind, "image");
+    assert!(small.data.is_some());
+
+    // An embedded resource carries its payload in `resource.blob`; an
+    // image-MIME blob is promoted to model-facing image content later, so the
+    // bound must cover this shape too.
+    let resource = confine_media_block(ContentBlock {
+        kind: "resource".to_owned(),
+        resource: Some(ResourceContents {
+            uri: "file:///big.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            blob: Some("A".repeat(oversized_len)),
+            ..ResourceContents::default()
+        }),
+        ..ContentBlock::default()
+    });
+    assert_eq!(resource.kind, "text");
+    let resource_text = resource.text.expect("resource marker");
+    assert!(resource_text.contains("MCP media limit"), "{resource_text}");
+    assert!(resource_text.contains("file:///big.png"), "{resource_text}");
+
+    // Non-media blocks are never rewritten.
+    let text = confine_media_block(ContentBlock {
+        kind: "text".to_owned(),
+        text: Some("hello".to_owned()),
+        data: Some("A".repeat(oversized_len)),
+        ..ContentBlock::default()
+    });
+    assert_eq!(text.kind, "text");
+    assert_eq!(text.text.as_deref(), Some("hello"));
+}
+
+/// The model-facing sink must enforce the media bound itself, not only the
+/// transport conversion: an oversized embedded-resource image must never be
+/// cloned into `ToolResult.images`.
+#[test]
+fn oversized_embedded_resource_image_never_becomes_image_content() {
+    use pir::mcp::protocol::{ResourceContents, MAX_MCP_MEDIA_BYTES};
+
+    let oversized_len = MAX_MCP_MEDIA_BYTES / 3 * 4 + 8;
+    let result = CallToolResult {
+        content: vec![ContentBlock {
+            kind: "resource".to_owned(),
+            resource: Some(ResourceContents {
+                uri: "file:///huge.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                blob: Some("A".repeat(oversized_len)),
+                ..ResourceContents::default()
+            }),
+            ..ContentBlock::default()
+        }],
+        ..CallToolResult::default()
+    };
+    let converted = convert_mcp_result("srv", "read", result);
+    assert!(
+        converted.images.is_empty(),
+        "an oversized resource image must not become ImageContent"
+    );
+    assert!(
+        converted.content.contains("MCP media limit") && converted.content.contains("huge.png"),
+        "the marker names the limit and the resource: {}",
+        converted.content
+    );
+
+    // An in-budget embedded-resource image still reaches the model as an
+    // image (the cap must not disable the feature).
+    let under_len = MAX_MCP_MEDIA_BYTES / 3 * 4;
+    let result = CallToolResult {
+        content: vec![ContentBlock {
+            kind: "resource".to_owned(),
+            resource: Some(ResourceContents {
+                uri: "file:///ok.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                blob: Some("A".repeat(under_len)),
+                ..ResourceContents::default()
+            }),
+            ..ContentBlock::default()
+        }],
+        ..CallToolResult::default()
+    };
+    let converted = convert_mcp_result("srv", "read", result);
+    assert_eq!(converted.images.len(), 1, "{}", converted.content);
+    assert_eq!(converted.images[0].mime_type, "image/png");
+}

@@ -221,7 +221,7 @@ fn representative_provider_counts_match_snapshot() {
         ("meta", 7, 7),
         ("minimax", 4, 4),
         ("openai", 49, 46),
-        ("opencode", 86, 84),
+        ("opencode", 87, 85),
         ("opencode-go", 31, 31),
         ("xai", 7, 7),
         ("zai", 7, 7),
@@ -252,7 +252,7 @@ fn representative_provider_counts_match_snapshot() {
             models_of(&raw, provider_id).len()
         })
         .sum();
-    assert_eq!(total_models, 1780, "whole catalog model count");
+    assert_eq!(total_models, 1782, "whole catalog model count");
 }
 
 /// Upstream 1.4.0 removed `gpt-5.5` and `gpt-5.3-codex-spark` from
@@ -495,7 +495,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "ant-ling.json",
-        "3c200b5a6cdf386c110324e26417c659977b92da696498218ba159e502b95bb5",
+        "30446a470199fd84aad66a26f21038dea6604d0ef4ad5a10122a738d046e7c95",
     ),
     (
         "anthropic.json",
@@ -595,7 +595,7 @@ const CATALOG_COMPACT_SHA256: &[(&str, &str)] = &[
     ),
     (
         "opencode.json",
-        "093a028739a11cf851916ce043a01e78451b31d7aa18e2c833d22fe582681e11",
+        "baf0ef942091fa35b24923f20879dfb643793084f1972b7e8206c727871f876e",
     ),
     (
         "openrouter.json",

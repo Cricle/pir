@@ -865,30 +865,30 @@ async fn non_background_batch_is_unchanged() {
 /// silently switches the whole feature off (the model never learns the
 /// argument), and no scheduler-level test would notice — this one does.
 #[test]
-fn declared_tool_schemas_expose_the_background_argument() {
+fn declared_tool_schemas_do_not_inject_the_background_argument() {
     let probe = Arc::new(ArgsProbe::default());
     let no_schema = Arc::new(OptOutProbe::default());
     let declared: Vec<Arc<dyn AgentTool>> = vec![probe.clone(), no_schema.clone()];
     let definitions = declared_tool_definitions(&declared, &BTreeMap::new(), &BTreeSet::new());
-    let expected = json!({
-        "type": "boolean",
-        "description": "Run in bg; the result arrives later as a message.",
-    });
     assert_eq!(definitions.len(), 2);
-    assert_eq!(
-        definitions[0].parameters["properties"]["background"].clone(),
-        expected
+    // Upstream pi's wire schema carries no scheduler-level `background`
+    // argument: the declared schemas are the tool's own properties.
+    assert!(
+        definitions[0].parameters["properties"]
+            .get("background")
+            .is_none(),
+        "declared schema must not inject background: {}",
+        definitions[0].parameters
     );
-    // A tool that declares no schema still gets a usable object schema with
-    // the injected argument.
-    assert_eq!(
-        definitions[1].parameters["properties"]["background"].clone(),
-        expected
+    assert!(
+        definitions[1].parameters["properties"]
+            .get("background")
+            .is_none(),
+        "declared schema must not inject background: {}",
+        definitions[1].parameters
     );
     assert_eq!(definitions[1].parameters["type"], "object");
-    // The injection works on a copy: the tool's own schema stays untouched
-    // (the scheduler's strip-before-validation is what keeps the key away from
-    // tools with `additionalProperties: false`).
+    // The tool's own schema stays untouched.
     let own_schema = probe.parameters().expect("the probe declares a schema");
     assert!(own_schema["properties"].get("background").is_none());
 }

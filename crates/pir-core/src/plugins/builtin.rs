@@ -221,9 +221,9 @@ pub const BUILTIN_EXTENSION_FACTORIES: &[BuiltinExtensionDef] = &[
     // minimal QuickJS runtime per call whose only capability is the
     // nested-tool-call bridge. Replaceable: a user JS extension registering a
     // `codemode` tool omits this builtin. Absent in a build without the
-    // `extensions` feature (no embedded QuickJS engine), so `builtin:codemode`
+    // `codemode` feature (no embedded QuickJS engine), so `builtin:codemode`
     // reports the unknown-builtin error there.
-    #[cfg(feature = "extensions")]
+    #[cfg(feature = "codemode")]
     builtin_def(
         pir_plugin_api::builtin_names::CODEMODE,
         new_codemode_plugin,
@@ -503,7 +503,7 @@ fn new_mcp_plugin() -> Arc<dyn AgentPlugin> {
     mcp::new_mcp_plugin()
 }
 
-#[cfg(feature = "extensions")]
+#[cfg(feature = "codemode")]
 fn new_codemode_plugin() -> Arc<dyn AgentPlugin> {
     super::codemode::new_codemode_plugin()
 }
@@ -511,7 +511,7 @@ fn new_codemode_plugin() -> Arc<dyn AgentPlugin> {
 /// Public re-export of the `codemode` builtin's tool name, reach rule, and
 /// namespace lookup (upstream `CODEMODE_TOOL_NAME` / `getScriptReach` /
 /// `isNamespaceName`; the MCP side looks the tool up by name).
-#[cfg(feature = "extensions")]
+#[cfg(feature = "codemode")]
 pub use super::codemode::{namespace_matches, script_reach, CODEMODE_TOOL_NAME};
 
 #[cfg(feature = "context-mode")]

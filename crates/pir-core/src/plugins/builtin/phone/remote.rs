@@ -7,7 +7,7 @@
 //! commands to this process and this process's events back to the phones.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -180,12 +180,23 @@ async fn remote_loop(
             break;
         }
         status.set(STATE_CONNECTING);
-        match connect_once(&config, &bridge, &status, &mut shutdown).await {
+        // Set once the relay acknowledges the hello. A connection that was
+        // actually established resets the backoff even if it later drops;
+        // otherwise a long-lived agent that reconnects a few times over days
+        // stays pinned at the 30 s cap forever (attempt only reset on
+        // shutdown before this).
+        let mut connected_at: Option<Instant> = None;
+        match connect_once(&config, &bridge, &status, &mut shutdown, &mut connected_at).await {
             Ok(()) => {
                 attempt = 0;
             }
             Err(error) => {
                 status.set_error(error.to_string());
+                if connected_at
+                    .is_some_and(|connected| connected.elapsed() >= Duration::from_secs(5))
+                {
+                    attempt = 0;
+                }
             }
         }
         if *shutdown.borrow() {
@@ -211,6 +222,7 @@ async fn connect_once(
     bridge: &SessionBridge,
     status: &RemoteStatus,
     shutdown: &mut watch::Receiver<bool>,
+    connected_at: &mut Option<Instant>,
 ) -> anyhow::Result<()> {
     let mut request = config.server_url.clone().into_client_request()?;
     request.headers_mut().insert(
@@ -218,7 +230,15 @@ async fn connect_once(
         HeaderValue::from_str(&format!("Bearer {}", config.token))
             .map_err(|error| anyhow::anyhow!("invalid device token header: {error}"))?,
     );
-    let (socket, _) = tokio_tungstenite::connect_async(request).await?;
+    // A relay restart (or a dead tunnel edge) can leave a TCP connect or TLS
+    // handshake hanging indefinitely; without a deadline the reconnect loop
+    // never gets another turn and the device stays offline forever.
+    let (socket, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("phone relay connect timed out"))??;
     let (mut write, mut read) = socket.split();
 
     // The hello frame is a wire contract shared with the relay: its shape is
@@ -227,6 +247,7 @@ async fn connect_once(
     let cwd = std::env::current_dir()
         .ok()
         .map(|path| path.to_string_lossy().into_owned());
+    let workspaces = build_workspaces(config, std::env::current_dir().ok().as_deref());
     let hello = pir_builtin_phone::hello_frame(
         &config.device_id,
         &config.device_name,
@@ -237,6 +258,7 @@ async fn connect_once(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as i64)
             .unwrap_or(0),
+        &workspaces,
     );
     write.send(Message::Text(hello.to_string())).await?;
 
@@ -244,9 +266,27 @@ async fn connect_once(
         .subscribe()
         .map_err(|error| anyhow::anyhow!("bridge subscribe failed: {error:?}"))?;
     // Ask the host to publish status/catalog/snapshot for a fresh client.
-    bridge
-        .handle_client_line(subscriber.id(), "{\"kind\":\"refresh\"}")
+    //
+    // Do NOT wait for it here: this runs before the read loop below starts,
+    // so a host build that stalls (a busy session lock, a huge transcript)
+    // would leave the socket connected but deaf — the relay keeps the device
+    // online while every command times out. The refresh only produces
+    // broadcast frames for this subscriber; commands can already be read and
+    // dispatched while it runs.
+    let refresh_bridge = bridge.clone();
+    let refresh_client = subscriber.id();
+    tokio::spawn(async move {
+        let refreshed = tokio::time::timeout(
+            Duration::from_secs(60),
+            refresh_bridge.handle_client_line(refresh_client, "{\"kind\":\"refresh\"}"),
+        )
         .await;
+        if refreshed.is_err() {
+            crate::ext_diag!(
+                "[phone] initial refresh did not finish within 60s; reader stays live"
+            );
+        }
+    });
     let mut known_pool_sessions: HashSet<String> = HashSet::new();
 
     loop {
@@ -297,21 +337,66 @@ async fn connect_once(
                 let frame = pir_builtin_phone::frame_for(Some(&frame_session_id), payload);
                 write.send(Message::Text(frame.to_string())).await?;
             }
-            message = read.next() => {
+            message = tokio::time::timeout(Duration::from_secs(120), read.next()) => {
+                // A half-open socket (relay killed behind a tunnel, NAT drop)
+                // delivers neither data nor a close frame. Without a read
+                // deadline the client parks here forever and never reconnects.
+                let message = match message {
+                    Err(_) => return Err(anyhow::anyhow!("phone relay idle timeout")),
+                    Ok(message) => message,
+                };
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                         match value.get("type").and_then(Value::as_str) {
                             Some("command") => {
+                                // The envelope's `sessionId` is authoritative
+                                // for THIS command: one agent socket serves
+                                // every phone user/session of the device.
+                                if let Some(session_id) =
+                                    value.get("sessionId").and_then(Value::as_str)
+                                {
+                                    if !bridge
+                                        .bind_client_session(subscriber.id(), session_id)
+                                    {
+                                        return Err(anyhow::anyhow!(
+                                            "phone bridge lost the relay client"
+                                        ));
+                                    }
+                                }
+                                // Detached: a command that waits on a dialog
+                                // (e.g. `/approvals`) must not block this read
+                                // loop, or the phone's answer could never arrive.
                                 if let Some(line) = value.get("line").and_then(Value::as_str) {
-                                    bridge.handle_client_line(subscriber.id(), line).await;
+                                    if !bridge
+                                        .handle_client_line_detached(subscriber.id(), line)
+                                    {
+                                        return Err(anyhow::anyhow!(
+                                            "phone bridge rejected the relay client"
+                                        ));
+                                    }
                                 }
                             }
                             Some("resync") => {
                                 let session_id =
                                     value.get("sessionId").and_then(Value::as_str);
+                                if let Some(session_id) = session_id {
+                                    if !bridge
+                                        .bind_client_session(subscriber.id(), session_id)
+                                    {
+                                        return Err(anyhow::anyhow!(
+                                            "phone bridge lost the relay client"
+                                        ));
+                                    }
+                                }
                                 for line in resync_client_lines(session_id) {
-                                    bridge.handle_client_line(subscriber.id(), &line).await;
+                                    if !bridge
+                                        .handle_client_line_detached(subscriber.id(), &line)
+                                    {
+                                        return Err(anyhow::anyhow!(
+                                            "phone bridge rejected the relay client"
+                                        ));
+                                    }
                                 }
                             }
                             Some("ping") => {
@@ -321,6 +406,7 @@ async fn connect_once(
                             }
                             Some("hello-ok") => {
                                 status.set(STATE_CONNECTED);
+                                connected_at.get_or_insert_with(Instant::now);
                             }
                             Some("error") => {
                                 status.set_error(
@@ -366,6 +452,89 @@ async fn connect_once(
 #[doc(hidden)]
 pub fn resync_client_lines(session_id: Option<&str>) -> Vec<String> {
     pir_builtin_phone::resync_client_lines(session_id)
+}
+
+/// Resolve the workspace paths the phone advertises: the session working
+/// directory first, then `--workspace` entries relative to it, deduplicated
+/// after canonicalization.
+fn resolve_workspace_paths(config: &RemoteConfig, cwd: Option<&Path>) -> Vec<(PathBuf, bool)> {
+    let mut workspaces: Vec<(PathBuf, bool)> = Vec::new();
+    let mut push = |raw: &Path, is_default: bool| {
+        let path = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+        if display_path(&path).trim().is_empty()
+            || workspaces.iter().any(|(existing, _)| *existing == path)
+        {
+            return;
+        }
+        workspaces.push((path, is_default));
+    };
+    if let Some(cwd) = cwd {
+        push(cwd, true);
+    }
+    for entry in &config.workspaces {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(entry);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else if let Some(cwd) = cwd {
+            cwd.join(candidate)
+        } else {
+            candidate
+        };
+        push(&resolved, false);
+    }
+    workspaces
+}
+
+/// Build the workspace descriptors advertised in the agent `hello` frame.
+///
+/// The session's working directory is always first (`isDefault: true`);
+/// `--workspace` entries are resolved relative to it, canonicalized when they
+/// exist, and deduplicated by path.
+fn build_workspaces(
+    config: &RemoteConfig,
+    cwd: Option<&Path>,
+) -> Vec<pir_builtin_phone::WorkspaceDescriptor> {
+    resolve_workspace_paths(config, cwd)
+        .into_iter()
+        .map(|(path, is_default)| {
+            let display = display_path(&path);
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| display.clone());
+            pir_builtin_phone::WorkspaceDescriptor {
+                id: display.clone(),
+                path: display,
+                label,
+                is_default,
+            }
+        })
+        .collect()
+}
+
+/// The canonical workspace roots a phone may browse and spawn inside.
+///
+/// These are exactly the directories advertised in the `hello` frame (session
+/// cwd plus `--workspace`), so the picker, `session-spawn`, and the advertised
+/// workspaces cannot drift apart. Non-directories (a missing `--workspace`,
+/// a file) are dropped.
+pub fn workspace_roots(config: &RemoteConfig, cwd: Option<&Path>) -> Vec<PathBuf> {
+    resolve_workspace_paths(config, cwd)
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// Strip the Windows verbatim prefix (`\\?\`) so paths look natural in the UI.
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
 /// URL normalization and the device-name default are pure string rules owned by

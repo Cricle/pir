@@ -727,7 +727,7 @@ impl SubagentPlugin {
     fn new() -> Self {
         // Replaceable: a user JS extension registering a `subagent` tool
         // omits this builtin (upstream `replaceable` factory flag).
-        let info = super::builtin::builtin_plugin_info(pir_builtin_subagent::PLUGIN_NAME);
+        let info = super::builtin::builtin_plugin_info(pir_plugin_api::builtin_names::SUBAGENT);
         Self {
             info,
             js: RwLock::new(None),

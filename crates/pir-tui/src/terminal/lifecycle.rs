@@ -194,6 +194,13 @@ impl TerminalRestoreGuard {
         self.armed.set(false);
         TUI_OWNS_TERMINAL.with(|owns| owns.set(false));
     }
+
+    /// Disarm without clearing the process-wide ownership flag. The startup
+    /// guard uses this when the post-`App::new` guard takes over restoration:
+    /// the successor is still armed and must see `TUI_OWNS_TERMINAL = true`.
+    pub(crate) fn disarm_keeping_ownership(&self) {
+        self.armed.set(false);
+    }
 }
 
 impl Drop for TerminalRestoreGuard {

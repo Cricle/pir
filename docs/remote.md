@@ -139,8 +139,8 @@ by `--no-context-files`, not by trust.
 - Remote `write` / `edit` are atomic.
 - An out-of-loop bash command arms `ShellTreeKill` so a killed command cannot
   leave orphaned children.
-- `tools.commandTimeoutMs` (default 120 s) kills the process tree on timeout.
-  Set `0` to restore upstream's no-default-timeout behavior.
+- `tools.commandTimeoutMs` (unset/`0` = no default timeout, matching upstream)
+  kills the process tree once set.
 
 ### Credentials
 

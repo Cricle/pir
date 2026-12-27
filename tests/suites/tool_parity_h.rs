@@ -588,10 +588,6 @@ impl WriteOperations for FakeWrite {
 /// Upstream `write.ts:11-14`: the parameter descriptions are model-facing
 /// schema text, so they are pinned byte-for-byte (a wording drift is a wire
 /// change, not a comment change).
-///
-/// `append` is a pir extension for chunked large-file writes; upstream
-/// `write.ts` has only `path` and `content`. It is optional (`required` stays
-/// upstream's exact list), so the upstream call shape is unchanged.
 #[test]
 fn write_declares_the_upstream_parameter_schema() {
     let tool = WriteTool::new();
@@ -618,14 +614,7 @@ fn write_declares_the_upstream_parameter_schema() {
     );
     assert_eq!(schema["required"], expected["required"]);
     let properties = schema["properties"].as_object().expect("properties");
-    assert_eq!(properties.len(), 3, "unexpected write parameters: {schema}");
-    assert_eq!(
-        properties["append"],
-        serde_json::json!({
-            "type": "boolean",
-            "description": "Append to the existing file instead of replacing it (creates the file when missing)"
-        })
-    );
+    assert_eq!(properties.len(), 2, "unexpected write parameters: {schema}");
 }
 
 #[tokio::test]

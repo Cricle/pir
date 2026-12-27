@@ -31,8 +31,8 @@
 //!   that by context length). This is a named trade-off, not a defect: pir does
 //!   not silently drop history to satisfy a memory budget, and refusing the
 //!   request instead would be a semantic decision that needs its own approval.
-//!   Documented in `SDK-SCOPE.md` §8. Keep the threshold compaction on (the
-//!   default) to stay on the bounded path.
+//!   Keep the threshold compaction on (the default) to stay on the bounded
+//!   path.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -45,17 +45,13 @@ use crate::session_manager::{
 };
 use pir_ai_types::{Message, Model, Tool};
 
-use super::algorithm::{
-    estimate_request_messages_tokens, estimate_request_messages_tokens_floor,
-    estimate_request_projected_context_tokens, estimate_request_projected_context_tokens_floor,
-    projection_cut_refs,
-};
+use super::algorithm::{estimate_request_projected_context_tokens_pair_pi, projection_cut_refs};
 use super::chunking::StreamingChunker;
 use super::{
     carry_previous_file_ops, compute_file_lists, extract_file_ops_from_message_refs,
     format_file_operations, prepare_compaction_refs_with_keep, should_compact_tokens,
     BorrowedCompactionPreparation, CompactionConfig, CompactionResult, CompleteFn, FileOperations,
-    PathEntryMeta, ProjectedEntry, ProjectionEntryMeta, SpanFraming,
+    PathEntryMeta, ProjectionEntryMeta, SpanFraming,
 };
 use crate::session_manager::projection::session_entry_to_context_messages;
 
@@ -986,40 +982,27 @@ fn projected_threshold_tokens(
 ) -> (u64, bool) {
     let metas = ProjectionEntryMeta::from_projection(&projection.entries);
     let refs = projection_cut_refs(&metas, &projection.messages);
-    let plain_estimate = branch.is_empty() && refs.iter().all(|entry| !entry.is_compaction());
     // A paged trigger must estimate the FULL request, never the window
     // messages alone: a large system prompt or tool declaration is part of
     // what the provider bills and what can overflow the window. The request
     // estimators add that prefix only when the transcript carries no usage
     // record (usage already includes it), matching `should_compact`.
-    let tokens = if plain_estimate {
-        let usage = estimate_request_messages_tokens(
-            &projection.messages,
-            request.system_prompt,
-            request.tools,
-        )
-        .tokens;
-        let floor = estimate_request_messages_tokens_floor(
-            &projection.messages,
-            request.system_prompt,
-            request.tools,
-        );
-        usage.max(floor)
-    } else {
-        let usage = estimate_request_projected_context_tokens(
-            &refs,
-            branch,
-            request.system_prompt,
-            request.tools,
-        )
-        .tokens;
-        let floor = estimate_request_projected_context_tokens_floor(
-            &refs,
-            request.system_prompt,
-            request.tools,
-        );
-        usage.max(floor)
-    };
+    //
+    // The weight is upstream pi's compaction estimator (`chars / 4` per
+    // message, CJK included), the same one `should_compact` /
+    // `should_compact_request_refs` use, so the paged and non-paged triggers
+    // fire at the same point. The pair entry point yields the usage-grounded
+    // estimate and the content floor in ONE traversal; the floor only counts
+    // content actually sent, so the maximum is never below the real request
+    // size.
+    let (usage, floor) = estimate_request_projected_context_tokens_pair_pi(
+        &refs,
+        &[],
+        branch,
+        request.system_prompt,
+        request.tools,
+    );
+    let tokens = usage.max(floor);
     if std::env::var_os("PIR_PAGED_DEBUG").is_some() {
         eprintln!(
             "DBG paged threshold: messages={} tokens={} prompt={:?} tools={} window={} reserve={} enabled={}",

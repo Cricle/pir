@@ -422,24 +422,34 @@ pub fn resolve_tool_selection_with_availability_and_profile(
             enabled = match_allowlist(cli_tools, available_tools);
         }
     } else if !no_tools && !cli_exclude.is_empty() && settings_default_tools.is_none() {
-        // Exclude-only with no settings selection: the base is every tool that
-        // activates on registration AND is actually present — the core tools
-        // plus the extension tools upstream's `includeAllExtensionTools` pass
-        // activates (agent-session.ts:3608-3613) — plus any default names it
-        // lacks. A denylist must never ACTIVATE a tool the default run leaves
-        // off (`powershell` is registered with `default_active: false`) nor
-        // un-declare an unrelated default-active plugin tool (`ctx_execute`,
-        // `todo`, ...). Name-only entries (the interactive TUI resolves before
-        // its runtime exists) stay out of this base unless their name is a
-        // core registration: the host cannot know their exposure yet.
-        enabled = available_tools
+        // Exclude-only with no settings selection. Upstream's base here is
+        // `DEFAULT_TOOL_NAMES` — `initialActiveToolNames = defaultToolNames
+        // .filter(name => !isExcludedTool(name))` (sdk.ts:292-303) — plus the
+        // extension tools whose registration activates them
+        // (`includeAllExtensionTools`, agent-session.ts:3608-3613). Other core
+        // built-ins (`grep`/`find`/`ls`/`bg_*`/`powershell`) are NOT in the
+        // base: their registration alone does not declare them. A denylist
+        // must never ACTIVATE a tool the default run leaves off. Name-only
+        // entries (the interactive TUI resolves before its runtime exists)
+        // stay out of the extension half: the host cannot know their exposure
+        // yet, and the default names are listed unconditionally (upstream's
+        // pending-tool rule: a late registration of a default name activates).
+        enabled = builtin_tool_names
             .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let mut extras: Vec<String> = available_tools
+            .iter()
+            .filter(|tool| {
+                !crate::coding_agent::tools::CORE_TOOL_NAMES.contains(&tool.name.as_str())
+            })
             .filter(|tool| tool.activates_on_registration().unwrap_or(false))
             .map(|tool| tool.name.clone())
             .collect();
-        for name in builtin_tool_names {
-            if !enabled.iter().any(|tool| tool == name) {
-                enabled.push((*name).to_string());
+        extras.sort();
+        for name in extras {
+            if !enabled.contains(&name) {
+                enabled.push(name);
             }
         }
     }
@@ -591,33 +601,40 @@ const TOOL_SURFACE_FEATURES: &[(&str, &str)] = &[
     ("tool_search", builtin_names::TOOL_SEARCH),
     ("todo", "todo"),
     ("memory", "memory"),
-    ("codemode", "extensions"),
+    ("codemode", "codemode"),
 ];
 
 /// The `builtin:<name>` a tool name lives in, when that tool is registered by a
 /// builtin rather than by the core registry.
 ///
-/// Only the builtins that are NOT default-on need this: a default-on builtin is
-/// already on the plan, so naming its tool changes nothing. `todo`,
-/// `subagent` and `mode` are therefore absent, and so are `phone` /
-/// `tool-repair` (they register no tool) and `mcp` (its `mcp__*` names are
-/// server-derived and cannot be known statically). `memory` IS listed:
-/// `builtin:memory` owns the only tool named `memory` in any shipped build,
-/// and the builtin is not default-on, so `--tools memory` needs it added.
+/// No builtin is default-on (upstream pi ships its features as extensions you
+/// name), so every builtin that registers a TOOL is listed here: naming one of
+/// its tools through `--tools` / `settings.defaultTools` must bring the
+/// builtin along, or the selection resolves against a name nothing registers.
+/// `mode` registers no tool of its own (`submit_plan` / `plan_step` live in
+/// `builtin:plan`), `foreman` registers no tool (`subagent` does the
+/// delegating), and `phone` / `tool-repair` register commands only. `mcp` is
+/// absent because its `mcp__*` names are server-derived and cannot be known
+/// statically.
 const TOOL_TO_BUILTIN: &[(&str, &str)] = &[
     ("memory", builtin_names::MEMORY),
     ("codemode", builtin_names::CODEMODE),
     ("tool_search", builtin_names::TOOL_SEARCH),
+    ("todo", builtin_names::TODO),
+    ("subagent", builtin_names::SUBAGENT),
+    ("send_to_agent", builtin_names::SUBAGENT),
+    ("submit_plan", builtin_names::PLAN),
+    ("plan_step", builtin_names::PLAN),
 ];
 
 /// The `builtin:<name>` entries a tool selection requires to actually resolve.
 ///
-/// The default plan is deliberately small (`todo`, `subagent`, `mode`), so
-/// `--tools codemode` on its own names a tool nothing registered: the run then
-/// starts with an empty declared surface and the request silently loses the
-/// tool the user asked for. This maps an explicitly requested tool name back to
-/// the builtin that registers it, so the plan can enable exactly that builtin
-/// instead of loading the whole set again.
+/// No builtin is on the default plan, so `--tools todo` (or `--tools codemode`)
+/// on its own names a tool nothing registered: the run then starts with an
+/// empty declared surface and the request silently loses the tool the user
+/// asked for. This maps an explicitly requested tool name back to the builtin
+/// that registers it, so the plan can enable exactly that builtin instead of
+/// loading the whole set again.
 ///
 /// A glob (`--tools 'ctx_*'`) and the modifier form (`+name`) are expanded by
 /// the caller before this runs; this function only matches plain names.
@@ -680,6 +697,7 @@ fn tool_feature_compiled_in(feature: &str) -> bool {
         "todo" => cfg!(feature = "todo"),
         "memory" => cfg!(feature = "memory"),
         "extensions" => cfg!(feature = "extensions"),
+        "codemode" => cfg!(feature = "codemode"),
         builtin_names::CONTEXT_MODE => cfg!(feature = "context-mode"),
         // A row naming a feature this match does not know is treated as
         // compiled in, so adding a table entry cannot claim "compiled out"

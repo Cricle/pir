@@ -53,6 +53,11 @@ pub enum Command {
         name: String,
         call_id: String,
         params: JsonValue,
+        /// Dispatch epoch assigned by the handle. The actor skips a command
+        /// whose caller already stopped waiting and tags the tool body's
+        /// side effects with the epoch, so a caller-side timeout bounds the
+        /// JS execution too.
+        epoch: u64,
         reply: oneshot::Sender<anyhow::Result<ToolResult>>,
     },
     /// Run a JS tool's `prepareLoadout` hook (upstream
@@ -87,7 +92,12 @@ pub enum Command {
     CallBashOperations {
         token: String,
         request: JsonValue,
-        reply: oneshot::Sender<Result<JsonValue, String>>,
+        /// Dispatch epoch (see [`Command::CallTool`]): the caller's budget is
+        /// the long hook timeout, and a timeout must bound the JS `exec` body
+        /// instead of only the mailbox wait.
+        epoch: u64,
+        reply:
+            oneshot::Sender<Result<JsonValue, pir_js_runtime::user_bash_sink::BashOperationsError>>,
     },
     /// Dispatch a slash command. `ext_id` selects one exact JS registration
     /// when the unified registry deduplicated duplicate names; `None` keeps
@@ -98,11 +108,15 @@ pub enum Command {
         args: String,
         ext_id: Option<u64>,
         invocation_name: String,
+        /// Dispatch epoch (see [`Command::CallTool`]).
+        epoch: u64,
         reply: oneshot::Sender<anyhow::Result<CommandOutcome>>,
     },
     /// Invoke a registered keyboard shortcut by key combo.
     InvokeShortcut {
         key: String,
+        /// Dispatch epoch (see [`Command::CallTool`]).
+        epoch: u64,
         reply: oneshot::Sender<anyhow::Result<CommandOutcome>>,
     },
     /// Re-run the extension loader in-process: clear registries, rebuild the
@@ -154,6 +168,10 @@ pub enum Command {
         payload: JsonValue,
         events: mpsc::Sender<crate::extensions::runtime::HookStreamItem>,
     },
+    /// Drop an exported `user_bash` operations closure without running it
+    /// (a `{operations}` result the host aborted, or a command abandoned
+    /// before it started). Fire-and-forget: no reply, no pending slot.
+    ReleaseBashOperations { token: String },
     /// Tear the JS runtime down on the actor thread: emit
     /// `session_shutdown {reason: "quit"}`, invalidate and drop the runtime,
     /// then stop the actor loop so `pir-ext-actor` exits. Handled inline by
@@ -179,7 +197,9 @@ impl Command {
     pub fn counts_pending(&self) -> bool {
         !matches!(
             self,
-            Command::EmitReadOnly { .. } | Command::Shutdown { .. }
+            Command::EmitReadOnly { .. }
+                | Command::ReleaseBashOperations { .. }
+                | Command::Shutdown { .. }
         )
     }
 }

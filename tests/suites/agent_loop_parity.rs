@@ -3079,3 +3079,124 @@ async fn tool_call_rewrite_is_not_revalidated() {
     );
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+/// `settings.images.blockImages` reaches the SESSION request path too: the
+/// transcript the provider receives carries the placeholder, while the
+/// session's stored transcript keeps the real image (request-local filter).
+#[tokio::test(flavor = "current_thread")]
+async fn session_request_honors_images_block_images() {
+    struct ImageRecordingProvider {
+        seen: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+    impl Provider for ImageRecordingProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn name(&self) -> &str {
+            "image recording provider"
+        }
+        fn get_models(&self) -> Vec<Model> {
+            vec![fake_model("fake-model")]
+        }
+        fn api_key_auth(&self) -> Vec<ApiKeyAuth> {
+            Vec::new()
+        }
+        fn stream(
+            &self,
+            _model: &Model,
+            context: Context,
+            _options: StreamOptions,
+        ) -> AssistantMessageEventStream {
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(context.messages.clone());
+            let stream = AssistantMessageEventStream::new();
+            stream.push(AssistantMessageEventStream::done_event(
+                TerminalReason::Stop,
+                assistant(vec![text("ok")], StopReason::Stop),
+            ));
+            stream
+        }
+    }
+
+    let temp = std::env::temp_dir().join(format!(
+        "pir-block-images-session-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let agent_dir = temp.join("agent");
+    std::fs::create_dir_all(&agent_dir).expect("create agent dir");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"images":{"blockImages":true}}"#,
+    )
+    .expect("write settings");
+
+    let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = ProviderRegistry::default();
+    registry.set_provider(Arc::new(ImageRecordingProvider {
+        seen: Arc::clone(&seen),
+    }));
+    let session = AgentSession::new_with_agent_dir(
+        AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: Arc::new(registry),
+            model: fake_model("fake-model"),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: ToolRegistry::new(),
+            session: None,
+            compaction: None,
+            max_turns: 1,
+            system_prompt: None,
+            cwd: Some(temp.clone()),
+            event_stream: None,
+            extensions: None,
+            tool_selection: None,
+            phone_child: None,
+        },
+        &agent_dir,
+    );
+    session
+        .prompt_with_images(
+            "look",
+            vec![ContentBlock::Image(ImageContent {
+                data: "aGVsbG8=".to_owned(),
+                mime_type: "image/png".to_owned(),
+            })],
+            Arc::new(|_event| {}),
+        )
+        .await
+        .expect("prompt");
+    let captured = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .expect("one provider request");
+    let user = captured
+        .iter()
+        .find_map(|message| match message {
+            Message::User(user) => Some(user),
+            _ => None,
+        })
+        .expect("starting user message");
+    assert!(
+        user.content
+            .iter()
+            .all(|block| !matches!(block, ContentBlock::Image(_))),
+        "the session request must not carry the image: {:?}",
+        user.content
+    );
+    assert!(
+        user.content.iter().any(
+            |block| matches!(block, ContentBlock::Text(text) if text.text == "Image reading is disabled.")
+        ),
+        "the session request must carry the placeholder: {:?}",
+        user.content
+    );
+    let _ = std::fs::remove_dir_all(&temp);
+}

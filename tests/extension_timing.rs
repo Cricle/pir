@@ -149,6 +149,10 @@ fn run_print(agent_dir: &Path, cwd: &Path, timing: bool) -> Output {
             "print",
             "hi",
             "--only-builtin",
+            // The default plan carries no builtins (upstream pi default); name
+            // one so the plan-only runtime and its session_start dispatch run.
+            "-e",
+            "builtin:todo",
             "--provider",
             "mock",
             "--model",

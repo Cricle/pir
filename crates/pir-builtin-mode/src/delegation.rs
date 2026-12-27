@@ -98,6 +98,10 @@ pub const REVIEWER_CHILD_TOOLS: &[&str] = &["read", "grep", "find", "ls", "bash"
 /// Registration name of the plan-submission tool.
 pub const SUBMIT_PLAN_TOOL: &str = "submit_plan";
 
+/// Registration name of the evidence-submission tool. A mode whose evidence
+/// spec names it cannot settle without one accepted submission.
+pub const SUBMIT_EVIDENCE_TOOL: &str = "submit_evidence";
+
 /// Registration name of the plan-progress tool. Not in any mode allowlist: it
 /// is gated by the execution contract, not by a mode.
 pub const PLAN_STEP_TOOL: &str = "plan_step";
@@ -131,13 +135,28 @@ pub fn has_reviewer(agents: &[impl AsRef<str>]) -> bool {
     agents.iter().any(|agent| agent.as_ref() == "reviewer")
 }
 
+/// Whether any agent in a delegation is named `name`.
+pub fn has_named_agent(agents: &[impl AsRef<str>], name: &str) -> bool {
+    agents.iter().any(|agent| agent.as_ref() == name)
+}
+
+/// Whether a delegation has at least one agent that is not the evidence judge
+/// (i.e. the call did work rather than only judging it).
+pub fn has_worker_other_than(agents: &[impl AsRef<str>], judge: &str) -> bool {
+    agents.iter().any(|agent| agent.as_ref() != judge)
+}
+
 /// Scan one transcript message for `subagent` calls, advancing `generation`
 /// for each worker call and remembering the latest worker/reviewer call ids.
-pub fn scan_subagent_calls(
+///
+/// `judge` is the mode's evidence judge: every other agent counts as a worker.
+/// The built-in modes pass `"reviewer"` ([`scan_subagent_calls`]).
+pub fn scan_subagent_calls_as(
     message: &Value,
     generation: &mut u32,
     last_reviewer: &mut Option<String>,
     last_worker: &mut Option<String>,
+    judge: &str,
 ) {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return;
@@ -153,7 +172,7 @@ pub fn scan_subagent_calls(
         }
         let input = block.get("arguments").cloned().unwrap_or(Value::Null);
         let agents = subagent_agents(&input);
-        if has_worker(&agents) {
+        if has_worker_other_than(&agents, judge) {
             *generation += 1;
             *last_reviewer = None;
             if let Some(id) = block.get("id").and_then(Value::as_str) {
@@ -162,7 +181,7 @@ pub fn scan_subagent_calls(
                 }
             }
         }
-        if has_reviewer(&agents) {
+        if has_named_agent(&agents, judge) {
             if let Some(id) = block.get("id").and_then(Value::as_str) {
                 if !id.is_empty() {
                     *last_reviewer = Some(id.to_owned());
@@ -170,6 +189,16 @@ pub fn scan_subagent_calls(
             }
         }
     }
+}
+
+/// [`scan_subagent_calls_as`] with the built-in judge (`reviewer`).
+pub fn scan_subagent_calls(
+    message: &Value,
+    generation: &mut u32,
+    last_reviewer: &mut Option<String>,
+    last_worker: &mut Option<String>,
+) {
+    scan_subagent_calls_as(message, generation, last_reviewer, last_worker, "reviewer");
 }
 
 /// Stable approval id for a worker delegation input.
@@ -388,6 +417,55 @@ pub fn force_reviewer_subagent_tools(input: &mut Value) {
     }
 }
 
+/// Tools that change the workspace. A conservative, explicit list: there is no
+/// general "can this tool write" classifier in the tree, and the judge fence
+/// below would rather strip one tool too many than let a judge-only call —
+/// which skips the approval queue — carry a way to mutate the workspace.
+pub const WRITE_CAPABLE_TOOLS: &[&str] = &["write", "edit", "apply_patch"];
+
+/// Fence the tool set of a judge-only `subagent` call.
+///
+/// A judge-only call skips the worker approval queue, so it must never be
+/// able to mutate the workspace. For the built-in `reviewer` that means the
+/// fixed [`REVIEWER_CHILD_TOOLS`] set, exactly as
+/// [`force_reviewer_subagent_tools`] always did. A mode with its own judge
+/// keeps the tools that judge's agent file declares — a custom judge may need
+/// `todo` or a verification tool of its own — and only the write-capable
+/// tools are stripped, from the call's own `tools` and from every task's.
+///
+/// When the call names no `tools`, the judge's agent file decides (the
+/// `subagent` tool's own default), so nothing is inserted: adding a list here
+/// would override that file.
+pub fn fence_judge_subagent_tools(input: &mut Value, judge_agent: &str) {
+    if judge_agent == "reviewer" {
+        force_reviewer_subagent_tools(input);
+        return;
+    }
+    fn strip_write_tools(tools: &mut Value) {
+        if let Some(list) = tools.as_array_mut() {
+            list.retain(|name| {
+                name.as_str()
+                    .is_none_or(|name| !WRITE_CAPABLE_TOOLS.contains(&name))
+            });
+        }
+    }
+    let Some(object) = input.as_object_mut() else {
+        return;
+    };
+    if let Some(tools) = object.get_mut("tools") {
+        strip_write_tools(tools);
+    }
+    for key in ["tasks", "chain"] {
+        if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(tools) = item.get_mut("tools") {
+                    strip_write_tools(tools);
+                }
+            }
+        }
+    }
+}
+
 /// Whether a tool is exposed to the model given a mode's definition.
 ///
 /// With modes defined by plugins there is no enum to match: the two inputs are
@@ -436,4 +514,54 @@ pub fn approval_kind_label(record: &ApprovalRecord) -> &'static str {
         crate::approvals::ApprovalKind::Plan => "plan",
         crate::approvals::ApprovalKind::Worker => "worker",
     }
+}
+
+/// The procedure every evidence mode asks its model to follow, with the
+/// mode's own judge and submission tool.
+///
+/// This is the mode-independent part of foreman's prompt: delegate the work,
+/// have the judge verify it, submit the verdict, and never poll. What it
+/// leaves out is everything specific to foreman — the read-only router role,
+/// worktrees, approvals, lanes and the `/subagents` view — because a
+/// third-party evidence mode may allow direct writes and still require a
+/// judge. [`ModeDefinition::evidence_with_procedure`] renders this for a mode
+/// so its author only writes what is different about it.
+///
+/// [`ModeDefinition::evidence_with_procedure`]: crate::plugins::mode_registry::ModeDefinition::evidence_with_procedure
+pub fn evidence_procedure(judge_agent: &str, tool: &str) -> String {
+    format!(
+        "<evidence_procedure>\n\
+Your work is accepted only when it has been independently verified. Follow this procedure:\n\
+- Do the work yourself or delegate it to a worker through the `subagent` tool. A worker task \
+must be a compact brief: the goal, constraints, files/paths, and a concrete delivery contract \
+(deliverable, minimum verifiable result, how success is checked). A worker that only reports \
+progress, or whose call errors/aborts, has NOT delivered; do not treat it as done.\n\
+- A worker whose call is errored or aborted is a failure. Fix it or delegate a concrete fix; \
+never ask the judge to pass failed work. The settle gate rejects a verdict that follows a \
+failed or aborted worker.\n\
+- After the work is delivered, run an independent verification with a `subagent` call whose \
+agent is exactly `{judge_agent}` before finishing. Give it the diff or test commands and the \
+acceptance checklist, not the whole conversation. For a runnable deliverable, also give its \
+path, working directory, an authorized smoke command, and the expected startup and first \
+execution cycle. Require independent execution on the delivered version, not syntax-only \
+evidence or a worker's report. If no safe command is available, report the blocker; do not \
+settle with a pass.\n\
+- The judge replies with `PASS` or `FAIL` on its first line, followed by the concrete evidence \
+it checked (paths and line numbers, commands run and their output). Treat only `PASS` as \
+accepted.\n\
+- The judge's verdict is evidence, not the submission. After a passing review, call the \
+`{tool}` tool with verdict \"pass\", a one-sentence summary, and `checks`: one row per claim, \
+each citing the ids of the tool calls that finished successfully AFTER the last change to the \
+workspace. A claim that cites a missing, failed, still-running or superseded tool call does \
+not count. A run without a submitted verdict and a successful judge call does not settle.\n\
+- On `FAIL`, an errored judge, or no judge result, submit verdict \"fail\" or fix the work and \
+verify again. Do not report completion in those states.\n\
+- If you try to finish without a passing judge, the settle gate sends you back (at most three \
+times). Treat each gate message as a required next step. If the gate limit is reached, the run \
+is marked UNVERIFIED.\n\
+- NEVER waste time with sleep/poll loops. Subagent results and gate messages arrive as messages \
+after your turn: issue the tool call, then END your turn and wait for the notification instead \
+of sleeping, retrying, or doing busy work.\n\
+</evidence_procedure>"
+    )
 }

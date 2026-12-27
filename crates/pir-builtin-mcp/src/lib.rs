@@ -43,9 +43,3 @@ pub fn plain_tool_name(server: &str, tool: &str) -> String {
 pub fn is_mcp_tool_name(name: &str) -> bool {
     name.starts_with(MCP_TOOL_PREFIX)
 }
-
-pir_plugin_api::builtin_plugin! {
-    plugin = McpPlugin,
-    name = pir_plugin_api::builtin_names::MCP,
-    factory = new_mcp_plugin,
-}

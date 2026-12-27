@@ -1225,7 +1225,7 @@ fn builtin_feature_diagnostics_are_pinned() {
         ("tool-repair", "tool-repair"),
         ("tool-search", "tool-search"),
         ("mcp", "mcp"),
-        ("codemode", "extensions"),
+        ("codemode", "codemode"),
         ("todo", "todo"),
         ("memory", "memory"),
     ] {
@@ -2502,6 +2502,50 @@ async fn attach_session_reclamps_thinking_when_the_branch_records_no_level() {
         ThinkingLevel::Off,
         "the restored non-reasoning model must clamp the carried level to off \
          even without a recorded thinking-level entry"
+    );
+}
+
+/// `defaultThinkingLevel: "off"` is applied verbatim on the SDK build path
+/// (upstream `model-resolver.ts:571,584-585`); it must not be rewritten to
+/// the shared `medium` default.
+#[tokio::test(flavor = "current_thread")]
+async fn settings_default_thinking_off_reaches_the_sdk_agent() {
+    let agent_dir = crate::common::scratch_agent_dir(
+        "sdk-default-thinking-off",
+        Some(
+            r#"{"defaultProvider":"fake","defaultModel":"reasoning-model",
+                "defaultThinkingLevel":"off"}"#,
+        ),
+    );
+    let agent_dir = agent_dir.path().to_path_buf();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": {
+                "fake": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "apiKey": "sdk-default-thinking-off-key",
+                    "models": [{ "id": "reasoning-model", "reasoning": true }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write models.json");
+
+    let agent = AgentBuilder::new()
+        .agent_dir(&agent_dir)
+        .no_session()
+        .no_compaction()
+        .build()
+        .await
+        .expect("build agent");
+    assert_eq!(agent.model().id, "reasoning-model");
+    assert_eq!(
+        agent.thinking_level(),
+        ThinkingLevel::Off,
+        "settings.defaultThinkingLevel = off must reach the SDK session as off"
     );
 }
 

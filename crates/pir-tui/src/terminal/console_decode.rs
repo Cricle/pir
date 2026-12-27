@@ -269,6 +269,10 @@ pub(crate) mod win_batch_input {
 
     pub(crate) struct BatchReader {
         console: Console,
+        /// The same (shared) console input handle, kept for the idle wait's
+        /// `WaitForMultipleObjects` call. `Console` does not expose its
+        /// handle; a shared `Handle` clone does not close it on drop.
+        input_handle: Handle,
         decoder: ConsoleBatchDecoder,
         /// `Some` when `ENABLE_VIRTUAL_TERMINAL_INPUT` is installed: the
         /// console then queues the terminal's VT byte stream as per-unit
@@ -283,6 +287,7 @@ pub(crate) mod win_batch_input {
     impl BatchReader {
         pub(crate) fn new() -> Option<Self> {
             let handle = Handle::new(HandleType::InputHandle).ok()?;
+            let input_handle = handle.clone();
             let console = Console::from(handle);
             // This reader is the PRIMARY input source while it exists, so it
             // must only exist for a real console input buffer. A redirected
@@ -296,6 +301,7 @@ pub(crate) mod win_batch_input {
             .then(ConsoleVtInputDecoder::new);
             Some(Self {
                 console,
+                input_handle,
                 decoder: ConsoleBatchDecoder::new(),
                 vt,
                 left: false,
@@ -313,6 +319,12 @@ pub(crate) mod win_batch_input {
         /// Records already queued in the console input buffer.
         pub(crate) fn pending(&self) -> usize {
             self.console.number_of_console_input_events().unwrap_or(0) as usize
+        }
+
+        /// Raw console input HANDLE for the idle wait's
+        /// `WaitForMultipleObjects` (windows-sys' HANDLE is `isize`).
+        pub(crate) fn input_handle_raw(&self) -> isize {
+            *self.input_handle as isize
         }
 
         /// Drain every currently queued record (never blocks; returns empty

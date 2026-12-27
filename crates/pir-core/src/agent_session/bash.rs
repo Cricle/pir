@@ -200,6 +200,72 @@ impl AgentSession {
         result
     }
 
+    /// Run one user-typed shell command the way a `!` prompt does, for any
+    /// host surface (RPC `bash`, phone `bash`): consult the `user_bash`
+    /// extension hook first, then run locally (or via the extension's custom
+    /// operations) and record the result. Returns the `BashResult` for the
+    /// wire, or the extension handler's error text when the hook refused.
+    pub async fn run_user_bash_command(
+        &self,
+        command: &str,
+        exclude_from_context: bool,
+        id: Option<&str>,
+    ) -> Result<BashResult, String> {
+        let generation = self.session_storage_generation();
+        let outcome = self
+            .dispatch_user_bash_event(command, exclude_from_context)
+            .await;
+        match outcome {
+            crate::agent_session::UserBashOutcome::Handled {
+                output,
+                exit_code,
+                cancelled,
+                truncated,
+                full_output_path,
+                full_output_error,
+            } => {
+                let result = BashResult {
+                    output,
+                    exit_code: exit_code.map(|code| code as i32),
+                    cancelled,
+                    truncated,
+                    full_output_path,
+                    full_output_error,
+                };
+                self.record_extension_bash_result_at_generation(
+                    command,
+                    &result,
+                    exclude_from_context,
+                    generation,
+                )
+                .await;
+                Ok(result)
+            }
+            crate::agent_session::UserBashOutcome::Operations { operations } => Ok(self
+                .execute_user_bash_operations(
+                    &operations,
+                    command,
+                    exclude_from_context,
+                    None,
+                    generation,
+                )
+                .await),
+            crate::agent_session::UserBashOutcome::Aborted { errors } => Err(errors
+                .last()
+                .map(|error| error.error.clone())
+                .unwrap_or_else(|| "bash command aborted by an extension handler".to_owned())),
+            crate::agent_session::UserBashOutcome::Local => Ok(self
+                .execute_bash_with_id_at_generation(
+                    command,
+                    exclude_from_context,
+                    id,
+                    None,
+                    generation,
+                )
+                .await),
+        }
+    }
+
     /// Cancel all running bash commands (upstream `abortBash`, which aborts
     /// every controller in `_bashAbortControllers`).
     pub fn abort_bash(&self) {

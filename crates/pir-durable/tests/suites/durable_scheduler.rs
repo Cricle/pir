@@ -25,7 +25,7 @@
 //! open a second scheduler over the same, still-open storage. `join` is what a
 //! close does to the scheduler; closing the backend is a separate step.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1650,4 +1650,206 @@ async fn a_parked_task_does_not_block_the_idle_wait() {
     .await
     .expect("a parked task must not hang the idle wait")
     .expect("idle wait");
+}
+
+/// A persisted sleeping task (no invocation): enough for the timer recheck.
+async fn write_sleeping(
+    storage: &MemoryStorage,
+    id: TaskId,
+    conversation: ConversationId,
+    until: i64,
+) {
+    storage
+        .commit(vec![StorageWrite::Task {
+            value: Arc::new(TaskRecord {
+                trace: None,
+                links: Vec::new(),
+                id,
+                conversation_id: conversation,
+                kind: "step".to_owned(),
+                version: 1,
+                input: json!({}),
+                owner: None,
+                background: false,
+                abort_requested: false,
+                abort_reason: None,
+                abandon_on_restart: None,
+                started_at: Some(1_000),
+                ended_at: None,
+                restarts: Some(0),
+                state: TaskState::Sleeping {
+                    checkpoint: json!({ "phase": "start" }),
+                    until,
+                },
+                memos: None,
+            }),
+        }])
+        .await
+        .expect("write sleeping task");
+}
+
+/// Wake snapshots are computed asynchronously and can arrive out of order.
+/// A later deadline must never replace the earliest armed timer, and a stale
+/// "nothing sleeps" snapshot must not cancel a timer the live index still
+/// needs.
+#[tokio::test(flavor = "current_thread")]
+async fn wake_snapshots_cannot_move_the_timer_later_or_cancel_it_stale() {
+    use pir_durable::{SetTimer, SetTimerFn, TimerCancel, Timers};
+
+    let storage = Arc::new(MemoryStorage::new());
+    let clock = Clock::new(10_000);
+    let conversation = seed_conversation(storage.as_ref()).await;
+    // A task sleeping until 40_000 keeps the timer meaningful.
+    write_sleeping(
+        storage.as_ref(),
+        TaskId::from_raw(9_001),
+        conversation,
+        40_000,
+    )
+    .await;
+
+    /// One fake-timer arm: its delay and whether the host was disarmed.
+    struct Armed {
+        delay: i64,
+        cancelled: Arc<AtomicBool>,
+    }
+    let armed: Arc<Mutex<Vec<Armed>>> = Arc::new(Mutex::new(Vec::new()));
+    let host_slots = Arc::clone(&armed);
+    let host = SetTimerFn(move |_callback, delay_ms: i64, _options| {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancelled);
+        host_slots.lock().unwrap().push(Armed {
+            delay: delay_ms,
+            cancelled,
+        });
+        Some(TimerCancel::new(Box::new(move || {
+            cancel_flag.store(true, Ordering::SeqCst);
+        })))
+    });
+    let timers = Timers::host_timers(
+        Some(Arc::new(host) as Arc<dyn SetTimer>),
+        Arc::new(|_: String| {}),
+    );
+    let clock_for_now = clock.clone();
+    let settings = Arc::new(Settings::default());
+    let scheduler = TaskScheduler::open_with(
+        TaskSchedulerOptions {
+            now: Some(Arc::new(move || clock_for_now.now())),
+            settings: Some(Arc::new(move || settings.as_ref().clone())),
+            timers: Some(timers),
+            ..TaskSchedulerOptions::default()
+        },
+        storage.clone(),
+        Vec::new(),
+    )
+    .await
+    .expect("open scheduler");
+    let now = clock.now();
+    let delay_of = |armed: &Arc<Mutex<Vec<Armed>>>, delay: i64| {
+        armed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|arm| arm.delay == delay)
+            .count()
+    };
+    let last = |armed: &Arc<Mutex<Vec<Armed>>>| {
+        let slots = armed.lock().unwrap();
+        slots
+            .last()
+            .map(|arm| (arm.delay, arm.cancelled.load(Ordering::SeqCst)))
+    };
+
+    scheduler.arm_timer_for_tests(Some(now + 1_000));
+    assert_eq!(last(&armed), Some((1_000, false)));
+
+    // An earlier deadline replaces (and cancels) the later timer.
+    scheduler.arm_timer_for_tests(Some(now + 10));
+    assert_eq!(last(&armed), Some((10, false)));
+    {
+        let slots = armed.lock().unwrap();
+        assert!(
+            slots
+                .iter()
+                .any(|arm| arm.delay == 1_000 && arm.cancelled.load(Ordering::SeqCst)),
+            "the replaced 1000ms timer is cancelled"
+        );
+    }
+
+    // A stale, LATER snapshot does not touch the 10ms timer.
+    scheduler.arm_timer_for_tests(Some(now + 500));
+    assert_eq!(
+        delay_of(&armed, 500),
+        0,
+        "a later deadline must not arm a second timer"
+    );
+    assert_eq!(last(&armed), Some((10, false)));
+
+    // A stale "nothing sleeps" snapshot: the index still holds a future
+    // sleep, so the 10ms timer must survive.
+    scheduler.arm_timer_for_tests(None);
+    assert_eq!(
+        last(&armed),
+        Some((10, false)),
+        "a stale None must not cancel a needed timer"
+    );
+
+    // Once the sleep is due, the same None is authoritative.
+    clock.advance(40_000);
+    scheduler.arm_timer_for_tests(None);
+    assert!(
+        armed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|arm| arm.delay == 10 && arm.cancelled.load(Ordering::SeqCst)),
+        "a None with no future sleep cancels the timer"
+    );
+
+    scheduler.close().await.expect("close");
+}
+
+/// A caller-side timeout drops the wait future without resolving the task.
+/// The registered waiter must leave with it, not accumulate until settlement.
+#[tokio::test]
+async fn cancelled_waits_do_not_leak_waiter_entries() {
+    let world = World::new(vec![sleepy_task()]).await;
+    world.scheduler.resume();
+    let id = world.create("sleepy", json!({ "slept": true })).await;
+    world
+        .wait_for(id, |record| {
+            matches!(record.state, TaskState::Sleeping { .. })
+        })
+        .await;
+
+    for _ in 0..8 {
+        let timed =
+            tokio::time::timeout(Duration::from_millis(5), world.scheduler.wait_for_task(id)).await;
+        assert!(timed.is_err(), "the sleeping task must not settle");
+        assert_eq!(
+            world.scheduler.waiter_counts_for_tests(),
+            (0, 0),
+            "a cancelled task wait must remove its waiter"
+        );
+    }
+
+    // The idle wait takes the same registry: a cancelled one must not leak.
+    let timed = tokio::time::timeout(
+        Duration::from_millis(5),
+        world.scheduler.wait_for_idle(Some(world.conversation())),
+    )
+    .await;
+    assert!(timed.is_err(), "the sleeping task keeps the scope live");
+    assert_eq!(
+        world.scheduler.waiter_counts_for_tests(),
+        (0, 0),
+        "a cancelled idle wait must remove its waiter"
+    );
+
+    // The scheduler still settles the sleep after the cancellations.
+    world.clock.advance(60_000);
+    world.scheduler.resume();
+    let record = world.wait_terminal(id).await;
+    assert!(completed(&record));
+    assert_eq!(world.scheduler.waiter_counts_for_tests(), (0, 0));
 }

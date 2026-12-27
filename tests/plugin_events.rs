@@ -1170,7 +1170,7 @@ async fn js_runtime_and_native_plugins_each_observe_session_events_once() {
 
 /// Upstream extension ordering (`package-manager.ts:986-1001`,
 /// `resource-loader.ts:608-617`): CLI paths first, discovered file paths
-/// next, and the builtin extension set LAST — a file extension wins every
+/// next, and any auto-appended builtin set LAST — a file extension wins every
 /// first-wins conflict (tool/command names, renderer chains, handler order).
 #[test]
 fn builtin_extensions_load_after_file_extensions() {
@@ -1178,21 +1178,22 @@ fn builtin_extensions_load_after_file_extensions() {
         PathBuf::from("extensions/a.ts"),
         PathBuf::from("extensions/b.ts"),
     ];
+    // The default plan carries no builtins (upstream pi default), so the
+    // discovered file paths are the whole plan after the CLI paths.
     let ordered = pir::plugins::order_extension_paths(&[], &file_extensions, false);
-    let last_file = ordered
-        .iter()
-        .rposition(|path| path == &PathBuf::from("extensions/b.ts"))
-        .expect("file extension present");
-    let first_builtin = ordered
-        .iter()
-        .position(|path| pir::plugins::builtin_name(&path.to_string_lossy()).is_some())
-        .expect("default builtins present");
-    assert!(
-        last_file < first_builtin,
-        "builtins must load after file extensions: {ordered:?}"
+    assert_eq!(ordered, file_extensions, "no builtin is auto-appended");
+
+    // An explicit `-e builtin:<name>` is a CLI path: explicit intent leads the
+    // plan, before the discovered file resources.
+    let cli_builtin = vec![PathBuf::from("builtin:subagent")];
+    let ordered = pir::plugins::order_extension_paths(&cli_builtin, &file_extensions, false);
+    assert_eq!(
+        ordered.first(),
+        Some(&PathBuf::from("builtin:subagent")),
+        "an explicitly named builtin is a CLI path: {ordered:?}"
     );
 
-    // A CLI path still leads the plan (explicit intent first).
+    // A CLI path leads the plan (explicit intent first).
     let ordered =
         pir::plugins::order_extension_paths(&[PathBuf::from("cli.ts")], &file_extensions, false);
     assert_eq!(ordered.first(), Some(&PathBuf::from("cli.ts")));
@@ -1203,7 +1204,7 @@ fn builtin_extensions_load_after_file_extensions() {
             .unwrap()
             < ordered
                 .iter()
-                .position(|path| pir::plugins::builtin_name(&path.to_string_lossy()).is_some())
+                .position(|path| path == &PathBuf::from("extensions/b.ts"))
                 .unwrap(),
         "{ordered:?}"
     );

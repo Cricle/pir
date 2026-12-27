@@ -3,13 +3,13 @@
 # bin profiles must run.
 #
 # Rows (count is asserted below so this comment cannot drift):
-#   core   67 library rows: the boundary cases `docs/architecture.md#features` promises first
+#   core   68 library rows: the boundary cases `docs/architecture.md#features` promises first
 #          (bare minimal core, minimal + CLI, tui/extensions/...), then each
 #          non-provider feature alone — every selectable root-package feature in
 #          Cargo.toml except `default`/`full`/`js-jit`/`telemetry-testing`/
 #          `sdk-testkit` has its own row (`sdk-testkit` is an opt-in test-double
-#          add-on, not a shipping surface; `minimal` is inert; `mimalloc-alloc`
-#          is a binary-only switch with a `bin(cli,mimalloc-alloc)` row),
+#          add-on, not a shipping surface; `mimalloc-alloc` is a binary-only
+#          switch with a `bin(cli,mimalloc-alloc)` row),
 #          including the seven per-tool leaves
 #          `tool-read`/`tool-bash`/`tool-powershell`/`tool-edit`/`tool-write`/
 #          `tool-ls`/`tool-background`, their `tool-leaves` union, the `tools`
@@ -36,16 +36,16 @@
 #          `tools` or any `tool-*`; the `tool-grep`/`tool-find` split is
 #          deferred). `js-jit` (a tier of the `extensions` runtime) is covered
 #          by the `all-features` row; the test-only `telemetry-testing` gets
-#          no row, and neither does the inert `minimal` marker — the bare
-#          `minimal` row IS that profile (`--no-default-features` builds
-#          `pir-minimal`), so naming the feature would only duplicate it.
-#   bin     19 binary rows: the CLI binary's manifest minimum is `cli`
+#          no row. The bare `minimal` row IS the zero-feature profile
+#          (`--no-default-features` builds `pir-minimal`), not a feature name.
+#   bin     20 binary rows: the CLI binary's manifest minimum is `cli`
 #          (Cargo.toml `required-features`); `cli,tool-read` (the partial
 #          leaf build), `cli,tools`, `cli,tools,image-tools` (the inline image
 #          attach path), `cli,grep-find` (the independent search leaf),
 #          `cli,sdk` (the embedding facade alongside the binary), `cli,mcp`,
 #          `cli,mcp-sd`, `cli,subagent`, `cli,tool-repair`, `cli,tool-search`,
-#          `cli,extensions` (the codemode builtin's cargo feature),
+#          `cli,extensions` (the JS extension runtime; implies codemode),
+#          `cli,codemode` (the sandbox alone: rquickjs without SWC/SQLite/zstd),
 #          `cli,brush`, `cli,client`, `cli,env-daemon`,
 #          `cli,provider-openai` (headless), `cli,tui,provider-openai`
 #          (tui-slim), `cli,mimalloc-alloc` (the allocator switch, which lives
@@ -198,6 +198,7 @@ CONFIGS=(
   "durable|--features durable"
   "otel|--features otel"
   "providers-rest|--features provider-anthropic,provider-google,provider-bedrock,provider-mistral"
+  "codemode|--features codemode"
   "tui+extensions|--features tui,extensions"
   "tui+tool-edit|--features tui,tool-edit"
   "tui+image-tools|--features tui,image-tools"
@@ -237,6 +238,7 @@ BIN_CONFIGS=(
   "bin(cli,tool-repair)|--features cli,tool-repair"
   "bin(cli,tool-search)|--features cli,tool-search"
   "bin(cli,extensions)|--features cli,extensions"
+  "bin(cli,codemode)|--features cli,codemode"
   "bin(cli,brush)|--features cli,brush"
   "bin(cli,provider-openai)|--features cli,provider-openai"
   "bin(cli,tui,provider-openai)|--features cli,tui,provider-openai"
@@ -258,8 +260,8 @@ SMOKE_CONFIGS=(
 # a row added without updating the header (or a stale header) fails the gate
 # before it spends any time compiling. The consumer count is asserted in the
 # consumer phase below (its glob is only known there).
-EXPECTED_LIB_ROWS=67
-EXPECTED_BIN_ROWS=19
+EXPECTED_LIB_ROWS=68
+EXPECTED_BIN_ROWS=20
 EXPECTED_CONSUMER_ROWS=2
 EXPECTED_SMOKE_ROWS=8
 if [ "${#CONFIGS[@]}" -ne "$EXPECTED_LIB_ROWS" ] ||

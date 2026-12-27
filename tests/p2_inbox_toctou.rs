@@ -224,6 +224,88 @@ async fn inbox_peek_and_clear_queue_still_deliver_inside_runtime() {
     assert!(agent.get_follow_up_messages().await.is_empty());
 }
 
+/// `cancel_pending_message` removes one queued message (first match, steering
+/// before follow-up), keeps the pending counter in step, and answers `false`
+/// for a text that is no longer queued.
+#[tokio::test]
+async fn cancel_pending_message_drops_the_first_matching_queued_message() {
+    use pir::agent_session::SessionEvent;
+    use serde_json::Value;
+    let temp = TempDir::new("cancel-pending");
+    let agent = session_in(&temp.0);
+    let updates = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    {
+        let updates = Arc::clone(&updates);
+        agent.on_session_event(Arc::new(move |event| {
+            let value = pir::agent_session::session_event_to_json(&event);
+            updates.lock().unwrap().push(value);
+        }));
+    }
+
+    agent.steer("first");
+    agent.steer("second");
+    agent.follow_up("later");
+    assert_eq!(agent.pending_message_count(), 3);
+
+    // The steering queue wins a text present in both; the FOLLOW-UP queue is
+    // reached only when the steering queue did not match.
+    assert!(agent.cancel_pending_message("first").await);
+    assert_eq!(agent.pending_message_count(), 2);
+    assert_eq!(
+        agent.get_steering_messages().await,
+        vec!["second".to_owned()]
+    );
+    assert_eq!(
+        agent.get_follow_up_messages().await,
+        vec!["later".to_owned()]
+    );
+
+    assert!(agent.cancel_pending_message("later").await);
+    assert_eq!(agent.pending_message_count(), 1);
+    assert!(agent.get_follow_up_messages().await.is_empty());
+
+    // A text that is not queued (already delivered / never queued) is a false,
+    // not an error, and leaves the queue intact.
+    assert!(!agent.cancel_pending_message("missing").await);
+    assert_eq!(
+        agent.get_steering_messages().await,
+        vec!["second".to_owned()]
+    );
+
+    // Every removal emitted a queue_update with the remaining texts.
+    let updates = updates.lock().unwrap();
+    let queue_events: Vec<&Value> = updates
+        .iter()
+        .filter(|value| value.get("type").and_then(Value::as_str) == Some("queue_update"))
+        .collect();
+    assert!(!queue_events.is_empty(), "expected queue_update events");
+    let last = queue_events.last().expect("last queue_update");
+    assert_eq!(last["steering"], serde_json::json!(["second"]));
+    assert_eq!(last["followUp"], serde_json::json!([]));
+    let _ = SessionEvent::QueueUpdate {
+        steering: Vec::new(),
+        follow_up: Vec::new(),
+        delivered_steering: Vec::new(),
+        delivered_follow_up: Vec::new(),
+    };
+}
+
+/// Without a tokio runtime the cancel degrades to `false` instead of hanging
+/// (the same no-runtime contract as the inbox peek/clear).
+#[test]
+fn cancel_pending_message_without_runtime_answers_false() {
+    let temp = TempDir::new("cancel-no-runtime");
+    let agent = session_in(&temp.0);
+    agent.steer("queued before runtime");
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut cancel = Box::pin(agent.cancel_pending_message("queued before runtime"));
+    match cancel.as_mut().poll(&mut cx) {
+        Poll::Ready(cancelled) => assert!(!cancelled),
+        Poll::Pending => panic!("no-runtime cancel must not hang (P2-a regression)"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // P2-e: the leaf-staleness guard itself
 // ---------------------------------------------------------------------------

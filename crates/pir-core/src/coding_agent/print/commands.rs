@@ -22,6 +22,7 @@ pub(crate) async fn apply_print_command_actions(
     session_dir: &std::path::Path,
     navigate_summary: Option<&crate::agent_session::NavigateSummaryBinding>,
     session_events: Option<PrintSessionEventSink>,
+    agent_retry: Option<pir_ai_types::util::AgentRetryPolicy>,
 ) {
     // Apply the command-context session actions (see the doc above). Only the
     // actions stamped with THIS host's identity are claimed — actions recorded
@@ -63,20 +64,13 @@ pub(crate) async fn apply_print_command_actions(
                         // itself: the summarizer's dropped-stream retry then
                         // reports `summarization_retry_*` (source
                         // `branchSummary`) through the same sink.
-                        let generated = match session_events.as_ref() {
-                            Some(sink) => {
-                                generate_navigation_summary_with_retry_events(
-                                    &plan,
-                                    binding,
-                                    Arc::clone(sink),
-                                )
-                                .await
-                            }
-                            None => {
-                                crate::agent_session::generate_navigation_summary(&plan, binding)
-                                    .await
-                            }
-                        };
+                        let generated = generate_navigation_summary_with_retry_events(
+                            &plan,
+                            binding,
+                            session_events.clone(),
+                            agent_retry,
+                        )
+                        .await;
                         match generated {
                             Err(error) => Err(error),
                             Ok(summary) => {

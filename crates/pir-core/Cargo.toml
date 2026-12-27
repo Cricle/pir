@@ -216,7 +216,6 @@ full = [
     "skills",
     "sdk",
     "client",
-    "minimal",
 ]
 # The durable runtime, re-exported at `crate::durable`. Part of `full`, so the
 # shipped binary is unchanged; a slim embed leaves it off.
@@ -242,7 +241,6 @@ sdk = ["catalog"]
 # Pulls in nothing beyond `sdk`; it used to exist only as a copy-paste block in
 # `examples/common/mod.rs`.
 sdk-testkit = ["sdk"]
-minimal = []
 provider-openai = ["dep:tokio-tungstenite"]
 provider-anthropic = []
 provider-google = ["dep:rsa"]
@@ -301,8 +299,13 @@ extensions = [
     "pir-js-runtime/js-engine",
     "dep:rquickjs",
     "dep:zstd",
-    "pir-builtins/codemode",
+    "codemode",
 ]
+# The codemode sandbox alone: its own minimal QuickJS runtime needs the engine,
+# not the Node shims/SWC/node:sqlite/node:zlib that `extensions` pulls. The
+# `extensions` feature still implies this one, so existing builds are
+# unchanged; a slim embed can enable `codemode` without the JS extension host.
+codemode = ["dep:rquickjs", "pir-js-runtime/engine"]
 # The Cranelift backend now belongs to the standalone runtime crate (the JIT
 # attach lives in its `runtime::jit`); this forwards so `pir-core/js-jit`
 # remains the one switch the facade and the binary name.
@@ -311,8 +314,8 @@ brush = ["dep:brush-core", "dep:brush-builtins"]
 # UI support: the edit-preview engine (`compute_edits_diff`) + confinement
 # helpers a front end renders without registering the edit tool itself.
 ui-support = ["dep:similar", "dep:unicode-normalization"]
-context-mode = ["extensions", "dep:rusqlite", "dep:pir-builtin-context-mode", "pir-builtins/context-mode"]
-mcp = ["dep:rmcp", "extensions", "pir-builtins/mcp"]
+context-mode = ["extensions", "dep:rusqlite", "dep:pir-builtin-context-mode"]
+mcp = ["dep:rmcp", "extensions"]
 mcp-sd = ["mcp", "dep:ignore"]
 env = ["dep:notify", "dep:ignore"]
 env-daemon = ["env"]
@@ -321,7 +324,7 @@ env-daemon = ["env"]
 # that compile the server.
 server = ["pir-protocol/server"]
 client = []
-subagent = ["dep:pir-builtin-subagent", "pir-builtins/subagent", "pir-builtins/mode", "jobs"]
+subagent = ["dep:pir-builtin-subagent", "jobs"]
 # `mode` (the foreman/plan session modes) is only meaningful on top of the
 # `subagent` tool it delegates through, so enabling it implies `subagent`. The
 # alias exists so every builtin has a feature of its own name: a consumer can
@@ -335,11 +338,11 @@ mode = ["foreman", "plan"]
 # modes delegate or fence delegation.
 foreman = ["subagent"]
 plan = ["subagent"]
-tool-repair = ["dep:pir-builtin-tool-repair", "pir-builtins/tool-repair"]
-tool-search = ["pir-builtins/tool-search"]
-todo = ["dep:pir-builtin-todo", "pir-builtins/todo"]
-memory = ["dep:cm-memory", "dep:pir-builtin-memory", "pir-builtins/memory"]
-phone = ["dep:tokio-tungstenite", "dep:pir-builtin-phone", "pir-builtins/phone"]
+tool-repair = ["dep:pir-builtin-tool-repair"]
+tool-search = []
+todo = ["dep:pir-builtin-todo"]
+memory = ["dep:cm-memory", "dep:pir-builtin-memory"]
+phone = ["dep:tokio-tungstenite", "dep:pir-builtin-phone"]
 # Test-only: pull in `pir-telemetry`'s in-memory recorder (`TestTelemetry`).
 # Not part of `full` — production never constructs it; the workspace test
 # suites enable this through `pir-sdk`.

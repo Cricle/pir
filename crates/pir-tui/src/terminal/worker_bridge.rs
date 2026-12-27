@@ -1,22 +1,145 @@
 use super::*;
 
+/// Shared "a worker event was queued" signal plus a native wake handle.
+///
+/// The bounded `mpsc` channel is not a pollable handle. The flag answers "is
+/// anything queued" without touching the channel, and on Windows an idle wait
+/// blocks on a semaphore released by [`Self::signal`] instead of polling the
+/// flag every millisecond for the whole idle timeout. If the semaphore cannot
+/// be created the wait falls back to bounded 50 ms slices (still far cheaper
+/// than the old 1 ms tick, and correctness is unchanged: the flag is the
+/// source of truth).
+#[doc(hidden)]
+pub struct WorkerWake {
+    flag: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    semaphore: Option<crossterm_winapi::Semaphore>,
+}
+
+impl WorkerWake {
+    /// A cleared wake signal (with a native semaphore on Windows when one can
+    /// be created).
+    #[doc(hidden)]
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        let semaphore = crossterm_winapi::Semaphore::new().ok();
+        Self {
+            flag: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(windows)]
+            semaphore,
+        }
+    }
+
+    /// Mark an event queued and wake a blocked idle wait. The flag is stored
+    /// BEFORE the release so a woken waiter always observes it.
+    #[doc(hidden)]
+    pub fn signal(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(windows)]
+        if let Some(semaphore) = &self.semaphore {
+            // At the semaphore's max count (1) the release is a no-op error;
+            // the already-signaled permit covers this wake.
+            let _ = semaphore.release();
+        }
+    }
+
+    /// Clear the flag and consume one stale permit. Called BEFORE the drain
+    /// (PIR-TUI-024): an event queued before the clear is drained, one queued
+    /// after leaves the flag set and the semaphore signaled.
+    #[doc(hidden)]
+    pub fn clear(&self) {
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(windows)]
+        if let Some(semaphore) = &self.semaphore {
+            // A permit left over from a signal the caller already observed by
+            // reading the flag would otherwise wake the next idle wait once
+            // more. Non-blocking; the flag check is the authority.
+            let raw = **semaphore.handle() as isize;
+            // SAFETY: `raw` is the semaphore's live HANDLE owned by `self`;
+            // a zero timeout only consumes a permit already released.
+            #[expect(
+                unsafe_code,
+                reason = "WaitForSingleObject(0) drains one stale semaphore permit"
+            )]
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(raw, 0);
+            }
+        }
+    }
+
+    /// The raw "an event was queued" flag (the Unix wait reads it).
+    #[cfg(not(windows))]
+    #[doc(hidden)]
+    pub fn flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.flag
+    }
+
+    /// Whether an event has been queued and not yet drained.
+    #[doc(hidden)]
+    pub fn is_signaled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether an idle wait can block on the native semaphore.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn has_native_wake(&self) -> bool {
+        self.semaphore.is_some()
+    }
+
+    /// Block until signaled or `timeout` elapses. The native semaphore makes
+    /// this a real blocking wait on Windows; elsewhere it sleeps and reports
+    /// the flag (the shipped non-Windows input wait polls the flag directly).
+    #[doc(hidden)]
+    pub fn wait_for_signal(&self, timeout: std::time::Duration) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let Some(raw) = self.raw_handle() else {
+                std::thread::sleep(timeout);
+                return self.is_signaled();
+            };
+            let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: `raw` is the semaphore's live HANDLE owned by `self`;
+            // the timeout bounds the wait.
+            #[expect(unsafe_code, reason = "WaitForSingleObject on the wake semaphore")]
+            let result = unsafe { WaitForSingleObject(raw, millis) };
+            result == WAIT_OBJECT_0
+        }
+        #[cfg(not(windows))]
+        {
+            std::thread::sleep(timeout);
+            self.is_signaled()
+        }
+    }
+
+    /// The semaphore's raw HANDLE (`isize`, windows-sys' HANDLE type).
+    #[cfg(windows)]
+    pub(crate) fn raw_handle(&self) -> Option<isize> {
+        self.semaphore
+            .as_ref()
+            .map(|semaphore| **semaphore.handle() as isize)
+    }
+}
+
 impl WorkerEventSender {
     pub(crate) fn new(tx: std::sync::mpsc::SyncSender<WorkerEvent>) -> Self {
         Self {
             tx,
             pending_deltas: Arc::new(Mutex::new(PendingDeltas::default())),
-            wake: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wake: Arc::new(WorkerWake::new()),
         }
     }
 
-    /// The shared "an event was queued" flag (see the field docs).
-    pub(crate) fn wake_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+    /// The shared "an event was queued" signal (see the field docs).
+    pub(crate) fn wake_flag(&self) -> Arc<WorkerWake> {
         Arc::clone(&self.wake)
     }
 
     /// Signal the UI's input wait AFTER a successful queue push.
     fn note_queued(&self) {
-        self.wake.store(true, std::sync::atomic::Ordering::Release);
+        self.wake.signal();
     }
 
     pub(crate) fn send(

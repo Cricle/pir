@@ -432,6 +432,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     }
     let startup_resumed_in_current_cwd = session_cwd_override.is_some();
 
+    // Terminal safety during `App::new`: it enters raw mode and the alternate
+    // screen before the post-app guard exists. This startup guard is armed
+    // first (it drops on an error return or panic) and is disarmed without
+    // clearing ownership once the normal guard below takes over.
+    let startup_restore = TerminalRestoreGuard::new();
     let mut app = App::new(
         configured,
         &extension_paths,
@@ -479,7 +484,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         guard.track_writer(app.core.terminal().frame_writer());
         guard
     };
-    mark_tui_thread_owns_terminal();
+    startup_restore.disarm_keeping_ownership();
     install_panic_hook();
     // E7: a SIGTERM/SIGHUP/SIGINT used to kill the process with raw mode and
     // the alternate screen still active (only panics were covered). The
@@ -913,7 +918,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         // drain below; a producer that pushes after its last `try_recv`
         // stores the flag after the push, after this clear, so the wait
         // below returns early instead of sleeping on a non-empty queue.
-        worker_wake.store(false, std::sync::atomic::Ordering::Release);
+        worker_wake.clear();
         // Drain worker events.
         //
         // P0.3: the drain is BOUNDED per iteration. A resumed huge session
@@ -3065,7 +3070,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                 // the loop re-enters and drains the queued event (see
                 // `wait_for_unix_input`). An idle wait is still one long
                 // `event::poll`, so idle wakeups are unchanged.
-                match wait_for_unix_input(timeout, &worker_wake)? {
+                match wait_for_unix_input(timeout, worker_wake.flag())? {
                     UnixWaitWake::Ready => input_ready = true,
                     UnixWaitWake::WorkerEvent => continue,
                     UnixWaitWake::Timeout => {}

@@ -115,6 +115,78 @@ pub struct ModelDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceDescriptor {
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Compact view of one dialog-class agent UI request waiting for an answer.
+///
+/// The agent publishes this in status and `session-upsert` frames; the relay
+/// forwards it in catalog rows so the phone's approval inbox can show what is
+/// being asked without keeping a live event around.
+/// One select option as the relay carries it: a plain string (older agents /
+/// JS `ctx.ui.select`) or `{value, label}` (a native `UiService::select`, whose
+/// answer is the opaque `value`, e.g. `approve:p3`). Deserializes from either
+/// shape and always re-serializes as `{value, label}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiOption {
+    pub value: String,
+    pub label: String,
+}
+
+impl<'de> Deserialize<'de> for UiOption {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(text) => Ok(UiOption {
+                value: text.clone(),
+                label: text,
+            }),
+            serde_json::Value::Object(object) => {
+                let value = object
+                    .get("value")
+                    .or_else(|| object.get("label"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let label = object
+                    .get("label")
+                    .or_else(|| object.get("value"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Ok(UiOption { value, label })
+            }
+            _ => Ok(UiOption::default()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUiRequestInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub options: Vec<UiOption>,
+    #[serde(default)]
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionDescriptor {
     pub id: String,
     /// Stable agent-side session id (`id` is the catalog/worker id: for the
@@ -125,6 +197,10 @@ pub struct SessionDescriptor {
     /// for an answer. Only agents that track the state report it.
     #[serde(default)]
     pub has_pending_ui_request: Option<bool>,
+    /// Summary of the pending dialog, when the agent reports one. Cleared when
+    /// `has_pending_ui_request` arrives as `false`.
+    #[serde(default)]
+    pub pending_ui_request: Option<PendingUiRequestInfo>,
     /// Epoch milliseconds of the last agent activity. Catalog rows fall back
     /// to the relay `updatedAt` when the agent does not report it.
     #[serde(default)]
@@ -160,6 +236,9 @@ pub struct AgentHello {
     pub platform: Option<String>,
     #[serde(default)]
     pub sessions: Vec<SessionDescriptor>,
+    /// Workspace directories the agent exposes to the phone (first is default).
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceDescriptor>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -194,6 +273,12 @@ pub struct ClientEnvelope {
     pub q: Option<String>,
     #[serde(default)]
     pub device_id: Option<String>,
+    /// Replay cursor for `session-select`: last applied frame sequence and the
+    /// agent epoch it belongs to.
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+    #[serde(default)]
+    pub epoch: Option<u64>,
     /// Client correlation id. The PWA sends `requestId` as a number
     /// (`Date.now()` in `app/transport.js`), while the baseline server used a
     /// string; accept either instead of rejecting the whole envelope.

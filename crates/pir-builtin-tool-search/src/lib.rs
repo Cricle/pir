@@ -10,9 +10,3 @@ pub use search::{
     tokenize, tool_document, tool_search_document_text, Bm25Document, Bm25Ranker, ToolDocumentText,
     ToolNamespace,
 };
-
-pir_plugin_api::builtin_plugin! {
-    plugin = ToolSearchPlugin,
-    name = pir_plugin_api::builtin_names::TOOL_SEARCH,
-    factory = new_tool_search_plugin,
-}

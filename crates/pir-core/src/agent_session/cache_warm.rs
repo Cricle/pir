@@ -80,7 +80,14 @@ impl AgentSession {
                 }
             }
         }
-        let context = self.warm_context_snapshot(run_system_prompt).await;
+        let mut context = self.warm_context_snapshot(run_system_prompt).await;
+        // The warm replays the same request prefix the real path would send;
+        // `images.blockImages` must apply here too, or a warm with image
+        // blocks both leaks them to the provider and caches a prefix the real
+        // (placeholder) request can never hit.
+        if self.session_settings().settings.block_images() {
+            context = crate::agent_session::block_images::apply_block_images_owned(context);
+        }
         if context.messages.is_empty() {
             return;
         }

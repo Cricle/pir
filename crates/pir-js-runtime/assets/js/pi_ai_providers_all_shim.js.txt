@@ -70,10 +70,10 @@ export function getBuiltinProviders() {
 const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
   "schemaVersion": 6,
   "generatedAt": "2026-10-25T00:00:00.000Z",
-  "structureHash": "c8e969489abdec1dc69094c816e4d4bd9399981c38984302a3614b465ddb2977",
+  "structureHash": "6afbae180a958d61a9906a9c7f5eeec2e94d0633e146d8d2bee75df7d2655c8f",
   "files": {
     "amazon-bedrock.json": "91e6ac138f1274720788af67cd7518b6dc05869f6f64b4e32d5fbdb3d14d11f0",
-    "ant-ling.json": "a13ffcfc4da96be48049c5a521390747b4eec1966f3039d02cbaf8ec53aba47f",
+    "ant-ling.json": "dad3fc28f49392846fc8370873260be7234ba08f3828f1c1e04b32d32823db63",
     "anthropic.json": "07955a0ee22ff6b3bb0dc421e9084a9986cf0364348faee4e49754e37662eef1",
     "azure.json": "952e70ac2c4b01e2803071cc383516ad3a82f2e54365f00cf83c3f8a886553e5",
     "baseten.json": "29ca5f31f63e5d6f1e2a6d4c1ea573145f9042351edfaaeb6efc3a2b52edd762",
@@ -98,7 +98,7 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
     "openai-codex.json": "0b251b0d3d2d7f294f3550bd6bd7de6cf38f7e0980208da571a2b8390f682b00",
     "openai.json": "bd0b3d5155d6163f21d83eb803b671454c5615ebcde87258155b74f0db2494b4",
     "opencode-go.json": "9a368a88c1bd704ebf1cbe09ae8f4f2b5385a39d8416ac2f88bd0e08ae0da1bd",
-    "opencode.json": "0bfa2ec3628648302684999dd6ab97b9c5a1967df1d8808e2e54b57992b85315",
+    "opencode.json": "286adbb18fe90f2408b2850c620b39bdce115ab5ae54f0a1e49bc8af945a50f9",
     "openrouter.json": "708cc27f2bc1447b2eeb8e25254349ba8c89234d39ae3514bc1c1209bb3cd10c",
     "qwen-token-plan-cn.json": "b5a751dedaf5e51d74cb45a2151aa6c513f0e73020cd947589839c9225fc31e1",
     "qwen-token-plan-individual-cn.json": "efb1ce23f7197b0f1baaa7192381e6da3f1c6531e40427a12336323bb771628c",
@@ -120,7 +120,7 @@ const PIR_BUILTIN_MODEL_DATA_MANIFEST_JSON = `{
 
 // FNV-1a 64 content fingerprint of every embedded catalog resource
 // (`builtin_catalog_version()`, same value as `getBuiltinModelDataVersion`).
-const PIR_BUILTIN_MODEL_DATA_VERSION = "6c68395f7667f388";
+const PIR_BUILTIN_MODEL_DATA_VERSION = "c275973819a34051";
 
 /** Upstream `getBuiltinModelDataGeneratedAt`: `generatedAt` in Unix ms. */
 export function getBuiltinModelDataGeneratedAt() {

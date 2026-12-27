@@ -1337,14 +1337,11 @@ fn builtin_paths_partition_filter_and_order() {
         vec![PathBuf::from("cli.ts"), PathBuf::from("builtin:subagent"),]
     );
 
-    // Factory builtins are default-enabled and appended AFTER the discovered
-    // file paths (upstream `package-manager.ts:986-1001` adds the builtin loop
-    // after every file resource, so a file extension wins first-wins
-    // conflicts). `builtin:subagent` in the list above is the real builtin.
-    // Only the default-ON builtins are appended: subagent, mode, todo. The
-    // rest (mcp, codemode, context-mode, tool-search, tool-repair, memory) and
-    // `phone` are default-off and join a plan only when named — see the
-    // `pir-builtins` crate docs for the measurement behind that.
+    // Factory builtins are appended AFTER the discovered file paths (upstream
+    // `package-manager.ts:986-1001` adds the builtin loop after every file
+    // resource, so a file extension wins first-wins conflicts). With no
+    // default-enabled builtin (upstream pi's default), the ordered plan is
+    // exactly the CLI and discovered paths.
 
     let ordered = order_extension_paths(
         &[PathBuf::from("cli.ts")],
@@ -1353,15 +1350,7 @@ fn builtin_paths_partition_filter_and_order() {
     );
     assert_eq!(
         ordered,
-        vec![
-            PathBuf::from("cli.ts"),
-            PathBuf::from("defaults"),
-            PathBuf::from("builtin:subagent"),
-            PathBuf::from("builtin:mode"),
-            PathBuf::from("builtin:foreman"),
-            PathBuf::from("builtin:plan"),
-            PathBuf::from("builtin:todo"),
-        ]
+        vec![PathBuf::from("cli.ts"), PathBuf::from("defaults")]
     );
     let cli_only = order_extension_paths(
         &[PathBuf::from("cli.ts")],
@@ -1886,5 +1875,50 @@ async fn before_agent_start_selected_tools_edit_narrows_the_session_loadout() {
         bullets,
         vec!["read"],
         "the prompt must describe exactly the wire surface"
+    );
+}
+
+/// A JS command that registers a tool must publish it to the HOST registry
+/// immediately: the runtime refreshes its own def snapshot after the command,
+/// but the next run reads the host registry (and its generation).
+#[tokio::test(flavor = "current_thread")]
+async fn js_command_tool_registration_refreshes_the_host_registry() {
+    const JS_LATE_TOOL: &str = r#"
+export default function (pi) {
+  pi.registerCommand("late-tool", {
+    handler: async () => {
+      pi.registerTool({
+        name: "late-tool",
+        description: "registered from a command",
+        parameters: { type: "object", properties: {} },
+        execute: async () => ({ content: [{ type: "text", text: "late" }] }),
+      });
+    },
+  });
+}
+"#;
+    let temp = TempDir::new("late-tool");
+    let runtime = load_runtime(&temp, &[("ext.ts", JS_LATE_TOOL)]).await;
+    runtime.set_path_plan(vec![temp.0.join("ext.ts")]);
+    let host = PluginHost::build(Some(runtime), Vec::new());
+    assert!(
+        !host
+            .registry()
+            .resolved_tools()
+            .iter()
+            .any(|(def, _)| def.name == "late-tool"),
+        "the tool does not exist before the command runs"
+    );
+    let outcome = host
+        .dispatch_command("late-tool", "")
+        .await
+        .expect("command dispatch");
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(
+        host.registry()
+            .resolved_tools()
+            .iter()
+            .any(|(def, _)| def.name == "late-tool"),
+        "the command's tool registration must reach the host registry"
     );
 }

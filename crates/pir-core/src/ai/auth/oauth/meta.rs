@@ -11,7 +11,9 @@ use std::pin::Pin;
 
 use serde_json::Value;
 
-use super::super::device_code::{poll_device_code_flow, DevicePoll};
+use super::super::device_code::{
+    effective_expires_in, poll_device_code_flow, DevicePoll, DEFAULT_DEVICE_CODE_TIMEOUT_SECONDS,
+};
 use super::super::http::{post_form, redact_oauth_body_text};
 use super::super::interaction::{AuthEvent, AuthInteraction};
 use super::{now_ms, LoginOptions, OAuthCredential, OAuthFlow};
@@ -222,7 +224,12 @@ async fn login(interaction: &dyn AuthInteraction) -> AiResult<OAuthCredential> {
         open_browser_on_confirm: None,
         copy_code_on_confirm: None,
         interval_seconds: device.interval_seconds,
-        expires_in_seconds: device.expires_in_seconds,
+        // Report the deadline the poller actually enforces: a missing or
+        // overflowing provider value is bounded by the shared default.
+        expires_in_seconds: Some(effective_expires_in(
+            device.expires_in_seconds,
+            DEFAULT_DEVICE_CODE_TIMEOUT_SECONDS,
+        )),
     });
     let identity_token = poll_for_identity_token(&device).await?;
     interaction.notify(AuthEvent::Progress {

@@ -236,15 +236,15 @@ todo 计数经 `todos_progress` 总线通道到达（`builtin:todo` 每次重绘
   phase 回到 idle），而附属文件保留作审计而不是删除。plan 模式激活时状态带加上 `1/2 steps`，而 `awaiting approval`
   只在决定仍在排队时出现。checks 段读作 `2 checks (plan)`：计划的验收命令*就是*
   声明的 checks，所以是一个段而不是对同一批命令的两个计数。
-- **Reviewer 闸门**——在任何非 reviewer 的 `subagent` 调用之后，`agent_before_settle` 边界会检查最新的
-  reviewer 结果。首选 reviewer 回复是其第一行的 JSON 对象，
-  `{"verdict":"PASS"|"FAIL","evidence":"..."}`；内置 reviewer 还会报告
-  `"visual":"verified"|"not_checked"`，但这仅供参考——闸门读取 `verdict`。
-  为兼容起见，首行为纯 `PASS`/`FAIL` 也可接受。
-  `FAIL`、出错的子进程或无 reviewer 结果会注入一条可见的 `FOREMAN GATE` 消息并继续运行。
-  新的 worker 会使先前的 PASS 失效。闸门对每个 worker 代数最多提醒 3 次；当
-  预算耗尽时，运行可以收尾，但页脚变为 `PHASE: UNVERIFIED` 并发布警告。
-  `subagent` 调用默认后台运行，所以裁决要从结果的两个形态读取：同步的
+- **Reviewer 闸门**——在任何非 judge 的 `subagent` 调用之后，`agent_before_settle` 边界会检查最新的
+  judge 结果。foreman 的 judge 是 `reviewer` agent，闸门读取两个独立信号而不是 reviewer 的文本：
+  模型必须用 `submit_evidence` 工具提交裁决（`verdict` 为 `pass`/`fail`，外加 `summary`，可选
+  `checks[]` 列出结论所依赖的工具调用），并且最新 reviewer 调用必须成功完成（没有 error、非零退出码或 stderr）。
+  reviewer 的推荐回复是首行纯 `PASS`/`FAIL` 加证据要点；该文本会写入报告，但不参与裁决解析。
+  `fail` 提交、出错的子进程、失败的 reviewer 调用，或根本没有提交，都会注入一条可见的
+  `FOREMAN GATE` 消息并继续运行。新的 worker 会使提交和先前的 reviewer 调用一起失效。
+  闸门对每个 worker 代数最多提醒 3 次；当预算耗尽时，运行可以收尾，但页脚变为 `PHASE: UNVERIFIED`
+  并发布警告。`subagent` 调用默认后台运行，所以 reviewer 结果要从它出现的两个形态读取：同步的
   `toolResult`（只写着「running in the background」）与稍后到达的
   `backgroundToolResult` 自定义消息——后者的 agent 结果在
   `details.details.results`，而其结构化内容经投影后只保留在

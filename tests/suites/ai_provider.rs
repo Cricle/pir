@@ -1054,6 +1054,40 @@ fn pi_models_json_provider_scoped_to_unknown_provider_creates_it() {
     assert_eq!(model.name, "acme-large");
 }
 
+/// A provider-level `api` must apply to the catalog/base layer too, not only to
+/// explicit `models[]` entries. Before this fix a models.json that only set
+/// `api` left every shipped openai model on `openai-chat` while requests went
+/// to the configured endpoint.
+#[test]
+fn pi_models_json_provider_api_applies_to_catalog_models_without_entries() {
+    let contents = r#"{
+        "providers": {
+            "openai": {
+                "baseUrl": "https://proxy.example/v1",
+                "api": "openai-responses"
+            }
+        }
+    }"#;
+    let config = parse_pi_config(contents).unwrap();
+    let merged = merge_pi_config(&config).unwrap();
+    let openai: Vec<_> = merged
+        .iter()
+        .filter(|model| model.provider == "openai")
+        .collect();
+    assert!(
+        !openai.is_empty(),
+        "the built-in catalog must supply the base models"
+    );
+    for model in openai {
+        assert_eq!(
+            model.api, "openai-responses",
+            "provider-level api must apply to {}",
+            model.id
+        );
+        assert_eq!(model.base_url, "https://proxy.example/v1");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic provider registration (extension-facing registerProvider)
 // ---------------------------------------------------------------------------

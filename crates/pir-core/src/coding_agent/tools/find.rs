@@ -351,7 +351,7 @@ impl AgentTool for FindTool {
         Some(serde_json::json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'" },
+                "pattern": { "type": "string", "description": "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth" },
                 "path": { "type": "string", "description": "Directory to search in (default: current directory)" },
                 "limit": { "type": "number", "description": "Maximum number of results (default: 1000)" }
             },

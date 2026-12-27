@@ -49,6 +49,14 @@ pub struct PluginDiagnostic {
 pub struct RegisteredPlugin {
     pub info: PluginInfo,
     pub registrations: PluginRegistrations,
+    /// Position of this plugin in the INPUT list of the registration pass.
+    ///
+    /// Two candidates can share one `info.path` (an inline plugin and its
+    /// on-disk twin, a duplicated load entry); the path cannot identify which
+    /// one survived. The host retains its dispatch list by this index so a
+    /// failed twin is not kept merely because its successful sibling shares
+    /// the path.
+    pub source: usize,
 }
 
 /// Keybinding ids whose keybindings extension shortcuts may never override
@@ -151,6 +159,13 @@ impl PluginRegistry {
     /// The ordered plugin list after omission (dispatch order).
     pub fn plugins(&self) -> &[RegisteredPlugin] {
         &self.plugins
+    }
+
+    /// Source indices (into the registration pass's input list) of the
+    /// plugins that survived omission. The host builds its native dispatch
+    /// snapshot from exactly this set.
+    pub fn survivor_sources(&self) -> Vec<usize> {
+        self.plugins.iter().map(|plugin| plugin.source).collect()
     }
 
     /// Omission + conflict diagnostics.

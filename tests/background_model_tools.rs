@@ -317,20 +317,21 @@ fn both_tools_are_registered_model_visible_and_default_active() {
         );
     }
     let active = registry.active_names(None);
-    for name in ["bg_status", "bg_abort"] {
-        assert!(
-            active.iter().any(|active| active == name),
-            "{name} must be active by default: {active:?}"
-        );
-    }
-    let declared: Vec<String> = tool_definitions(&registry)
+    assert_eq!(
+        active,
+        vec!["read", "bash", "edit", "write"],
+        "only the four DEFAULT_TOOL_NAMES are default-active; bg_* stay registered"
+    );
+    // The DECLARED set is the active set: bg_* stay callable (registered and
+    // `Direct`) but are not declared until a selection names them.
+    let declared: Vec<String> = pir::agent::tool_execution::declared_tools(&registry, &active)
         .into_iter()
-        .map(|tool| tool.name)
+        .map(|tool| tool.name().to_owned())
         .collect();
     for name in ["bg_status", "bg_abort"] {
         assert!(
-            declared.iter().any(|declared| declared == name),
-            "{name} must appear in the model-facing tool definitions: {declared:?}"
+            !declared.iter().any(|declared| declared == name),
+            "{name} must stay undeclared unless named by a selection: {declared:?}"
         );
     }
 }
@@ -544,7 +545,24 @@ async fn session_host_exposes_and_aborts_a_background_call_through_the_tools() {
         cwd: None,
         event_stream: Some(scripted_stream(Arc::clone(&requests))),
         extensions: None,
-        tool_selection: None,
+        // `bg_status`/`bg_abort` are registered but not default-declared; an
+        // explicit selection activates them for this scripted probe.
+        tool_selection: Some(pir::coding_agent::ToolSelection {
+            enabled: [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "bg_status",
+                "bg_abort",
+                "parking-probe",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            modifiers: Vec::new(),
+            uses_default_tools: false,
+        }),
         phone_child: None,
     });
 

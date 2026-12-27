@@ -897,13 +897,55 @@ async fn openai_responses_prefixed_error_keeps_the_structural_class() {
     );
 }
 
-/// A pre-response transport failure exhausts the transport budget and is
-/// reported as `AiError::RetryExhausted`, whose `user_message()` drops the
-/// `"retry exhausted after …"` marker. The terminal message must still carry
-/// the structural `TransportExhausted` verdict so the agent loop never
-/// re-issues the request.
+/// A pre-response transport failure with a ZERO transport retry budget keeps
+/// its structural class: the error is returned as-is (`Io`/`Http` →
+/// `RetryableTurn`), not wrapped in `AiError::RetryExhausted`. That is what
+/// lets the agent loop's own 3-attempt 2/4/8 s turn retry re-issue the
+/// request; wrapping it made the agent see a spent transport budget and stop
+/// after one attempt.
 #[tokio::test]
-async fn openai_transport_exhausted_carries_the_transport_verdict() {
+async fn openai_zero_budget_transport_failure_stays_retryable() {
+    // Reserve a port, then close it: every connection is refused, so the
+    // transport's send fails before headers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+    let base = format!("http://{addr}/v1");
+    let provider = OpenAiCompatibleProvider::new("openai", base.clone(), vec![openai_model(&base)])
+        .expect("provider")
+        .with_client(no_retry_client());
+    let model = provider.get_models()[0].clone();
+    let stream = provider.stream(
+        &model,
+        simple_context("boom"),
+        StreamOptions {
+            api_key: Some("test-key".into()),
+            ..StreamOptions::default()
+        },
+    );
+    let final_message = run_to_done(stream).await;
+    assert_eq!(final_message.stop_reason, StopReason::Error);
+    let message = final_message.error_message.as_deref().unwrap_or("");
+    assert!(
+        !message.starts_with("retry exhausted after"),
+        "a zero budget must not manufacture an exhaustion verdict, got: {message}"
+    );
+    let mut terminal = (*final_message).clone();
+    assert_eq!(
+        take_turn_retry_class(&mut terminal),
+        Some(TurnRetryClass::RetryableTurn),
+        "a zero-budget transport failure must stay retryable at the agent \
+         level, got: {message}"
+    );
+}
+
+/// A pre-response transport failure that DID spend a non-zero transport
+/// budget is reported as `AiError::RetryExhausted`, whose `user_message()`
+/// drops the `"retry exhausted after …"` marker. The terminal message must
+/// still carry the structural `TransportExhausted` verdict so the agent loop
+/// never multiplies the two budgets.
+#[tokio::test]
+async fn openai_exhausted_transport_carries_the_transport_verdict() {
     // Reserve a port, then close it: every connection is refused, so the
     // transport's send fails before headers and it reports RetryExhausted.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -912,7 +954,7 @@ async fn openai_transport_exhausted_carries_the_transport_verdict() {
     let base = format!("http://{addr}/v1");
     let provider = OpenAiCompatibleProvider::new("openai", base.clone(), vec![openai_model(&base)])
         .expect("provider")
-        .with_client(no_retry_client());
+        .with_client(retry_after_cap_client(1));
     let model = provider.get_models()[0].clone();
     let stream = provider.stream(
         &model,

@@ -1095,6 +1095,13 @@ pub(crate) fn compose_provider_models_over(
                     model.base_url = base_url.clone();
                 }
             }
+            // Provider-level `api` applies to every model, including the
+            // catalog/base layer. It used to be consulted only for `models[]`
+            // entries, so a models.json that only overrode `api` left the
+            // shipped catalog models on their old wire protocol.
+            if let Some(api) = provider_api {
+                model.api = api.to_owned();
+            }
             if let Some(compat) = &provider_compat {
                 model.compat = Some(compat.merged_with(model.compat.as_ref()));
             }
@@ -1644,14 +1651,17 @@ fn auth_backed_registry_at(agent_dir: &Path) -> ProviderRegistry {
     // wired into every request (sdk.ts:346-350): the host registry carries the
     // detailed pi User-Agent and install-telemetry attribution. PIR-BIN-059:
     // the `with_identity` seam existed but no host installed it.
-    let identity = crate::ai::provider::pi_client_identity(
-        crate::ai::provider::install_telemetry_enabled_in(agent_dir),
-    );
+    // One setting read for both the identity and the registry field: header
+    // assembly must not later fall back to the process agent dir while this
+    // registry was built for `agent_dir`.
+    let install_telemetry = crate::ai::provider::install_telemetry_enabled_in(agent_dir);
+    let identity = crate::ai::provider::pi_client_identity(install_telemetry);
     ProviderRegistry::default()
         .with_auth_storage(std::sync::Arc::new(
             crate::ai::auth::FileAuthStorage::in_agent_dir(agent_dir),
         ))
         .with_identity(identity)
+        .with_install_telemetry(install_telemetry)
 }
 
 /// Build the runtime provider for a composed model list: catalog-backed
@@ -1976,12 +1986,25 @@ pub fn load_pi_environment_in(
 /// supplied by the caller. This is the fully explicit form: the agent dir, the
 /// project dir and the operator flag are all arguments, so the load touches no
 /// process-level state at all.
+///
+/// The Claude Code compatibility layer is the one process-global input, so it
+/// is enabled only when `agent_dir` IS the process-default agent directory —
+/// the same rule [`load_pi_environment_with_settings`] applies to an explicit
+/// manager. Otherwise a session/embedder that owns a scratch directory would
+/// still pick up ambient `ANTHROPIC_*`/`CLAUDE_CODE_*` models and base URLs
+/// through this loader while the startup loader correctly ignored them.
 pub fn load_pi_environment_in_with(
     agent_dir: &Path,
     project_dir: Option<&Path>,
     operator_override: Option<bool>,
 ) -> AiResult<PiEnvironment> {
-    load_pi_environment_in_with_claude_compat(agent_dir, project_dir, operator_override, true)
+    let claude_compat = same_agent_dir(agent_dir, &settings::agent_dir());
+    load_pi_environment_in_with_claude_compat(
+        agent_dir,
+        project_dir,
+        operator_override,
+        claude_compat,
+    )
 }
 
 /// [`load_pi_environment_in`] with the Claude Code environment compatibility
@@ -2029,6 +2052,28 @@ fn load_pi_environment_in_with_claude_compat(
     )
 }
 
+/// Whether two agent directories name the same scope.
+///
+/// The Claude Code compatibility layer reads PROCESS environment variables, so
+/// it only describes the process-default agent directory. An explicit manager
+/// directory (SDK/embedder/TUI `--agent-dir`, a test scratch dir) is a
+/// different scope and must not inherit them. Compare canonical paths and fold
+/// case on Windows (the platform treats `C:\Proj` and `c:\proj` as one
+/// directory).
+fn same_agent_dir(left: &Path, right: &Path) -> bool {
+    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 /// [`load_pi_environment`] against an ALREADY-loaded settings snapshot: the
 /// CLI resolved both scopes (and project trust) once at startup, so the TUI
 /// and RPC hosts must not re-read them here. The environment still registers
@@ -2038,7 +2083,14 @@ fn load_pi_environment_in_with_claude_compat(
 pub fn load_pi_environment_with_settings(
     manager: &crate::config::settings::SettingsManager,
 ) -> AiResult<PiEnvironment> {
-    load_pi_environment_from(manager.settings.clone())
+    // The manager already resolved its agent directory; the `models.json`
+    // layer, `auth.json`, and the `!command`/`$ENV` key templates must come
+    // from THAT directory instead of re-resolving the process environment.
+    // The process-global Claude Code variables describe the DEFAULT scope
+    // only: an explicit manager directory must not pick them up (they would
+    // otherwise override its models/base URL from the ambient environment).
+    let claude_compat = same_agent_dir(&manager.global_dir, &settings::agent_dir());
+    load_pi_environment_at(manager.settings.clone(), &manager.global_dir, claude_compat)
 }
 
 /// The shared body of the explicit-environment variants: the `models.json`
@@ -2084,10 +2136,6 @@ fn register_builtin_catalog_excluding(
     Ok(())
 }
 
-fn load_pi_environment_from(settings_snapshot: Settings) -> AiResult<PiEnvironment> {
-    load_pi_environment_from_paths(settings_snapshot, None)
-}
-
 /// The one implementation both environment forms funnel through.
 ///
 /// `models_json_path` names the file to read: `Some(path)` for an explicit
@@ -2095,22 +2143,6 @@ fn load_pi_environment_from(settings_snapshot: Settings) -> AiResult<PiEnvironme
 /// ([`pi_models_path`]). Everything else — the degradation on a malformed
 /// file, the default provider/model seeding, the catalog registration — is
 /// shared, so the two faces cannot diverge.
-fn load_pi_environment_from_paths(
-    settings_snapshot: Settings,
-    models_json_path: Option<PathBuf>,
-) -> AiResult<PiEnvironment> {
-    load_pi_environment_from_paths_at(settings_snapshot, models_json_path, None, true)
-}
-
-/// [`load_pi_environment_from_paths`] with the agent directory the
-/// `!command` / `$ENV` key templates resolve against.
-///
-/// `models_json_path` already names the file, so the templates are the
-/// remaining ambient input: without `agent_dir` a `!cat "$PIR_AGENT_DIR/…"`
-/// key ran against the process directory while the layer came from the
-/// caller's. `None` keeps the process resolution (the historical behavior of
-/// the ambient wrapper). `claude_compat` gates the process-global Claude Code
-/// bootstrap; explicit-agent-dir callers pass `false`.
 fn load_pi_environment_from_paths_at(
     mut settings_snapshot: Settings,
     models_json_path: Option<PathBuf>,
@@ -2118,15 +2150,19 @@ fn load_pi_environment_from_paths_at(
     claude_compat: bool,
 ) -> AiResult<PiEnvironment> {
     // Malformed `models.json` degrades exactly like in [`load_pi_config_from`]
-    // (PIR-BIN-098): empty layer + recorded warning, catalog intact.
+    // (PIR-BIN-098): empty layer + recorded warning, catalog intact. With an
+    // explicit path the diagnostic names the file that was actually read, not
+    // the process agent dir.
     let (models_json, models_json_error) = match models_json_path {
-        Some(ref path) => read_pi_models_json_from(path),
-        None => read_pi_models_json(),
+        Some(ref path) => read_pi_models_json_from(path).map(|contents| {
+            let (config, error) = parse_models_json_layer_at(path, &contents);
+            (Some(config), error)
+        }),
+        None => read_pi_models_json().map(|contents| {
+            let (config, error) = parse_models_json_layer(&contents);
+            (Some(config), error)
+        }),
     }
-    .map(|contents| {
-        let (config, error) = parse_models_json_layer(&contents);
-        (Some(config), error)
-    })
     .unwrap_or((None, None));
     record_models_json_load_error(models_json_error);
 

@@ -157,6 +157,15 @@ fn js_reports_missing_extensions() {
     assert_missing_feature(&output, "pir js", "extensions");
 }
 
+#[cfg(not(feature = "codemode"))]
+#[test]
+fn codemode_worker_reports_missing_codemode() {
+    let agent = TempDir::new("codemode-agent");
+    let cwd = TempDir::new("codemode-cwd");
+    let output = run(&agent, &cwd, &["__codemode-worker"]);
+    assert_missing_feature(&output, "pir __codemode-worker", "codemode");
+}
+
 #[cfg(not(feature = "server"))]
 #[test]
 fn server_reports_missing_server() {

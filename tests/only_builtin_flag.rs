@@ -200,7 +200,15 @@ async fn plan_only_handle_registers_native_builtins() {
     if names.is_empty() {
         return;
     }
-    let (plan, ignored) = pir::plugins::only_builtin_paths(&[PathBuf::from("ignored.js")]);
+    // The default plan carries no builtins (upstream pi default), so name the
+    // builtins explicitly to exercise the plan-only runtime path.
+    let mut requested = vec![PathBuf::from("ignored.js")];
+    for name in ["subagent", "todo"] {
+        if names.iter().any(|known| *known == name) {
+            requested.push(PathBuf::from(format!("builtin:{name}")));
+        }
+    }
+    let (plan, ignored) = pir::plugins::only_builtin_paths(&requested);
     assert_eq!(ignored.len(), 1);
     assert!(!plan.is_empty());
 

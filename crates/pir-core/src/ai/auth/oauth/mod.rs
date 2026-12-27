@@ -103,6 +103,23 @@ pub trait OAuthFlow: Send + Sync {
         None
     }
 
+    /// The real flow to run when this adapter reports `Unavailable`.
+    ///
+    /// The native-hook adapter returns the builtin flow it wraps, so the
+    /// orchestrator's `Unavailable` fallback does not re-enter the same hook
+    /// (which would answer `Unavailable` again and, for an interactive hook,
+    /// prompt the user twice). Ordinary flows return `None`.
+    fn unavailable_fallback(&self) -> Option<OAuthFlowBox> {
+        None
+    }
+
+    /// Whether this flow is the native-hook adapter, i.e. the orchestrator has
+    /// already consulted the hook before reaching it. Used to avoid a second
+    /// hook round-trip when there is no builtin flow to fall back to.
+    fn is_native_hook_adapter(&self) -> bool {
+        false
+    }
+
     /// Run the interactive login.
     fn login<'a>(
         &'a self,

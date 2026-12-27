@@ -231,7 +231,7 @@ impl PlanPlugin {
             .ok_or_else(|| "No active session; the plan of record is per session.".to_owned())?;
         let path = context
             .session()
-            .and_then(|session| session.session_path())
+            .and_then(crate::plugins::builtin::mode::session_file_of)
             .ok_or_else(|| {
                 "This session has no transcript file, so it has no plan sidecar.".to_owned()
             })?;
@@ -522,7 +522,7 @@ async fn handle_plan_command(plugin: &PlanPlugin, args: &str) -> CommandOutcome 
                     .context()
                     .as_ref()
                     .and_then(|context| context.session())
-                    .and_then(|session| session.session_path());
+                    .and_then(crate::plugins::builtin::mode::session_file_of);
                 let (awaiting, decision) = plan_state(
                     session_path.as_deref().map(std::path::Path::as_ref),
                     plan.approval.as_deref(),
@@ -574,7 +574,7 @@ async fn handle_plan_command(plugin: &PlanPlugin, args: &str) -> CommandOutcome 
                 .context()
                 .as_ref()
                 .and_then(|context| context.session())
-                .and_then(|session| session.session_path());
+                .and_then(crate::plugins::builtin::mode::session_file_of);
             let default_id = plan.approval.clone().unwrap_or_default();
             // `approve [id]`; `deny [id] [feedback]`. An explicit id is a
             // `p…` token; anything else is feedback for the sidecar's plan,
@@ -682,7 +682,7 @@ async fn handle_plan_command(plugin: &PlanPlugin, args: &str) -> CommandOutcome 
                 .context()
                 .as_ref()
                 .and_then(|context| context.session())
-                .and_then(|session| session.session_path());
+                .and_then(crate::plugins::builtin::mode::session_file_of);
             let (awaiting, decision) = plan_state(
                 session_path.as_deref().map(std::path::Path::as_ref),
                 plan.approval.as_deref(),
@@ -861,7 +861,7 @@ async fn open_plan_panel(plugin: &PlanPlugin) -> Result<(), String> {
     let session_path = plugin
         .context()
         .and_then(|context| context.session_arc())
-        .and_then(|session| session.session_path());
+        .and_then(|session| crate::plugins::builtin::mode::session_file_of(session.as_ref()));
     let factory: Arc<dyn OverlayComponentFactory> = Arc::new(PlanPanelFactory {
         path: Arc::new(path),
         session_path,
