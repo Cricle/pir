@@ -852,35 +852,140 @@ pub(crate) async fn announce_paged_session(
     ));
 }
 
+/// What [`announce_paged_session`] reports, as plain data (the
+/// [`WorkerEventBridgeProbe`] convention: the `WorkerEvent` enum is private to
+/// the terminal module, so integration tests read the frames through a probe).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PagedSessionAnnouncement {
+    /// The "Session opened paged: …" status text, present only while a tail
+    /// window is resident (a non-paged session stays silent).
+    pub notice: Option<String>,
+    /// Every `OlderCursor` frame the announce emitted, in order; the UI keeps
+    /// the last (an empty vector means the announce sent none).
+    pub cursors: Vec<Option<u64>>,
+}
+
+/// Drive the PRODUCTION [`announce_paged_session`] against a private event
+/// channel and return what it emitted.
+///
+/// Exists for the `/tree` navigation contract: the UI resets its load-more
+/// state on every session switch (`OlderPages::mark_session_reset`), so a
+/// navigation replay that forgets this announce leaves a still-paged session
+/// with no load-more and no "opened paged" hint. Test seam only.
+#[doc(hidden)]
+pub async fn announce_paged_session_probe(
+    session: &pir_core::agent_session::AgentSession,
+) -> PagedSessionAnnouncement {
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let events = WorkerEventSender::new(tx);
+    announce_paged_session(session, &events).await;
+    drop(events);
+    let mut announcement = PagedSessionAnnouncement::default();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            WorkerEvent::Status(text) => announcement.notice = Some(text),
+            WorkerEvent::OlderCursor(cursor) => announcement.cursors.push(cursor),
+            _ => {}
+        }
+    }
+    announcement
+}
+
+/// What [`attach_replay_probe`] observed from the production attach path, as
+/// plain data (the [`WorkerEventBridgeProbe`] convention: the `WorkerEvent`
+/// enum is private to the terminal module).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttachReplayOutcome {
+    /// The tab title the attach announced (`None` when the session has no
+    /// file and therefore no tab, e.g. `--no-session`).
+    pub title: Option<String>,
+    /// Whether the manager is STILL paged after the replay — the attach must
+    /// not widen a tail-first session.
+    pub still_paged: bool,
+    /// How many replayed transcript entries the attach pushed.
+    pub replayed_entries: usize,
+}
+
+/// Drive the PRODUCTION attach ([`replay_transcript_entries`] +
+/// [`announce_session_attached`]) against a private event channel and report
+/// what the UI would see.
+///
+/// Exists for the tab-title contract (audit P2): a paged attach must title the
+/// tab from the session's FIRST user message — the one in the skipped prefix —
+/// not from the resident window's first user message, and must leave the
+/// manager paged. Test seam only.
+#[doc(hidden)]
+pub async fn attach_replay_probe(
+    session: &pir_core::agent_session::AgentSession,
+    path: Option<String>,
+) -> AttachReplayOutcome {
+    // A long replay pushes one frame per rendered entry, and `send` BLOCKS
+    // once the queue is full, so the queue is drained on its own thread.
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let drain = std::thread::spawn(move || {
+        let mut drained = Vec::new();
+        while let Ok(event) = rx.recv() {
+            drained.push(event);
+        }
+        drained
+    });
+    let events = WorkerEventSender::new(tx);
+    let first_user = replay_transcript_entries(session, &events).await;
+    announce_session_attached(session, &events, path, first_user.as_deref()).await;
+    // Dropping the sender ends the drain loop.
+    drop(events);
+    let mut outcome = AttachReplayOutcome::default();
+    for event in drain.join().unwrap_or_default() {
+        match event {
+            WorkerEvent::SessionAttached { title, .. } => outcome.title = Some(title),
+            WorkerEvent::TranscriptEntry(_) => outcome.replayed_entries += 1,
+            _ => {}
+        }
+    }
+    outcome.still_paged = session
+        .with_session_manager(|manager| manager.is_paged())
+        .await
+        .unwrap_or(false);
+    outcome
+}
+
 pub(crate) async fn replay_transcript_entries(
     session: &pir_core::agent_session::AgentSession,
     events: &WorkerEventSender,
 ) -> Option<String> {
     // The stored branch projection is exactly what the model context is
-    // seeded from (`AgentSession::transcript` → `build_session_projection`,
-    // agent_session.rs:801; the prompt run rebuilds its context the same
-    // way, agent_session.rs:1657-1685).
-    let messages = session.transcript().await;
-    // The tab title's middle precedence step: the first user message's text
-    // (the replay consumes the messages, so read it before the conversion).
-    let first_user = messages.iter().find_map(|message| match message {
-        pir_core::ai::types::Message::User(user) => {
-            let text = user
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    pir_core::ai::types::ContentBlock::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect::<String>();
-            (!text.trim().is_empty()).then_some(text)
-        }
-        _ => None,
-    });
+    // seeded from (`AgentSession::transcript_resident` → the resident branch
+    // window). Do NOT call `transcript()` here: it widens a paged manager,
+    // turning a bounded tail attach into a full in-memory load and hiding the
+    // "opened paged" notice / load-more cursor computed after this replay.
+    let messages = session.transcript_resident().await;
+    // First screen first: stream the resident replay BEFORE the title scan.
+    // A paged session's `first_user_text` streams the skipped prefix from disk
+    // (bounded, but not free), and running it before the never touched
+    // messages delayed every replayed entry — i.e. the first painted frame.
+    // The title is consumed by `announce_session_attached`, which runs after
+    // this call returns, so returning it after the replay changes nothing the
+    // UI observes (the title still comes from the session's FIRST user
+    // message, never from `messages`; audit P2).
     for entry in transcript_entries_from_messages(messages) {
         let _ = events.send(WorkerEvent::TranscriptEntry(entry));
     }
-    first_user
+    // A persisted `/name` outranks the first user message in the tab
+    // precedence (`session_tab_title`: name > first user > file stem), so a
+    // named session never needs the title scan: skip it entirely instead of
+    // streaming a paged session's skipped prefix (and its file IO) for a
+    // value the title ignores.
+    let named = session
+        .with_session_manager(|storage| storage.session_name())
+        .await
+        .flatten()
+        .is_some();
+    if named {
+        return None;
+    }
+    session.first_user_text().await
 }
 
 /// Announce the session now live in the worker as `WorkerEvent::SessionAttached`
@@ -1060,8 +1165,10 @@ pub fn transcript_entries_from_messages(
                 }
             }
             Message::ToolResult(result) => {
-                if let Some(index) = pending_tools.remove(&result.tool_call_id) {
-                    let output = result
+                // The text the result renders: shared by the paired and the
+                // orphan arm below.
+                let result_output = || {
+                    result
                         .content
                         .iter()
                         .filter_map(|block| match block {
@@ -1069,7 +1176,10 @@ pub fn transcript_entries_from_messages(
                             _ => None,
                         })
                         .collect::<Vec<_>>()
-                        .join("\n");
+                        .join("\n")
+                };
+                if let Some(index) = pending_tools.remove(&result.tool_call_id) {
+                    let output = result_output();
                     if let Some(ChatEntry::ToolExecution {
                         output: slot,
                         is_error: slot_error,
@@ -1092,6 +1202,33 @@ pub fn transcript_entries_from_messages(
                         *slot_images =
                             std::sync::Arc::new(tool_images_from_blocks(&result.content));
                     }
+                } else {
+                    // The call is not in this message run: a paged page
+                    // boundary cut the assistant tool call from its result
+                    // (the tail page starts with the result; an older
+                    // load-more chunk ends with the call). Dropping the
+                    // result lost it from the transcript for good, so render
+                    // it as a SETTLED card keyed by its call id. Its display
+                    // identity is complete: the result record carries the
+                    // tool name, and the arguments arrive when the page with
+                    // the call is prepended (`prepend_older_entries` merges
+                    // the two cards by call id).
+                    replayed.push(ChatEntry::ToolExecution {
+                        call_id: Some(result.tool_call_id.clone()),
+                        tool_name: result.tool_name.clone(),
+                        args: std::sync::Arc::new(
+                            serde_json::Value::Object(serde_json::Map::new()),
+                        ),
+                        output: std::sync::Arc::from(result_output()),
+                        is_error: result.is_error,
+                        blocked: false,
+                        duration_ms: result.duration_ms,
+                        pending: false,
+                        details: result.details.clone().map(std::sync::Arc::new),
+                        started_at: None,
+                        preview: None,
+                        images: std::sync::Arc::new(tool_images_from_blocks(&result.content)),
+                    });
                 }
             }
         }

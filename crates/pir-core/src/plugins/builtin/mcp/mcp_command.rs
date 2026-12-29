@@ -135,10 +135,7 @@ impl McpPlugin {
     ) -> Vec<String> {
         let mut lines = Vec::new();
         for problem in &report.failed {
-            let line = format!(
-                "[ext] MCP server \"{}\" failed to start: {}",
-                problem.server, problem.message
-            );
+            let line = problem.diagnostic_line();
             crate::ext_diag!("{line}");
             lines.push(line);
         }

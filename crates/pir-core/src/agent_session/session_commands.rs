@@ -1749,20 +1749,6 @@ fn phone_tree_json(manager: &SessionManager) -> JsonValue {
 }
 
 #[cfg(feature = "phone")]
-fn phone_user_message_text(message: &Message) -> String {
-    let Message::User(user) = message else {
-        return String::new();
-    };
-    user.content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-#[cfg(feature = "phone")]
 fn phone_path_suggestions(cwd: &Path, command: &JsonValue) -> JsonValue {
     let query = command
         .get("query")
@@ -2148,26 +2134,27 @@ impl AgentSession {
         before: Option<usize>,
         count: Option<usize>,
     ) -> Result<HostReply, String> {
-        let messages = self.transcript_json().await;
-        let total = messages.len();
         let count = count
             .unwrap_or(SNAPSHOT_MESSAGE_WINDOW)
             .clamp(1, EARLIER_MESSAGE_PAGE_MAX);
         // `before` is the index (in the full transcript) of the oldest message
-        // the client currently holds.
-        let end = before
-            .map(|before| before.min(total))
-            .unwrap_or_else(|| total.saturating_sub(SNAPSHOT_MESSAGE_WINDOW));
-        let start = end.saturating_sub(count);
-        let page = messages[start..end].to_vec();
+        // the client currently holds; without it the page ends one snapshot
+        // window before the newest message. The projection page serializes
+        // only the requested interval instead of building the whole
+        // transcript first.
+        let end = match before {
+            Some(before) => crate::session_manager::projection::PageEnd::Before(before),
+            None => crate::session_manager::projection::PageEnd::FromTail(SNAPSHOT_MESSAGE_WINDOW),
+        };
+        let page = self.transcript_json_page(end, count).await;
         Ok(HostReply::broadcast_event(serde_json::json!({
             "type": "earlier-messages",
             "sessionWorkerId": "parent-session",
-            "messages": page,
-            "startIndex": start,
-            "endIndex": end,
-            "hasMore": start > 0,
-            "totalMessageCount": total,
+            "messages": page.messages,
+            "startIndex": page.start,
+            "endIndex": page.end,
+            "hasMore": page.start > 0,
+            "totalMessageCount": page.total,
         })))
     }
 
@@ -2210,20 +2197,42 @@ impl AgentSession {
             }
             "get_tree" | "tree" => self.phone_tree_command().await,
             "get_entries" => {
+                let since = command.get("since").and_then(JsonValue::as_str);
                 let entries = self
                     .with_session_manager(|manager| {
+                        // Whole-session read, aligned with the RPC handler
+                        // (`RpcServerState::handle_get_entries`): widen a
+                        // tail-first session first, so `since` may name a
+                        // prefix entry and the client never receives a
+                        // silently truncated entry list.
+                        crate::coding_agent::session_resolve::ensure_full_transcript(manager)
+                            .map_err(|error| format!("cannot read the full session: {error}"))?;
                         // Borrowed resident entries: `entries()` deep-clones
                         // every stored message just for `to_value` to copy it
                         // again. Serializing the borrowed `Arc<FileEntry>`
                         // views produces the same array with no typed clone.
-                        let entries = JsonValue::Array(
-                            manager
-                                .resident_entries()
+                        // `since` resolves on the entry metadata BEFORE
+                        // serializing: with a cursor only the entries after it
+                        // are needed.
+                        let resident: Vec<_> = manager
+                            .resident_entries()
+                            .iter()
+                            .filter(|entry| !entry.is_header())
+                            .collect();
+                        let skip = if let Some(since) = since {
+                            let index = resident
                                 .iter()
-                                .filter(|entry| !entry.is_header())
-                                .map(|entry| {
-                                    serde_json::to_value(entry.as_ref()).unwrap_or(JsonValue::Null)
-                                })
+                                .position(|entry| entry.id() == Some(since))
+                                .ok_or_else(|| format!("Entry not found: {since}"))?;
+                            index + 1
+                        } else {
+                            0
+                        };
+                        let entries = JsonValue::Array(
+                            resident
+                                .into_iter()
+                                .skip(skip)
+                                .filter_map(|entry| serde_json::to_value(entry.as_ref()).ok())
                                 .collect(),
                         );
                         let mut data = serde_json::Map::with_capacity(2);
@@ -2234,34 +2243,28 @@ impl AgentSession {
                                 .leaf_id()
                                 .map_or(JsonValue::Null, |leaf| JsonValue::String(leaf.to_owned())),
                         );
-                        JsonValue::Object(data)
+                        Ok::<_, String>(JsonValue::Object(data))
                     })
                     .await
-                    .ok_or_else(|| "no attached session storage".to_owned())?;
+                    .ok_or_else(|| "no attached session storage".to_owned())??;
                 Ok(HostReply::data(entries))
             }
             "get_fork_messages" => {
                 let messages = self
                     .with_session_manager(|manager| {
-                        manager
-                            .build_context_entries_with_ids()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|(_, message)| matches!(message, Message::User(_)))
-                            .filter_map(|(entry_id, message)| {
-                                let text = phone_user_message_text(&message);
-                                if text.trim().is_empty() {
-                                    return None;
-                                }
-                                Some(serde_json::json!({
-                                    "entryId": entry_id,
-                                    "text": text,
-                                }))
-                            })
-                            .collect::<Vec<_>>()
+                        // Fork points are the session's RAW entries, not the
+                        // post-compaction context projection: the walk is
+                        // shared with the RPC handler
+                        // (`RpcServerState::handle_get_fork_messages`), so a
+                        // pre-compaction user turn stays a fork point and
+                        // custom/bash records (projected as `User` with no
+                        // entry id) stay out.
+                        crate::coding_agent::session_resolve::ensure_full_transcript(manager)
+                            .map_err(|error| format!("cannot read the full session: {error}"))?;
+                        Ok::<_, String>(crate::agent_session::fork_messages(manager))
                     })
                     .await
-                    .ok_or_else(|| "no attached session storage".to_owned())?;
+                    .ok_or_else(|| "no attached session storage".to_owned())??;
                 Ok(HostReply::data(serde_json::json!({ "messages": messages })))
             }
             "get_last_assistant_text" => Ok(HostReply::data(serde_json::json!({

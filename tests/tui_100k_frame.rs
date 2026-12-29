@@ -25,7 +25,8 @@ use pir::tui::renderers::{
 use pir::tui::stdin_buffer::WriteLog;
 use pir::tui::terminal::{
     apply_custom_render_result, commit_live_stream_batch, entry_render_revision,
-    finalize_streaming_segments_tracked, regular_window_start, shared_chat_component,
+    finalize_streaming_segments_tracked, finalize_streaming_segments_tracked_from,
+    raw_stale_band_floor, regular_window_start, rerender_stale_raw_in_band, shared_chat_component,
     sync_windowed_band_tracked, tail_window_start, window_payload_bytes, ChatBlockCache,
     CustomRenderResult, EntryDelta, LiveStreamBatch, LiveStreamCommit, PayloadScanWork,
     TranscriptWindow, TRANSCRIPT_TAIL_BYTES, TRANSCRIPT_WINDOW_MAX_BYTES,
@@ -649,6 +650,210 @@ fn regular_tail_planning_skips_payload_rescans() {
     );
 }
 
+/// The 64-entry block byte summaries behind `window_bytes` / `tail_start` are
+/// an acceleration, not a redefinition: every accelerated query must equal the
+/// brute-force per-entry walk byte for byte.
+///
+/// Covers all four partial-edge shapes (both edges unaligned, one aligned, a
+/// whole-block-multiple range), zero-byte entries, the exact-fit budget
+/// boundary (`== budget` still fits), the newest entry alone exceeding the
+/// budget, the `max_entries` floor, and the cache's block maintenance across
+/// growth (new blocks), truncation (a half block) and in-place mutation (a
+/// stale summary would show up immediately).
+#[test]
+fn block_summed_window_planning_matches_brute_force() {
+    fn entry(index: usize) -> ChatEntry {
+        // Sizes spread budget boundaries at different offsets inside a block:
+        // empty entries, single bytes, a 63-byte line and ~120..320-byte ones.
+        match index % 6 {
+            0 => ChatEntry::User(String::new()),
+            1 => ChatEntry::User("a".to_string()),
+            2 => ChatEntry::User("b".repeat(63)),
+            3 => ChatEntry::User(format!("row {index:06}")),
+            _ => ChatEntry::User("c".repeat(120 + (index * 37) % 200)),
+        }
+    }
+
+    /// Both block edges plus the 64-entry block boundaries around them.
+    fn boundaries(len: usize) -> Vec<usize> {
+        let mut boundaries = vec![
+            0, 1, 2, 63, 64, 65, 66, 127, 128, 129, 130, 190, 191, 192, 193,
+        ];
+        boundaries.push(len.saturating_sub(1));
+        boundaries.push(len);
+        boundaries.retain(|&boundary| boundary <= len);
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        boundaries
+    }
+
+    fn check_window_bytes(window: &mut TranscriptWindow, entries: &[ChatEntry]) {
+        let boundaries = boundaries(entries.len());
+        for &start in &boundaries {
+            for &end in &boundaries {
+                if start > end {
+                    continue;
+                }
+                assert_eq!(
+                    window.payload_window_bytes(entries, start, end),
+                    window_payload_bytes(entries, start, end),
+                    "window_bytes([{start}, {end})) must equal the per-entry sum \
+                     over {} entries",
+                    entries.len()
+                );
+            }
+        }
+    }
+
+    fn check_tail_start(window: &mut TranscriptWindow, entries: &[ChatEntry]) {
+        let mut suffix = 0usize;
+        let mut budgets = vec![0usize, 1, 2, 63, 64, 65, 127, 128, 4096, usize::MAX];
+        // Every suffix-sum boundary of the newest blocks, +-1: an exact fit,
+        // one byte short and one byte of slack all select a different start.
+        for count in 0..entries.len() {
+            suffix +=
+                window_payload_bytes(entries, entries.len() - 1 - count, entries.len() - count);
+            if count < 72 {
+                budgets.push(suffix.saturating_sub(1));
+                budgets.push(suffix);
+                budgets.push(suffix.saturating_add(1));
+            }
+        }
+        budgets.push(suffix.saturating_sub(1));
+        budgets.push(suffix);
+        budgets.sort_unstable();
+        budgets.dedup();
+        for &max_entries in &[
+            1usize,
+            2,
+            63,
+            64,
+            65,
+            127,
+            128,
+            TRANSCRIPT_WINDOW_MAX_ENTRIES,
+            1000,
+        ] {
+            for &budget in &budgets {
+                assert_eq!(
+                    window.payload_tail_start(entries, max_entries, budget),
+                    tail_window_start(entries, 0, max_entries, budget),
+                    "tail_start over {} entries (max_entries {max_entries}, budget {budget})",
+                    entries.len()
+                );
+            }
+        }
+    }
+
+    let mut window = TranscriptWindow::new();
+    // Empty transcript: both planners answer 0.
+    assert_eq!(window.payload_window_bytes(&[], 0, 0), 0);
+    assert_eq!(window.payload_tail_start(&[], 512, 1024), 0);
+
+    let mut entries: Vec<ChatEntry> = (0..200).map(entry).collect();
+    check_window_bytes(&mut window, &entries);
+    check_tail_start(&mut window, &entries);
+
+    // Grow past a block boundary: the appended blocks start as zero-byte sums.
+    entries.extend((200..270).map(entry));
+    check_window_bytes(&mut window, &entries);
+    check_tail_start(&mut window, &entries);
+
+    // In-place mutations at block edges: the block sums must follow the leaves.
+    entries[63] = ChatEntry::User("m".repeat(5_000));
+    entries[64] = ChatEntry::User(String::new());
+    entries[129] = ChatEntry::User("n".repeat(700));
+    entries[191] = ChatEntry::User("o".repeat(30_000));
+    check_window_bytes(&mut window, &entries);
+    check_tail_start(&mut window, &entries);
+
+    // Shrink into the middle of a block.
+    entries.truncate(130);
+    check_window_bytes(&mut window, &entries);
+    check_tail_start(&mut window, &entries);
+}
+
+/// The block-summed tail planner must reproduce the brute-force
+/// `tail_window_start` through the real sync path, after the edits the delta
+/// contract names: a one-entry tail mutation, a distant oversized mutation
+/// that moves the byte boundary, an append and a shrink. A block summary left
+/// stale by `refresh_entry` / `ensure_len` would surface as a different start.
+#[test]
+fn cached_tail_planning_matches_brute_force_across_edits() {
+    fn entry(index: usize) -> ChatEntry {
+        if index % 97 == 0 {
+            ChatEntry::User(format!("big {index} {}", "x".repeat(300 * 1024)))
+        } else {
+            ChatEntry::User(format!("row {index:06}"))
+        }
+    }
+
+    let mut entries: Vec<ChatEntry> = (0..1500).map(entry).collect();
+    let mut window = TranscriptWindow::new();
+    let mut epoch = 0u64;
+
+    let before = 0usize;
+    let mut current = window.regular_start_tracked(&entries, before, Some(epoch));
+    assert_eq!(
+        current,
+        regular_window_start(&entries, before),
+        "the first plan must match the brute-force tail"
+    );
+    assert!(current > 0, "1500 entries must materialize a bounded tail");
+
+    // One mutated entry at the live end.
+    entries[1499] = ChatEntry::User("moved tail".to_string());
+    epoch += 1;
+    let mut delta = EntryDelta::default();
+    delta.note_changed(1499);
+    let before = current;
+    current = window.regular_start_tracked_with_delta(&entries, before, Some(epoch), Some(delta));
+    assert_eq!(
+        current,
+        regular_window_start(&entries, before),
+        "a tail mutation must keep the cached plan identical to the brute-force walk"
+    );
+
+    // A distant mutation that jumps the byte budget boundary by megabytes.
+    entries[1400] = ChatEntry::User(format!("huge {}", "h".repeat(3 * 1024 * 1024)));
+    epoch += 1;
+    let mut delta = EntryDelta::default();
+    delta.note_changed(1400);
+    let before = current;
+    current = window.regular_start_tracked_with_delta(&entries, before, Some(epoch), Some(delta));
+    assert_eq!(
+        current,
+        regular_window_start(&entries, before),
+        "a distant oversized mutation must move the cached plan exactly like the \
+         brute-force walk"
+    );
+
+    // Append: the new blocks enter the tail plan.
+    let old_len = entries.len();
+    entries.extend((old_len..old_len + 20).map(entry));
+    epoch += 1;
+    let mut delta = EntryDelta::default();
+    delta.note_appended(old_len);
+    let before = current;
+    current = window.regular_start_tracked_with_delta(&entries, before, Some(epoch), Some(delta));
+    assert_eq!(
+        current,
+        regular_window_start(&entries, before),
+        "an append must keep the cached plan identical to the brute-force walk"
+    );
+
+    // Shrink: the last block is truncated mid-block.
+    entries.truncate(1200);
+    epoch += 1;
+    let before = current;
+    current = window.regular_start_tracked_with_delta(&entries, before, Some(epoch), None);
+    assert_eq!(
+        current,
+        regular_window_start(&entries, before),
+        "a shrink must keep the cached plan identical to the brute-force walk"
+    );
+}
+
 /// R1-L4-008: `sync_windowed_band_tracked` short-circuits the
 /// `ChatContainer::set_entries` install when neither the slice nor its
 /// revision moved; a changed entry installs exactly once.
@@ -1103,15 +1308,9 @@ fn entry_delta_revalidation_is_constant_and_seam_visible() {
     assert!(window.last_payload_work().revision_scans > 0);
 
     entries[511] = heavy_tool_entry(511, "moved");
-    window.sync_tracked_with_delta(
-        &entries,
-        &core,
-        Some(1),
-        Some(EntryDelta {
-            changed: Some((511, 512)),
-            appended_from: None,
-        }),
-    );
+    let mut delta = EntryDelta::default();
+    delta.changed = Some((511, 512));
+    window.sync_tracked_with_delta(&entries, &core, Some(1), Some(delta));
     let changed = window.last_payload_work();
     assert_eq!(
         changed.revision_scans, 1,
@@ -1139,6 +1338,106 @@ fn entry_delta_revalidation_is_constant_and_seam_visible() {
         PayloadScanWork::default(),
         "the settled should_install must not add revision scans"
     );
+}
+
+/// P2-2: two one-entry mutations at opposite ends of a 1000-entry transcript
+/// must not revalidate everything between them. The delta used to collapse
+/// every mutation into one `(min_start, max_end)` box, so `note_changed(5)`
+/// followed by `note_changed(995)` re-read 991 entries; the sparse range set
+/// re-reads exactly the two mutated entries.
+#[test]
+fn entry_delta_sparse_ranges_do_not_amplify() {
+    let mut entries: Vec<ChatEntry> = (0..1000)
+        .map(|index| heavy_tool_entry(index, "same"))
+        .collect();
+    let (core, _chat) = test_core();
+    let mut window = TranscriptWindow::new();
+    window.sync_tracked(&entries, &core, Some(0));
+
+    entries[5] = heavy_tool_entry(5, "moved");
+    entries[995] = heavy_tool_entry(995, "moved");
+    let mut delta = EntryDelta::default();
+    delta.note_changed(5);
+    delta.note_changed(995);
+    assert_eq!(
+        delta.changed_ranges(),
+        &[(5, 6), (995, 996)],
+        "the two mutations must stay exact ranges, not one bounding box"
+    );
+    assert_eq!(
+        delta.changed,
+        Some((5, 996)),
+        "the bounding box summary must cover both ranges"
+    );
+    window.sync_tracked_with_delta(&entries, &core, Some(1), Some(delta));
+    let work = window.last_payload_work();
+    assert_eq!(
+        work.revision_scans, 2,
+        "only the two mutated entries may be re-read, not the box between them: {work:?}"
+    );
+    assert_eq!(work.entries_measured, 2, "{work:?}");
+}
+
+/// The append tail overlaps the live entry's own `note_changed` on every
+/// streamed turn. The cache must merge the two spans and refresh that entry
+/// once, not twice (the one-entry-change work contract).
+#[test]
+fn entry_delta_append_overlapping_a_note_refreshes_once() {
+    let mut entries: Vec<ChatEntry> = (0..10)
+        .map(|index| heavy_tool_entry(index, "same"))
+        .collect();
+    let (core, _chat) = test_core();
+    let mut window = TranscriptWindow::new();
+    window.sync_tracked(&entries, &core, Some(0));
+
+    entries.push(heavy_tool_entry(10, "new"));
+    let mut delta = EntryDelta::default();
+    delta.note_appended(10);
+    delta.note_changed(10);
+    window.sync_tracked_with_delta(&entries, &core, Some(1), Some(delta));
+    let work = window.last_payload_work();
+    assert_eq!(
+        work.revision_scans, 1,
+        "append + note_changed on the same entry must merge: {work:?}"
+    );
+    assert_eq!(work.fingerprinted_entries, 1, "{work:?}");
+}
+
+/// P2-2: the sparse range set merges overlapping and ADJACENT notes (a run of
+/// per-entry deltas stays one range), keeps a lone or contained note exact,
+/// and degrades to one bounding box once more than four disjoint ranges are
+/// tracked (a superset: still correct, just the old coarser refresh).
+#[test]
+fn entry_delta_ranges_merge_adjacent_and_degrade() {
+    let mut delta = EntryDelta::default();
+    delta.note_range(10, 20);
+    assert_eq!(delta.changed_ranges(), &[(10, 20)]);
+    delta.note_changed(20); // adjacent
+    assert_eq!(delta.changed_ranges(), &[(10, 21)]);
+    delta.note_range(15, 18); // contained
+    assert_eq!(delta.changed_ranges(), &[(10, 21)]);
+    delta.note_range(8, 11); // overlapping
+    assert_eq!(delta.changed_ranges(), &[(8, 21)]);
+    assert_eq!(delta.changed, Some((8, 21)));
+
+    let mut sparse = EntryDelta::default();
+    for index in [0, 4, 8, 12] {
+        sparse.note_changed(index);
+    }
+    assert_eq!(
+        sparse.changed_ranges(),
+        &[(0, 1), (4, 5), (8, 9), (12, 13)],
+        "disjoint one-entry notes stay separate"
+    );
+    sparse.note_changed(16); // fifth disjoint range
+    assert_eq!(
+        sparse.changed_ranges(),
+        &[(0, 17)],
+        "overflow collapses to the bounding box"
+    );
+    assert_eq!(sparse.changed, Some((0, 17)));
+    assert!(!sparse.is_empty());
+    assert!(EntryDelta::default().is_empty());
 }
 
 fn assistant_message(text: &str) -> AssistantMessage {
@@ -1195,6 +1494,80 @@ fn assistant_done_publishes_only_the_rewritten_tail_range() {
         "the finalize delta must re-read only the rewritten tail entry: {:?}",
         window.last_payload_work()
     );
+}
+
+/// The bounded finalize: the event loop remembers the turn's FIRST live
+/// segment (`live_turn_start`) and passes it as the scan floor, so
+/// `AssistantDone` examines only the turn's tail instead of walking a
+/// 100k-entry transcript. The scan work is the outcome's `scanned` counter;
+/// it must be identical at 1k and 100k entries.
+#[test]
+fn assistant_done_finalize_scan_is_bounded_at_100k_entries() {
+    fn bounded_work(prefix: usize) -> (usize, Option<(usize, usize)>, usize) {
+        let mut entries: Vec<ChatEntry> = (0..prefix)
+            .map(|index| ChatEntry::User(format!("row {index:05}")))
+            .collect();
+        entries.push(ChatEntry::Streaming {
+            live: true,
+            thinking: String::new(),
+            text: "the reply".to_string(),
+        });
+        let outcome = finalize_streaming_segments_tracked_from(
+            &mut entries,
+            Some(assistant_message("the reply")),
+            Some(prefix),
+        );
+        assert_eq!(outcome.finalized, 1);
+        (outcome.scanned, outcome.changed, entries.len())
+    }
+
+    let small = bounded_work(1_000);
+    let huge = bounded_work(100_000);
+    assert_eq!(small.0, 1, "only the live tail entry is examined");
+    assert_eq!(huge.0, 1, "the scan must not follow the transcript prefix");
+    assert_eq!(
+        small.0, huge.0,
+        "finalize scan work is O(turn tail), not O(transcript)"
+    );
+    assert_eq!(huge.1, Some((100_000, 100_001)));
+    assert_eq!(huge.2, 100_001);
+}
+
+/// `Idle` with no live segment this turn (`live_turn_start == None`) does ZERO
+/// scanning: it must never fall back to a whole-transcript walk.
+#[test]
+fn idle_finalize_without_a_live_turn_scans_nothing_at_100k() {
+    let mut entries: Vec<ChatEntry> = (0..100_000)
+        .map(|index| ChatEntry::User(format!("row {index:05}")))
+        .collect();
+    let outcome = finalize_streaming_segments_tracked_from(&mut entries, None, None);
+    assert_eq!(outcome.finalized, 0);
+    assert_eq!(
+        outcome.scanned, 0,
+        "Idle with no live turn must not scan the transcript"
+    );
+    assert_eq!(outcome.changed, None);
+    assert_eq!(entries.len(), 100_000);
+}
+
+/// A tool-only turn appends its assistant message even with
+/// `live_turn_start == None` (same shape as the unbounded path), still without
+/// scanning the transcript.
+#[test]
+fn assistant_done_without_a_live_turn_appends_without_scanning() {
+    let mut entries: Vec<ChatEntry> = (0..100_000)
+        .map(|index| ChatEntry::User(format!("row {index:05}")))
+        .collect();
+    let outcome = finalize_streaming_segments_tracked_from(
+        &mut entries,
+        Some(assistant_message("tool only")),
+        None,
+    );
+    assert_eq!(outcome.finalized, 0);
+    assert_eq!(outcome.scanned, 0);
+    assert_eq!(outcome.changed, None);
+    assert_eq!(entries.len(), 100_001);
+    assert!(matches!(entries.last(), Some(ChatEntry::Assistant(_))));
 }
 
 /// P2-03 end-to-end: a settled Raw default-shell block whose only change is
@@ -1406,9 +1779,11 @@ fn custom_render_result_publishes_the_entry_and_installs() {
 
     let mut delta = EntryDelta::default();
     let epoch = AtomicU64::new(0);
+    let mut indices = std::collections::HashMap::new();
     let changed = apply_custom_render_result(
         &scheduler,
         &mut entries,
+        &mut indices,
         CustomRenderResult {
             entry_key: key,
             token,
@@ -1419,6 +1794,11 @@ fn custom_render_result_publishes_the_entry_and_installs() {
         &epoch,
     );
     assert!(changed, "the result must replace the cached lines");
+    assert_eq!(
+        indices.get(&key).copied(),
+        Some(0),
+        "the applied result must populate the entry-index cache"
+    );
     assert_eq!(
         delta.changed,
         Some((0, 1)),
@@ -1442,6 +1822,109 @@ fn custom_render_result_publishes_the_entry_and_installs() {
     assert!(
         lines.join("\n").contains("rendered body"),
         "the custom renderer output must reach the block rows: {lines:?}"
+    );
+}
+
+/// The custom render index cache (`apply_custom_render_result`'s
+/// `entry_key -> position` map): the second result for the same payload must
+/// land through the cached slot, a moved entry must be found again by the
+/// fallback scan, and a vanished owner must retire its slot instead of
+/// answering with a stale position.
+#[test]
+fn custom_render_index_cache_tracks_moves_and_drops_dead_slots() {
+    let payload = Arc::new(serde_json::json!({"customType": "demo", "value": 2}));
+    let key = Arc::as_ptr(&payload) as u64;
+    let generation = Theme::generation();
+    let notice = |text: &str| ChatEntry::Notice {
+        kind: NoticeKind::Status,
+        text: text.to_string(),
+    };
+    let custom_entry = || ChatEntry::Raw {
+        call_id: None,
+        lines: vec!["default body".to_string()],
+        render: Some(RawRender::Custom(RawCustomRender {
+            payload: Arc::clone(&payload),
+            custom_type: "demo".to_string(),
+            is_message: false,
+            expanded: false,
+            width: 80,
+            theme_generation: generation,
+        })),
+    };
+    let mut entries = vec![notice("a"), notice("b"), custom_entry()];
+    let mut indices = std::collections::HashMap::new();
+    let mut delta = EntryDelta::default();
+    let epoch = AtomicU64::new(0);
+    let scheduler = RenderScheduler::<u64>::new(Duration::ZERO);
+    let mut apply = |scheduler: &RenderScheduler<u64>,
+                     entries: &mut Vec<ChatEntry>,
+                     indices: &mut std::collections::HashMap<u64, usize>,
+                     width: usize,
+                     body: &str| {
+        let inputs = RenderInputs::entry(width, generation, false);
+        scheduler.note_dirty(&key);
+        let signal = scheduler.signal(&key);
+        assert!(scheduler.request(
+            key,
+            RendererKind::Entry,
+            inputs,
+            signal,
+            Some(Arc::clone(&payload))
+        ));
+        let due = scheduler.take_due(Instant::now());
+        assert_eq!(due.len(), 1, "one request per apply");
+        apply_custom_render_result(
+            scheduler,
+            entries,
+            indices,
+            CustomRenderResult {
+                entry_key: key,
+                token: due[0].token,
+                inputs,
+                outcome: CustomRenderOutcome::Lines(vec![body.to_string()]),
+            },
+            &mut delta,
+            &epoch,
+        )
+    };
+
+    // First result: no cached slot, one scan, cache written back.
+    assert!(apply(&scheduler, &mut entries, &mut indices, 80, "first"));
+    assert_eq!(indices.get(&key).copied(), Some(2));
+    assert!(matches!(
+        &entries[2],
+        ChatEntry::Raw { lines, .. } if lines.as_slice() == ["first".to_string()]
+    ));
+
+    // Second result: served by the validated cached slot.
+    assert!(apply(&scheduler, &mut entries, &mut indices, 81, "second"));
+    assert_eq!(indices.get(&key).copied(), Some(2));
+    assert!(matches!(
+        &entries[2],
+        ChatEntry::Raw { lines, .. } if lines.as_slice() == ["second".to_string()]
+    ));
+
+    // A shift the caller did not announce (a prepend that moves the entry
+    // from 2 to 3) makes the cached position point at a different entry: the
+    // validation rejects it and the fallback scan relocates the owner.
+    entries.insert(0, notice("prepended"));
+    assert!(apply(&scheduler, &mut entries, &mut indices, 82, "third"));
+    assert_eq!(
+        indices.get(&key).copied(),
+        Some(3),
+        "the stale slot must be replaced by the rescanned position"
+    );
+    assert!(matches!(
+        &entries[3],
+        ChatEntry::Raw { lines, .. } if lines.as_slice() == ["third".to_string()]
+    ));
+
+    // The owner is gone: the result is rejected and the slot retired.
+    entries.remove(3);
+    assert!(!apply(&scheduler, &mut entries, &mut indices, 83, "never"));
+    assert!(
+        !indices.contains_key(&key),
+        "a result whose entry vanished must not leave a cached position behind"
     );
 }
 
@@ -1707,4 +2190,261 @@ fn reset_window_defensive_branch_clears_installed_key() {
         window.should_install(&[], 0),
         "the reset branch must forget the outgoing installed key"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Stale-Raw re-render pass: bounded to the materialized band
+// ---------------------------------------------------------------------------
+
+/// A renderer-produced Raw block as the live path stamps it: cached lines plus
+/// the render inputs (`width` / palette generation / expansion) they answer.
+fn stale_raw_tool(index: usize, width: usize, theme_generation: u64) -> ChatEntry {
+    let call_id = format!("call-{index:06}");
+    ChatEntry::Raw {
+        call_id: Some(call_id.clone()),
+        lines: vec![format!("tool {index:06} @{width}")],
+        render: Some(RawRender::Tool(RawToolRender {
+            call_id: Some(call_id),
+            tool_name: "bash".to_string(),
+            args: Arc::new(serde_json::json!({ "command": "true" })),
+            output: Arc::from("ok"),
+            is_error: false,
+            blocked: false,
+            details: None,
+            expanded: false,
+            width,
+            theme_generation,
+            shell: Some(ToolRenderShell::Default),
+            pending: false,
+            images: Arc::new(Vec::new()),
+            image_lines: Arc::new(Vec::new()),
+        })),
+    }
+}
+
+/// The provenance width a Raw block's cached lines were rendered under.
+fn raw_provenance_width(entry: &ChatEntry) -> Option<usize> {
+    match entry {
+        ChatEntry::Raw {
+            render: Some(RawRender::Tool(tool)),
+            ..
+        } => Some(tool.width),
+        _ => None,
+    }
+}
+
+/// Rebuild a stale Raw block the way the live renderer would for `width`.
+fn rerendered_raw(provenance: &RawRender, call_id: Option<&str>, width: usize) -> ChatEntry {
+    let RawRender::Tool(mut tool) = provenance.clone() else {
+        unreachable!("the fixture only builds tool Raw blocks")
+    };
+    tool.width = width;
+    ChatEntry::Raw {
+        call_id: call_id.map(str::to_string),
+        lines: vec![format!("rerendered @{width}")],
+        render: Some(RawRender::Tool(tool)),
+    }
+}
+
+/// 100k entries with K = 1000 renderer-produced Raw blocks, all rendered under
+/// width 80. A width move must re-render AT MOST the stale Raw blocks of the
+/// materialized band (the old pass ran the extension renderer — up to its 2 s
+/// callback deadline — for each of the 1000 blocks, on every resize).
+#[test]
+fn stale_raw_pass_renders_only_the_materialized_band() {
+    let total = 100_000usize;
+    let mut entries: Vec<ChatEntry> = (0..total)
+        .map(|index| {
+            if index % 100 == 0 {
+                stale_raw_tool(index, 80, 7)
+            } else {
+                ChatEntry::User(format!("row {index:06}"))
+            }
+        })
+        .collect();
+
+    // Before the first window sync the origin is still 0, but the planner
+    // will materialize a bounded TAIL: the pass must not start at entry 0.
+    let before_first_sync = raw_stale_band_floor(total, 0, false, true, false);
+    assert_eq!(
+        before_first_sync,
+        total - 2 * TRANSCRIPT_WINDOW_MAX_ENTRIES,
+        "a 100k following transcript must not plan the stale pass from entry 0"
+    );
+
+    // The installed tail band of a following 100k session.
+    let band_start = total - TRANSCRIPT_WINDOW_MAX_ENTRIES;
+    assert!(
+        band_start > 0,
+        "fixture: the tail band starts inside history"
+    );
+    let band_raw = (band_start..total).filter(|index| index % 100 == 0).count();
+    let stale_total = total / 100;
+    assert!(
+        band_raw > 0 && band_raw < stale_total / 10,
+        "fixture: the band must hold only a small share of the {stale_total} \
+         stale blocks (got {band_raw})"
+    );
+    let inside_raw = (band_start..total)
+        .find(|index| index % 100 == 0)
+        .expect("fixture: the band holds a Raw block");
+
+    let mut calls = 0usize;
+    let changed = rerender_stale_raw_in_band(
+        &mut entries,
+        band_start,
+        100,
+        7,
+        false,
+        |provenance, call_id, _lines| {
+            calls += 1;
+            rerendered_raw(provenance, call_id, 100)
+        },
+    );
+    assert!(
+        calls <= band_raw,
+        "the width move must re-render at most the band's stale Raw blocks: \
+         {calls} calls for {band_raw} band blocks"
+    );
+    assert_eq!(
+        calls, band_raw,
+        "every stale block inside the band renders exactly once"
+    );
+    let (first, last) = changed.expect("the band's stale blocks must be rebuilt");
+    assert!(
+        first >= band_start && last <= total,
+        "the rebuilt range must stay inside the band: {first}..{last} \
+         vs {band_start}..{total}"
+    );
+
+    // Above the band nothing ran: those blocks keep their stale provenance
+    // (which is what rebuilds them when the window materializes them again)
+    // and their old lines.
+    assert_eq!(
+        raw_provenance_width(&entries[0]),
+        Some(80),
+        "a band-external Raw must not be re-rendered by the width move"
+    );
+    assert_eq!(
+        raw_provenance_width(&entries[inside_raw]),
+        Some(100),
+        "the first Raw inside the band must be rebuilt for the new width"
+    );
+
+    // A settled second pass over the same band calls no renderer.
+    let settled = rerender_stale_raw_in_band(
+        &mut entries,
+        band_start,
+        100,
+        7,
+        false,
+        |provenance, call_id, _lines| {
+            calls += 1;
+            rerendered_raw(provenance, call_id, 100)
+        },
+    );
+    assert_eq!(settled, None, "a settled band must not rebuild");
+    assert_eq!(calls, band_raw, "no renderer call on a settled band");
+}
+
+/// The other half of the contract: the blocks the band-limited pass skips are
+/// NOT lost — their provenance rebuilds them for the new width when the window
+/// scrolls back and materializes them again (the `band_moved` re-run).
+#[test]
+fn stale_raw_rerenders_when_the_band_scrolls_back() {
+    let total = 100_000usize;
+    let mut entries: Vec<ChatEntry> = (0..total)
+        .map(|index| {
+            if index % 100 == 0 {
+                stale_raw_tool(index, 80, 7)
+            } else {
+                ChatEntry::User(format!("row {index:06}"))
+            }
+        })
+        .collect();
+    let mut calls = 0usize;
+    let band_raw = |start: usize| (start..total).filter(|index| index % 100 == 0).count();
+    let render_band = |entries: &mut Vec<ChatEntry>, band_start: usize, calls: &mut usize| {
+        rerender_stale_raw_in_band(
+            entries,
+            band_start,
+            100,
+            7,
+            false,
+            |provenance, call_id, _lines| {
+                *calls += 1;
+                rerendered_raw(provenance, call_id, 100)
+            },
+        )
+    };
+
+    // Width move while the tail band is on screen: only its blocks run.
+    let tail = total - TRANSCRIPT_WINDOW_MAX_ENTRIES;
+    assert!(render_band(&mut entries, tail, &mut calls).is_some());
+    assert_eq!(calls, band_raw(tail), "only the tail band renders");
+
+    // The user pages back to the top of history: the window origin moves to
+    // 0, the old Raw blocks are materialized again, and the band move re-runs
+    // the pass over them — the ones still stale render now.
+    let changed = render_band(&mut entries, 0, &mut calls);
+    assert!(
+        changed.is_some(),
+        "scrolling back over stale Raw blocks must rebuild them"
+    );
+    assert_eq!(
+        calls,
+        band_raw(0),
+        "the scroll-back pass renders exactly the previously skipped blocks"
+    );
+    assert_eq!(
+        raw_provenance_width(&entries[0]),
+        Some(100),
+        "the oldest Raw must be rebuilt for the new width once materialized"
+    );
+
+    // Scrolling back and forth again is free: every block answers the key.
+    assert_eq!(render_band(&mut entries, tail, &mut calls), None);
+    assert_eq!(render_band(&mut entries, 0, &mut calls), None);
+    assert_eq!(
+        calls,
+        band_raw(0),
+        "a rebuilt band never re-renders on later band moves"
+    );
+}
+
+/// The band floor must never claim a top above the materialized content: a
+/// scrolled (or held) fullscreen band can legitimately start at entry 0 (the
+/// user paged to the top of history), and small transcripts are materialized
+/// whole.
+#[test]
+fn stale_raw_band_floor_follows_the_materialized_origin() {
+    let total = 100_000usize;
+    // Scrolled fullscreen band at the top of history: everything is on screen.
+    assert_eq!(raw_stale_band_floor(total, 0, true, false, false), 0);
+    // Following fullscreen view whose band was materialized from entry 0 (a
+    // search reveal holds the top there): the prefix is on screen.
+    assert_eq!(raw_stale_band_floor(total, 0, true, true, true), 0);
+    // Scrolled fullscreen band whose origin already sits in history.
+    assert_eq!(
+        raw_stale_band_floor(total, 42_000, true, false, false),
+        42_000
+    );
+    // Never-planned following fullscreen band: a bounded tail.
+    assert_eq!(
+        raw_stale_band_floor(total, 0, true, true, false),
+        total - 2 * TRANSCRIPT_WINDOW_MAX_ENTRIES
+    );
+    // Regular (main-screen) mode always plans the regular tail.
+    assert_eq!(
+        raw_stale_band_floor(total, 0, false, false, false),
+        total - 2 * TRANSCRIPT_WINDOW_MAX_ENTRIES
+    );
+    // Small transcripts are materialized whole.
+    assert_eq!(raw_stale_band_floor(300, 0, true, true, false), 0);
+    assert_eq!(raw_stale_band_floor(300, 0, false, false, false), 0);
+    // A plan that keeps the previous origin (under two windows, so the whole
+    // transcript is materialized) must not skip the head either.
+    assert_eq!(raw_stale_band_floor(600, 0, false, false, false), 0);
+    // A stale origin past the end (a transcript reset) clamps to the end.
+    assert_eq!(raw_stale_band_floor(10, 42, true, false, false), 10);
 }

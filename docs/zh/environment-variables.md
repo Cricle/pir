@@ -140,7 +140,7 @@
 | `PIR_FOREMAN_STRICT_EXIT` | "未经校验的运行不算成功"的独立作业形式：从未写入 journal 或未达到 `VERIFIED` 的运行会以非零码退出（见 [`foreman.md`](foreman.md)） |
 | `PI_PHONE_CUSTOM_EVENTS` | 逗号分隔的额外命名空间事件列表，phone relay 会将其转发给设备。由无引擎依赖的 `pir-builtin-phone` crate 解析，因此 relay 与客户端不会对被接受的名称产生分歧；空/未设置时不转发任何事件 |
 | `PI_PHONE_SESSION_POOL_EXECUTABLE` | Phone session pool 启动其子 session 所用的可执行文件（未设置/空白 = 运行中的二进制）。让所有者可以传入自己的镜像，而不必改动进程中所有其他 session 共享的进程级环境 |
-| `PI_PHONE_SERVER_URL` / `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` / `PI_PHONE_DEVICE_NAME` / `PI_PHONE_DEVICE_ID` | 命令行省略时 `/phone-start` 的默认值：server URL、device token（`PI_PHONE_DEVICE_TOKEN` 优先于 `PI_PHONE_TOKEN`）、device name 和 device id。显式位置参数、`--token`/`--server`/`--url` 或持久化的 `<agent dir>/phone-device.json` 会覆盖它们。缺少 URL 或 token 是错误，而非静默无操作 |
+| `PI_PHONE_SERVER_URL` / `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` / `PI_PHONE_DEVICE_NAME` / `PI_PHONE_DEVICE_ID` | 命令行省略时 `/phone-start` 的默认值：server URL、device token（`PI_PHONE_DEVICE_TOKEN` 优先于 `PI_PHONE_TOKEN`）、device name 和 device id。显式参数与 flag 会覆盖它们；持久化的 `<agent dir>/phone-device.json` 只在没有提供 device id/name 时补这两个值，永远不会补 URL 或 token。缺少 URL 或 token 是错误，而非静默无操作 |
 | `PI_TOOL_REPAIR_DEBUG` | 任何非空值都会打开 `tool-repair` builtin 的调试诊断（上游 `src/index.ts:25`）。空或未设置保持关闭 |
 | `PI_PHONE_CHILD` | Phone session pool 在它启动的每个子进程上设置的标记，使空闲消息路径能区分池化子进程与父 session。由 pir 设置，不作为用户配置读取 |
 | `PI_SUBAGENTS_PI_CODING_AGENT_PACKAGE_ROOT` | `pi-subagents` extension 在无法从 `process.argv[1]` 或 `import.meta.resolve` 找到宿主 pi package 时查询的环境变量覆盖。pir 导出自己的物化根目录（`<agent dir>/pir/host-pi-package`），使独立 runner 能加载 SDK 入口；可将其设为指向不同的宿主 package |

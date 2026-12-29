@@ -1054,6 +1054,20 @@ pub(crate) struct ToolRenderDigest<'a> {
     partial: bool,
 }
 
+/// `call_id` → `(transcript index, digest)` for the extension tool renderer's
+/// visible output (see [`install_tool_render`]): the digest of the renderer
+/// inputs the block AT THAT INDEX was last rendered from.
+///
+/// The index is part of the value, not just the key: a provider can reuse a
+/// call id after its earlier block settled, and
+/// [`upsert_pending_tool_entry`] then appends a NEW pending card for the same
+/// id. A digest cached for the earlier block must not answer for the new card
+/// (the final `ToolUpdate` would be skipped and the card would stay empty), so
+/// the gate compares the cached block index with the call's CURRENT block; the
+/// normal same-block case (stream snapshots of one call) still hits.
+#[doc(hidden)]
+pub type ToolRenderDigests = std::collections::HashMap<String, (usize, u64)>;
+
 /// The tool-call payload both render paths paint.
 pub(crate) struct ToolRenderPayload {
     call_id: Option<String>,
@@ -1476,7 +1490,11 @@ pub(crate) enum WorkerEvent {
         cursor: Option<u64>,
         failed: bool,
     },
-    AssistantDone(pir_core::ai::types::AssistantMessage),
+    /// The turn's finalized assistant message, shared with the agent loop's
+    /// `TurnEnd`/`LoopResult` (no deep clone per turn). A registered markdown
+    /// transformer clones it in the event loop; the common no-transformer
+    /// build hands the same `Arc` to the transcript entry.
+    AssistantDone(std::sync::Arc<pir_core::ai::types::AssistantMessage>),
     /// Live streaming text delta (upstream message_start/delta events mapped
     /// onto the in-progress assistant transcript entry).
     StreamDelta {
@@ -2657,6 +2675,37 @@ pub(crate) struct RunServices<'a> {
 /// channel a burst of full-tail snapshots.
 #[doc(hidden)]
 pub const LIVE_BASH_UPDATE_THROTTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Minimum spacing between two RENDERER-BACKED partial tool updates for the
+/// same call.
+///
+/// A partial `ToolUpdate` carries every streamed snapshot of a tool call
+/// (live bash output, edit progress, MCP progress), and with a registered JS
+/// tool renderer each one used to invoke `invoke_renderer_sync` on the TUI
+/// thread — a deep copy of the payload plus up to the 2 s callback deadline.
+/// The TUI never needs more than a handful of repaints per second while a
+/// tool streams, so partials are coalesced through [`ToolRenderThrottle`]: the
+/// FIRST partial (and any update carrying an error / blocked phase / moved
+/// render inputs) renders immediately, the rest replace a single pending
+/// payload that the event loop flushes at its own deadline. Final updates
+/// (`partial: false`) are never throttled.
+pub(crate) const TOOL_PARTIAL_RENDER_WINDOW: Duration = Duration::from_millis(150);
+
+/// Maximum number of due partial tool renders ONE flush installs.
+///
+/// The throttle window above coalesces each CALL's stream, but a single
+/// `flush_tool_renders` used to install EVERY call whose window closed at
+/// once: with up to 8 concurrent calls and one `invoke_renderer_sync` per
+/// call (a mailbox spin plus up to the 2 s callback deadline) that is a ~16 s
+/// stall of the TUI thread, with no heartbeat between the installs. A budget
+/// of 2 caps one flush at two renderer runs (~4 s worst case, well under the
+/// 10 s watchdog threshold) and still drains an 8-call burst in four loop
+/// iterations: the leftover due payloads keep `next_due_in` at `Some(0)`, so
+/// the loop repaints the frame, services input and flushes again immediately
+/// — and every install beats the UI heartbeat. 4 would halve the iteration
+/// count but leave an ~8 s worst-case stall, close enough to the watchdog
+/// threshold and to the user's patience to be indistinguishable from a hang.
+pub(crate) const TOOL_RENDER_FLUSH_BUDGET: usize = 2;
 
 /// Rolling window the live `!`-bash snapshots retain: 2× the truncation cap,
 /// the same window the bash tool's capture keeps (`ShellCapture::keep`). The

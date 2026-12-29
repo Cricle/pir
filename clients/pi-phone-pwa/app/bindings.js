@@ -30,6 +30,7 @@ import { detailStateKey } from "./messages.js";
 import {
   autoResizeTextarea,
   closeTokenModal,
+  copyText,
   isNearBottom,
   scheduleComposerLayoutSync,
   scrollMessagesToBottom,
@@ -40,30 +41,6 @@ import {
   updateComposerState,
   storeToken,
 } from "./ui.js";
-
-async function copyText(text) {
-  const value = String(text ?? "");
-  if (!value) return false;
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    // Clipboard API needs a secure context; fall back to the legacy path.
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = value;
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 function moveAutocompleteSelection(delta) {
   const count = state.autocompleteItems.length;

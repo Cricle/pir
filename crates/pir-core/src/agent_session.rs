@@ -68,6 +68,14 @@ mod compaction_settings;
 pub use compaction_settings::{settings_compaction_config, threshold_model_for};
 mod diagnostics;
 mod events;
+// The raw-entry fork-point walk shared by the RPC handler and the phone
+// passthrough (`get_fork_messages`), so the two hosts cannot drift apart on
+// what counts as a fork point (see the module docs). Gated like its two
+// consumers: neither host exists in a slim build.
+#[cfg(any(feature = "rpc", feature = "phone"))]
+mod fork_points;
+#[cfg(any(feature = "rpc", feature = "phone"))]
+pub(crate) use fork_points::fork_messages;
 #[cfg(feature = "extensions")]
 pub mod ext_session_ops;
 mod inbox;
@@ -260,7 +268,9 @@ pub(crate) use compact::{compaction_details, compaction_result_wire};
 use events::{emit_session_event_to, CompactionRunGuard};
 use inbox::Inbox;
 use models::parse_thinking_level;
-use notifications::{content_text, emit_plugin_event, report_plugin_diagnostic};
+use notifications::{
+    content_text, emit_plugin_event, emit_plugin_event_in_place, report_plugin_diagnostic,
+};
 use prompt_input::{transform_prompt_input_host, PromptInputTransform};
 use providers::restore_session_virtual_models;
 // Hosts that resolve a resumed session's recorded model BEFORE the constructor

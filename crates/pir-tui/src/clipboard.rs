@@ -788,12 +788,40 @@ pub fn read_image() -> Option<ClipboardImage> {
         powershell_wsl_image,
         native_image,
     )
-    .or_else(super::clipboard_image::read_windows_png_image)?;
+    .or_else(windows_png_image_fallback)?;
     if !is_supported_image_mime_type(&image.mime_type) {
         image.bytes = convert_image_to_png(&image.bytes)?;
         image.mime_type = "image/png".to_owned();
     }
     Some(image)
+}
+
+/// Native-Windows PowerShell PNG fallback, gated on the clipboard actually
+/// advertising a format that retry can read.
+///
+/// The retry spawns `powershell.exe` with `System.Windows.Forms` /
+/// `System.Drawing` loaded, measured at ~1.7 s on a warm host — paid on EVERY
+/// paste while it ran unconditionally, including a plain-text paste (the
+/// common case), where it then answered "no image" and the text was inserted
+/// 2 s late. `IsClipboardFormatAvailable` is a cheap Win32 format query that
+/// needs no clipboard open, so the retry only pays its startup cost when an
+/// image can exist. A file-list or text-only clipboard skips it.
+///
+/// Non-Windows hosts have no such retry (`read_windows_png_image` is
+/// `cfg(windows)`), so the hook is a no-op there.
+fn windows_png_image_fallback() -> Option<ClipboardImage> {
+    #[cfg(windows)]
+    {
+        if super::clipboard_image::clipboard_has_image_format() {
+            super::clipboard_image::read_windows_png_image()
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// `wl-paste --list-types` then `wl-paste --type <selected> --no-newline`.

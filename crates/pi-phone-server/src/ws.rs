@@ -15,8 +15,12 @@ use crate::outbound::{outbound_channel, OutboundSender};
 use crate::protocol::{
     json_line, AgentEnvelope, AgentHello, ClientEnvelope, ModelDescriptor, SessionDescriptor,
 };
-use crate::registry::{ClientId, PendingReply};
+use crate::registry::{AttachRejection, AttachRequest, ClientId, PendingReply};
 use crate::state::AppState;
+use crate::store::{
+    SessionBatchReport, SessionDeleteOutcome, SessionDiscardReason, SessionOfflineReport,
+    SessionWriteOutcome, SessionWriter,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
@@ -214,29 +218,98 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
         let _ = writer.await;
         return;
     };
-    for session_id in &stale_session_ids {
-        let _ = state
-            .store
-            .mark_sessions_offline(&auth.user_id, std::slice::from_ref(session_id));
+    // Fencing identity for every store write this connection makes. Registry
+    // connection ids are monotonic, so a superseded socket sorts below the
+    // reconnect that replaced it and its writes are discarded by the store
+    // instead of landing on rows the successor already owns.
+    let session_writer = state.store.writer(connection_id);
+    if !stale_session_ids.is_empty() {
+        // One write transaction for the whole stale set (each per-id call
+        // committed with immediate durability), then one registry lock. A
+        // single undecodable row fails the whole batch, so retry per id:
+        // otherwise every stale session stays persisted as online. The mark is
+        // fenced by this connection's writer, so a stale socket cannot flip a
+        // row its successor already owns offline.
+        match state.store.mark_sessions_offline_if_current(
+            &auth.user_id,
+            session_writer,
+            &stale_session_ids,
+        ) {
+            Ok(report) => log_offline_report("stale-session offline mark", &report),
+            Err(error) => {
+                tracing::warn!(
+                    sessions = stale_session_ids.len(),
+                    "batch stale-session offline mark failed; retrying per session: {error}"
+                );
+                for id in &stale_session_ids {
+                    match state.store.mark_sessions_offline_if_current(
+                        &auth.user_id,
+                        session_writer,
+                        std::slice::from_ref(id),
+                    ) {
+                        Ok(report) => log_offline_report("stale-session offline mark", &report),
+                        Err(error) => {
+                            tracing::warn!("stale-session offline mark failed for {id}: {error}");
+                        }
+                    }
+                }
+            }
+        }
         let mut registry = state.registry.write().await;
-        registry.remove_pending_for_session(session_id);
+        registry.remove_pending_for_sessions(&stale_session_ids);
     }
-    if let Err(error) =
-        state
-            .store
-            .upsert_sessions_batch(&auth.user_id, &hello.device_id, &hello.sessions, true)
-    {
-        tracing::warn!("batch session upsert failed: {error}");
-        for descriptor in &hello.sessions {
-            if let Err(error) =
-                state
-                    .store
-                    .upsert_session(&auth.user_id, &hello.device_id, descriptor, true)
-            {
-                tracing::warn!("session upsert failed for {}: {error}", descriptor.id);
+    let mut deleted_session_ids: Vec<String> = Vec::new();
+    match state.store.upsert_sessions_batch_if_current(
+        &auth.user_id,
+        &hello.device_id,
+        session_writer,
+        &hello.sessions,
+        true,
+    ) {
+        Ok(report) => {
+            log_batch_report(&report);
+            deleted_session_ids = report.discarded_deleted_ids;
+        }
+        Err(error) => {
+            // A bad row fails the whole transaction, so retry per descriptor;
+            // each retry stays fenced and a discarded row is simply skipped.
+            tracing::warn!("batch session upsert failed: {error}");
+            for descriptor in &hello.sessions {
+                match state.store.upsert_session_if_current(
+                    &auth.user_id,
+                    &hello.device_id,
+                    session_writer,
+                    descriptor,
+                    true,
+                ) {
+                    Ok(SessionWriteOutcome::Written { .. }) => {}
+                    Ok(SessionWriteOutcome::Discarded(reason)) => {
+                        if reason == SessionDiscardReason::Deleted {
+                            deleted_session_ids
+                                .push(format!("{}:{}", hello.device_id, descriptor.id));
+                        }
+                        tracing::debug!(
+                            device_id = hello.device_id.as_str(),
+                            session_id = descriptor.id.as_str(),
+                            ?reason,
+                            "hello session upsert discarded"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!("session upsert failed for {}: {error}", descriptor.id);
+                    }
+                }
             }
         }
     }
+    // `register_device` mirrored every descriptor into the live registry
+    // before the store decided. A `UserDeleted`/`LegacyDeleted` row stays
+    // deleted (sticky), so those registry entries are ghosts: drop them so
+    // they cannot be counted, subscribed or offered as a selection. The
+    // catalog broadcast below (after `hello-ok`) reflects the removal; the
+    // removed sessions' subscribers get `session-gone` from
+    // `remove_session_id` itself.
+    drop_deleted_sessions_from_registry(&state, &deleted_session_ids).await;
     let _ = state.store.touch_device(&hello.device_id);
     state
         .store
@@ -255,6 +328,40 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
         return;
     }
     broadcast_catalog(&state, &auth.user_id).await;
+
+    // A phone that is still subscribed to one of this device's sessions kept
+    // its subscription across the reconnect, but the relay forwards no
+    // transcript itself and used to ask for a fresh snapshot only on
+    // `session-select`. Frames the agent produced while the link was down
+    // (notably a turn completing on a POOL child) therefore left the selected
+    // view stale, with a spinner latched. Ask the just-registered connection
+    // for a snapshot of every session that still has subscribers; the agent
+    // turns this into `session-select` (pool children only) + `refresh`
+    // (`resync_client_lines`). `try_send` because the registry lock is held and
+    // a reconnect must not block on a full agent queue: a dropped request is
+    // repaired by the next select or status frame.
+    {
+        let registry = state.registry.read().await;
+        if registry.connection_is_current(&hello.device_id, connection_id) {
+            for session in registry.sessions.values() {
+                if session.device_id != hello.device_id || session.subscribers.is_empty() {
+                    continue;
+                }
+                let resync = json_line(json!({
+                    "type":"resync",
+                    "sessionId":session.local_id,
+                    "reason":"agent-reconnected"
+                }));
+                if tx.try_send(resync).is_err() {
+                    tracing::debug!(
+                        device_id = hello.device_id.as_str(),
+                        session_id = session.local_id.as_str(),
+                        "reconnect resync not queued (agent queue full or closed)"
+                    );
+                }
+            }
+        }
+    }
 
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -275,6 +382,7 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
                             &auth,
                             &hello.device_id,
                             connection_id,
+                            session_writer,
                             &text,
                         )
                         .await;
@@ -315,7 +423,21 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
         current
     };
     if cleanup_current {
-        let _ = state.store.mark_device_sessions_offline(&hello.device_id);
+        // Fenced by this connection's writer: a reconnect that registered
+        // after the registry check above has a newer writer, so its freshly
+        // (re)persisted rows are skipped instead of taken offline.
+        match state
+            .store
+            .mark_device_sessions_offline_if_current(&hello.device_id, session_writer)
+        {
+            Ok(report) => log_offline_report("device disconnect offline mark", &report),
+            Err(error) => {
+                tracing::warn!(
+                    device_id = hello.device_id.as_str(),
+                    "device session offline mark failed: {error}"
+                );
+            }
+        }
         state.store.audit(
             Some(&auth.user_id),
             "agent.disconnect",
@@ -333,6 +455,7 @@ async fn handle_agent_text(
     auth: &AuthContext,
     device_id: &str,
     connection_id: u64,
+    writer: SessionWriter,
     text: &str,
 ) {
     let Ok(envelope) = serde_json::from_str::<AgentEnvelope>(text) else {
@@ -464,6 +587,12 @@ async fn handle_agent_text(
                 }
                 let changed = {
                     let mut registry = state.registry.write().await;
+                    // A reconnect may have replaced this socket since the entry
+                    // check; a stale connection must not rewrite the catalog
+                    // row its successor already owns.
+                    if !registry.connection_is_current(device_id, connection_id) {
+                        return;
+                    }
                     match registry.upsert_session_limited(
                         &auth.user_id,
                         device_id,
@@ -483,10 +612,56 @@ async fn handle_agent_text(
                     }
                 };
                 if changed {
-                    let _ = state
-                        .store
-                        .upsert_session(&auth.user_id, device_id, &descriptor, true);
-                    broadcast_catalog(state, &auth.user_id).await;
+                    // Fenced by this connection: a status frame from a socket
+                    // a reconnect replaced between the registry check and this
+                    // write is discarded, never merged into the row its
+                    // successor owns. A discarded write changed no store state,
+                    // so no catalog broadcast is due.
+                    match state.store.upsert_session_if_current(
+                        &auth.user_id,
+                        device_id,
+                        writer,
+                        &descriptor,
+                        true,
+                    ) {
+                        Ok(SessionWriteOutcome::Written { .. }) => {
+                            broadcast_catalog(state, &auth.user_id).await;
+                        }
+                        Ok(SessionWriteOutcome::Discarded(SessionDiscardReason::Deleted)) => {
+                            // The row carries a sticky user-delete tombstone,
+                            // so the registry row this frame just upserted is
+                            // a ghost. Drop it (and its pending commands) and
+                            // refresh the catalog once so phones stop offering
+                            // it; no "success" catalog is sent.
+                            drop_deleted_sessions_from_registry(
+                                state,
+                                std::slice::from_ref(&catalog_id),
+                            )
+                            .await;
+                            broadcast_catalog(state, &auth.user_id).await;
+                        }
+                        Ok(SessionWriteOutcome::Discarded(reason)) => {
+                            // `StaleWriter` is not a deletion: a reconnect's
+                            // registry check already decided that path, so the
+                            // registry row is left alone.
+                            tracing::debug!(
+                                device_id,
+                                local_id,
+                                ?reason,
+                                "agent status store write discarded"
+                            );
+                        }
+                        Err(error) => {
+                            // The registry already reflects the frame; keep the
+                            // historical best-effort catalog refresh.
+                            tracing::warn!(
+                                device_id,
+                                local_id,
+                                "agent status store write failed: {error}"
+                            );
+                            broadcast_catalog(state, &auth.user_id).await;
+                        }
+                    }
                 }
             }
             // Mode-plugin plan/worker approvals are not extension dialogs:
@@ -571,6 +746,12 @@ async fn handle_agent_text(
                     };
                     let changed = {
                         let mut registry = state.registry.write().await;
+                        // Same stale-socket guard as the status metadata path:
+                        // a replaced connection must not patch the row its
+                        // successor just (re)registered.
+                        if !registry.connection_is_current(device_id, connection_id) {
+                            return;
+                        }
                         if !registry.sessions.contains_key(&catalog_id) {
                             false
                         } else {
@@ -587,11 +768,46 @@ async fn handle_agent_text(
                         }
                     };
                     if changed {
-                        let _ =
-                            state
-                                .store
-                                .upsert_session(&auth.user_id, device_id, &descriptor, true);
-                        broadcast_catalog(state, &auth.user_id).await;
+                        // Same fence as the status metadata path: a stale
+                        // snapshot must not patch the count of the row its
+                        // successor already (re)registered.
+                        match state.store.upsert_session_if_current(
+                            &auth.user_id,
+                            device_id,
+                            writer,
+                            &descriptor,
+                            true,
+                        ) {
+                            Ok(SessionWriteOutcome::Written { .. }) => {
+                                broadcast_catalog(state, &auth.user_id).await;
+                            }
+                            Ok(SessionWriteOutcome::Discarded(SessionDiscardReason::Deleted)) => {
+                                // Same sticky-delete handling as the status
+                                // path: the registry copy must not survive.
+                                drop_deleted_sessions_from_registry(
+                                    state,
+                                    std::slice::from_ref(&catalog_id),
+                                )
+                                .await;
+                                broadcast_catalog(state, &auth.user_id).await;
+                            }
+                            Ok(SessionWriteOutcome::Discarded(reason)) => {
+                                tracing::debug!(
+                                    device_id,
+                                    local_id,
+                                    ?reason,
+                                    "agent snapshot count write discarded"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    device_id,
+                                    local_id,
+                                    "agent snapshot count write failed: {error}"
+                                );
+                                broadcast_catalog(state, &auth.user_id).await;
+                            }
+                        }
                     }
                 }
             }
@@ -602,44 +818,95 @@ async fn handle_agent_text(
                     let mut registry = state.registry.write().await;
                     registry.take_pending_for(&forward_id, &auth.user_id, device_id, &catalog_id)
                 };
-                if let Some(pending) = pending {
-                    let mut corrected = payload;
-                    match pending.reply {
-                        crate::registry::PendingReply::Client {
-                            client_id,
-                            original_id,
-                        } => {
-                            if let Some(original) = original_id {
-                                if let Some(object) =
-                                    corrected.get_mut("payload").and_then(Value::as_object_mut)
-                                {
-                                    object.insert("id".to_owned(), Value::String(original));
-                                }
-                            }
-                            let line = json_line(corrected);
-                            let registry = state.registry.read().await;
-                            if let Some(client) = registry.clients.get(&client_id) {
-                                let _ = client.tx.try_send(line);
+                let Some(pending) = pending else {
+                    // An rpc response with no pending entry (timed out,
+                    // superseded, or a forged id) is origin-only: dropping it
+                    // here keeps it out of the status cache, the replay ring,
+                    // and every subscriber broadcast.
+                    tracing::debug!(
+                        device_id,
+                        local_id,
+                        forward_id,
+                        "unmatched rpc response dropped"
+                    );
+                    return;
+                };
+                let mut corrected = payload;
+                match pending.reply {
+                    crate::registry::PendingReply::Client {
+                        client_id,
+                        original_id,
+                    } => {
+                        if let Some(original) = original_id {
+                            if let Some(object) =
+                                corrected.get_mut("payload").and_then(Value::as_object_mut)
+                            {
+                                object.insert("id".to_owned(), Value::String(original));
                             }
                         }
-                        crate::registry::PendingReply::Http { tx } => {
-                            let _ = tx.send(corrected);
+                        let line = json_line(corrected);
+                        let registry = state.registry.read().await;
+                        if let Some(client) = registry.clients.get(&client_id) {
+                            let _ = client.tx.try_send(line);
                         }
                     }
-                    return;
+                    crate::registry::PendingReply::Http { tx } => {
+                        let _ = tx.send(corrected);
+                    }
                 }
+                return;
             }
+            // Only the status channel is cached for late subscribers; every
+            // other frame is relay-only. Serialize the cache line only for
+            // status (a snapshot is often hundreds of KiB and must not be
+            // serialized twice).
+            let status_line = if payload.get("channel").and_then(Value::as_str) == Some("server")
+                && payload.get("event").and_then(Value::as_str) == Some("status")
             {
-                let line = crate::protocol::json_line_ref(&payload);
+                Some(crate::protocol::json_line_ref(&payload))
+            } else {
+                None
+            };
+            // Phase 1 (registry lock, O(1)): re-check the connection, reserve
+            // this frame's (epoch, seq) and stamp it into the payload. Nothing
+            // is serialized here, so a multi-MiB snapshot cannot stall other
+            // users' registry reads.
+            let pending = {
                 let mut registry = state.registry.write().await;
-                registry.cache_frame(&catalog_id, &payload, &line);
-                let deliveries =
-                    registry.broadcast_frame_sequenced(&catalog_id, &payload, connection_id);
+                registry.begin_frame(device_id, &catalog_id, payload, connection_id)
+            };
+            let Some(frame) = pending else {
+                tracing::debug!(device_id, local_id, "agent frame dropped at begin");
+                return;
+            };
+            // Phase 2 (lock released): serialize once for replay + subscribers.
+            // The expensive part for snapshots, kept off the registry lock.
+            let line: Arc<str> = Arc::from(frame.payload.to_string());
+            // Phase 3 (registry lock): publish only if this frame is still the
+            // direct successor of the session's published cursor for the live
+            // connection. A stale or reordered frame drops without touching
+            // the status cache, replay ring or subscribers.
+            let committed = {
+                let mut registry = state.registry.write().await;
+                let reorder_drops = registry.frame_reorder_dropped();
+                let committed = registry.commit_frame(frame, line);
+                if committed.is_none() && registry.frame_reorder_dropped() > reorder_drops {
+                    Metrics::incr(&state.metrics.frame_reorder_dropped);
+                }
+                if committed.is_some() {
+                    // The cache mirrors what late subscribers may receive, so
+                    // only a frame that actually published may refresh it.
+                    if let Some(line) = &status_line {
+                        registry.cache_status_line(&catalog_id, line);
+                    }
+                }
+                committed
+            };
+            // Counters track published frames, not attempts: a frame dropped
+            // at phase 1 or 3 never reached the replay ring or a subscriber.
+            if let Some(deliveries) = committed {
                 Metrics::incr(&state.metrics.broadcast_frames);
-                state
-                    .metrics
-                    .broadcast_deliveries
-                    .fetch_add(deliveries as u64, std::sync::atomic::Ordering::Relaxed);
+                Metrics::add(&state.metrics.broadcast_deliveries, deliveries as u64);
             }
         }
         "session-upsert" => {
@@ -655,6 +922,9 @@ async fn handle_agent_text(
                 }
                 let changed = {
                     let mut registry = state.registry.write().await;
+                    if !registry.connection_is_current(device_id, connection_id) {
+                        return;
+                    }
                     match registry.upsert_session_limited(
                         &auth.user_id,
                         device_id,
@@ -681,27 +951,207 @@ async fn handle_agent_text(
                     "agent session upsert"
                 );
                 if changed {
-                    let _ = state
-                        .store
-                        .upsert_session(&auth.user_id, device_id, &descriptor, true);
-                    broadcast_catalog(state, &auth.user_id).await;
+                    // Only a fence-passing write may refresh the catalog; a
+                    // discarded one changed nothing (the successor's row wins).
+                    match state.store.upsert_session_if_current(
+                        &auth.user_id,
+                        device_id,
+                        writer,
+                        &descriptor,
+                        true,
+                    ) {
+                        Ok(SessionWriteOutcome::Written { .. }) => {
+                            broadcast_catalog(state, &auth.user_id).await;
+                        }
+                        Ok(SessionWriteOutcome::Discarded(SessionDiscardReason::Deleted)) => {
+                            // `session-upsert` has no `owns_session` gate, so
+                            // this is the one metadata frame that can re-add a
+                            // user-deleted session to the registry; drop it
+                            // again and refresh the catalog once.
+                            let catalog_id = format!("{device_id}:{}", descriptor.id);
+                            drop_deleted_sessions_from_registry(
+                                state,
+                                std::slice::from_ref(&catalog_id),
+                            )
+                            .await;
+                            broadcast_catalog(state, &auth.user_id).await;
+                        }
+                        Ok(SessionWriteOutcome::Discarded(reason)) => {
+                            tracing::debug!(
+                                device_id,
+                                session_id = descriptor.id.as_str(),
+                                ?reason,
+                                "agent session upsert discarded"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                device_id,
+                                session_id = descriptor.id.as_str(),
+                                "agent session upsert failed: {error}"
+                            );
+                            // Preserve the historical best-effort refresh: the
+                            // registry row is already updated.
+                            broadcast_catalog(state, &auth.user_id).await;
+                        }
+                    }
                 }
             }
         }
         "session-remove" => {
             if let Some(session_id) = envelope.session_id {
                 let catalog_id = format!("{device_id}:{session_id}");
-                let _ = state.store.soft_delete_session(&auth.user_id, &catalog_id);
                 {
                     let mut registry = state.registry.write().await;
+                    // A replaced connection must not delete the session its
+                    // successor may already own/report.
+                    if !registry.connection_is_current(device_id, connection_id) {
+                        return;
+                    }
                     registry.remove_session(device_id, &session_id);
                     registry.remove_pending_for_session(&catalog_id);
                 }
-                broadcast_catalog(state, &auth.user_id).await;
+                // The store tombstone is written outside the registry lock: a
+                // reconnect's `register_device` may interleave between the
+                // check above and this write, and the conditional delete
+                // discards a superseded writer instead of tombstoning the row
+                // the new connection just (re)persisted. `AlreadyDeleted` keeps
+                // the previous no-op fan-out; `Discarded(StaleWriter)` only
+                // concerns the store row — the registry row was already removed
+                // above under the connection check, so there is nothing left to
+                // broadcast.
+                match state
+                    .store
+                    .soft_delete_session_if_current(&auth.user_id, writer, &catalog_id)
+                {
+                    Ok(SessionDeleteOutcome::Deleted { .. })
+                    | Ok(SessionDeleteOutcome::AlreadyDeleted) => {
+                        broadcast_catalog(state, &auth.user_id).await;
+                    }
+                    Ok(SessionDeleteOutcome::Discarded(reason))
+                        if matches!(
+                            reason,
+                            SessionDiscardReason::CorruptWriter
+                                | SessionDiscardReason::CorruptSession
+                        ) =>
+                    {
+                        // The store row (including its persisted `online` flag)
+                        // was left untouched because it cannot be decoded, so
+                        // the catalog may keep offering it as online while the
+                        // registry row is already gone. Warn and refresh once
+                        // instead of silently swallowing the discard.
+                        tracing::warn!(
+                            device_id,
+                            session_id,
+                            ?reason,
+                            "agent session delete discarded on a corrupt store row; catalog may still show it online"
+                        );
+                        broadcast_catalog(state, &auth.user_id).await;
+                    }
+                    Ok(SessionDeleteOutcome::Discarded(reason)) => {
+                        tracing::debug!(
+                            device_id,
+                            session_id,
+                            ?reason,
+                            "agent session delete discarded"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            device_id,
+                            session_id,
+                            "agent session delete failed: {error}"
+                        );
+                        // Preserve the historical best-effort refresh: the
+                        // registry row is already gone.
+                        broadcast_catalog(state, &auth.user_id).await;
+                    }
+                }
             }
         }
         "pong" | "ping" => {}
         _ => {}
+    }
+}
+
+/// Drop catalog ids the store reports as user-deleted from the live registry.
+///
+/// The metadata paths (`hello`, `status`, `snapshot`, `session-upsert`)
+/// mirror a descriptor into the registry before the fenced store write
+/// decides. When that write answers `Discarded(Deleted)` the row carries a
+/// sticky `UserDeleted`/`LegacyDeleted` tombstone, so the in-memory copy is a
+/// ghost: counted against quotas, subscribable, and offered by the catalog
+/// while the store will never serve it. `remove_session_id` also updates the
+/// subscribers/online/cache counters, drops the id from its device, and sends
+/// `session-gone` to its subscribers; pending commands fail the same way.
+///
+/// The caller must not hold the registry lock, and the store must never be
+/// called from inside it (this helper takes only the registry lock).
+async fn drop_deleted_sessions_from_registry(state: &AppState, catalog_ids: &[String]) {
+    if catalog_ids.is_empty() {
+        return;
+    }
+    {
+        let mut registry = state.registry.write().await;
+        for catalog_id in catalog_ids {
+            registry.remove_session_id(catalog_id);
+            registry.remove_pending_for_session(catalog_id);
+        }
+    }
+    tracing::info!(
+        count = catalog_ids.len(),
+        "user-deleted sessions dropped from the live registry"
+    );
+}
+
+/// Log a fenced offline mark. Skips/corruption mean some stale rows stayed
+/// persisted as online (or an agent fence failed closed), so they are worth a
+/// warning; a clean tally stays at debug.
+fn log_offline_report(context: &'static str, report: &SessionOfflineReport) {
+    if report.skipped_stale > 0
+        || report.skipped_deleted > 0
+        || report.corrupt > 0
+        || report.missing > 0
+    {
+        tracing::warn!(
+            context,
+            changed = report.changed,
+            claimed = report.claimed,
+            skipped_stale = report.skipped_stale,
+            skipped_deleted = report.skipped_deleted,
+            missing = report.missing,
+            corrupt = report.corrupt,
+            "session offline mark partially applied"
+        );
+    } else {
+        tracing::debug!(
+            context,
+            changed = report.changed,
+            claimed = report.claimed,
+            "session offline mark applied"
+        );
+    }
+}
+
+/// Log the fenced hello batch upsert. Discarded rows are expected only when a
+/// stale connection raced a successor (or a deleted row is re-reported), so
+/// the tally is surfaced at warn but never broadcast.
+fn log_batch_report(report: &SessionBatchReport) {
+    if report.discarded_stale > 0 || report.discarded_deleted > 0 || report.corrupt > 0 {
+        tracing::warn!(
+            written = report.written,
+            revived = report.revived,
+            discarded_stale = report.discarded_stale,
+            discarded_deleted = report.discarded_deleted,
+            corrupt = report.corrupt,
+            "hello session batch partially applied"
+        );
+    } else {
+        tracing::debug!(
+            written = report.written,
+            revived = report.revived,
+            "hello sessions persisted"
+        );
     }
 }
 
@@ -798,16 +1248,7 @@ pub async fn client_ws(
 }
 
 fn token_active(state: &AppState, token_id: &str) -> bool {
-    let Ok(Some(token)) = state.store.find_token_by_id(token_id) else {
-        return false;
-    };
-    token.revoked_at.is_none()
-        && state
-            .store
-            .find_user_by_id(&token.user_id)
-            .ok()
-            .flatten()
-            .is_some_and(|user| user.disabled_at.is_none())
+    state.store.token_active(token_id).unwrap_or(false)
 }
 async fn client_loop(state: AppState, user_id: String, token_id: String, socket: WebSocket) {
     let (mut sender, mut receiver) = socket.split();
@@ -949,94 +1390,81 @@ async fn handle_client_text(
                 let _ = tx.try_send(server_error("session-not-found", "session not found"));
                 return;
             }
-            {
+            // Pre-serialize every control frame this selection may need. The
+            // registry call below queues them under ONE write lock, so a live
+            // frame broadcast by the agent cannot slip between the ack and the
+            // replay, and replay cannot duplicate or overtake live frames.
+            let selected_line = json_line(json!({
+                "channel": "sessions",
+                "event": "selected",
+                "data": { "sessionId": session_id }
+            }));
+            let gap_line = server_error(
+                "resume-gap",
+                "resume cursor is stale; a fresh snapshot follows",
+            );
+            let cursor = envelope.after_seq.zip(envelope.epoch);
+            let attached = {
                 let mut registry = state.registry.write().await;
-                let already_subscribed = registry
-                    .sessions
-                    .get(&session_id)
-                    .is_some_and(|session| session.subscribers.contains_key(&client_id));
-                let subscriber_count = registry
-                    .sessions
-                    .get(&session_id)
-                    .map(|session| session.subscribers.len())
-                    .unwrap_or(0);
-                if !already_subscribed && subscriber_count >= state.config.max_clients_per_session {
+                registry.attach_subscriber(AttachRequest {
+                    client_id,
+                    session_id: &session_id,
+                    previous_session: active_session.as_deref(),
+                    max_clients_per_session: state.config.max_clients_per_session,
+                    cursor,
+                    selected_ack: selected_line,
+                    gap_notice: gap_line,
+                })
+            };
+            let outcome = match attached {
+                Ok(outcome) => outcome,
+                Err(AttachRejection::UnknownClient) => {
+                    // The socket is already gone; nothing left to serve.
+                    return;
+                }
+                Err(AttachRejection::ClientLimit) => {
                     let _ = tx.try_send(server_error(
                         "session-client-limit",
                         "too many phones subscribed to this session",
                     ));
                     return;
                 }
-                // Subscribe to the NEW session before dropping the old one. If
-                // this selection is rejected (not online / quota), the client's
-                // current subscription stays intact and its previous transcript
-                // keeps working instead of being left with no session.
-                if registry.subscribe(client_id, &session_id).is_none() {
+                Err(AttachRejection::NotOnline) => {
                     tracing::debug!("session-select rejected (not online): {session_id}");
                     let _ = tx.try_send(server_error("session-not-found", "session is not online"));
                     return;
                 }
-                if let Some(old) = active_session.replace(session_id.clone()) {
-                    if old != session_id {
-                        registry.unsubscribe(client_id, &old);
-                    }
-                }
-                tracing::debug!("session-select accepted: {session_id}");
-            }
-            let cached = {
-                let registry = state.registry.read().await;
-                registry.sessions.get(&session_id).map(|session| {
-                    (
-                        session.cached_status.clone(),
-                        session.local_id.clone(),
-                        session.device_id.clone(),
-                    )
-                })
             };
-            // Acknowledge selection before cached frames so clients can update
-            // their active-session state even when they are not consuming the
-            // snapshot yet (and tests/clients can wait for this frame first).
-            let _ = tx.try_send(json_line(json!({
-                "channel": "sessions",
-                "event": "selected",
-                "data": { "sessionId": session_id }
-            })));
-            // Replay the frames the client missed since its cursor. The
-            // authoritative snapshot/resync below still runs, so a stale or
-            // out-of-ring cursor only costs one honest `resume-gap` notice.
-            if let (Some(after_seq), Some(epoch)) = (envelope.after_seq, envelope.epoch) {
-                let replay = {
-                    let registry = state.registry.read().await;
-                    registry.replay_after(&session_id, after_seq, epoch)
-                };
-                match replay {
-                    Some(frames) => {
-                        Metrics::add(&state.metrics.replayed_frames, frames.len() as u64);
-                        for frame in frames {
-                            let _ = tx.try_send(frame);
-                        }
-                    }
-                    None => {
-                        Metrics::incr(&state.metrics.replay_gaps);
-                        let _ = tx.try_send(server_error(
-                            "resume-gap",
-                            "resume cursor is stale; a fresh snapshot follows",
-                        ));
-                    }
-                }
+            tracing::debug!("session-select accepted: {session_id}");
+            // The cursor outcome was decided under the same lock that queued
+            // the frames; mirror it into the metrics now.
+            if outcome.gap {
+                Metrics::incr(&state.metrics.replay_gaps);
             }
-            if let Some((status, local_id, device_id)) = cached {
-                if let Some(status) = status {
-                    let _ = tx.try_send(status);
-                }
-                // Never serve transcript content from server memory: ask the
-                // owning agent for a fresh snapshot instead.
+            Metrics::add(&state.metrics.replayed_frames, outcome.replayed as u64);
+            *active_session = Some(session_id.clone());
+            if outcome.evicted {
+                // The outbound queue rejected the ack or a replayed frame: the
+                // client was detached and its close signal fired. Skip the
+                // resync; the browser reconnects and reselects for a snapshot.
+                tracing::debug!("session-select evicted slow client: {session_id}");
+                return;
+            }
+            // Never serve transcript content from server memory: ask the
+            // owning agent for a fresh snapshot instead. Clone the device
+            // sender under a short read lock and send outside it.
+            let resync = json_line(json!({
+                "type":"resync","sessionId":outcome.local_id,"reason":"client-joined"
+            }));
+            let device_tx = {
                 let registry = state.registry.read().await;
-                if let Some(device) = registry.devices.get(&device_id) {
-                    let _ = device.tx.try_send(json_line(json!({
-                        "type":"resync","sessionId":local_id,"reason":"client-joined"
-                    })));
-                }
+                registry
+                    .devices
+                    .get(&outcome.device_id)
+                    .map(|device| device.tx.clone())
+            };
+            if let Some(device_tx) = device_tx {
+                let _ = device_tx.try_send(resync);
             }
         }
         "refresh"
@@ -1344,7 +1772,7 @@ pub async fn request_agent(
     mut value: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let (device_id, local_id, online) = {
+    let (device_id, local_id, connection_id, online) = {
         let registry = state.registry.read().await;
         let session = registry
             .sessions
@@ -1353,12 +1781,44 @@ pub async fn request_agent(
         if session.user_id != user_id {
             return Err("session-not-found".to_owned());
         }
+        let connection_id = registry
+            .devices
+            .get(&session.device_id)
+            .map(|device| device.connection_id);
         (
             session.device_id.clone(),
             session.local_id.clone(),
+            connection_id,
             session.online,
         )
     };
+    // The registry can outlive the store row for a short window (a user
+    // delete racing an agent report, a hello whose eviction did not land):
+    // never forward an HTTP command for a session the catalog no longer
+    // serves. `get_session` answers `None` for a missing row and for a
+    // soft-deleted one (the tombstone is checked below the registry).
+    match state.store.get_session(user_id, session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            // Drop the registry ghost under the write lock, but only while
+            // the device connection that owned our snapshot is still current:
+            // a reconnect may have re-registered the session in the meantime.
+            let mut registry = state.registry.write().await;
+            if connection_id.is_none_or(|connection_id| {
+                registry.connection_is_current(&device_id, connection_id)
+            }) {
+                registry.remove_session_id(session_id);
+                registry.remove_pending_for_session(session_id);
+            }
+            return Err("session-not-found".to_owned());
+        }
+        Err(error) => {
+            // Fail closed: a store read error must not turn into a forward
+            // the catalog cannot account for.
+            tracing::warn!(session_id, "request-agent session lookup failed: {error}");
+            return Err("store-error".to_owned());
+        }
+    }
     if !online {
         return Err("agent-offline".to_owned());
     }
@@ -1413,9 +1873,25 @@ pub async fn request_agent(
     }
 }
 
-async fn broadcast_catalog(state: &AppState, user_id: &str) {
-    let catalog = json_line(build_catalog(state, user_id, None, 0, 50, None, None).await);
+pub(crate) async fn broadcast_catalog(state: &AppState, user_id: &str) {
+    // Count attempts, not successful fan-outs: the historical metric meant
+    // "a catalog broadcast was requested", and callers/tests size load from
+    // it even when no phone happens to be connected.
     Metrics::incr(&state.metrics.catalog_broadcasts);
+    // Nobody can receive it: skip the store page read and the 50-row
+    // serialize/fan-out entirely (status frames arrive at a high rate even
+    // when no phone is connected).
+    {
+        let registry = state.registry.read().await;
+        if !registry
+            .clients
+            .values()
+            .any(|client| client.user_id == user_id)
+        {
+            return;
+        }
+    }
+    let catalog = json_line(build_catalog(state, user_id, None, 0, 50, None, None).await);
     let registry = state.registry.read().await;
     for client in registry.clients.values() {
         if client.user_id == user_id {

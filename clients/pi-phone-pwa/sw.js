@@ -1,4 +1,9 @@
-const CACHE = "pi-phone-v95";
+const CACHE = "pi-phone-v96";
+// Asset paths are rooted at the registration scope, so a reverse-proxy mount
+// (`/phone-8787/`) precaches and falls back inside its own prefix instead of
+// the proxy root. At the relay root this is the empty string and the paths
+// below stay `/…`.
+const SCOPE = new URL(self.registration.scope).pathname.replace(/\/$/, "");
 const ASSETS = [
   "/",
   "/styles.css",
@@ -37,7 +42,7 @@ const ASSETS = [
   "/app/ui.js",
   "/manifest.webmanifest",
   "/icon.svg",
-];
+].map((path) => `${SCOPE}${path}`);
 const APP_SHELL = new Set(ASSETS);
 
 self.addEventListener("install", (event) => {
@@ -80,8 +85,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   // Mounted under a per-instance prefix (e.g. /phone-8787) when reverse-proxied.
-  const base = (self.PI_PHONE_BASE || new URL(self.registration.scope).pathname).replace(/\/$/, "");
-  const relative = url.pathname.startsWith(`${base}/`) ? url.pathname.slice(base.length) : url.pathname;
+  const relative = url.pathname.startsWith(`${SCOPE}/`) ? url.pathname.slice(SCOPE.length) : url.pathname;
   if (relative.startsWith("/api/") || relative === "/ws") return;
 
   const useNetworkFirst = request.mode === "navigate" || APP_SHELL.has(relative);
@@ -91,7 +95,7 @@ self.addEventListener("fetch", (event) => {
       updateCache(request).catch(async () => {
         const cached = await caches.match(request, { ignoreSearch: true });
         if (cached) return cached;
-        return caches.match("/");
+        return caches.match(`${SCOPE}/`);
       }),
     );
     return;
@@ -133,7 +137,9 @@ self.addEventListener("notificationclick", (event) => {
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
       const client = list.find((item) => "focus" in item) || list[0];
       if (!client) {
-        const target = sessionId ? `/?session=${encodeURIComponent(sessionId)}` : "/";
+        const target = sessionId
+          ? `${self.registration.scope}?session=${encodeURIComponent(sessionId)}`
+          : self.registration.scope;
         return self.clients.openWindow ? self.clients.openWindow(target) : undefined;
       }
       return Promise.resolve(client.focus?.() || client).then((focused) => {

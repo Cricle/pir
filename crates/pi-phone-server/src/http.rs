@@ -97,8 +97,21 @@ pub fn router(state: AppState) -> Router {
         .fallback(static_handler)
         .layer(cors)
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(trace_span))
         .with_state(state)
+}
+
+/// Request span for `TraceLayer` with the query string stripped.
+///
+/// The default span records the full URI, and `/ws?ticket=…` carries a
+/// single-use WebSocket credential that must never reach DEBUG logs.
+fn trace_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    tracing::debug_span!(
+        "request",
+        method = %request.method(),
+        uri = %request.uri().path(),
+        version = ?request.version(),
+    )
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -452,10 +465,38 @@ async fn delete_device(
                 registry.unregister_device(&id, None);
                 registry.remove_pending_for_device(&id);
             }
-            let _ = state.store.mark_device_sessions_offline(&id);
+            // Admin revoke: the cleanup must outrank every connection this
+            // process can still have open on the device. The current store
+            // epoch plus the maximum connection id does that (registry
+            // connection ids are monotonic and seeded below 2^53 so the PWA
+            // can round-trip them, leaving u64::MAX unreachable), so a status
+            // frame already in flight carries a lower writer and its upsert is
+            // discarded as stale instead of rewriting the row `online = true`
+            // after the device is gone. `revoke_device` also revokes the
+            // device's tokens, so no new connection can claim it and no
+            // legitimate writer ever sorts above this fence. Rows that are
+            // already deleted stay untouched.
+            match state
+                .store
+                .mark_device_sessions_offline_if_current(&id, state.store.writer(u64::MAX))
+            {
+                Ok(report) => tracing::debug!(
+                    device_id = id.as_str(),
+                    changed = report.changed,
+                    claimed = report.claimed,
+                    skipped_stale = report.skipped_stale,
+                    skipped_deleted = report.skipped_deleted,
+                    "device sessions marked offline"
+                ),
+                Err(error) => tracing::warn!(
+                    device_id = id.as_str(),
+                    "device session offline mark failed: {error}"
+                ),
+            }
             state
                 .store
                 .audit(Some(&auth.user_id), "device.revoke", Some(&id));
+            crate::ws::broadcast_catalog(&state, &auth.user_id).await;
             Json(json!({ "ok": true })).into_response()
         }
         // DELETE is idempotent: a device that is already revoked (but owned
@@ -563,8 +604,8 @@ async fn delete_session(
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    match state.store.soft_delete_session(&auth.user_id, &id) {
-        Ok(true) => {
+    match state.store.soft_delete_session_by_user(&auth.user_id, &id) {
+        Ok(crate::store::SessionDeleteOutcome::Deleted { .. }) => {
             {
                 let mut registry = state.registry.write().await;
                 if registry
@@ -579,9 +620,22 @@ async fn delete_session(
             state
                 .store
                 .audit(Some(&auth.user_id), "session.delete", Some(&id));
+            crate::ws::broadcast_catalog(&state, &auth.user_id).await;
             Json(json!({ "ok": true })).into_response()
         }
-        Ok(false) => error_response(
+        // A corrupt catalog row is not "session not found": the delete was
+        // refused because the relay cannot decode the row it would delete.
+        // Surface it as a store error so the failure is visible instead of
+        // masquerading as a missing session.
+        Ok(crate::store::SessionDeleteOutcome::Discarded(
+            crate::store::SessionDiscardReason::CorruptSession,
+        )) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store-error",
+            "session row is corrupt; delete refused",
+        ),
+        Ok(crate::store::SessionDeleteOutcome::AlreadyDeleted)
+        | Ok(crate::store::SessionDeleteOutcome::Discarded(_)) => error_response(
             StatusCode::NOT_FOUND,
             "session-not-found",
             "session not found",
@@ -626,26 +680,32 @@ async fn session_messages(
             let status = match error.as_str() {
                 "agent-offline" => StatusCode::SERVICE_UNAVAILABLE,
                 "session-not-found" => StatusCode::NOT_FOUND,
+                // `request_agent` fails closed when the store cannot verify
+                // the session; that is a relay-side failure, not a bad agent
+                // reply.
+                "store-error" => StatusCode::INTERNAL_SERVER_ERROR,
                 _ => StatusCode::BAD_GATEWAY,
             };
             return error_response(status, &error, &error);
         }
     };
-    let data = payload
-        .get("payload")
-        .and_then(|payload| payload.get("data"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let messages = data
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
+    // Move the messages array out of the owned agent reply instead of cloning
+    // it twice (a 10 MB transcript used to cost ~30 MB of copies per request).
+    let mut payload = payload;
+    let messages = payload
+        .pointer_mut("/payload/data/messages")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
         .unwrap_or_default();
     let total = messages.len();
     let limit = query.limit.unwrap_or(60).clamp(1, 200);
     let before = query.before.unwrap_or(total).min(total);
     let start = before.saturating_sub(limit);
-    let page = messages[start..before].to_vec();
+    let page: Vec<Value> = messages
+        .into_iter()
+        .skip(start)
+        .take(before.saturating_sub(start))
+        .collect();
     Json(json!({
         "messages": page,
         "hasMore": start > 0,
@@ -706,7 +766,15 @@ async fn list_models(
             Json(json!({ "models": data.get("models").cloned().unwrap_or(json!([])) }))
                 .into_response()
         }
-        Err(error) => error_response(StatusCode::BAD_GATEWAY, &error, &error),
+        Err(error) => {
+            // A relay-side store failure is not an agent-bad-gateway reply.
+            let status = if error == "store-error" {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            error_response(status, &error, &error)
+        }
     }
 }
 

@@ -216,6 +216,30 @@ fn open_paged_parses_only_the_bounded_tail_and_keeps_the_file_header() {
     );
 }
 
+#[test]
+fn widening_a_missing_session_file_keeps_the_resident_window() {
+    let fixture = fixture("widen-missing", 900);
+    let mut manager = SessionManager::open_paged(&fixture.path, 32 * 1024, 40).expect("paged open");
+    assert!(manager.is_paged(), "fixture must exceed the caps");
+    let before = entry_ids(manager.resident_entries());
+    assert!(!before.is_empty());
+
+    std::fs::remove_file(&fixture.path).expect("remove the session file");
+    let error = manager
+        .widen_to_full()
+        .expect_err("a missing session file must fail the widen");
+    assert!(error.to_string().contains("missing"), "{error}");
+    assert!(
+        manager.is_paged(),
+        "a failed widen must keep the paged manager instead of replacing it"
+    );
+    assert_eq!(
+        entry_ids(manager.resident_entries()),
+        before,
+        "the resident window must survive a failed widen"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. Page boundaries: no duplicate, no skip
 // ---------------------------------------------------------------------------

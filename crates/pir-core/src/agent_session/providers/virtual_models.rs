@@ -131,17 +131,18 @@ pub(in crate::agent_session) fn apply_virtual_model_overrides(
 /// (`pi.virtual-model-state` custom entries) into the provider registry's
 /// overlay so a resumed session keeps its virtual selection routable.
 ///
-/// A session opened TAIL-FIRST (`open_paged`) holds only its newest window
-/// resident; the skipped prefix is STREAMED here (one entry at a time, in file
-/// order) so a registration persisted before the window still restores —
-/// without materializing the transcript at construction time, which is exactly
-/// what the paged open exists to avoid.
+/// `prefix_entries` are the registration entries the caller already STREAMED
+/// out of a tail-first (`open_paged`) session's skipped prefix — the session
+/// build collects them in its ONE construction-time prefix pass, next to the
+/// recorded system declarations, so the same prefix is not parsed twice.
+/// Non-paged sessions pass an empty vec; resident entries are walked here.
 pub(in crate::agent_session) fn restore_session_virtual_models(
     registry: &ProviderRegistry,
     session: &Option<SessionManager>,
+    prefix_entries: Vec<crate::session_manager::FileEntry>,
 ) {
     if let Some(session) = session {
-        restore_virtual_models_from(registry, session);
+        restore_virtual_models_from_entries(registry, session, prefix_entries);
     }
 }
 
@@ -161,15 +162,34 @@ pub fn restore_virtual_models_from(
     registry: &ProviderRegistry,
     session: &SessionManager,
 ) -> Vec<(String, String)> {
-    let mut declared = Vec::new();
+    let mut prefix_entries = Vec::new();
     if session.is_paged() {
         // `for_each_prefix_entry` skips entries that fail to parse, like the
-        // full loader's `unparsed_raw` lines do.
+        // full loader's `unparsed_raw` lines do. Only registrations are kept:
+        // the walk streams a 100 MB prefix, and retaining message entries
+        // would defeat its bounded memory.
         let _ = session.for_each_prefix_entry(|entry| {
-            if let Some(key) = restore_virtual_model_entry(registry, &entry) {
-                declared.push(key);
+            if is_virtual_model_entry(&entry) {
+                prefix_entries.push(entry);
             }
         });
+    }
+    restore_virtual_models_from_entries(registry, session, prefix_entries)
+}
+
+/// The restore sequence over already-collected prefix registrations plus the
+/// resident window: prefix entries in FILE order first, then resident entries
+/// oldest first — the same order the two separate walks produced.
+fn restore_virtual_models_from_entries(
+    registry: &ProviderRegistry,
+    session: &SessionManager,
+    prefix_entries: Vec<crate::session_manager::FileEntry>,
+) -> Vec<(String, String)> {
+    let mut declared = Vec::new();
+    for entry in &prefix_entries {
+        if let Some(key) = restore_virtual_model_entry(registry, entry) {
+            declared.push(key);
+        }
     }
     // Borrowed walk: `entries()` cloned every resident entry (messages/tool
     // results included). The header cannot carry a registration, so skipping
@@ -183,6 +203,19 @@ pub fn restore_virtual_models_from(
         }
     }
     declared
+}
+
+/// Whether `entry` is a `pi.virtual-model-state` registration — the only entry
+/// kind [`restore_virtual_model_entry`] acts on (the construction-time prefix
+/// pass keeps only these instead of retaining every custom entry).
+pub(in crate::agent_session) fn is_virtual_model_entry(
+    entry: &crate::session_manager::FileEntry,
+) -> bool {
+    matches!(
+        entry,
+        crate::session_manager::FileEntry::Custom(custom)
+            if custom.custom_type == crate::ai::virtual_::VIRTUAL_MODEL_STATE_ENTRY
+    )
 }
 
 /// Restore one entry's virtual-model registration, when it is one (the shared

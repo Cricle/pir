@@ -83,8 +83,20 @@ pub struct PayloadScanWork {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EntryDelta {
-    /// `[start, end)` absolute entries replaced or mutated in place.
+    /// Bounding box `[start, end)` of every range in
+    /// [`Self::changed_ranges`]. Kept as the whole-delta summary, and as the
+    /// only description a driver-built literal delta carries (the cache then
+    /// falls back to it); the in-place mutation path records the exact ranges
+    /// so two distant one-entry edits do not revalidate everything between
+    /// them (P2-2).
     pub changed: Option<(usize, usize)>,
+    /// Exact mutated ranges, sorted, disjoint and non-adjacent (see
+    /// [`Self::note_range`]). Up to four fit inline; a fifth distinct range
+    /// collapses the set back into [`Self::changed`] — a superset, so the
+    /// cache stays correct at the old bounding-box cost.
+    pub(crate) changed_ranges: [(usize, usize); 4],
+    /// Number of valid entries in [`Self::changed_ranges`].
+    pub(crate) changed_range_count: u8,
     /// First absolute index of a contiguous append (`old_len..`).
     pub appended_from: Option<usize>,
 }
@@ -127,6 +139,12 @@ pub(crate) struct PayloadCache {
     /// per-entry rolling fingerprint instead of an O(band) pointer walk.
     pub(crate) payload_blocks: Vec<u64>,
     pub(crate) render_blocks: Vec<u64>,
+    /// Payload-byte sum of each 64-entry block, maintained next to the
+    /// revision summaries by [`PayloadCache::recompute_block`]. `window_bytes`
+    /// sums whole blocks in one read each and `tail_start` skips consumed
+    /// blocks from the tail; neither walks the materialized band entry by
+    /// entry per query (the old `[start, end)` loop and backward walk).
+    pub(crate) block_bytes: Vec<usize>,
     /// The entry epoch (`App::transcript_epoch`) each entry's cached revision
     /// / bytes were last validated against. A query in the same epoch skips the
     /// per-entry `entry_payload_revision` read entirely; a new epoch refreshes

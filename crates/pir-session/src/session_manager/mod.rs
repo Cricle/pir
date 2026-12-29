@@ -477,6 +477,12 @@ pub struct SessionManager {
     /// probe for "one projection per prompt": a prompt must not build the
     /// transcript twice when no compaction runs).
     projection_builds: AtomicU64,
+    /// Number of entries this manager has STREAMED out of a paged session's
+    /// skipped prefix (every `for_each_prefix_entry` / `find_prefix_entry`
+    /// call). Test/profiling probe: the tab title's first-user read must stop
+    /// at the first user entry instead of parsing the whole prefix, and a
+    /// named session must not scan it at all.
+    prefix_entries_visited: AtomicU64,
     /// PAGED mode (pir extension): the entries before the tail window stayed on
     /// disk and are NOT resident. See [`SessionManager::open_paged`].
     paged: Option<PagedWindow>,

@@ -50,4 +50,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+pir-builtin-phone = { workspace = true }
 tokio-tungstenite = "0.29"

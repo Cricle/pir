@@ -81,7 +81,10 @@ fn aes128gcm_round_trip_matches_rfc8291_layout() {
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pir_phone_server::push::{push_http_client, send, validate_push_endpoint, PushError, Vapid};
+use pir_phone_server::push::{
+    http_failure_message, push_http_client, redacted_endpoint, send, validate_push_endpoint,
+    PushError, Vapid,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -143,6 +146,12 @@ fn push_endpoint_validation_rejects_userinfo_and_internal_hosts() {
     assert!(validate_push_endpoint("https://localhost/x").is_err());
     assert!(validate_push_endpoint("https://[::1]/x").is_err());
     assert!(validate_push_endpoint("https://192.168.1.4/x").is_err());
+    // IPv4-mapped/compatible IPv6 literals must be judged as their IPv4
+    // address, and a fully-qualified trailing dot is still loopback.
+    assert!(validate_push_endpoint("https://[::ffff:127.0.0.1]/x").is_err());
+    assert!(validate_push_endpoint("https://[::ffff:169.254.169.254]/x").is_err());
+    assert!(validate_push_endpoint("https://[::ffff:10.0.0.5]/x").is_err());
+    assert!(validate_push_endpoint("https://localhost./x").is_err());
     assert!(validate_push_endpoint("ftp://example.com/x").is_err());
     // The real shapes still pass.
     assert!(validate_push_endpoint("https://updates.push.services.mozilla.com/x").is_ok());
@@ -221,6 +230,32 @@ async fn push_error_never_carries_the_remote_response_body() {
         "the target's response body must never reach lastError/API clients"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `lastError` and DEBUG logs must never contain the endpoint path/query: it
+/// is the push service capability. The reqwest error is classified instead of
+/// formatted (its `Display` embeds the full URL).
+#[tokio::test(flavor = "current_thread")]
+async fn push_http_error_text_never_carries_the_endpoint_capability() {
+    let endpoint = "https://example.invalid/push?token=SECRET";
+    assert_eq!(redacted_endpoint(endpoint), "example.invalid");
+    assert_eq!(
+        redacted_endpoint("not a url"),
+        "push endpoint (unparseable)"
+    );
+
+    // An unparseable URL makes reqwest fail in the builder, so no socket or
+    // DNS lookup happens: this exercises the conversion offline.
+    let error = reqwest::Client::new()
+        .post("ht!tp://unparseable")
+        .send()
+        .await
+        .expect_err("an unparseable request URL must fail before I/O");
+    let message = http_failure_message(endpoint, &error);
+    assert_eq!(message, "request failed contacting example.invalid");
+    assert!(!message.contains("SECRET"));
+    assert!(!message.contains("token"));
+    assert!(!message.contains("/push"));
 }
 
 /// Revoking a token must purge the push subscriptions that token registered:

@@ -1762,7 +1762,19 @@ pub(super) async fn emit_plugin_event(
     event: &str,
     mut payload: serde_json::Value,
 ) {
-    if let Err(error) = plugins.emit(event, &mut payload).await {
+    emit_plugin_event_in_place(plugins, event, &mut payload).await;
+}
+
+/// [`emit_plugin_event`] for a caller that keeps ownership of the payload:
+/// the `entry_appended` fan-out builds ONE `{type, entry}` tree, dispatches it
+/// to the plugin face, and then moves the SAME `entry` into the session-level
+/// event instead of deep-cloning the whole message JSON.
+pub(super) async fn emit_plugin_event_in_place(
+    plugins: &PluginHost,
+    event: &str,
+    payload: &mut JsonValue,
+) {
+    if let Err(error) = plugins.emit(event, payload).await {
         crate::ext_diag!("[ext] {event} dispatch failed: {error}");
     }
 }

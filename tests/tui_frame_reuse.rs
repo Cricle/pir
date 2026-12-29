@@ -4870,6 +4870,162 @@ fn production_band_frames_keep_the_block_path_allocation_flat() {
     }
 }
 
+/// Paged load-more (perf lane): a prepend shifts every stored entry index.
+///
+/// `prepend_older_entries` splices the older page at the FRONT of the live
+/// entry list and shifts the window start, so the materialized slice — and
+/// every cached block's ABSOLUTE index — moves by the inserted count.
+/// `ChatBlockCache::shift_indices` follows that shift. The differential below
+/// is the pin: the SAME post-prepend install (same slice, same origin) on an
+/// equally primed cache rebuilds one block per entry without the shift and
+/// none with it, and the frame painted after the prepend still serves the band
+/// from its cached block rows.
+#[test]
+fn paged_load_more_prepend_keeps_the_block_cache_warm() {
+    use pir::tui::core::TerminalSink;
+    use pir::tui::stdin_buffer::WriteLog;
+    use pir::tui::terminal::{
+        prepend_older_entries, shared_chat_component, ChatBlockCache, TranscriptWindow,
+    };
+
+    let _guard = test_lock();
+    let tools = Arc::new(AtomicBool::new(false));
+    // A full tail band (the 512-entry window cap) and a 64-entry load-more
+    // page (one extend step, `TRANSCRIPT_WINDOW_STEP_ENTRIES`).
+    const BAND: usize = 512;
+    const INSERTED: usize = 64;
+    let resident: Vec<ChatEntry> = (0..BAND)
+        .map(|index| ChatEntry::User(format!("resident marker {index:05} payload entry")))
+        .collect();
+    let older: Vec<ChatEntry> = (0..INSERTED)
+        .map(|index| ChatEntry::User(format!("older marker {index:05} payload entry")))
+        .collect();
+
+    // The live end of a paged session: every resident entry materialized
+    // (window start 0) with the block cache primed on it.
+    let mut entries = resident.clone();
+    let mut window = TranscriptWindow::new();
+    assert_eq!(window.start(), 0);
+    let mut blocks = ChatBlockCache::new(Arc::clone(&tools), false);
+    blocks.set_entries_windowed(&entries, window.start());
+    assert!(blocks.is_primed());
+
+    // The frame the pre-prepend band paints (warmed pipeline).
+    let chat = Arc::new(Mutex::new(ChatContainer::new()));
+    chat.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_entries(&entries);
+    let blocks = Arc::new(Mutex::new(blocks));
+    let revision = Arc::new(AtomicU64::new(1));
+    let terminal = Terminal::with_sink_factory(
+        || Box::new(std::io::sink()) as Box<dyn TerminalSink>,
+        WriteLog::disabled(),
+    );
+    terminal.set_size(120, 40);
+    let mut core = TuiCore::new(terminal);
+    core.set_windowed_viewport(true);
+    core.push_content(shared_chat_component(
+        Arc::clone(&chat),
+        Arc::clone(&revision),
+        Arc::clone(&blocks),
+    ));
+    for _ in 0..3 {
+        core.render();
+    }
+    let band_rows = core.frame_buffer_length();
+    assert!(
+        band_rows > 100,
+        "the fixture must paint a real band: {band_rows}"
+    );
+
+    // Pre-fix reference: the same install on an equally primed cache WITHOUT
+    // the index shift (the cache still believes the window starts at 0).
+    let mut unshifted = ChatBlockCache::new(Arc::clone(&tools), false);
+    unshifted.set_entries_windowed(&resident, 0);
+    let ((), unshifted_allocs) =
+        count_allocations(|| unshifted.set_entries_windowed(&resident, INSERTED));
+
+    // Production load-more: prepend the page (the helper shifts the window and
+    // the live indices), shift the block cache, then install the slice exactly
+    // like `sync_windowed_band` does.
+    let mut tool_entries = std::collections::HashMap::new();
+    let mut streaming_entry = None;
+    let inserted = prepend_older_entries(
+        &mut entries,
+        older,
+        &mut window,
+        &mut streaming_entry,
+        &mut tool_entries,
+    );
+    assert_eq!(inserted, INSERTED);
+    assert_eq!(window.start(), INSERTED, "the prepend shifts the window");
+    assert_eq!(
+        window.slice(&entries).len(),
+        BAND,
+        "the prepend keeps the materialized slice BIT-IDENTICAL"
+    );
+    blocks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .shift_indices(inserted);
+    let ((), install_allocs) = count_allocations(|| {
+        blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_entries_windowed(window.slice(&entries), window.start());
+    });
+    chat.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_entries(window.slice(&entries));
+    revision.fetch_add(1, Ordering::Relaxed);
+    FrameWork::reset();
+    RowsWork::reset();
+    let ((), prepend_frame_allocs) = count_allocations(|| core.render());
+    let prepend_frame = core.last_frame_work();
+    let prepend_rows = core.frame_buffer_length();
+    println!(
+        "paged prepend: install_allocs={install_allocs} (pre-shift build \
+         {unshifted_allocs}) frame_allocs={prepend_frame_allocs} \
+         rows {band_rows}->{prepend_rows} {prepend_frame:?}"
+    );
+    assert!(
+        install_allocs * 8 <= unshifted_allocs,
+        "a prepend install must reuse the cached blocks instead of rebuilding \
+         the band: shifted={install_allocs} allocations, pre-shift build=\
+         {unshifted_allocs} for {BAND} entries"
+    );
+    assert!(
+        prepend_frame.rebuilt_blocks <= 1,
+        "only block 0 (which now carries the truncation lead row) may repaint: \
+         {prepend_frame:?}"
+    );
+    assert!(
+        prepend_frame.cached_rows + 4 >= prepend_rows as u64,
+        "the post-prepend band must be served from the cached block rows: \
+         {prepend_frame:?}"
+    );
+
+    // The scrolled extend step: the window moves DOWN over the new page
+    // (`advance_window`'s one step), so this install must build blocks for the
+    // INSERTED page alone, never for the shifted band.
+    window.set_start(0);
+    let ((), extend_allocs) = count_allocations(|| {
+        blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_entries_windowed(window.slice(&entries), window.start());
+    });
+    println!(
+        "paged prepend extend: install_allocs={extend_allocs} (pre-shift build \
+         {unshifted_allocs})"
+    );
+    assert!(
+        extend_allocs * 4 <= unshifted_allocs,
+        "reaching the prepended page must build only ITS blocks: extend=\
+         {extend_allocs} allocations, pre-shift full build={unshifted_allocs}"
+    );
+}
+
 /// P1 lane (p1-tui-frame-cost): the frame cost of a LIVE STREAMING delta in a
 /// FULL band — the hot path a long session hits while an answer streams (one
 /// small append per frame, the whole 900-block band already materialized).

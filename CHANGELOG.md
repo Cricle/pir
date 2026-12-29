@@ -2,9 +2,162 @@
 
 ## Unreleased
 
+- **Paged TUI and tool-render fixes.**
+  Loading an older page now shifts the block cache's absolute indices with the
+  inserted entries, so the next install reuses the band instead of rebuilding
+  it (a 512-entry paged fixture drops from 4,361 to 17 allocation events, with
+  2,044/2,048 rows served from cached blocks). Attach replay sends the resident
+  entries before the title's first-user scan, so a long paged prefix no longer
+  delays first paint. Reused tool call ids no longer reuse a stale renderer
+  digest, and a background completion's `{"background":true}` marker no longer
+  replaces the card's real arguments for custom renderers.
+- **Phone relay defaults and follow-up fixes.**
+  `pir-phone-server serve` now defaults to `0.0.0.0:9989` (still overridable
+  with `--listen`) and logs the actual bound address plus loopback/LAN URLs
+  instead of advertising `0.0.0.0`. Phone snapshots reuse the `context_usage`
+  already computed by `session_stats` instead of walking the projection twice.
+  The session-manager test fixtures use process-unique temp paths, removing a
+  same-tick parallel-test collision. The PWA probes `/api/me` after an abnormal
+  WebSocket close so a revoked token opens the login view instead of retrying
+  forever. Agent hellos advertise the live pool sessions, and the relay
+  resyncs still-subscribed sessions after an agent reconnect while failing
+  in-flight commands on a fast reconnect. PWA auto-select now waits for the
+  `sessions/selected` ack, prompts stay queued until that ack, the mount base
+  comes from `document.baseURI`, and generated `/phone-start` commands keep
+  the real device token when the device name contains spaces.
+- **Performance pass and reliability fixes: phone snapshot, relay, auth and
+  TUI hot paths.**
+  The phone snapshot now computes the whole projected message count from entry
+  metadata but serializes only the trailing window
+  (`build_session_context_json_tail`), instead of building the full transcript
+  JSON and dropping all but 60 messages; on an 8000-message fixture the
+  snapshot-window probe went from 136 ms / 17.9 MB allocated per call to
+  11 ms / 1.4 MB (the bare `transcript_json` probe in `docs/sdk.md` records
+  105 ms / 17.9 MB for the full read; the snapshot path adds its envelope).
+  A paged manager is still widened once for the absolute total/page, so the
+  saving is the serialization and allocations, not the initial file load (see
+  the seventh-review entry for why). The phone
+  `load-earlier-messages` page now serializes only its requested range
+  through the same projection walk (`build_session_context_json_page`),
+  instead of rebuilding the whole transcript JSON on every scroll. The relay
+  broadcast path serializes a status frame for the cache only when the frame
+  is actually a status, and moves the agent payload into the sequencer instead
+  of deep-cloning it, so a snapshot is serialized once (bench `400 KiB
+  snapshot` p95 42→22 ms, p50 6.8→5.3 ms; 50-client fan-out p95 28→12 ms).
+  Per-frame WS auth resolves the token and its owner in one redb read, and
+  `last_used_at` is touched at most once per 60 s instead of a durable write
+  on every authenticated request (200 authenticated `GET /api/sessions`
+  1741→1537 ms total, p50 2.73→2.34 ms). Catalog broadcasts skip the store
+  read/serialize when the user has no connected client (the attempt metric is
+  still counted), a reconnecting hello marks all stale sessions offline in one
+  transaction with a per-session fallback, and the HTTP transcript page moves
+  the messages array out of the agent reply instead of cloning it three times.
+  A replaced agent connection is fenced under the same registry write lock
+  that advances epoch/seq or mutates session metadata, so a reconnect cannot
+  be rolled back by a frame still in flight. Frame sequencing now assigns
+  seq/epoch under the write lock, serializes the payload outside it, and
+  commits only after rechecking the connection, epoch and `published_seq`,
+  so a multi-megabyte snapshot no longer stalls unrelated
+  sessions; replay resumes from `published_seq`. Each session admits
+  one in-flight frame at a time (a second reservation is refused, and the
+  commit recheck prevents a lost frame from wedging the sequence), cached
+  status is scoped to its epoch, a reconnect advances the session epoch and
+  clears the replay ring/cache at registration time (not lazily at the first
+  frame), so the window before that frame cannot serve the previous
+  generation, and non-object payloads or another device's session are never
+  sequenced. Session selection now
+  subscribes, acknowledges, and queues replay under the same registry write
+  lock, so `selected` is the first frame and a live frame cannot arrive before
+  it or be replayed twice; a fresh or gap select gets the cached status after
+  the ack but before replay; an oversized replay degrades to `resume-gap`
+  and keeps the subscription when the control frames still fit (only a client
+  whose queue cannot even take those is evicted), and a caught-up select still
+  receives the epoch's cached status. HTTP user deletion now writes a sticky
+  `UserDeleted` tombstone through the generation-gated store path, so a later
+  agent hello/status cannot resurrect the session (agent-removed tombstones
+  remain revivable by a newer connection). Every agent hello,
+  status/snapshot update, session upsert/remove and disconnect cleanup now
+  uses the same generation-gated store API: a superseded connection cannot
+  overwrite, delete or mark offline a row written by a newer one. A row's
+  `deleted_at` marker is authoritative even when a fence row exists, so a
+  legacy delete cannot be resurrected by a later conditional upsert, and
+  device revocation marks its sessions offline in one store transaction. Push
+  delivery errors keep only the endpoint host (never the capability path or
+  query); DEBUG request spans keep only the request path (never the query), so
+  those values no longer reach `lastError` or logs. The
+  catalog/count poll now asks the session manager for the
+  projected message count directly (`projected_message_count_for_leaf`)
+  instead of materializing the per-entry `ProjectionEntryMeta` vector first
+  (the projection walk still allocates its path/context vectors). Numbers
+  above are same-machine/profile probes, not CI gates; the zero-copy WS text
+  and O(1) status-cache LRU candidates were measured and left for a
+  follow-up.
+
+  The same pass also removed three whole-payload copies on the TUI/RPC side:
+  the TUI attach replay uses the resident branch window
+  (`AgentSession::transcript_resident`) instead of `transcript()`, which used
+  to widen a paged manager (a 100 MB tail-open session became a full in-memory
+  load and the "opened paged" notice/load-more cursor never appeared); a tool
+  result whose call sits in the skipped prefix now renders as a settled card
+  and is rejoined with the pending call when the older page loads (a page
+  boundary can no longer leave a permanent Running card or drop the output),
+  and `/tree` navigation re-announces the paged cursor; the
+  same paged open's tool-loadout restore now matches System declarations and
+  compaction checkpoints directly while streaming the skipped prefix, instead
+  of converting every prefix entry to `Vec<Message>` and filtering it (which
+  cloned every stored assistant/tool-result body just to drop it);
+  `get_entries` resolves `since` on entry metadata and serializes only the
+  suffix (and moves the array into the response instead of a `json!` deep
+  clone), with the same treatment for `get_messages`/`get_fork_messages`; the
+  phone passthrough now shares the raw-entry fork walk (pre-compaction user
+  turns survive, custom/bash records are no longer misreported as fork
+  points, and multi-text user records join with the upstream empty separator
+  so an empty pair is not a fork point), and phone `get_entries` honors
+  `since` and widens a tail-first session like the RPC path; and
+  the native tool-renderer path checks `has(tool)` before building the result
+  JSON and stops cloning the renderer-definition map per block. Tool cards
+  treat a reused call id as a new call (only a still-pending card is updated
+  in place), and the paged orphan merge only fills an empty settled card
+  instead of any same-id card. Streamed
+  tool-call deltas whose mirrored argument snapshot did not move no longer
+  serialize, clone or re-send the accumulated arguments, and
+  `tool_execution_start` now applies the finalized
+  (`message_end`/tool-repair) arguments before the block renders. Tool
+  renderers no longer run on every streaming chunk: partial updates are
+  coalesced per call into a 150 ms latest-wins slot (final/error/blocked and
+  width/theme/expansion changes bypass it), and the flush shares the same
+  install path so block state and identity are unchanged. The TUI
+  worker's run-settle `AgentEnd` only skips a call rendered live when its
+  arguments were confirmed by `toolcall_end`/`tool_execution_start` and the
+  persisted result hashes to the same tool name, output, details, images,
+  result lengths and `is_error`; results whose end event was missing, `message_end`
+  rewrites, and efficient-profile truncations still replay, and the fallback
+  args map stays lazy. A transcript sync keeps up to four exact changed
+  ranges (a fifth falls back to their bounding box), so two distant
+  one-entry edits revalidate two entries rather than everything between them.
+  `AssistantDone`/`Idle`/`RunFailed` finalization now starts at the turn's
+  first live segment (or skips the scan entirely when no live segment exists),
+  so a 100k-entry transcript is no longer walked every turn. The settled
+  assistant sanitizer scans for control bytes before cloning the message, so
+  a clean turn (including large tool-call arguments) is no longer copied when
+  its component is installed. The resize/theme/Ctrl+O pass rebuilds only the
+  materialized transcript band instead of every renderer-produced `Raw` block
+  in a 100k-entry session, and a user `!` bash orphaned by Esc is settled as
+  cancelled when the next command starts. `TurnEnd` now
+  hands the loop's `Arc<AssistantMessage>` through the worker event to the
+  transcript entry instead of deep-cloning it per turn; only a registered
+  markdown transformer takes a private copy, so the no-transformer build no
+  longer duplicates text and tool-call arguments (whole file bodies) every
+  turn. The markdown-transform path checks renderer registration under the
+  lock instead of deep-cloning the renderer-definitions `Value` for the turn
+  and again for every text block, and a streamed user `!` bash output update
+  locates its pending block from the transcript tail (`rposition`) instead of
+  scanning every entry for each chunk.
+
 - **Seventh review pass: auth scope, approvals, checkpoints and Web Push.** A
   read-only review of the uncommitted tree (TUI split verified mechanically
-  equivalent) found and fixed seven P2 defects. The phone snapshot's
+  equivalent) found and fixed seven P2 defects, plus two follow-up P2 fixes
+  (the 64-pending approval race and the provider-auth hook table). The phone snapshot's
   `totalMessageCount` is now the absolute count of the same whole-history
   projection `load-earlier-messages` slices into: a paged (tail-first or
   live-trimmed) manager is widened for that one read instead of reporting its
@@ -22,7 +175,8 @@
   used to install the old checklist while `plan_step` validated against the
   new one), and an unchanged resubmission no longer rewrites anything. Web Push
   endpoint validation parses the URL instead of matching a string prefix (no
-  userinfo, https or exact loopback only, no private/loopback IP literals), the
+  userinfo, https or exact loopback only, no private/loopback IP literals
+  including IPv4-mapped IPv6 and trailing-dot loopback names), the
   delivery client does not follow redirects, and a non-2xx response body is no
   longer read, persisted as `lastError` or returned by the subscriptions API
   (an authenticated SSRF read of whatever the target answered). Logout now

@@ -612,6 +612,38 @@ impl ChatBlockCache {
         self.primed = true;
     }
 
+    /// Shift every cached ABSOLUTE index by `inserted`: the paged load-more
+    /// prepend spliced `inserted` older entries at the FRONT of the live list
+    /// ([`prepend_older_entries`], which shifts the window start and the live
+    /// indices the same way).
+    ///
+    /// Neither the block sequence nor any slot's render identity changes: each
+    /// resident entry simply lives `inserted` further in, so the window origin
+    /// and the retired slots' keys move with it. Without this the next
+    /// [`Self::set_entries_windowed`] matches no retired slot — every entry's
+    /// absolute index is new — and rebuilds one `ChatContainer` per
+    /// materialized block (up to [`TRANSCRIPT_WINDOW_MAX_ENTRIES`] per page).
+    /// The match rule itself is untouched: it still keys on absolute index +
+    /// revision, it just receives indices that stayed truthful.
+    pub fn shift_indices(&mut self, inserted: usize) {
+        if inserted == 0 {
+            return;
+        }
+        // Keys are distinct before and after (the inserted range has no slots
+        // yet), so the shifted set cannot collide.
+        self.retired = std::mem::take(&mut self.retired)
+            .into_iter()
+            .map(|(index, slot)| (index.saturating_add(inserted), slot))
+            .collect();
+        self.window_start = self.window_start.saturating_add(inserted);
+        // The first materialized entry is the same entry, now `inserted`
+        // further in; the truncation count it publishes moves with it.
+        self.truncation_start = self.truncation_start.saturating_add(inserted);
+        // Block 0's frame identity folds the lead row (truncation count), so
+        // the cached revision vector must be rebuilt.
+        self.revisions_cache = None;
+    }
+
     /// Patch one materialized slot in place (the per-token streaming fast path
     /// bypasses `set_entries`). `block_index` is relative to the window slice.
     pub fn patch_entry(&mut self, block_index: usize, entry: &ChatEntry) {

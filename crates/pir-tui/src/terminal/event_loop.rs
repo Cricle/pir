@@ -574,6 +574,14 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     };
 
     let mut entries: Vec<ChatEntry> = Vec::new();
+    // Entry-index cache for the pointer-keyed custom render slots
+    // (`apply_custom_render_result`): `Arc::as_ptr(payload) as u64 -> position
+    // in entries`. A theme/width change re-renders every custom entry, and the
+    // per-result `position()` scan made that O(K*N) over the transcript. Every
+    // path that SHIFTS the list (older-page prepend) or swaps it (transcript
+    // reset) clears the map; appends leave the stored indices valid.
+    let mut custom_render_indices: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
     // Upstream `handleResumeSession` status after a cwdOverride resume
     // (`showStatus("Resumed session in current cwd")`).
     if startup_resumed_in_current_cwd {
@@ -753,23 +761,49 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // note above [`TranscriptWindow`]). It only tracks the window's first
     // entry index — the window always ends at the live tail.
     let mut transcript_window = TranscriptWindow::new();
+    // Band origin the last stale-Raw pass validated. The pass re-renders only
+    // the materialized band (a 100k-entry session must not run the extension
+    // renderer once per stale tool block above it), so a window slide — a
+    // scroll, a page load, a search reveal — re-runs it over the newly
+    // materialized band: a Raw rendered under the old width/palette must be
+    // rebuilt when it comes back on screen.
+    let mut stale_raw_band: Option<usize> = None;
     // P0-3: live streaming state — the index of the in-progress assistant
     // entry (upstream message_start → live deltas → message_end replacement).
     // The accumulated text lives in that entry itself: each delta appends in
     // place, so a long reply never re-clones its whole text per delta.
     let mut streaming_entry: Option<usize> = None;
+    // The FIRST live `Streaming` segment this turn (recorded when a delta
+    // actually CREATES one; reusing the live entry or pushing a later segment
+    // below an interleaved tool card leaves it alone). `AssistantDone`,
+    // `Idle` and `RunFailed` finalize from here instead of scanning
+    // `entries[0..]`, so a settled turn costs O(turn tail), not O(100k).
+    // `None` = the turn created no live segment: the settle does zero scanning.
+    let mut live_turn_start: Option<usize> = None;
     // call_id → index of the live pending tool block in `entries` (upstream
     // `pendingTools`, interactive-mode.ts:509). Slots are revalidated against
     // the entry before use, so transcript resets (`/clear`) cannot desync it.
     let mut tool_entries: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    // call_id → digest of the renderer inputs the block's visible render was
-    // produced from (row 14, W5-AB): a repeated `ToolUpdate` with the same
-    // digest cannot change the rendered lines, so it skips the renderer
-    // round-trip (`invoke_renderer_sync` spins up to 50 ms on the mailbox and
-    // waits up to the 2 s callback deadline on the TUI thread).
-    let mut tool_render_digests: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
+    // call_id → (block index, digest) of the renderer inputs the block at
+    // that index was produced from (row 14, W5-AB): a repeated `ToolUpdate`
+    // with the same digest for the SAME block cannot change the rendered
+    // lines, so it skips the renderer round-trip (`invoke_renderer_sync`
+    // spins up to 50 ms on the mailbox and waits up to the 2 s callback
+    // deadline on the TUI thread). The index keys the entry to the block it
+    // was rendered into, so a reused call id's new pending card never hits
+    // the settled block's digest.
+    let mut tool_render_digests: ToolRenderDigests = ToolRenderDigests::new();
+    // Per-call partial-render throttle (W5-AB follow-up): a partial
+    // `ToolUpdate` for a call with a registered JS tool renderer replaces a
+    // single parked payload instead of running the renderer bridge on this
+    // thread per streamed snapshot; the loop flushes due payloads once per
+    // drain batch (`flush_tool_renders`).
+    let mut tool_render_throttle = ToolRenderThrottle::new(TOOL_PARTIAL_RENDER_WINDOW);
+    // The render inputs (width, Ctrl+O expansion, renderer-definitions
+    // generation) the last throttled partial render was taken under: a move
+    // forces the next partial through immediately instead of parking it.
+    let mut tool_partial_render_inputs: Option<(usize, bool, u64)> = None;
     // Paged load-more (scrolling up in a tail-window session; see
     // `WorkerCommand::LoadOlder`): the cursor the next request continues from
     // (`None` = the session is not paged, its prefix is exhausted, or the
@@ -1007,6 +1041,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                         .alt
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entries_len_before_page = entries.len();
                     let effect = apply_older_page(
                         &mut older,
                         OlderPageReply {
@@ -1027,6 +1062,31 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             hide_thinking: app.hide_thinking,
                         },
                     );
+                    // The page was PREPENDED (`prepend_older_entries` already
+                    // shifted `streaming_entry`/`tool_entries`): the turn's
+                    // finalize floor must move by the same inserted count or a
+                    // later settle would scan from an index above the live
+                    // segment and miss it. A discarded/failed reply inserts
+                    // nothing, so the delta is zero.
+                    let inserted = entries.len().saturating_sub(entries_len_before_page);
+                    if inserted > 0 {
+                        // The prepend shifted every stored entry index: the
+                        // custom render index cache must not answer with the
+                        // pre-shift positions, and the per-entry block cache
+                        // must move its ABSOLUTE indices too. Otherwise the
+                        // next slice install matches no retired slot and
+                        // rebuilds one container per materialized block (up to
+                        // the whole band) for a page that only ADDS entries
+                        // above it.
+                        custom_render_indices.clear();
+                        app.chat_blocks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .shift_indices(inserted);
+                    }
+                    if let Some(start) = live_turn_start.as_mut() {
+                        *start += inserted;
+                    }
                     drop(alt);
                     if effect == OlderPageEffect::Materialized {
                         search_walk_check = true;
@@ -1059,14 +1119,19 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             // A fresh stream replaces any stale live entry; the
                             // assigned index is consumed on the next delta. The
                             // delta's own allocation becomes the entry text (no
-                            // copy of a pre-existing payload).
+                            // copy of a pre-existing payload). The first fresh
+                            // segment of the turn is where finalization starts
+                            // scanning; a later segment (below an interleaved
+                            // tool card) keeps that floor.
+                            let index = entries.len();
                             entries.push(ChatEntry::Streaming {
                                 live: true,
                                 thinking: String::new(),
                                 text: text.clone(),
                             });
-                            streaming_entry = Some(entries.len() - 1);
-                            entries.len() - 1
+                            streaming_entry = Some(index);
+                            live_turn_start.get_or_insert(index);
+                            index
                         }
                     };
                     // Publish the in-place append immediately. The fast path
@@ -1103,13 +1168,15 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             index
                         }
                         None => {
+                            let index = entries.len();
                             entries.push(ChatEntry::Streaming {
                                 live: true,
                                 thinking: text.clone(),
                                 text: String::new(),
                             });
-                            streaming_entry = Some(entries.len() - 1);
-                            entries.len() - 1
+                            streaming_entry = Some(index);
+                            live_turn_start.get_or_insert(index);
+                            index
                         }
                     };
                     app.note_entry_changed(index);
@@ -1125,7 +1192,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     }
                     batch.thinking.push_str(&text);
                 }
-                WorkerEvent::AssistantDone(mut message) => {
+                WorkerEvent::AssistantDone(message) => {
                     // The live streaming entry becomes the final
                     // markdown-transformed message IN PLACE (upstream updates
                     // the same streaming component at message_end,
@@ -1171,7 +1238,18 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                         message.error_message.as_deref(),
                     );
                     ui_heartbeat.beat(UI_PHASE_EXTENSION_RENDER);
-                    transform_assistant_markdown(&app, &mut message, &mut entries);
+                    // The worker sends the turn's shared message. A registered
+                    // markdown transformer rewrites the text blocks in place,
+                    // so only then does the UI take a private copy; otherwise
+                    // the live entry keeps the same `Arc` and the turn pays no
+                    // deep clone of text/tool-call arguments.
+                    let message = if assistant_markdown_transform_needed(&app) {
+                        let mut owned = (*message).clone();
+                        transform_assistant_markdown(&app, &mut owned, &mut entries);
+                        Arc::new(owned)
+                    } else {
+                        message
+                    };
                     // Every live Streaming segment of THIS turn is finalized
                     // exactly once: the first (the slot the message started
                     // streaming at) becomes the authoritative message, and the
@@ -1181,9 +1259,16 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // rendered the content twice. No `live == true` entry
                     // survives the turn.
                     streaming_entry = None;
-                    let (_, changed) =
-                        finalize_streaming_segments_tracked(&mut entries, Some(message));
-                    if let Some((start, end)) = changed {
+                    // Only this turn's tail is scanned: `live_turn_start` is the
+                    // first live segment this turn created (see the delta arms).
+                    let outcome = finalize_streaming_segments_tracked_arc_from(
+                        &mut entries,
+                        Some(message),
+                        live_turn_start,
+                    );
+                    // The turn settled: the next delta belongs to the next turn.
+                    live_turn_start = None;
+                    if let Some((start, end)) = outcome.changed {
                         // Live segments were replaced/removed at arbitrary
                         // indices; mark the affected tail only (the live
                         // segment is normally at the end, so this is O(tail),
@@ -1266,6 +1351,15 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // `tool_execution_end`: flip the block's background and
                     // record the duration (upstream `updateResult`; the output
                     // text follows with the run's final tool results).
+                    //
+                    // Retire the call's partial-render slot FIRST: the finish
+                    // and the final `ToolUpdate` can land in different drain
+                    // batches, and a parked partial flushed after this branch
+                    // would re-install the Raw block's pending phase over the
+                    // settled one. The final update still renders immediately
+                    // (its `submit` sees no slot), and a background call's
+                    // completion re-sends finish + final anyway.
+                    tool_render_throttle.remove(&call_id);
                     match locate_tool_entry(&entries, &tool_entries, &call_id) {
                         Some(index) => {
                             // A renderer-produced `Raw` block already carries
@@ -1363,7 +1457,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                         // `BashExecutionComponent`, interactive-mode.ts:7037-7080)
                         // — never routed through extension tool renderers.
                         // Replace the pending block created by `handle_bash`.
-                        let pending_index = entries.iter().position(|entry| {
+                        // `handle_bash` pushes it as the last entry and only
+                        // this command's updates touch it (a second `!` is
+                        // refused while it runs), so searching from the tail
+                        // finds it after one step instead of scanning a
+                        // 100k-entry transcript for every streamed chunk.
+                        let pending_index = entries.iter().rposition(|entry| {
                             matches!(
                                 entry,
                                 ChatEntry::ToolExecution { call_id: None, tool_name: name, pending: true, .. }
@@ -1419,13 +1518,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             }
                         }
                     } else {
-                        // Cheap digest gate (W5-AB row 14): the JS renderer
-                        // bridge deep-copies the args/output and runs
-                        // `invoke_renderer_sync` — a 50 ms mailbox try_send
-                        // spin plus up to the 2 s callback deadline — on the
-                        // TUI thread. A repeated update with identical
-                        // renderer inputs reproduces the same lines, so keep
-                        // the existing block and skip the round-trip.
+                        // Extension tool renderers: the JS bridge deep-copies
+                        // the args/output and runs `invoke_renderer_sync` — a
+                        // 50 ms mailbox try_send spin plus up to the 2 s
+                        // callback deadline — synchronously on this thread, so
+                        // a stream of partial snapshots must not each pay it.
                         let js_renderer = app.renderer.is_some() && {
                             let defs = app
                                 .renderer_defs
@@ -1433,42 +1530,30 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             renderer_registered(&defs, RendererKind::Tool, &tool_name)
                         };
-                        let render_digest = js_renderer.then(|| {
-                            tool_render_digest(
-                                &app,
-                                ToolRenderDigest {
-                                    tool_name: &tool_name,
-                                    args: &args,
-                                    output: &output,
-                                    is_error,
-                                    blocked,
-                                    details: details.as_ref(),
-                                    images: &images,
-                                    partial,
-                                },
-                            )
-                        });
-                        let cached_slot = call_id.as_ref().and_then(|id| {
-                            let digest = render_digest?;
-                            if tool_render_digests.get(id).copied() != Some(digest) {
-                                return None;
-                            }
-                            locate_tool_entry(&entries, &tool_entries, id)
-                                .map(|index| (id.clone(), index))
-                        });
-                        if let Some((id, index)) = cached_slot {
-                            // Same renderer inputs as the block already
-                            // shows: keep it (all renderer-visible fields —
-                            // args/output/details/is_error/pending phase —
-                            // are covered by the digest).
-                            tool_entries.insert(id, index);
+                        let throttle_id = if js_renderer && partial {
+                            call_id.clone()
                         } else {
-                            ui_heartbeat.beat(UI_PHASE_EXTENSION_RENDER);
-                            // The run-settle replay (`AgentEnd` -> `ToolUpdate`)
-                            // does not carry the gate's `blocked` flag (the
-                            // stored `ToolResultMessage` has no such field), so
-                            // keep the phase the live `tool_execution_end`
-                            // already marked on this call's block.
+                            None
+                        };
+                        if let Some(id) = throttle_id {
+                            // PARTIAL stream snapshot: coalesce to one
+                            // renderer run per [`TOOL_PARTIAL_RENDER_WINDOW`]
+                            // per call. The first snapshot, an error/blocked
+                            // phase and a move of the render inputs render
+                            // immediately (`force`); everything else only
+                            // replaces the parked payload and is installed by
+                            // `flush_tool_renders` at the batch end.
+                            let render_inputs = (
+                                app.core.columns(),
+                                app.tools_expanded.load(Ordering::SeqCst),
+                                app.renderer_defs_generation,
+                            );
+                            // The run-settle replay (`AgentEnd` ->
+                            // `ToolUpdate`) does not carry the gate's `blocked`
+                            // flag (the stored `ToolResultMessage` has no such
+                            // field), so keep the phase the live
+                            // `tool_execution_end` already marked on this
+                            // call's block.
                             let prior_blocked = call_id
                                 .as_deref()
                                 .and_then(|id| {
@@ -1484,10 +1569,74 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                     _ => false,
                                 });
                             let blocked = blocked || prior_blocked;
-                            let mut entry = render_tool_entry(
-                                &app,
+                            let force = is_error
+                                || blocked
+                                || tool_partial_render_inputs != Some(render_inputs);
+                            let payload = ToolRenderPayload {
+                                call_id: Some(id.clone()),
+                                tool_name,
+                                args: Arc::new(args),
+                                output: Arc::from(output),
+                                is_error,
+                                blocked,
+                                details: details.map(Arc::new),
+                                images: Arc::new(images),
+                                pending: true,
+                            };
+                            let now = Instant::now();
+                            if let Some(payload) =
+                                tool_render_throttle.submit(&id, payload, now, force)
+                            {
+                                tool_partial_render_inputs = Some(render_inputs);
+                                ui_heartbeat.beat(UI_PHASE_EXTENSION_RENDER);
+                                install_tool_render(
+                                    &mut app,
+                                    &mut entries,
+                                    &mut tool_entries,
+                                    &mut tool_render_digests,
+                                    payload,
+                                );
+                                // The window measures render-to-render: open
+                                // the next one from this render's completion,
+                                // not from its submit.
+                                tool_render_throttle.note_rendered(&id, Instant::now());
+                            }
+                        } else {
+                            // Immediate path: a final update, a call without a
+                            // call id, or no registered renderer — exactly the
+                            // pre-throttle behavior (the digest gate inside
+                            // `install_tool_render` keeps a repeated update
+                            // from re-running the renderer). It supersedes any
+                            // parked snapshot for this call: the final update
+                            // must never be overwritten by a stale partial,
+                            // and a partial rendered here (the renderer went
+                            // away mid-call) is newer than the parked one.
+                            if let Some(id) = call_id.as_deref() {
+                                tool_render_throttle.remove(id);
+                            }
+                            ui_heartbeat.beat(UI_PHASE_EXTENSION_RENDER);
+                            let prior_blocked = call_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    locate_tool_entry(&entries, &tool_entries, id)
+                                        .and_then(|index| entries.get(index))
+                                })
+                                .is_some_and(|entry| match entry {
+                                    ChatEntry::ToolExecution { blocked, .. } => *blocked,
+                                    ChatEntry::Raw {
+                                        render: Some(crate::app::RawRender::Tool(tool)),
+                                        ..
+                                    } => tool.blocked,
+                                    _ => false,
+                                });
+                            let blocked = blocked || prior_blocked;
+                            install_tool_render(
+                                &mut app,
+                                &mut entries,
+                                &mut tool_entries,
+                                &mut tool_render_digests,
                                 ToolRenderPayload {
-                                    call_id: call_id.clone(),
+                                    call_id,
                                     tool_name,
                                     args: Arc::new(args),
                                     output: Arc::from(output),
@@ -1497,84 +1646,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                     images: Arc::new(images),
                                     pending: partial,
                                 },
-                                &mut entries,
                             );
-                            // Cache only a rendered RESULT: a fallback or
-                            // warning path must keep re-running like before
-                            // so its notice is not silently suppressed on
-                            // identical updates.
-                            if let (Some(id), Some(digest)) = (&call_id, render_digest) {
-                                if matches!(&entry, ChatEntry::Raw { .. }) {
-                                    tool_render_digests.insert(id.clone(), digest);
-                                }
-                            }
-                            // Replace the live pending block in place (upstream
-                            // `pendingTools` lookup by `toolCallId`); otherwise append.
-                            match call_id.and_then(|id| {
-                                locate_tool_entry(&entries, &tool_entries, &id)
-                                    .map(|index| (id, index))
-                            }) {
-                                Some((id, index)) => {
-                                    // Carry the live-block state across the
-                                    // replacement: duration recorded at
-                                    // `tool_execution_end`, the wall clock, the
-                                    // edit preview and (on a partial snapshot) the
-                                    // pending phase itself (upstream partial
-                                    // updates keep `isPartial` true).
-                                    if let (
-                                        ChatEntry::ToolExecution {
-                                            args: previous_args,
-                                            duration_ms: previous,
-                                            started_at: previous_started,
-                                            preview: previous_preview,
-                                            details: previous_details,
-                                            pending: previous_pending,
-                                            is_error: previous_error,
-                                            ..
-                                        },
-                                        ChatEntry::ToolExecution {
-                                            args: next_args,
-                                            duration_ms: next,
-                                            started_at: next_started,
-                                            preview: next_preview,
-                                            details: next_details,
-                                            pending: next_pending,
-                                            is_error: next_error,
-                                            ..
-                                        },
-                                    ) = (&entries[index], &mut entry)
-                                    {
-                                        if next.is_none() {
-                                            *next = *previous;
-                                        }
-                                        // A background completion arrives as the
-                                        // `{"background": true}` marker (the worker's
-                                        // session-event bridge): it carries no
-                                        // arguments of its own, so the block keeps
-                                        // the call's real streamed arguments. No
-                                        // other producer emits that exact object —
-                                        // the scheduler STRIPS the `background` key
-                                        // before any tool sees its arguments — so
-                                        // this cannot change foreground rendering.
-                                        if is_background_completion_marker(next_args) {
-                                            *next_args = previous_args.clone();
-                                        }
-                                        *next_started = *previous_started;
-                                        *next_preview = previous_preview.clone();
-                                        if next_details.is_none() {
-                                            *next_details = previous_details.clone();
-                                        }
-                                        if partial {
-                                            *next_pending = *previous_pending;
-                                            *next_error = *previous_error;
-                                        }
-                                    }
-                                    entries[index] = entry;
-                                    app.note_entry_changed(index);
-                                    tool_entries.insert(id, index);
-                                }
-                                None => entries.push(entry),
-                            }
                         }
                     }
                 }
@@ -1638,6 +1710,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     if apply_custom_render_result(
                         &app.custom_renders,
                         &mut entries,
+                        &mut custom_render_indices,
                         CustomRenderResult {
                             entry_key,
                             token,
@@ -1703,6 +1776,10 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // only the entries this abort actually changed (a 100k
                     // transcript must not re-read every entry per turn end).
                     tool_render_digests.clear();
+                    // The aborted turn's parked partial renders belong to
+                    // blocks this abort just rewrote: drop them so no stale
+                    // snapshot is installed after the error text.
+                    tool_render_throttle.clear();
                     if let Some((start, end)) = changed {
                         app.note_entry_range(start, end);
                         app.chat_revision.fetch_add(1, Ordering::Relaxed);
@@ -1912,11 +1989,18 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // clears `live`, so the streamed text stays on screen while
                     // no in-place update handle outlives the turn.
                     end_run_state(&app);
-                    let (finalized, changed) =
-                        finalize_streaming_segments_tracked(&mut entries, None);
-                    if finalized > 0 {
+                    // Bounded scan: `None` means this turn created no live
+                    // segment, so Idle does zero work on a 100k transcript.
+                    let outcome = finalize_streaming_segments_tracked_arc_from(
+                        &mut entries,
+                        None,
+                        live_turn_start,
+                    );
+                    // The turn is over whether or not a segment was settled.
+                    live_turn_start = None;
+                    if outcome.finalized > 0 {
                         streaming_entry = None;
-                        if let Some((start, end)) = changed {
+                        if let Some((start, end)) = outcome.changed {
                             app.note_entry_range(start, end);
                         }
                         dirty = true;
@@ -2166,11 +2250,16 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // No `message_done` follows a dead run: settle the live
                     // segment(s) here so the entries do not keep streaming
                     // state (and its retained update handles) past the turn.
-                    let (finalized, changed) =
-                        finalize_streaming_segments_tracked(&mut entries, None);
-                    if finalized > 0 {
+                    // Bounded scan, exactly like the Idle arm.
+                    let outcome = finalize_streaming_segments_tracked_arc_from(
+                        &mut entries,
+                        None,
+                        live_turn_start,
+                    );
+                    live_turn_start = None;
+                    if outcome.finalized > 0 {
                         streaming_entry = None;
-                        if let Some((start, end)) = changed {
+                        if let Some((start, end)) = outcome.changed {
                             app.note_entry_range(start, end);
                         }
                         dirty = true;
@@ -2716,6 +2805,30 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         if app.drain_extension_notifications(&mut entries) {
             dirty = true;
         }
+        // Partial tool renders parked by the per-call throttle. Flushed ONCE
+        // per drained batch — not per event — so a burst of streamed
+        // `ToolUpdate` snapshots costs one renderer run for the whole batch;
+        // the parked payload is always the newest snapshot. A transcript
+        // reset queued by this batch (session switch) is applied at the end
+        // of the iteration and drops the throttle: never pay a renderer run
+        // for a block that is about to be cleared.
+        let transcript_resetting = app.transcript_reset;
+        let entries_len_before_tool_flush = entries.len();
+        if !transcript_resetting
+            && flush_tool_renders(
+                &mut app,
+                &mut entries,
+                &mut tool_entries,
+                &mut tool_render_digests,
+                &mut tool_render_throttle,
+                &mut tool_partial_render_inputs,
+                &ui_heartbeat,
+                Instant::now(),
+            )
+        {
+            app.note_entries_resized(entries_len_before_tool_flush, entries.len());
+            dirty = true;
+        }
         // Factory-backed widgets/footer/header (W10-D): NEVER invoke the
         // renderer on this thread. The pump only snapshots dirty slots into
         // the latest-wins scheduler and dispatches a coalesced batch to the
@@ -2724,10 +2837,29 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         pump_factory_render_scheduler(&app);
         // Extension TOOL renderer output is cached bytes (`ChatEntry::Raw`):
         // a width, palette or Ctrl+O expansion move must re-run the renderer,
-        // or the block keeps lines built for the old inputs. The pass itself
-        // is gated on the render-key triple, so a steady frame only compares.
+        // or the block keeps lines built for the old inputs. The pass is
+        // bounded to the MATERIALIZED band ([`raw_stale_band_floor`]): blocks
+        // above it are off screen, and their provenance rebuilds them when the
+        // window materializes them again, so the band origin is part of the
+        // pass key and a window slide admits a fresh (still band-bounded)
+        // walk. Re-rendering the whole resident transcript here ran the
+        // extension renderer (up to its 2 s callback deadline) once per stale
+        // tool block on every resize: minutes of stall on a 100k-entry
+        // session.
         let entries_len_before_stale = entries.len();
-        if let Some((start, end)) = rerender_stale_raw_entries(&app, &mut entries) {
+        let stale_band = raw_stale_band_floor(
+            entries.len(),
+            transcript_window.start(),
+            app.core.windowed_viewport(),
+            app.core.is_following(),
+            // The window's LAST planned state (its own follow flag, unlike
+            // the core's): a band planned from entry 0 is really on screen.
+            transcript_window.following,
+        );
+        let band_moved = stale_raw_band != Some(stale_band);
+        let stale_pass = rerender_stale_raw_entries(&app, &mut entries, stale_band, band_moved);
+        stale_raw_band = Some(stale_band);
+        if let Some((start, end)) = stale_pass {
             // The stale-output pass replaces Raw entries with freshly
             // rendered lines (potentially different payload sizes); mark only
             // the entries it actually rewrote, plus any warning rows it
@@ -2973,6 +3105,15 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             (Some(gate), None, overlay) => Some(gate.min(overlay.unwrap_or(gate))),
             (None, Some(frame), overlay) => Some(frame.min(overlay.unwrap_or(frame))),
             (None, None, overlay) => overlay,
+        };
+        // A parked partial tool render becomes due after its window: fold that
+        // remaining time into the wait so the flush at the top of the next
+        // iteration runs on its own deadline instead of repainting a steady
+        // screen at the frame cadence just to drain the throttle.
+        let wait_deadline = match (wait_deadline, tool_render_throttle.next_due_in(now)) {
+            (Some(wait), Some(partial)) => Some(wait.min(partial)),
+            (None, partial) => partial,
+            (wait, None) => wait,
         };
         let timeout = if drain_pending {
             // P0.3: a bounded drain left worker events queued — take the next
@@ -3681,8 +3822,15 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         // `rebindCurrentSession` swaps the whole container).
         if std::mem::take(&mut app.transcript_reset) {
             streaming_entry = None;
+            live_turn_start = None;
             tool_entries.clear();
             tool_render_digests.clear();
+            // The incoming session's entries are a different list: cached
+            // custom render positions name the outgoing transcript's slots.
+            custom_render_indices.clear();
+            // Parked partial renders describe the outgoing session's blocks.
+            tool_render_throttle.clear();
+            tool_partial_render_inputs = None;
             // The reset is the one point where the map is known-dead: its slot
             // array was sized by the outgoing session's tool calls (one
             // `call_id` string per call) and `clear` alone keeps that
@@ -4034,7 +4182,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     && transcript_window.start() == 0
                 {
                     older.notice_shown = true;
-                    prepend_older_entries(
+                    let inserted = prepend_older_entries(
                         &mut entries,
                         vec![ChatEntry::Notice {
                             kind: crate::app::NoticeKind::Status,
@@ -4044,6 +4192,16 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                         &mut streaming_entry,
                         &mut tool_entries,
                     );
+                    if inserted > 0 {
+                        // Same shift as the paged load-more path: the cached
+                        // custom render indices moved with their entries.
+                        custom_render_indices.clear();
+                    }
+                    // The prepend shifts every stored index; move the turn's
+                    // finalize floor with `streaming_entry`.
+                    if let Some(start) = live_turn_start.as_mut() {
+                        *start += inserted;
+                    }
                 }
                 app.sync_transcript_window(&entries, &mut transcript_window);
                 // Paged load-more: at the materialized top of a scrolled
@@ -4249,6 +4407,68 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         std::process::exit(code);
     }
     Ok(())
+}
+
+/// Install due partial tool renders — the per-drain-batch flush of
+/// [`ToolRenderThrottle`], called ONCE after the notification drain and before
+/// the stale-Raw pass.
+///
+/// Each parked payload goes through the same [`install_tool_render`] body the
+/// immediate path uses, so the digest gate still applies: a payload whose
+/// rendered lines would be identical to the block already on screen (e.g. a
+/// snapshot that repeats the last flushed one) is dropped without touching the
+/// renderer.
+///
+/// At most [`TOOL_RENDER_FLUSH_BUDGET`] payloads are installed per call: one
+/// renderer run costs up to the 2 s callback deadline, and installing every
+/// due call of a wide (up to 8-call) burst here froze the TUI thread for ~16 s
+/// without a heartbeat. The leftovers stay due (their throttle window already
+/// closed), so [`ToolRenderThrottle::next_due_in`] reports `Some(0)` and the
+/// loop flushes the next slice immediately after painting the frame. Every
+/// install beats the UI heartbeat, so the watchdog sees progress between the
+/// renderer runs.
+/// Returns whether any transcript entry changed (the caller marks the frame
+/// dirty).
+// The eight parameters are the four per-call caches the install path mutates,
+// the inputs key it records, the throttle, the heartbeat and the clock — the
+// same set the immediate path in the drain uses. Bundling them would only move
+// the list to a one-call-site struct.
+#[allow(clippy::too_many_arguments)]
+fn flush_tool_renders(
+    app: &mut App,
+    entries: &mut Vec<ChatEntry>,
+    tool_entries: &mut std::collections::HashMap<String, usize>,
+    tool_render_digests: &mut ToolRenderDigests,
+    throttle: &mut ToolRenderThrottle<ToolRenderPayload>,
+    partial_render_inputs: &mut Option<(usize, bool, u64)>,
+    ui_heartbeat: &UiHeartbeat,
+    now: Instant,
+) -> bool {
+    let due = throttle.take_due_limited(now, TOOL_RENDER_FLUSH_BUDGET);
+    if due.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for (call_id, payload) in due {
+        // One renderer run can hold this thread for its full 2 s callback
+        // deadline: beat before each install so the watchdog measures the
+        // renderer, not a freeze that started several installs ago.
+        ui_heartbeat.beat(UI_PHASE_EXTENSION_RENDER);
+        if install_tool_render(app, entries, tool_entries, tool_render_digests, payload) {
+            changed = true;
+        }
+        // The window measures render-to-render: open the next one from this
+        // flush's completion whether the renderer ran or the digest gate
+        // kept the visible block (both leave the screen in sync with the
+        // payload).
+        throttle.note_rendered(&call_id, Instant::now());
+    }
+    *partial_render_inputs = Some((
+        app.core.columns(),
+        app.tools_expanded.load(Ordering::SeqCst),
+        app.renderer_defs_generation,
+    ));
+    changed
 }
 
 /// Upstream `app.suspend` (ctrl+z → `handleCtrlZ`): restore the terminal,

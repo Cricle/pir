@@ -19,7 +19,7 @@ import { closeAllPages, closeSheet, openSheet, requestReview, requestTree } from
 import { newSessionWorkspacePath, renderSheet } from "./sheets-view.js";
 import { refreshAll, requestEarlierMessages, requestModeApprovalDecision, requestModeApprovals, requestModeSwitch, requestModels, requestModes, sendRpc } from "./transport.js";
 import { applyTheme } from "./theme.js";
-import { autoResizeTextarea, showToast } from "./ui.js";
+import { autoResizeTextarea, copyText, showToast } from "./ui.js";
 
 function findMessageNode(messageId) {
   return [...document.querySelectorAll("[data-message-id]")]
@@ -375,22 +375,16 @@ export function handleSheetButtonAction(button) {
   }
   if (action === "copy-device-token") {
     const command = phoneStartCommand();
-    if (command && navigator.clipboard) {
-      void navigator.clipboard.writeText(command).then(
-        () => showToast("Start command copied.", "success"),
-        () => showToast("Copy failed. Select the command manually.", "error"),
-      );
-    }
+    void copyText(command).then((ok) => {
+      showToast(ok ? "Start command copied." : "Copy failed. Select the command manually.", ok ? undefined : "error");
+    });
     return true;
   }
   if (action === "copy-device-token-raw") {
     const token = state.lastDeviceToken || "";
-    if (token && navigator.clipboard) {
-      void navigator.clipboard.writeText(token).then(
-        () => showToast("Device token copied.", "success"),
-        () => showToast("Copy failed. Select the token manually.", "error"),
-      );
-    }
+    void copyText(token).then((ok) => {
+      showToast(ok ? "Device token copied." : "Copy failed. Select the token manually.", ok ? undefined : "error");
+    });
     return true;
   }
   if (action === "new-parent-session") return handleNewParentSession(), true;

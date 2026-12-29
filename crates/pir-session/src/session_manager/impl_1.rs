@@ -218,14 +218,16 @@ impl SessionManager {
             let mut written = 0u64;
             let write_result: crate::Result<()> = (|| {
                 for existing in &self.file_entries {
-                    let line = serde_json::to_string(existing)?;
-                    // One write per row: see `write_json_line`.
-                    write_json_line(&mut file, &line)?;
-                    written = written.saturating_add(line.len() as u64 + 1);
+                    // Serialize straight into the one row buffer that is
+                    // written (no intermediate `String` + copy), one write per
+                    // row: see `encode_entry_row` / `write_json_row_counted`.
+                    let row = encode_entry_row(existing.as_ref())?;
+                    write_json_row_counted(&mut file, &row)?;
+                    written = written.saturating_add(row.len() as u64);
                 }
-                let line = serde_json::to_string(entry)?;
-                write_json_line(&mut file, &line)?;
-                written = written.saturating_add(line.len() as u64 + 1);
+                let row = encode_entry_row(entry.as_ref())?;
+                write_json_row_counted(&mut file, &row)?;
+                written = written.saturating_add(row.len() as u64);
                 file.flush()?;
                 // The creation barrier stays: this is the one write that may
                 // not wait for an explicit sync boundary before the file
@@ -264,7 +266,11 @@ impl SessionManager {
             self.touch_writer_lock();
             return Ok(());
         }
-        let line = serde_json::to_string(entry)?;
+        // Serialize the entry into the row buffer BEFORE touching the handle:
+        // the row already carries its trailing newline (byte-identical to
+        // `serde_json::to_string(entry)` + `'\n'`), and the entry is encoded
+        // where it is written from, never through an intermediate `String`.
+        let row = encode_entry_row(entry.as_ref())?;
         // A cached handle outlives an external delete/truncate/replace: drop
         // it unless the path still names the SAME file (identity) with the
         // length written through it. A missing path then fails exactly like
@@ -310,20 +316,18 @@ impl SessionManager {
                     anyhow::bail!("injected session append failure");
                 }
                 if let Some(AppendFailure::PartialWrite(bytes)) = failure {
-                    // The seam writes only a prefix of the row (never the
-                    // newline), reproducing the partial-line failure the
+                    // The seam writes only a prefix of the row's JSON (never
+                    // the newline), reproducing the partial-line failure the
                     // rollback below must erase.
-                    let row = json_row(&line);
-                    let prefix = bytes.min(line.len());
+                    let prefix = bytes.min(row.len().saturating_sub(1));
                     write_json_row(file, &row[..prefix])?;
                     anyhow::bail!("injected session append failure");
                 }
-                // ONE write for the line AND its newline (the same
-                // `write_json_line` the create path uses): `O_APPEND`
-                // atomicity is per `write`, so two calls let a concurrent
-                // appender slip a whole row between this entry's JSON and its
-                // newline.
-                write_json_line(file, &line)?;
+                // ONE write for the line AND its newline (the same encoded
+                // row the create path uses): `O_APPEND` atomicity is per
+                // `write`, so two calls let a concurrent appender slip a whole
+                // row between this entry's JSON and its newline.
+                write_json_row_counted(file, &row)?;
                 // Visibility barrier, not a durability one: `File` has no
                 // user-space buffer, so the line is already readable by a
                 // fresh open after this (a no-op) flush. Only `sync_all` is
@@ -376,7 +380,7 @@ impl SessionManager {
             self.reprobe_writer_lock();
             return Err(error);
         }
-        self.append_len = previous_len.saturating_add(line.len() as u64 + 1);
+        self.append_len = previous_len.saturating_add(row.len() as u64);
         self.touch_writer_lock();
         Ok(())
     }

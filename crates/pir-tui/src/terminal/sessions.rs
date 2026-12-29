@@ -893,6 +893,128 @@ fn open_sessions_selector(app: &mut App) {
         .sessions = Some(SessionsSelector::new(rows));
 }
 
+/// Output tail appended when a `!` block is settled without a completion (see
+/// [`settle_orphan_user_bash`]).
+const USER_BASH_CANCELLED_OUTPUT: &str = "Command cancelled.";
+
+/// Settle the LAST `!` user-bash block still marked `pending`, returning its
+/// index (or `None` when nothing is pending).
+///
+/// Esc aborts a running `!` command only by clearing `bash_running`: the
+/// block itself stays pending until the worker's completion `ToolUpdate`
+/// arrives and matches `active_bash_request`. When the next `!` is submitted
+/// first, `handle_bash` claims a NEW request id, so the old completion is
+/// dropped as stale (the mismatch check in the `ToolUpdate` arm) and the
+/// abandoned block would render its `Running…` Loader for the rest of the
+/// session. Settling it at submission time gives it a durable terminal state:
+///
+/// - `pending = false`, so the Loader is replaced by the result body;
+/// - `args.cancelled = true`, the marker the dedicated
+///   `BashExecutionComponent` port paints its Warning `(cancelled)` tail
+///   from — the same shape the worker's own aborted completion reports;
+/// - the streamed output is preserved and an explicit
+///   `Command cancelled.` tail appended to it;
+/// - `is_error = false`: a user cancellation is not a tool failure (the
+///   worker's aborted completion reports `is_error: false` too).
+///
+/// Only `call_id: None` blocks carrying the `userBash` args marker are
+/// eligible: model-issued bash cards always carry a provider call id and are
+/// left untouched.
+///
+/// Only the TAIL-most pending block is settled. At runtime the single live
+/// `!` slot guarantees at most one, and `begin_user_bash_block` appends the
+/// new block after this settle, so the only way to meet several is a `pre-fix`
+/// transcript that already accumulated abandoned blocks in its history. Those
+/// are cleaned one per later `!` submission (each settle removes the last one,
+/// so repeated submissions converge) instead of paying a full-transcript
+/// mutation on every submission; a legacy orphan the user never issues
+/// another `!` after stays `Running…`, exactly as it did before this settle
+/// existed.
+///
+/// The scan itself is `rposition`-shaped (from the tail): the common
+/// no-orphan case is the only full pass, and the ordinary settle case stops
+/// at the tail block.
+pub fn settle_orphan_user_bash(entries: &mut [ChatEntry]) -> Option<usize> {
+    for (index, entry) in entries.iter_mut().enumerate().rev() {
+        let ChatEntry::ToolExecution {
+            call_id,
+            tool_name,
+            args,
+            output,
+            is_error,
+            pending,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        if !*pending || call_id.is_some() || tool_name.as_str() != "bash" {
+            continue;
+        }
+        if args.get("userBash").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        *pending = false;
+        // The `userBash` check above proved `args` is an object.
+        let mut cancelled_args = (**args).clone();
+        cancelled_args
+            .as_object_mut()
+            .expect("userBash marker implies an object")
+            .insert("cancelled".to_string(), serde_json::Value::Bool(true));
+        *args = Arc::new(cancelled_args);
+        let streamed = output.as_ref();
+        let settled_output: Arc<str> = if streamed.is_empty() {
+            Arc::from(USER_BASH_CANCELLED_OUTPUT)
+        } else if streamed.ends_with(USER_BASH_CANCELLED_OUTPUT) {
+            Arc::from(streamed)
+        } else {
+            Arc::from(format!("{streamed}\n{USER_BASH_CANCELLED_OUTPUT}"))
+        };
+        *output = settled_output;
+        *is_error = false;
+        return Some(index);
+    }
+    None
+}
+
+/// Transcript half of a `!`/`!!` submission: settle any abandoned pending
+/// block (see [`settle_orphan_user_bash`]) and append the new pending block
+/// the worker's updates will fill. Returns the settled index so the caller
+/// can invalidate exactly that entry in the transcript caches.
+///
+/// Split out of [`handle_bash`] so the settle-before-create ordering is
+/// testable without a [`WorkerHandle`] (the running guard, parse and worker
+/// submission stay there).
+pub fn begin_user_bash_block(
+    entries: &mut Vec<ChatEntry>,
+    command_text: &str,
+    exclude_from_context: bool,
+) -> Option<usize> {
+    let settled = settle_orphan_user_bash(entries);
+    // The pending user-bash block (its `userBash` args marker selects the
+    // dedicated rendering in `ToolExecutionComponent`; `excludeFromContext`
+    // recolors `!!` dim, bash-execution.ts:31-38).
+    entries.push(ChatEntry::ToolExecution {
+        call_id: None,
+        tool_name: "bash".to_string(),
+        args: Arc::new(serde_json::json!({
+            "command": command_text,
+            "userBash": true,
+            "excludeFromContext": exclude_from_context,
+        })),
+        output: Arc::from(""),
+        is_error: false,
+        blocked: false,
+        duration_ms: None,
+        pending: true,
+        details: None,
+        started_at: Some(std::time::Instant::now()),
+        preview: None,
+        images: Arc::new(Vec::new()),
+    });
+    settled
+}
+
 /// `!`/`!!` bash submission. `command` is the editor text with the first `!`
 /// stripped, so a leading `!` here marks `!!` (exclude from context),
 /// mirroring the worker's `WorkerCommand::Bash` parse.
@@ -936,27 +1058,14 @@ pub(crate) fn handle_bash(
     } else {
         command_text.to_string()
     };
-    // The pending user-bash block (its `userBash` args marker selects the
-    // dedicated rendering in `ToolExecutionComponent`; `excludeFromContext`
-    // recolors `!!` dim, bash-execution.ts:31-38).
-    entries.push(ChatEntry::ToolExecution {
-        call_id: None,
-        tool_name: "bash".to_string(),
-        args: Arc::new(serde_json::json!({
-            "command": command_text,
-            "userBash": true,
-            "excludeFromContext": exclude_from_context,
-        })),
-        output: Arc::from(""),
-        is_error: false,
-        blocked: false,
-        duration_ms: None,
-        pending: true,
-        details: None,
-        started_at: Some(std::time::Instant::now()),
-        preview: None,
-        images: Arc::new(Vec::new()),
-    });
+    // Settle any block an Esc'd command left pending BEFORE the new command
+    // claims the bash slot: `next_bash_request_id` below replaces
+    // `active_bash_request`, so the old completion would be dropped as stale
+    // and that block would render `Running…` forever. The settlement is an
+    // in-place mutation of the transcript, so record it for the caches.
+    if let Some(index) = begin_user_bash_block(entries, command_text, exclude_from_context) {
+        app.note_entry_changed(index);
+    }
     worker.run_bash(payload, app.next_bash_request_id());
     // A `!` bash is in flight: Esc aborts it (upstream `abortBash`); the
     // flag clears when the ToolUpdate for the bash output arrives.

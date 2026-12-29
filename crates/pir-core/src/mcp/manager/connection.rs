@@ -464,6 +464,7 @@ impl ServerConnection {
                 let connection =
                     crate::mcp::stdio::spawn(options, Some(Arc::clone(&self.log)), &entry.name)?;
                 let tail = Arc::clone(&connection.stderr_tail);
+                let exit_status = Arc::clone(&connection.exit_status);
                 // v1.8.0 `protocol`: the entry's policy reaches the handshake.
                 let client_options = McpClientOptions {
                     protocol: override_protocol
@@ -481,6 +482,21 @@ impl ServerConnection {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     String::from_utf8_lossy(&bytes).trim().to_string()
+                };
+                // A server that exited during `initialize` says why through
+                // its exit status even when it wrote nothing to stderr; fold
+                // it into the connect-failure tail so the startup warning and
+                // `mcp.log` name the cause instead of "connection closed".
+                let tail = match (
+                    tail.is_empty(),
+                    exit_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ) {
+                    (true, Some(status)) => status,
+                    (false, Some(status)) => format!("{tail}\n{status}"),
+                    (_, None) => tail,
                 };
                 *self
                     .stderr_tail

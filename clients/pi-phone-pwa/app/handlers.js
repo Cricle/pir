@@ -83,6 +83,9 @@ function clearCommandLoaders(message = "The agent did not answer.") {
 export function handleAuthFailure() {
   resetToken({ clearInput: true });
   state.socket = null;
+  // Stop the reconnect loop until the login view supplies a new token,
+  // otherwise a rejected credential keeps retrying behind the modal.
+  state.manuallyClosed = true;
   setLoginBusy(false);
   setLoginError("Access token required or no longer valid. Enter the current /phone-start token.");
   renderHeader();
@@ -1335,15 +1338,21 @@ export async function handleEnvelope(event) {
     // switch straight to a session spawned from the new-session page.
     const socket = state.socket;
     if (socket?.readyState === WebSocket.OPEN) {
-      const needsSelection =
+      const target = nextActiveSessionId
+        ? sessions.find((session) => session.id === nextActiveSessionId)
+        : null;
+      // Never ask the relay to select a row it already reports offline: it
+      // rejects the select and no ack follows, so the next catalog would not
+      // retry. `selectionSocket` is only set by the `sessions/selected` ack.
+      const targetSelectable = target?.online !== false;
+      const needsSelection = targetSelectable && (
         Boolean(spawnedSessionId) ||
         Boolean(openedSessionId) ||
         (!event.data?.activeSessionId &&
           Boolean(nextActiveSessionId) &&
-          state.selectionSocket !== socket);
+          state.selectionSocket !== socket));
       if (needsSelection && nextActiveSessionId) {
         socket.send(JSON.stringify(sessionSelectFrame(nextActiveSessionId)));
-        state.selectionSocket = socket;
         const preferred = spawnedSessionId ? state.pendingPreferredModel : null;
         if (spawnedSessionId) state.pendingPreferredModel = null;
         if (preferred) {
@@ -1658,9 +1667,18 @@ export async function handleEnvelope(event) {
     }
     if (event.event === "error") {
       const code = event.data?.code || "";
-      // Boot-time probes can race the first session selection; that is not a
-      // user-facing error.
-      if (code === "no-session") return;
+      if (code === "no-session") {
+        // Before the first/next `sessions/selected` ack the relay legitimately
+        // has no session (boot probes, reconnect); the catalog auto-select
+        // resolves that. Once the selection is acknowledged, no-session means
+        // the relay dropped it: surface it and let the next catalog re-select
+        // instead of silently discarding requests.
+        if (state.selectionSocket === state.socket) {
+          state.selectionSocket = null;
+          showToast("The relay lost the session selection. The next refresh reconnects it.", "error");
+        }
+        return;
+      }
       if (code === "resume-gap") {
         clearSessionCursor(state.activeSessionId);
         if (state.socket?.readyState === WebSocket.OPEN) {

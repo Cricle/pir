@@ -921,6 +921,102 @@ fn rpc_fork_with_entry_id_branches_and_reports_the_entry_text() {
     wait_or_kill(&mut child);
 }
 
+/// Regression (real session): `pir rpc --session <file> --session-dir <dir>`
+/// resumed the session, but an ENTRY fork (`fork {entryId}`, the shape the
+/// `get_fork_messages` + `fork` client flow sends) wrote the branched file
+/// into the header cwd's GLOBAL store under the agent dir
+/// (`~/.pi/agent/sessions/...`) instead of the requested `--session-dir`.
+///
+/// The resumed manager now carries the custom directory, so the fork lands
+/// next to the session it came from and the original file is left in place.
+/// The current-position `fork` already used the host dir (`fork_current`), so
+/// only the entry fork reproduces the bug.
+#[test]
+fn rpc_entry_fork_of_a_resumed_session_stays_in_the_custom_session_dir() {
+    let temp = TempDir::new("fork-custom-dir");
+    let custom = temp.0.join("sessions");
+    std::fs::create_dir_all(&custom).expect("custom session dir");
+    // Seed the session where `--session-dir` points: header + one user turn
+    // (the fork point the repro listed with `get_fork_messages`).
+    let cwd = temp.0.to_string_lossy().into_owned();
+    let mut seeded = SessionManager::create(&cwd, &custom).expect("seed session");
+    let seeded_entry = seed_user(&mut seeded, "FORK_CUSTOM_DIR");
+    let original = seeded.path().to_path_buf();
+    drop(seeded);
+
+    let custom_text = custom.to_string_lossy().into_owned();
+    let original_text = original.to_string_lossy().into_owned();
+    let (mut child, mut reader, mut stdin) =
+        spawn_rpc_with_args(&["--session-dir", &custom_text, "--session", &original_text]);
+
+    send(&mut stdin, r#"{"type":"hello"}"#);
+    let _ = read_response(&mut reader, "hello");
+
+    send(&mut stdin, r#"{"type":"get_fork_messages","id":"fm0"}"#);
+    let response = read_response(&mut reader, "get_fork_messages");
+    assert_eq!(response["success"], true, "{response}");
+    let entry_id = response["data"]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .find_map(|message| message["entryId"].as_str())
+        })
+        .expect("the seeded user turn is a fork point")
+        .to_owned();
+    assert_eq!(entry_id, seeded_entry, "{response}");
+
+    // `position: "at"` branches at the entry itself: the source transcript is
+    // copied into a NEW file (the repro's forked file linked the original via
+    // its header `parentSession`).
+    send(
+        &mut stdin,
+        &format!(r#"{{"type":"fork","id":"fk0","entryId":"{entry_id}","position":"at"}}"#),
+    );
+    let response = read_response(&mut reader, "fork");
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["cancelled"], false, "{response}");
+
+    drop(stdin);
+    wait_or_kill(&mut child);
+
+    assert!(
+        original.exists(),
+        "the original session file must survive the fork: {original:?}"
+    );
+    let mut forks: Vec<std::path::PathBuf> = std::fs::read_dir(&custom)
+        .expect("read the custom session dir")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .filter(|path| *path != original)
+        .collect();
+    assert_eq!(
+        forks.len(),
+        1,
+        "exactly one fork file must exist in {custom:?}: {forks:?}"
+    );
+    let fork = forks.pop().expect("fork file");
+    assert_eq!(
+        fork.parent(),
+        Some(custom.as_path()),
+        "the fork must stay in --session-dir: {fork:?}"
+    );
+    // The fork's header links the resumed file (upstream `parentSession`).
+    let content = std::fs::read_to_string(&fork).expect("read fork file");
+    let header: serde_json::Value = serde_json::from_str(
+        content
+            .lines()
+            .next()
+            .expect("the fork file carries a header line"),
+    )
+    .expect("fork header is JSON");
+    assert_eq!(
+        header["parentSession"].as_str(),
+        Some(original_text.as_str()),
+        "the fork's parentSession names the resumed file: {header}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // In-process streaming race: a prompt that arrives while the agent streams
 // requires an explicit `streamingBehavior` — without one it is refused with
@@ -1990,6 +2086,226 @@ async fn rpc_get_fork_messages_keeps_pre_compaction_user_turns() {
             .all(|message| message["entryId"].as_str().is_some_and(|id| !id.is_empty())),
         "every fork point carries its entry id: {response}"
     );
+
+    drop(client);
+    drop(_server_temp);
+    drop(temp);
+}
+
+/// Factory that records whether the attached manager was opened PAGED (the
+/// tail-first attach of a large session) and answers every call with text —
+/// no prompt runs here, the flag is all the `get_entries` widening test needs.
+fn paged_observing_factory(observed: Arc<AtomicUsize>) -> SessionFactory {
+    Arc::new(move |session: Option<SessionManager>| {
+        observed.store(
+            usize::from(session.as_ref().is_some_and(SessionManager::is_paged)),
+            Ordering::SeqCst,
+        );
+        let registry = fake_registry(Arc::new(|_index: usize, _context: &Context| {
+            assistant(vec![text("ok")], StopReason::Stop)
+        }));
+        Ok(Arc::new(AgentSession::new(AgentSessionConfig {
+            performance: Default::default(),
+            provider_registry: registry,
+            model: fake_model(),
+            api_key: None,
+            thinking: ThinkingLevel::Off,
+            tools: ToolRegistry::new(),
+            session,
+            compaction: None,
+            max_turns: 2,
+            system_prompt: None,
+            cwd: None,
+            event_stream: None,
+            extensions: None,
+            tool_selection: None,
+            phone_child: None,
+        })))
+    })
+}
+
+/// The ids of one `get_entries` response, in response order.
+fn entry_ids(response: &serde_json::Value) -> Vec<String> {
+    response["data"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{response}"))
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `get_entries` `since` is an ENTRY-ID cursor over the (header-less) resident
+/// list: the response carries the entries AFTER it in file order. The middle
+/// and last entry are the two boundaries of the slice rule, and an unknown id
+/// is a command error (the server keeps answering afterwards).
+#[tokio::test]
+async fn rpc_get_entries_since_is_an_entry_cursor() {
+    let (temp, path) = seeded_session("entries-since", |manager| {
+        seed_user(manager, "SINCE first");
+        seed_assistant(manager, "SINCE first reply");
+        seed_user(manager, "SINCE second");
+        seed_assistant(manager, "SINCE second reply");
+    });
+    let (mut client, _server_temp) = rpc_pair_with(
+        "entries-since",
+        recording_factory(Arc::new(std::sync::Mutex::new(None))),
+    )
+    .await;
+    attach_path(&mut client, &path).await;
+
+    client.send(json!({ "id": "all", "type": "get_entries" }));
+    let all = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "all")
+        .await;
+    assert_eq!(all["success"], json!(true), "{all}");
+    let ids = entry_ids(&all);
+    assert!(ids.len() >= 4, "fixture entries: {ids:?}");
+
+    // MIDDLE: everything strictly after entry #1.
+    client.send(json!({ "id": "mid", "type": "get_entries", "since": ids[1] }));
+    let middle = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "mid")
+        .await;
+    assert_eq!(middle["success"], json!(true), "{middle}");
+    assert_eq!(
+        entry_ids(&middle),
+        ids[2..].to_vec(),
+        "`since` must skip the cursor entry itself"
+    );
+
+    // LAST: the cursor names the newest entry — an empty (but successful) list.
+    let last = ids.last().expect("fixture entries").clone();
+    client.send(json!({ "id": "last", "type": "get_entries", "since": last }));
+    let tail = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "last")
+        .await;
+    assert_eq!(tail["success"], json!(true), "{tail}");
+    assert!(
+        entry_ids(&tail).is_empty(),
+        "nothing follows the last entry: {tail}"
+    );
+
+    // UNKNOWN: a command error naming the id (the client keeps the cursor and
+    // retries), and the session stays usable afterwards.
+    client.send(json!({
+        "id": "unknown",
+        "type": "get_entries",
+        "since": "no-such-entry-id",
+    }));
+    let unknown = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "unknown")
+        .await;
+    assert_eq!(unknown["success"], json!(false), "{unknown}");
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Entry not found: no-such-entry-id"),
+        "the error must name the unknown cursor: {unknown}"
+    );
+    client.send(json!({ "id": "again", "type": "get_entries" }));
+    let again = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "again")
+        .await;
+    assert_eq!(again["success"], json!(true), "{again}");
+    assert_eq!(
+        entry_ids(&again),
+        ids,
+        "the failed read must not disturb the list"
+    );
+
+    drop(client);
+    drop(_server_temp);
+    drop(temp);
+}
+
+/// A paged (tail-first) attach leaves the older entries on disk; `get_entries`
+/// with a `since` naming an entry from that SKIPPED PREFIX must widen first
+/// and resolve it, never answer `Entry not found` (which is what a
+/// resident-window-only cursor lookup would return). The widened list equals
+/// the whole file's entry list.
+#[tokio::test]
+async fn rpc_get_entries_since_resolves_a_prefix_id_after_widening() {
+    const PAGED_TURNS: usize = 140;
+    const PAYLOAD_BYTES: usize = 8 * 1024;
+    let (temp, path) = seeded_session("entries-since-paged", |manager| {
+        for index in 0..PAGED_TURNS {
+            seed_user(
+                manager,
+                &format!("paged turn {index:03} {}", "x".repeat(PAYLOAD_BYTES)),
+            );
+        }
+    });
+    assert!(
+        std::fs::metadata(&path).expect("stat").len() as usize
+            > pir::session_manager::DEFAULT_TAIL_PAGE_BYTES,
+        "the fixture must exceed the tail page byte cap"
+    );
+    // The entries the tail-first open keeps resident — the complement is the
+    // skipped prefix the cursor must reach through.
+    let paged = pir::coding_agent::session_resolve::open_session_tail_first(&path)
+        .expect("tail-first open");
+    assert!(paged.is_paged(), "the fixture must page");
+    let resident: Vec<String> = paged
+        .resident_entries()
+        .iter()
+        .filter_map(|entry| entry.id().map(str::to_owned))
+        .collect();
+    let full = SessionManager::open(&path).expect("full open");
+    let full_ids: Vec<String> = full
+        .entries()
+        .iter()
+        .filter(|entry| !entry.is_header())
+        .filter_map(|entry| entry.id().map(str::to_owned))
+        .collect();
+    drop(full);
+    drop(paged);
+    let prefix_position = full_ids
+        .iter()
+        .position(|id| !resident.contains(id))
+        .expect("the fixture must leave entries in the skipped prefix");
+    let prefix_id = full_ids[prefix_position].clone();
+    let expected_after: Vec<String> = full_ids[prefix_position + 1..].to_vec();
+
+    let observed = Arc::new(AtomicUsize::new(0));
+    let (mut client, _server_temp) = rpc_pair_with(
+        "entries-since-paged",
+        paged_observing_factory(Arc::clone(&observed)),
+    )
+    .await;
+    attach_path(&mut client, &path).await;
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        1,
+        "attach must open the huge session tail-first"
+    );
+
+    client.send(json!({
+        "id": "prefix",
+        "type": "get_entries",
+        "since": prefix_id,
+    }));
+    let response = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "prefix")
+        .await;
+    assert_eq!(
+        response["success"],
+        json!(true),
+        "a prefix cursor must resolve after the widen: {response}"
+    );
+    assert_eq!(
+        entry_ids(&response),
+        expected_after,
+        "the widened read must answer the file's whole entry tail"
+    );
+
+    // The widen really happened: the uncursored read is the complete list too.
+    client.send(json!({ "id": "all", "type": "get_entries" }));
+    let all = client
+        .wait_for(|value| value["command"] == "get_entries" && value["id"] == "all")
+        .await;
+    assert_eq!(all["success"], json!(true), "{all}");
+    assert_eq!(entry_ids(&all), full_ids);
 
     drop(client);
     drop(_server_temp);

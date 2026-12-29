@@ -586,6 +586,17 @@ impl AgentSession {
                     }
                     return Ok(());
                 };
+                // Build the wire message BEFORE moving it into storage when
+                // any consumer wants the `entry_appended` payload: the append
+                // takes the message by value, and the entry JSON is needed
+                // after the write (this replaces a clone of the message).
+                let dispatch_message_wire =
+                    (dispatch_to_plugins || dispatch_to_subscribers).then(|| {
+                        match &append.custom {
+                            Some(_) => append.wire.clone(),
+                            None => message_json(&message),
+                        }
+                    });
                 let appended = match &append.custom {
                     Some(custom) => {
                         super::settle::append_custom_message_if_session(
@@ -599,44 +610,53 @@ impl AgentSession {
                         super::settle::append_message_if_session(
                             &session,
                             run_session_id.as_deref(),
-                            message.clone(),
+                            message,
                         )
                         .await
                     }
                 };
                 match appended {
                     Ok(Some(entry_id)) => {
-                        if dispatch_to_plugins || dispatch_to_subscribers {
+                        if let Some(message_wire) = dispatch_message_wire {
                             // One wire payload per entry: the plugin dispatch
                             // and the session-level event share the same
                             // upstream `SessionEntry` shape
-                            // (agent-session.ts:834).
+                            // (agent-session.ts:834). The tree is built once;
+                            // the plugin face borrows it and the session event
+                            // takes the SAME `entry` back out, so a consumer
+                            // pair never deep-clones the message.
                             crate::agent_session::events::note_entry_appended_wire_build();
-                            let message_wire = match &append.custom {
-                                Some(_) => append.wire.clone(),
-                                None => message_json(&message),
-                            };
-                            let entry_json = serde_json::json!({
-                                "id": entry_id,
-                                "message": message_wire,
-                            });
+                            // Field-by-field: `json!` would re-serialize the
+                            // already-built message value, deep-copying the
+                            // whole assistant/tool-result payload per entry.
+                            let mut entry = serde_json::Map::with_capacity(2);
+                            entry.insert("id".to_owned(), JsonValue::String(entry_id));
+                            entry.insert("message".to_owned(), message_wire);
+                            let mut payload = serde_json::Map::with_capacity(2);
+                            payload.insert(
+                                "type".to_owned(),
+                                JsonValue::String("entry_appended".to_owned()),
+                            );
+                            payload.insert("entry".to_owned(), JsonValue::Object(entry));
+                            let mut payload = JsonValue::Object(payload);
                             if dispatch_to_plugins {
                                 if let Some(plugins) = &plugins {
-                                    emit_plugin_event(
+                                    emit_plugin_event_in_place(
                                         plugins,
                                         "entry_appended",
-                                        serde_json::json!({
-                                            "type": "entry_appended",
-                                            "entry": entry_json.clone(),
-                                        }),
+                                        &mut payload,
                                     )
                                     .await;
                                 }
                             }
                             if dispatch_to_subscribers {
+                                let entry = payload
+                                    .as_object_mut()
+                                    .and_then(|payload| payload.remove("entry"))
+                                    .unwrap_or(JsonValue::Null);
                                 crate::agent_session::events::emit_session_event_to(
                                     &session_events,
-                                    SessionEvent::EntryAppended { entry: entry_json },
+                                    SessionEvent::EntryAppended { entry },
                                 );
                             }
                         }

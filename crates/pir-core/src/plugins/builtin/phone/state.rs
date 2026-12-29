@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::extensions::ExtensionHandle;
 
-use super::remote::RemoteRuntime;
+use super::remote::{CatalogProvider, RemoteRuntime};
 use super::session::{BridgeConfig, HostCommands, PoolConfig, SessionBridge, SessionPool};
 
 pub const STATUS_KEY: &str = "pi-phone";
@@ -354,7 +354,17 @@ impl PhoneState {
                 .to_owned()
         })?;
         let (bridge, host_tx) = SessionBridge::start(BridgeConfig::default(), host);
-        let runtime = RemoteRuntime::spawn(config, bridge.clone());
+        // The remote link reads this cell on every connection attempt, so a
+        // reconnect advertises the pool sessions from the current catalog.
+        let published = Arc::clone(&self.host_published);
+        let catalog: CatalogProvider = Arc::new(move || {
+            published
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .catalog
+                .clone()
+        });
+        let runtime = RemoteRuntime::spawn(config, bridge.clone(), catalog);
         let text = runtime.status.status_text();
         *self.bridge.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(BridgeRuntime { bridge, host_tx });

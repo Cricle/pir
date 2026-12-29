@@ -7534,6 +7534,7 @@ dependencies = [
  "include_dir",
  "mime_guess",
  "p256",
+ "pir-builtin-phone",
  "redb",
  "reqwest",
  "serde",

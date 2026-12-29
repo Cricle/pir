@@ -493,6 +493,19 @@ impl SessionManager {
         Err(anyhow::anyhow!(SESSION_PERSISTENCE_DISABLED))
     }
 
+    /// `session` off: see [`Self::open_paged`] (the directory changes nothing:
+    /// there is no reader to open with).
+    #[cfg(not(feature = "session"))]
+    pub fn open_paged_with(
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+        max_entries: usize,
+        session_dir: Option<&Path>,
+    ) -> crate::Result<Self> {
+        let _ = (path, max_bytes, max_entries, session_dir);
+        Err(anyhow::anyhow!(SESSION_PERSISTENCE_DISABLED))
+    }
+
     /// `session` off: nothing was paged, so there is no prefix to stream.
     #[cfg(not(feature = "session"))]
     pub fn for_each_prefix_entry<F>(&self, mut callback: F) -> crate::Result<usize>
@@ -501,6 +514,16 @@ impl SessionManager {
     {
         let _ = &mut callback;
         Ok(0)
+    }
+
+    /// `session` off: no paged window, so there is nothing to find.
+    #[cfg(not(feature = "session"))]
+    pub fn find_prefix_entry<T, F>(&self, mut visit: F) -> crate::Result<Option<T>>
+    where
+        F: FnMut(FileEntry) -> std::ops::ControlFlow<T>,
+    {
+        let _ = &mut visit;
+        Ok(None)
     }
 
     /// `session` off: no paged window, hence no older page on disk. The

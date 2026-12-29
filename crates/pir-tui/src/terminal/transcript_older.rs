@@ -32,14 +32,27 @@ pub fn should_prefetch_older(gate: OlderPrefetchGate) -> bool {
 /// anchor is invariant under that). `streaming_entry`/`tool_entries` are the
 /// loop's live indices; every one must be shifted or a later delta would land
 /// on the wrong entry. Returns the number of entries inserted.
+///
+/// ONE deliberate exception to the bit-identical rule: a tool call/result pair
+/// the PAGE BOUNDARY split is rejoined first ([`merge_split_tool_entries`]),
+/// so the card that gains its tool name/arguments is a resident one. That is a
+/// payload change of a single block, never a re-ordering.
 pub fn prepend_older_entries(
     entries: &mut Vec<ChatEntry>,
-    chunk: Vec<ChatEntry>,
+    mut chunk: Vec<ChatEntry>,
     window: &mut TranscriptWindow,
     streaming_entry: &mut Option<usize>,
     tool_entries: &mut std::collections::HashMap<String, usize>,
 ) -> usize {
+    // Rejoin cross-page tool pairs BEFORE the splice (the chunk's duplicate
+    // pending card is dropped here, so the shift below stays a plain insert).
+    let merged = merge_split_tool_entries(entries, &mut chunk);
     let inserted = chunk.len();
+    if merged {
+        // A resident block gained its tool name/arguments: its cached payload
+        // lines are stale even when the chunk itself inserted nothing.
+        window.reset_payload_cache();
+    }
     if inserted == 0 {
         return 0;
     }
@@ -55,6 +68,110 @@ pub fn prepend_older_entries(
     window.reset_payload_cache();
     entries.splice(0..0, chunk);
     inserted
+}
+
+/// Rejoin a tool call and its result that a PAGE BOUNDARY split.
+///
+/// paged load-more converts each page on its own
+/// ([`super::transcript_entries_from_messages`]). When the boundary falls
+/// between an assistant tool call and the `toolResult` that answers it:
+///
+/// - the NEWER page (the resident tail) starts with the orphan result — it
+///   renders as a settled card carrying the result payload and the tool name,
+///   but no arguments (the call lived in the skipped prefix);
+/// - the OLDER chunk ends with the call — a PENDING card with the arguments
+///   and no result.
+///
+/// The transcript must show ONE settled block, so the chunk's pending card is
+/// dropped and the resident card's display identity (tool name + arguments) is
+/// filled from the call. Dropping from the CHUNK (before insertion) is what
+/// keeps this cheap: the resident list only changes payload, never indices.
+/// The resident card is by construction the first pending-call match already
+/// loaded, i.e. it follows the assistant message the chunk contributes.
+/// Returns whether any pair was rejoined.
+fn merge_split_tool_entries(entries: &mut [ChatEntry], chunk: &mut Vec<ChatEntry>) -> bool {
+    // Only a chunk with an UNRESULTED tool card can hold half of a split pair;
+    // collect just THOSE call ids (one page holds at most a handful). Every
+    // other page (the overwhelmingly common shape) takes the early out
+    // without touching the resident list, and the resident scan below only
+    // indexes cards whose id is actually being rejoined instead of building
+    // an index over every settled card in the loaded tail.
+    let mut pended: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for entry in chunk.iter() {
+        if let ChatEntry::ToolExecution {
+            call_id: Some(call_id),
+            pending: true,
+            ..
+        } = entry
+        {
+            pended.insert(call_id.as_str());
+        }
+    }
+    if pended.is_empty() {
+        return false;
+    }
+
+    // The settled cards already loaded (the newer page's orphan results), by
+    // call id. A same-page pair is never in this map alone — its pending map
+    // entry was consumed by the conversion — so a hit means the boundary
+    // split the pair. Only an orphan card with EMPTY args is a candidate (a
+    // reused call id can have later settled cards with real args); keep the
+    // first match for a deterministic merge.
+    let mut settled: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let ChatEntry::ToolExecution {
+            call_id: Some(call_id),
+            pending: false,
+            args,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        if !pended.contains(call_id.as_str()) {
+            continue;
+        }
+        if args
+            .as_ref()
+            .as_object()
+            .is_some_and(|object| object.is_empty())
+        {
+            settled.entry(call_id.clone()).or_insert(index);
+        }
+    }
+    if settled.is_empty() {
+        return false;
+    }
+    // `pended`'s borrow of the chunk ends at its last use above (the scan),
+    // so the retain below can take the chunk mutably.
+    let mut merged = false;
+    chunk.retain(|entry| {
+        let ChatEntry::ToolExecution {
+            call_id: Some(call_id),
+            tool_name,
+            args,
+            pending: true,
+            ..
+        } = entry
+        else {
+            return true;
+        };
+        let Some(&index) = settled.get(call_id) else {
+            return true;
+        };
+        if let ChatEntry::ToolExecution {
+            tool_name: slot_name,
+            args: slot_args,
+            ..
+        } = &mut entries[index]
+        {
+            *slot_name = tool_name.clone();
+            *slot_args = std::sync::Arc::clone(args);
+        }
+        merged = true;
+        false
+    });
+    merged
 }
 
 /// The next page-sized slice of the resident-unmaterialized prefix a backward

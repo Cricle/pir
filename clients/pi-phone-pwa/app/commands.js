@@ -472,7 +472,11 @@ export async function submitPrompt({ steer = false } = {}) {
   // and, once delivered, as a real message). Inserting it optimistically here
   // as well would show it twice.
   const willQueue = steer || streaming;
-  const sent = sendRpc({
+  // The relay only accepts a prompt after it has acknowledged this socket's
+  // selection (`sessions/selected`). Sending before that is rejected as
+  // `no-session`, so keep the text in the offline queue instead.
+  const selectedOnSocket = state.selectionSocket === state.socket;
+  const sent = selectedOnSocket && sendRpc({
     type: "prompt",
     message,
     ...(steer ? { streamingBehavior: "steer" } : streaming ? { streamingBehavior: "followUp" } : {}),

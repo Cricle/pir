@@ -626,6 +626,26 @@ code {
   padding: 0;
 }
 
+/* A failed or aborted assistant turn has no prose; this row is its body. */
+.message-alert {
+  margin: 0 0 6px;
+  padding: 7px 10px;
+  border-left: 2px solid var(--danger);
+  border-radius: var(--radius-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-alert.aborted {
+  border-left-color: var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
 /* Tool output and system notes sit slightly back. */
 .message.tool,
 .message.system,

@@ -13,6 +13,35 @@ const STREAM_FOLLOW_INTERVAL_MS = 320;
 const STREAM_FOLLOW_MIN_HEIGHT_DELTA = 16;
 const PROGRAMMATIC_SCROLL_GUARD_MS = 700;
 
+/**
+ * Copy text to the clipboard. `navigator.clipboard` only exists in a secure
+ * context, so a relay opened over plain HTTP on the LAN needs the legacy
+ * textarea path.
+ */
+export async function copyText(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    // Clipboard API needs a secure context; fall back to the legacy path.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function storeToken(token, base = state.serverBase) {
   storeStoredToken(token, base);
 }

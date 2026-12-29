@@ -32,9 +32,9 @@ pub use config::{
     PHONE_HOST_EVENT_NAMES,
 };
 pub use protocol::{
-    frame_for, hello_frame, remote_status_text, resync_client_lines, session_remove_frame,
-    session_upsert_frame, WorkspaceDescriptor, AGENT_CAPABILITIES, PARENT_SESSION_ID,
-    STATE_CONNECTED, STATE_CONNECTING, STATE_OFF, STATE_RECONNECTING,
+    frame_for, hello_frame, pool_session_descriptors, remote_status_text, resync_client_lines,
+    session_remove_frame, session_upsert_frame, WorkspaceDescriptor, AGENT_CAPABILITIES,
+    PARENT_SESSION_ID, STATE_CONNECTED, STATE_CONNECTING, STATE_OFF, STATE_RECONNECTING,
 };
 pub use quota::{
     catalog_activity_index, now_secs, quota_from_usage, quota_visible, unavailable_quota,

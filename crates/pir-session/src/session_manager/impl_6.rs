@@ -49,6 +49,16 @@ impl SessionManager {
         self.projection_builds.load(Ordering::Relaxed)
     }
 
+    /// How many entries this manager has streamed out of a paged session's
+    /// skipped prefix (test/profiling probe): a cumulative count over
+    /// `for_each_prefix_entry` / `find_prefix_entry`. The tab title's
+    /// first-user read must stop at the first user entry; a named session
+    /// must not scan the prefix at all.
+    #[doc(hidden)]
+    pub fn prefix_entries_visited(&self) -> u64 {
+        self.prefix_entries_visited.load(Ordering::Relaxed)
+    }
+
     // ------------------------------------------------------------------
     // Tree
     // ------------------------------------------------------------------

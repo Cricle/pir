@@ -119,9 +119,18 @@ fn signal_process_tree_gracefully(pid: u32) {
 /// grandchild does) must not survive the connection. The grace stays inside
 /// the `CLOSE_TIMEOUT` close budget.
 pub fn terminate_process_tree(pid: u32) {
-    signal_process_tree_gracefully(pid);
-    std::thread::sleep(TREE_KILL_GRACE);
-    terminate_process_tree_force(pid);
+    #[cfg(unix)]
+    {
+        signal_process_tree_gracefully(pid);
+        std::thread::sleep(TREE_KILL_GRACE);
+        terminate_process_tree_force(pid);
+    }
+    #[cfg(not(unix))]
+    {
+        // The single Windows signal is already `taskkill /T /F`, so the
+        // graceful-then-forced ladder only doubled the cost.
+        signal_process_tree(pid, 0);
+    }
 }
 
 /// The force phase alone (an oversized frame / an already-expired grace):
@@ -177,13 +186,50 @@ impl FrameCapState {
 struct ChildGuard {
     child: Option<Child>,
     pid: Option<u32>,
+    /// Exit description recorded as soon as the direct child is known to have
+    /// exited, shared with [`StdioConnection::exit_status`]. A server that
+    /// dies during `initialize` is otherwise indistinguishable from a closed
+    /// pipe; the handshake failure message names the exit status instead.
+    exit_status: Arc<Mutex<Option<String>>>,
 }
 
 impl ChildGuard {
-    fn new(child: Child, pid: Option<u32>) -> Self {
+    fn new(
+        child: Child,
+        pid: Option<u32>,
+        exit_status: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             child: Some(child),
             pid,
+            exit_status,
+        }
+    }
+
+    /// Record `status` (first description wins: a graceful close after an
+    /// observed exit must not rewrite the reason).
+    fn record_exit(&self, status: std::process::ExitStatus) {
+        let text = match status.code() {
+            Some(code) => format!("server exited with code {code}"),
+            None => format!("server exited ({status})"),
+        };
+        let mut slot = self
+            .exit_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(text);
+        }
+    }
+
+    /// Record the child's exit if it has already happened (the EOF path: the
+    /// stdout pipe closed, so the process is gone).
+    fn note_exit_if_exited(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        if let Ok(Some(status)) = child.try_wait() {
+            self.record_exit(status);
         }
     }
 }
@@ -193,6 +239,17 @@ impl Drop for ChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        // A child that already exited needs no tree sweep: `taskkill /T /F`
+        // cannot reach a pid that no longer names a process (it fails after
+        // ~1 s per call on Windows), and its own children would be
+        // unreachable by pid anyway. Recording the status is the whole job;
+        // this is the broken-server path (`initialize` never answers), which
+        // used to spend several seconds sweeping a dead process on every
+        // start.
+        if let Ok(Some(status)) = child.try_wait() {
+            self.record_exit(status);
+            return;
+        }
         // The tree sweep reaches `.cmd`/`npx`/`uvx` grandchildren; the direct
         // kill then guarantees this child exits even if it ignores the
         // graceful signal.
@@ -210,7 +267,10 @@ impl Drop for ChildGuard {
             let deadline = std::time::Instant::now() + TREE_KILL_GRACE;
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(status)) => {
+                        self.record_exit(status);
+                        break;
+                    }
                     Ok(None) => {
                         let left = deadline.saturating_duration_since(std::time::Instant::now());
                         if left.is_zero() {
@@ -229,12 +289,26 @@ impl Drop for ChildGuard {
         // for tests that assert the pid disappeared.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
+                let exit_status = Arc::clone(&self.exit_status);
                 handle.spawn(async move {
-                    let _ = child.wait().await;
+                    if let Ok(status) = child.wait().await {
+                        let text = match status.code() {
+                            Some(code) => format!("server exited with code {code}"),
+                            None => format!("server exited ({status})"),
+                        };
+                        let mut slot = exit_status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(text);
+                        }
+                    }
                 });
             }
             Err(_) => {
-                let _ = child.try_wait();
+                if let Ok(Some(status)) = child.try_wait() {
+                    self.record_exit(status);
+                }
             }
         }
     }
@@ -303,8 +377,11 @@ impl AsyncRead for StdioReader {
         }
         let filled = limited.filled();
         if filled.is_empty() {
-            // EOF: a trailing partial frame is left to rmcp's codec, exactly
-            // like the unbounded reader it replaces.
+            // EOF: the server closed its stdout, so the process is gone (or is
+            // closing). Record the exit status now so the handshake failure
+            // can name it; a trailing partial frame is left to rmcp's codec,
+            // exactly like the unbounded reader this replaces.
+            this._guard.note_exit_if_exited();
             return Poll::Ready(Ok(()));
         }
         // Track the current frame's length across chunk boundaries and
@@ -346,6 +423,11 @@ pub struct StdioConnection {
     /// message in runtime.ts `connectFailed`/`handleClientClose`); the drain
     /// also mirrors every line to the MCP log live.
     pub stderr_tail: Arc<Mutex<Vec<u8>>>,
+    /// How the server process exited, when it was seen to exit before the
+    /// handshake finished ("server exited with code 1"). A closed stdio pipe
+    /// alone cannot tell "the command exited" from "the transport broke";
+    /// the connect failure appends this to the stderr tail.
+    pub exit_status: Arc<Mutex<Option<String>>>,
     /// Overflow flag shared with the bounded reader.
     pub frame_cap: Arc<FrameCapState>,
 }
@@ -410,7 +492,22 @@ pub fn spawn(
         command.process_group(0);
     }
 
-    let mut child = command.spawn().map_err(McpError::from)?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // The OS error alone ("program not found") does not say WHICH
+            // program: name the configured command and its working directory,
+            // so the startup warning points at the entry to fix.
+            return Err(McpError::from(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to spawn \"{}\" (in {}): {error}",
+                    options.command,
+                    options.cwd.display()
+                ),
+            )));
+        }
+    };
     let child_pid = child.id();
     let stdin = match child.stdin.take() {
         Some(stdin) => stdin,
@@ -432,13 +529,14 @@ pub fn spawn(
     };
     let stderr = child.stderr.take();
     let frame_cap = FrameCapState::new(limit);
+    let exit_status: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let reader = StdioReader {
         inner: stdout,
         limit,
         line_bytes: 0,
         state: Arc::clone(&frame_cap),
         pid: child_pid,
-        _guard: ChildGuard::new(child, child_pid),
+        _guard: ChildGuard::new(child, child_pid, Arc::clone(&exit_status)),
     };
     let stderr_tail = Arc::new(Mutex::new(Vec::new()));
     if let Some(stderr) = stderr {
@@ -453,6 +551,7 @@ pub fn spawn(
         transport: (reader, stdin),
         child_pid,
         stderr_tail,
+        exit_status,
         frame_cap,
     })
 }

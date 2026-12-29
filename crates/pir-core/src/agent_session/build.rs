@@ -471,9 +471,22 @@ impl AgentSession {
         let restore_recorded_loadout = tool_selection
             .as_ref()
             .is_none_or(|selection| selection.uses_default_tools);
+        // Paged resume reads the skipped prefix ONCE for BOTH construction-time
+        // declarations: the recorded tool-loadout system messages (above) and
+        // the `pi.virtual-model-state` registrations (restored below, after the
+        // prompt). Two separate streaming passes parsed the whole prefix twice
+        // — the dominant cost of a 100 MB attach — while this one keeps only
+        // what each consumer needs (the few system declarations and the
+        // registrations), never the transcript.
+        let prefix_declarations = match &config.session {
+            Some(session) => session_prefix_declarations(session, restore_recorded_loadout),
+            None => SessionPrefixDeclarations::default(),
+        };
         let tool_history: Vec<pir_ai_types::Message> =
             match (&config.session, restore_recorded_loadout) {
-                (Some(session), true) => session_recorded_system_messages(session),
+                (Some(session), true) => {
+                    session_recorded_system_messages(session, prefix_declarations.systems)
+                }
                 _ => Vec::new(),
             };
         let tool_selection =
@@ -640,7 +653,13 @@ impl AgentSession {
         // Virtual models persisted on the session branch
         // (`pi.virtual-model-state` custom entries) re-register into the
         // provider registry's overlay so resume keeps the selection routable.
-        restore_session_virtual_models(&config.provider_registry, &config.session);
+        // The skipped prefix's registrations were collected by the one
+        // construction-time prefix pass above.
+        restore_session_virtual_models(
+            &config.provider_registry,
+            &config.session,
+            prefix_declarations.virtual_models,
+        );
         if perf_trace {
             eprintln!("[perf]     build-p1 {:?}", perf_t0.elapsed());
         }
@@ -1896,11 +1915,86 @@ fn with_sections_addendum(
     );
 }
 
+/// The construction-time declarations read from a paged session's skipped
+/// prefix, collected in ONE streaming pass: the recorded tool-loadout SYSTEM
+/// messages and the `pi.virtual-model-state` registrations. Nothing else of
+/// the prefix is retained (no transcript materialization).
+#[derive(Default)]
+struct SessionPrefixDeclarations {
+    /// SYSTEM messages in file order (the newest compaction's checkpoint
+    /// included), the only transcript input
+    /// [`tools::restore_recorded_active_tools`] reads.
+    systems: Vec<Message>,
+    /// `pi.virtual-model-state` custom entries in file order, restored into
+    /// the provider registry's overlay after the prompt is built.
+    virtual_models: Vec<FileEntry>,
+}
+
+/// Stream the skipped prefix of a tail-first session once and keep only the
+/// declarations the build consumes.
+///
+/// The two consumers used to stream the whole prefix separately
+/// (`session_recorded_system_messages` for the tool loadout,
+/// `restore_virtual_models_from` for the virtual models), parsing a 100 MB
+/// session twice at attach. A non-paged session has no prefix (its
+/// declarations are all resident) and returns the empty set.
+///
+/// `want_systems` is `false` when an explicit tool selection makes the
+/// loadout restore a no-op: the systems are then not even cloned.
+fn session_prefix_declarations(
+    session: &SessionManager,
+    want_systems: bool,
+) -> SessionPrefixDeclarations {
+    let mut declarations = SessionPrefixDeclarations::default();
+    if !session.is_paged() {
+        return declarations;
+    }
+    // `for_each_prefix_entry` skips entries that fail to parse, like the full
+    // loader's `unparsed_raw` lines do. Match the SYSTEM declarations directly
+    // instead of converting every prefix entry to `Vec<Message>` and
+    // filtering: the conversion cloned every stored assistant/tool-result
+    // body (hundreds of KiB each) just to drop it, which defeated the paged
+    // tail-first open.
+    let _ = session.for_each_prefix_entry(|entry| {
+        if crate::agent_session::providers::is_virtual_model_entry(&entry) {
+            // One small custom entry: keeping it is what the deferred restore
+            // needs, and it is not part of the transcript.
+            declarations.virtual_models.push(entry);
+            return;
+        }
+        if !want_systems {
+            return;
+        }
+        match &entry {
+            FileEntry::Message(inner) => match &inner.message {
+                crate::session_manager::StoredMessage::System(_) => {
+                    declarations.systems.push(inner.message.clone().into());
+                }
+                crate::session_manager::StoredMessage::User(user)
+                    if user.role == pir_ai_types::UserRole::System =>
+                {
+                    declarations.systems.push(inner.message.clone().into());
+                }
+                _ => {}
+            },
+            FileEntry::Compaction(inner) => {
+                if let Some(system) = &inner.system_message {
+                    declarations.systems.push(system.to_message());
+                }
+            }
+            _ => {}
+        }
+    });
+    declarations
+}
+
 /// The SYSTEM messages of the live projection, in projection order — the only
 /// transcript input [`tools::restore_recorded_active_tools`] reads.
 ///
-/// Built from [`SessionManager::projection_entry_meta`] (shared source entries
-/// plus contributed message counts) instead of
+/// `prefix_systems` is the paged session's prefix half, already streamed by
+/// [`session_prefix_declarations`] (empty for a non-paged manager). The
+/// RESIDENT half is built from [`SessionManager::projection_entry_meta`]
+/// (shared source entries plus contributed message counts) instead of
 /// [`SessionManager::build_context_entries`], so a resumed session no longer
 /// materializes every stored assistant/tool-result message at construction:
 /// the first prompt builds the projection the run actually consumes, and this
@@ -1908,17 +2002,11 @@ fn with_sections_addendum(
 /// contributes its stored checkpoint system message ahead of its summary (an
 /// older compaction is stale and reports `message_count == 0`), matching
 /// `session_entry_to_context_messages`.
-fn session_recorded_system_messages(session: &SessionManager) -> Vec<Message> {
-    let mut systems: Vec<Message> = Vec::new();
-    if session.is_paged() {
-        let _ = session.for_each_prefix_entry(|entry| {
-            systems.extend(
-                crate::session_manager::projection::session_entry_to_context_messages(&entry)
-                    .into_iter()
-                    .filter(|message| matches!(message, Message::System(_))),
-            );
-        });
-    }
+fn session_recorded_system_messages(
+    session: &SessionManager,
+    prefix_systems: Vec<Message>,
+) -> Vec<Message> {
+    let mut systems: Vec<Message> = prefix_systems;
     for (index, meta) in session.projection_entry_meta().into_iter().enumerate() {
         if meta.message_count == 0 {
             continue;
@@ -2442,7 +2530,6 @@ impl AgentSession {
         let window = crate::plugins::builtin::phone::session::SNAPSHOT_MESSAGE_WINDOW;
         let (total, messages) = self.transcript_json_window(window).await;
         let stats = self.session_stats().await;
-        let context_usage = self.context_usage().await;
         let session_name = self.session_name().await;
         let commands = self.phone_command_catalog();
         let session_file = self.session_path().map(|path| path.display().to_string());
@@ -2467,7 +2554,7 @@ impl AgentSession {
                 "sessionName": session_name,
                 "messageCount": total,
                 "pendingMessageCount": self.pending_message_count(),
-                "contextUsage": serde_json::to_value(&context_usage)
+                "contextUsage": serde_json::to_value(&stats.context_usage)
                     .unwrap_or(serde_json::Value::Null),
                 "usageTotals": {
                     "input": stats.tokens.input,

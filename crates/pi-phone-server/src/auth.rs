@@ -103,7 +103,14 @@ fn validate_token(
     if user.disabled_at.is_some() {
         return Err(AuthError::Disabled);
     }
-    let _ = store.touch_token(&row.id);
+    // `last_used_at` is an observability field, not an authorization input.
+    // Writing it on every authenticated request pays a durable redb commit;
+    // one touch per minute is enough for token listings and keeps hot HTTP/WS
+    // paths off the writer for repeated calls with the same row.
+    let now = crate::protocol::now_ms();
+    if crate::store::should_touch_token(row.last_used_at, now) {
+        let _ = store.touch_token(&row.id);
+    }
     Ok(AuthContext {
         user_id: user.id,
         username: user.username,

@@ -130,6 +130,12 @@ export function transformMessage(message, index) {
       thinking: parts.thinking,
       toolCalls: parts.toolCalls,
       images: parts.images,
+      // A provider failure can finalize with `content: []` and only
+      // `errorMessage` (a pre-content 429/5xx), so the error is the only
+      // evidence the turn happened. Keep it on the item: the transcript
+      // filters below must not mistake this terminal for empty plumbing.
+      error: typeof message.errorMessage === "string" ? message.errorMessage : "",
+      stopReason: typeof message.stopReason === "string" ? message.stopReason : "",
       details: message.usage || message.stopReason ? {
         usage: message.usage,
         stopReason: message.stopReason,
@@ -496,6 +502,11 @@ function groupConsecutiveTools(items) {
     item &&
     item.kind === "assistant" &&
     !String(item.text || "").trim() &&
+    // A failed or aborted terminal has no content by design; it is still a
+    // real turn and must keep its own row instead of vanishing into a group.
+    !String(item.error || "").trim() &&
+    item.stopReason !== "error" &&
+    item.stopReason !== "aborted" &&
     !(state.showThinking && String(item.thinking || "").trim());
 
   /**
@@ -812,7 +823,7 @@ function renderToolGroup(group) {
    * block appended underneath. The live streaming note stays visible.
    */
   const noteRows = (group.notes || []).map((note) => `
-      <article class="message assistant group-note">${renderMarkdownLite(note.text || note.thinking || "")}</article>
+      <article class="message assistant group-note">${assistantTerminalNotice(note)}${renderMarkdownLite(note.text || note.thinking || "")}</article>
     `).join("");
 
   const rows = group.tools.map((tool) => {
@@ -902,6 +913,28 @@ function renderToolGroup(group) {
   `;
 }
 
+/**
+ * Visible row for an assistant terminal that carries no content.
+ *
+ * A provider failure can finalize with `content: []` and only an
+ * `errorMessage`; an abort can finalize the same way. Their transcript entry
+ * is real, so dropping it would make the prompt look like it was never sent.
+ * The row reuses the message layout instead of inventing a new surface.
+ */
+function assistantTerminalNotice(item) {
+  if (item.kind !== "assistant") return "";
+  const error = String(item.error || "").trim();
+  if (error || item.stopReason === "error") {
+    return `<div class="message-alert">${escapeHtml(error || "Agent error")}</div>`;
+  }
+  const hasContent = String(item.text || "").trim()
+    || (state.showThinking && String(item.thinking || "").trim());
+  if (item.stopReason === "aborted" && !hasContent) {
+    return `<div class="message-alert aborted">Operation aborted</div>`;
+  }
+  return "";
+}
+
 function renderMessage(item, options = {}) {
   if (item.kind === "toolgroup") return renderToolGroup(item);
   if (item.kind === "tool") return renderSingleTool(item);
@@ -923,7 +956,9 @@ function renderMessage(item, options = {}) {
     ? `<pre>${escapeHtml(item.text || "")}</pre>`
     : item.kind === "user"
       ? renderedUser.html
-      : renderMarkdownLite(item.text || ""));
+      : item.kind === "assistant"
+        ? `${assistantTerminalNotice(item)}${renderMarkdownLite(item.text || "")}`
+        : renderMarkdownLite(item.text || ""));
 
   // Images attached to assistant / extension messages (content parts the
   // text-only path used to drop entirely).
@@ -1002,13 +1037,20 @@ function enrichToolItems(items) {
   // into TOOL/PI/TOOL/PI — calls never grouped — and (b) rendered as blank
   // bubbles. Their call metadata has already been merged onto the matching
   // tool items above, so they are dropped here for good.
+  //
+  // Error and abort terminals are the exception: a pre-content 429/5xx (or an
+  // abort) has no text, no thinking and no tool calls, yet it is the only
+  // record that the user's prompt failed. Drop it and the failed turn looks
+  // like it was never sent.
   return enriched.filter((item) => {
     if (item.kind !== "assistant") return true;
     if (String(item.text || "").trim()) return true;
+    if (String(item.error || "").trim()) return true;
+    if (item.stopReason === "error" || item.stopReason === "aborted") return true;
     if (state.showThinking && String(item.thinking || "").trim()) return true;
-    // No text, no thinking: only keep it when it contributes nothing that the
-    // tool items need — i.e. it never had tool calls at all (a truly empty
-    // message), or this is the live streaming item still waiting for content.
+    // No text, no thinking, no terminal: the entry carries nothing a reader
+    // can see (an empty tool-call shell or a live item still awaiting its
+    // first delta), so it is dropped.
     return false;
   });
 }
@@ -1083,6 +1125,8 @@ function renderSignature(items) {
         text.length,
         text ? text.charCodeAt(text.length - 1) : 0,
         (item.thinking || "").length,
+        String(item.error || "").length,
+        item.stopReason || "",
         item.toolCalls?.length || 0,
         item.images?.length || 0,
         item.durationMs || 0,
@@ -1184,7 +1228,12 @@ export function handleAssistantEvent(event, providerMessage) {
   if (event.type === "toolcall_end" && event.toolCall) {
     state.liveAssistant.toolCalls.push({ id: event.toolCall.id || "", name: event.toolCall.name || "tool", arguments: event.toolCall.arguments || {} });
   }
-  if (event.type === "error") showToast(event.message || "Agent error", "error");
+  if (event.type === "error") {
+    // The wire event is `{type:"error", reason, error: AssistantMessage}`;
+    // `event.message` never exists there, so reading it alone always fell back
+    // to the generic label.
+    showToast(event.error?.errorMessage || event.message || "Agent error", "error");
+  }
   scheduleStreamRender();
 }
 

@@ -313,6 +313,24 @@ function socketBusy() {
 }
 
 /**
+ * Distinguish "the relay rejected this token" (401/403) from "the link went
+ * away" after an abnormal WebSocket close. The WebSocket API hides the HTTP
+ * status of a failed upgrade, so only a credential probe can tell them apart.
+ */
+async function probeCredentials(handleAuthFailure) {
+  if (!state.token) return;
+  try {
+    const response = await fetch(apiUrl("/api/me"), {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${state.token}` },
+    });
+    if (response.status === 401 || response.status === 403) handleAuthFailure();
+  } catch {
+    // Relay unreachable: the reconnect loop keeps trying.
+  }
+}
+
+/**
  * Kick a reconnect attempt right now, unless one is already in flight.
  * Used by the visibility handler: coming back from the background should not
  * wait out the remaining backoff timer before the user sees fresh data.
@@ -423,6 +441,11 @@ export function connectSocket({ handleEnvelope, handleAuthFailure }) {
     }
     if (event.code === 1006) {
       showBanner("Connection lost. Retrying…", "error");
+      // An invalid/revoked user token fails the upgrade with HTTP 401, which
+      // the browser reports as the same 1006 as a network drop. Ask an
+      // authenticated endpoint so a bad token reopens the login view instead
+      // of retrying forever.
+      void probeCredentials(handleAuthFailure);
     }
     // Only a link that stayed up long enough resets the exponential backoff;
     // a connect/drop loop keeps escalating.

@@ -149,6 +149,55 @@ pub struct StartupDiscoveryProblem {
     pub server: String,
     /// The bounded reason (see [`bounded_reason`]).
     pub message: String,
+    /// Where the server was configured (`mcp.json` path or the registering
+    /// extension), when the registry knows it. The startup warning prints it so
+    /// "command not found" names the file to fix.
+    pub source: Option<String>,
+    /// Whether this problem came from the bounded negative cache
+    /// (`mcp-fail-cache.json`): the connect was skipped on this start because
+    /// the same config failed recently.
+    pub cached: bool,
+}
+
+impl StartupDiscoveryProblem {
+    /// One `[ext]` diagnostic line for the startup warning.
+    ///
+    /// Shape: `MCP server "x" failed to start: <reason>` with the config path
+    /// appended, and a `(cached)` marker for a remembered failure. The reason
+    /// is already bounded by [`bounded_reason`]; the source path is a single
+    /// line by construction (a filesystem path).
+    pub fn diagnostic_line(&self) -> String {
+        let mut line = format!(
+            "[ext] MCP server \"{}\" failed to start{}: {}",
+            self.server,
+            if self.cached { " (cached)" } else { "" },
+            self.message
+        );
+        if let Some(source) = self.source.as_deref().filter(|source| !source.is_empty()) {
+            line.push_str(&format!(" (config: {source})"));
+        }
+        line
+    }
+}
+
+/// The bounded startup reason for a failed server, preferring the connection
+/// state's richer message (it carries the stderr tail and the exit status)
+/// over the bare [`McpError`] text.
+///
+/// `detail` is `ConnectionState::error()`'s message, which the connection
+/// builds as `MCP server "<name>" failed to connect: <cause>`; the startup
+/// warning already names the server, so that prefix is stripped. Everything
+/// after the first line (a stderr tail) stays out of the one-line warning and
+/// is available through `/mcp` and `mcp.log`.
+pub(in crate::mcp) fn startup_failure_reason(
+    server: &str,
+    detail: Option<&str>,
+    fallback: &str,
+) -> String {
+    let text = detail.unwrap_or(fallback);
+    let prefix = format!("MCP server \"{server}\" failed to connect: ");
+    let reason = text.strip_prefix(&prefix).unwrap_or(text);
+    bounded_reason(reason)
 }
 
 /// Outcome of [`McpManager::discover_all_bounded`].

@@ -19,14 +19,6 @@
         if (themeMeta) themeMeta.setAttribute("content", dark ? "#0b0c0e" : "#f5f5f1");
       } catch (_) {}
     </script>
-    <script>
-      /*
-       * Base path for reverse-proxied deployments (Tailscale Serve route
-       * /phone-<port>). The server rewrites this placeholder; the default
-       * below keeps direct access working.
-       */
-      window.PI_PHONE_BASE = "/";
-    </script>
     <link rel="manifest" href="manifest.webmanifest?v=10" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="icon.svg" />

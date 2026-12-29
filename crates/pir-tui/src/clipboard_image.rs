@@ -217,3 +217,68 @@ pub(super) fn read_windows_png_image() -> Option<ClipboardImage> {
 pub(super) fn read_windows_png_image() -> Option<ClipboardImage> {
     None
 }
+
+/// Whether the clipboard advertises a format [`read_windows_png_image`] can
+/// read: the legacy bitmap formats (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`) that
+/// `System.Windows.Forms.Clipboard::GetImage()` accepts, or the registered
+/// `PNG` payload its `GetData('PNG')` branch handles.
+///
+/// `IsClipboardFormatAvailable` answers from the clipboard's format list
+/// without opening it, so this probe is cheap enough to run on every paste.
+/// It is the gate for the PowerShell retry: spawning `powershell.exe` with
+/// `System.Windows.Forms`/`System.Drawing` costs ~1.7 s on a warm host, and a
+/// text-only clipboard made every plain `alt+v` pay that cost before the text
+/// was inserted. Formats are queried in the same order the retry reads them.
+#[cfg(windows)]
+pub(super) fn clipboard_has_image_format() -> bool {
+    mod format_probe {
+        #![allow(unsafe_code)]
+
+        #[link(name = "user32")]
+        extern "system" {
+            /// `IsClipboardFormatAvailable(format)` (winuser.h): nonzero when
+            /// the clipboard's format list contains `format`. Does NOT open
+            /// the clipboard and never blocks on its owner.
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+            /// `RegisterClipboardFormatW(name)`: the id of the registered
+            /// format `name`, creating it if needed (0 on failure).
+            fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        }
+
+        /// `CF_BITMAP` — a device-dependent `HBITMAP` handle.
+        const CF_BITMAP: u32 = 2;
+        /// `CF_DIB` — a device-independent bitmap (the common screen-copy
+        /// format).
+        const CF_DIB: u32 = 8;
+        /// `CF_DIBV5` — DIB with the v5 header (alpha-aware copies).
+        const CF_DIBV5: u32 = 17;
+
+        pub(super) fn available() -> bool {
+            // The `PNG` registered format is per-session: ask for its id once;
+            // a host with no such registration (0) cannot hold one.
+            let png = unsafe { RegisterClipboardFormatW(PNG_NAME.as_ptr()) };
+            // `IsClipboardFormatAvailable` is safe to call with any format id
+            // and does not touch a clipboard the caller does not own.
+            let is_available = |format: u32| unsafe { IsClipboardFormatAvailable(format) } != 0;
+            is_available(CF_BITMAP)
+                || is_available(CF_DIB)
+                || is_available(CF_DIBV5)
+                || (png != 0 && is_available(png))
+        }
+
+        /// `"PNG"` as a NUL-terminated UTF-16 literal.
+        const PNG_NAME: [u16; 4] = [
+            b'P' as u16,
+            b'N' as u16,
+            b'G' as u16,
+            0,
+        ];
+    }
+
+    format_probe::available()
+}
+
+#[cfg(not(windows))]
+pub(super) fn clipboard_has_image_format() -> bool {
+    false
+}
