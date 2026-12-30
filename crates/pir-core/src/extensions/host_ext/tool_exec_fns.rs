@@ -425,8 +425,12 @@ pub(super) fn register_tool_exec_host_fns(
                             );
                         }
                     };
-                    crate::agent_session::record_session_command_action(origin, action);
-                    r#"{"cancelled":false}"#.to_string()
+                    match crate::agent_session::record_session_command_action(origin, action) {
+                        Ok(()) => r#"{"cancelled":false}"#.to_string(),
+                        // The host's command-action sub-queue is full: the
+                        // action was NOT queued (never silently evicted).
+                        Err(error) => serde_json::json!({ "error": error }).to_string(),
+                    }
                 }
             })),
         )?;

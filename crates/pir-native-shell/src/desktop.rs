@@ -15,9 +15,9 @@ use crate::gui_core::{GuiCommand, GuiEvent, NativeShellBridge};
 /// and forwards JSON commands/events through `nsh/host`.
 pub fn run() -> anyhow::Result<()> {
     let (commands, mut command_rx) = mpsc::channel::<GuiCommand>(64);
-    let (bridge_events, bridge_events_rx) = watch::channel(GuiEvent::State {
+    let (bridge_events, bridge_events_rx) = watch::channel(Arc::new(GuiEvent::State {
         state: crate::gui_core::GuiState::default(),
-    });
+    }));
     let host = HostChannel::new();
     let command_host = host.clone();
     command_host.handle("command", move |call| {
@@ -25,21 +25,24 @@ pub fn run() -> anyhow::Result<()> {
         let Some(reply) = call.into_reply() else {
             return;
         };
-        let commands = commands.clone();
-        std::thread::spawn(move || {
-            let command = match crate::gui_core::GuiCodec::decode_command(&data) {
-                Ok(command) => command,
-                Err(error) => {
-                    reply.reject(format!("invalid pir command: {error}"));
-                    return;
-                }
-            };
-            if commands.blocking_send(command).is_err() {
-                reply.reject("pir bridge is closed");
-            } else {
-                reply.resolve(json!({ "accepted": true }));
+        // No per-command thread: `try_send` answers on the caller's thread and
+        // the 64-slot channel is the whole queue. A burst beyond it (or a
+        // bridge stuck in `submit`) is rejected as busy instead of spawning an
+        // unbounded number of OS threads whose only job is a blocking send.
+        let command = match crate::gui_core::GuiCodec::decode_command(&data) {
+            Ok(command) => command,
+            Err(error) => {
+                reply.reject(format!("invalid pir command: {error}"));
+                return;
             }
-        });
+        };
+        match commands.try_send(command) {
+            Ok(()) => reply.resolve(json!({ "accepted": true })),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                reply.reject("pir bridge is busy; retry the command")
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => reply.reject("pir bridge is closed"),
+        }
     });
 
     let endpoint_url = std::env::var("PIR_NATIVE_SHELL_URL")
@@ -60,9 +63,9 @@ pub fn run() -> anyhow::Result<()> {
         let runtime = match Runtime::new() {
             Ok(runtime) => runtime,
             Err(error) => {
-                bridge_events_for_engine.send_replace(GuiEvent::Error {
+                bridge_events_for_engine.send_replace(Arc::new(GuiEvent::Error {
                     message: format!("Native Shell bridge runtime: {error}"),
-                });
+                }));
                 return;
             }
         };
@@ -70,9 +73,9 @@ pub fn run() -> anyhow::Result<()> {
             match runtime.block_on(build_bridge(endpoint, bridge_events_for_engine.clone())) {
                 Ok(bridge) => bridge,
                 Err(error) => {
-                    bridge_events_for_engine.send_replace(GuiEvent::Error {
+                    bridge_events_for_engine.send_replace(Arc::new(GuiEvent::Error {
                         message: error.to_string(),
-                    });
+                    }));
                     return;
                 }
             };
@@ -130,7 +133,7 @@ pub fn run() -> anyhow::Result<()> {
 /// bridge without opening a window.
 pub async fn build_bridge(
     endpoint: Endpoint,
-    events: watch::Sender<crate::gui_core::GuiEvent>,
+    events: watch::Sender<Arc<crate::gui_core::GuiEvent>>,
 ) -> Result<NativeShellBridge, pir_core::sdk::SdkError> {
     let agent = AgentBuilder::new()
         .endpoint(endpoint)

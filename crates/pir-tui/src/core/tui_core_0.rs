@@ -189,7 +189,7 @@ impl TuiCore {
     /// The transcript end of the last rendered frame (undocked), for the
     /// viewport paths that re-anchor between renders.
     fn last_frame_transcript_end(&self) -> usize {
-        crate::altscreen_search::viewport_geometry(
+        crate::core::scroll_math::viewport_geometry(
             self.last_frame.len(),
             self.dock_height,
             self.terminal.rows().max(1),

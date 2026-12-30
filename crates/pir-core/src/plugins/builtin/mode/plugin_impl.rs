@@ -1,6 +1,64 @@
 use super::*;
 
 impl ModePlugin {
+    /// One nudge when a plan-mode run wrote a plan as prose instead of calling
+    /// `submit_plan`. Capped per user prompt (`plan_prose_nudges`), and skipped
+    /// as soon as the run submitted (even if the user then denied it).
+    pub(crate) fn maybe_nudge_prose_plan(&self, event: &PluginEvent<'_>) {
+        let Some(definition) = self.state.active_definition() else {
+            return;
+        };
+        if !definition.accepts_plans {
+            return;
+        }
+        if self
+            .state
+            .plan_submit_seen
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if self
+            .state
+            .plan_prose_nudges
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1
+        {
+            return;
+        }
+        let Some(text) = last_assistant_text(event.payload.get("messages")) else {
+            return;
+        };
+        if !looks_like_plan(&text) {
+            return;
+        }
+        let Some(messages) = self
+            .state
+            .context()
+            .and_then(|context| context.messages_arc())
+        else {
+            return;
+        };
+        self.state
+            .plan_prose_nudges
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        messages.send_message(
+            CustomMessage::new(
+                "plan_prose_nudge",
+                serde_json::json!(
+                    "PLAN MODE: your last reply contains a plan but was not submitted for \
+                     approval. Call `submit_plan` now with the full plan text, `tasks` (each \
+                     with an optional `acceptance` check), and `verification` commands. Do not \
+                     implement anything yet."
+                ),
+            ),
+            SendMessageOptions {
+                trigger_turn: Some(true),
+                deliver_as: Some(DeliverAs::FollowUp),
+            },
+        );
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             info: crate::plugins::builtin::builtin_plugin_info(PLUGIN_NAME),
@@ -163,6 +221,10 @@ impl ModePlugin {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let feedback = data.get("feedback").and_then(Value::as_str);
+                let delegate = data
+                    .get("delegate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 // A plan decision may only settle a plan. The id spaces are
                 // disjoint (`p…` vs worker ids) but a bus message is
                 // cross-plugin input: check BEFORE deciding, or a forged id
@@ -176,7 +238,14 @@ impl ModePlugin {
                 }
                 let messages = state.context().and_then(|context| context.messages_arc());
                 if let Some(record) = state.decide_approval(id, approved) {
-                    apply_decision(&state, messages.as_deref(), &record, approved, feedback);
+                    apply_decision(
+                        &state,
+                        messages.as_deref(),
+                        &record,
+                        approved,
+                        feedback,
+                        delegate,
+                    );
                 }
             }),
         );
@@ -203,11 +272,20 @@ impl ModePlugin {
         let toggle_state = Arc::clone(&self.state);
         let toggle = events.subscribe(
             crate::plugins::builtin::plan::PLAN_TOGGLE_CHANNEL,
-            Arc::new(move |_| {
-                let target = if toggle_state.mode().label() == "plan" {
-                    ModeId::normal()
-                } else {
-                    ModeId::new("plan")
+            Arc::new(move |payload| {
+                // `target` states the direction (`/plan enter|exit`); an
+                // empty payload toggles from the current mode (`/plan`,
+                // alt+m).
+                let target = match payload.get("target").and_then(Value::as_str) {
+                    Some("plan") => ModeId::new("plan"),
+                    Some("normal") => ModeId::normal(),
+                    _ => {
+                        if toggle_state.mode().label() == "plan" {
+                            ModeId::normal()
+                        } else {
+                            ModeId::new("plan")
+                        }
+                    }
                 };
                 let outcome = if toggle_state.knows_mode(target.label()) {
                     Some(user_mode_switch(&toggle_state, target, false))

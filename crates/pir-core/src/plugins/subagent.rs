@@ -317,7 +317,7 @@ pub use discovery::{
     parse_tool_list, split_frontmatter, AgentConfig, AgentFrontmatter, AgentScope, AgentSource,
     Discovery,
 };
-pub use messaging::{SendToAgentTool, SendToParentTool};
+pub use messaging::{ProcessSendToParentTool, SendToAgentTool, SendToParentTool};
 pub use results::{
     aggregate_parallel_text, apply_previous, get_final_output, is_failed, result_output,
     truncate_parallel_output, SingleResult, UsageTotals,
@@ -792,6 +792,16 @@ impl AgentPlugin for SubagentPlugin {
         // the child's `send_to_parent` reply side is per-run and lives in the
         // child's own registry.
         ctx.register_tool(Arc::new(SendToAgentTool::new(Arc::clone(&self.activity))));
+        // A `pir rpc` process child has no parent session handle; the parent
+        // sets these envs so the child registers the stderr-report tool.
+        if std::env::var_os(messaging::PROCESS_REPORT_ENV).is_some() {
+            if let Some(run_id) = std::env::var(messaging::PROCESS_RUN_ID_ENV)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                ctx.register_tool(Arc::new(ProcessSendToParentTool::new(run_id)));
+            }
+        }
 
         let activity = Arc::clone(&self.activity);
         let handler: crate::plugins::CommandHandler = Arc::new(move |_args: &str| {
@@ -844,6 +854,19 @@ impl AgentPlugin for SubagentPlugin {
     fn on_context(&self, ctx: &PluginContext) {
         self.activity.bind_ui(ctx.ui_arc());
         self.activity.bind_events(ctx.events_arc());
+        // The coordination thread is persisted next to the transcript so a
+        // restart (or `pir foreman report`) can still read who told whom what.
+        let journal = ctx.session().and_then(|session| {
+            session
+                .session_path()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| {
+                    let mut os = path.as_os_str().to_owned();
+                    os.push(".agents.jsonl");
+                    PathBuf::from(os)
+                })
+        });
+        self.activity.bind_journal(journal);
     }
 
     fn on_shutdown(&self) -> PluginFuture<'_, anyhow::Result<()>> {

@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use pir_builtin_mode::plan_file::{plan_path, PlanFile, PlanTask, PlanTaskStatus, PLAN_VERSION};
+use pir_builtin_mode::plan_file::{
+    plan_path, PlanDetails, PlanFile, PlanFileEntry, PlanTask, PlanTaskStatus, PLAN_VERSION,
+};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -32,6 +34,48 @@ fn sample() -> PlanFile {
         ],
         None,
     )
+}
+
+#[test]
+fn review_fields_and_decision_round_trip() {
+    let dir = temp_dir("review-fields");
+    let path = plan_path(&dir.join("session.jsonl"));
+    let mut task = PlanTask::new(1, "add the parser");
+    task.acceptance = Some("cargo test -p parser".to_owned());
+    let mut plan = PlanFile::submitted_with_details(
+        "1. add the parser",
+        vec!["cargo test".to_owned()],
+        vec![task],
+        Some("p1".to_owned()),
+        PlanDetails {
+            approach: Some("chosen: a streaming parser; rejected: regex".to_owned()),
+            files: vec![PlanFileEntry {
+                path: "src/parser.rs".to_owned(),
+                change: "new module".to_owned(),
+            }],
+            diff: Some("--- a/src/parser.rs\n+++ b/src/parser.rs".to_owned()),
+        },
+    );
+    plan.set_decision("approved");
+    plan.write(&path).expect("write");
+    let read = PlanFile::read(&path).expect("read").expect("present");
+    assert_eq!(read, plan);
+    assert_eq!(
+        read.approach.as_deref(),
+        Some("chosen: a streaming parser; rejected: regex")
+    );
+    assert_eq!(read.files[0].path, "src/parser.rs");
+    assert_eq!(
+        read.diff.as_deref(),
+        Some("--- a/src/parser.rs\n+++ b/src/parser.rs")
+    );
+    assert_eq!(
+        read.tasks[0].acceptance.as_deref(),
+        Some("cargo test -p parser")
+    );
+    assert_eq!(read.decision.as_deref(), Some("approved"));
+    assert!(read.decided_at_ms.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

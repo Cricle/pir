@@ -1237,6 +1237,91 @@ async fn register_shortcut_registry_and_invocation() {
     assert!(outcome.error.unwrap().contains("Unknown shortcut"));
 }
 
+/// The unified plugin host publishes a JS registration as a keymap
+/// contribution with a stable `plugin:<owner>:<canonical-key>` id (owner = the
+/// extension's own path, not the one JS adapter plugin), keeps the JS backend
+/// distinct from a native one, and dispatches BY ID with the registered
+/// canonical combo — the TUI never sees the raw JS definition.
+#[tokio::test(flavor = "current_thread")]
+async fn plugin_host_shortcut_snapshot_normalizes_js_bindings_and_dispatches_by_id() {
+    let temp = TempDir::new("host-shortcut-snapshot");
+    // Non-canonical spelling on purpose: registration normalizes it, so the
+    // host-side id and the runtime lookup agree.
+    let runtime = load_runtime(
+        &temp,
+        r#"
+        export default function (pi) {
+            pi.registerShortcut("Shift+Ctrl+K", {
+                description: "Greet from JS",
+                handler: () => { globalThis.__host_shortcut_fired = true; },
+            });
+        }
+        "#,
+    )
+    .await;
+    let shortcuts = runtime.shortcuts();
+    assert_eq!(shortcuts.len(), 1);
+    assert_eq!(
+        shortcuts[0].key, "ctrl+shift+k",
+        "the runtime registry canonicalizes the combo"
+    );
+
+    let host = pir::plugins::PluginHost::build(Some(runtime.clone()), Vec::new());
+    let snapshot = host.shortcut_snapshot();
+    assert_eq!(snapshot.generation, host.registry_generation());
+    assert_eq!(
+        snapshot.bindings.len(),
+        1,
+        "unexpected diagnostics: {:?}",
+        snapshot.diagnostics
+    );
+    let binding = &snapshot.bindings[0];
+    assert_eq!(binding.key, "ctrl+shift+k");
+    assert_eq!(
+        binding.backend,
+        pir::plugins::host::ShortcutBackendKind::Js
+    );
+    assert_eq!(binding.description.as_deref(), Some("Greet from JS"));
+    assert!(binding.id.starts_with("plugin:"), "{}", binding.id);
+    assert!(binding.id.ends_with(":ctrl+shift+k"), "{}", binding.id);
+    // The owner is the extension itself (the wire `sourceInfo.path`), so two
+    // extensions registering one chord never share an id.
+    assert!(
+        binding.id.contains("ext.ts"),
+        "the id must name the extension: {}",
+        binding.id
+    );
+    assert!(
+        snapshot
+            .contributions
+            .iter()
+            .any(|contribution| contribution.id == binding.id),
+        "the JS binding reaches the keymap contributions"
+    );
+
+    // Dispatch by id: the host forwards the registration's own combo to the
+    // runtime, so the handler fires without any TUI-side chord matching.
+    let outcome = host
+        .invoke_shortcut_id(&binding.id)
+        .await
+        .expect("js by-id dispatch");
+    assert!(outcome.ok, "{:?}", outcome.error);
+    let fired = probe(&runtime, "globalThis.__host_shortcut_fired ?? false").await;
+    assert_eq!(fired, json!(true));
+
+    // An unknown id fails instead of resolving to a different binding.
+    let error = host
+        .invoke_shortcut_id("plugin:nobody:ctrl+shift+k")
+        .await
+        .expect_err("unknown id");
+    assert!(
+        error.to_string().contains("not registered"),
+        "unexpected error: {error}"
+    );
+
+    host.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // ctx facade accessors
 // ---------------------------------------------------------------------------

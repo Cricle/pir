@@ -53,13 +53,15 @@ use crate::plugins::plugin::{
     PluginEventOutcome, PluginFuture, RegistrationContext,
 };
 use crate::plugins::services::{
-    DeliverAs, DialogOptions, MessageRenderer, NotifyLevel, SelectOption, SendUserMessageOptions,
-    UserContent, WidgetPlacement,
+    CustomMessage, DeliverAs, DialogOptions, MessageRenderer, NotifyLevel, SelectOption,
+    SendMessageOptions, SendUserMessageOptions, UserContent, WidgetPlacement,
 };
 use crate::plugins::source::PluginInfo;
 use crate::plugins::ShortcutBackend;
 
 mod approvals;
+mod approvals_panel;
+mod completions;
 mod journal;
 mod overlay;
 pub mod panel;
@@ -73,6 +75,11 @@ pub use journal::{ExecutionContract, Verification};
 use journal::{JournalEvent, JournalState};
 pub(crate) use settings::{ApprovalMode, ModeSettings, RouterMode};
 
+/// The key-driven `/approvals` panel, built over an explicit queue. Exposed so
+/// the key map (`a`/`d`/`r`/`w`, `ctrl+a`, Esc) and the plan review section
+/// are pinned without a terminal.
+#[doc(hidden)]
+pub use approvals_panel::approvals_panel_for_tests;
 /// The decision seam the panel reports its keys through, for the tests that
 /// pin `a`/`d`/`r` without a terminal.
 #[doc(hidden)]
@@ -284,7 +291,7 @@ const MODE_SIDECAR_SUFFIX: &str = ".mode.json";
 
 /// The settle-gate instruction. It is a custom message, so it projects as a
 /// model-facing user turn and stays visible in the transcript.
-pub const GATE_MESSAGE: &str = "FOREMAN GATE: the latest worker has not passed an independent reviewer. Call the `subagent` tool with agent \"reviewer\". For a runnable deliverable, pass its path, working directory, an authorized smoke command, and the expected startup and first execution cycle. If no safe command is available, report the blocker rather than accepting syntax-only evidence. After a passing review, submit the verdict with the `submit_evidence` tool: verdict \"pass\", a one-sentence summary, and optionally the tool calls you rely on. The reviewer replies with PASS or FAIL on its first line plus its evidence. If it fails, delegate the fixes with a worker and re-run the reviewer before finishing.";
+pub const GATE_MESSAGE: &str = "FOREMAN GATE: the latest worker has not passed an independent reviewer. Call the `subagent` tool with agent \"reviewer\". For a runnable deliverable, pass its path, working directory, an authorized smoke command, and the expected startup and first execution cycle. If no safe command is available, report the blocker rather than accepting syntax-only evidence. After a passing review, submit the verdict with the `submit_evidence` tool: verdict \"pass\", a one-sentence summary, and one `checks` row per claim, each citing the tool-call ids whose results prove it (a pass with no citation is rejected). The reviewer replies with PASS or FAIL on its first line plus its evidence. If it fails, delegate the fixes with a worker and re-run the reviewer before finishing.";
 
 /// [`GATE_MESSAGE`] with a mode's own judge and submission tool.
 ///
@@ -303,9 +310,10 @@ pub fn gate_message_for(judge_agent: &str, tool: &str) -> String {
          diff or test commands, and, for a runnable deliverable, its path, working directory, \
          an authorized smoke command, and the expected startup and first execution cycle. If \
          no safe command is available, report the blocker rather than accepting syntax-only \
-         evidence. After the judge returns, submit the verdict with the `{tool}` tool: verdict \
-         \"pass\" only when the judge accepted the work, a one-sentence summary, and \
-         optionally the tool calls the claim rests on. If it failed, delegate the fixes with a \
+         evidence. After the judge returns with a PASS, submit the verdict with the `{tool}` \
+         tool: verdict \"pass\" only when the judge accepted the work, a one-sentence summary, \
+         and one `checks` row per claim, each citing the tool-call ids whose results prove it \
+         (a pass with no citation is rejected). If it failed, delegate the fixes with a \
          worker and run the judge again before finishing."
     )
 }
@@ -557,6 +565,12 @@ struct ModeState {
     allow_next_worker_ids: RwLock<HashSet<String>>,
     /// The plan text submitted by `submit_plan` in plan mode.
     submitted_plan: RwLock<Option<String>>,
+    /// Whether the current run called `submit_plan` (successfully). Reset at
+    /// every `before_agent_start`; the prose-fallback nudge reads it.
+    plan_submit_seen: AtomicBool,
+    /// Prose-fallback nudges sent for the current user prompt. Capped at one
+    /// so a model that ignores the nudge cannot loop.
+    plan_prose_nudges: AtomicU32,
     /// The newest `submit_evidence` submission for the current worker
     /// generation. Cleared whenever a worker call starts a new generation,
     /// exactly like `review_passed_generation`.
@@ -899,6 +913,10 @@ fn parse_changed_files(rest: &str) -> Vec<String> {
 #[derive(Default)]
 struct CollectedReport {
     changed_files: Vec<String>,
+    /// Files workers claimed in their delivery text without a persisted write
+    /// call (a truncated worker row omits the write; a worker can also write
+    /// through `bash`). Rendered in its own "not verified" row.
+    reported_files: Vec<String>,
     reviewer: Option<delivery_report::ReviewerLine>,
     worktrees: Vec<delivery_report::WorktreeLine>,
     workers: Vec<panel::WorkerLine>,
@@ -1006,9 +1024,12 @@ fn tool_call_arguments(block: &Value) -> Option<Value> {
 
 /// Files one worker result row wrote or edited (`write` / `edit` /
 /// `apply_patch` tool calls in its child transcript).
-fn collect_changed_files(row: &Value, files: &mut Vec<String>) {
+/// Returns how many write/edit/apply_patch calls the row's persisted
+/// transcript carried: `0` means the record cannot prove a write (the row may
+/// be truncated with `messagesOmitted`, or the worker wrote through `bash`).
+fn collect_changed_files(row: &Value, files: &mut Vec<String>) -> usize {
     let Some(messages) = row.get("messages").and_then(Value::as_array) else {
-        return;
+        return 0;
     };
     // A write/edit that errored (a refused path, a mismatched edit) did not
     // change the file; pair the call id with its result's error flag.
@@ -1022,6 +1043,7 @@ fn collect_changed_files(row: &Value, files: &mut Vec<String>) {
             }
         }
     }
+    let mut recognized = 0usize;
     for message in messages {
         let Some(blocks) = message.get("content").and_then(Value::as_array) else {
             continue;
@@ -1051,6 +1073,7 @@ fn collect_changed_files(row: &Value, files: &mut Vec<String>) {
                         .or_else(|| arguments.get("file_path"))
                         .and_then(Value::as_str)
                     {
+                        recognized += 1;
                         push_unique(files, path);
                     }
                 }
@@ -1079,6 +1102,59 @@ fn collect_changed_files(row: &Value, files: &mut Vec<String>) {
             }
         }
     }
+    recognized
+}
+
+/// File names a worker's own delivery text lists while the persisted record
+/// shows no write call for its row.
+///
+/// A worker row can be persisted truncated (`messagesTruncated` /
+/// `messagesOmitted`), which drops the very calls that wrote the files, and a
+/// worker can also create files through `bash` (a heredoc or a Python
+/// `open(p, "w")`), which no tool-call scan sees. The worker's own text is
+/// then the only record left — so it is collected, but into the report's
+/// "not verified" row: prose can describe a plan, not a write.
+fn collect_reported_files(row: &Value, files: &mut Vec<String>) {
+    let text = final_assistant_text(row.get("messages")).unwrap_or_default();
+    for token in text.split('`').skip(1).step_by(2) {
+        if let Some(name) = reported_file_name(token) {
+            push_unique(files, &name);
+        }
+    }
+}
+
+/// A backticked token as a reportable file name, when it plausibly is one:
+/// no whitespace or shell punctuation, a known source/doc extension, and a
+/// non-empty stem. Only the final path component is kept so `stats.py` and
+/// its absolute form dedupe.
+fn reported_file_name(token: &str) -> Option<String> {
+    let token = token.trim().trim_matches(|c| c == '"' || c == '\'');
+    if token.is_empty()
+        || token.len() > 160
+        || token.contains(|c: char| c.is_whitespace())
+        || token.contains(['(', ')', '"', '\'', '<', '>', '|', '*', '=', ':'])
+    {
+        return None;
+    }
+    let name = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    const SOURCE_EXTENSIONS: &[&str] = &[
+        "py", "rs", "md", "txt", "toml", "json", "yaml", "yml", "js", "mjs", "cjs", "ts",
+        "tsx", "jsx", "css", "scss", "html", "htm", "sh", "bash", "bat", "ps1", "c", "h",
+        "cc", "cpp", "hpp", "go", "rb", "java", "kt", "swift", "sql", "ini", "cfg", "conf",
+        "lock", "xml", "csv", "tsv", "svg", "vue", "svelte", "lua", "php", "pl", "r", "dart",
+        "gradle", "mk", "cmake",
+    ];
+    SOURCE_EXTENSIONS
+        .contains(&extension.to_ascii_lowercase().as_str())
+        .then(|| name.to_owned())
 }
 
 /// The usage block of one result row (`SingleResult.usage`).
@@ -1169,7 +1245,14 @@ fn collect_report_evidence(
             .or_else(|| row.get("stderr"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        collect_changed_files(row, &mut collected.changed_files);
+        // Only the persisted record counts as a change. A worker whose row
+        // shows no write call (truncated row, or writes through `bash`) gets
+        // its own claim collected separately, labelled unverified, and never
+        // the reviewer (a reviewer only reads).
+        let wrote = collect_changed_files(row, &mut collected.changed_files);
+        if wrote == 0 && agent.as_str() != judge_agent {
+            collect_reported_files(row, &mut collected.reported_files);
+        }
         if let Some(worktree) = row.get("worktree") {
             if !worktree.is_null() {
                 collected.worktrees.push(delivery_report::WorktreeLine {
@@ -1215,6 +1298,17 @@ fn collect_report_evidence(
         });
     }
     collected.checks = collect_checks(payload, commands, baseline, judge_agent);
+    // Cross-bucket dedupe runs AFTER every row is read, so row order cannot
+    // decide whether a genuinely written file also shows as an unverified
+    // claim: a claiming row that precedes the row proving the write would
+    // otherwise survive (measured: `extra.md` under Changed and again in
+    // Reported).
+    let changed = &collected.changed_files;
+    collected.reported_files.retain(|name| {
+        !changed
+            .iter()
+            .any(|path| path == name || path.ends_with(name.as_str()))
+    });
     collected
 }
 
@@ -1797,3 +1891,213 @@ pub use evidence::*;
 mod foreman;
 #[allow(unused_imports)] // glob re-export keeps each item's own visibility
 pub use foreman::*;
+
+/// The last assistant text in an `agent_end` payload (`messages` is the
+/// run's new-messages list; assistant entries carry `content` blocks).
+fn last_assistant_text(messages: Option<&Value>) -> Option<String> {
+    for message in messages?.as_array()?.iter().rev() {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let content = message.get("content")?;
+        let mut text = String::new();
+        if let Some(blocks) = content.as_array() {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(part) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(part);
+                        text.push('\n');
+                    }
+                }
+            }
+        } else if let Some(part) = content.as_str() {
+            text.push_str(part);
+        }
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// A deliberately conservative "this looks like a plan" test: a question or
+/// a one-line status must not trigger the nudge, while an enumerated plan
+/// with plan vocabulary does.
+fn looks_like_plan(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let plan_words = lower.contains("plan")
+        || lower.contains("step")
+        || lower.contains("implement")
+        || text.contains("计划")
+        || text.contains("步骤");
+    if !plan_words {
+        return false;
+    }
+    if lower.contains("plan:") || text.contains("计划：") || text.contains("计划:") {
+        return true;
+    }
+    let numbered = text
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("1.") || trimmed.starts_with("2.") || trimmed.starts_with("3.")
+        })
+        .count();
+    numbered >= 2 && text.lines().count() >= 4
+}
+
+#[cfg(test)]
+mod report_evidence_tests {
+    use super::*;
+
+    fn subagent_payload(row: Value) -> Value {
+        serde_json::json!({
+            "context": {"llmMessages": [
+                {
+                    "role": "toolResult",
+                    "toolCallId": "call-sub",
+                    "toolName": "subagent",
+                    "isError": false,
+                    "details": {"results": [row]}
+                }
+            ]}
+        })
+    }
+
+    /// ACC2-F7: a truncated worker row omits the calls that wrote the files
+    /// (`messagesTruncated` / `messagesOmitted`), so the persisted scan finds
+    /// nothing. The worker's own delivered file list must still surface — in
+    /// the unverified bucket, never as `Changed:`.
+    #[test]
+    fn a_truncated_worker_row_reports_claimed_files_as_not_verified() {
+        let row = serde_json::json!({
+            "agent": "worker",
+            "task": "build it",
+            "exitCode": 0,
+            "messagesTruncated": true,
+            "messagesOmitted": 8,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "build"}]},
+                {"role": "assistant", "content": [{"type": "text", "text":
+                    "## Files Changed\n- `stats.py` — new\n- `test_stats.py` — new\n- `README.md` — docs"}]}
+            ]
+        });
+        let collected = collect_report_evidence(&subagent_payload(row), &[], None, "reviewer");
+        assert!(
+            collected.changed_files.is_empty(),
+            "{:?}",
+            collected.changed_files
+        );
+        assert_eq!(
+            collected.reported_files,
+            vec!["stats.py", "test_stats.py", "README.md"]
+        );
+    }
+
+    /// A claimed path that does not exist is still only a claim: it lands in
+    /// the unverified bucket and never in `Changed:`.
+    #[test]
+    fn a_claimed_file_that_does_not_exist_stays_unverified() {
+        let row = serde_json::json!({
+            "agent": "worker",
+            "task": "plan it",
+            "exitCode": 0,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "text", "text":
+                    "I would create `ghost_dir/ghost.py` next."}]}
+            ]
+        });
+        let collected = collect_report_evidence(&subagent_payload(row), &[], None, "reviewer");
+        assert!(collected.changed_files.is_empty());
+        assert_eq!(collected.reported_files, vec!["ghost.py"]);
+    }
+
+    /// The persisted record still wins: a row with a real write call is
+    /// `Changed:` and does not also appear as an unverified claim.
+    #[test]
+    fn a_recorded_worker_write_counts_as_changed_only() {
+        let row = serde_json::json!({
+            "agent": "worker",
+            "task": "write it",
+            "exitCode": 0,
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "toolCall", "id": "w1", "name": "write",
+                     "arguments": {"path": "src/a.rs", "content": "fn a() {}"}}
+                ]},
+                {"role": "toolResult", "toolCallId": "w1", "toolName": "write", "isError": false,
+                 "content": [{"type": "text", "text": "wrote"}]},
+                {"role": "assistant", "content": [{"type": "text", "text":
+                    "Created `src/a.rs`."}]}
+            ]
+        });
+        let collected = collect_report_evidence(&subagent_payload(row), &[], None, "reviewer");
+        assert_eq!(collected.changed_files, vec!["src/a.rs"]);
+        assert!(
+            collected.reported_files.is_empty(),
+            "{:?}",
+            collected.reported_files
+        );
+    }
+
+    /// A reviewer only reads: its text must never populate either file row.
+    #[test]
+    fn a_reviewer_row_never_reports_files() {
+        let row = serde_json::json!({
+            "agent": "reviewer",
+            "task": "review it",
+            "exitCode": 0,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "text", "text":
+                    "PASS\nRead `stats.py` and `README.md`."}]}
+            ]
+        });
+        let collected = collect_report_evidence(&subagent_payload(row), &[], None, "reviewer");
+        assert!(collected.changed_files.is_empty());
+        assert!(collected.reported_files.is_empty());
+    }
+
+    /// Row order must not decide the bucket: a claiming row that comes BEFORE
+    /// the row proving the write still must not list the written file as an
+    /// unverified claim (measured: `extra.md` in both rows).
+    #[test]
+    fn a_claim_before_the_recorded_write_is_deduped_from_the_unverified_bucket() {
+        let claiming = serde_json::json!({
+            "agent": "worker",
+            "task": "plan",
+            "exitCode": 0,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "text", "text":
+                    "I will create `extra.md` and `only_claimed.md`."}]}
+            ]
+        });
+        let writer = serde_json::json!({
+            "agent": "worker",
+            "task": "write",
+            "exitCode": 0,
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "toolCall", "id": "w1", "name": "write",
+                     "arguments": {"path": "extra.md", "content": "x"}}
+                ]},
+                {"role": "toolResult", "toolCallId": "w1", "toolName": "write", "isError": false,
+                 "content": [{"type": "text", "text": "ok"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Wrote `extra.md`."}]}
+            ]
+        });
+        let payload = serde_json::json!({
+            "context": {"llmMessages": [
+                {
+                    "role": "toolResult",
+                    "toolCallId": "call-sub",
+                    "toolName": "subagent",
+                    "isError": false,
+                    "details": {"results": [claiming, writer]}
+                }
+            ]}
+        });
+        let collected = collect_report_evidence(&payload, &[], None, "reviewer");
+        assert_eq!(collected.changed_files, vec!["extra.md"]);
+        assert_eq!(collected.reported_files, vec!["only_claimed.md"]);
+    }
+}

@@ -39,24 +39,38 @@ pub fn resolve(root: &Path, requested: &str) -> Option<PathBuf> {
     Some(root.join(cleaned))
 }
 
-fn cache_control(path: &Path) -> &'static str {
-    // `index.html` names hashed assets, so it must never be cached; everything
-    // under `assets/` is content-hashed by Vite and can be cached forever.
-    if path.file_name().is_some_and(|name| name == "index.html") {
-        "no-cache"
-    } else {
+fn cache_control(root: &Path, path: &Path) -> &'static str {
+    cache_control_for(path.strip_prefix(root).unwrap_or(path))
+}
+
+/// The `Cache-Control` value for a file **relative to the web root**.
+///
+/// Only Vite's content-hashed build output in `assets/` may be cached forever:
+/// its file name changes whenever the bytes do. `index.html` names those hashed
+/// assets, so it must be revalidated. Everything else — `favicon.svg`,
+/// `robots.txt`, `install.sh`, any hand-placed file in `dist/` — keeps its name
+/// across edits, so `immutable` would pin a stale copy in every browser for a
+/// year and replacing the file could never reach it.
+fn cache_control_for(relative: &Path) -> &'static str {
+    let in_hashed_assets = matches!(
+        relative.components().next(),
+        Some(Component::Normal(part)) if part == "assets"
+    );
+    if in_hashed_assets {
         "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
     }
 }
 
-async fn file_response(path: &Path) -> Response {
+async fn file_response(root: &Path, path: &Path) -> Response {
     let Ok(bytes) = tokio::fs::read(path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let content_type = HeaderValue::from_str(mime.as_ref())
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let cache = HeaderValue::from_static(cache_control(path));
+    let cache = HeaderValue::from_static(cache_control(root, path));
     (
         [
             (header::CONTENT_TYPE, content_type),
@@ -78,7 +92,7 @@ pub async fn serve(State(state): State<AppState>, uri: Uri) -> Response {
             .await
             .is_ok_and(|metadata| metadata.is_file())
         {
-            return file_response(&path).await;
+            return file_response(&state.config.web_dir, &path).await;
         }
     }
 
@@ -110,5 +124,58 @@ pub async fn serve(State(state): State<AppState>, uri: Uri) -> Response {
              or start `npm run watch` and pass `--web site/web/dist`",
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashed_assets_are_immutable() {
+        assert_eq!(
+            cache_control_for(Path::new("assets/DocView-CMzTIgTL.js")),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control_for(Path::new("assets/nested/chunk-abc.css")),
+            "public, max-age=31536000, immutable"
+        );
+    }
+
+    #[test]
+    fn revalidated_files_are_not_immutable() {
+        // `index.html` names the hashed assets, so it must never be cached.
+        assert_eq!(cache_control_for(Path::new("index.html")), "no-cache");
+        // A name that survives an edit: caching these as immutable would make
+        // replacing them unreachable for a year.
+        for path in [
+            "favicon.svg",
+            "favicon.ico",
+            "robots.txt",
+            "og.svg",
+            "install.sh",
+            "install.ps1",
+            "assets-notes.txt",
+        ] {
+            assert_eq!(
+                cache_control_for(Path::new(path)),
+                "no-cache",
+                "{path} keeps its name across edits"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_control_strips_the_web_root() {
+        let root = Path::new("site/web/dist");
+        assert_eq!(
+            cache_control(root, &root.join("assets/index-abc.js")),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(cache_control(root, &root.join("robots.txt")), "no-cache");
+        // A path outside the root is treated as relative to it rather than
+        // inheriting the asset policy from a coincidental `assets` component.
+        assert_eq!(cache_control(root, Path::new("robots.txt")), "no-cache");
     }
 }

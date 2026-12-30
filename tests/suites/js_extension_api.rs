@@ -475,6 +475,7 @@ async fn get_settings_get_commands_and_flags_surface() {
             ..Default::default()
         },
         argument_completions: false,
+        argument_hint: None,
         ext_id: None,
     }]);
     seed_and_load(&handle, &dir, "surface.ts", SETTINGS_COMMANDS_TS).await;

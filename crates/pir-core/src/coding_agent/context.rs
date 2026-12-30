@@ -1320,6 +1320,17 @@ fn is_prompt_file_reference(path: &str, cwd: &Path) -> bool {
     if path.is_empty() {
         return false;
     }
+    // A mention CHAIN (`@hourly/@daily/@weekly`, `@user/@repo`) is prose: a
+    // real relative path component practically never starts with `@`, and the
+    // cron-alias / decorator shape is common in ordinary prompt text. The
+    // filesystem still wins, so a file literally named that way inlines.
+    if path
+        .split(['/', '\\'])
+        .skip(1)
+        .any(|component| component.starts_with('@'))
+    {
+        return resolve_file_arg_path(path, cwd).exists();
+    }
     if path.starts_with('~') || path.contains('/') || path.contains('\\') {
         return true;
     }
@@ -1728,5 +1739,100 @@ fn resolve_file_arg_path(file_arg: &str, cwd: &Path) -> PathBuf {
         path
     } else {
         cwd.join(path)
+    }
+}
+
+#[cfg(test)]
+mod prompt_mention_tests {
+    use super::expand_prompt_file_args;
+    use std::path::PathBuf;
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-prompt-mention-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn bare_mention_word_stays_text() {
+        let dir = scratch("word");
+        let prompt = "@daily hello";
+        let (expanded, images) = expand_prompt_file_args(prompt, &dir).expect("stays prose");
+        assert_eq!(expanded, prompt);
+        assert!(images.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mention_chain_with_slashes_stays_text() {
+        let dir = scratch("chain");
+        let prompt = "support @hourly/@daily/@weekly aliases";
+        let (expanded, images) = expand_prompt_file_args(prompt, &dir).expect("chain stays prose");
+        assert_eq!(expanded, prompt);
+        assert!(images.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_file_reference_still_expands() {
+        let dir = scratch("exists");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "OK").expect("write notes");
+        let (expanded, images) =
+            expand_prompt_file_args("summarize @notes.txt", &dir).expect("expand existing file");
+        assert_eq!(
+            expanded,
+            format!("<file name=\"{}\">\nOK\n</file>\nsummarize", path.display())
+        );
+        assert!(images.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_mention_chain_file_still_expands() {
+        let dir = scratch("chain-exists");
+        let nested = dir.join("hourly");
+        std::fs::create_dir_all(&nested).expect("create hourly dir");
+        let path = nested.join("@daily");
+        std::fs::write(&path, "CRON").expect("write chain-named file");
+        let (expanded, images) =
+            expand_prompt_file_args("@hourly/@daily explain", &dir).expect("filesystem wins");
+        // The expansion echoes the prompt's own separator (`hourly/@daily`), so
+        // compare against that form instead of the Windows-native path.
+        let shown = format!("{}/@daily", nested.display());
+        assert!(
+            expanded.starts_with(&format!("<file name=\"{shown}\">")),
+            "{expanded}"
+        );
+        assert!(images.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_at_sign_does_not_error() {
+        let dir = scratch("bare");
+        let prompt = "Use @ here to mention someone";
+        let (expanded, images) = expand_prompt_file_args(prompt, &dir).expect("bare @ is prose");
+        assert_eq!(expanded, prompt);
+        assert!(images.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_shaped_missing_reference_still_errors() {
+        let dir = scratch("missing");
+        for prompt in ["read @missing.txt", "read @sub/missing.txt"] {
+            let error = expand_prompt_file_args(prompt, &dir)
+                .expect_err("a path-shaped token must stay a reference");
+            assert!(
+                error.to_string().contains("File not found:"),
+                "{prompt}: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

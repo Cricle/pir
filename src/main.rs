@@ -109,6 +109,12 @@ fn main() -> Result<()> {
 /// blocking pool (tokio's default 512 threads x 2 MiB of reserved stack) is
 /// sized from the core count with `PIR_TOKIO_MAX_BLOCKING` as the override.
 fn run_on_worker() -> Result<()> {
+    // Publish the CLI flag → environment handoff while this is still the only
+    // live thread: `std::env::set_var` is unsound once another thread may call
+    // `getenv`, and `builder.build()` starts the runtime's workers. The main
+    // thread is parked in `join()` here, so nothing reads the environment
+    // concurrently.
+    run_mode::apply_startup_env();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if let Some(workers) = pir::env_daemon::tokio_worker_count() {

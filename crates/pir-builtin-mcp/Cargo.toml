@@ -12,6 +12,3 @@ include = ["/Cargo.toml", "/README.md", "/src/**", "/tests/**"]
 
 [lints.rust]
 unsafe_code = "deny"
-
-[dependencies]
-pir-plugin-api = { workspace = true }

@@ -1,6 +1,6 @@
 import { commandCategoryLabel, groupedCommands, selectedCommandCategory, sortCommandCategories, visibleCommandCatalog } from "./command-catalog.js";
 import { phoneStartCommand } from "./devices.js";
-import { escapeHtml, formatDateTime, formatTokenCount, renderTerminalHtml, sessionDisplayLabel } from "./formatters.js";
+import { escapeHtml, formatDateTime, formatTokenCount, renderTerminalHtml, sessionDisplayLabel, sessionSavedLabel, sessionShortLabel } from "./formatters.js";
 import { hydrateIcons } from "./icons.js";
 import { notificationPermission, pushEnabled, pushSupported } from "./notifications.js";
 import { transformMessage } from "./messages.js";
@@ -94,6 +94,7 @@ function renderActionsSheet() {
   const steeringMode = session.steeringMode || "one-at-a-time";
   const followUpMode = session.followUpMode || "one-at-a-time";
   const backgroundCount = (state.backgroundCalls || []).length;
+  const todoCount = latestTodoTasks().length;
 
   // Context window + cache rate, from the last usage entry: the numbers that
   // actually explain spend, without opening the stats sheet.
@@ -184,6 +185,15 @@ function renderActionsSheet() {
         <button class="secondary" data-sheet-action="cycle-steering-mode">Steering queue<span class="action-value">${escapeHtml(steeringMode)}</span></button>
         <button class="secondary" data-sheet-action="cycle-follow-up-mode">Follow-up queue<span class="action-value">${escapeHtml(followUpMode)}</span></button>
         <button class="secondary" data-sheet-action="abort-retry"${state.retrying ? "" : " disabled"}>Abort retry${state.retrying ? '<span class="action-value">waiting</span>' : ""}</button>
+      </div>
+    </section>
+
+    <section class="sheet-section">
+      <h3>Agent panels</h3>
+      <div class="action-list">
+        <button class="secondary" data-sheet-action="todos">Todos<span class="action-value">${todoCount ? `${todoCount}` : "None"}</span></button>
+        <button class="secondary" data-run-command="/plan status">Plan status</button>
+        <button class="secondary" data-run-command="/foreman status">Foreman status</button>
       </div>
     </section>
 
@@ -861,9 +871,9 @@ function sessionMatchesQuery(session, query) {
 /** Generated titles ("Session 01a0…") are noise; prefer real text. */
 function sessionTitle(session) {
   const name = String(session.name || "").trim();
-  if (name && !/^subagent-/.test(name)) return name;
+  if (name && !/^subagent-/.test(name)) return sessionSavedLabel(session);
   const first = String(session.firstMessage || "").trim();
-  if (first) return first.slice(0, 90);
+  if (first) return sessionSavedLabel({ firstMessage: first });
   if (name) return name;
   return session.id ? `Session ${String(session.id).slice(0, 8)}` : "Session";
 }
@@ -901,20 +911,26 @@ function renderSessionsSheet() {
   const renderActiveRow = (session) => {
     const isCurrent = session.id === state.activeSessionId;
     const offline = session.online === false;
+    const deviceId = String(session.deviceId || String(session.id || "").split(":")[0]);
+    const device = (state.devices || []).find((entry) => entry.id === deviceId);
+    const shortLabel = sessionShortLabel(session);
+    const deviceLabel = device?.name && device.name !== shortLabel ? device.name : "";
     const bits = offline
-      ? ["offline", session.model?.name || ""]
+      ? [deviceLabel, "offline", session.model?.name || ""]
       : [
+          deviceLabel,
           relativeTime(session.lastActivityAt),
           session.isStreaming ? "working" : "",
           session.hasPendingUiRequest ? "needs input" : "",
           session.model?.name || "",
         ];
     const meta = bits.filter(Boolean).join(" · ");
+    const fullLabel = sessionDisplayLabel(session);
 
     return `
-      <button class="session-row${isCurrent ? " current" : ""}" data-active-session-id="${escapeHtml(session.id)}">
+      <button class="session-row${isCurrent ? " current" : ""}" data-active-session-id="${escapeHtml(session.id)}" title="${escapeHtml(fullLabel)}">
         <span class="session-row-main">
-          <span class="session-row-title">${escapeHtml(sessionDisplayLabel(session))}</span>
+          <span class="session-row-title">${escapeHtml(shortLabel)}</span>
           ${meta ? `<span class="session-row-meta">${escapeHtml(meta)}</span>` : ""}
         </span>
         <span class="session-row-tag">${isCurrent ? "active" : (session.kind === "parent" ? "cli" : "parallel")}</span>
@@ -999,19 +1015,21 @@ function renderSessionsSheet() {
 }
 
 function sortedActiveSessions() {
-  return [...state.activeSessions].sort((left, right) => {
-    const leftCurrent = left.id === state.activeSessionId ? 1 : 0;
-    const rightCurrent = right.id === state.activeSessionId ? 1 : 0;
-    if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
+  return [...state.activeSessions]
+    .filter((session) => session.kind !== "parallel" || session.online !== false)
+    .sort((left, right) => {
+      const leftCurrent = left.id === state.activeSessionId ? 1 : 0;
+      const rightCurrent = right.id === state.activeSessionId ? 1 : 0;
+      if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
 
-    const leftLive = left.isStreaming ? 1 : 0;
-    const rightLive = right.isStreaming ? 1 : 0;
-    if (leftLive !== rightLive) return rightLive - leftLive;
+      const leftLive = left.isStreaming ? 1 : 0;
+      const rightLive = right.isStreaming ? 1 : 0;
+      if (leftLive !== rightLive) return rightLive - leftLive;
 
-    const leftLabel = left.label || left.sessionId || left.id;
-    const rightLabel = right.label || right.sessionId || right.id;
-    return leftLabel.localeCompare(rightLabel);
-  });
+      const leftLabel = left.label || left.sessionId || left.id;
+      const rightLabel = right.label || right.sessionId || right.id;
+      return leftLabel.localeCompare(rightLabel);
+    });
 }
 
 function renderTreeSheet() {
@@ -1061,11 +1079,16 @@ function renderTreeSheet() {
           const isCurrent = tree.currentLeafId === node.id;
           const onPath = pathIds.includes(node.id);
           const depth = Number.isFinite(Number(node.depth)) ? Number(node.depth) : 0;
+          const rawPreview = String(summary.preview || "(empty)");
+          // The tree is a navigation index, not a transcript. Tool results can
+          // be huge; a one-line-ish preview keeps the page usable while the
+          // full entry stays available through Open path.
+          const preview = rawPreview.length > 180 ? `${rawPreview.slice(0, 177)}…` : rawPreview;
           return `
             <div class="sheet-section" style="margin-left:${Math.min(depth * 12, 72)}px">
               <div><strong>${escapeHtml(summary.kind || "entry")}</strong>${summary.role ? ` <span class="label">${escapeHtml(summary.role)}</span>` : ""}${node.label ? ` <span class="label">#${escapeHtml(node.label)}</span>` : ""}${isCurrent ? ' <span class="label">current</span>' : onPath ? ' <span class="label">path</span>' : ''}</div>
               <div class="label">${escapeHtml(formatDateTime(node.timestamp))}</div>
-              <div>${escapeHtml(summary.preview || "(empty)")}</div>
+              <div class="tree-preview">${escapeHtml(preview)}</div>
               <div class="button-row compact">
                 <button class="secondary" data-open-branch-entry="${escapeHtml(node.id)}">Open path</button>
                 ${summary.role === "user" ? `<button class="secondary" data-fork-entry="${escapeHtml(node.id)}">Fork here</button>` : ""}
@@ -1074,6 +1097,84 @@ function renderTreeSheet() {
           `;
         }).join("")}
       </div>
+    </section>
+  `;
+}
+
+/** Tasks from the newest `todo` tool result, including an explicit empty list.
+ *
+ * Returning on the first array (even `[]`) is what makes a "clear the list"
+ * call visible: skipping empty arrays would resurrect the previous checklist
+ * and report work that no longer exists. The tool name is matched
+ * case-insensitively and accepts `todos`, because the alias would otherwise
+ * fail silently as "No todos yet".
+ */
+function latestTodoTasks() {
+  const messages = state.messages || [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const item = messages[index];
+    if (item?.kind !== "tool") continue;
+    const name = String(item.toolName || "").toLowerCase().split(" \u00b7 ")[0].trim();
+    if (name !== "todo" && name !== "todos") continue;
+    const tasks = item.details?.tasks ?? item.details?.todos;
+    if (Array.isArray(tasks)) return tasks;
+  }
+  return [];
+}
+
+function renderTodosSheet() {
+  const tasks = latestTodoTasks();
+  const known = new Set(["in_progress", "pending", "completed"]);
+  const counts = { pending: 0, in_progress: 0, completed: 0 };
+  const other = [];
+  for (const task of tasks) {
+    const status = task.status || "pending";
+    if (known.has(status)) counts[status] += 1;
+    else other.push(task);
+  }
+  const groups = [
+    ["in_progress", "In progress", "◐"],
+    ["pending", "Pending", "○"],
+    ["completed", "Completed", "✓"],
+  ];
+  const rows = groups.map(([status, label, mark]) => {
+    const list = tasks.filter((task) => (task.status || "pending") === status);
+    if (!list.length) return "";
+    return `
+      <div class="todo-group">
+        <h4>${label}</h4>
+        ${list.map((task) => `
+          <div class="todo-row ${status}">
+            <span class="todo-mark" aria-hidden="true">${mark}</span>
+            <span class="todo-subject">${escapeHtml(task.subject || "")}</span>
+            ${status === "in_progress" && task.activeForm ? `<span class="todo-active">${escapeHtml(task.activeForm)}</span>` : ""}
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }).join("");
+  // A status this build does not know about (cancelled, blocked, a future
+  // rename) still gets a row, so the header's total always matches the list.
+  const otherRows = other.length
+    ? `
+      <div class="todo-group">
+        <h4>Other</h4>
+        ${other.map((task) => `
+          <div class="todo-row other">
+            <span class="todo-mark" aria-hidden="true">•</span>
+            <span class="todo-subject">${escapeHtml(task.subject || "")}</span>
+            <span class="todo-active">${escapeHtml(String(task.status || "unknown"))}</span>
+          </div>
+        `).join("")}
+      </div>
+    `
+    : "";
+  return `
+    <section class="sheet-section">
+      <h3>Todos</h3>
+      ${tasks.length
+        ? `<div class="label">${counts.completed}/${tasks.length} completed${counts.in_progress ? ` · ${counts.in_progress} in progress` : ""}</div>${rows}${otherRows}`
+        : '<div class="label">No todos yet. Ask the agent to use the todo tool.</div>'}
     </section>
   `;
 }
@@ -1228,19 +1329,23 @@ function renderCommandResultSheet() {
 function renderDevicesSheet() {
   const devices = state.devices || [];
   const rows = devices.length
-    ? devices.map((device) => `
+    ? devices.map((device) => {
+        const id = String(device.id || "");
+        const shortId = id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+        return `
         <div class="device-row">
           <div class="device-row-main">
             <div><strong>${escapeHtml(device.name || device.id)}</strong>
               <span class="device-status ${device.online ? "online" : "offline"}">${device.online ? "Online" : "Offline"}</span>
               ${device.revokedAt ? '<span class="device-status">Revoked</span>' : ""}
             </div>
-            <div class="label">${escapeHtml(device.platform || "unknown platform")} · ${escapeHtml(device.id)}</div>
+            <div class="label" title="${escapeHtml(id)}">${escapeHtml(device.platform || "unknown platform")} · <span class="mono">${escapeHtml(shortId)}</span></div>
             <div class="label">Last seen ${device.lastSeenAt ? escapeHtml(formatDateTime(device.lastSeenAt)) : "never"}</div>
           </div>
           ${device.revokedAt ? "" : `<button class="text-button${state.pendingDeviceRevoke === device.id ? " danger" : ""}" data-sheet-action="revoke-device" data-device-id="${escapeHtml(device.id)}">${state.pendingDeviceRevoke === device.id ? "Confirm revoke" : "Revoke"}</button>`}
         </div>
-      `).join("")
+      `;
+      }).join("")
     : '<div class="label">No devices yet.</div>';
 
   const startCommand = phoneStartCommand();
@@ -1394,6 +1499,7 @@ const PAGE_TITLES = {
   actions: "Session",
   settings: "Settings",
   tasks: "Tasks",
+  todos: "Todos",
   approvals: "Approvals",
   commands: "Commands",
   mode: "Mode",
@@ -1414,6 +1520,7 @@ const PAGE_SUBTITLES = {
   actions: "Session details and controls",
   settings: "Account and connected devices",
   tasks: "Live sessions across your devices, most urgent first",
+  todos: "Task checklist from the todo tool",
   approvals: "Pending requests waiting for your answer",
   commands: "Commands, skills, and prompts",
   mode: "Choose a mode for this session",
@@ -1456,6 +1563,7 @@ export function renderSheet() {
     actions: renderActionsSheet,
     settings: renderSettingsSheet,
     tasks: renderTasksSheet,
+    todos: renderTodosSheet,
     approvals: renderApprovalsSheet,
     commands: renderCommandsSheet,
     mode: renderModeSheet,

@@ -271,20 +271,22 @@ mod tests {
         let dir = unique_dir("roundtrip");
         let config = stdio_config("definitely-not-a-real-cmd-xyz");
         let fp = McpFailureCache::fingerprint(&config);
+        // Real timestamps: `load` prunes against the wall clock.
+        let now = now_ms();
         {
             let mut cache = McpFailureCache::load(&dir);
-            cache.record("probe", &fp, "MCP connection closed", 1_000);
+            cache.record("probe", &fp, "MCP connection closed", now);
             cache.save();
         }
         let mut reloaded = McpFailureCache::load(&dir);
         assert_eq!(
-            reloaded.lookup("probe", &fp, 2_000).as_deref(),
+            reloaded.lookup("probe", &fp, now + 1_000).as_deref(),
             Some("MCP connection closed")
         );
         reloaded.clear("probe");
         reloaded.save();
         let mut again = McpFailureCache::load(&dir);
-        assert!(again.lookup("probe", &fp, 2_000).is_none());
+        assert!(again.lookup("probe", &fp, now + 1_000).is_none());
     }
 
     #[test]

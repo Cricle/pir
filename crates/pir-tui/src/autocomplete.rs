@@ -201,8 +201,9 @@ pub fn completion_response_is_current_for(
     }
 }
 
-/// A slash command (upstream `SlashCommand`, minus the async
-/// `getArgumentCompletions` hook — pir does not yet complete arguments).
+/// A slash command (upstream `SlashCommand`). Argument completion is split
+/// across two surfaces: the static candidate map below and the async
+/// `getArgumentCompletions` / native `CompletionService` providers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SlashCommand {
     pub name: String,
@@ -260,12 +261,19 @@ pub trait CommandProvider: Send + Sync {
 /// lacks (`compact`, `export`, `name`) are kept because pir's dispatcher
 /// accepts those arguments — `[name]` because bare `/name` shows the current
 /// name (`/name [name]`, upstream docs).
+/// Built-in commands whose argument is a filesystem path.
+///
+/// When one of these has no static candidate list, the argument branch falls
+/// back to the path completion engine instead of closing the popup (and
+/// instead of Tab dropping into the cwd listing at the wrong prefix).
+pub const PATH_ARGUMENT_COMMANDS: &[&str] =
+    &["export", "import", "image", "resume", "fork", "clone"];
+
 pub fn builtin_commands() -> Vec<SlashCommand> {
     vec![
         SlashCommand::new("model", "Select model (opens selector UI)")
             .with_argument_hint("<provider/model>"),
         SlashCommand::new("thinking", "Set thinking level").with_argument_hint("<level>"),
-        SlashCommand::new("clear", "Start a new session (same as /new)"),
         SlashCommand::new("compact", "Manually compact the session context")
             .with_argument_hint("[instructions]"),
         SlashCommand::new(
@@ -281,7 +289,6 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
             "Duplicate the current session at the current position",
         ),
         SlashCommand::new("name", "Set session display name").with_argument_hint("[name]"),
-        SlashCommand::new("session", "Show session info and stats"),
         SlashCommand::new("sessions", "List and switch same-window session tabs")
             .with_argument_hint("[new|next|prev|close|<index>|<path>]"),
         SlashCommand::new("copy", "Copy last agent message to clipboard"),
@@ -304,6 +311,8 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::new("logout", "Remove provider authentication"),
         SlashCommand::new("changelog", "Show changelog entries"),
         SlashCommand::new("hotkeys", "Show all keyboard shortcuts"),
+        SlashCommand::new("keys", "Inspect effective keybindings and conflicts")
+            .with_argument_hint("[list|check|<id>]"),
         SlashCommand::new(
             "reload",
             "Reload keybindings, extensions, skills, prompts, themes, and context files",
@@ -708,6 +717,62 @@ pub fn builtin_argument_candidates() -> std::collections::BTreeMap<String, Vec<A
             .map(|word| AutocompleteItem::new(*word, *word))
             .collect(),
     );
+    // `/login [provider]`: the OAuth-capable provider ids are a build-time
+    // constant, so the menu can offer them without opening the selector.
+    map.insert(
+        "login".to_string(),
+        pir_core::ai::auth::OAUTH_PROVIDERS
+            .iter()
+            .map(|provider| AutocompleteItem::new(*provider, *provider))
+            .collect(),
+    );
+    // Native plugin commands with a finite argument vocabulary. `/mode` also
+    // has a live provider (the full registry label set); this base list keeps
+    // the popup useful before that provider answers.
+    map.insert(
+        "mode".to_string(),
+        ["normal", "auto", "--json"]
+            .iter()
+            .map(|word| AutocompleteItem::new(*word, *word))
+            .collect(),
+    );
+    map.insert(
+        "plan".to_string(),
+        [
+            "status", "panel", "approve", "deny", "clear", "enter", "exit",
+        ]
+        .iter()
+        .map(|word| AutocompleteItem::new(*word, *word))
+        .collect(),
+    );
+    map.insert(
+        "check".to_string(),
+        ["set", "clear"]
+            .iter()
+            .map(|word| AutocompleteItem::new(*word, *word))
+            .collect(),
+    );
+    map.insert(
+        "foreman".to_string(),
+        [
+            "panel",
+            "status",
+            "report",
+            "clean",
+            "worktree",
+            "router",
+            "approvals",
+            "on",
+            "off",
+            "inline",
+            "process",
+            "auto",
+            "manual",
+        ]
+        .iter()
+        .map(|word| AutocompleteItem::new(*word, *word))
+        .collect(),
+    );
     map
 }
 
@@ -898,6 +963,21 @@ impl CombinedAutocompleteProvider {
             let argument_text = &before[space_index + 1..];
             let candidates = self.argument_items(command_name);
             if candidates.is_empty() {
+                if PATH_ARGUMENT_COMMANDS.contains(&command_name) {
+                    if argument_text.is_empty() && !force {
+                        return None;
+                    }
+                    let path_match = extract_path_prefix(argument_text, true)?;
+                    let parsed = parse_path_prefix(&path_match);
+                    let items = self.file_suggestions(&parsed);
+                    if items.is_empty() {
+                        return None;
+                    }
+                    return Some(AutocompleteSuggestions {
+                        items,
+                        prefix: path_match,
+                    });
+                }
                 return None;
             }
             let items = fuzzy_filter(&candidates, argument_text, |item| item.value.as_str());

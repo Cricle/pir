@@ -82,9 +82,7 @@ use pir_core::agent_session::ForkEntryOutcome;
 use pir_core::agent_session::ForkPosition;
 use pir_core::ai::providers::PiConfiguredModel;
 use pir_core::config::settings::{FullscreenExitOutput, TuiMode};
-use pir_core::extensions::{
-    ExtensionHandle, NativeOverlayBounds, NativeOverlayHandle, ShortcutDef,
-};
+use pir_core::extensions::{ExtensionHandle, NativeOverlayBounds, NativeOverlayHandle};
 use pir_core::plugins::host::NativeDialogCell;
 use pir_core::plugins::plugin::services::{
     CompletionContext, CompletionService, FactoryRenderContext, OverlayComponent,
@@ -168,12 +166,63 @@ pub const CUSTOM_OVERLAY_EVENT_KEY: &str =
 /// notice), never a retry loop.
 pub const CUSTOM_OVERLAY_CALL_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// One Rust-backed plugin shortcut shown by the TUI's key router and help
-/// overlay. The key is normalized to lower case by the registry.
+/// One plugin/extension shortcut after keymap resolution, as the key router
+/// sees it: the stable keybinding id and which backend owns the handler.
+///
+/// The id is `plugin:<owner>:<canonical-key>` (see
+/// [`pir_core::plugins::host::ShortcutSnapshot`]); dispatch goes through
+/// [`WorkerHandle::invoke_plugin_shortcut`] with THIS id, so no chord-string
+/// comparison happens on the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NativeShortcut {
-    pub(crate) key: String,
+pub(crate) struct PluginShortcutBinding {
+    pub(crate) id: String,
+    /// The plugin path, or the extension's own path for a JS registration
+    /// (`/keys` / `/hotkeys` provenance).
+    pub(crate) owner: String,
     pub(crate) description: Option<String>,
+    pub(crate) backend: pir_core::plugins::host::ShortcutBackendKind,
+}
+
+/// One `/keys` / `/hotkeys` row for a plugin binding: everything a display
+/// surface needs, already resolved against the live keymap.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginShortcutRow {
+    pub id: String,
+    pub owner: String,
+    pub description: Option<String>,
+    /// The resolved chord text (`ctrl+shift+k`, `ctrl+k/alt+k`); EMPTY when
+    /// the user disabled the id with `[]`.
+    pub chords: String,
+    /// Whether the id is currently unbound (an explicit `[]` disable).
+    pub disabled: bool,
+    pub backend: pir_core::plugins::host::ShortcutBackendKind,
+}
+
+/// The applied plugin/extension shortcut set.
+///
+/// `contributions` are the host-normalized keymap contributions (native AND
+/// JS); `bindings` is the id → backend side map the key router dispatches
+/// with. Both are re-layered over the live user bindings on every change, so
+/// a `/reload` that rewrites `app.keybindings` keeps the plugin bindings.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PluginShortcuts {
+    /// Host registry generation that produced `contributions`; a snapshot is
+    /// dropped unless it is NEWER than this.
+    pub(crate) generation: u64,
+    /// Whether a snapshot was applied at all (generation 0 is a valid first
+    /// snapshot, so `generation` alone cannot answer this).
+    pub(crate) applied: bool,
+    /// The accepted contributions, before the TUI's user layer is applied.
+    pub(crate) contributions: Vec<pir_keymap::Contribution>,
+    /// id → backend (+ description), in host registration order.
+    pub(crate) bindings: Vec<PluginShortcutBinding>,
+    /// Parse / reserved-collision / duplicate diagnostics from the host.
+    pub(crate) diagnostics: Vec<pir_core::plugins::registry::PluginDiagnostic>,
+    /// `keybindings` settings entries naming a plugin id (user rebind or
+    /// disable of a plugin default), kept so the plugin layer can apply them
+    /// even to contributions the host publishes later.
+    pub(crate) user_layer: pir_keymap::UserLayer,
 }
 
 /// The chat application state. `pub(crate)` so the display-layer seam
@@ -239,6 +288,10 @@ pub(crate) struct App {
     /// default 5 through [`super::autocomplete::clamp_max_visible`].
     autocomplete_max_visible: Option<u32>,
     keybindings: Keybindings,
+    /// Shared header view of the live keymap: `(revision, bindings)`. The
+    /// header is a child component with no handle from `App`, so reload writes
+    /// through this cell; the revision is part of the header cache key.
+    header_keybindings: Arc<std::sync::RwLock<(u64, Keybindings)>>,
     extension_widgets_above: Arc<Mutex<Vec<(String, String)>>>,
     extension_widgets_below: Arc<Mutex<Vec<(String, String)>>>,
     /// Factory-backed extension widgets (`ctx.ui.setWidget(key, factory)`,
@@ -437,7 +490,9 @@ pub(crate) struct App {
     /// the agent share ONE extension runtime.
     ext: Option<Arc<ExtensionHandle>>,
     /// Non-blocking dispatcher for async extension calls (slash commands,
-    /// shortcuts); results arrive as [`WorkerEvent`]s.
+    /// completions); shortcut dispatch goes through the worker
+    /// ([`WorkerCommand::InvokePluginShortcut`]) so native and JS handlers
+    /// share one timeout/error/session-action path.
     ext_dispatcher: Option<ExtDispatcher>,
     /// Native (Rust backend) plugin command names reported by the worker once
     /// the session's `PluginHost` exists ([`WorkerEvent::NativeCommands`]).
@@ -445,12 +500,13 @@ pub(crate) struct App {
     /// their native handler through [`WorkerCommand::DispatchPluginCommand`]
     /// instead of being submitted to the model as a prompt.
     native_commands: Arc<Mutex<Vec<String>>>,
-    /// Rust-backed plugin shortcuts reported once with the native command
-    /// snapshot ([`WorkerEvent::NativeShortcuts`]). JS shortcuts stay in
-    /// `extension_shortcuts`; these route through the worker's
-    /// [`WorkerCommand::InvokePluginShortcut`] so `ctrl+shift+a` / `t` reach
-    /// their native handlers.
-    native_shortcuts: Arc<Mutex<Vec<NativeShortcut>>>,
+    /// The host-normalized plugin/extension shortcut set ([`PluginShortcuts`],
+    /// delivered as [`WorkerEvent::ShortcutSnapshot`] and re-derived from the
+    /// live `PluginHost` when its registry generation moves). The key router
+    /// resolves a keypress to a binding id through the live keymap and
+    /// dispatches the id through the worker's
+    /// [`WorkerCommand::InvokePluginShortcut`].
+    plugin_shortcuts: Arc<Mutex<PluginShortcuts>>,
     /// The worker's one live `AgentSession`, published once after construction
     /// ([`WorkerEvent::AgentSessionReady`]). Session-scoped `/login`, provider
     /// model refresh and Radius token auth resolve through this session's
@@ -458,8 +514,6 @@ pub(crate) struct App {
     /// redirect the parent's OAuth flow. `None` before the session exists;
     /// those callers keep the static/native path.
     session: Option<std::sync::Weak<pir_core::agent_session::AgentSession>>,
-    /// Cached shortcut registry (refreshed each loop iteration from `ext`).
-    extension_shortcuts: Arc<Mutex<Vec<ShortcutDef>>>,
     /// Where the session storage root comes from (`/resume` and `/sessions`
     /// list under it). Kept as the SOURCE, not as a resolved string, so a
     /// runtime agent-dir change cannot leave the pickers on the old root
@@ -642,9 +696,9 @@ struct ExtensionHeaderSlot {
     /// `None` before the first build. The three inputs fully determine the
     /// rows — `builtin_header_rows` is a pure function of the first input
     /// plus the construction-fixed registry and `pad_to_width` pads by width.
-    built_for: Mutex<Option<(bool, usize, u64)>>,
+    built_for: Mutex<Option<(bool, usize, u64, u64)>>,
     /// The keybinding registry the built-in hints resolve through.
-    keybindings: Keybindings,
+    keybindings: Arc<std::sync::RwLock<(u64, Keybindings)>>,
     /// The custom factory slot (cached lines refreshed by the tick loop).
     custom: Arc<Mutex<Option<FactoryWidget>>>,
 }
@@ -1236,9 +1290,6 @@ enum ExtRequest {
         name: String,
         args: String,
     },
-    Shortcut {
-        key: String,
-    },
     /// Async slash-command argument completions (JS `getArgumentCompletions`).
     ArgCompletions {
         command: String,
@@ -1354,6 +1405,28 @@ pub(crate) struct ContainedPanicScope;
 /// add no new event at all, it only extends the two buffers.
 const WORKER_EVENT_QUEUE_BOUND: usize = 1024;
 
+/// Minimum spacing between queued provider-delta events (and therefore between
+/// worker-wake semaphore releases). The event loop paints at most once per
+/// 33 ms frame while a run streams, so a delta that arrives earlier than the
+/// next frame slot cannot change the screen: it is accumulated into
+/// [`PendingDeltas`] and rides the next queued delta or the UI's own
+/// frame-paced flush (`WorkerEventSender::flush_ui_deltas`). 30 ms keeps the
+/// text within one frame slot of its arrival while cutting the per-token wake
+/// (measured ~1002 context switches/s at 200 tok/s) to ~one per frame.
+const DELTA_QUEUE_WINDOW: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// Hard cap on the worker→UI overflow lane.
+///
+/// The bounded event channel is drained ONLY by the UI thread. If the UI ever
+/// blocks (a must-send command waiting for the worker's command queue), the
+/// worker can be stuck inside `send` on a full event channel — a mutual
+/// deadlock. Non-delta events therefore SPILL into this ordered overflow lane
+/// instead of blocking the worker; the UI drains the channel first, then the
+/// lane, so ordering is preserved. The cap is the memory backstop: only that
+/// many events can be pending in the lane before the worker blocks (with the
+/// UI's must-send now deadline-bounded, so no permanent freeze).
+const WORKER_EVENT_OVERFLOW_BOUND: usize = 4 * WORKER_EVENT_QUEUE_BOUND;
+
 /// Bounded worker→UI event sender with per-kind coalescing of provider
 /// deltas.
 ///
@@ -1389,12 +1462,24 @@ pub(crate) struct WorkerEventSender {
     /// idle timeout): an event queued before the clear is consumed by the
     /// drain, one queued after it leaves the flag set.
     wake: Arc<WorkerWake>,
+    /// Ordered spill lane for non-delta events the bounded channel could not
+    /// take (see [`WORKER_EVENT_OVERFLOW_BOUND`]). Shared with the UI, which
+    /// drains it after the channel is empty.
+    overflow: Arc<Mutex<std::collections::VecDeque<WorkerEvent>>>,
 }
 
 #[derive(Default)]
 struct PendingDeltas {
     stream: String,
     thinking: String,
+    /// When the last delta event was handed to the channel. `None` means
+    /// nothing was queued yet, so the first delta of a stream queues (and
+    /// wakes the loop) immediately. Deltas that arrive inside
+    /// [`DELTA_QUEUE_WINDOW`] are accumulated instead: the UI already wakes on
+    /// its frame cadence, so one event per window carries the same text with
+    /// a fraction of the wakeups (measured ~1002 context switches/s during a
+    /// 200 tok/s stream, ~5 per delta, with one wake per token).
+    last_queued: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -1431,6 +1516,10 @@ pub struct ReloadGuard {
 /// dir never blocks input/repaint. The UI applies this on its own thread.
 pub(crate) struct ReloadOutcome {
     keybindings: Result<Keybindings, String>,
+    /// Settings `keybindings` entries naming a plugin id, re-parsed with the
+    /// same discovery pass (a plugin binding rebound/disabled while the TUI
+    /// ran applies on the reload).
+    plugin_shortcuts: pir_keymap::UserLayer,
     theme_errors: Vec<(String, String)>,
     theme_dir_error: Option<String>,
     resources: pir_core::coding_agent::resources::DiscoveredResources,
@@ -1792,12 +1881,17 @@ pub(crate) enum WorkerEvent {
     /// stores this snapshot so `/todos`, `/phone-start`, ... dispatch
     /// natively instead of falling through to the prompt.
     NativeCommands(Vec<SlashCommand>),
-    /// Rust-backed plugin shortcuts (`PluginHost::rust_shortcuts`), sent with
-    /// the native command snapshot. The TUI key path matches a keypress
-    /// against this list and dispatches it through
-    /// [`WorkerCommand::InvokePluginShortcut`]; JS shortcuts keep their own
-    /// dispatcher.
-    NativeShortcuts(Vec<NativeShortcut>),
+    /// The host-normalized plugin/extension shortcut set
+    /// ([`pir_core::plugins::host::ShortcutSnapshot`]): native AND JS
+    /// bindings as keymap contributions with stable ids, the id → backend
+    /// side map and the host diagnostics.
+    ///
+    /// Sent after the session is built and re-sent whenever the host's
+    /// registry generation moves (`/reload`, a native plugin reload, a JS
+    /// definition change, a session bind). The UI applies it as
+    /// `keybindings.with_contributions(...)` (user layers preserved) and
+    /// drops a snapshot whose generation is not newer than the applied one.
+    ShortcutSnapshot(pir_core::plugins::host::ShortcutSnapshot),
     /// The session's live native renderer/completion services and native
     /// dialog reply cell (`PluginHost::context()` / `PluginHost::native_dialogs`),
     /// sent once after the session is built. The UI stores the renderer and
@@ -1883,6 +1977,13 @@ const WORKER_COMMAND_REPORT_EVERY: u64 = 64;
 /// cheap — the worker services a command in microseconds, so this only costs a
 /// fraction of one step per handoff.
 const WORKER_COMMAND_WAIT_STEP: Duration = Duration::from_millis(2);
+/// Upper bound on one UI-thread must-send wait. The worker services a command
+/// in microseconds, so reaching this means it is wedged (a hung tool, a
+/// provider that never returns, a deadlock in the extension runtime). The UI
+/// then gives the command back as an error — the caller surfaces a notice and
+/// the loop keeps running (Esc/quit stay responsive) instead of freezing
+/// forever.
+const WORKER_COMMAND_SEND_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The UI side of the worker command channel.
 ///
@@ -1907,6 +2008,20 @@ pub struct CompactionLatch {
     compacting: Arc<AtomicBool>,
 }
 
+/// Outcome of a droppable worker command. `Full` and `Closed` used to
+/// collapse into "refused", so a `NewSession` that was never delivered still
+/// printed "New session started" over a wiped transcript. Callers now choose
+/// the user-visible outcome per variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommandDelivery {
+    /// Queued for the worker.
+    Delivered,
+    /// The bounded command queue is full; nothing was queued. Retry later.
+    Refused,
+    /// The worker thread is gone; nothing will ever be delivered.
+    Gone,
+}
+
 pub(crate) struct WorkerHandle {
     /// `None` when the worker thread could not be spawned (P2-11: degrade to
     /// a headless UI with an Error notice instead of panicking inside raw
@@ -1924,6 +2039,10 @@ pub(crate) struct WorkerHandle {
     /// it, bounded, so a normal Ctrl+D does not kill the process out from
     /// under the plugin `on_shutdown` / mcp teardown.
     done_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// The UI-bound event lane, kept so a FAILED command send (the worker is
+    /// gone or wedged) can still surface a visible notice instead of dropping
+    /// user text/abort silently (M3).
+    events: WorkerEventSender,
 }
 
 pub(crate) enum WorkerCommand {
@@ -2127,10 +2246,17 @@ pub(crate) enum WorkerCommand {
         name: String,
         args: String,
     },
-    /// A Rust-backed plugin shortcut (`ctrl+shift+a`, `ctrl+shift+t`, ...):
-    /// run the registered handler through the session's `PluginHost`
-    /// ([`pir_core::agent_session::AgentSession::invoke_plugin_shortcut`]) on the
-    /// worker, never on the UI thread.
+    /// A plugin/extension shortcut: run the registered handler through the
+    /// session's `PluginHost`
+    /// ([`pir_core::agent_session::AgentSession::invoke_plugin_shortcut`] →
+    /// [`pir_core::plugins::PluginHost::invoke_shortcut_id`]) on the worker,
+    /// never on the UI thread.
+    ///
+    /// `key` is the resolved keybinding id
+    /// (`plugin:<owner>:<canonical-key>`); a raw combo string is still
+    /// accepted for source compatibility. One path serves both backends: the
+    /// host runs a Rust handler under the native call timeout and forwards a
+    /// JS registration to the runtime.
     InvokePluginShortcut {
         key: String,
     },
@@ -2571,6 +2697,15 @@ struct InputLoopTrace {
     batch_max: usize,
     batch_emitted: u64,
     batch_pastes: u64,
+    /// Event-loop passes and worker-wake signals since the last report. The
+    /// pair separates "the loop spins" (`passes` high without `wakes`) from
+    /// "the wake path is per-event" (`wakes` tracking the provider delta
+    /// rate).
+    loop_passes: u64,
+    wake_signals: u64,
+    last_wake_signals: u64,
+    /// Decoded input events discarded by the drop-OLDEST overflow rule.
+    dropped_input: u64,
     shapes: Vec<String>,
 }
 
@@ -2809,6 +2944,291 @@ pub struct SessionEventBridgeProbe {
 /// entries contributed by the resource loader).
 struct ResourceCommandProvider {
     commands: Vec<super::autocomplete::SlashCommand>,
+}
+
+// ---------------------------------------------------------------------------
+// Plugin/extension shortcut snapshot plumbing (Phase 3)
+// ---------------------------------------------------------------------------
+
+/// The settings `keybindings` object restricted to the entries that name a
+/// plugin id (`plugin:<owner>:<canonical-key>`).
+///
+/// The plugin layer keeps those entries and applies them to the host's
+/// contributions, including ids the host has not published yet.
+pub(crate) fn plugin_shortcut_user_layer(
+    value: Option<&serde_json::Value>,
+) -> pir_keymap::UserLayer {
+    let Some(value) = value else {
+        return pir_keymap::UserLayer::new();
+    };
+    let (layer, diagnostics) = pir_keymap::user_layer_from_value(value);
+    for diagnostic in diagnostics {
+        if let Some(id) = &diagnostic.id {
+            // Only plugin ids are this layer's business; a builtin typo is
+            // reported by `Keybindings`.
+            if id.starts_with(pir_core::plugins::registry::PLUGIN_SHORTCUT_ID_PREFIX) {
+                eprintln!("pir: {id}: {}", diagnostic.message);
+            }
+        }
+    }
+    layer
+        .into_iter()
+        .filter(|(id, _)| id.starts_with(pir_core::plugins::registry::PLUGIN_SHORTCUT_ID_PREFIX))
+        .collect()
+}
+
+/// Layer the user's plugin-id entries over the host's contributions: a
+/// `Chords` entry replaces the plugin default, an `Unbound` (explicit `[]`)
+/// entry drops it entirely.
+///
+/// This is the TUI half of "a `keybindings` entry for a plugin id works":
+/// the host publishes the plugin DEFAULTS, the user layer applies here, and
+/// the result is resolved through
+/// [`Keybindings::with_contributions`].
+#[doc(hidden)]
+pub fn apply_plugin_shortcut_user_layer(
+    contributions: &[pir_keymap::Contribution],
+    user: &pir_keymap::UserLayer,
+) -> Vec<pir_keymap::Contribution> {
+    contributions
+        .iter()
+        .map(|contribution| match user.get(&contribution.id) {
+            None => contribution.clone(),
+            // An explicit disable keeps the id in the resolved snapshot with
+            // NO chords: it never matches a keypress, while `/keys` can still
+            // list it as disabled (dropping the contribution would make the
+            // id silently vanish).
+            Some(pir_keymap::UserEntry::Unbound) => {
+                let mut next = contribution.clone();
+                next.chords = Vec::new();
+                next
+            }
+            Some(pir_keymap::UserEntry::Chords(chords)) => {
+                let mut next = contribution.clone();
+                next.chords = chords.clone();
+                next
+            }
+        })
+        .collect()
+}
+
+/// Settings-level convenience over [`apply_plugin_shortcut_user_layer`]: parse
+/// the raw `keybindings` object, keep its plugin-id entries and layer them
+/// over `contributions`.
+#[doc(hidden)]
+pub fn plugin_shortcut_contributions_for_settings(
+    contributions: &[pir_keymap::Contribution],
+    settings_keybindings: Option<&serde_json::Value>,
+) -> Vec<pir_keymap::Contribution> {
+    apply_plugin_shortcut_user_layer(
+        contributions,
+        &plugin_shortcut_user_layer(settings_keybindings),
+    )
+}
+
+impl App {
+    /// Replace the settings-derived plugin-id user layer and re-layer it over
+    /// the applied contributions.
+    pub(crate) fn set_plugin_shortcut_user_layer(&mut self, user: pir_keymap::UserLayer) {
+        {
+            let mut state = self
+                .plugin_shortcuts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.user_layer == user {
+                return;
+            }
+            state.user_layer = user;
+        }
+        self.rebuild_plugin_shortcuts();
+    }
+
+    /// Apply one host shortcut snapshot. A snapshot that is not NEWER than the
+    /// applied generation is dropped (a reload's in-flight reply must never
+    /// resurrect an older keymap).
+    ///
+    /// Returns `true` when the snapshot was applied.
+    pub(crate) fn apply_shortcut_snapshot(
+        &mut self,
+        snapshot: pir_core::plugins::host::ShortcutSnapshot,
+    ) -> bool {
+        {
+            let mut state = self
+                .plugin_shortcuts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.applied && snapshot.generation <= state.generation {
+                return false;
+            }
+            state.applied = true;
+            state.generation = snapshot.generation;
+            state.contributions = snapshot.contributions;
+            state.bindings = snapshot
+                .bindings
+                .into_iter()
+                .map(|binding| PluginShortcutBinding {
+                    id: binding.id,
+                    owner: binding.owner,
+                    description: binding.description,
+                    backend: binding.backend,
+                })
+                .collect();
+            state.diagnostics = snapshot.diagnostics;
+        }
+        self.rebuild_plugin_shortcuts();
+        true
+    }
+
+    /// Rebuild `keybindings` from the current user layers plus the applied
+    /// contributions (the id → backend side map is untouched).
+    ///
+    /// `Keybindings::with_contributions` rebuilds from the layer maps, so this
+    /// is idempotent and keeps every user override (settings, keybindings.json,
+    /// a live `/reload` swap).
+    pub(crate) fn rebuild_plugin_shortcuts(&mut self) {
+        let contributions = {
+            let state = self
+                .plugin_shortcuts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.contributions.clone()
+        };
+        // The plugin-id user entries are already part of `Keybindings`' user
+        // layer (settings/`keybindings.json` keep unknown ids), so the
+        // resolver applies user > builtin > plugin itself. Mutating the
+        // contributions here would hide the User source and break that
+        // precedence.
+        self.keybindings = self.keybindings.with_contributions(&contributions);
+    }
+
+    /// The host registry generation whose contributions are applied.
+    pub(crate) fn applied_shortcut_generation(&self) -> u64 {
+        self.plugin_shortcuts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    /// Every plugin binding as a display row (`/keys`, `/hotkeys`): the id,
+    /// owner, description, the RESOLVED chord text and the disabled state.
+    ///
+    /// Chord resolution goes through the live keymap
+    /// ([`Keybindings::key_text_for`]), so a user rebind shows the user's
+    /// chord and an explicit `[]` disable shows an empty chord text with
+    /// `disabled: true`.
+    ///
+    /// Display seam for the `/keys` and `/hotkeys` surfaces (Phase 4); those
+    /// currently read [`PluginShortcuts::bindings`] and resolve the chords
+    /// themselves, so this helper has no in-crate caller yet.
+    #[allow(dead_code)]
+    pub(crate) fn plugin_shortcut_rows(&self) -> Vec<PluginShortcutRow> {
+        let bindings = self
+            .plugin_shortcuts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bindings
+            .clone();
+        bindings
+            .into_iter()
+            .map(|binding| {
+                let chords = self.keybindings.key_text_for(&binding.id);
+                PluginShortcutRow {
+                    id: binding.id,
+                    owner: binding.owner,
+                    description: binding.description,
+                    disabled: chords.is_empty(),
+                    chords,
+                    backend: binding.backend,
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve a keypress to the plugin binding it triggers through the ONE
+    /// snapshot lookup every other surface uses. The active context is the
+    /// editor (plus the autocomplete popup when open); the winner must be a
+    /// plugin id, so a user-rebound builtin or a narrower-scope id always
+    /// outranks a plugin's lenient chord match. A user rebind/disable and a
+    /// plugin-id override both apply because they live in the same snapshot.
+    pub(crate) fn plugin_shortcut_for_key(&self, key: &KeyEvent) -> Option<PluginShortcutBinding> {
+        let popup_open = self
+            .autocomplete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|popup| !popup.suggestions.items.is_empty());
+        let context = crate::keybindings::KeyContext::editor().with_autocomplete(popup_open);
+        let state = self
+            .plugin_shortcuts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plugin_shortcut_for_context(&self.keybindings, &state.bindings, context, key).cloned()
+    }
+}
+
+/// The pure routing rule behind [`App::plugin_shortcut_for_key`]: resolve the
+/// active keymap context ONCE and dispatch only when the winning id is a
+/// plugin id. This is what makes a user-rebound builtin (or a narrower-scope
+/// id) outrank a plugin's terminal-lenient chord match.
+fn plugin_shortcut_for_context<'a>(
+    keybindings: &crate::keybindings::Keybindings,
+    bindings: &'a [PluginShortcutBinding],
+    context: crate::keybindings::KeyContext,
+    key: &KeyEvent,
+) -> Option<&'a PluginShortcutBinding> {
+    let winner = keybindings.lookup_chain(context.scope_chain(), key)?;
+    if !winner.starts_with(pir_core::plugins::registry::PLUGIN_SHORTCUT_ID_PREFIX) {
+        return None;
+    }
+    bindings.iter().find(|binding| binding.id == winner)
+}
+
+#[cfg(test)]
+mod plugin_shortcut_route_tests {
+    use super::*;
+    use crate::keybindings::{KeyContext, KeyScope, Keybindings};
+
+    fn binding(id: &str) -> PluginShortcutBinding {
+        PluginShortcutBinding {
+            id: id.to_owned(),
+            owner: "p".to_owned(),
+            description: None,
+            backend: pir_core::plugins::host::ShortcutBackendKind::Js,
+        }
+    }
+
+    #[test]
+    fn user_rebound_editor_id_outranks_a_plugin_lenient_chord() {
+        let contributions = vec![
+            pir_keymap::Contribution::parse(
+                "plugin:p:ctrl+h",
+                "p",
+                &["ctrl+h"],
+                vec![KeyScope::Global],
+                "plugin",
+            )
+            .0,
+        ];
+        let kb = Keybindings::from_settings(Some(&serde_json::json!({
+            "tui.editor.deleteWordForward": "ctrl+shift+h"
+        })))
+        .expect("valid settings")
+        .with_contributions(&contributions);
+        let bindings = [binding("plugin:p:ctrl+h")];
+        let shift_h = KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        // Exact snapshot lookup finds the user-rebound editor id; the plugin's
+        // lenient `ctrl+h` must not pre-empt it.
+        assert_eq!(
+            kb.lookup_chain(KeyContext::editor().scope_chain(), &shift_h),
+            Some("tui.editor.deleteWordForward")
+        );
+        assert!(
+            plugin_shortcut_for_context(&kb, &bindings, KeyContext::editor(), &shift_h).is_none()
+        );
+    }
 }
 
 mod actions;

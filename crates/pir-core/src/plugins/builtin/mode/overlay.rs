@@ -165,7 +165,7 @@ impl OverlayComponent for ForemanPanel {
                 let snapshot = (self.source)();
                 self.move_selection(&snapshot, 1);
             }
-            "a" | "A" | "\r" | "\n" => self.decide_selected(true, false),
+            "a" | "A" => self.decide_selected(true, false),
             "d" | "D" => self.decide_selected(false, false),
             "r" | "R" => self.decide_selected(false, true),
             _ => {}

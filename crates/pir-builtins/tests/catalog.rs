@@ -1,7 +1,7 @@
 //! The catalog's order and default set are the product contract; they must
 //! match the historical in-core builtin table exactly.
 
-use pir_builtins::{known, known_or_panic, KnownBuiltin, KNOWN_BUILTINS};
+use pir_builtins::{known, known_or_panic, try_known, KnownBuiltin, KNOWN_BUILTINS};
 
 const EXPECTED_ORDER: [&str; 12] = [
     "subagent",
@@ -34,6 +34,30 @@ fn known_or_panic_agrees_with_known() {
     assert!(known_or_panic("phone").replaceable);
 }
 
+/// The runtime-facing lookup returns the offending name instead of panicking,
+/// and its message lists the valid set so a `-e builtin:<typo>` diagnostic is
+/// actionable.
+#[test]
+fn try_known_reports_the_unknown_name_and_the_valid_set() {
+    for row in KNOWN_BUILTINS {
+        assert_eq!(try_known(row.name), Ok(row));
+    }
+    let error = try_known("nope").expect_err("an unknown name must not resolve");
+    assert_eq!(error.name(), "nope");
+    let message = error.to_string();
+    assert!(message.contains("`nope`"), "{message}");
+    for row in KNOWN_BUILTINS {
+        assert!(
+            message.contains(row.name),
+            "the error must list `{}`: {message}",
+            row.name
+        );
+    }
+    // It is a real error type, so a host can box/`?` it like any other failure.
+    let as_error: &dyn std::error::Error = &error;
+    assert!(as_error.to_string().contains("unknown builtin name"));
+}
+
 #[test]
 fn no_builtin_is_default_on() {
     // Upstream pi ships no default extensions: every builtin loads only when
@@ -51,15 +75,8 @@ fn no_builtin_is_default_on() {
 }
 
 #[test]
-fn feature_names_are_the_row_names() {
-    for KnownBuiltin {
-        name,
-        host_feature,
-        feature,
-        ..
-    } in KNOWN_BUILTINS
-    {
-        assert_eq!(feature, name, "the feature gate follows the name");
+fn host_feature_is_always_named() {
+    for KnownBuiltin { host_feature, .. } in KNOWN_BUILTINS {
         assert!(!host_feature.is_empty());
     }
     assert!(known("nope").is_none());

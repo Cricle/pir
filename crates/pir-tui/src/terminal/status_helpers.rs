@@ -134,17 +134,70 @@ pub fn read_git_head_file(path: &std::path::Path) -> Option<String> {
     parse_git_head(&contents)
 }
 
+/// How long the one-shot `git` fallback may run before it is killed. The
+/// watcher polls HEAD every 5 s, so a wedged git (stalled network mount, an
+/// index lock held by a helper, a credential prompt that outlived the null
+/// stdin) must not park the poll thread for longer than one tick: it is
+/// killed here and the next unreadable stretch tries again.
+pub(crate) const GIT_BRANCH_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the bounded wait re-probes the child (a fraction of the
+/// timeout, so the kill lands within one frame of the deadline).
+const GIT_BRANCH_FALLBACK_PROBE_INTERVAL: Duration = Duration::from_millis(25);
+
 /// One-shot `git rev-parse --abbrev-ref HEAD` fallback for setups the direct
 /// HEAD read cannot resolve (bare repositories, unusual `GIT_DIR` layouts,
 /// exotic refs). The watcher runs it at most once per unreadable stretch.
+///
+/// BOUNDED: the child is waited on with [`GIT_BRANCH_FALLBACK_TIMEOUT`] and
+/// KILLED when it overruns (then reaped), so a git that never returns cannot
+/// freeze the branch watcher forever. A timeout reports `None` — the same
+/// answer a failed git invocation gives — so the fallback contract (and the
+/// `detached` / no-branch display) is unchanged.
 pub(crate) fn current_git_branch_via_git() -> Option<String> {
-    let output = std::process::Command::new("git")
+    git_rev_parse_branch(std::ffi::OsStr::new("git"), GIT_BRANCH_FALLBACK_TIMEOUT)
+}
+
+/// The bounded body of [`current_git_branch_via_git`], with the program and
+/// budget injectable so the fake-git test can prove the kill.
+fn git_rev_parse_branch(program: &std::ffi::OsStr, timeout: Duration) -> Option<String> {
+    let mut child = std::process::Command::new(program)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         // Rust's default stdin is inherit (Node's spawn default is a pipe):
         // pin it null so a held-open host stdin never leaks into git.
         .stdin(std::process::Stdio::null())
-        .output()
+        // `output()` used to capture both pipes; with `spawn` the defaults are
+        // INHERIT, which would paint git's complaints over the TUI.
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                // Wedged: kill, reap, and report the same `None` a failed
+                // invocation gives. The caller's cache keeps this to one probe
+                // per unreadable stretch.
+                let _ = child.kill();
+                let _ = child.wait();
+                pir_core::ext_diag!(
+                    "[git] rev-parse did not finish within {:?}; killed it and kept the last known branch",
+                    timeout
+                );
+                return None;
+            }
+            Ok(None) => std::thread::sleep(GIT_BRANCH_FALLBACK_PROBE_INTERVAL),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    // The child has exited, so the pipe reaches EOF: this read cannot block.
+    let output = child.wait_with_output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -223,5 +276,118 @@ pub fn background_finished_text(
         (false, None) => format!("background {tool_name} finished"),
         (true, Some(elapsed)) => format!("background {tool_name} failed after {elapsed}"),
         (true, None) => format!("background {tool_name} failed"),
+    }
+}
+
+#[cfg(test)]
+mod git_fallback_bounds_tests {
+    use super::*;
+
+    /// Write a fake `git` executable whose body is `body` (one shell/batch
+    /// line per `\n`) and return its path.
+    fn fake_git(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).expect("fake-git dir");
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.bat"));
+            // Batch files want CRLF line endings.
+            std::fs::write(&path, body.replace('\n', "\r\n")).expect("write fake git");
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(format!("{name}.sh"));
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fake git");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake git");
+            path
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pir-f25-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[cfg(windows)]
+    const OK_BODY: &str = "@echo main\n";
+    #[cfg(unix)]
+    const OK_BODY: &str = "echo main\n";
+
+    #[cfg(windows)]
+    const DETACHED_BODY: &str = "@echo HEAD\n";
+    #[cfg(unix)]
+    const DETACHED_BODY: &str = "echo HEAD\n";
+
+    #[cfg(windows)]
+    const FAIL_BODY: &str = "@exit /b 3\n";
+    #[cfg(unix)]
+    const FAIL_BODY: &str = "exit 3\n";
+
+    /// FIX-F25-3: a git that never returns is killed at the deadline and
+    /// reports `None` (the same answer a failed invocation gives), so the
+    /// watcher thread is never parked past its budget. The fake writes a
+    /// marker only when it runs to completion: the marker being absent proves
+    /// the child was killed rather than merely not awaited.
+    #[test]
+    fn a_wedged_git_is_killed_within_the_budget() {
+        let dir = temp_dir("wedge");
+        let marker = dir.join("finished.txt");
+        #[cfg(windows)]
+        let body = format!(
+            "@ping -n 6 127.0.0.1 >nul\n@echo done> \"{}\"\n",
+            marker.display()
+        );
+        #[cfg(unix)]
+        let body = format!("sleep 5\ntouch \"{}\"\n", marker.display());
+        let program = fake_git(&dir, "git-wedge", &body);
+
+        let started = Instant::now();
+        let result = git_rev_parse_branch(program.as_os_str(), Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        assert_eq!(result, None, "a wedged git must report None, not a branch");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the fallback took {elapsed:?}; the budget did not bite"
+        );
+        // Give a surviving child time to reach the marker line.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !marker.exists(),
+            "the killed child still ran to completion (marker written)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bounded rewrite keeps the fallback's decode contract: a branch
+    /// name, `detached` for a literal `HEAD`, `None` for a failing git, and
+    /// `None` for a missing program (the spawn-failure arm).
+    #[test]
+    fn the_bounded_fallback_keeps_the_branch_contract() {
+        let dir = temp_dir("contract");
+        let ok = fake_git(&dir, "git-ok", OK_BODY);
+        assert_eq!(
+            git_rev_parse_branch(ok.as_os_str(), Duration::from_secs(5)).as_deref(),
+            Some("main")
+        );
+        let detached = fake_git(&dir, "git-detached", DETACHED_BODY);
+        assert_eq!(
+            git_rev_parse_branch(detached.as_os_str(), Duration::from_secs(5)).as_deref(),
+            Some("detached")
+        );
+        let failing = fake_git(&dir, "git-fail", FAIL_BODY);
+        assert_eq!(
+            git_rev_parse_branch(failing.as_os_str(), Duration::from_secs(5)),
+            None
+        );
+        let missing = dir.join("no-such-git");
+        assert_eq!(
+            git_rev_parse_branch(missing.as_os_str(), Duration::from_secs(5)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

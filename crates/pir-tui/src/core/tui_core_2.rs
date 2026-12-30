@@ -38,7 +38,7 @@ impl TuiCore {
         // Image payload rows are escape-sequence framing, not text: their
         // visible width is meaningless here (upstream skips `isImageLine` in
         // the same clamp).
-        if crate::terminal_image::is_image_line(line) {
+        if crate::core::kitty::is_image_line(line) {
             return false;
         }
         if ansi::visible_width(line.as_str()) > width {

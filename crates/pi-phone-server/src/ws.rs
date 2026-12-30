@@ -45,20 +45,32 @@ pub async fn agent_ws(
             )
         }
     };
-    if state.registry.read().await.devices.len() >= state.config.max_connections {
+    // Count the socket, not the registration: `agent_loop` parks a pre-hello
+    // socket for up to 10 s, and the device only appears in the registry
+    // after `hello`, so a registry count can never bound these.
+    let Some(connection_permit) = state.try_acquire_connection() else {
+        tracing::warn!(
+            limit = state.config.max_connections,
+            "refusing agent websocket upgrade: inbound connection limit reached"
+        );
         return crate::http::error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "connection-limit",
             "server connection limit reached",
         );
-    }
+    };
     let max = state.config.max_ws_message_bytes;
     ws.max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| agent_loop(state, auth, socket))
+        .on_upgrade(move |socket| agent_loop(state, auth, socket, connection_permit))
 }
 
-async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
+async fn agent_loop(
+    state: AppState,
+    auth: AuthContext,
+    socket: WebSocket,
+    _connection_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = outbound_channel(
         state.config.max_agent_queue,
@@ -145,20 +157,43 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
         let _ = writer.await;
         return;
     }
-    if state
-        .store
-        .find_device_by_id(&hello.device_id)
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        let active_devices = state
-            .store
-            .list_devices(&auth.user_id)
-            .unwrap_or_default()
-            .iter()
-            .filter(|device| device.revoked_at.is_none())
-            .count();
+    // Both catalog reads fail closed. `.ok().flatten()` used to turn a store
+    // error into "no device row", the quota count into 0, and the hello was
+    // admitted anyway once the DB recovered: a fail-open device quota.
+    let existing_device = match state.store.find_device_by_id(&hello.device_id) {
+        Ok(device) => device,
+        Err(error) => {
+            tracing::warn!(
+                device_id = hello.device_id.as_str(),
+                "device lookup failed; refusing hello: {error}"
+            );
+            let _ = tx
+                .send(json_line(json!({"type":"hello-error","error":{"code":"store-unavailable","message":"relay store is unavailable"}})))
+                .await;
+            drop(tx);
+            let _ = writer.await;
+            return;
+        }
+    };
+    if existing_device.is_none() {
+        let active_devices = match state.store.list_devices(&auth.user_id) {
+            Ok(devices) => devices
+                .iter()
+                .filter(|device| device.revoked_at.is_none())
+                .count(),
+            Err(error) => {
+                tracing::warn!(
+                    user_id = auth.user_id.as_str(),
+                    "device quota check failed; refusing hello: {error}"
+                );
+                let _ = tx
+                    .send(json_line(json!({"type":"hello-error","error":{"code":"store-unavailable","message":"relay store is unavailable"}})))
+                    .await;
+                drop(tx);
+                let _ = writer.await;
+                return;
+            }
+        };
         if active_devices >= state.config.max_devices_per_user {
             let _ = tx
                 .send(json_line(json!({"type":"hello-error","error":{"code":"device-quota","message":"device quota exceeded"}})))
@@ -189,8 +224,14 @@ async fn agent_loop(state: AppState, auth: AuthContext, socket: WebSocket) {
         &device_name,
         hello.platform.as_deref(),
     ) {
+        // Store detail (table names, absolute data_dir paths) stays in the
+        // log; the agent gets a stable code and a constant message.
+        tracing::warn!(
+            device_id = hello.device_id.as_str(),
+            "device registration failed: {error}"
+        );
         let _ = tx
-            .send(json_line(json!({"type":"hello-error","error":{"code":"device-registration-failed","message":error.to_string()}})))
+            .send(json_line(json!({"type":"hello-error","error":{"code":"device-registration-failed","message":"device registration failed"}})))
             .await;
         drop(tx);
         let _ = writer.await;
@@ -1233,24 +1274,43 @@ pub async fn client_ws(
         );
     };
 
-    if state.registry.read().await.client_count() >= state.config.max_connections {
+    // Same inbound-socket budget as `/agent`: the phone socket is counted from
+    // the upgrade, not from `alloc_client`, so a connection that stalls before
+    // registering cannot slip past the limit.
+    let Some(connection_permit) = state.try_acquire_connection() else {
+        tracing::warn!(
+            limit = state.config.max_connections,
+            "refusing phone websocket upgrade: inbound connection limit reached"
+        );
         return crate::http::error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "connection-limit",
             "server connection limit reached",
         );
-    }
+    };
     let max = state.config.max_ws_message_bytes;
     ws.max_message_size(max)
         .max_frame_size(max)
         .protocols(["pi-phone.v1"])
-        .on_upgrade(move |socket| client_loop(state, user_id, token_id, socket))
+        .on_upgrade(move |socket| {
+            client_loop(state, user_id, token_id, socket, connection_permit)
+        })
 }
 
+/// Cached per-frame liveness. A raw `Store::token_active` opened a read
+/// transaction and decoded the token + user rows on every inbound text frame
+/// of every socket; the cache revalidates at most once per
+/// [`crate::auth::TOKEN_LIVENESS_TTL`] and administrative revokes evict it.
 fn token_active(state: &AppState, token_id: &str) -> bool {
-    state.store.token_active(token_id).unwrap_or(false)
+    state.token_is_active(token_id)
 }
-async fn client_loop(state: AppState, user_id: String, token_id: String, socket: WebSocket) {
+async fn client_loop(
+    state: AppState,
+    user_id: String,
+    token_id: String,
+    socket: WebSocket,
+    _connection_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = outbound_channel(
         state.config.max_client_queue,
@@ -1726,7 +1786,16 @@ pub fn apply_forward_id(value: &mut Value, forward_id: &str) -> Option<String> {
 
 async fn build_status(state: &AppState, user_id: &str) -> Value {
     let user = state.store.find_user_by_id(user_id).ok().flatten();
-    let devices = state.store.list_devices(user_id).unwrap_or_default();
+    // A store failure used to report `deviceCount: 0` with no trace. Report
+    // both the count and whether it could be read, so a broken store is
+    // visible to the user and the log instead of looking like an empty account.
+    let (device_count, store_error) = match state.store.list_devices(user_id) {
+        Ok(devices) => (devices.len(), false),
+        Err(error) => {
+            tracing::warn!(user_id, "status device count unavailable: {error}");
+            (0, true)
+        }
+    };
     let registry = state.registry.read().await;
     json!({
         "channel": "server",
@@ -1736,7 +1805,10 @@ async fn build_status(state: &AppState, user_id: &str) -> Value {
             "protocolVersion": crate::protocol::PROTOCOL_VERSION,
             "capabilities": crate::protocol::SERVER_CAPABILITIES,
             "user": user,
-            "deviceCount": devices.len(),
+            "deviceCount": device_count,
+            // Clients must not treat a failed read as "this account has no
+            // devices"; the count is unknown, not zero.
+            "deviceCountAvailable": !store_error,
             "onlineDevices": registry.online_devices(),
             "onlineSessions": registry.online_sessions(),
             "connectedClients": registry.client_count(),
@@ -1762,24 +1834,110 @@ async fn build_status(state: &AppState, user_id: &str) -> Value {
     })
 }
 
+/// Why an HTTP request could not be answered by an agent.
+///
+/// This used to be a bare `String` of ad-hoc codes (`"agent-offline"`,
+/// `"store-error"`, …) that HTTP re-classified with `match error.as_str()`
+/// and finally echoed as `error_response(status, &error, &error)` — the
+/// machine code landed in the human `message` field, and a new failure mode
+/// silently fell into `502`.
+///
+/// Each variant now owns its status, code and fixed human message. Store
+/// detail stays in the log: `Store` carries a redb/serde error with table
+/// names and absolute `data_dir` paths.
+#[derive(Debug)]
+pub enum AgentRpcError {
+    /// The session's device has no live socket.
+    Offline,
+    /// Unknown session, another user's session, or a catalog row the store no
+    /// longer serves (the registry ghost is dropped before answering).
+    SessionNotFound,
+    /// The relay's own store could not be read (fails closed).
+    Store(anyhow::Error),
+    /// The agent did not answer within the request deadline.
+    Timeout,
+    /// The relay is at its global pending-command budget.
+    Busy,
+    /// The agent's reply channel closed before the reply arrived.
+    Disconnected,
+}
+
+impl AgentRpcError {
+    /// Stable machine code. HTTP and the WS envelope share these names, and
+    /// the PWA already matches `agent-offline`/`session-not-found`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Offline => "agent-offline",
+            Self::SessionNotFound => "session-not-found",
+            Self::Store(_) => "store-error",
+            Self::Timeout => "agent-timeout",
+            Self::Busy => "server-busy",
+            Self::Disconnected => "agent-disconnected",
+        }
+    }
+
+    /// Fixed human message. Never the code, never store internals.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Offline => "the agent is offline",
+            Self::SessionNotFound => "session not found",
+            Self::Store(_) => "internal relay error",
+            Self::Timeout => "the agent did not answer in time",
+            Self::Busy => "too many pending commands; try again shortly",
+            Self::Disconnected => "the agent disconnected before answering",
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Offline => StatusCode::SERVICE_UNAVAILABLE,
+            Self::SessionNotFound => StatusCode::NOT_FOUND,
+            Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            // The agent is online but too slow / the queue is full: these are
+            // retryable, and they are not "the upstream said something
+            // invalid" (502).
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Busy => StatusCode::TOO_MANY_REQUESTS,
+            Self::Disconnected => StatusCode::BAD_GATEWAY,
+        }
+    }
+}
+
 /// Send one RPC command to the agent that owns `session_id` and await its
 /// response. Used by the HTTP history/model endpoints; the PWA still uses the
 /// WebSocket path for interactive commands.
+///
+/// Compatibility wrapper over [`request_agent_typed`] for callers (and tests)
+/// that still compare the machine code as a string.
 pub async fn request_agent(
+    state: &AppState,
+    user_id: &str,
+    session_id: &str,
+    value: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    request_agent_typed(state, user_id, session_id, value, timeout)
+        .await
+        .map_err(|error| error.code().to_owned())
+}
+
+/// Typed variant of [`request_agent`]: the HTTP layer maps the variant to a
+/// status/code/message triple instead of matching magic strings.
+pub async fn request_agent_typed(
     state: &AppState,
     user_id: &str,
     session_id: &str,
     mut value: Value,
     timeout: Duration,
-) -> Result<Value, String> {
+) -> Result<Value, AgentRpcError> {
     let (device_id, local_id, connection_id, online) = {
         let registry = state.registry.read().await;
         let session = registry
             .sessions
             .get(session_id)
-            .ok_or_else(|| "session-not-found".to_owned())?;
+            .ok_or(AgentRpcError::SessionNotFound)?;
         if session.user_id != user_id {
-            return Err("session-not-found".to_owned());
+            return Err(AgentRpcError::SessionNotFound);
         }
         let connection_id = registry
             .devices
@@ -1810,17 +1968,17 @@ pub async fn request_agent(
                 registry.remove_session_id(session_id);
                 registry.remove_pending_for_session(session_id);
             }
-            return Err("session-not-found".to_owned());
+            return Err(AgentRpcError::SessionNotFound);
         }
         Err(error) => {
             // Fail closed: a store read error must not turn into a forward
             // the catalog cannot account for.
             tracing::warn!(session_id, "request-agent session lookup failed: {error}");
-            return Err("store-error".to_owned());
+            return Err(AgentRpcError::Store(error));
         }
     }
     if !online {
-        return Err("agent-offline".to_owned());
+        return Err(AgentRpcError::Offline);
     }
 
     let forward_id = {
@@ -1836,7 +1994,7 @@ pub async fn request_agent(
             .get(&device_id)
             .map(|device| device.tx.clone())
         else {
-            return Err("agent-offline".to_owned());
+            return Err(AgentRpcError::Offline);
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let admitted = registry.add_pending(
@@ -1847,7 +2005,7 @@ pub async fn request_agent(
             session_id,
         );
         if !admitted {
-            return Err("server-busy".to_owned());
+            return Err(AgentRpcError::Busy);
         }
         let envelope = json!({
             "type": "command",
@@ -1857,18 +2015,18 @@ pub async fn request_agent(
         });
         if device_tx.try_send(json_line(envelope)).is_err() {
             registry.take_pending(&forward_id);
-            return Err("agent-offline".to_owned());
+            return Err(AgentRpcError::Offline);
         }
         (forward_id, rx)
     };
 
     match tokio::time::timeout(timeout, forward_id.1).await {
         Ok(Ok(payload)) => Ok(payload),
-        Ok(Err(_)) => Err("agent-disconnected".to_owned()),
+        Ok(Err(_)) => Err(AgentRpcError::Disconnected),
         Err(_) => {
             let mut registry = state.registry.write().await;
             registry.take_pending(&forward_id.0);
-            Err("agent-timeout".to_owned())
+            Err(AgentRpcError::Timeout)
         }
     }
 }
@@ -1909,10 +2067,22 @@ async fn build_catalog(
     query: Option<&str>,
     device_id: Option<&str>,
 ) -> Value {
-    let mut sessions = state
-        .store
-        .list_sessions(user_id, offset, limit.saturating_add(1), query, device_id)
-        .unwrap_or_default();
+    // Same fail-open shape as the old `.unwrap_or_default()`: a store error
+    // used to produce an empty catalog with no trace. Report the failure so
+    // the phone can distinguish "no sessions" from "relay could not read".
+    let (mut sessions, store_error) = match state.store.list_sessions(
+        user_id,
+        offset,
+        limit.saturating_add(1),
+        query,
+        device_id,
+    ) {
+        Ok(sessions) => (sessions, false),
+        Err(error) => {
+            tracing::warn!(user_id, "catalog read failed: {error}");
+            (Vec::new(), true)
+        }
+    };
     let has_more = sessions.len() > limit;
     sessions.truncate(limit);
     let next_cursor = has_more.then(|| (offset + sessions.len()).to_string());
@@ -1962,6 +2132,9 @@ async fn build_catalog(
             "workspaces": workspaces,
             "nextCursor": next_cursor,
             "hasMore": has_more,
+            // False when the store read failed: the empty `sessions` list is
+            // "unavailable", not "this account has no sessions".
+            "storeError": store_error,
         }
     })
 }

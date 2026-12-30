@@ -1038,7 +1038,9 @@ pub struct Terminal {
     /// `PI_TUI_WRITE_LOG` transcript of everything written to the terminal
     /// (upstream `ProcessTerminal.write`'s `appendFileSync`); disabled unless
     /// the environment names a path or directory.
-    write_log: super::stdin_buffer::WriteLog,
+    /// Shared so the clipboard OSC 52 sink can log + enqueue exactly like a
+    /// frame write (see `Terminal::clipboard_sink`).
+    write_log: std::sync::Arc<super::stdin_buffer::WriteLog>,
 }
 
 /// Upstream `SEGMENT_RESET` (tui.ts:423): the per-line reset the frame appends
@@ -1367,7 +1369,8 @@ mod mouse;
 mod rows;
 mod rows_work;
 pub use rows_work::*;
-mod scroll_math;
+pub(crate) mod scroll_math;
+pub(crate) mod kitty;
 pub use scroll_math::*;
 mod scrollbar_column;
 mod spacer;

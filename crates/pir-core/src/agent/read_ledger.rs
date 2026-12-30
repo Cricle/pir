@@ -40,18 +40,21 @@ pub enum ReadBeforeEditMode {
     Warn,
     /// A mutation of a file not fully read in this session is refused.
     Enforce,
-    /// `efficient` profile: `write` stays strict, but `edit` may proceed with
-    /// a warning for a partial/stale read. Exact `oldText` matching remains
-    /// the edit operation's own safety check; a never-read file is still
-    /// refused.
+    /// Opt-in `efficient` spelling (`PIR_READ_BEFORE_EDIT=edit-warn`): `write`
+    /// stays strict, but `edit` may proceed with a warning for a partial/stale
+    /// read. Exact `oldText` matching remains the edit operation's own safety
+    /// check; a never-read file is still refused. NOT a default — an unset
+    /// `PIR_READ_BEFORE_EDIT` resolves to [`Self::Off`] in every profile.
     EditWarn,
-    /// Balanced/efficient default: `write` still requires a full, unchanged
-    /// read; `edit` proceeds with a warning for any incomplete read — partial,
-    /// stale or never read. Exact `oldText` matching plus the edit tool's own
-    /// read of the current file is the safety check. The hard refusal that
-    /// used to apply here cost a full extra turn per hit in the 2026-11 A/B
-    /// runs (including batches that contained a `read` of the same file), so
-    /// the warning keeps the nudge without the extra turn.
+    /// Opt-in balanced spelling (`PIR_READ_BEFORE_EDIT=edit-partial`): `write`
+    /// still requires a full, unchanged read; `edit` proceeds with a warning
+    /// for any incomplete read — partial, stale or never read. Exact `oldText`
+    /// matching plus the edit tool's own read of the current file is the
+    /// safety check. The hard refusal that used to apply here cost a full
+    /// extra turn per hit in the 2026-11 A/B runs (including batches that
+    /// contained a `read` of the same file), so the warning keeps the nudge
+    /// without the extra turn. NOT a default: the `balanced`/`efficient`
+    /// profiles resolve to [`Self::Off`] unless the variable opts in.
     EditPartial,
 }
 

@@ -19,6 +19,41 @@ use super::*;
 /// non-interactive modes).
 // The options mirror the upstream `createInteractiveTui` options object
 // one-to-one; they travel as one struct so every caller names its fields.
+/// Append decoded input to the pending queue under the DROP-OLDEST overflow
+/// rule.
+///
+/// The old backpressure stopped pulling console records once the decoded
+/// queue was full and left the rest in the OS console buffer. A paste storm
+/// then overflows that bounded OS buffer, and conhost drops the NEWEST
+/// records — exactly the user's last keystrokes. The queue is a burst
+/// buffer whose tail defines typing latency, so the OLDEST queued events are
+/// the ones to discard; the tail is always preserved (a single burst larger
+/// than the cap keeps its last `PENDING_INPUT_MAX_EVENTS` events).
+fn push_pending_input(
+    pending: &mut VecDeque<Event>,
+    mut events: Vec<Event>,
+    trace: &mut InputLoopTrace,
+) {
+    if events.is_empty() {
+        return;
+    }
+    if events.len() > PENDING_INPUT_MAX_EVENTS {
+        let excess = events.len() - PENDING_INPUT_MAX_EVENTS;
+        events.drain(..excess);
+        trace.note_dropped_input(excess as u64);
+    }
+    let overflow = pending
+        .len()
+        .saturating_add(events.len())
+        .saturating_sub(PENDING_INPUT_MAX_EVENTS);
+    if overflow > 0 {
+        let dropped = overflow.min(pending.len());
+        pending.drain(..dropped);
+        trace.note_dropped_input(dropped as u64);
+    }
+    pending.extend(events);
+}
+
 pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     let TuiRunOptions {
         extension_paths,
@@ -243,6 +278,13 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         }
     };
     timings.time("tui.keybindings");
+    // The plugin half of the keymap: settings entries naming a plugin id
+    // (`plugin:<owner>:<canonical-key>`) rebind or disable a plugin default.
+    // They are also held here and layered over every shortcut snapshot the
+    // host publishes, so a plugin id registered later still picks up its
+    // override.
+    let plugin_shortcut_overrides =
+        plugin_shortcut_user_layer(settings.settings.keybindings.as_ref());
 
     // Inline-image capabilities: the settings-resolved set feeds the process-
     // wide cell the transcript image blocks (`ContentBlock::Image`) and the
@@ -448,6 +490,10 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         resolved_thinking,
     )?;
     timings.time("tui.app");
+    // The settings-derived plugin-id overrides (parsed above) must be in place
+    // before the first shortcut snapshot lands, so a user rebind/disable of a
+    // plugin binding applies from the first keypress.
+    app.set_plugin_shortcut_user_layer(plugin_shortcut_overrides);
     // W11-C: the alt-screen viewport router resolves its `tui.altScreen.*`
     // ids (pageUp/pageDown/halfPage/line/…) through the live keybinding map,
     // so a settings override for the family applies.
@@ -837,7 +883,14 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // Shared "worker event queued" flag: the loop's input wait polls it so a
     // delta/lifecycle event never waits out the poll timeout (see
     // `wait_for_win_batch_input`).
+    // OSC 52 clipboard writes ride the frame writer queue (same drop
+    // accounting and PI_TUI_WRITE_LOG as frames) instead of raw stdout writes
+    // that can interleave with a queued frame.
+    crate::clipboard::set_osc52_sink(app.core.terminal().clipboard_sink());
     let worker_wake = event_tx.wake_flag();
+    // Ordered spill lane for non-delta worker events (a full bounded channel
+    // must not block the worker while the UI is inside a must-send wait).
+    let worker_event_overflow = event_tx.overflow_handle();
     spawn_git_branch_watcher(event_tx.clone(), Arc::clone(&app.git_branch_watcher_paused));
     app.refresh_footer();
 
@@ -858,6 +911,17 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // 16 ms poll tick — repainting the whole transcript ~60x/s at 1/5 of the
     // upstream cadence.
     const WORKING_INDICATOR_INTERVAL: Duration = Duration::from_millis(80);
+    // Streaming frame cadence: while a run is in flight the loop paints at
+    // most one frame per 33 ms (30 fps) instead of one frame per drained
+    // provider-delta batch. The 16 ms input clamp stays for typing (see
+    // `frame_due_within`): a fast provider (200 tok/s) used to repaint the
+    // full frame model at the 60 fps ceiling and write 75-102 KB/s, and a
+    // slow one painted exactly once per token (frame gap == delta interval).
+    // With this budget a burst of deltas coalesces into the next 30 fps tick;
+    // the spinner keeps its own 80 ms tick and the cadence drops back to the
+    // 16 ms clamp as soon as the stream settles (the final frame paints on
+    // the 16 ms deadline).
+    const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
     let mut spinner_tick_at = Instant::now();
 
     // Stdin-decoding gate (upstream `ProcessTerminal.setupStdinBuffer`):
@@ -866,6 +930,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // events it releases (a reassembled sequence is several events).
     let mut input_gate = crate::stdin_buffer::StdinGate::from_env();
     let mut pending_input: VecDeque<Event> = VecDeque::new();
+
     let mut input_trace = InputLoopTrace::new();
     let mut printable_burst = PrintableBurst::new();
     #[cfg(windows)]
@@ -952,6 +1017,17 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         // drain below; a producer that pushes after its last `try_recv`
         // stores the flag after the push, after this clear, so the wait
         // below returns early instead of sleeping on a non-empty queue.
+        // Frame-paced delta flush: provider deltas arriving inside
+        // [`DELTA_QUEUE_WINDOW`] were accumulated by the sender instead of
+        // queueing (and waking) per token. This pass — the loop wakes on the
+        // frame cadence while a run streams — hands the accumulated text to
+        // the drain below, so the text stays one frame slot behind at most
+        // while the wake rate follows the frame rate, not the provider's
+        // delta rate. Non-blocking by contract (this thread is the consumer).
+        // Flush BEFORE the clear: the flush's own `note_queued` release must
+        // be consumed by this pass, or the semaphore permit it leaves behind
+        // makes the wait below return immediately (one extra spin per flush).
+        event_tx.flush_ui_deltas();
         worker_wake.clear();
         // Drain worker events.
         //
@@ -966,8 +1042,20 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         const EVENT_DRAIN_BATCH: usize = 256;
         let mut drained_events = 0usize;
         while drained_events < EVENT_DRAIN_BATCH {
-            let Ok(event) = event_rx.try_recv() else {
-                break;
+            // Channel first, then the spill lane: events only enter the lane
+            // when the channel was full, and later sends keep appending to
+            // the lane until it is empty, so this order is chronological.
+            let event = match event_rx.try_recv() {
+                Ok(event) => event,
+                Err(_) => {
+                    let mut overflow = worker_event_overflow
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match overflow.pop_front() {
+                        Some(event) => event,
+                        None => break,
+                    }
+                }
             };
             drained_events += 1;
             dirty = true;
@@ -2747,15 +2835,16 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     // commands appear now instead of on the next keystroke.
                     update_autocomplete(&app);
                 }
-                WorkerEvent::NativeShortcuts(shortcuts) => {
-                    // Rust-backed plugin shortcuts are static for the session
-                    // (builtins register during host build). Keeping the
-                    // snapshot lets the key path decide synchronously and
-                    // dispatch through the worker without a UI-thread round
-                    // trip to the host.
-                    *app.native_shortcuts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = shortcuts;
+                WorkerEvent::ShortcutSnapshot(snapshot) => {
+                    // The host's normalized shortcut set (native AND JS). The
+                    // contributions layer over the user bindings, so the key
+                    // router resolves a keypress to a stable binding id and
+                    // the worker dispatches that id. `apply_shortcut_snapshot`
+                    // drops a stale generation (`/reload` replies can land out
+                    // of order).
+                    if app.apply_shortcut_snapshot(snapshot) {
+                        dirty = true;
+                    }
                 }
                 WorkerEvent::BranchSummaryAbortHandle(abort) => {
                     // Session latch handoff (see the worker's send site): Esc
@@ -2797,7 +2886,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         // P0.3: the batch cap stopped the drain with worker events still
         // queued. Do not wait out the poll this iteration — render the batch
         // that is already in hand (the timeout below turns into a zero poll).
-        let drain_pending = drained_events >= EVENT_DRAIN_BATCH;
+        let overflow_pending = !worker_event_overflow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let drain_pending = drained_events >= EVENT_DRAIN_BATCH || overflow_pending;
         // Extension presentation notifications (`ctx.ui.notify/setStatus/…`)
         // arrive from the extension actor between worker events. Drain
         // BEFORE the chat flush: a `ctx.ui.notify` notice appended to
@@ -2887,6 +2980,21 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
         if drain_internal_replies(&mut app, &worker, &mut entries) {
             dirty = true;
         }
+        // Plugin/extension shortcut watch. The host's registry generation
+        // moves on every rebuild: worker startup, `/reload` (native and JS
+        // halves), a JS definition change after any dispatch, an MCP refresh,
+        // a session bind/switch. Re-deriving the snapshot here keeps ONE
+        // source of truth (a reload's re-sent event and this watch cannot
+        // disagree) and drops nothing: `apply_shortcut_snapshot` ignores a
+        // generation it already has.
+        if let Some(host) = app.plugin_host.as_ref() {
+            if host.registry_generation() > app.applied_shortcut_generation() {
+                let snapshot = host.shortcut_snapshot();
+                if app.apply_shortcut_snapshot(snapshot) {
+                    dirty = true;
+                }
+            }
+        }
         if dirty {
             // Per-token fast path: the whole drained batch was deltas, so the
             // live stream is the only transcript change. Patch its
@@ -2904,14 +3012,6 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             {
                 // P0.3: only the materialized window reaches the chat container.
                 app.sync_transcript_window(&entries, &mut transcript_window);
-            }
-            // Refresh the extension shortcut registry (cheap sync fast-path read).
-            if let Some(extensions) = &app.ext {
-                let mut shortcuts = app
-                    .extension_shortcuts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *shortcuts = extensions.shortcuts();
             }
         }
         saw_stream_delta = false;
@@ -3086,13 +3186,23 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             .pending_deadline()
             .map(|deadline| deadline.saturating_duration_since(now));
         // Frame budget: a dirty frame is painted at most once per
-        // `TuiCore::min_frame_interval` (16 ms / 60 fps). Clamp the poll to
-        // the next frame deadline so the FINAL frame of a burst (or a run
-        // that just ended) still paints when no further event arrives.
+        // `TuiCore::min_frame_interval` (16 ms / 60 fps), or once per
+        // [`STREAM_FRAME_INTERVAL`] (33 ms / 30 fps) while a run is streaming
+        // — see the constant's note. Clamp the poll to the next frame deadline
+        // so the FINAL frame of a burst (or a run that just ended) still
+        // paints when no further event arrives; the streaming budget is read
+        // HERE and at the render gate from the same `worker.is_streaming()`
+        // state, so a settle between them can only shorten the wait (16 ms),
+        // never strand the last frame.
+        let stream_frame_budget = if worker.is_streaming() {
+            STREAM_FRAME_INTERVAL
+        } else {
+            app.core.min_frame_interval()
+        };
         let frame_remaining = if dirty {
             Some(
                 app.core
-                    .next_frame_deadline()
+                    .next_frame_deadline_within(stream_frame_budget)
                     .saturating_duration_since(Instant::now()),
             )
         } else {
@@ -3120,7 +3230,17 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
             // batch immediately instead of sleeping the frame cadence.
             Duration::ZERO
         } else {
-            event_loop_poll_timeout(work_in_flight, wait_deadline)
+            // Streaming turns paint on the 33 ms frame cadence and their
+            // delta text is coalesced to one event per DELTA_QUEUE_WINDOW, so
+            // the loop sleeps on that cadence instead of the 16 ms input
+            // base; console input and the worker semaphore still wake it
+            // immediately. Every other in-flight state keeps 16 ms.
+            let active_poll = if worker.is_streaming() {
+                STREAM_FRAME_INTERVAL
+            } else {
+                crate::terminal::ACTIVE_POLL_TIMEOUT
+            };
+            event_loop_poll_timeout_with(work_in_flight, wait_deadline, active_poll)
         };
         // TUI-P4: wake up in time to flush a coalesced printable run.
         let timeout = printable_burst
@@ -3282,17 +3402,12 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                     let raw = std::mem::take(&mut batch_events);
                     let coalesced = console_coalescer.coalesce(raw);
                     input_trace.note_batch(drained, coalesced.len());
+                    let mut pushed = Vec::with_capacity(coalesced.len());
                     for batched in coalesced {
-                        pending_input.extend(input_gate.push(batched, Instant::now()));
+                        pushed.extend(input_gate.push(batched, Instant::now()));
                     }
+                    push_pending_input(&mut pending_input, pushed, &mut input_trace);
                     reads += drained;
-                    // Backpressure: stop pulling console records once the
-                    // decoded queue is at its cap. The records stay in the
-                    // OS console buffer (bounded) instead of being copied
-                    // into an unbounded user-space queue.
-                    if pending_input.len() >= PENDING_INPUT_MAX_EVENTS {
-                        break;
-                    }
                     let more = win_batch
                         .as_mut()
                         .map(|batch| batch.pending() > 0)
@@ -3310,7 +3425,8 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                 loop {
                     let next_event = event::read()?;
                     input_trace.record_event(&next_event);
-                    pending_input.extend(input_gate.push(next_event, Instant::now()));
+                    let pushed = input_gate.push(next_event, Instant::now());
+                    push_pending_input(&mut pending_input, pushed, &mut input_trace);
                     reads += 1;
                     if reads >= 65536 || !event::poll(Duration::ZERO)? {
                         break;
@@ -3324,7 +3440,8 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                 loop {
                     let next_event = event::read()?;
                     input_trace.record_event(&next_event);
-                    pending_input.extend(input_gate.push(next_event, Instant::now()));
+                    let pushed = input_gate.push(next_event, Instant::now());
+                    push_pending_input(&mut pending_input, pushed, &mut input_trace);
                     reads += 1;
                     if reads >= 65536 || !event::poll(Duration::ZERO)? {
                         break;
@@ -3619,6 +3736,40 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                             // drop a stale scrollbar drag/hover if a dialog
                             // opened mid-gesture (the wheel still routes).
                             alt.set_overlay_focus(overlay_open || dialog_open);
+                            // The selection copy runs OFF the UI thread: the
+                            // OS clipboard writer shells out to `clip.exe` /
+                            // `pbcopy` / `wl-copy`, which blocks while another
+                            // process holds the clipboard open. A blocked
+                            // copy used to freeze the whole frame loop. The
+                            // flash is optimistic; a failure arrives as an
+                            // error notice from the writer thread.
+                            let clipboard_events = event_tx.clone();
+                            let copy_text = move |text: &str| {
+                                let events = clipboard_events.clone();
+                                let spawned = crate::clipboard::spawn_write_text(
+                                    text.to_owned(),
+                                    {
+                                        let events = events.clone();
+                                        move |copied| {
+                                            if !copied {
+                                                let _ = events.send(WorkerEvent::Error(
+                                                    "Copy failed: the system clipboard did not                                                      accept the text"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                        }
+                                    },
+                                );
+                                match spawned {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        let _ = events.send(WorkerEvent::Error(format!(
+                                            "Copy failed: {error}"
+                                        )));
+                                        false
+                                    }
+                                }
+                            };
                             altscreen_search::handle_mouse_event_route(
                                 mouse,
                                 &mut app.core,
@@ -3626,7 +3777,7 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                                 &config,
                                 &mut app.wheel,
                                 dock_h,
-                                &|text| crate::clipboard::write_text(text),
+                                &copy_text,
                             )
                         };
                         match route {
@@ -4061,7 +4212,21 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                 }
             }
         }
-        let frame_due = dirty && app.core.frame_due_at(Instant::now(), input_priority);
+        // Streaming frame cadence (see [`STREAM_FRAME_INTERVAL`]): while a
+        // run is in flight the frame clock samples at 30 fps instead of one
+        // frame per drained delta batch. This is the render-gate half of the
+        // same budget the poll deadline above uses; `input_priority` (a
+        // key/paste/mouse event) still bypasses it inside `frame_due_within`,
+        // and a settled stream drops back to the 16 ms input clamp.
+        let stream_frame_budget = if worker.is_streaming() {
+            STREAM_FRAME_INTERVAL
+        } else {
+            app.core.min_frame_interval()
+        };
+        let frame_due = dirty
+            && app
+                .core
+                .frame_due_within(Instant::now(), input_priority, stream_frame_budget);
         if frame_due {
             // Frame-start snapshot of the materialized band's origin. The
             // PIR-TUI-027 self-driving repaint guard AFTER the render asks
@@ -4358,7 +4523,11 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
                 timings.time("tui.firstFrame");
             }
         }
-        input_trace.maybe_report(&app.editor, printable_burst.blocked_by());
+        input_trace.maybe_report(
+            &app.editor,
+            printable_burst.blocked_by(),
+            worker_wake.signal_count(),
+        );
         // `ctx.shutdown()`: leave through the normal teardown once no prompt
         // run is in flight (upstream `checkShutdownRequested` at
         // `agent_settled`; the idle path shuts down immediately). The run
@@ -4399,6 +4568,14 @@ pub fn run(options: TuiRunOptions<'_>) -> pir_core::Result<()> {
     // wait.
     worker.wait_done(std::time::Duration::from_secs(3).saturating_sub(shutdown_started.elapsed()));
     timings.time("tui.workerShutdown");
+    // Drop the process-global UI registrations this run installed: the
+    // extension command provider holds the run's `ExtensionHandle` (keeping
+    // the JS runtime alive past teardown) and the theme listener closes over
+    // this run's dirty flag. A second `pir::tui::run()` in the same process
+    // must start from a clean slate, never serve the dead handle.
+    crate::autocomplete::register_extension_command_provider(None);
+    crate::theme::clear_theme_change_listener();
+    crate::clipboard::set_osc52_sink(None);
     timings.print_to_stderr_titled("Startup Timings: tui");
     // E7: a termination signal exits with 128+signal AFTER the normal
     // teardown ran, so the terminal is restored and the worker is joined
@@ -4514,4 +4691,56 @@ pub(crate) fn suspend_to_background(app: &mut App) {
     }
     app.core.invalidate_frame();
     app.core.set_scroll_offset(0);
+}
+
+#[cfg(test)]
+mod input_overflow_tests {
+    use super::*;
+
+    fn keys(count: usize, ch: char) -> Vec<Event> {
+        (0..count)
+            .map(|_| {
+                Event::Key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ))
+            })
+            .collect()
+    }
+
+    /// A paste storm must lose the OLDEST queued events, never the newest:
+    /// the tail is what the user is typing (the old backpressure left records
+    /// in the OS console buffer, whose overflow drops the newest instead).
+    #[test]
+    fn a_full_queue_keeps_the_newest_events() {
+        let mut trace = InputLoopTrace::new();
+        let mut pending = VecDeque::new();
+        push_pending_input(
+            &mut pending,
+            keys(PENDING_INPUT_MAX_EVENTS, 'a'),
+            &mut trace,
+        );
+        assert_eq!(pending.len(), PENDING_INPUT_MAX_EVENTS);
+        push_pending_input(&mut pending, keys(3, 'z'), &mut trace);
+        assert_eq!(pending.len(), PENDING_INPUT_MAX_EVENTS);
+        assert!(matches!(
+            pending.back(),
+            Some(Event::Key(key)) if key.code == crossterm::event::KeyCode::Char('z')
+        ));
+        assert!(trace.dropped_input >= 3, "drop is counted for the trace");
+    }
+
+    /// A single burst larger than the cap keeps its tail, not its head.
+    #[test]
+    fn an_oversized_burst_keeps_its_tail() {
+        let mut trace = InputLoopTrace::new();
+        let mut pending = VecDeque::new();
+        push_pending_input(
+            &mut pending,
+            keys(PENDING_INPUT_MAX_EVENTS + 5, 'q'),
+            &mut trace,
+        );
+        assert_eq!(pending.len(), PENDING_INPUT_MAX_EVENTS);
+        assert!(trace.dropped_input >= 5);
+    }
 }

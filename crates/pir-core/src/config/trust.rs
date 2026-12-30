@@ -130,99 +130,20 @@ pub fn read_trust_file(path: &Path) -> Result<TrustFile, String> {
     Ok(data)
 }
 
-/// Bounded acquisition attempts for the trust-file lock (upstream
-/// `acquireTrustLockSync` retries 10 times with a 20ms sleep).
-const TRUST_LOCK_ATTEMPTS: u32 = 10;
-/// Delay between lock acquisition attempts.
-const TRUST_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 /// A lock older than this window is considered abandoned (its owner died
 /// mid-write) and is taken over (the crate-level stale-lock window used by
 /// the other file locks in this crate, `ai/auth/storage.rs`).
 const TRUST_LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// RAII release for the trust-file lock. The owner token is checked on
-/// release so a process that lost a stale-lock takeover race cannot delete the
-/// new owner's lock.
-struct TrustFileLock {
-    path: PathBuf,
-    token: String,
-}
-
-impl Drop for TrustFileLock {
-    fn drop(&mut self) {
-        if fs::read_to_string(&self.path)
-            .ok()
-            .is_some_and(|contents| contents == self.token)
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Acquire `<trust.json>.lock` exclusively (`create_new`), retrying like
-/// upstream `acquireTrustLockSync` and taking over a stale lock after
-/// [`TRUST_LOCK_STALE_AFTER`]. The parent directory is created first
-/// (upstream `mkdirSync(trustDir)`).
-fn acquire_trust_file_lock(trust_path: &Path) -> Result<TrustFileLock, String> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = trust_path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-    }
-    let lock_path = PathBuf::from(format!("{}.lock", trust_path.display()));
-    let token = format!(
-        "{}-{}",
-        std::process::id(),
-        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    for attempt in 0..TRUST_LOCK_ATTEMPTS {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(token.as_bytes()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(format!("cannot write {}: {error}", lock_path.display()));
-                }
-                return Ok(TrustFileLock {
-                    path: lock_path,
-                    token,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Age alone used to decide this, so a live writer that was
-                // merely slow lost its lock. `lock_is_reclaimable` additionally
-                // requires the recorded owner pid to be gone.
-                // Decide AND unlink in one step: the reclaim re-reads the body
-                // before removing, so a lock a peer re-published in that window
-                // survives (see `lock_liveness`).
-                if crate::config::settings::reclaim_if_owner_is_gone(
-                    &lock_path,
-                    TRUST_LOCK_STALE_AFTER,
-                ) {
-                    continue;
-                }
-                if attempt + 1 < TRUST_LOCK_ATTEMPTS {
-                    std::thread::sleep(TRUST_LOCK_RETRY_DELAY);
-                }
-            }
-            Err(error) => {
-                return Err(format!("cannot create {}: {error}", lock_path.display()));
-            }
-        }
-    }
-    Err(format!(
-        "failed to acquire trust store lock: {}",
-        lock_path.display()
-    ))
+/// Acquire `<trust.json>.lock` exclusively through the shared advisory-lock
+/// module: the same sibling file, `{pid}-{seq}` body, 10 × 20 ms retry and
+/// stale-takeover rule as before, so a running process of the old build
+/// interoperates.
+fn acquire_trust_file_lock(
+    trust_path: &Path,
+) -> Result<crate::config::advisory_lock::Lock, String> {
+    crate::config::advisory_lock::acquire(trust_path, TRUST_LOCK_STALE_AFTER)
+        .map_err(|error| format!("failed to acquire trust store lock: {error}"))
 }
 
 /// Run one trust-store operation under the cross-process lock (upstream
@@ -245,44 +166,14 @@ fn with_trust_file_lock<T>(
 /// without the lock). The temp name is per-process and callers hold the
 /// lock, so a leftover temp from a crashed writer is never picked up.
 fn write_trust_file(path: &Path, data: &TrustFile) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-    }
     let serialized = serde_json::to_string_pretty(data)
         .map_err(|error| format!("cannot serialize trust store {}: {error}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "trust.json".to_owned());
-    let temp_path = path
-        .parent()
-        .map(|parent| parent.join(format!("{file_name}.tmp-{}", std::process::id())))
-        .unwrap_or_else(|| PathBuf::from(format!("{file_name}.tmp-{}", std::process::id())));
-    // Write the temp file with an explicit `sync_all` before the rename:
-    // without it a power loss can make the rename durable while the data is
-    // not, leaving a truncated `trust.json` that fails to parse. That failure
-    // is exactly the "store cannot be read" path in [`ProjectTrustStore::get`],
-    // so an unsynced trust write degrades a recorded "Do not trust" decision.
-    // Every other atomic writer in this crate (`config::settings::files`,
-    // `checkpoints`, `jobs`) syncs for the same reason.
-    {
-        use std::io::Write;
-        let mut file = fs::File::create(&temp_path)
-            .map_err(|error| format!("cannot write {}: {error}", temp_path.display()))?;
-        file.write_all(format!("{serialized}\n").as_bytes())
-            .map_err(|error| format!("cannot write {}: {error}", temp_path.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("cannot sync {}: {error}", temp_path.display()))?;
-    }
-    // Same-directory rename is an atomic replace (POSIX rename; Windows
-    // `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`).
-    fs::rename(&temp_path, path).map_err(|error| {
-        let _ = fs::remove_file(&temp_path);
-        format!("cannot replace {}: {error}", path.display())
-    })
+    // Same-directory temp + `sync_all` + rename (shared with the settings and
+    // auth stores): a crashed writer leaves the previous store intact and a
+    // lock-free reader never observes a torn document.
+    crate::config::advisory_lock::write_text_atomic(path, &format!("{serialized}
+"))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// Persistent project-trust store backed by `<agentDir>/trust.json`.

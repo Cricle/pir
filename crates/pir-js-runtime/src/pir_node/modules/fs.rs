@@ -81,9 +81,11 @@ fn io_message(code: &str, message: String, syscall: &str, path: &Path) -> NodeEr
 // Path resolution + write sandbox
 // ---------------------------------------------------------------------------
 
-/// Effective sandbox roots: the loader allow-list plus the agent directory,
-/// the pi config root (`~/.pi`, extension data dirs live at `~/.pi/<ext>`),
-/// the OS temp directory and the runtime cwd, each in check-normal form.
+/// Effective sandbox roots: [`crate::pir_node::NodeRuntime::effective_roots`],
+/// i.e. [`crate::paths::sandbox_roots`] — the loader allow-list plus the agent
+/// directory, the pi config root (`~/.pi`, extension data dirs live at
+/// `~/.pi/<ext>`), the OS temp directory and the runtime's working directories,
+/// each in check-normal form. The doc comment on `sandbox_roots` is the spec.
 fn effective_roots(runtime: &crate::pir_node::NodeRuntime) -> Vec<PathBuf> {
     runtime.effective_roots()
 }

@@ -347,6 +347,13 @@ impl MemoryService {
         self.invalidate_brief();
     }
 
+    /// Clear the dirty flag after an EXPLICIT checkpoint persisted everything
+    /// that was pending: `/memory status` must not keep reporting
+    /// uncheckpointed changes (r2 (c)).
+    pub fn mark_clean(&self) {
+        self.dirty.store(false, Ordering::SeqCst);
+    }
+
     fn store_signature(&self) -> Option<(u64, u64)> {
         let path = self.store_path().ok()?;
         let metadata = std::fs::metadata(path).ok()?;
@@ -784,4 +791,23 @@ pub fn project_hash(path: &Path) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// r2 (c): an explicit checkpoint clears the dirty flag; a later local
+    /// write sets it again.
+    #[test]
+    fn mark_clean_clears_the_dirty_flag() {
+        let service = MemoryService::new(std::env::temp_dir(), std::env::temp_dir());
+        assert!(!service.dirty());
+        service.mark_dirty();
+        assert!(service.dirty());
+        service.mark_clean();
+        assert!(!service.dirty(), "checkpoint success must clear dirty");
+        service.mark_dirty();
+        assert!(service.dirty(), "a write after the checkpoint marks it again");
+    }
 }

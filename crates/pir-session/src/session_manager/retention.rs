@@ -980,6 +980,7 @@ pub fn session_sidecar_paths(path: &Path) -> Vec<PathBuf> {
         parent.join(format!("{name}.plan.json")),
         parent.join(format!("{name}.foreman.jsonl")),
         parent.join(format!("{name}.foreman.jsonl.1")),
+        parent.join(format!("{name}.agents.jsonl")),
     ];
     if let Some(lock) = session_lock_path(path) {
         paths.push(lock);

@@ -6,8 +6,7 @@
 //! both need: the `<server>__<tool>` namespace and the `mcp__<server>__<tool>`
 //! tool prefix.
 //!
-//! It depends on `pir-plugin-api` and third-party crates only — never on
-//! `pir-core`.
+//! It has no dependencies at all — not `pir-core`, not `pir-plugin-api`.
 
 #![deny(unsafe_code)]
 
@@ -17,18 +16,22 @@ pub const MCP_TOOL_PREFIX: &str = "mcp__";
 /// Separator between server and tool, and inside a namespaced server id.
 pub const MCP_NAME_SEPARATOR: &str = "__";
 
-/// Namespace of one server's tools: `mcp__<server>` with `-` replaced by `_`
-/// (upstream `mcpNamespace`). Case is preserved and every other character is
-/// left alone — [`plain_tool_name`] is the one that sanitizes.
+/// Namespace of one server's tools: `mcp__<server>` with every character
+/// outside `[A-Za-z0-9_]` replaced by `_` (upstream `mcpNamespace`), i.e. the
+/// SAME sanitizer [`plain_tool_name`] applies to the registered tool name.
+///
+/// One charset for both halves is what keeps a namespace a prefix of the
+/// names it owns: a server such as `my.server name` registers
+/// `mcp__my_server_name__x`, so a namespace that kept the `.`/space would
+/// never match and the server would silently lose its tool attribution.
+/// Case is preserved.
 pub fn mcp_namespace(server: &str) -> String {
-    format!("{MCP_TOOL_PREFIX}{}", server.replace('-', "_"))
+    format!("{MCP_TOOL_PREFIX}{}", sanitize(server))
 }
 
-/// The plain `mcp__<server>__<tool>` name: everything outside `[A-Za-z0-9_]`
-/// becomes `_` (upstream `createMcpToolName`).
-pub fn plain_tool_name(server: &str, tool: &str) -> String {
-    format!("{}{MCP_NAME_SEPARATOR}{tool}", mcp_namespace(server))
-        .chars()
+/// The one name sanitizer: everything outside `[A-Za-z0-9_]` becomes `_`.
+fn sanitize(text: &str) -> String {
+    text.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '_' {
                 character
@@ -37,6 +40,15 @@ pub fn plain_tool_name(server: &str, tool: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The plain `mcp__<server>__<tool>` name: everything outside `[A-Za-z0-9_]`
+/// becomes `_` (upstream `createMcpToolName`).
+pub fn plain_tool_name(server: &str, tool: &str) -> String {
+    sanitize(&format!(
+        "{}{MCP_NAME_SEPARATOR}{tool}",
+        mcp_namespace(server)
+    ))
 }
 
 /// Whether `name` is an MCP tool name.

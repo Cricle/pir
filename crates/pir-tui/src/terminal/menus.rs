@@ -1,5 +1,14 @@
 use super::*;
 
+/// The scope chain a focused selector overlay resolves against: the `Overlay`
+/// scope (where the generic `tui.select.*` ids live) above the global app
+/// actions.
+fn overlay_scope_chain() -> &'static [pir_keymap::KeyScope] {
+    crate::keybindings::KeyContext::editor()
+        .with_overlay(true)
+        .scope_chain()
+}
+
 /// Resolve one key press against the tree-filter ids, in upstream's priority
 /// order (`tree-selector.ts:1030-1078`): copy first, then the direct modes,
 /// then the cycle pair.
@@ -286,20 +295,21 @@ pub(crate) fn handle_overlay_key(
         }
     }
     // `tui.select.up/down/pageUp/pageDown` (upstream `SelectList.handleInput`
-    // through the typed selectors): resolved from the live keybinding map, so
-    // a settings override moves the navigation keys. An override REPLACES the
-    // default (upstream `userKeys === undefined ? defaultKeys :
-    // normalizeKeys(userKeys)`), so when the arrow was rebound away it no
-    // longer navigates. With no selector open the key falls through to the
-    // editor/history handling.
-    let select_nav = [
-        ("tui.select.up", SelectorNav::Up),
-        ("tui.select.down", SelectorNav::Down),
-        ("tui.select.pageUp", SelectorNav::PageUp),
-        ("tui.select.pageDown", SelectorNav::PageDown),
-    ]
-    .into_iter()
-    .find_map(|(id, nav)| app.keybindings.matches_id(id, key).then_some(nav));
+    // through the typed selectors): ONE id lookup over the focused-overlay
+    // scope chain, so a settings override moves the navigation keys. An
+    // override REPLACES the default (upstream `userKeys === undefined ?
+    // defaultKeys : normalizeKeys(userKeys)`), so when the arrow was rebound
+    // away it no longer navigates. With no selector open the key falls
+    // through to the editor/history handling.
+    let select_key = app.keybindings.select_action(overlay_scope_chain(), key);
+    let select_nav = select_key.and_then(|action| match action {
+        crate::keybindings::SelectKey::Up => Some(SelectorNav::Up),
+        crate::keybindings::SelectKey::Down => Some(SelectorNav::Down),
+        crate::keybindings::SelectKey::PageUp => Some(SelectorNav::PageUp),
+        crate::keybindings::SelectKey::PageDown => Some(SelectorNav::PageDown),
+        // Confirm/cancel are handled by the dedicated blocks below.
+        crate::keybindings::SelectKey::Confirm | crate::keybindings::SelectKey::Cancel => None,
+    });
     if let Some(nav) = select_nav {
         let overlay = app
             .overlay
@@ -477,158 +487,135 @@ pub(crate) fn handle_overlay_key(
             return;
         }
     }
-    match key.code {
-        KeyCode::Backspace => {
-            // Filter editing: pop the last query character (model, tree and
-            // thinking selectors all filter — upstream type-to-filter).
-            let query = {
-                let mut query = app
-                    .selector_query
+    // `tui.select.confirm` (upstream default: Enter) applies the highlighted
+    // row. The id owns the key, so a rebind moves it here too.
+    if select_key == Some(crate::keybindings::SelectKey::Confirm) {
+        let overlay = app
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(selector) = &overlay.scoped_models {
+            // Toggle the highlighted model, then apply the new session
+            // scope through the worker (upstream `onChange` →
+            // `updateSessionModels` → `session.setScopedModels`).
+            let refs = selector.toggle_selected();
+            drop(overlay);
+            worker.set_scoped_models(refs.clone());
+            *app.scoped_refs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = refs;
+            app.refresh_footer_caches();
+            refresh_model_completions(app, None);
+            return;
+        }
+        if overlay.tree.is_some() {
+            if let Some(entry_id) = overlay
+                .tree
+                .as_ref()
+                .and_then(|selector| selector.selected())
+            {
+                drop(overlay);
+                app.overlay
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                query.pop();
+                    .tree = None;
                 *app.selector_query
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = query.clone();
-                query
-            };
-            let overlay = app
-                .overlay
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(selector) = &overlay.model {
-                selector.set_query(&query);
-            } else if let Some(selector) = &overlay.thinking {
-                selector.set_query(&query);
-            } else if let Some(selector) = &overlay.tree {
-                selector.set_query(&query);
-            } else if let Some(selector) = &overlay.scoped_models {
-                selector.set_query(&query);
-            }
-        }
-        KeyCode::Enter => {
-            let overlay = app
-                .overlay
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(selector) = &overlay.scoped_models {
-                // Toggle the highlighted model, then apply the new session
-                // scope through the worker (upstream `onChange` →
-                // `updateSessionModels` → `session.setScopedModels`).
-                let refs = selector.toggle_selected();
-                drop(overlay);
-                worker.set_scoped_models(refs.clone());
-                *app.scoped_refs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = refs;
-                app.refresh_footer_caches();
-                refresh_model_completions(app, None);
-                return;
-            }
-            if overlay.tree.is_some() {
-                if let Some(entry_id) = overlay
-                    .tree
-                    .as_ref()
-                    .and_then(|selector| selector.selected())
-                {
-                    drop(overlay);
-                    app.overlay
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
+                // Summarize-branch prompt (upstream
+                // interactive-mode.ts:5582-5617): an internal select asks
+                // "Summarize branch?" unless
+                // `branchSummary.skipPrompt` skips it; "with custom
+                // prompt" opens a second internal editor. The choice
+                // completes in the loop's internal-reply drain.
+                let skip_prompt = {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    pir_core::config::settings::SettingsManager::load(
+                        &super::global_agent_dir(),
+                        &cwd.join(".pi"),
+                        &cwd,
+                        pir_core::config::trust::resolve_cwd_trust(
+                            &cwd,
+                            &super::global_agent_dir(),
+                        ),
+                    )
+                    .branch_summary_settings()
+                    .skip_prompt
+                    .unwrap_or(false)
+                };
+                app.program_status_session_reset();
+                reset_session_transcript(app, entries);
+                if skip_prompt {
+                    pre_navigation_abort(app, worker);
+                    // The navigation IS the switch: arm the gate here and
+                    // hold it until the worker acknowledges the deferred
+                    // storage swap.
+                    let switch_epoch = app.session_switch.begin();
+                    let sent = worker.navigate_tree(entry_id, switch_epoch);
+                    arm_session_switch(app, sent, switch_epoch);
+                } else {
+                    // The summarize prompt may be cancelled: the gate is
+                    // armed only when the navigation is actually
+                    // dispatched (drain_internal_replies), so an
+                    // abandoned dialog can never leave it stuck.
+                    let id = app
+                        .internal_next_id
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    app.internal_replies
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .tree = None;
-                    *app.selector_query
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
-                    // Summarize-branch prompt (upstream
-                    // interactive-mode.ts:5582-5617): an internal select asks
-                    // "Summarize branch?" unless
-                    // `branchSummary.skipPrompt` skips it; "with custom
-                    // prompt" opens a second internal editor. The choice
-                    // completes in the loop's internal-reply drain.
-                    let skip_prompt = {
-                        let cwd = std::env::current_dir().unwrap_or_default();
-                        pir_core::config::settings::SettingsManager::load(
-                            &super::global_agent_dir(),
-                            &cwd.join(".pi"),
-                            &cwd,
-                            pir_core::config::trust::resolve_cwd_trust(
-                                &cwd,
-                                &super::global_agent_dir(),
-                            ),
-                        )
-                        .branch_summary_settings()
-                        .skip_prompt
-                        .unwrap_or(false)
+                        .insert(
+                            id,
+                            InternalReply::TreeSummary {
+                                entry_id: entry_id.clone(),
+                            },
+                        );
+                    let body = crate::dialogs::DialogBody::Select {
+                        title: "Summarize branch?".to_string(),
+                        options: branch_summary_options(),
+                        default: Some(0),
                     };
-                    app.program_status_session_reset();
-                    reset_session_transcript(app, entries);
-                    if skip_prompt {
-                        pre_navigation_abort(app, worker);
-                        // The navigation IS the switch: arm the gate here and
-                        // hold it until the worker acknowledges the deferred
-                        // storage swap.
-                        let switch_epoch = app.session_switch.begin();
-                        let sent = worker.navigate_tree(entry_id, switch_epoch);
-                        arm_session_switch(app, sent, switch_epoch);
-                    } else {
-                        // The summarize prompt may be cancelled: the gate is
-                        // armed only when the navigation is actually
-                        // dispatched (drain_internal_replies), so an
-                        // abandoned dialog can never leave it stuck.
-                        let id = app
-                            .internal_next_id
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        app.internal_replies
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(
-                                id,
-                                InternalReply::TreeSummary {
-                                    entry_id: entry_id.clone(),
-                                },
-                            );
-                        let body = crate::dialogs::DialogBody::Select {
-                            title: "Summarize branch?".to_string(),
-                            options: branch_summary_options(),
-                            default: Some(0),
-                        };
-                        app.open_dialog(DialogOverlay::internal(id, body));
-                    }
+                    app.open_dialog(DialogOverlay::internal(id, body));
                 }
-                return;
             }
-            if let Some(selector) = &overlay.thinking {
-                let selected = selector.selected();
-                drop(overlay);
-                if let Some(level) = selected {
-                    // Apply through the worker (persists + affects prompts);
-                    // the worker reports the applied level as a status line.
-                    worker.set_thinking(level.clone(), true);
-                    app.apply_local_thinking(&level);
-                }
-                app.overlay
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .thinking = None;
-            } else if let Some(selector) = &overlay.model {
-                let selected = selector.selected();
-                drop(overlay);
-                if let Some(model) = selected {
-                    // `provider/id` reference → apply through the worker and
-                    // update the local footer state (upstream setModel).
-                    if let Some((provider, model_id)) = model.split_once('/') {
-                        worker.set_model(provider.to_string(), model_id.to_string(), true);
-                        app.apply_local_model(provider, model_id);
-                    }
-                }
-                app.overlay
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .model = None;
-            }
+            return;
         }
-        KeyCode::Esc => {
+        if let Some(selector) = &overlay.thinking {
+            let selected = selector.selected();
+            drop(overlay);
+            if let Some(level) = selected {
+                // Apply through the worker (persists + affects prompts);
+                // the worker reports the applied level as a status line.
+                worker.set_thinking(level.clone(), true);
+                app.apply_local_thinking(&level);
+            }
+            app.overlay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .thinking = None;
+        } else if let Some(selector) = &overlay.model {
+            let selected = selector.selected();
+            drop(overlay);
+            if let Some(model) = selected {
+                // `provider/id` reference → apply through the worker and
+                // update the local footer state (upstream setModel).
+                if let Some((provider, model_id)) = model.split_once('/') {
+                    worker.set_model(provider.to_string(), model_id.to_string(), true);
+                    app.apply_local_model(provider, model_id);
+                }
+            }
+            app.overlay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model = None;
+        }
+        return;
+    }
+    // `tui.select.cancel` (upstream defaults: Escape + Ctrl+C) unwinds the
+    // open selector. The id owns the key, so a rebind cancels on the new
+    // chord as well.
+    if select_key == Some(crate::keybindings::SelectKey::Cancel) {
+        if key.code == KeyCode::Esc {
             // F9: overlays stack (the `/tree` label editor opens over the
             // tree selector); Esc unwinds ONE layer, the topmost. The
             // command-overlay handlers above already close themselves on
@@ -680,6 +667,74 @@ pub(crate) fn handle_overlay_key(
             } else {
                 reset_query(app);
             }
+            return;
+        }
+        // The other cancel shape (Ctrl+C by default): a non-empty filter
+        // query is cleared first, an empty one closes the selector —
+        // upstream tree / scoped-model selector input; the model and
+        // thinking selectors cancel outright.
+        let mut overlay = app
+            .overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let query_active = !app
+            .selector_query
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let keep_open_on_query = overlay.tree.is_some() || overlay.scoped_models.is_some();
+        if keep_open_on_query && query_active {
+            // Clear the filter, keep the selector open.
+            if let Some(selector) = &overlay.tree {
+                selector.set_query("");
+            }
+            if let Some(selector) = &overlay.scoped_models {
+                selector.set_query("");
+            }
+        } else if overlay.tree.is_some() {
+            overlay.tree = None;
+        } else if overlay.scoped_models.is_some() {
+            overlay.scoped_models = None;
+        } else if overlay.model.is_some() {
+            overlay.model = None;
+        } else if overlay.thinking.is_some() {
+            overlay.thinking = None;
+        }
+        // The shared filter buffer is cleared on every cancel path.
+        *app.selector_query
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
+        return;
+    }
+    match key.code {
+        KeyCode::Backspace => {
+            // Filter editing: pop the last query character (model, tree and
+            // thinking selectors all filter — upstream type-to-filter).
+            let query = {
+                let mut query = app
+                    .selector_query
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                query.pop();
+                *app.selector_query
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = query.clone();
+                query
+            };
+            let overlay = app
+                .overlay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(selector) = &overlay.model {
+                selector.set_query(&query);
+            } else if let Some(selector) = &overlay.thinking {
+                selector.set_query(&query);
+            } else if let Some(selector) = &overlay.tree {
+                selector.set_query(&query);
+            } else if let Some(selector) = &overlay.scoped_models {
+                selector.set_query(&query);
+            }
         }
         KeyCode::Char(c) => {
             // `/tree` label edit (`app.tree.editLabel`, default shift+l) and
@@ -718,47 +773,6 @@ pub(crate) fn handle_overlay_key(
                 if let Some(selector) = &overlay.tree {
                     selector.toggle_label_timestamps();
                 }
-                return;
-            }
-            // `tui.select.cancel` (default escape + ctrl+c; escape is handled
-            // by its own arm above): a non-empty filter query is cleared
-            // first, an empty one closes the selector — upstream tree /
-            // scoped-model selector input; the model and thinking selectors
-            // cancel outright.
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && app.keybindings.matches_id("tui.select.cancel", key)
-            {
-                let mut overlay = app
-                    .overlay
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let query_active = !app
-                    .selector_query
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_empty();
-                let keep_open_on_query = overlay.tree.is_some() || overlay.scoped_models.is_some();
-                if keep_open_on_query && query_active {
-                    // Clear the filter, keep the selector open.
-                    if let Some(selector) = &overlay.tree {
-                        selector.set_query("");
-                    }
-                    if let Some(selector) = &overlay.scoped_models {
-                        selector.set_query("");
-                    }
-                } else if overlay.tree.is_some() {
-                    overlay.tree = None;
-                } else if overlay.scoped_models.is_some() {
-                    overlay.scoped_models = None;
-                } else if overlay.model.is_some() {
-                    overlay.model = None;
-                } else if overlay.thinking.is_some() {
-                    overlay.thinking = None;
-                }
-                // The shared filter buffer is cleared on every cancel path.
-                *app.selector_query
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
                 return;
             }
             // Control combos never reach the tree search query; a plain
@@ -874,12 +888,22 @@ pub(crate) fn handle_dialog_key(key: &KeyEvent, app: &App) {
     // Editor dialog: Shift+Enter inserts a newline (upstream extension-editor
     // wires the editor's Enter-submit with Shift+Enter newlines).
     let shift_enter = key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT);
-    let is_editor_dialog = {
+    let (is_editor_dialog, list_body) = {
         let dialog = app
             .dialog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        dialog.as_ref().is_some_and(DialogOverlay::is_editor)
+        match dialog.as_ref() {
+            Some(dialog) => (
+                dialog.is_editor(),
+                matches!(
+                    dialog.body(),
+                    crate::dialogs::DialogBody::Select { .. }
+                        | crate::dialogs::DialogBody::Confirm { .. }
+                ),
+            ),
+            None => (false, false),
+        }
     };
     if is_editor_dialog && shift_enter {
         let mut dialog = app
@@ -891,7 +915,10 @@ pub(crate) fn handle_dialog_key(key: &KeyEvent, app: &App) {
         }
         return;
     }
-    let Some(dialog_key) = crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+    // `tui.select.confirm` / `tui.select.cancel` / `tui.select.up` / `down`
+    // own the list keys (settings overridable); the dialog's editor key map
+    // handles the rest of the surface.
+    let Some(dialog_key) = crate::dialogs::dialog_key_from_event(&app.keybindings, key, list_body)
     else {
         return;
     };

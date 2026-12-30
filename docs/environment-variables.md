@@ -35,7 +35,7 @@
 
 | Variable | Meaning |
 |---|---|
-| `PIR_TOOL_EXECUTION` / `PIR_MAX_PARALLEL_TOOLS` / `PIR_FAIL_FAST` | Tool execution mode override / parallel tool batch cap / fail-fast tool batches |
+| `PIR_TOOL_EXECUTION` / `PIR_MAX_PARALLEL_TOOLS` / `PIR_FAIL_FAST` | Tool batch mode override / parallel batch cap / fail-fast batches. A batch runs in parallel only when every tool in it declares `execution_mode: parallel`; `bash`/`powershell` declare `Sequential` (an execution-mode switch, not the removed side-effect flag), so shell calls run one at a time |
 | `PI_BASH_COMMAND` | Set by pir, not read as user configuration. On Windows Git Bash the resolved `ShellConfig` uses the `env` command transport: a long command appended to argv can overflow the Win32 command line, so the shell is started with a `-c` runner that evals this variable and then unsets it so children never inherit the command. Every other shell takes the command as the trailing `-c` argument. A queued job spec on that transport carries no `command` and hands the text over in this variable instead (see [sessions-and-jobs.md](sessions-and-jobs.md)) |
 | `PIR_MAX_TURNS` | Per-prompt turn cap for print/RPC/server (default 1000; one turn = one model request, not one tool call). Only a positive integer is accepted; `0`/junk keeps the default. SDK `AgentBuilder` and raw `CreateAgentSessionOptions` both default to 1000; neither reads this variable. TUI ignores it and uses the same 1000-turn cap |
 | `PIR_CODEMODE_WORKER=0` | Disable the codemode worker process (thread fallback) |
@@ -68,6 +68,7 @@
 | `PIR_SUBAGENT_MAX_TOTAL_TOKENS` | Per-child cumulative token budget (`input + output + cache_read + cache_write`). Default from `performance.subagentMaxTotalTokens`: unlimited on balanced, 100,000 on efficient. A positive integer overrides; `0` disables the budget; malformed/negative values keep the resolved setting |
 | `PIR_SUBAGENT_WALL_CLOCK_MS` | Per-child wall-clock budget in milliseconds (default 1800000 = 30 minutes). A positive integer overrides; `0` disables the budget; malformed/negative values keep the default. Resolved at each `subagent` call and applied to every single/chain/parallel child |
 | `PIR_SUBAGENT_DEPTH` / `PIR_SUBAGENT_API_KEY` | Internal markers the parent sets on a process-mode subagent child (depth is 1-based; the key travels in the environment rather than argv so it never lands in a process listing). Set by pir, not read as user configuration |
+| `PIR_SUBAGENT_REPORT` / `PIR_SUBAGENT_RUN_ID` | Internal markers on a process-mode child: the first enables the child's `send_to_parent` stderr-report tool, the second carries the run id it stamps on each report. Set by the parent, not user configuration |
 
 ## Server / remote
 
@@ -78,7 +79,7 @@
 | `PIR_SERVER_MAX_CONNECTIONS`, `PIR_SERVER_MAX_CONNECTION_BODY_BYTES`, `PIR_SERVER_MAX_REQUEST_BODY_BYTES` | Server limits |
 | `PIR_SERVER_MAX_SESSIONS` / `PIR_SERVER_MAX_SUBSCRIPTIONS` | Live session cap (default 256) / `pir.session` subscriptions per connection (default 64). Accepted `1..=1000000`; malformed/out-of-range keeps the default |
 | `PIR_SERVER_IDLE_TIMEOUT_SECS` | Per-read idle timeout after handshake, in seconds, reset on activity (default 300). Accepted `1..=86400`; malformed/out-of-range keeps the default |
-| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` / `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | Remote capability gates, each enabled by exactly `true` or `1`. `PIR_ALLOW_REMOTE_BASH` and `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` default OFF; `PIR_ALLOW_REMOTE_AGENT` defaults **ON** (historical `Server::bind` behavior) — set it to `false` to refuse prompts from remote clients. See [remote.md](remote.md#security-model) |
+| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` | Remote capability gates, each enabled by exactly `true` or `1`. `PIR_ALLOW_REMOTE_BASH` defaults OFF; `PIR_ALLOW_REMOTE_AGENT` defaults **ON** (historical `Server::bind` behavior) — set it to `false` to refuse prompts from remote clients. See [remote.md](remote.md#security-model) |
 
 `pir server` requires `PIR_SERVER_AUTH_TOKEN`; `--allow-unauthenticated` is the
 explicit local-development opt-in (no environment-variable spelling). Loopback
@@ -139,6 +140,7 @@ and never logged.
 | `PIR_CONTEXT_MODE_MEMORY_MB` | `context-mode` QuickJS heap cap in MiB (default and maximum 512; `0` = uncapped) |
 | `PIR_FOREMAN_PIR` | Override the `pir` binary a process-router subagent and a detached foreman run spawn (unset = the current executable) |
 | `PIR_FOREMAN_STRICT_EXIT` | Detached-job form of "an unverified run is not success": a run that never wrote a journal or did not reach `VERIFIED` exits non-zero (see [`foreman.md`](foreman.md)) |
+| `PIR_START_PLAN` | Set to `1` by the `--plan` shorthand so the mode host enters plan mode when the first session binds. Process-mode workers strip it; it is not user configuration |
 | `PI_PHONE_CUSTOM_EVENTS` | Comma-separated list of additional namespaced events the phone relay forwards to a device. Parsed by the engine-free `pir-builtin-phone` crate so the relay and the client cannot disagree about which names are accepted; empty/unset forwards none |
 | `PI_PHONE_SESSION_POOL_EXECUTABLE` | Executable a phone session pool spawns its child sessions with (unset/blank = the running binary). Lets an owner pass its own image without touching the process-wide environment every other session in the process shares |
 | `PI_PHONE_SERVER_URL` / `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` / `PI_PHONE_DEVICE_NAME` / `PI_PHONE_DEVICE_ID` | Defaults for `/phone-start` when the command line omits them: server URL, device token (`PI_PHONE_DEVICE_TOKEN` wins over `PI_PHONE_TOKEN`), device name and device id. Explicit arguments and flags override them. The persisted `<agent dir>/phone-device.json` only supplies a device id/name when none was given; it never supplies the URL or token. Missing URL or token is an error, not a silent no-op |
@@ -155,6 +157,7 @@ and never logged.
 | `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | Cap on sessions resident in memory at once (default `100000`). A positive integer overrides; malformed keeps the default |
 | `PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES` | Per-client outbound queue cap (default `16777216` = 16 MiB) |
 | `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | Cap on commands awaiting an agent reply (default `100000`) |
+| `PIR_PHONE_SERVER_MAX_TRANSCRIPT_REQUESTS` | Per-user concurrent transcript requests cap (default `2`, minimum `1`) |
 | `PIR_PHONE_VAPID_PRIVATE_KEY` | Optional base64url P-256 private scalar for Web Push. Unset: the relay generates and stores `<data-dir>/vapid.json` on first start |
 | `PIR_PHONE_VAPID_SUBJECT` | Optional VAPID `sub` claim (a `mailto:` address or URL). Default `mailto:admin@localhost` |
 

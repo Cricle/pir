@@ -69,7 +69,7 @@ use crate::harness::agent::AgentState;
 use crate::harness::documents::AGENT_KIND;
 use crate::harness::inbox::{InboxItem, InboxState, InputMode, INBOX_KIND};
 use crate::harness::live::{
-    live_from_object, CompactionFailure, CompactionStatus, GenerationState, LiveState,
+    live_from_object_owned, CompactionFailure, CompactionStatus, GenerationState, LiveState,
     NestedToolSlot, SlotProgress, SlotStatus, ToolDiagnostic, ToolSlot, LIVE_KIND,
 };
 use crate::harness::usage::{UsageState, USAGE_KIND};
@@ -649,6 +649,11 @@ impl ViewPort {
 
     /// Build from raw entries and a lookup of the mounted built-in documents,
     /// keyed by kind (`pi.live`, `pi.inbox`, `pi.agent`, `pi.usage`).
+    ///
+    /// The `pi.live` object is decoded by MOVE: this runs once per committed
+    /// delta on the streaming path, and the document carries the growing
+    /// partial message, so copying it again before decoding was O(reply) per
+    /// delta.
     #[must_use]
     pub fn from_docs<F>(entries: Vec<EntryRecord>, doc: F) -> Self
     where
@@ -656,7 +661,7 @@ impl ViewPort {
     {
         Self {
             entries,
-            live: doc(LIVE_KIND).map_or_else(LiveState::default, |value| live_from_object(&value)),
+            live: doc(LIVE_KIND).map_or_else(LiveState::default, live_from_object_owned),
             inbox: doc(INBOX_KIND).and_then(decode_document),
             agent: doc(AGENT_KIND).and_then(decode_document),
             usage: doc(USAGE_KIND).and_then(decode_document),
@@ -1470,6 +1475,23 @@ pub fn message_changes(view_ops: &[Op], message: &AssistantMessage) -> Vec<Messa
     changes
 }
 
+/// Whether `path` addresses the running slot's `output` field:
+/// `docs/pi.live/<list>/<index>/output`, the path [`tool_update`] reads the
+/// batch's operations from.
+///
+/// A borrow-only comparison: the old form built a fresh `Vec<Seg>` holding
+/// five owned `String`s per call, and this runs for every running slot on
+/// every committed delta (`tools` and `nestedTools`), so the allocation was
+/// pure per-delta cost with no state to carry.
+fn is_output_slot_path(path: &[Seg], list: &str, index: usize) -> bool {
+    path.len() >= 5
+        && seg_key(&path[0]) == Some("docs")
+        && seg_key(&path[1]) == Some("pi.live")
+        && seg_key(&path[2]) == Some(list)
+        && matches!(path[3], Seg::Index(at) if at == index)
+        && seg_key(&path[4]) == Some("output")
+}
+
 /// Output, details and diagnostics changes of a running slot at
 /// `list[index]`, from the view operations on it.
 ///
@@ -1483,13 +1505,6 @@ pub fn tool_update(
     slot: &SlotProgress,
     previous: &SlotProgress,
 ) -> Option<ToolUpdate> {
-    let output_path: Vec<Seg> = vec![
-        Seg::Key("docs".to_owned()),
-        Seg::Key("pi.live".to_owned()),
-        Seg::Key(list.to_owned()),
-        Seg::Index(index),
-        Seg::Key("output".to_owned()),
-    ];
     let mut trim_start = 0usize;
     let mut append = String::new();
     let mut set = false;
@@ -1497,7 +1512,7 @@ pub fn tool_update(
         let Some(path) = op_path(op) else {
             continue;
         };
-        if !path.starts_with(&output_path) {
+        if !is_output_slot_path(path, list, index) {
             continue;
         }
         match op {
@@ -1558,8 +1573,13 @@ fn queued(inbox: Option<&InboxState>) -> Vec<QueuedItem> {
 }
 
 /// The model message a raw value decodes to, when it is one.
+///
+/// Decoded from the borrowed value: this runs per committed delta on the
+/// streaming path (`pi.live.generation.message` grows with the reply), so
+/// cloning the whole partial before `from_value` was O(reply) per delta.
+/// `&serde_json::Value` is itself a deserializer, so the borrow is enough.
 fn message_of(value: &Value) -> Option<Message> {
-    serde_json::from_value(value.clone()).ok()
+    Message::deserialize(value).ok()
 }
 
 /// The assistant message a raw partial decodes to, when it is one.
@@ -2189,4 +2209,575 @@ pub async fn watch_events_with_held(
     }
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod equivalence_tests {
+    //! The per-delta event path must decode exactly what it used to: these pin
+    //! the clone-free decodes and the allocation-free slot-path predicate
+    //! against the forms they replaced.
+
+    use super::*;
+    use crate::harness::live::{live_from_object, live_to_object};
+
+    fn live_document() -> JsonObject {
+        let mut message = AssistantMessage {
+            content: vec![
+                ContentBlock::Text(pir_ai_types::TextContent {
+                    text: "streamed so far".to_owned(),
+                    text_signature: None,
+                }),
+                ContentBlock::Text(pir_ai_types::TextContent {
+                    text: String::new(),
+                    text_signature: None,
+                }),
+            ],
+            usage: Usage {
+                input: 11,
+                output: 22,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        message.model = "m".to_owned();
+        let mut progress = SlotProgress::new("call_0", "bash");
+        progress.status = SlotStatus::Running;
+        progress.output = Some("out".to_owned());
+        let mut nested = SlotProgress::new("nested_0", "read");
+        nested.status = SlotStatus::Done;
+        let state = LiveState {
+            generation: Some(GenerationState {
+                attempt: 2,
+                message: Some(serde_json::to_value(&message).expect("message json")),
+                retry: None,
+                deferred: None,
+            }),
+            tools: Some(vec![ToolSlot {
+                progress,
+                task_id: None,
+                entry: None,
+            }]),
+            nested_tools: Some(vec![NestedToolSlot {
+                progress: nested,
+                parent_call_id: "call_0".to_owned(),
+                parent_task_id: TaskId::from_raw(2),
+                task_id: TaskId::from_raw(3),
+                arguments: JsonObject::new(),
+                summary: None,
+            }]),
+            ..Default::default()
+        };
+        let mut object = live_to_object(&state);
+        // Unknown fields must stay tolerated by both decode routes.
+        object.insert("futureField".to_owned(), Value::String("x".to_owned()));
+        object
+    }
+
+    #[test]
+    fn from_docs_decodes_live_document_like_the_borrowed_route() {
+        let document = live_document();
+        let port = ViewPort::from_docs(Vec::new(), |kind| {
+            (kind == LIVE_KIND).then(|| document.clone())
+        });
+        assert_eq!(port.live, live_from_object(&document));
+    }
+
+    #[test]
+    fn message_of_decodes_the_borrowed_value() {
+        let message = AssistantMessage {
+            content: vec![ContentBlock::Text(pir_ai_types::TextContent {
+                text: "t".to_owned(),
+                text_signature: None,
+            })],
+            ..Default::default()
+        };
+        let value = serde_json::to_value(Message::Assistant(message.clone())).expect("wire");
+        let decoded = message_of(&value).expect("decodes");
+        assert_eq!(decoded, Message::Assistant(message.clone()));
+        // Shapes that do not decode keep returning `None`.
+        assert!(message_of(&Value::Null).is_none());
+        assert!(message_of(&serde_json::json!({"role": "nonsense"})).is_none());
+    }
+
+    #[test]
+    fn output_slot_path_matches_the_prefix_form() {
+        let legacy = |path: &[Seg], list: &str, index: usize| {
+            let expected: Vec<Seg> = vec![
+                Seg::Key("docs".to_owned()),
+                Seg::Key("pi.live".to_owned()),
+                Seg::Key(list.to_owned()),
+                Seg::Index(index),
+                Seg::Key("output".to_owned()),
+            ];
+            path.starts_with(&expected)
+        };
+        let short = vec![Seg::Key("docs".to_owned()), Seg::Key("pi.live".to_owned())];
+        let exact: Vec<Seg> = vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key("tools".to_owned()),
+            Seg::Index(1),
+            Seg::Key("output".to_owned()),
+        ];
+        let mut deeper = exact.clone();
+        deeper.push(Seg::Index(0));
+        let other_index: Vec<Seg> = vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key("tools".to_owned()),
+            Seg::Index(0),
+            Seg::Key("output".to_owned()),
+        ];
+        let index_where_key: Vec<Seg> = vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key("tools".to_owned()),
+            Seg::Key("1".to_owned()),
+            Seg::Key("output".to_owned()),
+        ];
+        let cases = [
+            vec![],
+            short,
+            exact,
+            deeper,
+            other_index,
+            index_where_key,
+        ];
+        for (index, path) in cases.iter().enumerate() {
+            for at in 0..2 {
+                assert_eq!(
+                    is_output_slot_path(path, "tools", at),
+                    legacy(path, "tools", at),
+                    "case {index}, index {at}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod perf_probe {
+    //!
+    //! A durable streaming turn publishes once per provider delta, so this
+    //! path pays its work O(message size) times. The numbers are dev-profile
+    //! (`relative` before/after matter; absolute values are slow).
+    //!
+    //! Run: `cargo test -p pir-durable --lib perf_ -- --ignored --nocapture`
+
+    use super::*;
+    use crate::harness::live::live_to_object;
+    use crate::ids::Seq;
+    use pir_ai_types::TextContent;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    /// A `pi.live` document shaped like a streaming text turn.
+    fn text_streaming_object(blocks: usize, chars: usize) -> JsonObject {
+        let message = AssistantMessage {
+            content: (0..blocks)
+                .map(|_| {
+                    ContentBlock::Text(TextContent {
+                        text: "y".repeat(chars),
+                        text_signature: None,
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let state = LiveState {
+            generation: Some(GenerationState {
+                attempt: 1,
+                message: Some(serde_json::to_value(&message).unwrap_or(Value::Null)),
+                retry: None,
+                deferred: None,
+            }),
+            ..Default::default()
+        };
+        live_to_object(&state)
+    }
+
+    /// A `pi.live` document shaped like a running tool round: `slots` running
+    /// slots, slot 0's output `output_chars` long, the rest `other_chars`.
+    fn tool_round_object(slots: usize, output_chars: usize, other_chars: usize) -> JsonObject {
+        let tools = (0..slots)
+            .map(|index| {
+                let mut progress = SlotProgress::new(format!("call_{index}"), "bash");
+                progress.status = SlotStatus::Running;
+                progress.output = Some(
+                    "x".repeat(if index == 0 { output_chars } else { other_chars }),
+                );
+                ToolSlot {
+                    progress,
+                    task_id: None,
+                    entry: None,
+                }
+            })
+            .collect();
+        let state = LiveState {
+            tools: Some(tools),
+            ..Default::default()
+        };
+        live_to_object(&state)
+    }
+
+    fn port(docs: &BTreeMap<String, Arc<JsonObject>>) -> ViewPort {
+        ViewPort::from_docs(Vec::new(), |kind| docs.get(kind).map(|value| (**value).clone()))
+    }
+
+    fn docs_of(object: JsonObject) -> BTreeMap<String, Arc<JsonObject>> {
+        BTreeMap::from([(LIVE_KIND.to_owned(), Arc::new(object))])
+    }
+
+    /// One synthetic publication's view operations.
+    fn ops_for(path: &[Seg]) -> Vec<Op> {
+        vec![Op::Append(path.to_vec(), "delta-token".to_owned())]
+    }
+
+    fn text_append_path(blocks: usize) -> Vec<Seg> {
+        vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key("generation".to_owned()),
+            Seg::Key("message".to_owned()),
+            Seg::Key("content".to_owned()),
+            Seg::Index(blocks - 1),
+            Seg::Key("text".to_owned()),
+        ]
+    }
+
+    fn tool_append_path() -> Vec<Seg> {
+        vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key("tools".to_owned()),
+            Seg::Index(0),
+            Seg::Key("output".to_owned()),
+        ]
+    }
+
+    /// `iterations` publications, returning microseconds per publication and
+    /// the event count each batch produced.
+    fn per_publication_us(
+        iterations: usize,
+        before_docs: &BTreeMap<String, Arc<JsonObject>>,
+        after_docs: &BTreeMap<String, Arc<JsonObject>>,
+        ops: &[Op],
+    ) -> (f64, usize) {
+        let before = port(before_docs);
+        let publication = CommitPublication {
+            seq: Seq::from_raw(1),
+            changes: Vec::new(),
+        };
+        let conversation = ConversationId::from_raw(1);
+        let start = Instant::now();
+        let mut emitted = 0;
+        for _ in 0..iterations {
+            let after = port(after_docs);
+            let mut held = HashSet::new();
+            emitted += translate(conversation, &before, &after, ops, &publication, &mut held).len();
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+        (elapsed, emitted / iterations)
+    }
+
+    /// Run `body` five times and print median/min/max (µs).
+    fn report(label: &str, mut body: impl FnMut() -> f64) {
+        let mut runs: Vec<f64> = (0..5).map(|_| body()).collect();
+        runs.sort_by(|left, right| left.partial_cmp(right).expect("no NaN"));
+        println!(
+            "{label}: median {:.1} us, min {:.1}, max {:.1} (n=5)",
+            runs[2], runs[0], runs[4]
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in perf probe"]
+    fn perf_translate_text_streaming() {
+        let (blocks, chars) = (8, 8 * 1024);
+        let docs = docs_of(text_streaming_object(blocks, chars));
+        let ops = ops_for(&text_append_path(blocks));
+        // Warm-up + shape check: one message_update per publication.
+        let (_, emitted) = per_publication_us(20, &docs, &docs, &ops);
+        assert_eq!(emitted, 1, "text streaming must emit one message_update");
+        report("translate/text_streaming(64KiB partial)", || {
+            per_publication_us(300, &docs, &docs, &ops).0
+        });
+    }
+
+    #[test]
+    #[ignore = "opt-in perf probe"]
+    fn perf_translate_tool_round() {
+        let before = docs_of(tool_round_object(2, 32 * 1024, 32 * 1024));
+        let after = docs_of(tool_round_object(2, 32 * 1024 + 12, 32 * 1024));
+        let ops = ops_for(&tool_append_path());
+        // Warm-up: one tool update (slot 0's output grew; slot 1 is unchanged
+        // but still walks `tool_update`).
+        let (_, emitted) = per_publication_us(20, &before, &after, &ops);
+        assert_eq!(emitted, 1, "tool round must emit one tool update");
+        report("translate/tool_round(2x32KiB slots)", || {
+            per_publication_us(300, &before, &after, &ops).0
+        });
+    }
+
+    // ── Same-process A/B: the code each fix replaced, kept only here ───────
+
+    /// The pre-fix decode: clone the whole value, then `from_value`.
+    fn legacy_message_of(value: &Value) -> Option<Message> {
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    /// The pre-fix port build: the caller's clone (what
+    /// `StreamObserver::publication`'s closure does) PLUS the borrowed
+    /// `live_from_object`, which cloned the object a second time.
+    fn legacy_port(docs: &BTreeMap<String, Arc<JsonObject>>) -> ViewPort {
+        let cloned: Option<JsonObject> = docs.get(LIVE_KIND).map(|value| (**value).clone());
+        ViewPort {
+            entries: Vec::new(),
+            live: cloned.map_or_else(LiveState::default, |value| {
+                crate::harness::live::live_from_object(&value)
+            }),
+            inbox: None,
+            agent: None,
+            usage: None,
+        }
+    }
+
+    /// The pre-fix slot-path test: build the five-segment path, compare.
+    fn legacy_output_slot_path(path: &[Seg], list: &str, index: usize) -> bool {
+        let expected: Vec<Seg> = vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key(list.to_owned()),
+            Seg::Index(index),
+            Seg::Key("output".to_owned()),
+        ];
+        path.starts_with(&expected)
+    }
+
+    /// The pre-fix `tool_update` body: builds the path per call.
+    fn legacy_tool_update(
+        view_ops: &[Op],
+        list: &'static str,
+        index: usize,
+        slot: &SlotProgress,
+        previous: &SlotProgress,
+    ) -> Option<ToolUpdate> {
+        let output_path: Vec<Seg> = vec![
+            Seg::Key("docs".to_owned()),
+            Seg::Key("pi.live".to_owned()),
+            Seg::Key(list.to_owned()),
+            Seg::Index(index),
+            Seg::Key("output".to_owned()),
+        ];
+        let mut trim_start = 0usize;
+        let mut append = String::new();
+        let mut set = false;
+        for op in view_ops {
+            let Some(path) = op_path(op) else {
+                continue;
+            };
+            if !path.starts_with(&output_path) {
+                continue;
+            }
+            match op {
+                Op::Truncate(_, count) => trim_start += count,
+                Op::Append(_, text) => append.push_str(text),
+                _ => set = true,
+            }
+        }
+        let output = if set || (slot.output != previous.output && trim_start == 0 && append.is_empty())
+        {
+            Some(ToolOutputChange::Set {
+                set: slot.output.clone().unwrap_or_default(),
+            })
+        } else if trim_start > 0 || !append.is_empty() {
+            Some(ToolOutputChange::Window {
+                trim_start: (trim_start > 0).then_some(trim_start),
+                append: (!append.is_empty()).then_some(append),
+            })
+        } else {
+            None
+        };
+        let details = if slot.details == previous.details {
+            Tri::Absent
+        } else {
+            match &slot.details {
+                Some(value) => Tri::Value(value.clone()),
+                None => Tri::Null,
+            }
+        };
+        let diagnostics = if slot.diagnostics == previous.diagnostics {
+            Tri::Absent
+        } else {
+            match &slot.diagnostics {
+                Some(value) => Tri::Value(value.clone()),
+                None => Tri::Value(Vec::new()),
+            }
+        };
+        let update = ToolUpdate {
+            output,
+            details,
+            diagnostics,
+        };
+        if update.is_empty() {
+            None
+        } else {
+            Some(update)
+        }
+    }
+
+    fn ab_us(mut body: impl FnMut()) -> f64 {
+        // Warm-up, then five timed repetitions of 300 calls each.
+        for _ in 0..20 {
+            body();
+        }
+        let mut runs = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..300 {
+                body();
+            }
+            runs.push(start.elapsed().as_secs_f64() * 1e6 / 300.0);
+        }
+        runs.sort_by(|left, right| left.partial_cmp(right).expect("no NaN"));
+        runs[2]
+    }
+
+    #[test]
+    #[ignore = "opt-in perf probe"]
+    fn ab_legacy_vs_now() {
+        let docs = docs_of(text_streaming_object(8, 8 * 1024));
+        let decoded = port(&docs);
+        let partial = decoded
+            .live
+            .generation
+            .as_ref()
+            .and_then(|generation| generation.message.as_ref())
+            .expect("partial message present");
+        let path = text_append_path(8);
+
+        let legacy_message = ab_us(|| {
+            std::hint::black_box(legacy_message_of(partial));
+        });
+        let now_message = ab_us(|| {
+            std::hint::black_box(message_of(partial));
+        });
+        let legacy_port_us = ab_us(|| {
+            std::hint::black_box(legacy_port(&docs));
+        });
+        let now_port = ab_us(|| {
+            std::hint::black_box(port(&docs));
+        });
+        let legacy_slot = ab_us(|| {
+            std::hint::black_box(legacy_output_slot_path(&path, "tools", 0));
+        });
+        let now_slot = ab_us(|| {
+            std::hint::black_box(is_output_slot_path(&path, "tools", 0));
+        });
+        println!("A/B message_of: legacy {legacy_message:.1} us -> now {now_message:.1} us");
+        println!("A/B ViewPort::from_docs: legacy {legacy_port_us:.1} us -> now {now_port:.1} us");
+        println!("A/B slot-path match: legacy {legacy_slot:.3} us -> now {now_slot:.3} us");
+
+        // Whole `translate` with each side's port: isolates the port fix's
+        // share of one publication end to end.
+        let ops = ops_for(&text_append_path(8));
+        let publication = CommitPublication {
+            seq: Seq::from_raw(1),
+            changes: Vec::new(),
+        };
+        let conversation = ConversationId::from_raw(1);
+        let legacy_end = ab_us(|| {
+            let before = legacy_port(&docs);
+            let after = legacy_port(&docs);
+            let mut held = HashSet::new();
+            std::hint::black_box(translate(
+                conversation,
+                &before,
+                &after,
+                &ops,
+                &publication,
+                &mut held,
+            ));
+        });
+        let now_end = ab_us(|| {
+            let before = port(&docs);
+            let after = port(&docs);
+            let mut held = HashSet::new();
+            std::hint::black_box(translate(
+                conversation,
+                &before,
+                &after,
+                &ops,
+                &publication,
+                &mut held,
+            ));
+        });
+        println!("A/B translate (both ports): legacy {legacy_end:.1} us -> now {now_end:.1} us");
+
+        // `tool_update` on a running round, both implementations.
+        let round_docs = docs_of(tool_round_object(2, 32 * 1024, 32 * 1024));
+        let before_round = port(&round_docs);
+        let after_round = port(&round_docs);
+        let (tools_before, tools_after) = (
+            before_round.live.tools.clone().unwrap_or_default(),
+            after_round.live.tools.clone().unwrap_or_default(),
+        );
+        let tool_ops = ops_for(&tool_append_path());
+        let legacy_update = ab_us(|| {
+            for (index, (slot, previous)) in tools_after.iter().zip(&tools_before).enumerate() {
+                std::hint::black_box(legacy_tool_update(
+                    &tool_ops,
+                    "tools",
+                    index,
+                    &slot.progress,
+                    &previous.progress,
+                ));
+            }
+        });
+        let now_update = ab_us(|| {
+            for (index, (slot, previous)) in tools_after.iter().zip(&tools_before).enumerate() {
+                std::hint::black_box(tool_update(
+                    &tool_ops,
+                    "tools",
+                    index,
+                    &slot.progress,
+                    &previous.progress,
+                ));
+            }
+        });
+        println!(
+            "A/B tool_update (2 running slots): legacy {legacy_update:.3} us -> now {now_update:.3} us"
+        );
+
+        // The same round with small outputs: without a 32 KiB string compare
+        // dominating, this shows the path-allocation share.
+        let small_docs = docs_of(tool_round_object(2, 256, 256));
+        let small = port(&small_docs);
+        let tools = small.live.tools.clone().unwrap_or_default();
+        let legacy_small = ab_us(|| {
+            for (index, slot) in tools.iter().enumerate() {
+                std::hint::black_box(legacy_tool_update(
+                    &tool_ops,
+                    "tools",
+                    index,
+                    &slot.progress,
+                    &slot.progress,
+                ));
+            }
+        });
+        let now_small = ab_us(|| {
+            for (index, slot) in tools.iter().enumerate() {
+                std::hint::black_box(tool_update(
+                    &tool_ops,
+                    "tools",
+                    index,
+                    &slot.progress,
+                    &slot.progress,
+                ));
+            }
+        });
+        println!(
+            "A/B tool_update (2 slots, 256B outputs): legacy {legacy_small:.3} us -> now {now_small:.3} us"
+        );
+    }
 }

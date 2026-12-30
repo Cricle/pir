@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pir_core::sdk::{Agent, AgentBuilder, SdkEvent};
 use serde::{Deserialize, Serialize};
@@ -119,13 +120,21 @@ pub enum GuiCommand {
     },
 }
 
+/// Minimum spacing between two publishes of streaming deltas.
+///
+/// A token delta arrives every few milliseconds, and every publish deep-clones
+/// the whole [`GuiState`] (the transcript). A `watch` channel keeps only the
+/// latest value, so those intermediate snapshots were never observable — the
+/// cost was pure O(transcript) work per token, i.e. quadratic over a session.
+/// One publish per frame keeps the UI just as current and bounds the cloning.
+const STREAM_PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
+
 /// Notifications emitted after a command or SDK event changes the state.
 ///
-/// `State` carries the whole [`GuiState`] by value on purpose: this event is
-/// pushed through an `Arc`-shared `watch` channel, so every subscriber reads
-/// one shared copy instead of receiving a per-subscriber clone. Boxing would
-/// add an allocation on every state publish (the hot path here) to shrink a
-/// value the channel already shares.
+/// `State` carries the whole [`GuiState`] by value on purpose: the event is
+/// pushed through an `Arc`-shared `watch` channel, so every subscriber clones
+/// the same `Arc` (one refcount bump) instead of receiving a per-subscriber
+/// deep copy of the transcript.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -142,13 +151,13 @@ pub enum GuiEvent {
 pub struct NativeShellBridge {
     agent: Agent,
     state: Arc<Mutex<GuiState>>,
-    events: watch::Sender<GuiEvent>,
+    events: watch::Sender<Arc<GuiEvent>>,
     active_run: Option<tokio::task::JoinHandle<()>>,
     next_run_id: u64,
 }
 
 impl NativeShellBridge {
-    pub fn new(agent: Agent, events: watch::Sender<GuiEvent>) -> Self {
+    pub fn new(agent: Agent, events: watch::Sender<Arc<GuiEvent>>) -> Self {
         let model = agent.model();
         let model_ref = GuiModelRef {
             provider: model.provider.clone(),
@@ -318,10 +327,17 @@ impl NativeShellBridge {
             use futures_util::StreamExt;
             let mut stream = agent.prompt_stream_with_outcome(text);
             let mut settled = false;
+            let mut last_publish: Option<Instant> = None;
             while let Some(event) = stream.next().await {
                 if matches!(event, SdkEvent::AgentSettled { .. }) {
                     settled = true;
                 }
+                // High-frequency streaming deltas are folded into at most one
+                // publish per frame; every other event publishes immediately.
+                let streaming_delta = matches!(
+                    &event,
+                    SdkEvent::MessageUpdate { .. } | SdkEvent::ToolExecutionUpdate { .. }
+                );
                 let mut snapshot = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -329,11 +345,17 @@ impl NativeShellBridge {
                     continue;
                 }
                 NativeShellBridge::reduce(&mut snapshot, event);
-                let event = GuiEvent::State {
+                let publish_due =
+                    last_publish.map_or(true, |at| at.elapsed() >= STREAM_PUBLISH_INTERVAL);
+                if streaming_delta && !publish_due {
+                    continue;
+                }
+                let event = Arc::new(GuiEvent::State {
                     state: snapshot.clone(),
-                };
+                });
                 drop(snapshot);
                 events.send_replace(event);
+                last_publish = Some(Instant::now());
             }
             if !settled {
                 let mut snapshot = state
@@ -343,9 +365,9 @@ impl NativeShellBridge {
                     snapshot.running = false;
                     snapshot.aborting = false;
                     snapshot.error = Some("agent stream ended before settlement".to_owned());
-                    events.send_replace(GuiEvent::State {
+                    events.send_replace(Arc::new(GuiEvent::State {
                         state: snapshot.clone(),
-                    });
+                    }));
                 }
             }
         }));
@@ -360,9 +382,9 @@ impl NativeShellBridge {
     }
 
     fn publish(&self) {
-        self.events.send_replace(GuiEvent::State {
+        self.events.send_replace(Arc::new(GuiEvent::State {
             state: self.state(),
-        });
+        }));
     }
     pub fn reduce(state: &mut GuiState, event: SdkEvent) {
         match event {

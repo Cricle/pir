@@ -1,5 +1,9 @@
 use super::*;
 
+// Engine-owned compaction adapters (the print re-export was removed): print
+// resolves them from their single definition.
+use crate::agent_session::{settings_compaction_config, threshold_model_for};
+
 /// [`run_print`] with an explicit working directory and pre-built model
 /// environment.
 ///
@@ -1216,6 +1220,11 @@ pub async fn run_print_with_environment(
     // affinity headers exist even without persistence. Mint once per
     // invocation so every prompt of the run shares the id.
     let ephemeral_provider_session_id = crate::session_manager::new_session_id();
+    // Cross-prompt cache of the last linear paged prompt transcript (see
+    // [`print_paged_prompt_context`]): one print invocation is ONE
+    // conversation, and every positional prompt rebuilds the model context,
+    // so this lives on the prompt loop, not on a single turn.
+    let mut paged_prompt_prefix: Option<PagedPromptPrefix> = None;
     for (turn_index, prompt) in prompts.iter().enumerate() {
         // Abort notifications queued after the previous run settled (for
         // example by an `agent_settled` handler) have no live run to cancel;
@@ -1625,13 +1634,21 @@ pub async fn run_print_with_environment(
                     }
                     let starting_entry_id = session.append_message(user.clone())?;
                     projected_user_entry_id = Some(starting_entry_id);
+                    // Linear paged transcript. The full builder re-reads and
+                    // re-parses the whole session file, which made one print
+                    // process O(turns x file size). From the second prompt on
+                    // the transcript is the previous turn's materialization
+                    // extended by the rows the loop appended since — exactly
+                    // what a full read would produce (see
+                    // [`print_paged_prompt_context`], whose guards fall back
+                    // to the unchanged full read on any doubt).
                     let paged_context = if widening && prefer_paged_prompt_context {
-                        session.build_paged_prompt_context()?
+                        print_paged_prompt_context(session, &mut paged_prompt_prefix)?
                     } else {
                         None
                     };
-                    if let Some(context) = paged_context {
-                        messages = context.messages;
+                    if let Some(paged_messages) = paged_context {
+                        messages = paged_messages;
                         paged_prompt_context_used = true;
                         None
                     } else if stream_widen {
@@ -2401,10 +2418,16 @@ pub async fn run_print_with_environment(
             // terminal `stopReason: "error"` as a passing run). An extension
             // abort settles as a normal (0) run, which the `aborted` arm above
             // already treats as a continuation, not a failure.
-            exit_code = match result.terminal.stop_reason {
-                pir_ai_types::StopReason::Error => TERMINAL_ERROR_EXIT_CODE,
-                _ => 0,
-            };
+            //
+            // `docs/cli.md` promises `--mode json` reports the SAME codes as
+            // text mode, so a truncated final answer (`length`) is exit 1
+            // here too: the text branch has always warned and exited 1, and
+            // leaving JSON at 0 made the same truncated/empty response look
+            // successful to a JSON consumer. The warning still goes to stderr.
+            exit_code = json_terminal_exit_code(result.terminal.stop_reason);
+            if truncation_notice(result.terminal.stop_reason).is_some() {
+                eprintln!("{TRUNCATION_WARNING}");
+            }
         }
     }
     // Background calls that outlived the last prompt: the host waits (bounded,
@@ -2471,18 +2494,47 @@ pub async fn run_print_with_environment(
     // floor without ever writing `.foreman.jsonl`. Read it while the host is
     // still alive, before `shutdown` clears the cells.
     //
+    // `REWORK` counts too: it is the gate's open state, and a run can settle
+    // there when the host drops the gate's last `agent_before_settle`
+    // continuation (the shared iteration cap is also spent by background
+    // completions). A gate that never passed must not exit zero (measured: a
+    // `pir foreman run` whose journal ended at REWORK exited 0 while the
+    // final text claimed a passing review).
+    //
     // The gate itself lives in the mode builtin, which is compiled only with
     // `subagent`; a `print`-only host has no gate to have failed.
     #[cfg(feature = "subagent")]
-    let unverified = plugins.as_ref().is_some_and(|plugins| {
+    let unverified_phase = plugins.as_ref().and_then(|plugins| {
         plugins
             .statuses()
             .into_iter()
             .find(|(key, _)| key == crate::plugins::builtin::mode::PHASE_STATUS_KEY)
-            .is_some_and(|(_, text)| text.contains("UNVERIFIED"))
+            .map(|(_, text)| text)
+    });
+    #[cfg(feature = "subagent")]
+    let unverified = unverified_phase.as_deref().is_some_and(|text| {
+        text.contains("UNVERIFIED") || text.contains("REWORK")
     });
     #[cfg(not(feature = "subagent"))]
     let unverified = false;
+    // The verdict must be machine-readable, not only an exit status: a JSONL
+    // consumer that ignores the process code would otherwise take the model's
+    // final text for a result. The reason names the actual gate state instead
+    // of assuming a declared `--check` (a foreman run has none).
+    #[cfg(feature = "subagent")]
+    if unverified {
+        if let Some(phase) = unverified_phase.as_deref() {
+            if options.mode == OutputMode::Json {
+                let line = serde_json::json!({
+                    "type": "session_unverified",
+                    "phase": phase,
+                    "reason": "the verification gate never passed; the preceding text is the \
+                               model's claim, not a verified result",
+                });
+                let _ = crate::coding_agent::output::write_stdout_line(&line.to_string());
+            }
+        }
+    }
     // A verification note the gate could not deliver through `notify` (print
     // has no UI): "the check passed only after workspace writes". Printed on
     // stderr so a verified run still tells the human how it got there.
@@ -2510,4 +2562,336 @@ pub async fn run_print_with_environment(
         exit_code,
         unverified,
     })
+}
+
+/// The `--mode json` terminal exit code, shared with text mode's codes.
+///
+/// `docs/cli.md` promises both modes report the same codes. A terminal
+/// `error` and a truncated final answer (`stopReason: "length"`) are both
+/// "the request itself failed" (exit 1); everything else exits 0. Before this
+/// was shared, JSON exited 0 for `length` while text exited 1 for the same
+/// truncated/empty response.
+fn json_terminal_exit_code(stop_reason: pir_ai_types::StopReason) -> i32 {
+    if stop_reason == pir_ai_types::StopReason::Error
+        || truncation_notice(stop_reason).is_some()
+    {
+        return TERMINAL_ERROR_EXIT_CODE;
+    }
+    0
+}
+
+/// One materialized linear paged transcript plus the exact session state it
+/// was built from (see [`print_paged_prompt_context`]).
+struct PagedPromptPrefix {
+    /// [`SessionManager::storage_generation`] at the build. Every rebuild of
+    /// the resident list (reload, widen, trim, path swap) moves it; a pure
+    /// append does not, which is what makes the extend sound.
+    generation: u64,
+    /// Id of the last entry the transcript ends at: the manager's leaf at the
+    /// build, which the full builder proved was the file's last row.
+    leaf: String,
+    /// On-disk size of the session file at the build (measured before and
+    /// after the read, required equal). The extend requires the current size
+    /// to be exactly this plus the serialized new rows, so a row this manager
+    /// did not append (foreign writer, truncate, rewrite) misses the fast path.
+    on_disk_len: u64,
+    /// The complete model transcript, byte-identically what the full linear
+    /// builder produces for the same file.
+    messages: Vec<Message>,
+}
+
+/// Build this prompt's linear paged transcript, reusing the previous prompt's
+/// materialization when the session only GREW by plain rows.
+///
+/// `pir print` runs several positional prompts on one session, and every
+/// prompt needs the complete model context. The full
+/// [`SessionManager::build_paged_prompt_context`] reads and re-parses the whole
+/// session file each time (2.84 MB x 10 turns at depth 1000), which is the
+/// O(depth x turns) term of print's deep-session cost. From the second prompt
+/// on, the transcript is exactly the cached one plus the rows the loop
+/// appended since, so this extends the aggregate with those rows only.
+///
+/// Byte-identical by construction: a hit is taken only when
+/// [`print_extend_paged_prompt_context`] can prove the appended rows are the
+/// same selection a full read would make (same storage generation, same
+/// linear chain, only message/state rows, leaf == last row, file size ==
+/// recorded prefix + those rows). Any miss falls back to the unchanged full
+/// read, so the request bytes can never differ from the pre-cache code.
+fn print_paged_prompt_context(
+    session: &crate::session_manager::SessionManager,
+    cache: &mut Option<PagedPromptPrefix>,
+) -> crate::Result<Option<Vec<Message>>> {
+    if let Some(prefix) = cache.take() {
+        if let Some(messages) = print_extend_paged_prompt_context(session, prefix) {
+            // The extension is proven equal to a full read, so it becomes the
+            // next prefix (one deep copy, only paid once per turn).
+            *cache = print_paged_prompt_prefix(session, &messages);
+            return Ok(Some(messages));
+        }
+    }
+    // Boundary-race guard for the new stamp: the builder validates the file's
+    // last row against the manager's leaf, but a row landing between its last
+    // read byte and our size measurement would be counted into the stamp
+    // without being in the transcript. Requiring an unchanged size across the
+    // read makes the stamp describe exactly the bytes the builder consumed.
+    let path = session.session_file().map(std::path::Path::to_path_buf);
+    let file_len = |path: Option<&std::path::Path>| {
+        path.and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+    };
+    let len_before = file_len(path.as_deref());
+    let Some(context) = session.build_paged_prompt_context()? else {
+        return Ok(None);
+    };
+    let len_after = file_len(path.as_deref());
+    if len_before.is_some() && len_before == len_after {
+        *cache = print_paged_prompt_prefix(session, &context.messages);
+    }
+    Ok(Some(context.messages))
+}
+
+/// The cache entry for a transcript just materialized from `session` at its
+/// current leaf. `None` (no cache) whenever the identity cannot be pinned.
+fn print_paged_prompt_prefix(
+    session: &crate::session_manager::SessionManager,
+    messages: &[Message],
+) -> Option<PagedPromptPrefix> {
+    let path = session.session_file()?;
+    let leaf = session.leaf_id()?.to_owned();
+    let on_disk_len = std::fs::metadata(path).ok()?.len();
+    Some(PagedPromptPrefix {
+        generation: session.storage_generation(),
+        leaf,
+        on_disk_len,
+        messages: messages.to_vec(),
+    })
+}
+
+/// Extend `prefix` by the resident entries appended after its leaf, proving
+/// first that the result is what a full linear read would produce for the
+/// current file. `None` = rebuild from storage.
+fn print_extend_paged_prompt_context(
+    session: &crate::session_manager::SessionManager,
+    mut prefix: PagedPromptPrefix,
+) -> Option<Vec<Message>> {
+    use crate::session_manager::FileEntry;
+    if !session.is_paged() || session.storage_generation() != prefix.generation {
+        return None;
+    }
+    let path = session.session_file()?;
+    // The resident leaf path (shared handles: Arc bumps, no transcript deep
+    // clone). A linear session's path is its file order — the order the full
+    // builder reads — and a paged manager's path starts at the tail window.
+    let branch = session.branch_path_shared(None);
+    let cached_index = branch
+        .iter()
+        .position(|item| item.entry().id() == Some(prefix.leaf.as_str()))?;
+    // This prompt always appended its own user row first, so an empty tail
+    // means the cache is being asked about a state it was not built for.
+    let new_entries = branch.get(cached_index + 1..)?;
+    if new_entries.is_empty() {
+        return None;
+    }
+    // The linear invariant the full builder enforces by re-reading: every row
+    // chains onto the previous one, and only plain messages and state rows
+    // exist in the delta (a compaction / branch summary / custom message /
+    // context edit changes the meaning of already-projected rows and takes the
+    // full path, exactly like the builder's `Ok(None)`).
+    let mut expected_parent = prefix.leaf.as_str();
+    let mut row_bytes = 0u64;
+    for item in new_entries {
+        let file_entry: &FileEntry = item.entry();
+        if file_entry.parent_id() != Some(expected_parent) {
+            return None;
+        }
+        match file_entry {
+            FileEntry::Message(_)
+            | FileEntry::ThinkingLevelChange(_)
+            | FileEntry::ModelChange(_)
+            | FileEntry::Usage(_)
+            | FileEntry::Label(_)
+            | FileEntry::SessionInfo(_)
+            | FileEntry::Custom(_) => {}
+            _ => return None,
+        }
+        // The row's written size (`encode_entry_row` is `to_writer` + '\n'),
+        // so the on-disk stamp can prove no foreign row sits in between.
+        row_bytes = row_bytes.checked_add(serde_json::to_vec(file_entry).ok()?.len() as u64 + 1)?;
+        expected_parent = file_entry.entry_id();
+    }
+    // The manager's leaf must BE the last row, or the delta is not the path.
+    if session.leaf_id() != Some(expected_parent) {
+        return None;
+    }
+    let on_disk = std::fs::metadata(path).ok()?.len();
+    if on_disk != prefix.on_disk_len.checked_add(row_bytes)? {
+        return None;
+    }
+    for item in new_entries {
+        crate::session_manager::projection::push_entry_context_messages(
+            item.entry(),
+            &mut prefix.messages,
+        );
+    }
+    Some(prefix.messages)
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::*;
+    use pir_ai_types::StopReason;
+
+    #[test]
+    fn a_truncated_answer_is_a_failed_request_in_json_mode_too() {
+        // Text mode already warns and exits 1 for the same reason; the JSON
+        // path must agree (docs/cli.md: both modes report the same codes).
+        assert!(truncation_notice(StopReason::Length).is_some());
+        assert_eq!(json_terminal_exit_code(StopReason::Length), 1);
+    }
+
+    #[test]
+    fn a_terminal_error_and_a_normal_stop_keep_their_codes() {
+        assert_eq!(json_terminal_exit_code(StopReason::Error), 1);
+        assert_eq!(json_terminal_exit_code(StopReason::Stop), 0);
+    }
+}
+
+#[cfg(test)]
+mod paged_prefix_tests {
+    use super::*;
+    use crate::session_manager::SessionManager;
+    use pir_ai_types::{ContentBlock, TextContent, UserMessage, UserRole};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-print-onturn-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User(UserMessage {
+            role: UserRole::User,
+            content: vec![ContentBlock::Text(TextContent {
+                text: text.to_owned(),
+                text_signature: None,
+            })],
+            tools_added: None,
+            tools_removed: None,
+            sections: None,
+            timestamp: 1,
+        })
+    }
+
+    fn wire(messages: &[Message]) -> Vec<u8> {
+        serde_json::to_vec(messages).expect("serialize")
+    }
+
+    /// A depth-N session reopened through the paged (tail-window) reader, the
+    /// exact state print's widening path starts from.
+    fn paged_fixture(label: &str) -> (std::path::PathBuf, SessionManager) {
+        let dir = temp_dir(label);
+        let mut manager = SessionManager::create("C:\repo", &dir).expect("create session");
+        for turn in 0..6 {
+            manager
+                .append_message(user(&format!("turn {turn} {}", "x".repeat(512))))
+                .expect("append fixture turn");
+        }
+        let path = manager.path().to_path_buf();
+        drop(manager);
+        let manager = SessionManager::open_paged(&path, 512, 2).expect("open paged fixture");
+        assert!(manager.is_paged(), "the fixture must start as a tail window");
+        (dir, manager)
+    }
+
+    /// The per-turn cache must produce EXACTLY the full read's transcript:
+    /// same messages, same order, same timestamps (serialized byte equality).
+    #[test]
+    fn the_extended_prompt_context_is_byte_identical_to_a_full_read() {
+        let (dir, mut manager) = paged_fixture("identical");
+        let mut cache: Option<PagedPromptPrefix> = None;
+        // Turn 1 has no cache: the unchanged full read (the pre-change path).
+        manager.append_message(user("prompt 1")).expect("append");
+        let first = print_paged_prompt_context(&manager, &mut cache)
+            .expect("context")
+            .expect("paged context");
+        let full = manager
+            .build_paged_prompt_context()
+            .expect("full read")
+            .expect("paged session");
+        assert_eq!(wire(&first), wire(&full.messages), "first turn");
+        // Turns 2..4 extend the cached prefix; every byte must still match.
+        for turn in 2..5 {
+            manager
+                .append_message(user(&format!("prompt {turn}")))
+                .expect("append prompt");
+            let incremental = print_paged_prompt_context(&manager, &mut cache)
+                .expect("context")
+                .expect("paged context");
+            let full = manager
+                .build_paged_prompt_context()
+                .expect("full read")
+                .expect("paged session");
+            assert_eq!(
+                wire(&incremental),
+                wire(&full.messages),
+                "turn {turn} must match a full read byte-for-byte"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The extend itself (not just the wrapper) is the path compared above:
+    /// pin it directly, so a silent full-read fallback cannot pass the test.
+    #[test]
+    fn the_extend_alone_reproduces_the_full_read() {
+        let (dir, mut manager) = paged_fixture("extend");
+        manager.append_message(user("prompt 1")).expect("append");
+        let context = manager
+            .build_paged_prompt_context()
+            .expect("full read")
+            .expect("paged session");
+        let prefix = print_paged_prompt_prefix(&manager, &context.messages).expect("prefix");
+        manager.append_message(user("prompt 2")).expect("append");
+        let extended = print_extend_paged_prompt_context(&manager, prefix).expect("cache hit");
+        let full = manager
+            .build_paged_prompt_context()
+            .expect("full read")
+            .expect("paged session");
+        assert_eq!(wire(&extended), wire(&full.messages));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A context edit rewrites already-projected rows: the fast path must
+    /// refuse it and take the unchanged full-read/widen fallback.
+    #[test]
+    fn a_context_edit_forces_the_full_path() {
+        let (dir, mut manager) = paged_fixture("edit");
+        let first_id = manager.append_message(user("prompt 1")).expect("append");
+        let context = manager
+            .build_paged_prompt_context()
+            .expect("full read")
+            .expect("paged session");
+        let prefix = print_paged_prompt_prefix(&manager, &context.messages).expect("prefix");
+        manager
+            .append_context_edit(&first_id, Some(serde_json::json!("redacted")))
+            .expect("append edit");
+        manager.append_message(user("prompt 2")).expect("append");
+        assert!(
+            print_extend_paged_prompt_context(&manager, prefix).is_none(),
+            "a context edit must not be served from the append-only cache"
+        );
+        // The full builder agrees: this shape is not the linear transcript.
+        assert!(manager
+            .build_paged_prompt_context()
+            .expect("full read")
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

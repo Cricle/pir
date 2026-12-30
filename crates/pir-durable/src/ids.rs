@@ -76,6 +76,27 @@ impl<K: IdKind> std::hash::Hash for Id<K> {
     }
 }
 
+/// The largest integer the wire format carries EXACTLY: JavaScript's
+/// `Number.MAX_SAFE_INTEGER` (2^53 − 1).
+///
+/// IDs and commit sequences cross the JSON boundary as bare numbers, and every
+/// JavaScript reader (including the TypeScript session and `JSON.parse`)
+/// represents an integer exactly only up to this bound. A larger value would
+/// silently change when read back, so the decoding boundary rejects it instead
+/// of accepting a number no reader can reproduce.
+pub const MAX_WIRE_INTEGER: i64 = (1 << 53) - 1;
+
+/// Reject a decoded number outside ±[`MAX_WIRE_INTEGER`].
+fn check_wire_integer<E: serde::de::Error>(value: i64, what: &str) -> Result<i64, E> {
+    if (-MAX_WIRE_INTEGER..=MAX_WIRE_INTEGER).contains(&value) {
+        Ok(value)
+    } else {
+        Err(E::custom(format!(
+            "{what} {value} is outside the wire-safe integer range ±{MAX_WIRE_INTEGER}"
+        )))
+    }
+}
+
 impl<K: IdKind> Id<K> {
     /// Wrap a trusted numeric allocation or decoding boundary value.
     pub const fn from_raw(value: i64) -> Self {
@@ -90,9 +111,18 @@ impl<K: IdKind> Id<K> {
         self.value
     }
 
-    /// The next identifier in numeric order.
-    pub const fn next(self) -> Self {
-        Self::from_raw(self.value.saturating_add(1))
+    /// The next identifier in numeric order, or `None` at the wire ceiling.
+    ///
+    /// The ceiling is [`MAX_WIRE_INTEGER`], not `i64::MAX`. The previous
+    /// `saturating_add(1)` silently REPEATED the value once the bound was
+    /// reached, so an exhausted allocator handed out a duplicate identifier
+    /// instead of failing.
+    pub const fn next(self) -> Option<Self> {
+        if self.value >= MAX_WIRE_INTEGER {
+            None
+        } else {
+            Some(Self::from_raw(self.value + 1))
+        }
     }
 }
 
@@ -110,7 +140,9 @@ impl<K: IdKind> Serialize for Id<K> {
 
 impl<'de, K: IdKind> Deserialize<'de> for Id<K> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        i64::deserialize(deserializer).map(Self::from_raw)
+        let value = i64::deserialize(deserializer)?;
+        check_wire_integer::<D::Error>(value, "id")?;
+        Ok(Self::from_raw(value))
     }
 }
 
@@ -180,9 +212,17 @@ impl Seq {
         self.0
     }
 
-    /// The next sequence in numeric order.
-    pub const fn next(self) -> Self {
-        Self(self.0.saturating_add(1))
+    /// The next sequence in numeric order, or `None` at the wire ceiling.
+    ///
+    /// A duplicate sequence makes the jsonl log fail recovery forever
+    /// ("Commit sequence does not strictly increase"), so exhausting the
+    /// sequence space must fail at the allocator, never repeat a value.
+    pub const fn next(self) -> Option<Self> {
+        if self.0 >= MAX_WIRE_INTEGER {
+            None
+        } else {
+            Some(Self(self.0 + 1))
+        }
     }
 }
 
@@ -200,11 +240,67 @@ impl Serialize for Seq {
 
 impl<'de> Deserialize<'de> for Seq {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        i64::deserialize(deserializer).map(Self::from_raw)
+        let value = i64::deserialize(deserializer)?;
+        check_wire_integer::<D::Error>(value, "commit sequence")?;
+        Ok(Self(value))
     }
 }
 
 /// Apply the erased commit-sequence brand at a trusted storage boundary.
 pub const fn seq_from_number(value: i64) -> Seq {
     Seq::from_raw(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_stops_at_the_wire_ceiling_instead_of_repeating() {
+        assert_eq!(
+            Seq::from_raw(MAX_WIRE_INTEGER - 1).next(),
+            Some(Seq::from_raw(MAX_WIRE_INTEGER)),
+            "the increment below the ceiling must advance"
+        );
+        assert_eq!(
+            Seq::from_raw(MAX_WIRE_INTEGER).next(),
+            None,
+            "a sequence increment at the ceiling must fail, never repeat the value \
+             (a duplicate Seq is unrecoverable)"
+        );
+        assert_eq!(
+            DocumentId::from_raw(MAX_WIRE_INTEGER).next(),
+            None,
+            "an id increment at the ceiling must fail, never hand out a duplicate"
+        );
+        assert_eq!(
+            DocumentId::from_raw(41).next(),
+            Some(DocumentId::from_raw(42))
+        );
+    }
+
+    #[test]
+    fn decoding_rejects_numbers_javascript_cannot_represent_exactly() {
+        assert_eq!(MAX_WIRE_INTEGER, 9_007_199_254_740_991);
+        assert!(serde_json::from_str::<Seq>(&MAX_WIRE_INTEGER.to_string()).is_ok());
+        assert!(serde_json::from_str::<DocumentId>(&MAX_WIRE_INTEGER.to_string()).is_ok());
+
+        let above = (MAX_WIRE_INTEGER + 1).to_string();
+        let error = serde_json::from_str::<Seq>(&above).expect_err("sequence above the ceiling");
+        assert!(
+            error.to_string().contains("wire-safe"),
+            "a hostile sequence must fail with the typed bound error, got: {error}"
+        );
+        let error =
+            serde_json::from_str::<DocumentId>(&above).expect_err("id above the ceiling");
+        assert!(
+            error.to_string().contains("wire-safe"),
+            "a hostile id must fail with the typed bound error, got: {error}"
+        );
+        let below = (-(MAX_WIRE_INTEGER + 1)).to_string();
+        assert!(
+            serde_json::from_str::<DocumentId>(&below).is_err(),
+            "a negative id below the ceiling is rejected too"
+        );
+    }
 }

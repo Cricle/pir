@@ -290,12 +290,14 @@ impl App {
         // so ctrl+o can expand the startup key list after construction; the
         // hints resolve from the LIVE keybinding registry (upstream `keyText`
         // over `getKeybindings()`, interactive-mode.ts:1021-1056).
+        let header_keybindings: Arc<std::sync::RwLock<(u64, Keybindings)>> =
+            Arc::new(std::sync::RwLock::new((0, keybindings.clone())));
         content.add_child(ExtensionHeaderSlot {
             builtin: Mutex::new(Vec::new()),
             show_builtin: show_startup_header,
             expanded: Arc::clone(&tools_expanded),
             built_for: Mutex::new(None),
-            keybindings: keybindings.clone(),
+            keybindings: Arc::clone(&header_keybindings),
             custom: Arc::clone(&factory_header),
         });
         content.add_child(AgentViewComponent {
@@ -540,6 +542,7 @@ impl App {
             autocomplete,
             autocomplete_max_visible,
             keybindings,
+            header_keybindings,
             extension_widgets_above: widgets_above,
             extension_widgets_below: widgets_below,
             factory_widgets,
@@ -603,9 +606,8 @@ impl App {
             ext,
             ext_dispatcher,
             native_commands: Arc::new(Mutex::new(Vec::new())),
-            native_shortcuts: Arc::new(Mutex::new(Vec::new())),
+            plugin_shortcuts: Arc::new(Mutex::new(PluginShortcuts::default())),
             session: None,
-            extension_shortcuts: Arc::new(Mutex::new(Vec::new())),
             session_dir,
             scoped_refs: Arc::new(Mutex::new(Vec::new())),
             branch_summary_abort: Arc::new(Mutex::new(None)),

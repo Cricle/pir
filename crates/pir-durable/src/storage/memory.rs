@@ -16,7 +16,7 @@
 
 use crate::delta::apply_immutable_batches;
 use crate::errors::{StorageError, StorageRequestError};
-use crate::ids::{ConversationId, DocumentId, EntryId, Seq, SubmissionId, TaskId};
+use crate::ids::{ConversationId, DocumentId, EntryId, Seq, SubmissionId, TaskId, MAX_WIRE_INTEGER};
 use crate::storage::scan::{page_of_owned, scan_start, ScanStart};
 use crate::types::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
@@ -156,7 +156,14 @@ impl MemoryStorage {
     /// records, so the backend journals them separately).
     pub(crate) async fn seed_minted_id(&self, id: i64) {
         let mut inner = self.inner.lock().await;
-        inner.next_id = inner.next_id.max(id.saturating_add(1));
+        // Only the largest ID the wire format can carry may raise the
+        // watermark, and it raises it to the first ID PAST the ceiling so the
+        // exhausted state is explicit. The previous `id.saturating_add(1)` at
+        // `i64::MAX` seeded exactly the exhausted value: `mint_id` returned it
+        // and then failed its own `checked_add`, wedging the store one ID below
+        // exhaustion instead of clamping the corrupt journal line away.
+        let seeded_next = id.clamp(0, MAX_WIRE_INTEGER).saturating_add(1);
+        inner.next_id = inner.next_id.max(seeded_next);
     }
 
     /// Validate and detach one commit without changing observable state.
@@ -167,7 +174,19 @@ impl MemoryStorage {
         &self,
         writes: Vec<StorageWrite>,
     ) -> Result<PreparedCommit, StorageError> {
-        let seq = Seq::from_raw(self.inner.lock().await.next_seq);
+        let seq = {
+            let inner = self.inner.lock().await;
+            // The ceiling is the wire-safe integer, not `i64::MAX`: a sequence
+            // above it cannot be read back exactly (and would be rejected on
+            // the next recovery), so exhausting the space must fail the commit
+            // rather than write a number no reader can reproduce.
+            if inner.next_seq > MAX_WIRE_INTEGER {
+                return Err(StorageError::Io(
+                    "Memory sequence space is exhausted".to_owned(),
+                ));
+            }
+            Seq::from_raw(inner.next_seq)
+        };
         self.prepare_commit_at(writes, seq).await
     }
 
@@ -1077,15 +1096,18 @@ impl Storage for MemoryStorage {
             let watermark = match inner.state.record_types.keys().copied().max() {
                 Some(max) => max
                     .checked_add(1)
+                    .filter(|next| *next <= MAX_WIRE_INTEGER + 1)
                     .ok_or_else(|| StorageError::Io("Memory ID space is exhausted".to_owned()))?,
                 None => 2,
             };
             inner.next_id = inner.next_id.max(watermark);
+            // The ceiling is the wire-safe integer, not `i64::MAX`: an ID a
+            // JavaScript reader cannot represent exactly must never be minted.
+            if inner.next_id > MAX_WIRE_INTEGER {
+                return Err(StorageError::Io("Memory ID space is exhausted".to_owned()));
+            }
             let id = inner.next_id;
-            inner.next_id = inner
-                .next_id
-                .checked_add(1)
-                .ok_or_else(|| StorageError::Io("Memory ID space is exhausted".to_owned()))?;
+            inner.next_id = id + 1;
             Ok(id)
         })
     }

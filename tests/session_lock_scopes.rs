@@ -299,9 +299,15 @@ async fn paged_compaction_releases_the_shared_session_lock() {
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
     let gate = Arc::new((StdMutex::new(false), Condvar::new()));
     let calls = Arc::new(AtomicUsize::new(0));
+    // The summarizer refuses a model whose window cannot hold its fixed
+    // budget (4096 context safety + 1024 framing + 1024 summary output + 256
+    // chunk = 6400; `pir-compaction`'s `summarizer_window_error`), so the old
+    // 10-token fixture never reached the provider. Keep a workable window and
+    // carve the threshold gate (window - reserve = 1 token) below the content
+    // floor instead: compaction still fires and the provider is called.
     let mut registry = ProviderRegistry::default();
     registry.set_provider(Arc::new(BlockingSummaryProvider {
-        model: test_model(10),
+        model: test_model(8_192),
         started: started_tx,
         gate: Arc::clone(&gate),
         calls: Arc::clone(&calls),
@@ -309,10 +315,10 @@ async fn paged_compaction_releases_the_shared_session_lock() {
     let hook = print_compaction_hook(pir::coding_agent::print::PrintCompactionInputs {
         config: CompactionConfig {
             enabled: true,
-            reserve_tokens: 1,
+            reserve_tokens: 8_191,
             keep_recent_tokens: 1,
         },
-        model: test_model(10),
+        model: test_model(8_192),
         registry: Arc::new(registry),
         api_key: None,
         thinking_level: ThinkingLevel::Off,

@@ -162,6 +162,17 @@ pub fn skip_without_nextest(test_name: &str) -> bool {
     )
 }
 
+/// [`skip_unless_exclusive_process`] for the tool-output budget variables
+/// (`PIR_TOOL_OUTPUT_MAX_BYTES` / `_LINES`): a pinned budget is read by every
+/// concurrently running tool suite in the same process.
+pub fn skip_without_nextest_output_budget(test_name: &str) -> bool {
+    skip_unless_exclusive_process(
+        test_name,
+        "PIR_ALLOW_SHARED_PROCESS_TOOL_OUTPUT_BUDGET",
+        "pins the process-wide tool output budget and would break every concurrently running          tool suite",
+    )
+}
+
 /// [`skip_unless_exclusive_process`] for the `HOME` variable.
 pub fn skip_without_nextest_home(test_name: &str) -> bool {
     skip_unless_exclusive_process(

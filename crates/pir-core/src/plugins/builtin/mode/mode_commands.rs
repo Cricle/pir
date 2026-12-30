@@ -202,6 +202,31 @@ pub(super) fn resume_auto_lane_selection(state: &ModeState) -> CommandOutcome {
     }
 }
 
+/// `--plan` startup: enter plan mode once, when the first session binds.
+///
+/// A process-global one-shot is deliberate: the mode plugin is per session and
+/// a process-mode subagent inherits the environment, so a per-plugin flag
+/// would re-enter plan inside every worker. `process.rs` removes the variable
+/// across that boundary; the one-shot covers inline children.
+pub(super) fn apply_start_plan_mode(state: &ModeState) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static APPLIED: AtomicBool = AtomicBool::new(false);
+    if APPLIED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if std::env::var("PIR_START_PLAN").ok().as_deref() != Some("1") {
+        return;
+    }
+    if !state.knows_mode("plan") || !state.mode().is_normal() {
+        return;
+    }
+    apply_mode_with_notice(
+        state,
+        ModeId::new("plan"),
+        Some("Plan mode enabled by --plan. Investigate, then submit a plan for approval."),
+    );
+}
+
 pub(super) fn switch_mode(state: &ModeState, target: ModeId, force: bool) -> CommandOutcome {
     if state.mode() == target {
         let label = target.label().to_owned();
@@ -261,6 +286,11 @@ pub(super) fn switch_mode(state: &ModeState, target: ModeId, force: bool) -> Com
 
     state.reset_gate();
     let discarded = state.pending_approvals().len();
+    if discarded > 0 {
+        // This is the one path where a pending plan is genuinely abandoned;
+        // restore/shutdown clear the queue without rewriting the sidecar.
+        state.cancel_pending_plans();
+    }
     state.clear_approvals();
     let mut notice = mode_switch_message(state, &target);
     if discarded > 0 {
@@ -275,9 +305,12 @@ pub(super) fn switch_mode(state: &ModeState, target: ModeId, force: bool) -> Com
         target.label(),
         notice
     ));
+    // `apply_mode_with_notice` already posted the notice to the UI. Returning
+    // it as the outcome text as well made the TUI render the very same line
+    // twice (an Info notification plus the command's own Status line).
     CommandOutcome {
         ok: true,
-        error: Some(notice),
+        error: None,
     }
 }
 

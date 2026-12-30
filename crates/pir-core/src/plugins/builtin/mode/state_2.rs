@@ -17,6 +17,9 @@ impl ModeState {
             }
         }
         for record in expired {
+            if record.kind == ApprovalKind::Plan {
+                self.write_plan_decision(&record.id, "expired");
+            }
             self.journal_append(
                 JournalEvent::Approval {
                     id: record.id,
@@ -640,7 +643,16 @@ impl ModeState {
                 // its own; everything else without a judge row stays gated.
                 let judge_ok = reviewer_call_id.as_deref().is_some_and(|call_id| {
                     match subagent_result(payload, call_id) {
-                        Some(_) => judge_succeeded(payload, call_id, spec.judge_agent),
+                        // Two independent facts: the judge call completed
+                        // without an error, and the judge's own verdict was
+                        // PASS. A successful call that answered FAIL is proof
+                        // the work did NOT pass — treating it as "adjudicated"
+                        // let a model submit `pass` over a FAIL review and
+                        // settle Verified.
+                        Some(_) => {
+                            judge_succeeded(payload, call_id, spec.judge_agent)
+                                && judge_agent_passed(payload, call_id, spec.judge_agent)
+                        }
                         None => self.judge_pass_replayed.load(Ordering::SeqCst),
                     }
                 });
@@ -721,6 +733,19 @@ impl ModeState {
         // answer and needs no proof.
         if !record.pass {
             return None;
+        }
+        // A pass with no evidence rows is a claim with nothing behind it. The
+        // tool contract says a pass must cite at least one tool call per
+        // claim, so refuse the shape here as well (a model can reach this
+        // gate only through the tool, but the journal replay can restore an
+        // older submission).
+        if record.checks.is_empty() {
+            return Some(
+                "EVIDENCE GATE: a `pass` must include at least one `checks` row, and every row \
+                 must cite the tool-call ids whose results prove its claim. Re-run the work, \
+                 then submit again with those ids."
+                    .to_owned(),
+            );
         }
         let failing: Vec<String> = record
             .checks
@@ -928,4 +953,90 @@ fn judge_succeeded(payload: &Value, call_id: &str, judge_agent: &str) -> bool {
         .rev()
         .find(|row| row.get("agent").and_then(Value::as_str) == Some(judge_agent))
         .is_some_and(|row| !result_row_failed(row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cited_payload() -> Value {
+        serde_json::json!({
+            "context": {
+                "llmMessages": [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "toolCall", "id": "call_1", "name": "read", "arguments": {}}
+                        ]
+                    },
+                    {
+                        "role": "toolResult",
+                        "toolCallId": "call_1",
+                        "toolName": "read",
+                        "content": [{"type": "text", "text": "hello"}],
+                        "isError": false
+                    }
+                ]
+            }
+        })
+    }
+
+    fn judge_payload(first_line: &str) -> Value {
+        serde_json::json!({
+            "context": {
+                "llmMessages": [
+                    {
+                        "role": "toolResult",
+                        "toolCallId": "call_r",
+                        "toolName": "subagent",
+                        "content": [{"type": "text", "text": first_line}],
+                        "isError": false
+                    }
+                ]
+            }
+        })
+    }
+
+    /// V5-002: the tool contract says a `pass` must cite tool calls. A
+    /// submission with no rows is rejected with an accurate reason instead of
+    /// being graded (and burned as a nudge) later.
+    #[test]
+    fn a_pass_without_citations_is_rejected() {
+        let state = ModeState::new();
+        state.record_evidence(true, "looks done", Vec::new());
+        let reason = state
+            .grade_submission(
+                &serde_json::json!({"context": {"llmMessages": []}}),
+                "reviewer",
+            )
+            .expect("an uncited pass must be rejected");
+        assert!(reason.contains("checks"), "{reason}");
+    }
+
+    /// The conforming shape is accepted: one row, one finished cited call.
+    #[test]
+    fn a_pass_citing_a_finished_call_is_accepted() {
+        let state = ModeState::new();
+        state.record_evidence(
+            true,
+            "read back the file",
+            vec![EvidenceCheck {
+                claim: "the file exists".to_owned(),
+                tool_call_ids: vec!["call_1".to_owned()],
+                verdict: None,
+            }],
+        );
+        assert_eq!(state.grade_submission(&cited_payload(), "reviewer"), None);
+    }
+
+    /// F5 P1: the judge's own verdict is consulted. A successful reviewer call
+    /// whose text is FAIL is not evidence the work passed, and must not be
+    /// accepted behind a model-submitted `pass`.
+    #[test]
+    fn a_fail_judge_is_not_a_verdict() {
+        let failing = judge_payload("FAIL\nmissing answer.txt");
+        assert!(!judge_agent_passed(&failing, "call_r", "reviewer"));
+        let passing = judge_payload("PASS\nread back hello");
+        assert!(judge_agent_passed(&passing, "call_r", "reviewer"));
+    }
 }

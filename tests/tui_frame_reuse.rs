@@ -1741,9 +1741,29 @@ fn footer_canvas_path_drops_the_per_frame_row_vec() {
 /// in place. The floor remains an order of magnitude below the miss and well
 /// above the hit, so it still fails if the builder stops building or the memo
 /// stops saving it.
-const PRE_CACHE_HEADER_FLOOR: u64 = 500;
+///
+/// The header and combined floors were re-measured after the keybinding
+/// lookups moved onto the unified `pir_keymap` snapshot ([`Keybindings`]): the
+/// pre-snapshot `hint_key_text` went through
+/// `pir_core::config::keybindings::default_keys_for`, which BUILT the whole
+/// 24-id definitions table (`Vec<String>` of default keys per row, 51
+/// allocation events per call) before its `find` and then re-parsed every
+/// chord with `parse_key` — on EVERY hint lookup, so one 18-hint build paid
+/// that table 14 times (~850 events of pure waste). A snapshot lookup is a map
+/// probe plus one `Vec<KeyCombo>`: 4-6 events per hint under the same probe.
+/// The same build now costs: `expanded_key_hints` 91 events, the styled
+/// `ExpandedKeys` row 269, the `LiveHeaderLine` miss 270 (269 plus the padded
+/// row's 1) — while the memo hit is still exactly 0. The combined cold frame
+/// is 365 = 269 (header) + 74 (the footer's `render_footer`) + 7 (the
+/// hidden-thinking row) + 15 (the container's rows), and its steady frame is
+/// still 3 = the 2-event env read + 1. The floors below track the measured
+/// misses at roughly half: far above the hit (a cold frame that silently
+/// served a memo, or a header that stopped resolving its chords, still fails
+/// loudly) and far enough under the miss that a fixture tweak cannot make
+/// them flaky.
+const PRE_CACHE_HEADER_FLOOR: u64 = 150;
 const PRE_CACHE_FOOTER_FLOOR: u64 = 50;
-const PRE_CACHE_COMBINED_FLOOR: u64 = 1000;
+const PRE_CACHE_COMBINED_FLOOR: u64 = 200;
 
 /// The 18-chord startup line: a memo hit is free, and the stored row is the
 /// uncached builder's bytes.

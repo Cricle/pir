@@ -425,7 +425,10 @@ fn tool_selection_request_resolves_the_same_ways_as_the_shared_resolver() {
             case.no_tools,
             case.no_builtin_tools,
             &available_names,
-            BUILTIN,
+            // The request's own default base is the real DEFAULT_TOOL_NAMES
+            // (now including grep), so compare against the same base rather
+            // than the 4-name local fixture.
+            &pir::config::settings::DEFAULT_TOOL_NAMES,
         );
         assert_eq!(
             from_request, direct,
@@ -512,5 +515,23 @@ fn extension_plan_available_tools_matches_builtin_plan_available_tools() {
     assert!(
         from_plan.iter().any(|tool| tool.name == "subagent"),
         "an explicit builtin entry carries its builtin tools"
+    );
+}
+
+/// The default base includes the native `grep` tool. Without it a plain
+/// `pir print` offers only read/bash/edit/write, so a search request becomes
+/// `bash grep -r`, which bypasses `.gitignore` (measured: 231 s wasted walking
+/// `target/`/`.play` in acc1 r4). The registry-level end-to-end assertion lives
+/// in `background_model_tools::both_tools_are_registered_model_visible_and_default_active`.
+#[test]
+fn default_tool_names_include_the_native_grep_tool() {
+    let defaults = pir::config::settings::DEFAULT_TOOL_NAMES;
+    assert!(
+        defaults.contains(&"grep"),
+        "grep must be part of the default loadout: {defaults:?}"
+    );
+    assert!(
+        !pir::config::settings::is_tool_modifier("grep"),
+        "grep is a plain name, not a +name modifier"
     );
 }

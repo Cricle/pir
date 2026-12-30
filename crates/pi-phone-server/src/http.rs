@@ -216,13 +216,7 @@ async fn list_devices(
     };
     let devices = match state.store.list_devices(&auth.user_id) {
         Ok(devices) => devices,
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store-error",
-                &error.to_string(),
-            )
-        }
+        Err(error) => return store_error_response("list devices", error),
     };
     // `cursor` is the opaque offset emitted as `nextCursor` (same contract as
     // `/api/sessions`); `offset` is accepted for direct page addressing.
@@ -325,11 +319,7 @@ async fn push_subscribe(
         p256dh,
         auth_secret,
     ) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store-error",
-            &error.to_string(),
-        );
+        return store_error_response("upsert push subscription", error);
     }
     Json(json!({ "ok": true })).into_response()
 }
@@ -356,11 +346,7 @@ async fn push_unsubscribe(
         .remove_push_subscription(&auth.user_id, endpoint)
     {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(error) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store-error",
-            &error.to_string(),
-        ),
+        Err(error) => store_error_response("remove push subscription", error),
     }
 }
 
@@ -371,13 +357,7 @@ async fn push_subscriptions(State(state): State<AppState>, headers: HeaderMap) -
     };
     let subscriptions = match state.store.list_push_subscriptions(&auth.user_id) {
         Ok(rows) => rows,
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store-error",
-                &error.to_string(),
-            )
-        }
+        Err(error) => return store_error_response("list push subscriptions", error),
     };
     let rows: Vec<Value> = subscriptions
         .iter()
@@ -401,7 +381,23 @@ async fn create_device(
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let existing = state.store.list_devices(&auth.user_id).unwrap_or_default();
+    // Fail closed: a failing store used to read as "0 devices", so the quota
+    // passed and the next create succeeded once the DB recovered. A quota the
+    // relay cannot evaluate must refuse, not admit.
+    let existing = match state.store.list_devices(&auth.user_id) {
+        Ok(devices) => devices,
+        Err(error) => {
+            tracing::warn!(
+                user_id = %auth.user_id,
+                "device quota check failed; refusing create: {error}"
+            );
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store-unavailable",
+                "device quota cannot be verified right now",
+            );
+        }
+    };
     if existing
         .iter()
         .filter(|device| device.revoked_at.is_none())
@@ -420,13 +416,7 @@ async fn create_device(
             .create_device(&auth.user_id, &request.name, request.platform.as_deref())
         {
             Ok(device) => device,
-            Err(error) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store-error",
-                    &error.to_string(),
-                )
-            }
+            Err(error) => return store_error_response("create device", error),
         };
     let (token, _) = match state.store.create_token(
         &auth.user_id,
@@ -435,13 +425,7 @@ async fn create_device(
         Some(&device.id),
     ) {
         Ok(token) => token,
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store-error",
-                &error.to_string(),
-            )
-        }
+        Err(error) => return store_error_response("issue device token", error),
     };
     state
         .store
@@ -460,6 +444,11 @@ async fn delete_device(
     };
     match state.store.revoke_device(&auth.user_id, &id) {
         Ok(true) => {
+            // The revoke just revoked this device's tokens, but the per-frame
+            // liveness cache may still hold a `true` for them. Evict so the
+            // device's socket closes on its next frame instead of up to one
+            // TTL later.
+            state.invalidate_token_liveness();
             {
                 let mut registry = state.registry.write().await;
                 registry.unregister_device(&id, None);
@@ -512,11 +501,7 @@ async fn delete_device(
                 "device not found",
             ),
         },
-        Err(error) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store-error",
-            &error.to_string(),
-        ),
+        Err(error) => store_error_response("revoke device", error),
     }
 }
 
@@ -552,13 +537,7 @@ async fn list_sessions(
         query.device_id.as_deref(),
     ) {
         Ok(sessions) => sessions,
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store-error",
-                &error.to_string(),
-            )
-        }
+        Err(error) => return store_error_response("list sessions", error),
     };
     let has_more = sessions.len() > limit;
     sessions.truncate(limit);
@@ -587,11 +566,7 @@ async fn get_session(
             "session-not-found",
             "session not found",
         ),
-        Err(error) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store-error",
-            &error.to_string(),
-        ),
+        Err(error) => store_error_response("get session", error),
     }
 }
 
@@ -640,11 +615,7 @@ async fn delete_session(
             "session-not-found",
             "session not found",
         ),
-        Err(error) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store-error",
-            &error.to_string(),
-        ),
+        Err(error) => store_error_response("delete session", error),
     }
 }
 
@@ -664,7 +635,23 @@ async fn session_messages(
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let payload = match ws::request_agent(
+    // The agent answers `get_messages` with the complete transcript in one
+    // reply and the relay holds that reply until the page is sliced out, so
+    // concurrency is the only unbounded term here. Admission control caps how
+    // many transcripts one authenticated user can make the relay hold at once.
+    let Some(_transcript_slot) = state.try_acquire_transcript(&auth.user_id) else {
+        tracing::warn!(
+            user_id = %auth.user_id,
+            session_id = %id,
+            "transcript request refused: per-user in-flight limit reached"
+        );
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "transcript-busy",
+            "too many concurrent transcript requests",
+        );
+    };
+    let payload = match ws::request_agent_typed(
         &state,
         &auth.user_id,
         &id,
@@ -676,17 +663,9 @@ async fn session_messages(
         Ok(payload) => payload,
         Err(error) => {
             // A client-supplied id that does not exist (or belongs to an
-            // offline worker) is not a gateway failure.
-            let status = match error.as_str() {
-                "agent-offline" => StatusCode::SERVICE_UNAVAILABLE,
-                "session-not-found" => StatusCode::NOT_FOUND,
-                // `request_agent` fails closed when the store cannot verify
-                // the session; that is a relay-side failure, not a bad agent
-                // reply.
-                "store-error" => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            return error_response(status, &error, &error);
+            // offline worker) is not a gateway failure; the variant owns the
+            // status, the machine code and a fixed human message.
+            return agent_rpc_error_response(&error);
         }
     };
     // Move the messages array out of the owned agent reply instead of cloning
@@ -706,9 +685,13 @@ async fn session_messages(
         .skip(start)
         .take(before.saturating_sub(start))
         .collect();
+    let truncated = page.len() < total;
     Json(json!({
         "messages": page,
+        // `hasMore`: older messages remain before this page (page back with
+        // `before`). `truncated`: this body is a window, not the transcript.
         "hasMore": start > 0,
+        "truncated": truncated,
         "totalMessageCount": total,
     }))
     .into_response()
@@ -748,7 +731,7 @@ async fn list_models(
             "no online session",
         );
     };
-    match ws::request_agent(
+    match ws::request_agent_typed(
         &state,
         &auth.user_id,
         &session_id,
@@ -766,15 +749,7 @@ async fn list_models(
             Json(json!({ "models": data.get("models").cloned().unwrap_or(json!([])) }))
                 .into_response()
         }
-        Err(error) => {
-            // A relay-side store failure is not an agent-bad-gateway reply.
-            let status = if error == "store-error" {
-                StatusCode::INTERNAL_SERVER_ERROR
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            error_response(status, &error, &error)
-        }
+        Err(error) => agent_rpc_error_response(&error),
     }
 }
 
@@ -986,6 +961,32 @@ fn auth_error_response(error: AuthError) -> Response {
         AuthError::Origin => StatusCode::FORBIDDEN,
     };
     error_response(status, "unauthorized", &error.to_string())
+}
+
+/// Answer for a store failure inside an authenticated handler.
+///
+/// The full error goes to the log: a redb/serde error carries table names,
+/// serde diagnostics and absolute `data_dir` paths, and `push.rs` documents
+/// exactly that class of leak as the reason it drops response bodies ("an
+/// internal-response exfiltration primitive"). The client gets the stable
+/// `store-error` code and a constant message.
+fn store_error_response(operation: &'static str, error: impl std::fmt::Display) -> Response {
+    tracing::warn!(operation, "relay store failure: {error}");
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "store-error",
+        "internal relay error",
+    )
+}
+
+/// Answer for a failed agent RPC. `AgentRpcError` owns the status/code/message
+/// triple; this only renders it (and keeps store detail in the log).
+fn agent_rpc_error_response(error: &ws::AgentRpcError) -> Response {
+    if let ws::AgentRpcError::Store(inner) = error {
+        // Already logged by `request_agent_typed`; still never echo it.
+        tracing::debug!("agent rpc store failure: {inner}");
+    }
+    error_response(error.status(), error.code(), error.message())
 }
 
 pub fn error_response(status: StatusCode, code: &str, message: &str) -> Response {

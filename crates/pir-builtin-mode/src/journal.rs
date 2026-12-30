@@ -4,6 +4,23 @@
 //! resets the replayed state; later events are applied in order. The journal
 //! is small (tens of records per session), so it is rewritten as one snapshot
 //! when it exceeds [`MAX_JOURNAL_BYTES`] or at shutdown.
+//!
+//! Two replay rules are deliberately stricter than the live state, because
+//! the live state is allowed to be optimistic between two events while a
+//! replay must never *invent* a verdict:
+//!
+//! - `Delegation` events are classified against the judge the mode recorded
+//!   (`judge_agent`). A journal written before that field recorded no roles at
+//!   all; the built-in default judge is then used only when the event names it,
+//!   and a call with no identifiable judge is left unclassified rather than
+//!   guessed to be a worker (guessing bumped the generation and flipped the
+//!   phase for a plugin mode's judge-only call).
+//! - A `Review { pass: true }` is the model's own `submit_evidence`
+//!   submission, journaled before the settle gate reads the judge. It replays
+//!   as `VERIFIED` with `review_passed_generation` set only when the gate's
+//!   acceptance marker (`Phase { verified }`, written by `mark_verified` after
+//!   the judge passed) follows it; otherwise it replays as `REVIEW` with no
+//!   pass, so a resumed run needs a fresh verdict.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,13 +28,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::approvals::{now_ms, ApprovalKind, ApprovalRecord, ApprovalState};
+use super::plan_file::{plan_path, PlanFile};
 use super::settings::ModeSettings;
-use super::{ModeId, Phase};
+use super::{ModeId, Phase, DEFAULT_JUDGE_AGENT};
 
 const JOURNAL_SUFFIX: &str = ".foreman.jsonl";
 const JOURNAL_VERSION: u8 = 1;
 const MAX_JOURNAL_BYTES: u64 = 256 * 1024;
-const MAX_APPROVAL_HISTORY: usize = 64;
+/// Total approval records replayed. Mirrors the live plugin's
+/// `MAX_APPROVAL_RECORDS`: the replay and the live vector must agree, or a
+/// resume loses decisions (or keeps a stale queue) the other side made.
+const MAX_APPROVAL_HISTORY: usize = 256;
 
 /// Stable hash of a tool-call id. Evidence watermarks store hashes instead of
 /// raw ids so a long session's journal stays small. FNV-1a is used instead of
@@ -215,8 +236,48 @@ impl Default for JournalState {
     }
 }
 
+/// Replay-only bookkeeping that is not part of the persisted state.
+#[derive(Debug, Default)]
+struct ReplayScratch {
+    /// A `Review { pass: true }` not yet confirmed by the gate's
+    /// `Phase { verified }` acceptance marker. Kept off [`JournalState`] on
+    /// purpose: it is not durable (a snapshot never carries it) and must not be
+    /// mistaken for the accepted `review_passed_generation`.
+    pending_pass: Option<PendingPass>,
+}
+
+/// A model-submitted `pass`, provisionally. It names the call id the
+/// submission cited as the judge delegation; promotion to a replayed PASS also
+/// requires the journal to have recorded that call as the judge and the gate to
+/// have written its acceptance marker afterwards.
+#[derive(Debug)]
+struct PendingPass {
+    generation: u32,
+    call: String,
+}
+
+/// Trim terminal approval history down to [`MAX_APPROVAL_HISTORY`].
+///
+/// Mirrors the live plugin's `trim_approval_history` exactly: pending records
+/// are always kept (they are decisions the user still owes), and only the
+/// oldest terminal records are dropped to reach the cap.
+fn trim_approval_history(approvals: &mut Vec<ApprovalRecord>) {
+    if approvals.len() <= MAX_APPROVAL_HISTORY {
+        return;
+    }
+    let mut excess = approvals.len() - MAX_APPROVAL_HISTORY;
+    approvals.retain(|record| {
+        if excess > 0 && !record.is_pending() {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 impl JournalState {
-    fn apply(&mut self, event: JournalEvent) {
+    fn apply(&mut self, event: JournalEvent, replay: &mut ReplayScratch) {
         match event {
             JournalEvent::Snapshot {
                 mode,
@@ -246,7 +307,20 @@ impl JournalState {
                 self.last_worker_call = last_worker_call;
                 self.reviewer = reviewer;
                 self.nudges = nudges;
-                self.review_passed_generation = review_passed_generation;
+                // A pass is a verdict only when the gate accepted it, and
+                // acceptance is the VERIFIED phase (`mark_verified` sets the
+                // phase and then snapshots). The live field is also set on a
+                // bare `submit_evidence` (before the judge is consulted), so a
+                // shutdown snapshot of a rejected or not-yet-judged submission
+                // carries `review_passed_generation` with a non-VERIFIED phase;
+                // restoring that armed the resume gate over a FAIL. Legacy text
+                // modes journal no `Review` event, so their snapshot is the
+                // only acceptance record and it does have phase VERIFIED.
+                self.review_passed_generation = if self.phase == Phase::Verified {
+                    review_passed_generation
+                } else {
+                    None
+                };
                 self.active_contract = active_contract;
                 self.verification_passed_id = verification_passed_id;
                 self.verified_call = verified_call;
@@ -276,8 +350,10 @@ impl JournalState {
                 self.mode = ModeId::from_label(&mode);
                 self.settings = settings;
                 // The judge is what later `Delegation` events are classified
-                // against. Every mode event carries it; an older journal
-                // without the field keeps the built-in default.
+                // against. Current builds record it for every mode that has an
+                // evidence spec; `None` (a journal written before the field, or
+                // a mode with no evidence judge) falls back to the built-in
+                // default only when the delegation itself names it.
                 self.judge_agent = judge_agent;
             }
             JournalEvent::Delegation { call, agents, .. } => {
@@ -286,10 +362,29 @@ impl JournalState {
                 // worker's gate state, otherwise a resumed session would
                 // re-nudge a run that was already under review.
                 //
-                // A journal written before the judge was recorded on the Mode
-                // event is replayed with the built-in judge (`None`): the only
-                // such journals are foreman's, whose judge is `reviewer`.
-                let judge = self.judge_agent.as_deref().unwrap_or("reviewer");
+                // The judge is whatever the mode recorded on its
+                // `Mode`/`Snapshot` event (`judge_agent`). A journal written
+                // before that field existed recorded no roles at all; the only
+                // judge it can name is the built-in default, so the default is
+                // used exactly when the event names it. When neither the config
+                // nor the event identifies a judge, the call is left
+                // unclassified: the old `unwrap_or(DEFAULT_JUDGE_AGENT)`
+                // fallback treated a plugin mode's judge-only call as a worker,
+                // bumping the generation and flipping the phase — invalidating
+                // a review the journal had already accepted. The trade-off is
+                // that a legacy journal's worker call (which never names the
+                // judge) no longer bumps the replayed generation; such journals
+                // predate plugin modes and their live gate re-derives the
+                // generation from the transcript.
+                let judge = self.judge_agent.as_deref().or_else(|| {
+                    agents
+                        .iter()
+                        .any(|agent| agent.as_str() == DEFAULT_JUDGE_AGENT)
+                        .then_some(DEFAULT_JUDGE_AGENT)
+                });
+                let Some(judge) = judge else {
+                    return;
+                };
                 let has_worker = agents.iter().any(|agent| agent != judge);
                 let has_reviewer = agents.iter().any(|agent| agent == judge);
                 if has_worker {
@@ -315,25 +410,57 @@ impl JournalState {
                     self.phase = Phase::Review;
                 }
             }
-            JournalEvent::Review { pass, .. } => {
-                self.phase = if pass { Phase::Verified } else { Phase::Review };
-                if pass {
-                    self.review_passed_generation = Some(self.generation);
-                } else {
-                    self.review_passed_generation = None;
-                }
+            JournalEvent::Review { call, pass } => {
+                // A `pass` here is NOT yet a verdict. `record_evidence`
+                // journals the model's own `submit_evidence` at tool-call time,
+                // before the settle gate reads the judge, so a FAILED judge
+                // leaves a `Review { pass: true }` on disk. It becomes a
+                // replayable pass only when the gate's acceptance marker
+                // (`Phase { verified }`, written by `mark_verified` after
+                // `judge_agent_passed`) follows and the pass names the judge
+                // delegation the journal recorded (see the `Phase` arm).
+                replay.pending_pass = pass.then(|| PendingPass {
+                    generation: self.generation,
+                    call,
+                });
+                self.review_passed_generation = None;
+                self.phase = Phase::Review;
             }
             JournalEvent::Gate {
                 generation,
                 nudge,
                 phase,
             } => {
+                // A nudge means the gate asked for another turn: whatever
+                // submission preceded it was NOT accepted, so it must not
+                // survive a replay as a PASS. The live field stays set on a
+                // rejected submission, and the resumed settle then trusted it
+                // once the judge row was gone.
+                self.review_passed_generation = None;
+                replay.pending_pass = None;
                 self.generation = generation;
                 self.nudges = nudge;
                 self.phase = Phase::from_label(&phase).unwrap_or(Phase::Rework);
             }
             JournalEvent::Phase { phase } => {
-                self.phase = Phase::from_label(&phase).unwrap_or(self.phase);
+                let phase = Phase::from_label(&phase).unwrap_or(self.phase);
+                // The gate's acceptance marker. `mark_verified` writes the
+                // `Review` event and this phase back to back, so a pending
+                // pass is only promoted to a replayable PASS here, and only
+                // when it names the judge delegation the journal recorded
+                // (`reviewer`) and belongs to a real worker generation.
+                if phase == Phase::Verified {
+                    if let Some(pending) = replay.pending_pass.take() {
+                        let accepted = pending.generation == self.generation
+                            && self.generation > 0
+                            && !pending.call.is_empty()
+                            && self.reviewer.as_deref() == Some(pending.call.as_str());
+                        if accepted {
+                            self.review_passed_generation = Some(self.generation);
+                        }
+                    }
+                }
+                self.phase = phase;
             }
             JournalEvent::Approval {
                 id,
@@ -436,27 +563,14 @@ impl JournalState {
                         }
                     }
                 }
-                if self.approvals.len() > MAX_APPROVAL_HISTORY {
-                    // Evict the least useful record first: a decided worker
-                    // record, then any worker record, then the oldest of the
-                    // rest. Plan records — the only thing `plan_decision`
-                    // answers from — are evicted last.
-                    while self.approvals.len() > MAX_APPROVAL_HISTORY {
-                        let victim = self
-                            .approvals
-                            .iter()
-                            .position(|record| {
-                                record.kind == ApprovalKind::Worker && !record.is_pending()
-                            })
-                            .or_else(|| {
-                                self.approvals
-                                    .iter()
-                                    .position(|record| record.kind == ApprovalKind::Worker)
-                            })
-                            .unwrap_or(0);
-                        self.approvals.remove(victim);
-                    }
-                }
+                // Same policy as the live plugin's `trim_approval_history`:
+                // pending records are live decisions the user still owes and
+                // are never evicted; the oldest terminal records go first.
+                // The old replay preferred workers and then fell back to index
+                // 0, which in an all-plan history is the OLDEST plan — possibly
+                // a still-pending one — so a resumed session answered "not
+                // decided" for a plan the user was still being asked about.
+                trim_approval_history(&mut self.approvals);
             }
             JournalEvent::AllowanceConsumed { id } => {
                 self.allow_next_worker_ids.retain(|allowed| allowed != &id);
@@ -750,6 +864,7 @@ pub fn read_state(session_path: &Path) -> Option<JournalState> {
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     let mut state = JournalState::default();
+    let mut replay = ReplayScratch::default();
     let mut saw_event = false;
     for line in text.lines() {
         let line = line.trim();
@@ -763,7 +878,7 @@ pub fn read_state(session_path: &Path) -> Option<JournalState> {
         if record.v != JOURNAL_VERSION {
             continue;
         }
-        state.apply(record.event);
+        state.apply(record.event, &mut replay);
         saw_event = true;
     }
     saw_event.then_some(state)
@@ -991,6 +1106,19 @@ pub fn collect_shell_call_hashes(message: &serde_json::Value, hashes: &mut Vec<u
     }
 }
 
+/// Whether `id` is the plan of record: the approval id the plan sidecar names
+/// as its current one. The live plugin refuses to decide a plan whose id the
+/// sidecar no longer names (`plan_id_is_current`) — a revised submission
+/// replaced the plan the user was shown, and approving the old text executes
+/// work the user rejected. A missing sidecar is not a veto: journal-only hosts
+/// (tests, protocol shells) have no file.
+fn plan_is_current(session_path: &Path, id: &str) -> bool {
+    match PlanFile::read(&plan_path(session_path)) {
+        Ok(Some(plan)) => plan.approval.as_deref() == Some(id),
+        _ => true,
+    }
+}
+
 pub fn decide_approval_for_session(
     session_path: &Path,
     id: Option<&str>,
@@ -1009,6 +1137,7 @@ pub fn decide_approval_for_session(
         }
     }
     let mut decided = Vec::new();
+    let mut superseded = Vec::new();
     let state_name = if approved {
         ApprovalState::Approved
     } else {
@@ -1021,12 +1150,29 @@ pub fn decide_approval_for_session(
         if id.is_some_and(|id| id != record.id) {
             continue;
         }
+        // A superseded plan is not decidable even though its journal record is
+        // still pending: the sidecar names the plan of record (the live rule,
+        // state_0.rs `decide_approval`). Without this an approve-all installed
+        // the plan the user had replaced.
+        if record.kind == ApprovalKind::Plan && !plan_is_current(session_path, &record.id) {
+            superseded.push(record.id.clone());
+            continue;
+        }
         record.state = state_name;
         decided.push(record.clone());
     }
     if decided.is_empty() {
         return Err(match id {
+            Some(id) if !superseded.is_empty() => format!(
+                "approval {id} is superseded: the plan sidecar names a newer plan, so this \
+                 request is not decidable"
+            ),
             Some(id) => format!("approval not found or already decided: {id}"),
+            None if !superseded.is_empty() => format!(
+                "no decidable pending approvals in this session ({} superseded plan request(s) \
+                 left pending)",
+                superseded.len()
+            ),
             None => "no pending approvals in this session".to_owned(),
         });
     }
@@ -1081,16 +1227,15 @@ pub fn decide_approval_for_session(
         state.submitted_plan = None;
         // Carry the approved plan into an execution contract instead of
         // dropping it: the resumed Normal run must keep the acceptance criteria.
-        // The NEWEST decided plan wins. An approve-all can decide a superseded
-        // request alongside the current one, and the live path applies them in
-        // order with `set_active_contract` overwriting each time — so the
-        // detached path must agree, or the resumed run would execute the plan
-        // the user replaced.
-        if let Some(record) = decided
+        // Only the plan of record survived the filter above, so this is the
+        // plan the user was shown; the `created_at_ms` tie-break (not vector
+        // position) matches the live "latest decision wins" rule when the
+        // sidecar is absent and several plan records are decidable at once.
+        let plan_record = decided
             .iter()
-            .rev()
-            .find(|record| record.kind == ApprovalKind::Plan && record.plan.is_some())
-        {
+            .filter(|record| record.kind == ApprovalKind::Plan && record.plan.is_some())
+            .max_by_key(|record| record.created_at_ms);
+        if let Some(record) = plan_record {
             state.active_contract = record.plan.as_ref().map(|plan| ExecutionContract {
                 plan: plan.clone(),
                 verification: record.verification.clone(),

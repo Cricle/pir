@@ -6,7 +6,7 @@
 // definition lives in `session_manager::projection` (the projection applies
 // it when replaying summaries); re-exported here so the compaction module
 // reads them from one place.
-pub use crate::session_manager::projection::{
+pub use pir_ai_types::session::{
     BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX, COMPACTION_SUMMARY_PREFIX,
     COMPACTION_SUMMARY_SUFFIX,
 };

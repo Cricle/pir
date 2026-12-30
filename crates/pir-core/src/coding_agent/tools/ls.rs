@@ -3,7 +3,9 @@
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{format_size, truncate_head, DEFAULT_MAX_BYTES};
+use crate::coding_agent::truncate::{
+    format_size, tool_output_max_bytes, truncate_head,
+};
 
 use super::util::{display_path, path_error_message, workspace_path};
 
@@ -150,7 +152,10 @@ fn ls_result(
     unstatable_examples: &[String],
 ) -> ToolResult {
     let raw_output = results.join("\n");
-    let truncation = truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES);
+    // The shared configured byte budget (read/bash/powershell use the same
+    // accessor); the historical 50 KB applies whenever it is unset.
+    let max_bytes = tool_output_max_bytes();
+    let truncation = truncate_head(&raw_output, usize::MAX, max_bytes);
     // `details.truncation` embeds its own copy of the retained text (upstream
     // session-format parity), so build that JSON while `content` is still
     // whole, then MOVE the retained output into the result. Cloning here left
@@ -171,7 +176,7 @@ fn ls_result(
         );
     }
     if truncated {
-        notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+        notices.push(format!("{} limit reached", format_size(max_bytes)));
         details.insert(
             "truncation".to_owned(),
             truncation_details.unwrap_or(serde_json::Value::Null),

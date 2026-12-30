@@ -17,7 +17,7 @@ import { openModelPicker } from "./picker.js";
 import { el, state } from "./state.js";
 import { closeAllPages, closeSheet, openSheet, requestReview, requestTree } from "./sheet-navigation.js";
 import { newSessionWorkspacePath, renderSheet } from "./sheets-view.js";
-import { refreshAll, requestEarlierMessages, requestModeApprovalDecision, requestModeApprovals, requestModeSwitch, requestModels, requestModes, sendRpc } from "./transport.js";
+import { refreshAll, requestEarlierMessages, requestModeApprovalDecision, requestModeApprovals, requestModeSwitch, requestModels, requestModes, sendLocalCommand, sendRpc } from "./transport.js";
 import { applyTheme } from "./theme.js";
 import { autoResizeTextarea, copyText, showToast } from "./ui.js";
 
@@ -225,6 +225,7 @@ export function sheetButtonActionKey(button) {
     button.getAttribute("data-mode-approval-id") || "",
     button.getAttribute("data-mode-approval-approve") || "",
     button.getAttribute("data-mode-approval-deny") || "",
+    button.getAttribute("data-run-command") || "",
     button.getAttribute("data-delete-session-path") || "",
     button.getAttribute("data-review-jump") || "",
     button.getAttribute("data-search-jump") || "",
@@ -232,6 +233,17 @@ export function sheetButtonActionKey(button) {
 }
 
 export function handleSheetButtonAction(button) {
+  const panelCommand = button.getAttribute("data-run-command");
+  if (panelCommand) {
+    // TUI panels (/todos, /plan status, /foreman status) are native commands;
+    // send the slash-command directly and let the command-result page render
+    // the text, instead of routing it through the model.
+    state.lastSlashCommand = panelCommand;
+    if (!sendLocalCommand({ type: "slash-command", text: panelCommand })) {
+      showToast("Not connected to Pi.", "error");
+    }
+    return true;
+  }
   const reviewJump = button.getAttribute("data-review-jump");
   if (reviewJump) {
     jumpToMessage(reviewJump);
@@ -329,6 +341,7 @@ export function handleSheetButtonAction(button) {
   if (action === "stats") return sendRpc({ type: "get_session_stats" }), true;
   if (action === "models" || action === "thinking") return openModelPicker(), true;
   if (action === "mode") return openSheet("mode"), true;
+  if (action === "todos") return openSheet("todos"), true;
   if (action === "commands") return openSheet("commands"), true;
   if (action === "sessions") return openSheet("sessions"), true;
   if (action === "devices") {
@@ -665,7 +678,11 @@ export function handleSheetButtonAction(button) {
 
   const sessionPath = button.getAttribute("data-session-path");
   if (sessionPath) {
-    if (sendRpc({ type: "switch_session", sessionPath })) closeAllPages();
+    if (sendRpc({ type: "switch_session", sessionPath })) {
+      state.pendingLatestScroll = true;
+      state.pendingLatestSessionId = null;
+      closeAllPages();
+    }
     return true;
   }
 
@@ -752,6 +769,9 @@ function focusSessionNameInput() {
  * the one that keeps the field open so the user can fix it.
  */
 function saveSessionName() {
+  // Enter in the name field and the Save button both dispatch this; without a
+  // guard the same rename went out twice and produced two toasts.
+  if (state.sessionNameSaving) return;
   const input = el.sheetContent.querySelector("#session-name-input");
   const name = input instanceof HTMLInputElement ? input.value.trim() : "";
   if (!name) {
@@ -764,7 +784,9 @@ function saveSessionName() {
     renderSheet();
     return;
   }
+  state.sessionNameSaving = true;
   sendRpc({ type: "set_session_name", name });
+  window.setTimeout(() => { state.sessionNameSaving = false; }, 800);
   state.renamingSession = false;
   state.sessionNameDraft = "";
   renderSheet();

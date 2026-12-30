@@ -100,3 +100,17 @@ fn plain_text_without_tags_is_preserved() {
     assert_eq!(html_to_text("just text"), "just text");
     assert_eq!(html_to_text(""), "");
 }
+
+#[test]
+fn an_unclosed_heading_is_not_swallowed_by_the_html_close_tag() {
+    // A scraped document with an unclosed `<h1>`: the old `</h` search landed
+    // on `</html>` and folded the whole document into the heading title.
+    let text = html_to_text("<h1>Title<p>Body text</p></html>");
+    assert!(text.contains("Body text"), "{text}");
+    assert!(!text.contains("# Title Body"), "{text}");
+    assert!(!text.contains("</html>"), "{text}");
+
+    // A properly closed heading keeps working, with `</html>` after it.
+    let closed = html_to_text("<h1>Title</h1><p>Body</p></html>");
+    assert_eq!(closed, "# Title\n\nBody");
+}

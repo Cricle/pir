@@ -3,7 +3,7 @@
 // The full Sessions page stays one tap away in the footer.
 
 import { prepareSessionSelection } from "./commands.js";
-import { escapeHtml, sessionDisplayLabel } from "./formatters.js";
+import { escapeHtml, sessionDisplayLabel, sessionSavedLabel, sessionShortLabel } from "./formatters.js";
 import { icon } from "./icons.js";
 import { closeAllPages, openSheet } from "./sheet-navigation.js";
 import { el, state } from "./state.js";
@@ -49,13 +49,17 @@ function liveRow(session) {
       : session.isStreaming
         ? "working"
         : session.model?.name || "idle";
+  const deviceId = String(session.id || "").split(":")[0];
+  const device = (state.devices || []).find((entry) => entry.id === deviceId);
+  const shortLabel = sessionShortLabel(session);
+  const deviceLabel = device?.name && device.name !== shortLabel ? device.name : "";
   return `
     <button type="button" class="switcher-row${current ? " is-current" : ""}"
-      data-switch-live="${escapeHtml(session.id)}" role="option" aria-selected="${current}">
+      data-switch-live="${escapeHtml(session.id)}" role="option" aria-selected="${current}" title="${escapeHtml(sessionDisplayLabel(session))}">
       <span class="switcher-dot ${offline ? "offline" : session.hasPendingUiRequest ? "attention" : "online"}" aria-hidden="true"></span>
       <span class="switcher-main">
-        <span class="switcher-title">${escapeHtml(sessionDisplayLabel(session))}</span>
-        <span class="switcher-meta">${escapeHtml([status, session.kind === "parent" ? "cli" : "parallel"].filter(Boolean).join(" · "))}</span>
+        <span class="switcher-title">${escapeHtml(shortLabel)}</span>
+        <span class="switcher-meta">${escapeHtml([deviceLabel, status, session.kind === "parent" ? "cli" : "parallel"].filter(Boolean).join(" · "))}</span>
       </span>
       <span class="switcher-check">${current ? icon("check") : ""}</span>
     </button>
@@ -69,7 +73,7 @@ function savedRow(session) {
     <button type="button" class="switcher-row" data-switch-saved="${escapeHtml(session.path)}">
       <span class="switcher-dot saved" aria-hidden="true"></span>
       <span class="switcher-main">
-        <span class="switcher-title">${escapeHtml(session.name || session.firstMessage || session.id || "Session")}</span>
+        <span class="switcher-title">${escapeHtml(sessionSavedLabel(session))}</span>
         <span class="switcher-meta">${escapeHtml(meta)}</span>
       </span>
     </button>
@@ -80,7 +84,11 @@ export function renderSessionSwitcher() {
   const root = node();
   if (!root) return;
   const query = String(state.sessionSwitcherQuery || "").trim().toLowerCase();
-  const live = (state.activeSessions || []).filter((session) => matches(session, query));
+  // Same rule as the sidebar (app/shell.js): a session whose device is gone is
+  // not live. Keep only the session being viewed, even if it reads offline.
+  const live = (state.activeSessions || [])
+    .filter((session) => session.online !== false || session.id === state.activeSessionId)
+    .filter((session) => matches(session, query));
   const saved = (state.sessions || []).filter((session) => matches(session, query)).slice(0, 8);
 
   const list = el.sessionSwitcherList || root.querySelector("#session-switcher-list");
@@ -155,6 +163,9 @@ export function handleSessionSwitcherClick(event) {
   const path = target.getAttribute("data-switch-saved");
   if (path) {
     if (sendRpc({ type: "switch_session", sessionPath: path })) {
+      // The snapshot for the incoming session must land on its latest message.
+      state.pendingLatestScroll = true;
+      state.pendingLatestSessionId = null;
       closeSessionSwitcher();
       closeAllPages();
     }

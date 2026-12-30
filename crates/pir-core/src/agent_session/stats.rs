@@ -508,6 +508,17 @@ struct PreviousRequest {
     reported_cache: bool,
 }
 
+/// Prompt size for cache accounting: `input + cache_read + cache_write`,
+/// saturating. Usage rows come from providers and session logs, so a hostile
+/// or corrupt row at the counter ceiling must clamp rather than overflow
+/// (debug panic) or wrap (release).
+fn prompt_tokens_saturating(usage: &crate::ai::types::Usage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write)
+}
+
 /// Cumulative cache waste across the session (upstream `computeCacheWaste`).
 /// `price_cache_read` supplies the model's cache-read rate in $/MTok
 /// (upstream's `ModelPriceSource`); `None` means the pricing is unknown.
@@ -531,7 +542,7 @@ pub fn compute_cache_waste(
                     continue;
                 }
                 let usage = &usage_entry.usage;
-                let prompt_tokens = usage.input + usage.cache_read + usage.cache_write;
+                let prompt_tokens = prompt_tokens_saturating(usage);
                 if prompt_tokens > 0 {
                     prev = Some(PreviousRequest {
                         prompt_tokens,
@@ -544,12 +555,13 @@ pub fn compute_cache_waste(
                     continue;
                 };
                 let usage = &assistant.usage;
-                let prompt_tokens = usage.input + usage.cache_read + usage.cache_write;
+                let prompt_tokens = prompt_tokens_saturating(usage);
                 if let Some(previous) = &prev {
                     // A zero-cache turn only counts when cache activity was
                     // reported before.
                     let counts = prompt_tokens > 0
-                        && (usage.cache_read + usage.cache_write > 0 || previous.reported_cache);
+                        && (usage.cache_read.saturating_add(usage.cache_write) > 0
+                            || previous.reported_cache);
                     if counts {
                         let missed_tokens = previous
                             .prompt_tokens
@@ -558,7 +570,7 @@ pub fn compute_cache_waste(
                         if missed_tokens > CACHE_NOISE_FLOOR_TOKENS {
                             // Extra cost = missed tokens at the paid rate
                             // instead of the cache-read rate.
-                            let paid_tokens = usage.input + usage.cache_write;
+                            let paid_tokens = usage.input.saturating_add(usage.cache_write);
                             let paid_per_token = if paid_tokens > 0 {
                                 (usage.cost.input + usage.cost.cache_write) / paid_tokens as f64
                             } else {
@@ -571,7 +583,8 @@ pub fn compute_cache_waste(
                                     .unwrap_or(0.0)
                                     / 1_000_000.0
                             };
-                            totals.missed_tokens += missed_tokens;
+                            totals.missed_tokens =
+                                totals.missed_tokens.saturating_add(missed_tokens);
                             totals.missed_cost +=
                                 missed_tokens as f64 * (paid_per_token - read_per_token).max(0.0);
                             totals.miss_count += 1;
@@ -580,7 +593,7 @@ pub fn compute_cache_waste(
                 }
                 if prompt_tokens > 0 {
                     let reported = prev.as_ref().is_some_and(|p| p.reported_cache)
-                        || usage.cache_read + usage.cache_write > 0;
+                        || usage.cache_read.saturating_add(usage.cache_write) > 0;
                     prev = Some(PreviousRequest {
                         prompt_tokens,
                         reported_cache: reported,
@@ -591,4 +604,36 @@ pub fn compute_cache_waste(
         }
     }
     totals
+}
+
+#[cfg(test)]
+mod cache_waste_overflow {
+    use super::prompt_tokens_saturating;
+    use crate::ai::types::Usage;
+
+    /// A usage row at the counter ceiling: the pre-fix `input + cache_read +
+    /// cache_write` panicked here (`attempt to add with overflow`, debug) and
+    /// wrapped (release). It must clamp instead.
+    #[test]
+    fn prompt_tokens_saturates_at_u64_max() {
+        let usage = Usage {
+            input: u64::MAX,
+            cache_read: u64::MAX,
+            cache_write: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(prompt_tokens_saturating(&usage), u64::MAX);
+    }
+
+    #[test]
+    fn prompt_tokens_sums_normal_rows() {
+        let usage = Usage {
+            input: 10,
+            cache_read: 20,
+            cache_write: 30,
+            output: 40,
+            ..Default::default()
+        };
+        assert_eq!(prompt_tokens_saturating(&usage), 60);
+    }
 }

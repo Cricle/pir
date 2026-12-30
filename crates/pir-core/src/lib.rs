@@ -115,6 +115,23 @@
 // `docs/rustdoc.md`. Tighten to `deny` once `cargo doc` is clean.
 #![warn(rustdoc::broken_intra_doc_links)]
 
+// TLS backend selection. Cargo features are purely additive, so "exactly one
+// of `tls-native` / `tls-rustls`" can only be enforced with these guards. The
+// default profile carries `tls-native`; `tls-rustls` is an explicit opt-in
+// that drops OpenSSL entirely (see the manifest comment for the mapping).
+#[cfg(all(feature = "tls-native", feature = "tls-rustls"))]
+compile_error!(
+    "pir-core: features `tls-native` and `tls-rustls` are mutually exclusive. \
+     Enable exactly one: `tls-native` (default: OpenSSL/SChannel/Security.framework) \
+     or `tls-rustls` (rustls + aws-lc-rs, no OpenSSL)."
+);
+#[cfg(not(any(feature = "tls-native", feature = "tls-rustls")))]
+compile_error!(
+    "pir-core: no TLS backend selected. Enable exactly one of `tls-native` \
+     (default) or `tls-rustls`. With `--no-default-features`, add it explicitly, \
+     e.g. `--no-default-features --features tls-rustls`."
+);
+
 pub mod agent;
 pub mod agent_session;
 pub mod ai;

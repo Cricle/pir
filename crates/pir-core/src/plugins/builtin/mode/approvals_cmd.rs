@@ -40,7 +40,7 @@ pub(crate) async fn handle_approvals_command(state: &Arc<ModeState>, args: &str)
                 error: Some(format!("No pending approval `{id}`.")),
             };
         };
-        super::foreman::apply_decision(state, messages.as_deref(), &record, approved, None);
+        super::foreman::apply_decision(state, messages.as_deref(), &record, approved, None, false);
         return CommandOutcome {
             ok: true,
             error: Some(

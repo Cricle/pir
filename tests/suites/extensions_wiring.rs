@@ -987,7 +987,11 @@ mod shim_deflate {
             // (oldest evicted) and `__pir_releaseBashOperations` /
             // `__pir_bashOperationCount` let the host release an unexecuted
             // closure.
-            "3a7e9a8755afb26fab1a2ab5871813cf8cbde0d7827ba1f2bd9e02a390886b8b",
+            // KEYMAP-IDS (phase 3): `registerShortcut` canonicalizes its combo
+            // (lower case, fixed `ctrl+alt+shift+super` order, shared key
+            // aliases) and the dispatch entry resolves through the same
+            // canonical spelling, so the plugin host can dispatch by keymap id.
+            "33c58c7af09b995d7a948281202c34885d4fe1d355d711acc1328aa74d0f2be4",
         ),
         (
             "process_global_stub.js.txt",

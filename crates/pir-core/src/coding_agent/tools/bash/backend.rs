@@ -314,7 +314,16 @@ impl ShellCapture {
             // head/tail cuts). A UTF-8 character has at most three
             // continuation bytes, so the cut moves back at most three bytes.
             let mut backed = 0;
-            while excess < self.tail.len() && backed < 3 && (self.tail[excess] & 0xC0) == 0x80 {
+            // `excess > 0` is load-bearing: a tail that STARTS with
+            // continuation bytes (a small `keep`, or a chunk that began
+            // mid-character) walks the cut down to 0, and one more decrement
+            // would underflow — a panic in debug and an out-of-bounds index
+            // after the release wrap.
+            while excess > 0
+                && excess < self.tail.len()
+                && backed < 3
+                && (self.tail[excess] & 0xC0) == 0x80
+            {
                 excess -= 1;
                 backed += 1;
             }
@@ -484,5 +493,41 @@ impl ShellCapture {
             Some(serde_json::Value::Object(details))
         };
         Some(shell_update_payload(&view.content, details))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShellCapture;
+
+    /// The eviction cut backs over at most three continuation bytes. A tail
+    /// that starts with continuation bytes and a `keep` small enough for the
+    /// cut to reach byte 0 used to underflow (`excess -= 1` at 0): a debug
+    /// panic and, after the release wrap, an out-of-bounds index. The guard
+    /// must leave the capture intact instead of panicking.
+    #[test]
+    fn eviction_cut_at_offset_zero_does_not_underflow() {
+        let mut capture = ShellCapture::new(1);
+        // Three continuation bytes: the cut walks 2 -> 1 -> 0 and then stops.
+        capture.append(&[0xA0, 0xA1, 0xA2]);
+        assert_eq!(capture.tail.len(), 3, "the retained tail survives");
+        // A second append still works (no poisoned state, no spill written).
+        capture.append(&[0xA3]);
+        assert!(capture.tail.len() >= 3, "capture stays usable");
+    }
+
+    /// The same walk with a normal `keep`: a whole 3-byte character straddling
+    /// the cut is retained from its first byte (the P2-9 boundary rule), and
+    /// the evicted prefix is written to the spill file.
+    #[test]
+    fn eviction_cut_keeps_a_whole_character() {
+        let mut capture = ShellCapture::new(3);
+        // 8 bytes; the cut lands at 8-3 = 5, the last byte of the second '€'.
+        capture.append("A€€B".as_bytes());
+        assert!(
+            capture.tail_string().starts_with('€'),
+            "{}",
+            capture.tail_string()
+        );
     }
 }

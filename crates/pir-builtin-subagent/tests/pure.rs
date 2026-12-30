@@ -25,6 +25,39 @@ fn frontmatter_rules_reject_incomplete_documents() {
     assert!(parse_agent_markdown(text).is_some());
 }
 
+/// rv-subagent P3: one fence rule for agents and skills. The closing fence is
+/// any line whose `trim()` is `---`, so an indented or trailing-space fence —
+/// already accepted by `pir-core`'s skills parser — must not silently skip a
+/// valid agent file. Byte offsets still have to agree, including for CRLF and
+/// multibyte frontmatter.
+#[test]
+fn frontmatter_fence_rule_matches_the_skills_parser() {
+    // Trailing space on the closing fence.
+    let trailing = "---\nname: a\ndescription: d\n--- \nbody\n";
+    let (yaml, body) = split_frontmatter(trailing).expect("trailing-space fence");
+    assert_eq!(yaml, "name: a\ndescription: d\n");
+    assert_eq!(body, "body\n");
+    assert!(parse_agent_markdown(trailing).is_some());
+
+    // Indented closing fence, CRLF line endings.
+    let indented = "---\r\nname: a\r\ndescription: d\r\n  ---  \r\nbody\r\n";
+    let (yaml, body) = split_frontmatter(indented).expect("indented fence");
+    assert_eq!(yaml, "name: a\r\ndescription: d\r\n");
+    assert_eq!(body, "body\r\n");
+
+    // The last frontmatter line is multibyte: offsets must stay on char
+    // boundaries (a byte-counting close would slice through 描述).
+    let multibyte = "---\nname: demo\ndescription: 中文描述\n---\n正文\n";
+    let (yaml, body) = split_frontmatter(multibyte).expect("multibyte");
+    assert_eq!(yaml, "name: demo\ndescription: 中文描述\n");
+    assert_eq!(body, "正文\n");
+
+    // An opening fence with no closing one is not a frontmatter block, and a
+    // bare `---` with no line terminator cannot open one.
+    assert!(split_frontmatter("---\nname: demo\n").is_none());
+    assert!(split_frontmatter("---").is_none());
+}
+
 #[test]
 fn tool_lists_accept_both_yaml_spellings() {
     let string = serde_yaml::from_str("read, bash").expect("yaml");
@@ -37,8 +70,38 @@ fn tool_lists_accept_both_yaml_spellings() {
         parse_tool_list(&seq),
         Some(vec!["read".into(), "bash".into()])
     );
-    let empty = serde_yaml::from_str("3").expect("yaml");
-    assert_eq!(parse_tool_list(&empty), None);
+    let malformed = serde_yaml::from_str("3").expect("yaml");
+    assert_eq!(parse_tool_list(&malformed), None);
+}
+
+#[test]
+fn an_explicit_empty_tool_list_means_no_tools() {
+    // `tools: []` / `tools: ""` are the least-privilege contract the host
+    // applies as `--no-tools`; collapsing them into `None` ("use the default
+    // set") silently handed the child the FULL toolset.
+    let seq = serde_yaml::from_str("[]").expect("yaml");
+    assert_eq!(parse_tool_list(&seq), Some(Vec::new()));
+    let string = serde_yaml::from_str("\"\"").expect("yaml");
+    assert_eq!(parse_tool_list(&string), Some(Vec::new()));
+    let blank = serde_yaml::from_str("\"  \"").expect("yaml");
+    assert_eq!(parse_tool_list(&blank), Some(Vec::new()));
+
+    // End to end through the markdown frontmatter, both spellings.
+    for tools in ["[]", "\"\""] {
+        let text = format!("---\nname: a\ndescription: d\ntools: {tools}\n---\nbody");
+        let parsed = parse_agent_markdown(&text).expect("frontmatter");
+        assert_eq!(
+            parsed.tools,
+            Some(Vec::new()),
+            "`tools: {tools}` must declare zero tools"
+        );
+        let agents = builtin_agents_from(&[text.as_str()]);
+        assert_eq!(agents[0].tools, Some(Vec::new()));
+    }
+
+    // The key being ABSENT still means "the host's default set".
+    let text = "---\nname: a\ndescription: d\n---\nbody";
+    assert_eq!(parse_agent_markdown(text).expect("frontmatter").tools, None);
 }
 
 #[test]
@@ -208,27 +271,60 @@ fn retired_within_budget(retained: &serde_json::Value, cap: usize) -> bool {
     rows.len() == 1 || retained_budget_bytes(retained) <= cap
 }
 
-/// M12: the final message is NEVER dropped, even when it alone exceeds the
-/// budget and follows only a system message.
+/// M12: the final message is NEVER dropped by the budget loop.
+///
+/// rv-subagent P2: never dropping is not the same as unbounded. The final
+/// message's text block is capped at `FINAL_MESSAGE_TEXT_CAP` with a marker
+/// naming how much was omitted, so a one-element tail slice (every live
+/// partial and the settled `details`) still has an absolute bound.
 #[test]
-fn budget_trim_never_drops_the_final_message() {
-    use pir_builtin_subagent::{bounded_messages_json, PER_TASK_OUTPUT_CAP};
-    let huge = "y".repeat(PER_TASK_OUTPUT_CAP * 2);
+fn budget_trim_never_drops_the_final_message_but_caps_its_text() {
+    use pir_builtin_subagent::{
+        bounded_messages_json, FINAL_MESSAGE_TEXT_CAP, PER_TASK_OUTPUT_CAP,
+    };
+    let huge = "y".repeat(FINAL_MESSAGE_TEXT_CAP * 2);
     let messages = vec![
         json!({"role": "system", "content": [{"type": "text", "text": "s"}]}),
-        // The last assistant message keeps its full text, so this tail alone
-        // is over the cap; the loop must leave it alone.
         json!({"role": "assistant", "content": [{"type": "text", "text": huge}]}),
     ];
     let (retained, dropped) = bounded_messages_json(&messages);
     let rows = retained.as_array().expect("array");
     assert_eq!(rows.len(), 2, "nothing was dropped: {rows:#?}");
-    assert_eq!(dropped, 0);
+    assert_eq!(dropped, 0, "the final message is never dropped");
     assert_eq!(rows[1]["role"], "assistant");
+    let text = rows[1]["content"][0]["text"]
+        .as_str()
+        .expect("final text is a string");
     assert!(
-        rows[1]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.len() > PER_TASK_OUTPUT_CAP),
-        "the oversized final message is retained whole"
+        text.contains("characters omitted"),
+        "an over-cap final text must say it was cut: {}",
+        &text[text.len().saturating_sub(200)..]
+    );
+    // The head is 50 KiB chars; the marker adds the omitted count + reason.
+    assert!(
+        text.chars().count() <= FINAL_MESSAGE_TEXT_CAP + 256,
+        "the final text still carries {} chars",
+        text.chars().count()
+    );
+    // The whole retained payload is bounded too, not just the one string.
+    assert!(
+        retained_budget_bytes(&retained) <= PER_TASK_OUTPUT_CAP + 1024,
+        "the retained payload is {} bytes",
+        retained_budget_bytes(&retained)
+    );
+}
+
+/// A final message whose text fits keeps its exact bytes (the cap must not
+/// rewrite, trim or re-encode short answers).
+#[test]
+fn final_message_under_the_cap_is_unchanged() {
+    use pir_builtin_subagent::bounded_messages_json;
+    let messages = vec![json!({"role": "assistant",
+        "content": [{"type": "text", "text": "FINAL ANSWER"}]})];
+    let (retained, dropped) = bounded_messages_json(&messages);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        retained[0]["content"][0]["text"].as_str(),
+        Some("FINAL ANSWER")
     );
 }

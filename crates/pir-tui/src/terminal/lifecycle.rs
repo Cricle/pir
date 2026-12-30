@@ -140,6 +140,24 @@ pub fn termination_exit_code() -> Option<i32> {
     }
 }
 
+/// Explicit ANSI disables for the pointer-reporting and focus-reporting modes
+/// the outer terminal may still hold, written LAST on every teardown path
+/// (normal quit and panic/early restore).
+///
+/// `DisableMouseCapture` only restores the Windows CONSOLE input mode; conhost
+/// translates that into its own `ESC[?1003;1006l` and can emit
+/// `ESC[?1003;1006h` again when the console mode changes later in teardown
+/// (measured on the 120x40 ConPTY: the final capture carried two enables and
+/// one disable, leaving the host terminal in mouse-reporting mode after the
+/// process exited). The focus-reporting mode is not managed by crossterm at
+/// all, but the console session prologue enables it (`ESC[?1004h` observed as
+/// the first bytes a ConPTY child receives), so it is disarmed explicitly too.
+/// These are the sequences the OUTER terminal honors, and they are idempotent.
+pub fn reset_pointer_modes(out: &mut dyn Write) -> std::io::Result<()> {
+    out.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l")?;
+    out.flush()
+}
+
 /// Restore terminal state after a panic unwind too. `DisableMouseCapture`
 /// balances the fullscreen startup `EnableMouseCapture` — and is a harmless
 /// no-op in regular mode, which never captures the mouse (see the startup
@@ -170,6 +188,11 @@ pub fn cleanup_terminal() -> std::io::Result<()> {
     let _ = out.execute(Show);
     let _ = out.execute(DisableBracketedPaste);
     let _ = out.execute(DisableMouseCapture);
+    // After `DisableMouseCapture` (which restores the startup mode and so
+    // re-sets ENABLE_MOUSE_INPUT on ConPTY — measured 0x01f7), clear the bit
+    // again, then write the explicit pointer/focus disables last.
+    let _ = crate::stdin_buffer::disable_windows_mouse_input();
+    let _ = reset_pointer_modes(&mut out);
     raw.and(screen)
 }
 
@@ -338,3 +361,23 @@ pub(crate) fn install_panic_hook() {
 // ---------------------------------------------------------------------------
 // Worker bridge: the agent session runs on a dedicated thread.
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod pointer_mode_tests {
+    use super::reset_pointer_modes;
+
+    /// The teardown's LAST bytes must disable every pointer/focus reporting
+    /// mode a console session can leave behind (`?1000`/`?1002`/`?1003`/
+    /// `?1006`/`?1004`). ConPTY's child prologue enables focus reporting and
+    /// conhost re-emits the SGR mouse enable on a late mode change, so the
+    /// explicit disable is the only sequence the outer terminal honors.
+    #[test]
+    fn pointer_and_focus_modes_are_disabled_explicitly() {
+        let mut out: Vec<u8> = Vec::new();
+        reset_pointer_modes(&mut out).expect("in-memory write");
+        assert_eq!(
+            String::from_utf8(out).expect("ascii"),
+            "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l"
+        );
+    }
+}

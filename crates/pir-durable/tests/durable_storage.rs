@@ -1003,9 +1003,10 @@ async fn jsonl_reclaim_failure_removes_the_temporary_file() {
             "{\"format\":1}\n",
         )
         .await;
+        let leftover = reclaim_temp_names(&dir).await;
         assert!(
-            !dir.join("doc-1.jsonl.reclaim").exists(),
-            "a failed rewrite must not leave its temporary file behind (fsync={fsync})"
+            leftover.is_empty(),
+            "a failed rewrite must not leave its temporary file behind (fsync={fsync}): {leftover:?}"
         );
     }
     assert!(
@@ -1021,9 +1022,29 @@ async fn jsonl_reclaim_failure_removes_the_temporary_file() {
         std::fs::read_to_string(&target).expect("read target"),
         "new\n"
     );
-    assert!(!dir.join("doc-2.jsonl.reclaim").exists());
+    let leftover = reclaim_temp_names(&dir).await;
+    assert!(
+        leftover.is_empty(),
+        "a completed rewrite leaves no temporary: {leftover:?}"
+    );
 
     remove_dir(&dir).await;
+}
+
+/// Every reclaim temp name in `directory` (any per-attempt shape).
+async fn reclaim_temp_names(directory: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut entries = tokio::fs::read_dir(directory)
+        .await
+        .expect("list directory");
+    while let Some(entry) = entries.next_entry().await.expect("directory entry") {
+        if let Ok(name) = entry.file_name().into_string() {
+            if name.ends_with(pir_durable::storage::jsonl::RECLAIM_SUFFIX) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 #[tokio::test]
@@ -1652,8 +1673,21 @@ fn ids_and_sequences_serialize_as_numbers() {
     assert_eq!(serde_json::to_string(&entry_id).expect("id"), "42");
     let seq: Seq = seq_from_number(9);
     assert_eq!(serde_json::to_string(&seq).expect("seq"), "9");
-    assert_eq!(Seq::from_raw(1).next(), Seq::from_raw(2));
-    assert_eq!(entry_id.next().as_i64(), 43);
+    assert_eq!(
+        Seq::from_raw(1).next(),
+        Some(Seq::from_raw(2)),
+        "the increment below the wire ceiling advances"
+    );
+    assert_eq!(
+        entry_id.next().map(|id| id.as_i64()),
+        Some(43),
+        "the increment below the wire ceiling advances"
+    );
+    assert_eq!(
+        Seq::from_raw(pir_durable::ids::MAX_WIRE_INTEGER).next(),
+        None,
+        "an increment at the wire ceiling fails instead of repeating the value"
+    );
     let decoded: EntryId = serde_json::from_str("7").expect("decode");
     assert_eq!(decoded.as_i64(), 7);
 }

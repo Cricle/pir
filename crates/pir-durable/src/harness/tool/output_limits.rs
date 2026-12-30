@@ -373,23 +373,61 @@ pub struct Progress {
     pub(super) inner: Arc<ProgressInner>,
 }
 
+/// How long [`Progress::stop`] waits for an in-flight commit to settle.
+///
+/// A commit runs in a DETACHED task. If that task is dropped at an await point
+/// (runtime shutdown) or blocked forever inside the host write, nothing would
+/// ever clear `in_flight`, and `stop().await` — which every tool call awaits
+/// before it can settle — would wait forever. The deadline turns that hang into
+/// an honest timeout the caller can report.
+pub const PROGRESS_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(super) struct ProgressInner {
     pub(super) write: Arc<dyn Fn() -> BoxFuture<'static, Result<u64, String>> + Send + Sync>,
     pub(super) on_error: Arc<dyn Fn(String) + Send + Sync>,
     pub(super) min_interval_ms: u64,
     pub(super) now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub(super) stop_timeout: std::time::Duration,
     pub(super) state: Mutex<ProgressState>,
     pub(super) settled: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 pub(super) struct ProgressState {
+    /// Waiters for the NEXT commit (they arrived after the current one began,
+    /// or no commit is in flight).
     pub(super) waiters: Vec<Waiter>,
+    /// Waiters of the commit currently in flight. Kept in the shared state, not
+    /// moved into the spawned task, so a `stop()` timeout can settle them
+    /// instead of leaving their `mark_and_wait` receivers hanging.
+    pub(super) in_flight_waiters: Vec<Waiter>,
     pub(super) in_flight: bool,
     pub(super) pacing: bool,
     pub(super) next_at: i64,
     pub(super) dirty: bool,
     pub(super) stopped: bool,
+}
+
+/// What [`Progress::stop`] leaves for the caller to settle.
+pub struct StopOutcome {
+    /// Waiters the terminal commit must settle.
+    pub(super) waiters: Vec<Waiter>,
+    /// Whether an in-flight commit outlived the stop deadline. Its waiters were
+    /// NOT part of a commit that ran, so the caller must settle them with an
+    /// error instead of pretending the commit succeeded.
+    pub(super) timed_out: bool,
+}
+
+impl StopOutcome {
+    /// Whether the in-flight commit outlived the stop deadline.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    /// Take the waiters the caller must settle.
+    pub fn into_waiters(self) -> Vec<Waiter> {
+        self.waiters
+    }
 }
 
 impl Progress {
@@ -406,10 +444,24 @@ impl Progress {
                 on_error,
                 min_interval_ms,
                 now,
+                stop_timeout: PROGRESS_STOP_TIMEOUT,
                 state: Mutex::new(ProgressState::default()),
                 settled: tokio::sync::Notify::new(),
             }),
         }
+    }
+
+    /// Override how long [`Self::stop`] waits for an in-flight commit.
+    ///
+    /// The timeout lives in the shared inner state, which must still be unique,
+    /// so this only has an effect on a freshly built `Progress` (its only use:
+    /// tests that must not spend the production deadline).
+    #[must_use]
+    pub fn with_stop_timeout(mut self, timeout: std::time::Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.stop_timeout = timeout;
+        }
+        self
     }
 
     /// Schedule a commit.
@@ -442,9 +494,15 @@ impl Progress {
         receiver
     }
 
-    /// Stop committing and wait for the commit in flight; returns the waiters
-    /// the terminal commit must settle.
-    pub async fn stop(&self) -> Vec<Waiter> {
+    /// Stop committing and wait, BOUNDED, for the commit in flight; returns the
+    /// waiters the terminal commit must settle.
+    ///
+    /// The wait is bounded by [`PROGRESS_STOP_TIMEOUT`]: the commit runs in a
+    /// detached task, and a task dropped at an await point or wedged inside the
+    /// host write would otherwise make this wait — and therefore the tool call
+    /// awaiting it — hang forever. A deadline hit is reported in the outcome so
+    /// the caller can settle those waiters with an error instead of success.
+    pub async fn stop(&self) -> StopOutcome {
         {
             let mut state = self
                 .inner
@@ -453,9 +511,12 @@ impl Progress {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.stopped = true;
         }
-        loop {
+        let deadline = tokio::time::Instant::now() + self.inner.stop_timeout;
+        let timed_out = loop {
             let notified = self.inner.settled.notified();
             tokio::pin!(notified);
+            // Enable before the flag is read: a settle between the read and the
+            // await must not be lost.
             notified.as_mut().enable();
             let in_flight = self
                 .inner
@@ -464,18 +525,37 @@ impl Progress {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .in_flight;
             if !in_flight {
-                break;
+                break false;
             }
-            notified.await;
-        }
-        std::mem::take(
-            &mut self
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                // Re-check: the commit may have settled in the same tick the
+                // deadline expired.
+                let in_flight = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .in_flight;
+                break in_flight;
+            }
+        };
+        let waiters = {
+            let mut state = self
                 .inner
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .waiters,
-        )
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut waiters = std::mem::take(&mut state.waiters);
+            if timed_out {
+                // These belong to the commit that outlived the deadline. Settle
+                // them here (the caller sends the error) rather than leaving a
+                // `mark_and_wait` receiver hanging forever.
+                waiters.extend(std::mem::take(&mut state.in_flight_waiters));
+            }
+            waiters
+        };
+        StopOutcome { waiters, timed_out }
     }
 
     pub(super) fn schedule(&self) {
@@ -511,7 +591,7 @@ impl Progress {
     }
 
     pub(super) fn flush(&self) {
-        let waiters = {
+        {
             let mut state = self
                 .inner
                 .state
@@ -522,36 +602,226 @@ impl Progress {
             }
             state.dirty = false;
             state.in_flight = true;
-            std::mem::take(&mut state.waiters)
-        };
+            // Ownership of the waiters stays in the shared state; the commit
+            // task drains them under the lock when it finishes, and a
+            // `stop()` timeout can drain them if it never does.
+            state.in_flight_waiters = std::mem::take(&mut state.waiters);
+        }
         let inner = self.inner.clone();
         tokio::spawn(async move {
+            // `in_flight` is cleared by a DROP GUARD, not by the happy path
+            // only: a task dropped at an await point (runtime shutdown) or one
+            // unwinding out of a panicking `write` must still wake `stop()` and
+            // settle its waiters with an error.
+            let guard = FlushGuard {
+                inner: inner.clone(),
+            };
             let started = (inner.now)();
             let result = (inner.write)().await;
-            let mut state = inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = false;
-            match result {
-                Ok(bytes) => {
-                    let paced = bytes.saturating_mul(1000) / PROGRESS_BYTES_PER_SECOND;
-                    state.next_at = started + paced.max(inner.min_interval_ms) as i64;
-                    for waiter in waiters {
-                        let _ = waiter.send(Ok(()));
+            let waiters = {
+                let mut state = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &result {
+                    Ok(bytes) => {
+                        let paced = bytes.saturating_mul(1000) / PROGRESS_BYTES_PER_SECOND;
+                        state.next_at = started + paced.max(inner.min_interval_ms) as i64;
+                    }
+                    Err(_) => {
+                        state.next_at = started + inner.min_interval_ms as i64;
                     }
                 }
-                Err(error) => {
-                    state.next_at = started + inner.min_interval_ms as i64;
-                    for waiter in waiters {
-                        let _ = waiter.send(Err(error.clone()));
-                    }
-                    (inner.on_error)(error);
-                }
+                state.in_flight = false;
+                std::mem::take(&mut state.in_flight_waiters)
+            };
+            let error = result.as_ref().err().cloned();
+            let settled = result.clone().map(|_written| ());
+            for waiter in waiters {
+                let _ = waiter.send(settled.clone());
             }
-            drop(state);
+            // OUTSIDE the state mutex: `on_error` is host code, and an
+            // `on_error` that touches this `Progress` (`mark`/`stop`) would
+            // self-deadlock on the std mutex if it ran while the lock was held.
+            if let Some(error) = error {
+                (inner.on_error)(error);
+            }
+            drop(guard);
             inner.settled.notify_waiters();
             Progress { inner }.schedule();
         });
+    }
+}
+
+/// Settles an interrupted commit task: clears `in_flight`, settles its waiters
+/// with an error and wakes [`Progress::stop`] on EVERY exit that does not reach
+/// the task's normal completion — a panic inside the write or the future being
+/// dropped (runtime shutdown).
+///
+/// The normal path clears `in_flight` itself before this guard runs, so the
+/// guard is a no-op there.
+struct FlushGuard {
+    inner: Arc<ProgressInner>,
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        let abandoned = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.in_flight {
+                state.in_flight = false;
+                Some(std::mem::take(&mut state.in_flight_waiters))
+            } else {
+                None
+            }
+        };
+        if let Some(waiters) = abandoned {
+            for waiter in waiters {
+                let _ = waiter.send(Err(
+                    "the progress commit was interrupted before it settled".to_owned()
+                ));
+            }
+            self.inner.settled.notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    type WriteFn = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, String>> + Send + Sync>;
+
+    fn never_settles() -> WriteFn {
+        Arc::new(|| {
+            Box::pin(std::future::pending::<Result<u64, String>>())
+                as BoxFuture<'static, Result<u64, String>>
+        })
+    }
+
+    /// Pre-fix, `stop()` looped on `settled` with no deadline: a commit task
+    /// that was dropped at an await point or wedged in the host write left
+    /// `in_flight` set forever, and the tool call awaiting `stop()` hung with
+    /// it. The deadline makes that an honest, reported timeout.
+    #[tokio::test]
+    async fn stop_gives_up_on_a_commit_that_never_settles() {
+        let progress = Progress::new(
+            never_settles(),
+            Arc::new(|_message: String| {}),
+            0,
+            Arc::new(|| 0),
+        )
+        .with_stop_timeout(Duration::from_millis(50));
+        let waiter = progress.mark_and_wait();
+        let started = std::time::Instant::now();
+        let stopped = progress.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop() must be bounded, took {:?}",
+            started.elapsed()
+        );
+        assert!(stopped.timed_out(), "a wedged commit is a timeout");
+        let waiters = stopped.into_waiters();
+        assert_eq!(waiters.len(), 1, "the queued waiter is handed back");
+        for waiter in waiters {
+            let _ = waiter.send(Err("did not settle".to_owned()));
+        }
+        assert!(
+            waiter.await.expect("waiters settle").is_err(),
+            "waiters are settled with an error, never a fake success"
+        );
+    }
+
+    /// A commit task dropped at an await point (runtime shutdown) must clear
+    /// `in_flight`; the drop guard is the only writer that guarantees it.
+    #[test]
+    fn a_cancelled_commit_task_clears_in_flight() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut receiver = None;
+        let progress = runtime.block_on(async {
+            let progress = Progress::new(
+                never_settles(),
+                Arc::new(|_message: String| {}),
+                0,
+                Arc::new(|| 0),
+            )
+            .with_stop_timeout(Duration::from_millis(50));
+            let marked = progress.mark_and_wait();
+            receiver = Some(marked);
+            // Let the flush task start and park inside the write.
+            tokio::task::yield_now().await;
+            assert!(progress.inner.state.lock().unwrap().in_flight);
+            progress
+        });
+        // Dropping the runtime drops the parked commit task -> FlushGuard::drop.
+        drop(runtime);
+        let mut receiver = receiver.expect("marked");
+        assert!(
+            matches!(&receiver.try_recv(), Ok(Err(message)) if message.contains("interrupted")),
+            "an interrupted commit settles its waiter with an error, not a hang"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let stopped = runtime.block_on(progress.stop());
+        assert!(
+            !stopped.timed_out(),
+            "the cancellation guard cleared `in_flight`, so stop needs no timeout"
+        );
+    }
+
+    /// `on_error` is host code. Running it under the state mutex made any
+    /// `on_error` that touches this `Progress` (`mark`/`stop`) self-deadlock.
+    #[tokio::test]
+    async fn on_error_runs_with_the_state_lock_released() {
+        let slot: Arc<Mutex<Option<Arc<ProgressInner>>>> = Arc::new(Mutex::new(None));
+        let ran = Arc::new(AtomicBool::new(false));
+        let observed_locked = Arc::new(AtomicBool::new(false));
+        let slot_for_error = Arc::clone(&slot);
+        let ran_for_error = Arc::clone(&ran);
+        let locked_for_error = Arc::clone(&observed_locked);
+        let on_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |_message: String| {
+            ran_for_error.store(true, Ordering::SeqCst);
+            let inner = slot_for_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(inner) = inner {
+                // The exact lock `mark`/`stop`/`flush` take. `try_lock` (not
+                // `lock`) keeps a regression a clean assertion failure instead
+                // of a hung test.
+                if let Ok(state) = inner.state.try_lock() {
+                    drop(state);
+                } else {
+                    locked_for_error.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        let write: WriteFn = Arc::new(|| {
+            Box::pin(async { Err("boom".to_owned()) }) as BoxFuture<'static, Result<u64, String>>
+        });
+        let progress = Progress::new(write, on_error, 0, Arc::new(|| 0))
+            .with_stop_timeout(Duration::from_secs(2));
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&progress.inner));
+        progress.mark();
+        let stopped = progress.stop().await;
+        assert!(!stopped.timed_out(), "the failed commit settles at once");
+        assert!(ran.load(Ordering::SeqCst), "on_error ran");
+        assert!(
+            !observed_locked.load(Ordering::SeqCst),
+            "on_error ran while the state mutex was held"
+        );
     }
 }

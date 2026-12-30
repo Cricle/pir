@@ -1,0 +1,39 @@
+[package]
+name = "pir-compaction"
+# Version, edition, MSRV, license and repository all come from the workspace
+# anchor, exactly like every other member.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "pir's engine-free context-compaction policy: trigger/cut-point algorithms, the bounded chunk splitter, summarization prompts, the summarization engine and the evidence block"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+# `include` (not `exclude`): with an include list cargo never consults the VCS,
+# so local build trees and editor droppings can never leak into the .crate.
+include = ["/Cargo.toml", "/README.md", "/src/**"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "warn"
+disallowed_types = "warn"
+wildcard_dependencies = "warn"
+negative_feature_names = "warn"
+missing_const_for_thread_local = "allow"
+
+[dependencies]
+# The sole workspace edge: `Message`, `Model`, `Usage`, the Unicode-aware
+# estimators, the session entry types the cut-point view re-exports (`FileEntry`,
+# `StoredMessage`, `ContextEditEntry`) and the `CompleteFn` seam. Nothing here
+# can reach a session store, a filesystem or a terminal.
+pir-ai-types = { workspace = true }
+# The evidence block and the file-operation ledger read tool-call arguments.
+serde_json = "1"
+# Retry task-locals (`summarization_usage_sink`, the retry observer) and the
+# backoff timers of `complete_summarization_with_retry`.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing = "0.1"

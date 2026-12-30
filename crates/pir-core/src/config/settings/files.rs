@@ -79,178 +79,36 @@ pub(super) fn read_text_file_checked(path: &Path) -> std::io::Result<Option<Stri
     }
 }
 
-/// Bounded acquisition attempts for the settings-file lock (the same retry
-/// shape as the trust store's lock).
-const SETTINGS_LOCK_ATTEMPTS: u32 = 10;
-/// Delay between settings-lock acquisition attempts.
-const SETTINGS_LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// Bounded acquisition attempts for the settings-file lock (the shared
+/// advisory-lock shape).
+pub use crate::config::advisory_lock::{write_private_text_atomic, write_text_atomic};
+
 /// A lock older than this window is considered abandoned (its owner died
 /// mid-write) and is taken over, matching the trust store's stale-lock policy.
 const SETTINGS_LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
 
-/// RAII release for the settings-file lock. The owner token is checked on
-/// release: when another process took over a stale lock, the previous owner
-/// must not delete the new owner's lock.
-struct SettingsFileLock {
-    path: PathBuf,
-    token: String,
-}
-
-impl Drop for SettingsFileLock {
-    fn drop(&mut self) {
-        if fs::read_to_string(&self.path)
-            .ok()
-            .is_some_and(|contents| contents == self.token)
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Acquire an exclusive advisory lock on `path` (a sibling `<path>.lock`
 /// marker, upstream `proper-lockfile` equivalent) and run `f`, releasing
-/// afterwards. Retries up to 10 times with a 20ms delay before giving up and
-/// running `f` anyway (the write is last-writer-wins, matching degraded
-/// upstream behavior when locking is impossible). A lock left by a crashed
-/// owner is taken over after [`SETTINGS_LOCK_STALE_AFTER`] instead of slowing
-/// every later write for the rest of the installation's life. Shared with the
-/// other agent-dir file stores (models-store, trust).
+/// afterwards. The write is last-writer-wins, matching degraded upstream
+/// behavior when locking is impossible: a failed acquisition still runs `f`.
+/// Shared with the other agent-dir file stores (models-store, trust).
 pub fn with_settings_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     with_file_lock(path, f)
 }
 
 pub(super) fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    let lock_path = path.with_extension(format!(
-        "{}lock",
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| format!("{ext}."))
-            .unwrap_or_default()
-    ));
-    let token = format!(
-        "{}-{}",
-        std::process::id(),
-        LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut guard: Option<SettingsFileLock> = None;
-    for attempt in 0..SETTINGS_LOCK_ATTEMPTS {
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if file.write_all(token.as_bytes()).is_ok() {
-                    guard = Some(SettingsFileLock {
-                        path: lock_path.clone(),
-                        token,
-                    });
-                } else {
-                    let _ = fs::remove_file(&lock_path);
-                }
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Age alone used to decide this, so a live writer that was
-                // merely slow lost its lock. `lock_is_reclaimable` additionally
-                // requires the recorded owner pid to be gone (see the module
-                // docs); an unparseable legacy body keeps the age-only answer.
-                if super::reclaim_if_owner_is_gone(&lock_path, SETTINGS_LOCK_STALE_AFTER) {
-                    continue;
-                }
-                if attempt + 1 < SETTINGS_LOCK_ATTEMPTS {
-                    std::thread::sleep(SETTINGS_LOCK_RETRY_DELAY);
-                }
-            }
-            Err(_) => break,
+    match crate::config::advisory_lock::acquire(path, SETTINGS_LOCK_STALE_AFTER) {
+        Ok(guard) => {
+            let result = f();
+            drop(guard);
+            result
         }
+        // Locking is best effort here: a live holder for the whole retry
+        // window (or a filesystem that refuses the marker) must not lose the
+        // write. The atomic writer keeps a concurrent reader from seeing a
+        // torn file anyway.
+        Err(_) => f(),
     }
-    let result = f();
-    drop(guard);
-    result
-}
-
-/// Write `contents` to `path` atomically: serialize into a same-directory
-/// temp file, then rename it over the target. A crash mid-write leaves the
-/// previous contents intact, and a concurrent reader (another process loading
-/// settings) never observes a truncated document. On Unix the target's
-/// existing permission bits are carried over to the replacement (a newly
-/// created file otherwise gets the process default mode).
-pub fn write_text_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    write_text_atomic_impl(path, contents, None)
-}
-
-/// [`write_text_atomic`] for a file that may contain secrets (`auth.json`):
-/// a newly created file is `0o600` on Unix (an existing file keeps its mode).
-pub fn write_private_text_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    write_text_atomic_impl(path, contents, Some(0o600))
-}
-
-fn write_text_atomic_impl(
-    path: &Path,
-    contents: &str,
-    create_mode: Option<u32>,
-) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".to_owned());
-    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
-    let outcome = (|| {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mode = fs::metadata(path)
-                .ok()
-                .map(|metadata| {
-                    use std::os::unix::fs::PermissionsExt;
-                    metadata.permissions().mode() & 0o777
-                })
-                .or(create_mode)
-                .unwrap_or(0o666);
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(&temp_path)?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::Write;
-            let _ = create_mode;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-        }
-        // Same-directory rename is an atomic replace (POSIX rename; Windows
-        // `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`).
-        fs::rename(&temp_path, path)
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    outcome
 }
 
 /// Canonicalize a path for identity comparisons, stripping the Windows `\\?\`

@@ -1,5 +1,20 @@
 use super::*;
 
+/// One native (Rust-backed) plugin command as the TUI slash menu needs it.
+///
+/// `name` is the PRIMARY registration name; invocation aliases (`name:2`)
+/// stay routable through [`AgentSession::native_plugin_command_names`] but
+/// are not offered as menu rows. `argument_hint` is the exact syntax the
+/// handler accepts; `argument_completions` mirrors the JS wire marker so the
+/// TUI can advertise that a provider exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCommandSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub argument_hint: Option<String>,
+    pub argument_completions: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Extension command-context session actions (upstream print-mode.ts:78-100 /
 // rpc-mode.ts:322-344 `commandContextActions`)
@@ -111,6 +126,18 @@ pub enum SessionOrigin {
     /// An AgentSession-backed host (TUI / RPC / server / SDK): the live
     /// session id the host pushed to the runtime (`ctx.sessionId`); `None`
     /// for ephemeral (no session storage) runs.
+    ///
+    /// INVARIANT (enforced at the queue entry point, not one module away):
+    /// a `None` identity is process-shared, so
+    /// [`record_session_command_action`] REFUSES to queue under it — two
+    /// storage-less hosts could otherwise cross-claim each other's actions
+    /// (rv-core-a P2). Every real host either has an id or records nothing.
+    ///
+    /// The claim rule lives on the type itself ([`SessionOrigin::claims`]):
+    /// even an entry stamped with this identity by a site that bypassed the
+    /// queue entry point is claimed by NOBODY, so the invariant survives a
+    /// future recording path instead of depending on every caller checking
+    /// first.
     AgentSession { session_id: Option<String> },
 }
 
@@ -131,6 +158,34 @@ impl SessionOrigin {
             _ => SessionOrigin::AgentSession { session_id },
         }
     }
+
+    /// Whether an entry stamped `self` belongs to the host asking as `other`.
+    ///
+    /// The claim predicate is part of the TYPE, not of a caller's `==`: the
+    /// storage-less identity (`AgentSession { session_id: None }`) is
+    /// process-wide, so it claims nothing — not even itself. Two storage-less
+    /// hosts must never observe each other's `newSession`/`fork`
+    /// (rv-core-a P2), and expressing that here keeps the rule true for any
+    /// queue implementation, not just [`take_session_command_actions_for`].
+    /// [`record_session_command_action`] additionally REFUSES to queue under
+    /// that identity, so the property holds from both ends: an unclaimable
+    /// entry is never created, and one created anyway is never handed out.
+    pub fn claims(&self, other: &SessionOrigin) -> bool {
+        match (self, other) {
+            (SessionOrigin::Print, SessionOrigin::Print) => true,
+            (
+                SessionOrigin::AgentSession {
+                    session_id: Some(mine),
+                },
+                SessionOrigin::AgentSession {
+                    session_id: Some(theirs),
+                },
+            ) => mine == theirs,
+            // Every other pairing is either a different host family or the
+            // shared storage-less identity: never claimed.
+            _ => false,
+        }
+    }
 }
 
 /// One queued command-context action plus the host identity that owns it.
@@ -144,25 +199,56 @@ pub struct SessionCommandActionEntry {
 /// `commandAction` host function ([`record_session_command_action`]) and
 /// consumed by the session host ([`take_session_command_actions_for`]). Every
 /// entry carries the originating host's [`SessionOrigin`]. The queue is
-/// bounded: above the cap the OLDEST entry is dropped (the newest request per
-/// control surface wins, like a user repeating the request).
+/// bounded PER ORIGIN: a full host sub-queue rejects the new action with an
+/// error instead of evicting anything (another host's pending entries must
+/// never be dropped, and a host's own queued `switchSession` must not vanish
+/// under its own burst — rv-core-a P2).
 static SESSION_COMMAND_ACTIONS: Mutex<Vec<SessionCommandActionEntry>> = Mutex::new(Vec::new());
 
-/// Queue cap for recorded command-context actions: a host that never drains
-/// must not grow memory unboundedly.
+/// Per-origin queue cap for recorded command-context actions: a host that
+/// never drains must not grow memory unboundedly.
 const SESSION_COMMAND_ACTION_CAP: usize = 64;
 
 /// Record one extension command-context action for the OWNING session host to
 /// apply (called by the `commandAction` host function inside the JS runtime,
 /// stamped with the runtime's host identity).
-pub fn record_session_command_action(origin: SessionOrigin, action: SessionCommandAction) {
+///
+/// The queue is bounded PER ORIGIN (`SESSION_COMMAND_ACTION_CAP`): a burst from
+/// one host can never evict another host's pending `ctx.newSession` /
+/// `ctx.fork` / `ctx.switchSession` (the print fork guard below relies on a
+/// queued switch surviving). A host whose OWN sub-queue is full gets an error
+/// instead of a silent drop, so the extension can surface it (rv-core-a P2).
+pub fn record_session_command_action(
+    origin: SessionOrigin,
+    action: SessionCommandAction,
+) -> Result<(), String> {
+    // The type's single entry point enforces its identity invariant
+    // (rv-core-a P2): `AgentSession { session_id: None }` is a shared
+    // process-wide identity, so queueing under it would let one storage-less
+    // host claim another's `newSession`/`fork`. The rejection used to live in
+    // the extensions host fn only; doing it HERE means every future recording
+    // site (native service, harness) is safe by construction.
+    if matches!(&origin, SessionOrigin::AgentSession { session_id: None }) {
+        return Err(
+            "no attached session storage: a command-context action cannot be queued              under the shared storage-less session identity"
+                .to_owned(),
+        );
+    }
     let mut queue = SESSION_COMMAND_ACTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if queue.len() >= SESSION_COMMAND_ACTION_CAP {
-        queue.remove(0);
+    let pending = queue
+        .iter()
+        .filter(|entry| entry.origin.claims(&origin))
+        .count();
+    if pending >= SESSION_COMMAND_ACTION_CAP {
+        return Err(format!(
+            "the command-action queue for this host is full ({SESSION_COMMAND_ACTION_CAP} pending); \
+             the action was not recorded"
+        ));
     }
     queue.push(SessionCommandActionEntry { origin, action });
+    Ok(())
 }
 
 /// Take every recorded extension command-context action, in request order
@@ -182,13 +268,17 @@ pub fn take_session_command_actions() -> Vec<SessionCommandAction> {
 /// Take the recorded actions owned by `origin`, in request order. Actions
 /// belonging to OTHER hosts stay queued for their owner — a consumer can
 /// neither apply nor silently lose another host's recorded actions.
+///
+/// Ownership is [`SessionOrigin::claims`], the type's own predicate, so the
+/// shared storage-less identity can never claim an entry even if one were
+/// somehow queued (the recording entry point also refuses it).
 pub fn take_session_command_actions_for(origin: &SessionOrigin) -> Vec<SessionCommandActionEntry> {
     let mut queue = SESSION_COMMAND_ACTIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *queue)
         .into_iter()
-        .partition(|entry| &entry.origin == origin);
+        .partition(|entry| entry.origin.claims(origin));
     *queue = rest;
     mine
 }
@@ -1097,6 +1187,38 @@ impl AgentSession {
             .collect();
         specs.sort_by(|left, right| left.0.cmp(&right.0));
         specs.dedup_by(|left, right| left.0 == right.0);
+        specs
+    }
+
+    /// The slash-menu view of the native command set: PRIMARY names only,
+    /// with the dispatcher's argument hint and completion marker.
+    ///
+    /// [`Self::native_plugin_command_specs`] also carries `name:2` invocation
+    /// aliases for routing; those must not appear as selectable menu rows
+    /// (a duplicate registration would otherwise surface `/foo:2`).
+    pub fn native_plugin_command_specs_full(&self) -> Vec<NativeCommandSpec> {
+        let Some(plugins) = &self.plugins else {
+            return Vec::new();
+        };
+        let mut specs: Vec<NativeCommandSpec> = plugins
+            .registry()
+            .resolved_commands()
+            .into_iter()
+            .filter(|command| {
+                matches!(
+                    command.backend,
+                    Some(crate::plugins::CommandBackend::Rust(_))
+                )
+            })
+            .map(|command| NativeCommandSpec {
+                name: command.def.name,
+                description: command.def.description,
+                argument_hint: command.def.argument_hint,
+                argument_completions: command.def.argument_completions,
+            })
+            .collect();
+        specs.sort_by(|left, right| left.name.cmp(&right.name));
+        specs.dedup_by(|left, right| left.name == right.name);
         specs
     }
 
@@ -2697,5 +2819,153 @@ impl AgentSession {
             "messageCount": self.message_count().await,
             "pendingMessageCount": self.pending_message_count(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rv-core-a P2: the per-origin queue must never evict another host's
+    /// pending switch (the print fork guard relies on it), and a full
+    /// sub-queue must reject the new action with an error instead of a
+    /// silent drop.
+    #[test]
+    fn per_origin_cap_keeps_foreign_entries_and_reports_full_queues() {
+        let print = SessionOrigin::Print;
+        // Isolate from anything a previous test left for Print.
+        let _ = take_session_command_actions_for(&print);
+
+        record_session_command_action(
+            print.clone(),
+            SessionCommandAction::SwitchSession {
+                session_path: "switch-before-fork.jsonl".into(),
+                with_session: None,
+            },
+        )
+        .expect("the first switch fits");
+        assert!(print_session_switch_is_queued());
+
+        // Another host's burst at the cap: the OLD code evicted index 0 (the
+        // print switch) on the last push; the fix keeps it.
+        let other = SessionOrigin::AgentSession {
+            session_id: Some("rv-core-a-other".into()),
+        };
+        for _ in 0..SESSION_COMMAND_ACTION_CAP {
+            record_session_command_action(other.clone(), SessionCommandAction::Reload)
+                .expect("another origin's burst is accepted on its own budget");
+        }
+        assert!(
+            print_session_switch_is_queued(),
+            "a foreign origin's burst must not evict the queued print switch"
+        );
+        let mine = take_session_command_actions_for(&print);
+        assert_eq!(mine.len(), 1, "the switch is still claimable");
+        assert!(matches!(
+            mine[0].action,
+            SessionCommandAction::SwitchSession { .. }
+        ));
+
+        // The OTHER origin's sub-queue is now full: a further action is
+        // rejected with an error (never silently dropped or stolen).
+        let error = record_session_command_action(other.clone(), SessionCommandAction::Reload)
+            .expect_err("a full origin sub-queue must reject");
+        assert!(error.contains("full"), "{error}");
+        assert_eq!(
+            take_session_command_actions_for(&other).len(),
+            SESSION_COMMAND_ACTION_CAP,
+            "the rejected action was not queued and nothing was evicted"
+        );
+
+        // A full PRINT sub-queue rejects a switch, so the fork guard cannot
+        // pass on an entry that was never queued.
+        for _ in 0..SESSION_COMMAND_ACTION_CAP {
+            record_session_command_action(print.clone(), SessionCommandAction::Reload)
+                .expect("print reload fits");
+        }
+        assert!(!print_session_switch_is_queued());
+        let error = record_session_command_action(
+            print.clone(),
+            SessionCommandAction::SwitchSession {
+                session_path: "rejected.jsonl".into(),
+                with_session: None,
+            },
+        )
+        .expect_err("a full print sub-queue must reject the switch");
+        assert!(error.contains("full"), "{error}");
+        assert!(
+            !print_session_switch_is_queued(),
+            "a rejected switch must not make the fork guard pass"
+        );
+        let _ = take_session_command_actions_for(&print);
+    }
+}
+
+#[cfg(test)]
+mod origin_identity_tests {
+    use super::*;
+
+    /// rv-core-a P2: the shared storage-less identity is refused AT THE TYPE's
+    /// queue entry point, so no recording site (existing or future) can mint a
+    /// cross-claimable origin.
+    #[test]
+    fn storage_less_agent_session_identity_is_refused() {
+        let error = record_session_command_action(
+            SessionOrigin::AgentSession { session_id: None },
+            SessionCommandAction::Reload,
+        )
+        .expect_err("a None session identity must not be queueable");
+        assert!(error.contains("shared storage-less"), "{error}");
+        assert!(
+            take_session_command_actions_for(&SessionOrigin::AgentSession { session_id: None })
+                .is_empty(),
+            "nothing was queued under the shared identity"
+        );
+    }
+
+    /// Two AgentSession hosts with distinct ids are distinguishable: claiming
+    /// one never takes the other's action.
+    #[test]
+    fn distinct_agent_session_ids_are_distinguishable() {
+        let a = SessionOrigin::AgentSession {
+            session_id: Some("rv-core-a-distinct-a".into()),
+        };
+        let b = SessionOrigin::AgentSession {
+            session_id: Some("rv-core-a-distinct-b".into()),
+        };
+        record_session_command_action(a.clone(), SessionCommandAction::Reload).expect("a records");
+        record_session_command_action(b.clone(), SessionCommandAction::Reload).expect("b records");
+        let a_actions = take_session_command_actions_for(&a);
+        assert_eq!(a_actions.len(), 1, "a claims exactly its own action");
+        let b_actions = take_session_command_actions_for(&b);
+        assert_eq!(b_actions.len(), 1, "b's action was not stolen by a");
+        assert!(take_session_command_actions_for(&a).is_empty());
+    }
+
+    /// The claim rule is a property of the TYPE, not of the queue entry point:
+    /// the shared storage-less identity claims nothing — not even itself — so
+    /// a future recording path that skips `record_session_command_action`'s
+    /// rejection still cannot hand one storage-less host another's action.
+    #[test]
+    fn storage_less_identity_claims_nothing_from_the_type_side() {
+        let none = SessionOrigin::AgentSession { session_id: None };
+        let some = SessionOrigin::AgentSession {
+            session_id: Some("rv-core-a-typed".into()),
+        };
+        assert!(!none.claims(&none), "the shared identity claims nothing");
+        assert!(
+            !none.claims(&some),
+            "a storage-less host must not claim a real session's action"
+        );
+        assert!(
+            !some.claims(&none),
+            "a real session must not claim a storage-less entry"
+        );
+        assert!(some.claims(&SessionOrigin::AgentSession {
+            session_id: Some("rv-core-a-typed".into())
+        }));
+        assert!(!some.claims(&SessionOrigin::Print));
+        assert!(!SessionOrigin::Print.claims(&some));
+        assert!(SessionOrigin::Print.claims(&SessionOrigin::Print));
     }
 }

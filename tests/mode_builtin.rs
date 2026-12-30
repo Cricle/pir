@@ -90,6 +90,16 @@ struct FakeUi {
     /// Number of `ctx.ui.custom` opens, so the panel's opener can be
     /// asserted without a terminal.
     custom_opens: Mutex<u32>,
+    /// Raw key chunks for the next `custom` overlay, consumed in order. Empty
+    /// keeps the historical "the user dismissed the panel" behaviour.
+    panel_keys: Mutex<Vec<String>>,
+    /// When true, `custom` fails as an unimplemented service, which is the
+    /// phone-bridge/scripted-host case `/approvals` still serves with the
+    /// selector menu.
+    custom_unavailable: Mutex<bool>,
+    /// The last component's first frame, rendered before any scripted key:
+    /// the screen the user actually opens, which a decision closes.
+    panel_rows_at_open: Mutex<Vec<String>>,
 }
 
 impl Default for FakeUi {
@@ -106,6 +116,9 @@ impl Default for FakeUi {
             factory_widgets: Mutex::new(Vec::new()),
             cleared_widgets: Mutex::new(Vec::new()),
             custom_opens: Mutex::new(0),
+            panel_keys: Mutex::new(Vec::new()),
+            custom_unavailable: Mutex::new(false),
+            panel_rows_at_open: Mutex::new(Vec::new()),
         }
     }
 }
@@ -194,11 +207,28 @@ impl FakeUi {
         ui
     }
 
-    /// Queue one prefix per dialog call, e.g. ["review", "approve"].
-    fn selecting_script(prefixes: &[&str]) -> Arc<Self> {
-        let ui = Arc::new(Self::default());
-        *ui.select_script.lock().unwrap() = prefixes.iter().map(|p| (*p).to_owned()).collect();
+    /// [`Self::selecting`] on a host whose `ctx.ui.custom` is unavailable: the
+    /// `/approvals` selector fallback.
+    fn selecting_without_custom(prefix: &str) -> Arc<Self> {
+        let ui = Self::selecting(prefix);
+        *ui.custom_unavailable.lock().unwrap() = true;
         ui
+    }
+
+    /// Drive the next `ctx.ui.custom` overlay with these raw key chunks, in
+    /// order (`"a"`, `"d"`, `"r"`, `"w"`, `"\u{1b}"`, arrows).
+    fn with_panel_keys(keys: &[&str]) -> Arc<Self> {
+        let ui = Arc::new(Self::default());
+        *ui.panel_keys.lock().unwrap() = keys.iter().map(|key| (*key).to_owned()).collect();
+        ui
+    }
+
+    /// The first frame the last `custom` overlay painted, before any key.
+    fn panel_rows_at_open(&self) -> Vec<String> {
+        self.panel_rows_at_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -286,12 +316,53 @@ impl UiService for FakeUi {
 
     fn custom(
         &self,
-        _factory: Arc<dyn pir::plugins::services::OverlayComponentFactory>,
+        factory: Arc<dyn pir::plugins::services::OverlayComponentFactory>,
         _options: DialogOptions,
     ) -> ServiceFuture<'static, ServiceResult<Option<Value>>> {
         *self.custom_opens.lock().unwrap() += 1;
-        // A dismissed panel (Esc).
-        Box::pin(async { Ok(None) })
+        if *self.custom_unavailable.lock().unwrap() {
+            return Box::pin(async {
+                Err(pir::plugins::services::PluginServiceError::unavailable(
+                    "ui",
+                ))
+            });
+        }
+        // Build the component the production host would paint, then replay
+        // the scripted keys through its own input path. The done callback is
+        // captured instead of resolving a live dialog cell, so a decision is
+        // observable synchronously and a keyless call keeps the historical
+        // "dismissed" (`None`) result.
+        let recorded: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&recorded);
+        let done: pir::plugins::services::OverlayDone = Arc::new(move |value| {
+            *sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+        });
+        let component = factory.create(done);
+        if let Some(component) = component.as_ref() {
+            // The frame the user opens, before the scripted keys decide it.
+            *self
+                .panel_rows_at_open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                component.render(&pir::plugins::services::FactoryRenderContext {
+                    width: 100,
+                    height: None,
+                    theme: None,
+                    footer_data: None,
+                    request_render: None,
+                });
+            let keys = std::mem::take(&mut *self.panel_keys.lock().unwrap());
+            for key in keys {
+                component.handle_input(&key);
+            }
+        }
+        let value = recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Box::pin(async move { Ok(value) })
     }
 }
 
@@ -299,15 +370,25 @@ impl UiService for FakeUi {
 #[derive(Default)]
 struct FakeMessages {
     sent: Mutex<Vec<(String, Option<DeliverAs>)>>,
+    custom: Mutex<Vec<(String, Option<DeliverAs>)>>,
 }
 
 impl FakeMessages {
     fn sent(&self) -> Vec<(String, Option<DeliverAs>)> {
         self.sent.lock().unwrap().clone()
     }
+
+    fn custom(&self) -> Vec<(String, Option<DeliverAs>)> {
+        self.custom.lock().unwrap().clone()
+    }
 }
 
 impl MessageService for FakeMessages {
+    fn send_message(&self, message: CustomMessage, options: SendMessageOptions) {
+        let text = message.content.as_str().unwrap_or_default().to_owned();
+        self.custom.lock().unwrap().push((text, options.deliver_as));
+    }
+
     fn send_user_message(&self, content: UserContent, options: SendUserMessageOptions) {
         let text = match content {
             UserContent::Text(text) => text,
@@ -673,14 +754,27 @@ async fn emit_tool_input(host: &PluginHost, tool: &str, call_id: &str, input: Va
 }
 
 /// Submit evidence through the gate the way a foreman model does.
-async fn submit_evidence(host: &PluginHost, call_id: &str, verdict: &str, summary: &str) {
-    let result = emit_tool_input(
-        host,
-        "submit_evidence",
-        call_id,
-        json!({ "verdict": verdict, "summary": summary }),
-    )
-    .await;
+///
+/// A `pass` that expects to be accepted must carry at least one `checks` row
+/// and every row must cite a tool call (the gate rejects an uncited pass once
+/// the judge passed); the caller names the calls its claim rests on. A
+/// submission whose judge result is missing stays gated before grading, so
+/// those fixtures may pass no citations.
+async fn submit_evidence(
+    host: &PluginHost,
+    call_id: &str,
+    verdict: &str,
+    summary: &str,
+    citations: &[&str],
+) {
+    let mut input = json!({ "verdict": verdict, "summary": summary });
+    if !citations.is_empty() {
+        input["checks"] = json!([{
+            "claim": summary,
+            "toolCallIds": citations,
+        }]);
+    }
+    let result = emit_tool_input(host, "submit_evidence", call_id, input).await;
     assert_ne!(result, true, "submit_evidence must be accepted: {result}");
 }
 
@@ -723,7 +817,28 @@ fn completed_turn(tool_results: Vec<Value>) -> Vec<Value> {
         "role": "user",
         "content": [{ "type": "text", "text": "do the task" }]
     })];
-    messages.extend(tool_results);
+    // A real transcript carries the assistant's `toolCall` block before each
+    // result, and the evidence gate validates a cited id against both halves.
+    // Build the call half here instead of repeating it in every fixture.
+    for result in &tool_results {
+        let (Some(id), Some(tool)) = (
+            result.get("toolCallId").and_then(Value::as_str),
+            result.get("toolName").and_then(Value::as_str),
+        ) else {
+            messages.push(result.clone());
+            continue;
+        };
+        messages.push(json!({
+            "role": "assistant",
+            "content": [{
+                "type": "toolCall",
+                "id": id,
+                "name": tool,
+                "arguments": {}
+            }]
+        }));
+        messages.push(result.clone());
+    }
     messages.push(json!({
         "role": "assistant",
         "content": [{ "type": "text", "text": "done" }],
@@ -784,6 +899,7 @@ async fn gate_after_reviewer_text(text: &str) -> bool {
         "call-evidence",
         if pass { "pass" } else { "fail" },
         text,
+        &["call-review"],
     )
     .await;
     let result = emit_settle(
@@ -848,6 +964,8 @@ fn mode_builtin_registers_a_command_not_a_tool() {
             "session_start".to_owned(),
             "before_agent_start".to_owned(),
             "tool_call".to_owned(),
+            // The prose-plan nudge inspects the finished turn's assistant text.
+            "agent_end".to_owned(),
             // The normal band's `running <tool>` segment reads these two; both
             // carry a plain `toolName`, so keeping the declaration costs one
             // name compare per tool edge.
@@ -1090,7 +1208,9 @@ async fn plan_mode_hides_mutations_and_blocks_execution_subagents() {
     );
 
     let hidden = plugin.hidden_tool_declarations();
-    assert!(hidden.iter().any(|name| name == "bash"), "{hidden:?}");
+    // `bash` is allowed in plan mode as a read-only surface; the tool_call
+    // gate rejects anything outside the command allowlist.
+    assert!(!hidden.iter().any(|name| name == "bash"), "{hidden:?}");
     assert!(!hidden.iter().any(|name| name == "read"), "{hidden:?}");
     assert!(!hidden.iter().any(|name| name == "subagent"), "{hidden:?}");
 
@@ -2404,6 +2524,7 @@ async fn foreman_gate_requires_a_reviewer_after_a_worker() {
         "call-evidence",
         "pass",
         "the reviewer confirmed the worker output",
+        &["call-review"],
     )
     .await;
     let result = emit_settle(
@@ -2439,6 +2560,7 @@ async fn reviewer_pass_after_a_worker_allows_settle() {
         "call-evidence",
         "pass",
         "the worker output is correct",
+        &["call-review"],
     )
     .await;
 
@@ -2537,7 +2659,14 @@ async fn a_pass_submission_without_a_structured_judge_result_keeps_the_gate() {
         .expect("enable foreman");
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
-    submit_evidence(&host, "call-evidence", "pass", "looks good").await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "looks good",
+        &["call-review"],
+    )
+    .await;
 
     // The verdict alone is not evidence: without a structured result row for
     // the judge agent, the gate cannot prove the review ran, so it stays shut.
@@ -2566,7 +2695,14 @@ async fn a_new_worker_invalidates_an_earlier_reviewer_pass() {
 
     emit_tool_input(&host, "subagent", "call-worker-1", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
-    submit_evidence(&host, "call-evidence", "pass", "reviewer says PASS").await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "reviewer says PASS",
+        &["call-review"],
+    )
+    .await;
     let passed = completed_turn(vec![reviewer_tool_result("call-review", "PASS")]);
     let result = emit_settle(&host, passed.clone()).await;
     assert_ne!(result["continue"], true, "{result}");
@@ -2587,7 +2723,14 @@ async fn a_fresh_reviewer_in_the_same_generation_clears_an_earlier_pass() {
 
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review-1", reviewer_input()).await;
-    submit_evidence(&host, "call-evidence", "pass", "first review passed").await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "first review passed",
+        &["call-review-1"],
+    )
+    .await;
     let passed = completed_turn(vec![reviewer_tool_result("call-review-1", "PASS")]);
     let result = emit_settle(&host, passed.clone()).await;
     assert_ne!(result["continue"], true, "the first PASS settles: {result}");
@@ -3024,7 +3167,7 @@ async fn approving_a_plan_switches_to_normal_and_sends_an_execution_follow_up() 
     let path = dir.join("session.jsonl");
     let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, Arc::clone(&messages));
 
@@ -3077,7 +3220,7 @@ async fn denying_a_plan_keeps_plan_mode_and_asks_for_revision() {
     let status = Arc::new(FakeStatus::default());
     // `deny:` with the colon picks the plain denial; `deny_feedback:` is the
     // plan-only editor flow and would open a dialog this test does not script.
-    let ui = FakeUi::selecting("deny:");
+    let ui = FakeUi::with_panel_keys(&["d"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, Arc::clone(&messages));
 
@@ -3112,7 +3255,7 @@ async fn resubmitting_a_denied_plan_reopens_its_record() {
     let path = dir.join("session.jsonl");
     let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("deny:");
+    let ui = FakeUi::with_panel_keys(&["d"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, plugin) = host_with_plan(session, status, ui, messages);
 
@@ -3189,7 +3332,7 @@ async fn a_pending_resubmission_with_new_tasks_updates_record_and_sidecar() {
     let path = dir.join("session.jsonl");
     let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("deny:");
+    let ui = FakeUi::with_panel_keys(&["d"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, plugin) = host_with_plan(session, status, ui, messages);
 
@@ -3365,7 +3508,7 @@ async fn approve_plan_with_verification_value(
     // complete empty set rather than "unknown" (which fail-closes the gate).
     session.set_entries(json!([]));
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, messages);
     host.dispatch_command("mode", "plan")
@@ -3394,8 +3537,8 @@ async fn approvals_offer_a_read_only_plan_review() {
     let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
     session.set_entries(json!([]));
     let status = Arc::new(FakeStatus::default());
-    // First menu call opens the review, the second approves the plan.
-    let ui = FakeUi::selecting_script(&["review", "approve"]);
+    // The panel opens on the plan review and `a` approves it.
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui.clone(), messages);
     host.dispatch_command("mode", "plan")
@@ -3418,23 +3561,70 @@ async fn approvals_offer_a_read_only_plan_review() {
     let text = result.error.unwrap_or_default();
     assert!(text.contains("Approved plan"), "{text}");
 
+    // The panel's first frame IS the review: the plan prose and the
+    // acceptance contract are on screen before any key, so approving never
+    // requires leaving the panel.
+    let rows = ui.panel_rows_at_open().join("\n");
+    assert!(rows.contains("build the thing"), "{rows}");
+    assert!(rows.contains("Acceptance commands:"), "{rows}");
+    assert!(rows.contains("cargo test"), "{rows}");
+    assert!(rows.contains("a approve"), "{rows}");
+    // Review is inline; the old separate read-only editor is gone.
     let requests = ui
         .editor_requests
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(requests[0].0.contains("Plan "), "{}", requests[0].0);
-    assert!(
-        requests[0].1.contains("build the thing"),
-        "{}",
-        requests[0].1
+    assert!(requests.is_empty(), "{requests:?}");
+    assert_eq!(ui.custom_opens(), 1, "the panel rides ctx.ui.custom");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `w` is the panel's approve & delegate — the plan panel's key on the
+/// `/approvals` surface: install the contract, switch to foreman, and let the
+/// follow-up hand the tasks to workers instead of implementing them here.
+#[tokio::test(flavor = "current_thread")]
+async fn approvals_panel_w_approves_and_delegates_to_foreman() {
+    let dir = plan_dir("delegate-key");
+    let path = dir.join("session.jsonl");
+    let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
+    session.set_entries(json!([]));
+    let status = Arc::new(FakeStatus::default());
+    let ui = FakeUi::with_panel_keys(&["w"]);
+    let messages = Arc::new(FakeMessages::default());
+    let (host, _plugin) =
+        host_with_plan(session, Arc::clone(&status), ui.clone(), messages.clone());
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+    let outcome = emit_tool_input(
+        &host,
+        "submit_plan",
+        "call-plan",
+        submit_plan_input_with_verification("1. build the thing\n2. verify it", "cargo test"),
+    )
+    .await;
+    assert_eq!(outcome["block"], true, "{outcome}");
+
+    let result = host
+        .dispatch_command("approvals", "")
+        .await
+        .expect("approvals command");
+    let text = result.error.unwrap_or_default();
+    assert!(text.contains("foreman to delegate"), "{text}");
+    // The plan record was the marked one, so the plan-only keys were offered.
+    let rows = ui.panel_rows_at_open().join("\n");
+    assert!(rows.contains("w approve & delegate"), "{rows}");
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "delegation runs under the foreman mode"
     );
+    let sent = messages.sent();
     assert!(
-        requests[0].1.contains("Verification commands:"),
-        "{}",
-        requests[0].1
+        sent[0].0.contains("PLAN APPROVED") && sent[0].0.contains("foreman mode"),
+        "the follow-up must ask for worker delegation: {:?}",
+        sent[0].0
     );
-    assert!(requests[0].1.contains("cargo test"), "{}", requests[0].1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3520,7 +3710,7 @@ async fn preapproved_shell_calls_cannot_satisfy_the_contract_without_the_marker(
         }]
     }]));
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, messages);
 
@@ -3656,7 +3846,7 @@ async fn a_completed_contract_is_not_reopened_by_a_later_worker() {
     let session = FakeSession::with_path(true, &["subagent", "bash", "read"], path);
     session.set_entries(json!([]));
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, messages);
 
@@ -3818,7 +4008,7 @@ async fn a_completed_contract_is_retired_after_resume() {
     let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
     session.set_entries(json!([]));
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, status, ui, messages);
     host.dispatch_command("mode", "plan").await.ok();
@@ -5777,6 +5967,7 @@ async fn a_verified_run_delivers_one_report_with_changes_evidence_and_usage() {
         "call-evidence",
         "pass",
         "cargo test passed, the panel renders",
+        &["call-review"],
     )
     .await;
     let messages = completed_turn(vec![
@@ -6224,7 +6415,7 @@ async fn an_approved_plan_tells_the_model_the_exact_checklist_ordinals() {
     let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path);
     session.set_entries(json!([]));
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, Arc::clone(&status), ui, messages.clone());
     host.dispatch_command("mode", "plan")
@@ -6297,7 +6488,7 @@ async fn submit_plan_ignores_self_reported_done_statuses() {
     let (host, _plugin) = host_with_plan(
         session,
         status,
-        FakeUi::selecting("approve"),
+        FakeUi::with_panel_keys(&["a"]),
         Arc::new(FakeMessages::default()),
     );
     host.dispatch_command("mode", "plan")
@@ -6807,11 +6998,12 @@ async fn plan_approval_ui(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_approval_picker_puts_cancel_first() {
-    // Enter on the first row must not approve anything: opening
-    // `/approvals` to look is the common case, and the old order made that
-    // keystroke a delegation.
-    let ui = FakeUi::selecting("cancel");
+async fn the_selector_fallback_puts_cancel_first() {
+    // The native panel is the primary `/approvals` surface; this pins the
+    // selector a host without `ctx.ui.custom` still gets. Enter on the first
+    // row must not approve anything: opening `/approvals` to look is the
+    // common case, and the old order made that keystroke a delegation.
+    let ui = FakeUi::selecting_without_custom("cancel");
     let (_host, _status, _messages, text, dir) =
         plan_approval_ui("cancel-first", "1. build", Arc::clone(&ui)).await;
     assert_eq!(
@@ -6827,7 +7019,7 @@ async fn the_approval_picker_puts_cancel_first() {
 async fn a_plan_denial_can_carry_the_users_requested_changes() {
     // The feedback entry exists only for plans, opens the editor BEFORE the
     // decision, and the text reaches the model's follow-up verbatim.
-    let ui = FakeUi::selecting("deny_feedback");
+    let ui = FakeUi::with_panel_keys(&["r"]);
     *ui.editor_reply.lock().unwrap() = Some("make step 2 smaller".to_owned());
     let (_host, _status, messages, text, dir) =
         plan_approval_ui("deny-feedback", "1. build\n2. ship", Arc::clone(&ui)).await;
@@ -6849,7 +7041,7 @@ async fn a_plan_denial_can_carry_the_users_requested_changes() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_feedback_editor_leaves_the_plan_queued() {
     // Esc in the editor is a cancelled request, not a silent denial.
-    let ui = FakeUi::selecting("deny_feedback");
+    let ui = FakeUi::with_panel_keys(&["r"]);
     // editor_reply stays None → the editor returns Ok(None).
     let (host, _status, messages, text, dir) =
         plan_approval_ui("feedback-cancelled", "1. build", Arc::clone(&ui)).await;
@@ -6876,7 +7068,7 @@ async fn a_worker_denial_can_carry_the_users_feedback() {
     // `User feedback:` block so it picks a different approach.
     let session = FakeSession::new(true, &["subagent", "read"]);
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("deny_feedback");
+    let ui = FakeUi::with_panel_keys(&["r"]);
     *ui.editor_reply.lock().unwrap() = Some("use the process router".to_owned());
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, status, ui.clone(), messages.clone());
@@ -6931,12 +7123,13 @@ async fn a_worker_denial_can_carry_the_users_feedback() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_worker_approval_is_offered_after_cancel() {
-    // The worker queue obeys the same safe default as the plan one: the first
-    // row is Cancel, and the approve/deny rows exist behind it.
+async fn the_selector_fallback_offers_worker_decisions_after_cancel() {
+    // The selector fallback's worker queue obeys the same safe default as the
+    // plan one: the first row is Cancel, and the approve/deny rows exist
+    // behind it.
     let session = FakeSession::new(true, &["subagent", "read"]);
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("cancel");
+    let ui = FakeUi::selecting_without_custom("cancel");
     let messages = Arc::new(FakeMessages::default());
     let (host, _plugin) = host_with_plan(session, status, ui.clone(), messages);
     host.dispatch_command("mode", "foreman")
@@ -7169,7 +7362,7 @@ async fn plan_clear_force_cancels_the_contract_and_keeps_the_sidecar() {
     let session = FakeSession::with_path(true, &["subagent", "read", "bash"], path.clone());
     session.set_entries(json!([]));
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let bus: Arc<FakeBus> = Arc::new(FakeBus::default());
     let plugins = mode_plugins();
@@ -7341,7 +7534,7 @@ async fn a_session_rebind_drops_the_previous_contract_and_approvals() {
     let second_path = second_dir.join("session.jsonl");
 
     let status = Arc::new(FakeStatus::default());
-    let ui = FakeUi::selecting("approve");
+    let ui = FakeUi::with_panel_keys(&["a"]);
     let messages = Arc::new(FakeMessages::default());
     let plugins = mode_plugins();
     let host = PluginHost::build(None, plugins);
@@ -7541,7 +7734,14 @@ async fn a_failed_worker_write_is_not_reported_as_changed() {
         }
     });
     let verdict = "PASS\nEvidence: ok.rs written.";
-    submit_evidence(&host, "call-evidence", "pass", "ok.rs written").await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "ok.rs written",
+        &["call-review"],
+    )
+    .await;
     let result = emit_settle(
         &host,
         completed_turn(vec![
@@ -7597,7 +7797,7 @@ async fn a_report_is_deduped_per_generation_and_verdict() {
     // A late reviewer PASS for the same generation still delivers the
     // VERIFIED report (the verdict is part of the dedupe key).
     emit_tool_input(&host, "subagent", "call-review", reviewer_input()).await;
-    submit_evidence(&host, "call-evidence", "pass", "ok").await;
+    submit_evidence(&host, "call-evidence", "pass", "ok", &["call-review"]).await;
     let result = emit_settle(
         &host,
         completed_turn(vec![reviewer_tool_result(
@@ -7634,7 +7834,7 @@ async fn a_resumed_settle_does_not_duplicate_the_last_report() {
         .expect("enable foreman");
     emit_tool_input(&host1, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host1, "subagent", "call-review", reviewer_input()).await;
-    submit_evidence(&host1, "call-evidence", "pass", "ok").await;
+    submit_evidence(&host1, "call-evidence", "pass", "ok", &["call-review"]).await;
     let result = emit_settle(
         &host1,
         completed_turn(vec![reviewer_tool_result(
@@ -8029,7 +8229,14 @@ async fn a_custom_judge_is_not_a_worker_and_the_nudge_names_it() {
     emit_tool_input(&host, "subagent", "call-auditor", auditor_input()).await;
     // A pass without the judge's result stays gated, and the nudge names the
     // judge and the tool the mode actually declared.
-    submit_evidence(&host, "call-evidence", "pass", "auditor accepted").await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "auditor accepted",
+        &["call-auditor"],
+    )
+    .await;
     let gated = emit_settle(&host, completed_turn(Vec::new())).await;
     assert_eq!(gated["continue"], true, "{gated}");
     let nudge = gated["entries"][0]["content"].as_str().unwrap_or_default();
@@ -8053,7 +8260,7 @@ async fn a_custom_judge_is_not_a_worker_and_the_nudge_names_it() {
 
 /// Resume through the journal: `Delegation` and `Review` are replayed with the
 /// judge the `Mode` event recorded, so the auditor call stays a judge call and
-/// the journaled pass still verifies its own generation.
+/// the accepted pass still verifies its own generation.
 #[tokio::test(flavor = "current_thread")]
 async fn a_custom_judge_survives_a_journal_replay() {
     let dir = temp_dir_for("auditor-journal");
@@ -8068,7 +8275,26 @@ async fn a_custom_judge_survives_a_journal_replay() {
         .expect("enter audited");
     emit_tool_input(&host1, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host1, "subagent", "call-auditor", auditor_input()).await;
-    submit_evidence(&host1, "call-evidence", "pass", "auditor accepted").await;
+    // A pass must cite the tool calls it rests on; the auditor's own call is
+    // the one that really ran in this session.
+    submit_evidence(
+        &host1,
+        "call-evidence",
+        "pass",
+        "auditor accepted",
+        &["call-auditor"],
+    )
+    .await;
+    // The pass becomes a journaled verdict only when the gate accepts it: the
+    // `submit_evidence` row alone is just the model's claim, and the replay
+    // refuses to invent a verdict from it. Let the auditor's real PASS result
+    // settle the run, which writes the `Review` + `VERIFIED` acceptance marker.
+    let accepted = emit_settle(
+        &host1,
+        completed_turn(vec![judge_row("call-auditor", "auditor", "PASS")]),
+    )
+    .await;
+    assert_ne!(accepted["continue"], true, "{accepted}");
 
     let replayed = pir_builtin_mode::read_state(&path).expect("journal");
     assert_eq!(replayed.generation, 1, "the auditor is not a worker");
@@ -8145,7 +8371,14 @@ async fn a_custom_judge_is_the_judge_in_the_transcript_reconstruct() {
 
     // The reconstructed gate needs a fresh submission for this judge call.
     emit_tool_input(&host, "subagent", "call-auditor-2", auditor_input()).await;
-    submit_evidence(&host, "call-evidence", "pass", "auditor accepted").await;
+    submit_evidence(
+        &host,
+        "call-evidence",
+        "pass",
+        "auditor accepted",
+        &["call-auditor-2"],
+    )
+    .await;
     let result = emit_settle(
         &host,
         completed_turn(vec![judge_row("call-auditor-2", "auditor", "PASS")]),
@@ -8169,7 +8402,7 @@ async fn a_live_pass_submission_without_a_judge_result_stays_gated() {
         .expect("enable foreman");
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     // No reviewer call at all: there is no judge that could have succeeded.
-    submit_evidence(&host, "call-evidence", "pass", "trust me").await;
+    submit_evidence(&host, "call-evidence", "pass", "trust me", &[]).await;
     let result = emit_settle(&host, completed_turn(Vec::new())).await;
     assert_eq!(
         result["continue"], true,
@@ -8192,7 +8425,7 @@ async fn a_fresh_judge_call_drops_the_earlier_submission() {
         .expect("enable foreman");
     emit_tool_input(&host, "subagent", "call-worker", worker_input()).await;
     emit_tool_input(&host, "subagent", "call-review-1", reviewer_input()).await;
-    submit_evidence(&host, "call-evidence", "pass", "FIRST-PASS-SUMMARY").await;
+    submit_evidence(&host, "call-evidence", "pass", "FIRST-PASS-SUMMARY", &[]).await;
 
     // A second reviewer in the same generation re-opens the verdict.
     emit_tool_input(&host, "subagent", "call-review-2", reviewer_input()).await;
@@ -8866,4 +9099,193 @@ async fn a_file_backed_session_still_writes_its_mode_sidecar_beside_the_file() {
     let persisted = std::fs::read_to_string(&sidecar).expect("read mode sidecar");
     assert!(persisted.contains("\"foreman\""), "{persisted}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// acc2 F2: a delegated child session must never auto-select a lane
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_delegated_child_session_never_auto_selects_a_lane() {
+    // Worker/reviewer children run as in-process EPHEMERAL sessions
+    // (`AgentSessionConfig::session = None`), so their SessionService reports
+    // no transcript file. Sizing their brief again classified it Large and
+    // escalated the CHILD into foreman, whose prompt then asks IT to delegate:
+    // recursion, extra worker turns and a foreman badge inside a worker
+    // (acc2 F2/F8). No session file = no sidecars = no lane.
+    let session = FakeSession::new(true, &["subagent", "read"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+
+    emit_prompt_text(&host, LARGE_PROMPT).await;
+
+    assert_eq!(
+        status.text("mode"),
+        None,
+        "a child session must never carry a foreman badge"
+    );
+    assert!(
+        !ui.notices()
+            .iter()
+            .any(|notice| notice.contains("Task lane:")),
+        "a child must not even be sized: {:?}",
+        ui.notices()
+    );
+
+    // Selection is not merely deferred: a second prompt must not pick one
+    // either, and no MODE CHANGED transition may ride the child's turn.
+    let (payload, result) = emit_prompt_text_both(&host, LARGE_PROMPT).await;
+    assert_eq!(status.text("mode"), None);
+    assert!(
+        !result.to_string().contains("MODE CHANGED"),
+        "no lane transition may enter a child's transcript: {result}"
+    );
+    let section = payload["systemPromptOptions"]["sections"]["foreman_mode"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        section.is_empty(),
+        "a child's prompt must not carry the foreman contract: {payload}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// acc2 F1: a resumed foreman session restores its gate (and the journal moves)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_foreman_session_restores_its_gate_and_advances_the_journal() {
+    let (dir, path) = temp_session("resume-foreman");
+    // The state a killed foreman run leaves behind: a foreman sidecar and a
+    // journal whose last snapshot is DELEGATING.
+    let sidecar = {
+        let mut os = path.as_os_str().to_owned();
+        os.push(".mode.json");
+        std::path::PathBuf::from(os)
+    };
+    std::fs::write(
+        &sidecar,
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "mode": "foreman",
+            "settings": {"approvals": "auto", "router": "inline", "worktree": false}
+        }))
+        .expect("sidecar json"),
+    )
+    .expect("write sidecar");
+    let journal = {
+        let mut os = path.as_os_str().to_owned();
+        os.push(".foreman.jsonl");
+        std::path::PathBuf::from(os)
+    };
+    std::fs::write(
+        &journal,
+        serde_json::to_vec(&json!({
+            "v": 1,
+            "t": "snapshot",
+            "mode": "foreman",
+            "phase": "DELEGATING",
+            "generation": 1,
+            "reviewer": null,
+            "nudges": 0,
+            "settings": {"approvals": "auto", "router": "inline", "worktree": false},
+            "approvals": [],
+            "allow_next_worker": false
+        }))
+        .expect("journal json"),
+    )
+    .expect("write journal");
+
+    // Resuming with the mode host loaded (run_resume/print now attach the
+    // builtin trio when the session carries foreman state) restores the mode
+    // and its gate from the journal.
+    let session = FakeSession::with_path(true, &["subagent", "read"], path.clone());
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let (host, _plugin) = host_with_ui(session, Arc::clone(&status), Arc::clone(&ui));
+    let mut start = json!({ "type": "session_start", "reason": "resume" });
+    host.emit("session_start", &mut start)
+        .await
+        .expect("emit session_start");
+
+    assert_eq!(
+        status.text("mode").as_deref(),
+        Some("MODE: FOREMAN"),
+        "the resumed child must restore the foreman mode, not normal: {:?}",
+        status.text("mode")
+    );
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: DELEGATING"),
+        "the journal's phase must be restored too"
+    );
+
+    // The resumed turn carries the foreman contract section.
+    let (payload, _) = emit_prompt_text_both(&host, "Continue and finish the task.").await;
+    let section = payload["systemPromptOptions"]["sections"]["foreman_mode"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        section.contains("<foreman_mode>"),
+        "the resumed turn must carry the foreman contract: {payload}"
+    );
+
+    // A fresh reviewer delegation is the next real step of a DELEGATING run;
+    // it must move the restored gate forward and be journaled.
+    emit_tool_input(&host, "subagent", "call-resume-review", reviewer_input()).await;
+    assert_eq!(
+        status.text("mode_phase").as_deref(),
+        Some("PHASE: REVIEW"),
+        "a delegation must advance the restored phase past DELEGATING"
+    );
+    let text = std::fs::read_to_string(&journal).expect("journal after delegation");
+    assert!(
+        text.contains("call-resume-review"),
+        "the delegated call must be appended to the journal: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plan_mode_nudges_a_plan_written_as_prose_once() {
+    let session = FakeSession::new(true, &["subagent", "read", "bash"]);
+    let status = Arc::new(FakeStatus::default());
+    let ui = Arc::new(FakeUi::default());
+    let messages = Arc::new(FakeMessages::default());
+    let (host, _plugin) = host_with_plan(session, status, ui, Arc::clone(&messages));
+    host.dispatch_command("mode", "plan")
+        .await
+        .expect("enter plan mode");
+
+    let mut end = json!({
+        "type": "agent_end",
+        "messages": [{
+            "role": "assistant",
+            "content": [{
+                "type": "text",
+                "text": "Plan:\n1. add the parser\n2. add the test\n3. run cargo test"
+            }]
+        }]
+    });
+    host.emit("agent_end", &mut end)
+        .await
+        .expect("agent_end handler");
+    let custom = messages.custom();
+    assert_eq!(custom.len(), 1, "one nudge: {custom:?}");
+    assert_eq!(custom[0].1, Some(DeliverAs::FollowUp));
+    assert!(custom[0].0.contains("submit_plan"), "{custom:?}");
+
+    // The nudge's own follow-up run must not be nudged again.
+    let mut again = json!({
+        "type": "agent_end",
+        "messages": [{
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Plan:\n1. a\n2. b\n3. c"}]
+        }]
+    });
+    host.emit("agent_end", &mut again)
+        .await
+        .expect("agent_end handler");
+    assert_eq!(messages.custom().len(), 1, "the nudge budget is one");
 }

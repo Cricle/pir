@@ -1353,10 +1353,47 @@ async fn prompt_within(
     }
 }
 
+/// Record every `agent_settled` abort flag for a session.
+fn record_settled(session: &Arc<AgentSession>) -> Arc<Mutex<Vec<bool>>> {
+    let settled = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let sink = Arc::clone(&settled);
+    session.on_session_event(Arc::new(move |event| {
+        if let pir::agent_session::SessionEvent::AgentSettled { aborted } = event {
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(aborted);
+        }
+    }));
+    settled
+}
+
+/// The dispatcher's dispatch-budget failure must be VISIBLE to the caller.
+/// The session-event channel is what hosts (RPC/TUI/SDK) surface: the run must
+/// settle with `agent_settled { aborted: true }` (the dispatcher tripped the
+/// request's abort signal) — never a normal settlement whose extension events
+/// were silently dropped.
+fn assert_settled_aborted(settled: &Arc<Mutex<Vec<bool>>>, what: &str) {
+    let flags = settled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        !flags.is_empty(),
+        "{what}: no agent_settled event was emitted"
+    );
+    assert!(
+        flags.iter().all(|aborted| *aborted),
+        "{what}: the run settled without the abort flag: {flags:?}"
+    );
+}
+
 /// A native `provider_stream_event` handler returning `pending()` must be cut
 /// off by the dispatcher budget: the prompt returns instead of hanging the
-/// provider stream forever. The handler-entry assertion also proves the test
-/// exercises the timeout path rather than a plan that never dispatches.
+/// provider stream forever, and the run settles VISIBLY aborted
+/// (`agent_settled { aborted: true }`) rather than completing with the
+/// extension event sequence silently dropped.
+/// The handler-entry assertion also proves the test exercises the timeout path
+/// rather than a plan that never dispatches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hanging_native_provider_stream_handler_releases_the_prompt() {
     // The property is "a wedged handler is cut off and the prompt returns",
@@ -1365,6 +1402,7 @@ async fn hanging_native_provider_stream_handler_releases_the_prompt() {
     std::env::set_var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS", "150");
     let entered = Arc::new(AtomicUsize::new(0));
     let (session, _temp) = hanging_provider_session("provider-stream-timeout", 1, &entered);
+    let settled = record_settled(&session);
 
     // The 5 s bound exceeds the 150 ms budget but stays well below an unbounded
     // wait, so both a second dispatch wait and a wedged stream fail the test
@@ -1376,7 +1414,13 @@ async fn hanging_native_provider_stream_handler_releases_the_prompt() {
         "the prompt must return after the dispatch timeout",
     )
     .await;
-    result.expect("the run still completes after the timed-out event");
+    // The prompt may surface the failure as an abort-flavoured error or a
+    // completed abort run; what matters is the caller-visible settlement.
+    let _ = result;
+    assert_settled_aborted(
+        &settled,
+        "the timeout must fail the request visibly instead of dropping the rest of the stream",
+    );
     assert_eq!(
         entered.load(Ordering::SeqCst),
         1,
@@ -1552,19 +1596,20 @@ async fn native_tool_result_transform_reaches_the_transcript() {
     assert!(!tool_result.is_error);
 }
 
-/// After the first dispatch timeout the dispatcher is closed: a second
-/// provider stream event must be dropped before reaching the handler and must
-/// not pay another dispatch budget. The prompt therefore returns after ONE
-/// budget; a regression that keeps dispatching normally takes two and fails
-/// the 45s bound. The entered count (still 1) proves the second event never
-/// entered the wedged handler.
+/// After the first dispatch timeout the REQUEST fails visibly: the run
+/// settles with `agent_settled { aborted: true }` instead of continuing while
+/// the rest of the request's events are dropped. The prompt returns after ONE
+/// budget (a regression that keeps dispatching takes one budget per event and
+/// fails the 5 s bound), and the second event never enters the wedged handler
+/// (an aborted request stops consuming its stream).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn provider_stream_events_after_a_timeout_are_dropped() {
+async fn provider_stream_events_after_a_timeout_fail_the_request_visibly() {
     // Same contract, same override as the single-event test above: proves the
-    // dispatcher closes after ONE budget rather than paying the 30 s figure.
+    // request fails after ONE budget rather than paying the 30 s figure.
     std::env::set_var("PIR_TEST_PROVIDER_STREAM_EVENT_TIMEOUT_MS", "150");
     let entered = Arc::new(AtomicUsize::new(0));
     let (session, _temp) = hanging_provider_session("provider-stream-timeout-pair", 2, &entered);
+    let settled = record_settled(&session);
 
     let task = tokio::spawn(async move { session.prompt("go", Arc::new(|_event| {})).await });
     let result = prompt_within(
@@ -1573,11 +1618,16 @@ async fn provider_stream_events_after_a_timeout_are_dropped() {
         "the prompt must return after ONE dispatch timeout, not one per event",
     )
     .await;
-    result.expect("the run still completes after the timed-out events");
+    let _ = result;
+    assert_settled_aborted(
+        &settled,
+        "the caller must SEE the failure as an aborted run, not a silently \
+         completed one with dropped extension events",
+    );
     assert_eq!(
         entered.load(Ordering::SeqCst),
         1,
-        "the event after the timeout must be dropped before the handler"
+        "the event after the failure must not reach the wedged handler"
     );
 }
 
@@ -1641,11 +1691,13 @@ async fn js_provider_session(
 
 /// C1-02: a `provider_stream_event` handler stuck in a SYNCHRONOUS JS loop is
 /// aborted by the QuickJS interrupt (`Ok(Err(js_error))`, not the tokio
-/// timeout arm). That outcome must still close the dispatcher: the second
-/// provider event is dropped before entering the handler, so the prompt pays
-/// one budget total instead of one per event.
+/// timeout arm). That outcome must still fail the REQUEST visibly
+/// (`agent_settled { aborted: true }`): the second provider event is never
+/// consumed, so the prompt pays one budget total instead of one per event, and
+/// the caller does not see a successful turn whose extension events were
+/// dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_js_provider_stream_timeout_closes_the_dispatcher() {
+async fn sync_js_provider_stream_timeout_fails_the_request() {
     let source = r#"
 export default function (pi) {
     globalThis.__entered = 0;
@@ -1661,6 +1713,7 @@ export default function (pi) {
     else {
         return;
     };
+    let settled = record_settled(&session);
 
     let task = tokio::spawn(async move { session.prompt("go", Arc::new(|_event| {})).await });
     let started = Instant::now();
@@ -1670,7 +1723,11 @@ export default function (pi) {
         "a synchronous JS loop must be cut off by the dispatch budget",
     )
     .await;
-    result.expect("the run still completes after the JS dispatch timeout");
+    let _ = result;
+    assert_settled_aborted(
+        &settled,
+        "the JS dispatch timeout must fail the request visibly",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "the second event must not pay another budget: {:?}",
@@ -1687,7 +1744,7 @@ export default function (pi) {
     let entered: u64 = serde_json::from_value(entered).expect("parse the JS handler count");
     assert_eq!(
         entered, 1,
-        "the event after the real JS timeout must be dropped before the handler"
+        "the aborted request must not consume the next provider event"
     );
 }
 

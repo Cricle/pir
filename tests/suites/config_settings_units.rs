@@ -36,9 +36,9 @@ fn efficient_profile_uses_a_short_default_command_timeout() {
 #[test]
 fn balanced_profile_keeps_broad_search_defense_on_by_default() {
     let prefs = shell_prefs_from(&Settings::default(), None);
-    // Upstream pi has no default command timeout; the balanced profile
-    // matches it (0 = unbounded).
-    assert_eq!(prefs.effective_command_timeout_ms(), 0);
+    // Unset `tools.commandTimeoutMs` applies the documented 120 s default
+    // (bash/tool.rs, the settings schema); the balanced profile keeps it.
+    assert_eq!(prefs.effective_command_timeout_ms(), 120_000);
     assert!(prefs.restrict_broad_search);
 }
 

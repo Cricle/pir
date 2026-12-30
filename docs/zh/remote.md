@@ -89,7 +89,6 @@ token 用常量时间比较，从不写日志，并在握手完成**之前**检�
 |---|---|---|
 | `PIR_ALLOW_REMOTE_AGENT` | **开** | 远程客户端能否发送提示。设为 `false` 拒绝远程提示执行 |
 | `PIR_ALLOW_REMOTE_BASH` | 关 | 关闭时 bash 工具从每个会话注册表排除，远程提示无法运行 shell |
-| `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | 关 | 并行副作用工具调用门控 |
 
 每个只接受 `true` 或 `1`；其他值（包括 `yes`、`on`、`2`）保持关闭——但
 `PIR_ALLOW_REMOTE_AGENT` 未设置时默认开，所以拼错会禁用执行而不是启用。认证是

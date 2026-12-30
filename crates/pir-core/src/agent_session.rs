@@ -138,6 +138,7 @@ mod transcript;
 // compaction loop is itself behind that feature.
 #[cfg(feature = "print")]
 pub(crate) use compact::{dispatch_before_compact, BeforeCompactDecision, BeforeCompactDispatch};
+pub(crate) use compact::persist_failed_summarization_usage;
 #[cfg(feature = "print")]
 pub(crate) use notifications::drain_extension_notifications;
 #[cfg(feature = "print")]
@@ -218,7 +219,7 @@ pub use events::{
 };
 pub use models::{
     clamp_starting_thinking_level_for_model, resolve_starting_thinking_level,
-    resolve_starting_thinking_level_for_model, ModelCycle,
+    resolve_starting_thinking_level_for_model, supported_thinking_levels, ModelCycle,
 };
 pub use native_host::{
     native_session_host, NativeCapability, NativeHostError, NativeHostFuture, NativeOverlayFactory,

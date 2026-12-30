@@ -42,6 +42,10 @@ mod abort_watcher;
 mod find;
 #[cfg(feature = "grep-find")]
 mod grep;
+// One walker/ignore policy shared by `grep` and `find` (ignore files, hidden
+// files, VCS pruning, symlink policy).
+#[cfg(feature = "grep-find")]
+mod walk_policy;
 // Shared in-process ripgrep search core: the `grep` tool and the standalone
 // `pir grep` command run the same walk/match loop (no duplicated engine).
 #[cfg(feature = "grep-find")]
@@ -119,7 +123,8 @@ use background::{BackgroundAbortTool, BackgroundStatusTool};
 // `agent_session` bash path and the provider config-value executor resolve the
 // same shell without the tools feature.
 pub use bash::{
-    apply_command_prefix, resolve_shell_config, ShellCommandTransport, ShellConfig, PI_BASH_COMMAND,
+    apply_command_prefix, resolve_command_timeout, resolve_shell_config, ShellCommandTransport,
+    ShellConfig, PI_BASH_COMMAND,
 };
 // The spawn target every shell spawn site must use (see the function's own
 // doc): the resolved program, or the real MSYS bash when the resolved one is a

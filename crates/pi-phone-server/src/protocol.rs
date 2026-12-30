@@ -15,6 +15,13 @@ const MAX_SESSION_ERROR_BYTES: usize = 4096;
 const MAX_MODEL_FIELD_BYTES: usize = 256;
 const MAX_CUSTOM_EVENTS: usize = 128;
 const MAX_CUSTOM_EVENT_NAME_BYTES: usize = 128;
+/// Workspaces are re-serialized into every catalog broadcast of the owning
+/// user, so the hello gate bounds them like the other agent metadata.
+const MAX_WORKSPACES: usize = 64;
+const MAX_WORKSPACE_ID_BYTES: usize = 256;
+const MAX_WORKSPACE_PATH_BYTES: usize = 4096;
+const MAX_WORKSPACE_LABEL_BYTES: usize = 256;
+const MAX_WORKSPACES_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Validate agent-controlled hello metadata before it is stored or broadcast.
 pub fn validate_agent_hello(hello: &AgentHello) -> Result<(), &'static str> {
@@ -45,6 +52,39 @@ pub fn validate_agent_hello(hello: &AgentHello) -> Result<(), &'static str> {
     }
     for descriptor in &hello.sessions {
         validate_session_descriptor(descriptor)?;
+    }
+    validate_workspaces(&hello.workspaces)?;
+    Ok(())
+}
+
+/// Bound the agent-controlled workspace list before the registry stores it and
+/// `build_catalog` fans it out to every phone of the user on every broadcast.
+fn validate_workspaces(workspaces: &[WorkspaceDescriptor]) -> Result<(), &'static str> {
+    if workspaces.len() > MAX_WORKSPACES {
+        return Err("workspaces exceed the metadata limit");
+    }
+    let mut total_bytes = 0usize;
+    for workspace in workspaces {
+        if workspace.id.is_empty() || workspace.id.len() > MAX_WORKSPACE_ID_BYTES {
+            return Err("workspace id is empty or too long");
+        }
+        if workspace.path.is_empty() || workspace.path.len() > MAX_WORKSPACE_PATH_BYTES {
+            return Err("workspace path is empty or too long");
+        }
+        if workspace
+            .label
+            .as_deref()
+            .is_some_and(|value| value.len() > MAX_WORKSPACE_LABEL_BYTES)
+        {
+            return Err("workspace label is too long");
+        }
+        total_bytes = total_bytes
+            .saturating_add(workspace.id.len())
+            .saturating_add(workspace.path.len())
+            .saturating_add(workspace.label.as_deref().map_or(0, str::len));
+    }
+    if total_bytes > MAX_WORKSPACES_TOTAL_BYTES {
+        return Err("workspaces exceed the metadata limit");
     }
     Ok(())
 }
@@ -348,4 +388,86 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(index: usize) -> WorkspaceDescriptor {
+        WorkspaceDescriptor {
+            id: format!("/tmp/workspace-{index}"),
+            path: format!("/tmp/workspace-{index}"),
+            label: Some(format!("workspace-{index}")),
+            is_default: index == 0,
+        }
+    }
+
+    fn hello(workspaces: Vec<WorkspaceDescriptor>) -> AgentHello {
+        AgentHello {
+            version: PROTOCOL_VERSION,
+            device_id: "device-1".to_owned(),
+            device_name: Some("device".to_owned()),
+            platform: Some("test".to_owned()),
+            sessions: Vec::new(),
+            workspaces,
+            capabilities: Vec::new(),
+            custom_events: Vec::new(),
+        }
+    }
+
+    /// The relay re-serializes every device's workspaces into each catalog
+    /// broadcast, so the hello gate must bound them like the other metadata.
+    #[test]
+    fn agent_hello_rejects_unbounded_workspaces() {
+        let bounded: Vec<WorkspaceDescriptor> = (0..64).map(workspace).collect();
+        validate_agent_hello(&hello(bounded)).expect("64 workspaces are within the limit");
+
+        let too_many: Vec<WorkspaceDescriptor> = (0..65).map(workspace).collect();
+        assert_eq!(
+            validate_agent_hello(&hello(too_many)),
+            Err("workspaces exceed the metadata limit")
+        );
+    }
+
+    #[test]
+    fn agent_hello_rejects_oversized_workspace_fields() {
+        let mut oversized_path = workspace(0);
+        oversized_path.path = "p".repeat(4097);
+        assert_eq!(
+            validate_agent_hello(&hello(vec![oversized_path])),
+            Err("workspace path is empty or too long")
+        );
+
+        let mut empty_id = workspace(0);
+        empty_id.id.clear();
+        assert_eq!(
+            validate_agent_hello(&hello(vec![empty_id])),
+            Err("workspace id is empty or too long")
+        );
+
+        let mut oversized_label = workspace(0);
+        oversized_label.label = Some("l".repeat(257));
+        assert_eq!(
+            validate_agent_hello(&hello(vec![oversized_label])),
+            Err("workspace label is too long")
+        );
+    }
+
+    /// 64 maximum-size paths must not turn every catalog broadcast into
+    /// hundreds of KiB of fan-out.
+    #[test]
+    fn agent_hello_rejects_workspaces_over_the_byte_budget() {
+        let workspaces = (0..64)
+            .map(|index| {
+                let mut workspace = workspace(index);
+                workspace.path = "p".repeat(4096);
+                workspace
+            })
+            .collect();
+        assert_eq!(
+            validate_agent_hello(&hello(workspaces)),
+            Err("workspaces exceed the metadata limit")
+        );
+    }
 }

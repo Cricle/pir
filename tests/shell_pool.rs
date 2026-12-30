@@ -361,6 +361,127 @@ async fn bash_pool_timeout_kills_member_and_respawns() {
     );
 }
 
+/// A command whose output passes the 64 MiB channel-file cap must still run to
+/// completion: the real exit code and the real tail survive, and the cap is a
+/// truncate+spill boundary, not a terminal protocol loss. `yes | head` writes
+/// the burst faster than one drain tick, so the size probe sees a >64 MiB file
+/// (the exact shape that used to kill the member and report "Command
+/// terminated without an exit code").
+#[tokio::test]
+async fn bash_pool_runs_past_the_channel_cap_and_keeps_exit_code() {
+    let dir = temp_pool_dir("bash-over-cap");
+    let spawner = Arc::new(CountingSpawner::default());
+    let pool = std::sync::Arc::new(ShellPool::new(Arc::clone(&spawner) as Arc<dyn MemberSpawn>));
+    let program = bash_program();
+
+    let outcome = pool
+        .run_test(
+            ShellProtocol::Bash,
+            &program,
+            &dir,
+            // 70 MB (> the 64 MiB cap), a marker line, then a non-zero exit:
+            // the marker proves the call waited for the real end of the
+            // stream, the code proves the sentinel (not a kill) decided it.
+            "yes 0123456789abcdef | head -c 70000000; echo; echo TAIL-MARKER; exit 7",
+            None,
+        )
+        .await;
+    match outcome {
+        pir::coding_agent::tools::shell_pool::PooledTestOutcome::Completed {
+            exit_code,
+            output,
+        } => {
+            assert_eq!(exit_code, 7, "the real exit code must survive the cap");
+            assert!(
+                output.contains("TAIL-MARKER"),
+                "the tail written AFTER the cap must be captured (len {})",
+                output.len()
+            );
+            assert!(
+                !output.contains("terminated without an exit code"),
+                "the cap must never be reported as a terminated run"
+            );
+        }
+        other => panic!("an over-cap command must complete with its real exit code, got {other:?}"),
+    }
+    // The member was not killed by the cap, so the slot still serves calls.
+    let next = pool
+        .run_test(ShellProtocol::Bash, &program, &dir, "echo after-cap", None)
+        .await;
+    assert!(matches!(
+        next,
+        pir::coding_agent::tools::shell_pool::PooledTestOutcome::Completed { exit_code: 0, .. }
+    ));
+    assert_eq!(
+        spawner.count.load(Ordering::SeqCst),
+        1,
+        "the over-cap call must not terminate the member"
+    );
+}
+
+/// Tool-level shape of the same guarantee — the message the model sees. A
+/// >64 MiB run on the pooled default path must come back as a completed run
+/// with the shared truncation notice (`details.truncation`, plus the spill
+/// path or the honest spill failure), never as "Command terminated without an
+/// exit code" (the string `finalize_shell_result` emits when there is no exit
+/// code, i.e. the pool killed the member at the cap).
+#[tokio::test]
+async fn bash_tool_past_the_channel_cap_reports_truncation_not_a_kill() {
+    use pir::agent::tool_execution::{ToolContext, ToolRegistry};
+    use pir::coding_agent::register_core_tools;
+
+    // The pinned default is on; a local settings file could turn the pool off
+    // (this test drives the global pool, so it must skip rather than lie).
+    if !pir::config::settings::current_shell_prefs().pool {
+        return;
+    }
+    let dir = temp_pool_dir("bash-tool-over-cap");
+    let mut registry = ToolRegistry::new();
+    register_core_tools(&mut registry);
+    let context = ToolContext::new(dir.clone());
+    let result = registry
+        .get("bash")
+        .expect("bash tool registered")
+        .run(
+            &serde_json::json!({
+                "command": "yes 0123456789abcdef | head -c 70000000; echo; echo TAIL-MARKER",
+                // Explicit, generous deadline: this test verifies the CAP
+                // boundary, not the settings default (`tools.commandTimeoutMs`,
+                // 120 s). Without it, a loaded machine turns a slow 70 MB
+                // stream into `Command timed out ...`, which is a different
+                // failure the assertions below would misread.
+                "timeout": 600
+            }),
+            &context,
+        )
+        .await;
+    assert!(
+        !result.content.contains("terminated without an exit code"),
+        "the cap must never surface as a terminated run: {}",
+        result.content
+    );
+    assert!(
+        !result.is_error,
+        "exit 0 must stay a successful result: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains("TAIL-MARKER"),
+        "the tail written AFTER the cap must reach the model: {}",
+        result.content
+    );
+    let details = result.details.expect("truncated run must carry details");
+    assert_eq!(
+        details["truncation"]["truncated"],
+        serde_json::json!(true),
+        "truncation must be machine-readable: {details}"
+    );
+    assert!(
+        details.get("fullOutputPath").is_some() || details.get("fullOutputError").is_some(),
+        "the full-output file must be a spill path or an honest failure: {details}"
+    );
+}
+
 #[tokio::test]
 async fn bash_pool_falls_back_when_spawn_fails() {
     let dir = temp_pool_dir("bash-fallback");
@@ -540,4 +661,55 @@ fn private_channel_dir_identity_accepts_only_known_shapes() {
     ] {
         assert_eq!(private_dir_identity(name), None, "{name}");
     }
+}
+
+/// A channel directory that is merely **gone** is not tampering: the
+/// classification reports `vanished`, so a drain keeps the already-open channel
+/// (and the call's exit code) instead of killing the member. A path that exists
+/// but no longer has the private shape must still report `changed`, which is
+/// the fatal case.
+#[test]
+fn channel_directory_state_separates_vanished_from_changed() {
+    use pir::coding_agent::tools::shell_pool::{
+        channel_directory_state_for_tests, create_channel_probe_for_tests,
+        validate_channel_directory_for_tests,
+    };
+
+    let root = temp_pool_dir("state");
+    let dir = root.join("channel");
+    assert!(
+        create_channel_probe_for_tests(&dir),
+        "private channel directory must be creatable"
+    );
+    assert_eq!(channel_directory_state_for_tests(&dir), "intact");
+    assert!(validate_channel_directory_for_tests(&dir));
+
+    std::fs::remove_dir(&dir).expect("remove empty private channel directory");
+    assert_eq!(
+        channel_directory_state_for_tests(&dir),
+        "vanished",
+        "a missing channel directory is not tampering (the open handle still drains)"
+    );
+
+    // A plain directory (default DACL/mode: no deny-list ACE, not 0o300) is a
+    // path this process must never adopt.
+    std::fs::create_dir(&dir).expect("plain directory");
+    assert_eq!(channel_directory_state_for_tests(&dir), "changed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The one-retry rule behind `channel_directory_state`: a transient platform
+/// probe failure is retried exactly once, a probe that is still transient after
+/// the retry fails closed as `changed`, and `intact`/`vanished`/`changed` never
+/// retry.
+#[test]
+fn transient_probe_failure_is_retried_once_before_failing_closed() {
+    use pir::coding_agent::tools::shell_pool::channel_state_with_retry_for_tests;
+
+    // Probe script: 0=intact, 1=vanished, 2=changed, 3=transient.
+    assert_eq!(channel_state_with_retry_for_tests(&[3, 0]), "intact");
+    assert_eq!(channel_state_with_retry_for_tests(&[3, 3]), "changed");
+    assert_eq!(channel_state_with_retry_for_tests(&[0]), "intact");
+    assert_eq!(channel_state_with_retry_for_tests(&[1]), "vanished");
+    assert_eq!(channel_state_with_retry_for_tests(&[2, 0]), "changed");
 }

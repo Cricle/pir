@@ -18,9 +18,8 @@ use pir::tui::terminal::clear_session_view_fields;
 /// is the routing contract.
 #[test]
 fn clear_and_new_both_route_to_a_new_session() {
-    assert_eq!(builtin_action("clear"), Some(SlashAction::Clear));
+    assert_eq!(builtin_action("clear"), Some(SlashAction::New));
     assert_eq!(builtin_action("new"), Some(SlashAction::New));
-    assert!(action_starts_new_session(SlashAction::Clear));
     assert!(action_starts_new_session(SlashAction::New));
 
     // Other session commands attach/fork/replay instead of creating a fresh

@@ -167,24 +167,24 @@ fn reset_seconds(window: Option<&JsonValue>, now_secs: f64) -> Option<f64> {
     Some((reset_at - now_secs).max(0.0))
 }
 
-/// Build an index of `sessionId -> lastActivityAt` from a catalog payload.
+/// Build an index of `sessionId -> lastActivityAt` from a host catalog
+/// payload.
 ///
 /// Hosts use it to decide which pool rows are still live without cloning the
-/// whole catalog into the phone envelope.
+/// whole catalog into the phone envelope. The catalog is the shape the host
+/// publishes (and [`crate::protocol::pool_session_descriptors`] reads):
+/// `{ "sessions": [ … ] }`. The relay event's `data` carries the catalog, so
+/// the rows are NOT under `data.sessions` here.
 pub fn catalog_activity_index(catalog: &JsonValue) -> BTreeMap<String, i64> {
     let mut out = BTreeMap::new();
-    let Some(rows) = catalog
-        .get("data")
-        .and_then(|data| data.get("sessions"))
-        .and_then(JsonValue::as_array)
-    else {
+    let Some(rows) = catalog.get("sessions").and_then(JsonValue::as_array) else {
         return out;
     };
     for row in rows {
         let Some(id) = row.get("id").and_then(JsonValue::as_str) else {
             continue;
         };
-        if id == "parent-session" {
+        if id == crate::protocol::PARENT_SESSION_ID {
             continue;
         }
         if let Some(activity) = row.get("lastActivityAt").and_then(JsonValue::as_i64) {

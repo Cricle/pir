@@ -52,8 +52,9 @@ pub(super) fn resolve_model(
 }
 
 /// The child's tool registry: the parent's base registry filtered by the
-/// agent's `tools` allowlist; empty/absent = the pir default set (the parent's
-/// base registry, unfiltered).
+/// agent's `tools` allowlist; absent = the pir default set (the parent's base
+/// registry, unfiltered); an explicit EMPTY allowlist = no tools at all (the
+/// same `--no-tools` contract the process executor applies).
 pub(super) fn child_tool_registry(env: &ToolSessionEnv, agent: &AgentConfig) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     match agent.tools.as_deref() {
@@ -64,7 +65,9 @@ pub(super) fn child_tool_registry(env: &ToolSessionEnv, agent: &AgentConfig) -> 
                 }
             }
         }
-        _ => registry = (*env.base_tools).clone(),
+        // `tools: []` / `tools: ""`: the agent may use nothing.
+        Some(_) => {}
+        None => registry = (*env.base_tools).clone(),
     }
     registry
 }

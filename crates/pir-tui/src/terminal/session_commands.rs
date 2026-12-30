@@ -1274,6 +1274,20 @@ pub(crate) async fn handle_session_command(
             // retries it).
             match session.reload().await {
                 Ok(_) => {
+                    // The native plugin command set can move with a reload
+                    // (a plugin added/removed, a duplicate registration
+                    // dropped). Re-send the menu snapshot instead of leaving
+                    // the startup one stale.
+                    let native_commands = session
+                        .native_plugin_command_specs_full()
+                        .into_iter()
+                        .map(|spec| crate::autocomplete::SlashCommand {
+                            name: spec.name,
+                            description: spec.description,
+                            argument_hint: spec.argument_hint,
+                        })
+                        .collect();
+                    let _ = events.send(WorkerEvent::NativeCommands(native_commands));
                     let _ = events.send(WorkerEvent::Status(format!(
                         "Reloaded session resources: {} skills, {} prompt templates",
                         resources.skills.len(),

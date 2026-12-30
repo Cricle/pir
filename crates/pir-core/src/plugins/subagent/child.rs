@@ -401,6 +401,9 @@ pub(super) fn run_child(inputs: ChildRunInputs) -> BoxFuture<'static, SingleResu
                 isolation,
                 worktree_merge,
                 child_depth,
+                run_id,
+                activity: Arc::clone(&activity),
+                parent_session: parent_session.clone(),
             })
             .await;
         }
@@ -462,15 +465,13 @@ pub(super) fn run_child(inputs: ChildRunInputs) -> BoxFuture<'static, SingleResu
         // parent to report to, and the run id this tool stamps onto the board
         // is per-run state the base registry cannot carry.
         //
-        // Gated by the agent's allowlist exactly like every other child tool
-        // (`child_tool_registry` above already applied that filter to the
-        // base set): a `tools:` frontmatter is the hard capability gate, so a
-        // narrowed child must not silently gain a channel to its parent.
-        let allowlisted = match agent.tools.as_deref() {
-            Some(tools) if !tools.is_empty() => tools.iter().any(|name| name == "send_to_parent"),
-            _ => true,
-        };
-        if allowlisted && parent_session.is_some() {
+        // Communication is implicit: `send_to_parent` is not a workspace
+        // capability, so a narrowed `tools:` frontmatter list must not
+        // silently remove the child's only channel to its parent. An explicit
+        // EMPTY list (`tools: []`, "no tools") still disables it, matching the
+        // `--no-tools` contract.
+        let tools_disabled = matches!(agent.tools.as_deref(), Some(tools) if tools.is_empty());
+        if !tools_disabled && parent_session.is_some() {
             child_tools.register(Arc::new(super::messaging::SendToParentTool::new(
                 run_id,
                 Arc::clone(&activity),

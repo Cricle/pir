@@ -263,8 +263,7 @@ impl AgentSession {
             // semantics).
             if config.get("refreshModels").and_then(JsonValue::as_bool) == Some(true) {
                 let fingerprint = provider_config_fingerprint(&config);
-                let stamp_scope = self.registry.refresh_scope_id() as usize;
-                if !refresh_models_due(stamp_scope, id, fingerprint) {
+                if !refresh_models_due(&self.registry, id, fingerprint) {
                     // Inside the window with an unchanged definition: do not
                     // pay the network refresh again, and do not overwrite the
                     // previously refreshed list with the configured (stale)
@@ -272,7 +271,7 @@ impl AgentSession {
                     // session whose registry was never populated (a second
                     // session in this process sharing the stamp) restores it
                     // instead of falling through to the configured models.
-                    let cached = cached_refresh_models(stamp_scope, id, fingerprint)
+                    let cached = cached_refresh_models(&self.registry, id, fingerprint)
                         .and_then(|models| parse_refreshed_models(&config, &models));
                     let restored = cached.or_else(|| {
                         read_provider_catalog(self, id)
@@ -384,7 +383,7 @@ impl AgentSession {
                             );
                         }
                     }
-                    mark_refresh_models(stamp_scope, id, fingerprint, refreshed_wire);
+                    mark_refresh_models(&self.registry, id, fingerprint, refreshed_wire);
                 }
             }
             // Re-apply the configured provider/model headers and authHeader to

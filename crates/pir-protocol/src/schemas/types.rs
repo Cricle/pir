@@ -47,6 +47,26 @@ impl ModelRef {
     }
 }
 
+// TODO(unify-usage): `pir-protocol` mirrors `pir_ai_types`' wire types instead
+// of depending on them, and the copies have already diverged:
+//
+// - the canonical `pir_ai_types::Usage` carries `cacheWrite1h` and its `Cost`
+//   carries `totalFromProvider`, neither of which these structs can encode;
+// - these token counters are `i64`, so a host can encode a negative count the
+//   validator rejects, while the canonical type uses `u64`.
+//
+// The fix is to give the wire types ONE owner: `pir-protocol` should depend on
+// `pir-ai-types` (or both should consume a shared `pir-wire-types` leaf) and
+// RE-EXPORT the canonical `Usage`/`Cost` instead of declaring these copies.
+// Until then the structs below are deprecated, must not be extended, and
+// `schemas::validate::validate_usage` accepts the canonical field set (plus
+// additive fields) so a payload built from `pir_ai_types::AssistantMessage`
+// validates.
+
+/// Token cost breakdown (watch: deprecated duplicate — see the TODO above).
+#[deprecated(
+    note = "duplicate of `pir_ai_types::Cost`; pir-protocol should re-export the canonical wire type (TODO(unify-usage))"
+)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelCost {
     #[serde(rename = "input")]
@@ -77,6 +97,8 @@ pub struct ModelMetadata {
     pub context_window: i64,
     #[serde(rename = "maxTokens")]
     pub max_tokens: i64,
+    /// Deprecated duplicate type; see the `TODO(unify-usage)` block above.
+    #[allow(deprecated)]
     #[serde(rename = "cost")]
     pub cost: ModelCost,
     #[serde(rename = "supportedThinkingLevels")]
@@ -147,6 +169,12 @@ pub enum ToolContent {
     Image(ImageContent),
 }
 
+/// Token usage statistics (watch: deprecated duplicate — see the
+/// `TODO(unify-usage)` block near the top of this file).
+#[deprecated(
+    note = "duplicate of `pir_ai_types::Usage`; pir-protocol should re-export the canonical wire type (TODO(unify-usage))"
+)]
+#[allow(deprecated)]
 #[derive(Debug, Clone, Serialize)]
 pub struct Usage {
     #[serde(rename = "input")]
@@ -161,10 +189,16 @@ pub struct Usage {
     pub reasoning: Option<i64>,
     #[serde(rename = "totalTokens")]
     pub total_tokens: i64,
+    /// Deprecated duplicate type; see the `TODO(unify-usage)` block above.
     #[serde(rename = "cost")]
     pub cost: Cost,
 }
 
+/// Token cost breakdown (watch: deprecated duplicate — see the
+/// `TODO(unify-usage)` block near the top of this file).
+#[deprecated(
+    note = "duplicate of `pir_ai_types::Cost`; pir-protocol should re-export the canonical wire type (TODO(unify-usage))"
+)]
 #[derive(Debug, Clone, Serialize)]
 pub struct Cost {
     #[serde(rename = "input")]
@@ -192,6 +226,9 @@ pub struct UserTranscriptItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+// The `usage` field names the deprecated duplicate `Usage` (see
+// `TODO(unify-usage)`); the item itself is the live wire type.
+#[allow(deprecated)]
 pub struct AssistantTranscriptItem {
     #[serde(rename = "id")]
     pub id: String,
@@ -216,6 +253,9 @@ pub struct AssistantTranscriptItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+// The `usage` field names the deprecated duplicate `Usage` (see
+// `TODO(unify-usage)`); the item itself is the live wire type.
+#[allow(deprecated)]
 pub struct ToolTranscriptItem {
     #[serde(rename = "id")]
     pub id: String,

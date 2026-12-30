@@ -2,10 +2,13 @@
 // Tool execution defaults (pir-only)
 // ---------------------------------------------------------------------------
 
-/// Historical default foreground shell-command timeout. Upstream pi 1.8.0 has
-/// no default timeout, and pir now matches that: unset `tools.commandTimeoutMs`
-/// leaves foreground commands unbounded. The constant is retained for API
-/// compatibility and for callers that explicitly opt into a cap.
+/// Default foreground shell-command timeout when `tools.commandTimeoutMs` is
+/// absent (120 s). A deliberate deviation from upstream's
+/// no-default-timeout semantics: a harness that kills a run at its own ceiling
+/// otherwise loses the whole run to a single hung command (measured: a
+/// recursive `grep -rn` over the repo root ran 29 minutes unbounded and only
+/// an external `taskkill` stopped it). An explicit per-call `timeout` always
+/// wins, and `tools.commandTimeoutMs: 0` restores upstream behavior exactly.
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000;
 
 // ---------------------------------------------------------------------------
@@ -17,9 +20,15 @@ pub fn is_tool_modifier(entry: &str) -> bool {
     entry.starts_with('+') || entry.starts_with('-')
 }
 
-/// Tools enabled at startup when `defaultTools` does not change them
-/// (upstream `DEFAULT_TOOL_NAMES`).
-pub const DEFAULT_TOOL_NAMES: [&str; 4] = ["read", "bash", "edit", "write"];
+/// Tools enabled at startup when `defaultTools` does not change them.
+///
+/// Upstream `DEFAULT_TOOL_NAMES` is `read`, `bash`, `edit`, `write`; pir adds
+/// the native `grep` tool. Deliberate deviation, measured: without it a model
+/// asked to search greps through bash, and a shell `grep -r` bypasses
+/// `.gitignore` — acc1's r4 run wasted 231 s walking `target/`/`.play`, and one
+/// such call ran 29 minutes before an external kill. The native tool walks with
+/// ripgrep's in-process parallel walker and honors ignore files.
+pub const DEFAULT_TOOL_NAMES: [&str; 5] = ["read", "bash", "edit", "write", "grep"];
 
 /// Validate a tool list from `--tools` or the settings `defaultTools`. It is
 /// either an allowlist of plain names/patterns or a list of only

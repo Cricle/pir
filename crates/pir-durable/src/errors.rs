@@ -179,6 +179,13 @@ pub enum StorageError {
     /// A record was rejected by the storage contract.
     #[error("{0}")]
     Invalid(String),
+    /// The durable state lost a batch: a commit marker is durable but a record
+    /// it confirms never reached disk (the shape an unsynced write leaves after
+    /// a power loss). Unlike [`Self::Corruption`] the log is well formed and
+    /// every marker is intact; the message names the file and sequence that
+    /// must be dropped before the store can reopen.
+    #[error("{0}")]
+    Lost(String),
     /// A read-only Session refused a write before it reached storage
     /// (upstream `ReadOnlySession`). The Session stays healthy.
     #[error(transparent)]

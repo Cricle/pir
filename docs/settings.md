@@ -36,7 +36,7 @@ deleted. The four flags all default to `false`.
 
 | Key | Purpose |
 |---|---|
-| `tools` | Per-tool execution settings. `commandTimeoutMs` (unset/`0` = no default timeout, matching upstream), `broadSearchGuard` (default true) |
+| `tools` | Per-tool execution settings. `commandTimeoutMs` (unset = 120 s default; `0` = no default timeout), `broadSearchGuard` (default true) |
 | `defaultTools` | Default tool selection (same as `--tools`) |
 | `performance` | `profile: "balanced" \| "efficient"` and its overrides ([settings.md](#performance-profiles)) |
 | `npmCommand` | argv form used for npm lookup/install |
@@ -82,7 +82,7 @@ deleted. The four flags all default to `false`.
 | `theme` | Theme name or path |
 | `tuiMode` | Fullscreen vs inline |
 | `fullscreenExitOutput`, `fullscreenScrollbar`, `fullscreenCopyOnSelect`, `fullscreenWheelScrollLines` | Fullscreen behavior |
-| `keybindings` | Keybinding overrides ([tui.md](tui.md#keybindings)) |
+| `keybindings` | Keybinding overrides ([tui.md](tui.md#keybindings); inspect the live map with `/keys` or `/keys check`) |
 | `terminal` | Terminal capability overrides: `showImages` (true), `imageWidthCells` (60), `clearOnShrink` (false), `showTerminalProgress` (false), `hyperlinks`, `images`, `trueColor` |
 | `images` | `autoResize` (true; resize to 2000x2000 max), `blockImages` (false; never send images to providers) |
 | `markdown` | `codeBlockIndent`, `mermaid` (`streaming` by default) |

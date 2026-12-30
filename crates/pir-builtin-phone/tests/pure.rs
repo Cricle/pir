@@ -270,14 +270,31 @@ fn quota_windows_are_derived_from_usage() {
 }
 
 #[test]
-fn catalog_activity_index_skips_parent() {
+fn catalog_activity_index_reads_the_host_catalog_shape() {
+    // The host catalog is `{ "sessions": [...] }` — the exact fixture
+    // `pool_session_descriptors` reads. The relay event wraps that catalog in
+    // `data`, so a reader must not expect `data.sessions` here.
     let catalog = json!({
-        "data": {"sessions": [
-            {"id": PARENT_SESSION_ID, "lastActivityAt": 1},
-            {"id": "child", "lastActivityAt": 9},
-        ]}
+        "activeSessionId": PARENT_SESSION_ID,
+        "sessions": [
+            {"id": PARENT_SESSION_ID, "kind": "parent", "lastActivityAt": 1},
+            {"id": "child", "kind": "parallel", "sessionId": "native-1", "lastActivityAt": 9},
+        ]
     });
+
     let index = catalog_activity_index(&catalog);
-    assert_eq!(index.len(), 1);
+    assert_eq!(index.len(), 1, "the parent row is never indexed");
     assert_eq!(index.get("child"), Some(&9));
+
+    // Both catalog readers accept the same real-shaped document and skip the
+    // parent the same way, so a reconnect advertises exactly what the index
+    // considers live.
+    let descriptors = pool_session_descriptors(Some(&catalog));
+    assert_eq!(descriptors.len(), 1);
+    assert_eq!(descriptors[0]["id"], "child");
+
+    // A relay event is not a host catalog: its rows live under `data`, and
+    // reading them as a catalog would hand back a silently empty index.
+    let relay_event = json!({"channel": "sessions", "event": "catalog", "data": catalog});
+    assert!(catalog_activity_index(&relay_event).is_empty());
 }

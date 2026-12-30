@@ -139,24 +139,26 @@ pub(super) async fn run_print_mode(request: PrintModeRequest<'_>) -> Result<()> 
         std::process::exit(outcome.exit_code);
     }
     // An UNVERIFIED run gets the same treatment as a truncation. The declared
-    // `--check` floor settles the run normally and leaves the model's answer on
-    // stdout; without this mapping a caller that only checks the exit status
-    // reads "claimed done" as "verified done". (This host never runs the
-    // foreman reviewer gate — it refuses that lane — so the floor is the only
-    // gate `unverified` can come from.) The message names what failed so the
-    // result is actionable rather than a bare code.
+    // `--check` floor and the foreman's reviewer gate both settle the run
+    // normally and leave the model's answer on stdout; without this mapping a
+    // caller that only checks the exit status reads "claimed done" as
+    // "verified done". The message names the gate state without assuming a
+    // `--check` (a foreman run has none, and saying "--check was never
+    // satisfied" there was a wrong diagnostic), so the result is actionable
+    // rather than a bare code.
     //
     // This applies in BOTH output modes (PIR-BIN-121): `docs/cli.md` documents
     // exit `3` as the contract for `pir print --check` with no mode qualifier,
     // and `--mode json` already reports a terminal error as exit 1 — a
     // settled-but-unverified run is the same class of "the exit status must
     // not claim success". The answer stays on stdout either way (in json mode
-    // it is the `agent_end.terminal` frame), so the verdict does not depend on
-    // the exit code alone.
+    // it is the `agent_end.terminal` frame plus the `session_unverified`
+    // frame), so the verdict does not depend on the exit code alone.
     if outcome.unverified {
         eprintln!(
-            "pir: run finished UNVERIFIED — the declared --check was never satisfied. The output \
-             above is the model's claim, not a verified result."
+            "pir: run finished UNVERIFIED — the verification gate never passed (declared \
+             --check or reviewer gate). The output above is the model's claim, not a verified \
+             result."
         );
         std::process::exit(pir::coding_agent::print::UNVERIFIED_EXIT_CODE);
     }

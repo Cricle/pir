@@ -1,7 +1,13 @@
 //! Independent, engine-free package for the `tool-repair` builtin.
 //!
 //! This crate owns the pure repair pipeline ported from `pi-tool-repair`
-//! 0.3.6 and the host-facing plugin shell. It depends on `pir-plugin-api` and
+//! 0.3.6 and the host-facing plugin shell. "Pure" describes the outputs: the
+//! repair of a message depends only on the message and the config. The one
+//! process-global structure is a bounded regex-compile MEMO
+//! ([`grammar::leak_model_matcher`]) — a cache whose entries are a pure
+//! function of the pattern string, so it can never change a result; the
+//! recovered call ids are seeded from the message content, not from a clock or
+//! a process counter. It depends on `pir-plugin-api` and
 //! third-party crates only — never on `pir-core` or `pir-sdk` — so the engine
 //! can consume it through neutral DTOs:
 //!

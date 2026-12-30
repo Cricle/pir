@@ -2244,4 +2244,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
+
+    /// The server secret has exactly one loader (`Store::open`): the file is
+    /// created once, every reopen reads the same bytes, and token hashes stay
+    /// stable. `Config` keeps no copy of it (a second loader with a different
+    /// failure mode used to live there and was never read for hashing).
+    #[test]
+    fn secret_is_created_once_and_reused_by_every_open() -> anyhow::Result<()> {
+        let (store, dir) = temp_store("secret-single-loader");
+        let on_disk = std::fs::read_to_string(dir.join("secret"))?;
+        assert_eq!(store.pepper, on_disk.trim());
+        assert!(
+            store.pepper.len() >= 32,
+            "the created secret must satisfy the minimum length"
+        );
+        let pepper = store.pepper.clone();
+        drop(store);
+
+        let reopened = Store::open(&dir)?;
+        assert_eq!(reopened.pepper, pepper, "reopen must reuse the file bytes");
+        assert_eq!(
+            hash_token(&reopened.pepper, "token"),
+            hash_token(&pepper, "token"),
+            "the same secret must produce the same token hash"
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
 }

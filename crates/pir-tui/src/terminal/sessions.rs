@@ -83,26 +83,49 @@ pub(crate) fn start_new_session(
     entries: &mut Vec<ChatEntry>,
     worker: &WorkerHandle,
 ) {
-    app.program_status_session_reset();
-    reset_session_transcript(app, entries);
-    // The run in flight dies with the old session; say so BEFORE the reset
-    // notice, the same warning `/sessions new` prints. Silently throwing away
-    // a streaming turn (and its partial output) reads as a bug.
-    if worker.is_streaming() {
-        entries.push(ChatEntry::Notice {
-            kind: crate::app::NoticeKind::Warning,
-            text: "Starting a new session aborts the current run".to_string(),
-        });
-    }
-    // The outgoing run's queued events must not repopulate the reset
-    // transcript: arm the gate until the worker acknowledges the swap.
+    // Issue the switch BEFORE wiping anything: `try_send` can be refused (a
+    // full command queue) or find the worker gone, and an optimistic wipe +
+    // "New session started" would then claim a session that never started
+    // (and destroy the visible transcript of the one still running).
     let switch_epoch = app.session_switch.begin();
-    let sent = worker.new_session(switch_epoch);
-    arm_session_switch(app, sent, switch_epoch);
-    entries.push(ChatEntry::Notice {
-        kind: crate::app::NoticeKind::Status,
-        text: "New session started".to_string(),
-    });
+    let delivery = worker.new_session(switch_epoch);
+    match delivery {
+        CommandDelivery::Delivered => {
+            app.program_status_session_reset();
+            reset_session_transcript(app, entries);
+            // The run in flight dies with the old session; say so BEFORE the
+            // reset notice, the same warning `/sessions new` prints. Silently
+            // throwing away a streaming turn (and its partial output) reads as
+            // a bug.
+            if worker.is_streaming() {
+                entries.push(ChatEntry::Notice {
+                    kind: crate::app::NoticeKind::Warning,
+                    text: "Starting a new session aborts the current run".to_string(),
+                });
+            }
+            // The outgoing run's queued events must not repopulate the reset
+            // transcript: arm the gate until the worker acknowledges the swap.
+            arm_session_switch(app, true, switch_epoch);
+            entries.push(ChatEntry::Notice {
+                kind: crate::app::NoticeKind::Status,
+                text: "New session started".to_string(),
+            });
+        }
+        CommandDelivery::Refused => {
+            app.session_switch.settle(switch_epoch);
+            entries.push(ChatEntry::Notice {
+                kind: crate::app::NoticeKind::Warning,
+                text: "New session not started: the agent worker is busy. Try again.".to_string(),
+            });
+        }
+        CommandDelivery::Gone => {
+            app.session_switch.settle(switch_epoch);
+            entries.push(ChatEntry::Notice {
+                kind: crate::app::NoticeKind::Error,
+                text: "New session not started: the agent worker is not running.".to_string(),
+            });
+        }
+    }
 }
 
 /// Arm the session-switch gate for a command that was just issued. `sent`
@@ -196,11 +219,16 @@ pub(crate) fn handle_resume_command(
     // exactly the flag state that was present on entry; the live BatchReader
     // keeps its startup decoder for the rest of the session.
     let _vt_picker = crate::stdin_buffer::suspend_windows_vt_input_for_picker();
-    let picked = crate::session_pick::pick_session_with_all_protected(
+    // The picker is a windowed list: resolve its keys through the live
+    // keybinding map so `tui.select.*` / `app.session.*` overrides apply.
+    let picked = crate::session_pick::pick_session_with_all_checked_protected_with(
         &sessions,
         &all_sessions,
         app.active_path.as_deref(),
-    );
+        Some(&app.keybindings),
+    )
+    .ok()
+    .flatten();
     drop(_vt_picker);
     // Restore the TUI surface the picker swapped out. The picker always
     // leaves raw mode + the alternate screen on return, so raw mode is
@@ -390,7 +418,11 @@ pub(crate) fn resolve_missing_session_cwd(
     };
     let cwd_text = cwd.to_string();
     let _vt_picker = crate::stdin_buffer::suspend_windows_vt_input_for_picker();
-    let choice = crate::session_cwd::prompt_missing_session_cwd(&issue, &cwd_text);
+    let choice = crate::session_cwd::prompt_missing_session_cwd_with(
+        &issue,
+        &cwd_text,
+        Some(&app.keybindings),
+    );
     drop(_vt_picker);
     let resolution = crate::session_cwd::missing_cwd_resolution(choice, &cwd_text);
     // The prompt owned the alternate screen: restore the TUI surface before
@@ -720,7 +752,10 @@ pub(crate) fn start_new_session_tab(
         });
     }
     let switch_epoch = app.session_switch.begin();
-    let sent = worker.new_session(switch_epoch);
+    let sent = matches!(
+        worker.new_session(switch_epoch),
+        crate::terminal::CommandDelivery::Delivered
+    );
     arm_session_switch(app, sent, switch_epoch);
     entries.push(ChatEntry::Notice {
         kind: crate::app::NoticeKind::Status,

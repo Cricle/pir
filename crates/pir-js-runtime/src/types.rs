@@ -483,6 +483,11 @@ pub struct CommandDef {
     /// the async completion round-trip only when this is set.
     #[serde(rename = "argumentCompletions", default)]
     pub argument_completions: bool,
+    /// Argument syntax shown next to the command in the slash menu, e.g.
+    /// `<provider/model>` or `[enable|disable|last]`. Native commands carry
+    /// the same hint their dispatcher accepts; JS commands may omit it.
+    #[serde(rename = "argumentHint", default)]
+    pub argument_hint: Option<String>,
     /// Owning JS extension id (`extId`) for extension commands. Host-side
     /// dispatch uses it to pick the exact registration when two extensions
     /// register the same command name (`name:2` invocation dedup); native
@@ -531,97 +536,15 @@ pub struct ShortcutDef {
 }
 
 /// Host-pushed snapshot of live session state backing the `ctx` facade
-/// (`ctx.model`, `ctx.sessionManager`, `ctx.getContextUsage`, ...). The
-/// session host refreshes it via
-/// [`crate::extensions::ExtensionHandle::update_session_context`] before each
-/// prompt; the extension runtime only reads it.
-#[derive(Debug, Clone, Default)]
-pub struct SessionContextSnapshot {
-    /// Serialized current `Model` object (or `Null`).
-    pub model: JsonValue,
-    /// Serialized session entries (`Vec<Message>` JSON, `Null` when none).
-    ///
-    /// `Arc` so the host's `ctx.sessionManager.getEntries()` slot can share
-    /// the exact allocation the snapshot carries; a rebuild used to clone the
-    /// whole transcript JSON once more per push.
-    pub entries: Arc<JsonValue>,
-    /// Serialized session list (`[{id, path, cwd, modifiedMs}]`, `Null`).
-    pub sessions: JsonValue,
-    pub session_id: Option<String>,
-    pub session_path: Option<String>,
-    /// Session directory (`ctx.sessionManager.getSessionDir()`), when the
-    /// host has a storage location; upstream `ReadonlySessionManager` exposes
-    /// it alongside `getSessionFile()`.
-    pub session_dir: Option<String>,
-    /// Estimated context tokens (last usage), when known.
-    pub context_tokens: Option<u64>,
-    /// Current model context window, when known.
-    pub context_window: Option<u64>,
-    /// Whether steering/follow-up messages are queued.
-    pub has_pending_messages: bool,
-    /// Whether project-local trust is active.
-    pub project_trusted: bool,
-    /// Working directory (`ctx.sessionManager.getCwd()`).
-    pub cwd: Option<String>,
-    /// Serialized session header (`getHeader()`); `Null` when none.
-    pub header: JsonValue,
-    /// Serialized branch (leaf-path) entries (`getBranch()`), as PRE-RENDERED
-    /// JSON TEXT — exactly the bytes `serde_json` writes for the equivalent
-    /// `Value` (an array or `null` when no session is attached).
-    ///
-    /// Text, not a `Value`: the branch is the whole leaf path, so holding it
-    /// as a `Value` re-materialized a transcript-sized tree on every
-    /// snapshot push (PIR-SDK-027). Consumers splice the text (`getSessionManagerJson`)
-    /// instead of re-encoding it. `Arc<str>` so the push shares the cached
-    /// render instead of cloning it.
-    pub branch_json: Arc<str>,
-    /// The full entry tree (`getTree()` / `getEntry()` / `getLeafEntry()`) as
-    /// PRE-RENDERED JSON TEXT — the array `tree()` nests, written by the
-    /// engine's `TreeNode::forest_to_json_iterative` — or empty when no session
-    /// is attached.
-    ///
-    /// Text, not a `Value`: the tree nests one level per entry, and a deeply
-    /// nested `Value` recurses per level in `serde_json`'s serializer AND in
-    /// its drop glue, which overran a 2 MiB thread while pushing a
-    /// 2000-entry session's snapshot. `getSessionManagerJson` splices this
-    /// text into the reply, so the wire shape is unchanged
-    /// (`"tree": <the same array>`). `Arc<str>` so the push shares the
-    /// cached render instead of cloning it.
-    pub tree_json: Arc<str>,
-    /// Leaf entry id (`getLeafId()`).
-    pub leaf_id: Option<String>,
-    /// Serialized `{entryId: label}` map (`getLabel()`).
-    pub labels: JsonValue,
-    /// Serialized session projection (`buildSessionProjection()`):
-    /// `{entries, messages}`, as PRE-RENDERED JSON TEXT — exactly the bytes
-    /// `serde_json` writes for the equivalent `Value`, or `null` when there
-    /// is no projection (no attached session).
-    ///
-    /// Text, not a `Value`: the projection's `messages` array duplicated the
-    /// whole transcript a second (and with the per-entry views a third) time
-    /// as a `Value` tree on every snapshot push (PIR-SDK-027). The text
-    /// form keeps one `Arc<JsonValue>` (`entries`, shared with native
-    /// readers) plus this string, and the per-entry views are serialized
-    /// borrowed from the projection's message slices instead of cloned.
-    /// `Arc<str>` so the push shares the cached render instead of cloning it.
-    pub projection_json: Arc<str>,
-    /// Whether a session FILE backs the pushing host's live session
-    /// (upstream `SessionManager.isPersisted()`, session-manager.ts:1136-1138
-    /// `return this.persist`): `Some(true)` for a file-backed session,
-    /// `Some(false)` for a host running without persisted storage (the print
-    /// host's storage-less `--no-session` slot, and a never-persisted
-    /// in-memory replacement — upstream `inMemory`, session-manager.ts:1804-1806).
-    /// `None` means the host did not report it.
-    ///
-    /// The `commandAction` host fn reads it to give the extension the outcome
-    /// upstream resolves INSIDE the `ctx.*` call (an entry fork on a
-    /// non-file-backed session refuses at record time instead of
-    /// false-succeeding through the print host's deferred application,
-    /// PIR-BIN-107); a host that reported nothing keeps the record-and-apply
-    /// behavior, since absence of information is not evidence of a
-    /// storage-less run.
-    pub session_persisted: Option<bool>,
-}
+/// (`ctx.model`, `ctx.sessionManager`, `ctx.getContextUsage`, ...).
+///
+/// The single definition lives in `pir-plugin-api` (the engine-free protocol
+/// crate every builtin already depends on), so the session host, the native
+/// consumers and a protocol-level builtin all read the same value instead of
+/// a lossy four-field copy. Re-exported here so the historical
+/// `pir_js_runtime::types::SessionContextSnapshot` path keeps resolving; the
+/// field documentation lives with the definition.
+pub use pir_plugin_api::SessionContextSnapshot;
 
 /// Outcome of dispatching an event through all registered handlers.
 #[derive(Debug, Clone, Default)]

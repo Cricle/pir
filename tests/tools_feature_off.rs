@@ -319,7 +319,10 @@ fn toolless_build_registers_no_core_tools() {
     // The upstream default names still exist as a constant, but an implicit
     // default is not a selection request: it resolves to `None` and therefore
     // never diagnoses nor declares an absent tool.
-    assert_eq!(DEFAULT_TOOL_NAMES, ["read", "bash", "edit", "write"]);
+    assert_eq!(
+        DEFAULT_TOOL_NAMES,
+        ["read", "bash", "edit", "write", "grep"]
+    );
     let available: Vec<String> = registry.iter().map(|tool| tool.name().to_owned()).collect();
     let selection = resolve_tool_selection(
         None,

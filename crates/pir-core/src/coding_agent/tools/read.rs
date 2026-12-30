@@ -424,7 +424,12 @@ impl AgentTool for ReadTool {
             // the ordinary (non-confined) whole-file path because the
             // containment walk anchors at the workspace root.
             let spill_path = super::spill::is_registered_spill(Path::new(&path));
-            let parts = if spill_path {
+            // Read-only reach (acc1 t4): an ABSOLUTE path outside the workspace
+            // is read directly, the same way the spill-file exception below is.
+            // Relative paths keep the workspace-relative resolution and its
+            // escape refusal; the mutation tools (edit/write) stay confined.
+            let absolute_target = super::util::absolute_tool_path(&path);
+            let parts = if spill_path || absolute_target.is_some() {
                 None
             } else {
                 match resolve_read_path(&cwd, &path) {
@@ -432,6 +437,34 @@ impl AgentTool for ReadTool {
                     Err(error) => return ToolResult::error(error),
                 }
             };
+            if let Some(absolute) = &absolute_target {
+                let file = match std::fs::File::open(absolute) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return ToolResult::error(format!("Path not found: {}", path))
+                    }
+                    Err(error) => {
+                        return ToolResult::error(format!("Cannot read '{}': {}", path, error))
+                    }
+                };
+                // Record the read under the file's canonical identity (the
+                // ledger canonicalizes both sides): a later cwd-RELATIVE
+                // `write("a.rs")` of a file read through its absolute path
+                // must count as read-before-edit, not be refused as "not
+                // read". A write elsewhere stays refused by confinement.
+                return read_local(
+                    file,
+                    absolute,
+                    &path,
+                    raw_offset,
+                    offset,
+                    limit,
+                    image_support,
+                    signal,
+                    read_ledger.clone(),
+                )
+                .await;
+            }
             if spill_path {
                 // Stream the spill file with the same text/image/binary
                 // shaping the confined arm uses; no ledger entry (the file is

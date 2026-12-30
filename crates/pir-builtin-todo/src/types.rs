@@ -226,4 +226,21 @@ impl TodoOp {
     pub fn is_error(&self) -> bool {
         matches!(self, TodoOp::Error { .. })
     }
+
+    /// Whether the operation actually changed the store's state.
+    ///
+    /// `revision` is documented as "bumped whenever `state` actually changes"
+    /// and drives the overlay's per-frame repaint, so a read-only `list`/`get`
+    /// (or a no-op update, or a clear with nothing to clear) must not bump it.
+    pub fn mutated(&self) -> bool {
+        match self {
+            TodoOp::Create { .. } | TodoOp::Delete { .. } => true,
+            // A status update that leaves the task as it was is a no-op.
+            TodoOp::Update { changed, .. } => *changed,
+            // Clearing an empty list changes nothing.
+            TodoOp::Clear { count } => *count > 0,
+            TodoOp::List { .. } | TodoOp::Get { .. } | TodoOp::Error { .. } => false,
+            TodoOp::Batch { ops } => ops.iter().any(TodoOp::mutated),
+        }
+    }
 }

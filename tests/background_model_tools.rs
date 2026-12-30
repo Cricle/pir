@@ -319,8 +319,8 @@ fn both_tools_are_registered_model_visible_and_default_active() {
     let active = registry.active_names(None);
     assert_eq!(
         active,
-        vec!["read", "bash", "edit", "write"],
-        "only the four DEFAULT_TOOL_NAMES are default-active; bg_* stay registered"
+        vec!["read", "bash", "edit", "write", "grep"],
+        "exactly DEFAULT_TOOL_NAMES is default-active (grep included so a search never falls back to a shell grep that bypasses .gitignore); bg_* stay registered"
     );
     // The DECLARED set is the active set: bg_* stay callable (registered and
     // `Direct`) but are not declared until a selection names them.

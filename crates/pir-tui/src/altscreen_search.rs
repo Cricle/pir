@@ -236,12 +236,14 @@ pub(crate) struct SearchCorpus {
     /// `to_ascii_lowercase` with identity offsets; non-ASCII text goes through
     /// the per-char Unicode canonicalization below.
     lower: String,
-    /// `None` for ASCII-only corpora (folded byte offsets == original ones).
-    /// `Some(offsets)` maps every folded byte to the byte offset of the
-    /// ORIGINAL character that produced it, so a folded match translates back
-    /// to the rendered line's columns even when a character's folded form has
-    /// a different UTF-8 length (e.g. `ẞ` → `ß`).
-    fold_offsets: Option<Vec<u32>>,
+    /// Sparse folded-byte → original-byte fixups: ONE entry per character
+    /// whose folded form changes its UTF-8 length (e.g. `ẞ` → `ß`), see
+    /// [`FoldFixup`]. `None` means the identity mapping, which covers every
+    /// corpus whose characters fold to the same length — ASCII, and also box
+    /// drawing, CJK and emoji, i.e. the rendered-transcript norm — so the
+    /// common case allocates nothing at all (the old representation kept one
+    /// `u32` per folded byte, 4 bytes per corpus byte, for any non-ASCII row).
+    fold_fixups: Option<Vec<FoldFixup>>,
     spans: Vec<CorpusSpan>,
 }
 
@@ -712,19 +714,7 @@ pub struct AltScreenState {
     last_scroll_step: Option<isize>,
 }
 
-/// Transcript viewport geometry for one frame (upstream `ScrollView`'s
-/// `contentHeight`/`viewportHeight` pair plus the largest in-bounds
-/// `scrollTop`): the row one past the last transcript row, the transcript
-/// viewport height, and `max_offset = contentHeight - viewportHeight`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewportGeometry {
-    /// Row one past the last transcript row (the dock starts here).
-    pub transcript_end: usize,
-    /// Transcript viewport height in rows.
-    pub viewport_height: usize,
-    /// Largest in-bounds scroll offset (`contentHeight - viewportHeight`).
-    pub max_offset: usize,
-}
+pub use crate::core::scroll_math::ViewportGeometry;
 
 /// The transcript clip as the mouse family sees it, in SCREEN coordinates: the
 /// clip starts at screen row 0 (the transcript is the alt-screen layout's top

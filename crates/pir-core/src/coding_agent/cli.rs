@@ -669,6 +669,32 @@ pub fn validate_parsed_flags(cli: &Cli) -> Result<(), String> {
     if let Some(id) = &cli.session_id {
         crate::session_manager::assert_valid_session_id(id).map_err(|error| error.to_string())?;
     }
+    // `pir session` reports the session store's status; it never opens a
+    // transcript, so every session-selection flag is dead there. It used to
+    // accept them silently: `pir session --session <id>` printed the same
+    // storage report as no flag at all, so the flag looked like it inspected
+    // that id. `pir task` rejects the same set because it owns its transcript.
+    if matches!(cli.command, Some(Command::Session)) {
+        let ignored: Vec<&str> = [
+            ("--continue", cli.continue_session),
+            ("--resume", cli.resume),
+            ("--session", cli.session.is_some()),
+            ("--session-id", cli.session_id.is_some()),
+            ("--fork", cli.fork.is_some()),
+            ("--no-session", cli.no_session),
+        ]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then_some(flag))
+        .collect();
+        if !ignored.is_empty() {
+            return Err(format!(
+                "{} cannot be used with `pir session`: it reports the session store's status \
+                 and never opens a session (use `pir --session <id>` to resume one, or \
+                 `pir --export <id>` to inspect it)",
+                ignored.join(", ")
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -933,6 +959,10 @@ pub struct Cli {
     /// Don't save the session; ephemeral run
     #[arg(long = "no-session", global = true)]
     pub no_session: bool,
+
+    /// Start in plan mode: loads `builtin:mode` + `builtin:plan` and enters it
+    #[arg(long = "plan", global = true)]
+    pub plan: bool,
 
     // Upstream `--no-context-files, -nc`.
     /// `-nc`: Disable AGENTS.md and CLAUDE.md discovery and loading
@@ -2542,9 +2572,64 @@ pub fn preprocess_args(args: Vec<String>) -> (Vec<String>, BTreeMap<String, Stri
     }
     let _ = COLLECTED_UNKNOWN_FLAGS.set(unknown.clone());
     let _ = COLLECTED_UNKNOWN_FLAGS_WITHOUT_VALUE.set(unknown_without_value);
+    // `--plan` is a product-level shorthand: the plan/mode builtins are
+    // default-off, so the flag must load both before the session starts.
+    // Explicit `-e builtin:*` entries stay; a duplicate is deduped by the
+    // loader. The one-shot `PIR_START_PLAN` tells the mode host to enter the
+    // mode once the first session binds.
+    if cleaned.iter().any(|arg| arg == "--plan") {
+        for builtin in ["builtin:mode", "builtin:plan"] {
+            let present = cleaned.iter().enumerate().any(|(index, arg)| {
+                arg == builtin
+                    && index > 0
+                    && (cleaned[index - 1] == "-e" || cleaned[index - 1] == "--extension")
+            });
+            if !present {
+                cleaned.push("-e".to_owned());
+                cleaned.push(builtin.to_owned());
+            }
+        }
+        std::env::set_var("PIR_START_PLAN", "1");
+    }
     (cleaned, unknown)
 }
 
 mod mcp_runtime;
 #[allow(unused_imports)] // glob re-export keeps each item's own visibility
 pub use mcp_runtime::*;
+
+#[cfg(all(test, feature = "cli"))]
+mod session_command_flag_tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Cli {
+        let argv: Vec<String> = std::iter::once("pir".to_owned())
+            .chain(args.iter().map(|arg| (*arg).to_owned()))
+            .collect();
+        parse_cli(&argv).expect("parse cli")
+    }
+
+    #[test]
+    fn session_command_rejects_the_session_selection_flags() {
+        // `pir session --session <id>` used to print the storage report and
+        // ignore the id (exit 0), which read as "not found, but fine".
+        let cli = parsed(&["session", "--session", "abc"]);
+        let error =
+            validate_parsed_flags(&cli).expect_err("--session is ignored by `pir session`");
+        assert!(error.contains("--session"), "{error}");
+        assert!(error.contains("pir session"), "{error}");
+        assert!(error.contains("pir --session <id>"), "{error}");
+    }
+
+    #[test]
+    fn session_command_accepts_the_plain_status_report() {
+        assert!(validate_parsed_flags(&parsed(&["session"])).is_ok());
+        // `--session-dir` is the one session-shaped flag this command honors.
+        assert!(validate_parsed_flags(&parsed(&[
+            "session",
+            "--session-dir",
+            "./sessions"
+        ]))
+        .is_ok());
+    }
+}

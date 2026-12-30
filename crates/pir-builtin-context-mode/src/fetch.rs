@@ -218,9 +218,23 @@ fn headings_to_markdown(html: &str) -> String {
             break;
         };
         let inner_start = index + open_end + 1;
-        // Closing level is matched permissively: `<h2>…</h3>` still closes.
+        // Closing level is matched permissively (`<h2>…</h3>` still closes),
+        // but ONLY a heading close: a bare `</h` search also matched
+        // `</html>` and `</head>`, swallowing the rest of an unclosed-heading
+        // document into the title.
         let closing = b"</h";
-        let Some(close_start) = find_ascii_ci(html.as_bytes(), closing, inner_start) else {
+        let mut search_from = inner_start;
+        let close_start = loop {
+            let Some(found) = find_ascii_ci(html.as_bytes(), closing, search_from) else {
+                break None;
+            };
+            let level_digit = html.as_bytes().get(found + closing.len());
+            if level_digit.is_some_and(|byte| (b'1'..=b'6').contains(byte)) {
+                break Some(found);
+            }
+            search_from = found + 1;
+        };
+        let Some(close_start) = close_start else {
             index += 1;
             continue;
         };

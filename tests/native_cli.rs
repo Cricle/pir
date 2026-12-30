@@ -486,3 +486,35 @@ fn sed_non_utf8_stdin_preserves_bytes_through_fallback() {
     );
     assert_eq!(output.stdout, b"\xff\xfeb\n".as_slice());
 }
+
+/// A recursive native search honors `.gitignore`/`.ignore` by default (ripgrep's
+/// practical behavior: a repo's `target/` is not searched), and `--no-ignore`
+/// restores GNU grep's search-everything behavior.
+#[test]
+fn grep_native_honors_gitignore_by_default_with_no_ignore_escape() {
+    if skip_without_binary() {
+        return;
+    }
+    let dir = TempDir::new("grep-ignore");
+    dir.write(".gitignore", "ignored/\n");
+    dir.write("ignored/hit.txt", "needle\n");
+    dir.write("kept.txt", "needle\n");
+    let root = dir.path.to_str().expect("utf-8 temp path");
+
+    let filtered = run(&["grep", "-n", "needle", root, "--no-fallback"]);
+    assert_eq!(filtered.status.code(), Some(0), "stderr: {}", stderr(&filtered));
+    let text = stdout(&filtered);
+    assert!(text.contains("kept.txt"), "{text}");
+    assert!(
+        !text.contains("ignored"),
+        "the ignored directory must not be searched by default: {text}"
+    );
+
+    let all = run(&["grep", "-n", "--no-ignore", "needle", root, "--no-fallback"]);
+    assert_eq!(all.status.code(), Some(0), "stderr: {}", stderr(&all));
+    let text = stdout(&all);
+    assert!(
+        text.contains("ignored/hit.txt"),
+        "--no-ignore must search ignored files: {text}"
+    );
+}

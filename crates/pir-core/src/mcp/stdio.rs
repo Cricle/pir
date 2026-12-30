@@ -52,7 +52,16 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 /// [`ChildGuard::drop`] treats it as a deadline and returns as soon as the
 /// direct child exits (a cooperative server: ~10–50 ms), so the full window is
 /// only paid by a server that actually ignores the signal.
+#[cfg(unix)]
 const TREE_KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long `ChildGuard::drop` waits for a server to exit on its own after its
+/// stdin was closed (rmcp's close path) before killing it. A healthy mock
+/// exits in ~10–50 ms, so this catches it and spawns NO external process
+/// (`taskkill.exe` costs seconds on this platform even for a dead pid); a
+/// slow/stubborn server is killed in-process right after (`TerminateProcess`
+/// measured 0–12 ms), so its close stays bounded too. rmcp's own close already
+/// had up to 8 s to finish before the transport reaches this guard.
+const COOPERATIVE_CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Send one termination signal to `pid`'s whole process group. On Windows
 /// there are no graceful signals, so both phases use `taskkill /T /F`
@@ -104,8 +113,65 @@ fn signal_process_tree(pid: u32, signal: i32) {
     }
 }
 
+#[cfg(windows)]
+fn spawn_detached_taskkill(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    // Trusted absolute path: a bare `taskkill` could resolve to a planted
+    // executable on PATH (or the current directory). CREATE_NO_WINDOW: the
+    // kill helper must not flash a console.
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    // Spawned and immediately forgotten: `Drop` must never block on the
+    // seconds-long `taskkill`, but the detached process still completes the
+    // tree sweep after this one exits. Called while the wrapper pid is still
+    // live, so `/T` can enumerate its descendants. Returns whether the sweep
+    // was started; only then may the caller skip the direct kill.
+    std::process::Command::new(
+        std::path::Path::new(&system_root)
+            .join("System32")
+            .join("taskkill.exe"),
+    )
+    .args(["/pid", &pid.to_string(), "/T", "/F"])
+    .env("NoDefaultCurrentDirectoryInExePath", "1")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .creation_flags(0x0800_0000)
+    .spawn()
+    .is_ok()
+}
+
+/// Whether `command` is a wrapper that can start a grandchild the direct
+/// `TerminateProcess` would leave running: a shell (`cmd.exe`,
+/// `powershell`/`pwsh`), a `.cmd`/`.bat` batch file, or a Node package runner
+/// (`npx`/`uvx`/`npm`/`pnpm`/`yarn`). Only those pay the external tree sweep
+/// on close (perf1 r2-mcp-close: `taskkill.exe` costs seconds on Windows, so
+/// a plain server must never spawn it).
+fn command_can_own_grandchildren(command: &str) -> bool {
+    let path = std::path::Path::new(command);
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension == "cmd" || extension == "bat" {
+        return true;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(command)
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "cmd" | "powershell" | "pwsh" | "npx" | "uvx" | "npm" | "pnpm" | "yarn"
+    )
+}
+
 /// Send the graceful phase of the tree kill (SIGTERM on Unix; on Windows the
 /// one available phase is already `taskkill /T /F`).
+#[cfg(unix)]
 fn signal_process_tree_gracefully(pid: u32) {
     #[cfg(unix)]
     signal_process_tree(pid, libc::SIGTERM);
@@ -191,6 +257,10 @@ struct ChildGuard {
     /// dies during `initialize` is otherwise indistinguishable from a closed
     /// pipe; the handshake failure message names the exit status instead.
     exit_status: Arc<Mutex<Option<String>>>,
+    /// The configured command, for the wrapper check in `drop`: only a
+    /// shell/npx-style wrapper can own grandchildren that survive killing the
+    /// direct child.
+    command: String,
 }
 
 impl ChildGuard {
@@ -198,11 +268,13 @@ impl ChildGuard {
         child: Child,
         pid: Option<u32>,
         exit_status: Arc<Mutex<Option<String>>>,
+        command: String,
     ) -> Self {
         Self {
             child: Some(child),
             pid,
             exit_status,
+            command,
         }
     }
 
@@ -239,51 +311,77 @@ impl Drop for ChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        // A child that already exited needs no tree sweep: `taskkill /T /F`
-        // cannot reach a pid that no longer names a process (it fails after
-        // ~1 s per call on Windows), and its own children would be
-        // unreachable by pid anyway. Recording the status is the whole job;
-        // this is the broken-server path (`initialize` never answers), which
-        // used to spend several seconds sweeping a dead process on every
-        // start.
+        // (a) A child that already exited needs no sweep: `taskkill /T /F`
+        // cannot reach a pid that no longer names a process, and its own
+        // children would be unreachable by pid anyway. The reader records the
+        // exit at stdout EOF, so `exit_status` is a second piece of evidence
+        // for the same conclusion (a `try_wait` that still says `None` on a
+        // closed pipe). Recording the status is the whole job; this is the
+        // broken-server / clean-shutdown-fast path, which used to spend
+        // seconds sweeping a dead process.
         if let Ok(Some(status)) = child.try_wait() {
             self.record_exit(status);
             return;
         }
-        // The tree sweep reaches `.cmd`/`npx`/`uvx` grandchildren; the direct
-        // kill then guarantees this child exits even if it ignores the
-        // graceful signal.
-        //
-        // The grace is a DEADLINE, not a fixed sleep: on Windows the tree
-        // signal is already `taskkill /T /F`, and on Unix a well-behaved
-        // server exits on SIGTERM within a few milliseconds. Poll the direct
-        // child and escalate as soon as it is gone; a server that ignores the
-        // signal still gets the full [`TREE_KILL_GRACE`] before the forced
-        // sweep, exactly like [`terminate_process_tree`]. Measured: mock stdio
-        // servers exit in ~10–50 ms, so every close used to waste ~200 ms
-        // (66 `mcp_integration` tests × 1–2 closes).
-        if let Some(pid) = self.pid {
-            signal_process_tree_gracefully(pid);
-            let deadline = std::time::Instant::now() + TREE_KILL_GRACE;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        self.record_exit(status);
+        if self
+            .exit_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return;
+        }
+        // (b) Cooperative window, poll only: closing stdin is the whole
+        // shutdown protocol for a stdio MCP server, and a healthy server may
+        // take up to ~1 s for its own teardown on a loaded box. No external
+        // process runs in this window.
+        let cooperative_deadline =
+            std::time::Instant::now() + COOPERATIVE_CLOSE_BUDGET;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.record_exit(status);
+                    return;
+                }
+                Ok(None) => {
+                    let left =
+                        cooperative_deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
                         break;
                     }
-                    Ok(None) => {
-                        let left = deadline.saturating_duration_since(std::time::Instant::now());
-                        if left.is_zero() {
-                            break;
-                        }
-                        std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
-                    }
-                    Err(_) => break,
+                    std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+                }
+                Err(_) => break,
+            }
+        }
+        // (c) Still alive. A wrapper command (cmd/`.cmd`/`.bat`/
+        // npx/uvx/npm/pnpm/yarn) can own grandchildren, so on Windows the TREE
+        // sweep must run while the wrapper pid still names a live tree:
+        // `TerminateProcess` on the wrapper first would orphan its children,
+        // and a later `taskkill /pid <dead pid> /T` cannot reach them. Spawn
+        // the detached `taskkill` FIRST (non-blocking; `/F` also kills the
+        // wrapper) and skip the direct kill when the sweep is on its way. A
+        // plain server has no descendants to keep, so it pays only the
+        // in-process `start_kill` (0–12 ms).
+        #[cfg(windows)]
+        let swept = self
+            .pid
+            .filter(|_| command_can_own_grandchildren(&self.command))
+            .is_some_and(spawn_detached_taskkill);
+        #[cfg(unix)]
+        let swept = {
+            if let Some(pid) = self.pid {
+                if command_can_own_grandchildren(&self.command) {
+                    terminate_process_tree_force(pid);
                 }
             }
-            terminate_process_tree_force(pid);
+            false
+        };
+        #[cfg(not(any(unix, windows)))]
+        let swept = false;
+        if !swept {
+            let _ = child.start_kill();
         }
-        let _ = child.start_kill();
         // Reap off the runtime worker: `Drop` cannot await. Tokio also reaps
         // children best-effort on drop, but an explicit wait is deterministic
         // for tests that assert the pid disappeared.
@@ -536,7 +634,12 @@ pub fn spawn(
         line_bytes: 0,
         state: Arc::clone(&frame_cap),
         pid: child_pid,
-        _guard: ChildGuard::new(child, child_pid, Arc::clone(&exit_status)),
+        _guard: ChildGuard::new(
+            child,
+            child_pid,
+            Arc::clone(&exit_status),
+            options.command.clone(),
+        ),
     };
     let stderr_tail = Arc::new(Mutex::new(Vec::new()));
     if let Some(stderr) = stderr {
@@ -596,4 +699,98 @@ fn spawn_stderr_drain(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::*;
+
+    /// A spawn failure must name the configured command and its working
+    /// directory: the OS error alone ("program not found") does not say which
+    /// `mcp.json` entry is broken.
+    #[tokio::test]
+    async fn spawn_failure_names_the_command_and_working_directory() {
+        let options = StdioSpawnOptions {
+            command: "definitely-not-a-real-cmd-xyz".to_owned(),
+            cwd: std::path::PathBuf::from("C:/work"),
+            ..StdioSpawnOptions::default()
+        };
+        let error = match spawn(options, None, "probe") {
+            Ok(_) => panic!("a nonexistent command must not spawn"),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(text.contains("failed to spawn"), "{text}");
+        assert!(text.contains("definitely-not-a-real-cmd-xyz"), "{text}");
+        assert!(text.contains("C:/work"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    /// P1 regression (V1 NEW-MCP-CLOSE-SWEEP): dropping a cooperatively
+    /// exiting server (stdin already closed, as rmcp's `close` leaves it) must
+    /// not spawn the external `taskkill` sweep. On Windows that helper costs
+    /// seconds even for a dead pid; the old drop delayed process exit by
+    /// seconds per healthy server.
+    #[tokio::test]
+    async fn dropping_a_cooperative_child_skips_the_taskkill_sweep() {
+        let (command, args) = if cfg!(windows) {
+            ("cmd", vec!["/C", "exit 0"])
+        } else {
+            ("sh", vec!["-c", "true"])
+        };
+        let options = StdioSpawnOptions {
+            command: command.to_owned(),
+            args: args.into_iter().map(str::to_owned).collect(),
+            ..StdioSpawnOptions::default()
+        };
+        let connection = spawn(options, None, "probe").expect("cooperative child spawns");
+        let started = std::time::Instant::now();
+        drop(connection);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_500),
+            "cooperative close took {elapsed:?}; the taskkill sweep ran on an exited child"
+        );
+    }
+
+    /// Only a wrapper command can own grandchildren; a plain server binary
+    /// must never reach the external tree sweep.
+    #[test]
+    fn only_wrapper_commands_need_a_tree_sweep() {
+        for command in [
+            "cmd",
+            "C:/Windows/System32/cmd.exe",
+            "C:/tools/start.cmd",
+            "C:/tools/start.BAT",
+            "npx",
+            "C:/node/npx.cmd",
+            "uvx",
+            "npm",
+            "pnpm",
+            "yarn",
+            "powershell",
+            "pwsh",
+        ] {
+            assert!(
+                command_can_own_grandchildren(command),
+                "{command} is a wrapper"
+            );
+        }
+        for command in [
+            "python",
+            "C:/Python312/python.exe",
+            "node",
+            "C:/servers/my-mcp-server.exe",
+            "C:/tools/server.bin",
+        ] {
+            assert!(
+                !command_can_own_grandchildren(command),
+                "{command} is not a wrapper"
+            );
+        }
+    }
 }

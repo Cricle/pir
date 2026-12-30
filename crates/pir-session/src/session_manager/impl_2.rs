@@ -112,7 +112,11 @@ impl SessionManager {
                 .unwrap_or_else(|_| page.file_len()),
             parsed_entries: stats.parsed_entries,
         });
-        manager.unparsed_raw_lines = page.unparsed_lines().to_vec();
+        manager.unparsed_raw_lines = page
+            .unparsed_lines()
+            .iter()
+            .map(|line| Arc::<str>::from(line.as_str()))
+            .collect();
         // The full loader warns per skipped line with its line number; a tail
         // page does not know the absolute line numbers of its window, so the
         // paged open at least names the count and the first skipped row
@@ -262,7 +266,11 @@ impl SessionManager {
         }
         entries.extend(page.entries().iter().cloned());
         self.file_entries = entries;
-        self.unparsed_raw_lines = page.unparsed_lines().to_vec();
+        self.unparsed_raw_lines = page
+            .unparsed_lines()
+            .iter()
+            .map(|line| Arc::<str>::from(line.as_str()))
+            .collect();
         self.paged = Some(PagedWindow {
             page_start: page.page_start(),
             file_bytes: std::fs::metadata(&path)

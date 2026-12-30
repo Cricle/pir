@@ -1,7 +1,9 @@
 //! Configuration management for the pir agent.
 
+pub mod advisory_lock;
 pub mod defaults;
 pub mod env;
+pub mod flag;
 pub mod first_run;
 pub mod keybindings;
 pub mod mcp;
@@ -60,8 +62,6 @@ pub struct Config {
     pub max_turns: usize,
     #[serde(default)]
     pub fail_fast: bool,
-    #[serde(default)]
-    pub allow_parallel_side_effects: bool,
     /// Default server address.
     #[serde(default = "default_server_address")]
     pub server_address: String,
@@ -96,10 +96,6 @@ impl fmt::Debug for Config {
             .field("max_parallel_tools", &self.max_parallel_tools)
             .field("max_turns", &self.max_turns)
             .field("fail_fast", &self.fail_fast)
-            .field(
-                "allow_parallel_side_effects",
-                &self.allow_parallel_side_effects,
-            )
             .field("server_address", &self.server_address)
             .field("session_dir", &self.session_dir)
             .field(
@@ -169,7 +165,6 @@ impl Default for Config {
             max_parallel_tools: default_max_parallel_tools(),
             max_turns: default_max_turns(),
             fail_fast: false,
-            allow_parallel_side_effects: false,
             server_address: default_server_address(),
             session_dir: default_session_dir(),
             server_auth_token: None,
@@ -202,10 +197,7 @@ impl Config {
         }
         config.max_turns = env::max_turns_from_lookup(|name| std::env::var(name).ok());
         if let Ok(val) = std::env::var("PIR_FAIL_FAST") {
-            config.fail_fast = val == "true" || val == "1";
-        }
-        if let Ok(val) = std::env::var("PIR_ALLOW_PARALLEL_SIDE_EFFECTS") {
-            config.allow_parallel_side_effects = val == "true" || val == "1";
+            config.fail_fast = flag::is_truthy(Some(&val));
         }
         if let Ok(val) = std::env::var("PIR_SERVER_ADDRESS") {
             config.server_address = val;
@@ -242,10 +234,10 @@ impl Config {
             }
         }
         if let Ok(val) = std::env::var("PIR_ALLOW_REMOTE_BASH") {
-            config.allow_remote_bash = val == "true" || val == "1";
+            config.allow_remote_bash = flag::is_truthy(Some(&val));
         }
         if let Ok(val) = std::env::var("PIR_ALLOW_REMOTE_AGENT") {
-            config.allow_remote_agent = val == "true" || val == "1";
+            config.allow_remote_agent = flag::is_truthy(Some(&val));
         }
 
         config
@@ -264,7 +256,11 @@ impl Config {
             },
             max_parallel: self.max_parallel_tools,
             fail_fast: self.fail_fast,
-            allow_parallel_side_effects: self.allow_parallel_side_effects,
+            // Deprecated no-op on the scheduler (mixed batches already run in
+            // parallel; a tool's own `executionMode` degrades them). The dead
+            // `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` knob and its `Config` field are
+            // gone; the scheduler field stays for source compatibility.
+            allow_parallel_side_effects: false,
             // Upstream has no scheduler-level call timeout (its `toolExecution`
             // option only selects the mode), and no built-in pir host sets one:
             // tools keep their own timers (the shell command timeout, transport

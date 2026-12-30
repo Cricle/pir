@@ -36,6 +36,7 @@ use pir::config::settings::PerformanceProfile;
 use pir::plugins::builtin::mode::{new_mode_plugin, COMMAND_NAME};
 use pir::plugins::plugin::AgentPlugin;
 use pir::plugins::{instantiate_builtin, PluginHost};
+use pir::session_manager::SessionManager;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -275,7 +276,17 @@ fn fixture(
             api_key: None,
             thinking: ThinkingLevel::Off,
             tools: ToolRegistry::new(),
-            session: None,
+            // Lane selection is a property of a TOP-LEVEL user session, so the
+            // fixture has to model one: `maybe_choose_lane` refuses a host with
+            // no session file (a delegated child is an in-process ephemeral
+            // session and must never size or route itself, or its brief sizes
+            // Large and recurses into foreman). Without a transcript file the
+            // lane is never chosen and the declaration is the un-narrowed
+            // default set, which proves nothing about D5.
+            session: Some(
+                SessionManager::create(&dir.0.display().to_string(), &dir.0)
+                    .expect("session transcript"),
+            ),
             compaction: None,
             max_turns: 2,
             system_prompt: Some("base system prompt".into()),
@@ -394,7 +405,11 @@ async fn a_small_lane_declares_its_own_tools_and_no_more() {
         );
     }
     // Tools the lane does not want advertised stay out. These are active and
-    // callable; they are simply not in the request.
+    // callable; they are simply not in the request. `grep` is the interesting
+    // one: it is part of `DEFAULT_TOOL_NAMES` (default-declared on a fresh
+    // session), so the lane hides a tool the host would otherwise advertise —
+    // a small task gets the one-file edit surface, and `tool_search` is how it
+    // reaches the rest. `find`/`ls` are core tools outside the default set.
     for unexpected in ["grep", "find", "ls", "subagent", "todo"] {
         assert!(
             !declared_contains(&names, unexpected),

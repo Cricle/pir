@@ -53,38 +53,24 @@ fn payload_text<'a>(payload: &'a JsonValue, key: &str) -> Result<&'a str, NodeEr
 // Path resolution + write sandbox
 // ---------------------------------------------------------------------------
 
-/// Effective sandbox roots: the loader allow-list, the pi config root and the
-/// runtime cwd. These roots govern write-side checks; Node read operations are
-/// intentionally broader for pi compatibility, so extensions are not an OS
+/// Effective sandbox roots: the loader allow-list plus the pi config root and
+/// the runtime cwd. These roots govern write-side checks; Node read operations
+/// are intentionally broader for pi compatibility, so extensions are not an OS
 /// sandbox (see `docs/extensions.md`).
+///
+/// The computation is [`crate::paths::sandbox_roots`] — the same one
+/// [`crate::pir_node::NodeRuntime::effective_roots`] and `child_process` use —
+/// so this loader-side list and the enforced fence are the same set.
 pub(super) fn effective_roots(
     state: &Arc<StdMutex<RuntimeState>>,
     allowed_roots: &Arc<StdMutex<Vec<PathBuf>>>,
 ) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = allowed_roots
+    let allowed = allowed_roots
         .lock()
         .map(|roots| roots.clone())
         .unwrap_or_default();
-    let agent_dir = pir_agent_dir();
-    // Allowing `~/.pi/agent` (with credentials) while rejecting sibling
-    // extension data dirs (`~/.pi/<ext>`, e.g. context-mode's sessions) was
-    // not coherent; the whole pi config root is the extension data boundary.
-    if let Some(pi_root) = agent_dir.parent() {
-        roots.push(pi_root.to_path_buf());
-    }
-    roots.push(agent_dir);
-    // Extensions use os.tmpdir() as scratch space (pi-subagents'
-    // `pi-subagents-<scope>` temp root and result dirs are created during
-    // load); the OS temp dir is the designated per-process scratch area.
-    roots.push(std::env::temp_dir());
-    roots.push(lock_state(state).config.cwd.clone());
-    roots
-        .into_iter()
-        .map(|root| normalize_for_check(&root))
-        .collect()
+    crate::paths::sandbox_roots(&allowed, [lock_state(state).config.cwd.clone()])
 }
-
-pub(super) use crate::pir_node::bridge::normalize_for_check;
 
 pub(super) fn npm_resolve_op(payload: &JsonValue) -> NodeResult {
     use crate::api::node_shims::canonical_node_name;

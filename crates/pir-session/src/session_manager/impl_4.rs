@@ -547,6 +547,15 @@ impl SessionManager {
     /// `previous_len` is the `append_len` from before the row was written, so
     /// this truncates exactly that row's line. A manager that has not created
     /// its file yet has nothing to cut.
+    ///
+    /// The anchor only describes the file this manager wrote. An external
+    /// rewrite can leave the path SHORTER than the anchor (a trimmed or
+    /// regenerated transcript) or name a different file (an atomic replace).
+    /// `set_len` cannot repair either: extending a shorter file pads it with
+    /// NUL bytes, which makes the following line unparseable on every later
+    /// load. So only SHRINK, and only the file the anchor describes; a
+    /// mismatch leaves the file untouched (the memory rollback stands, and the
+    /// next open re-reads the real file).
     pub(crate) fn truncate_to_recorded_length(&mut self, previous_len: u64) {
         if !self.flushed {
             return;
@@ -554,6 +563,36 @@ impl SessionManager {
         let Some(path) = self.session_file.clone() else {
             return;
         };
+        let current_len = std::fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .ok();
+        // The identity check rejects a same-or-longer replacement that length
+        // alone cannot see; the length check rejects the NUL-padding case.
+        let same_file = match (self.append_identity, crate::file_identity::identity_at(&path)) {
+            (Some(recorded), Some(current)) => recorded == current,
+            // No identity probe on this platform: the length guard is the
+            // only protection available, and it already blocks the extension.
+            (None, _) => true,
+            // A recorded identity the path no longer resolves cannot be
+            // confirmed: treat the file as externally replaced.
+            (Some(_), None) => false,
+        };
+        let safe_to_truncate = current_len.is_some_and(|len| len >= previous_len) && same_file;
+        if !safe_to_truncate {
+            tracing::warn!(
+                path = %path.display(),
+                previous_len,
+                current_len = ?current_len,
+                "the session file changed underneath the startup-row rollback; leaving it \
+                 untouched instead of padding or cutting a file this manager no longer owns"
+            );
+            // Never carry the stale anchor forward: the next append reopens by
+            // path and re-reads the real length.
+            self.append_file = None;
+            self.append_len = current_len.unwrap_or(0);
+            self.append_identity = None;
+            return;
+        }
         // A cached handle that no longer names this path (external replace)
         // must not be truncated: it would cut the WRONG file.
         let truncated = self
@@ -685,5 +724,117 @@ impl SessionManager {
             None,
             false,
         )
+    }
+}
+
+#[cfg(all(test, feature = "session"))]
+mod truncate_tests {
+    use super::*;
+
+    /// An empty file that `open` normalizes into a header-only transcript —
+    /// the shape where the startup rows actually reach disk.
+    fn header_only_session(label: &str) -> (PathBuf, SessionManager) {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-session-truncate-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, "").expect("empty session file");
+        let session = SessionManager::open(&path).expect("open normalizes it to a header");
+        (dir, session)
+    }
+
+    fn json_lines(path: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .expect("read session")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("every session line parses"))
+            .collect()
+    }
+
+    #[test]
+    fn truncate_cuts_the_orphaned_startup_row_from_an_unchanged_file() {
+        let (dir, mut session) = header_only_session("normal");
+        let path = session.path().to_path_buf();
+        let header_len = std::fs::metadata(&path).expect("header metadata").len();
+        session.fail_append_after_for_test(1, AppendFailure::BeforeWrite);
+        assert!(
+            session
+                .append_startup_state("anthropic", "claude-sonnet-4-5", "high")
+                .is_err(),
+            "the pair reports the injected failure"
+        );
+        session.sync_now().ok();
+        let bytes = std::fs::read(&path).expect("read after rollback");
+        assert_eq!(
+            bytes.len() as u64,
+            header_len,
+            "the orphaned model_change row is cut back to the header"
+        );
+        assert_eq!(json_lines(&path).len(), 1, "header only");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncate_never_extends_an_externally_shortened_session_file() {
+        let (dir, mut session) = header_only_session("external");
+        let path = session.path().to_path_buf();
+        let header_len = std::fs::metadata(&path).expect("header metadata").len();
+        // A real append records the file length in the manager's cache.
+        let long_name = "x".repeat(4096);
+        session
+            .append_session_info(&long_name)
+            .expect("session info row");
+        let recorded_len = std::fs::metadata(&path)
+            .expect("appended metadata")
+            .len();
+        assert!(recorded_len > header_len + 2_000, "the recorded row is long");
+        // The file is rewritten shorter behind the manager's back (header
+        // only); the cached length stays at the pre-rewrite value.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("external rewrite handle")
+            .set_len(header_len)
+            .expect("external truncate");
+        // The next startup pair fails after its first row, so the rollback
+        // anchors on the stale (longer) recorded length.
+        session.fail_append_after_for_test(1, AppendFailure::BeforeWrite);
+        assert!(
+            session
+                .append_startup_state("anthropic", "claude-sonnet-4-5", "high")
+                .is_err(),
+            "the pair reports the injected failure"
+        );
+        session.sync_now().ok();
+        let bytes = std::fs::read(&path).expect("read after skipped rollback");
+        assert!(
+            !bytes.contains(&0),
+            "set_len must never NUL-pad a file that shrank externally \
+             (len {} vs stale anchor {recorded_len}, header {header_len})",
+            bytes.len()
+        );
+        assert!(
+            bytes.len() as u64 <= recorded_len,
+            "the stale anchor must not be adopted"
+        );
+        // Whatever the external writer left stays parseable, and the next
+        // append starts from the real length.
+        assert!(json_lines(&path).len() >= 1);
+        session
+            .append_session_info("after the interruption")
+            .expect("append after the skipped rollback");
+        session.sync_now().ok();
+        assert_eq!(
+            json_lines(&path).len(),
+            3,
+            "header + orphaned model_change row + new row"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

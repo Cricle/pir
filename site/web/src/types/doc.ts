@@ -26,8 +26,12 @@ export interface DocPage {
   updated_at: number | null
   /** Language the returned body is actually in. */
   lang: string
-  /** False when the requested language had no page and a fallback answered. */
-  translated: boolean
+  /**
+   * True when the page exists in the requested language. False when the
+   * requested language had no page and a fallback answered — `lang` says which
+   * language answered instead.
+   */
+  served_in_requested_lang: boolean
   prev: DocNeighbour | null
   next: DocNeighbour | null
 }

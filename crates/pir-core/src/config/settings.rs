@@ -23,7 +23,6 @@ mod context_files;
 mod diagnostics;
 mod env;
 mod files;
-pub(crate) mod lock_liveness;
 mod manager;
 mod merge;
 mod schema;
@@ -33,9 +32,15 @@ pub use context_files::*;
 pub use diagnostics::*;
 pub use env::*;
 pub use files::*;
-pub use lock_liveness::{
-    lock_is_reclaimable, lock_is_reclaimable_for_test, reclaim_if_owner_is_gone,
-    reclaim_if_owner_is_gone_with_hook_for_test,
+// The production liveness pair is part of the settings surface (the auth,
+// trust and models stores are all embedder-reachable). The `*_for_test`
+// seams are not: they are `#[cfg(test)]` here and the cross-crate test suite
+// reaches them through their own `#[doc(hidden)]` path in
+// `crate::config::advisory_lock` instead (see the seam docs there).
+pub use crate::config::advisory_lock::{lock_is_reclaimable, reclaim_if_owner_is_gone};
+#[cfg(test)]
+pub use crate::config::advisory_lock::{
+    lock_is_reclaimable_for_test, reclaim_if_owner_is_gone_with_hook_for_test,
 };
 pub use manager::*;
 pub use merge::*;

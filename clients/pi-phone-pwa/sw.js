@@ -1,4 +1,4 @@
-const CACHE = "pi-phone-v96";
+const CACHE = "pi-phone-v136";
 // Asset paths are rooted at the registration scope, so a reverse-proxy mount
 // (`/phone-8787/`) precaches and falls back inside its own prefix instead of
 // the proxy root. At the relay root this is the empty string and the paths

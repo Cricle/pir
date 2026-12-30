@@ -231,7 +231,7 @@ async fn read_normalizes_at_prefix_unicode_spaces_and_macos_variants() {
 }
 
 #[tokio::test]
-async fn read_tilde_expands_but_an_outside_home_is_still_refused() {
+async fn read_tilde_expands_to_an_absolute_home_path() {
     let root = temp_workspace("read-tilde");
     let registry = registry();
     let home = std::env::var_os("HOME")
@@ -252,10 +252,13 @@ async fn read_tilde_expands_but_an_outside_home_is_still_refused() {
         &root,
     )
     .await;
+    // `~` expands to an ABSOLUTE home path; absolute paths are the read-only
+    // tools' reach (the same reach bash has), so the request proceeds and fails
+    // only because the file does not exist — no longer an escape refusal.
     assert!(result.is_error, "{}", result.content);
     assert!(
-        result.content.contains("escapes the workspace root"),
-        "tilde must expand before confinement, then be refused: {}",
+        result.content.contains("Path not found"),
+        "tilde must expand before resolution: {}",
         result.content
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -1117,4 +1120,87 @@ async fn grep_context_lines_come_from_the_engine_not_the_backend() {
         "context must come from the engine"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// rv-core-b: a read through an ABSOLUTE path registers the file in the
+/// read-before-edit ledger under its canonical identity, so a later
+/// cwd-RELATIVE `write("a.rs")` of that same file counts as read. A file that
+/// was never read stays refused (the write-elsewhere case).
+#[tokio::test(flavor = "current_thread")]
+async fn absolute_read_registers_the_ledger_for_a_relative_write() {
+    use pir::agent::read_ledger::{ReadBeforeEditMode, ReadLedger};
+    use pir::agent::tool_execution::ToolSessionEnv;
+
+    let root = temp_workspace("abs-read-ledger");
+    std::fs::create_dir_all(&root).expect("workspace");
+    std::fs::write(root.join("a.rs"), "fn a() {}\n").expect("fixture");
+    std::fs::write(root.join("b.rs"), "fn b() {}\n").expect("fixture");
+    let ledger = Arc::new(ReadLedger::new(ReadBeforeEditMode::Enforce));
+    let mut context = ToolContext::new(&root);
+    context.session_env = Some(Arc::new(ToolSessionEnv {
+        session: None,
+        performance: pir::config::settings::PerformanceSettings::default(),
+        live_model: None,
+        live_thinking: None,
+        read_ledger: Arc::clone(&ledger),
+        provider_registry: Arc::new(ProviderRegistry::default()),
+        model: lazy_model(),
+        thinking: ThinkingLevel::Off,
+        session_id: None,
+        session_file: None,
+        base_tools: Arc::new(ToolRegistry::new()),
+        has_ui: false,
+        project_trusted: true,
+        user_agents_dir: None,
+        agent_dir: None,
+        credential: None,
+        on_update: None,
+        live_tools: None,
+        active_override: None,
+        background: None,
+    }));
+    let registry = registry();
+    let absolute = std::fs::canonicalize(root.join("a.rs")).expect("canonical");
+
+    let read = registry
+        .get("read")
+        .expect("read registered")
+        .run(
+            &serde_json::json!({ "path": absolute.to_string_lossy() }),
+            &context,
+        )
+        .await;
+    assert!(!read.is_error, "the absolute read must succeed: {}", read.content);
+
+    // Read via the absolute path, write via the cwd-relative one: allowed.
+    let write = registry
+        .get("write")
+        .expect("write registered")
+        .run(
+            &serde_json::json!({ "path": "a.rs", "content": "fn a() {}\n" }),
+            &context,
+        )
+        .await;
+    assert!(
+        !write.is_error,
+        "an absolute read must satisfy read-before-edit for the relative write: {}",
+        write.content
+    );
+
+    // An unread file stays refused.
+    let unread = registry
+        .get("write")
+        .expect("write registered")
+        .run(
+            &serde_json::json!({ "path": "b.rs", "content": "fn b() {}\n" }),
+            &context,
+        )
+        .await;
+    assert!(unread.is_error, "an unread file must stay refused: {}", unread.content);
+    assert!(
+        unread.content.contains("has not been read"),
+        "the refusal keeps its reason: {}",
+        unread.content
+    );
+    std::fs::remove_dir_all(&root).ok();
 }

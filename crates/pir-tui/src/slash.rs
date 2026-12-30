@@ -7,6 +7,8 @@
 //! performs the effects.
 
 use super::app::ChatEntry;
+use crate::keybindings::Keybindings;
+use pir_keymap::{EffectiveBinding, KeyScope, ResolveSource};
 
 /// A parsed `/command args…` invocation (upstream splits on the first space).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +47,8 @@ pub enum SlashAction {
     Copy,
     /// `/name <name>` — set the session display name.
     Name,
-    /// `/session` — show session info and stats.
+    /// `/session` — show session info and stats. Hidden alias: `/sessions`
+    /// is the menu row, but the info view keeps working for existing users.
     Session,
     /// `/sessions [new|next|prev|close|<index>|<path>]` — list and switch the
     /// in-window session tabs (bare `/sessions` opens the tab/session picker).
@@ -62,8 +65,6 @@ pub enum SlashAction {
     Export,
     /// `/resume` — resume a different session.
     Resume,
-    /// `/clear` — clear the visible conversation.
-    Clear,
     /// `/quit` — exit the TUI.
     Quit,
     /// `/help` — list the available commands.
@@ -99,6 +100,8 @@ pub enum SlashAction {
     Reload,
     /// `/debug [enable|disable|last]` — session debug mode + run timings.
     Debug,
+    /// `/image [path]` — preview a local image in the terminal (pir-only).
+    Image,
 }
 
 /// Parse a `/thinking <level>` argument into a [`pir_core::ai::types::ThinkingLevel`]
@@ -211,7 +214,6 @@ pub const BUILTIN_ACTION_NAMES: &[&str] = &[
     "thinking",
     "copy",
     "name",
-    "session",
     "sessions",
     "fork",
     "clone",
@@ -219,7 +221,6 @@ pub const BUILTIN_ACTION_NAMES: &[&str] = &[
     "compact",
     "export",
     "resume",
-    "clear",
     "quit",
     "help",
     "tree",
@@ -234,17 +235,29 @@ pub const BUILTIN_ACTION_NAMES: &[&str] = &[
     "share",
     "import",
     "bug",
+    "image",
 ];
 
-/// pir-only built-in names handled outside [`SlashAction`] but still
-/// executable from the editor (`/image`). They belong in the autocomplete
-/// list exactly like the routed actions.
-pub const EXTRA_BUILTIN_COMMAND_NAMES: &[&str] = &["image"];
+/// Executable built-in aliases that are deliberately NOT menu rows.
+///
+/// `/clear` is `/new`'s historical spelling: it must keep working for
+/// muscle memory and scripts, but offering both rows made the menu look like
+/// it had two different session-reset commands. `/session` is likewise a
+/// hidden info command; `/sessions` is the menu row.
+pub const HIDDEN_ALIASES: &[(&str, &str)] = &[("clear", "new")];
+
+/// Built-in names handled outside [`SlashAction`] but still executable from
+/// the editor. `/keys` is routed by `terminal::handle_command` before plugin
+/// dispatch because it needs the live keymap.
+pub const EXTRA_BUILTIN_COMMAND_NAMES: &[&str] = &["keys"];
 
 /// Route a built-in command name to its action. `None` means the name is not a
 /// built-in: the caller falls back to the extension command registry and then
 /// to the unknown-command notice (upstream dispatch order).
 pub fn builtin_action(name: &str) -> Option<SlashAction> {
+    if let Some((_, canonical)) = HIDDEN_ALIASES.iter().find(|(alias, _)| *alias == name) {
+        return builtin_action(canonical);
+    }
     Some(match name {
         "settings" => SlashAction::Settings,
         "model" => SlashAction::Model,
@@ -259,7 +272,6 @@ pub fn builtin_action(name: &str) -> Option<SlashAction> {
         "compact" => SlashAction::Compact,
         "export" => SlashAction::Export,
         "resume" => SlashAction::Resume,
-        "clear" => SlashAction::Clear,
         "quit" => SlashAction::Quit,
         "help" => SlashAction::Help,
         "tree" => SlashAction::Tree,
@@ -274,6 +286,7 @@ pub fn builtin_action(name: &str) -> Option<SlashAction> {
         "share" => SlashAction::Share,
         "import" => SlashAction::Import,
         "bug" => SlashAction::Bug,
+        "image" => SlashAction::Image,
         _ => return None,
     })
 }
@@ -326,10 +339,10 @@ pub fn action_quits(action: SlashAction) -> bool {
 /// Whether an action starts a brand-new session (upstream
 /// `handleClearCommand` — reached by `/clear` and by the `app.session.new`
 /// keybinding — and the `/new` built-in both call `runtimeHost.newSession()`).
-/// `/clear` is therefore not a transcript-only wipe; the TUI dispatch routes
-/// both actions through one `start_new_session` effect.
+/// `/clear` is a hidden alias of `/new`, so both reach this predicate as
+/// [`SlashAction::New`].
 pub fn action_starts_new_session(action: SlashAction) -> bool {
-    matches!(action, SlashAction::Clear | SlashAction::New)
+    action == SlashAction::New
 }
 
 /// The text of one assistant message's text blocks, joined by `\n`; `None`
@@ -1419,6 +1432,328 @@ pub fn hotkeys_text(sections: &[(&str, Vec<(String, String)>)]) -> String {
     lines.join("\n")
 }
 
+// ---------------------------------------------------------------------------
+// /keys — inspect the one resolved keymap
+// ---------------------------------------------------------------------------
+
+/// The parsed `/keys` argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeysArgument {
+    /// `/keys` or `/keys list`.
+    List,
+    /// `/keys check`.
+    Check,
+    /// `/keys <id>`.
+    Id(String),
+}
+
+/// Parse the text after `/keys`: `list` (or nothing), `check`, or one id.
+pub fn keys_argument(args: &str) -> KeysArgument {
+    match args.trim() {
+        "" | "list" => KeysArgument::List,
+        "check" => KeysArgument::Check,
+        other => KeysArgument::Id(other.to_owned()),
+    }
+}
+
+/// The scope order the `/keys` listing groups by (the registry's scope enum
+/// order: global first, then input surfaces, then overlays/pickers).
+const KEY_SCOPE_ORDER: &[KeyScope] = &[
+    KeyScope::Global,
+    KeyScope::Editor,
+    KeyScope::Autocomplete,
+    KeyScope::Dialog,
+    KeyScope::Overlay,
+    KeyScope::Settings,
+    KeyScope::SessionPicker,
+    KeyScope::Pager,
+    KeyScope::ModelSelector,
+    KeyScope::ScopedModels,
+    KeyScope::ThinkingSelector,
+    KeyScope::Tree,
+    KeyScope::AltScreen,
+    KeyScope::Search,
+    KeyScope::Prompt,
+];
+
+/// Human label for one scope (the `Debug` spelling except for the two
+/// fullscreen scopes, which read better as "Fullscreen viewport" /
+/// "Fullscreen search").
+fn key_scope_label(scope: KeyScope) -> &'static str {
+    match scope {
+        KeyScope::Global => "Global",
+        KeyScope::Editor => "Editor",
+        KeyScope::Autocomplete => "Autocomplete",
+        KeyScope::Dialog => "Dialog",
+        KeyScope::Overlay => "Overlay",
+        KeyScope::Settings => "Settings",
+        KeyScope::SessionPicker => "Session picker",
+        KeyScope::Pager => "Pager",
+        KeyScope::ModelSelector => "Model selector",
+        KeyScope::ScopedModels => "Scoped models",
+        KeyScope::ThinkingSelector => "Thinking selector",
+        KeyScope::Tree => "Tree",
+        KeyScope::AltScreen => "Fullscreen viewport",
+        KeyScope::Search => "Fullscreen search",
+        KeyScope::Prompt => "Prompt",
+    }
+}
+
+/// Which layer produced the effective binding (`default`, `user`, `plugin`).
+fn key_source_label(source: ResolveSource) -> &'static str {
+    match source {
+        ResolveSource::Builtin => "default",
+        ResolveSource::User => "user",
+        ResolveSource::Plugin => "plugin",
+    }
+}
+
+/// The display text for one binding's chord list: canonical chords joined
+/// with ` / `, or `(unbound)` for an explicit `[]` override.
+fn key_chords_text(binding: &EffectiveBinding) -> String {
+    if binding.chords.is_empty() {
+        return "(unbound)".to_owned();
+    }
+    binding
+        .chords
+        .iter()
+        .map(|chord| chord.canonical_text())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// One `/keys list` row.
+struct KeysRow {
+    id: String,
+    scope: KeyScope,
+    chords: String,
+    source: &'static str,
+    description: String,
+    shadowed: bool,
+    dispatchable: bool,
+}
+
+/// `/keys` and `/keys list`: every registry id grouped by its primary scope,
+/// with effective chords, source and description. Ids the resolver reports as
+/// shadowed carry a `[shadowed]` marker.
+pub fn keys_text(kb: &Keybindings) -> String {
+    keys_text_with_ids(kb, &[])
+}
+
+/// [`keys_text`] plus the dynamic plugin ids (`plugin:<owner>:<key>`) the host
+/// contributed. Plugin bindings live only in the resolved snapshot, so the
+/// caller passes their ids; ids already covered by `KEYMAP_DEFINITIONS` are
+/// ignored.
+pub fn keys_text_with_ids(kb: &Keybindings, plugin_ids: &[String]) -> String {
+    let shadowed: std::collections::BTreeSet<&str> = kb
+        .conflicts()
+        .iter()
+        .map(|conflict| conflict.shadowed.as_str())
+        .collect();
+    let mut rows: Vec<KeysRow> = Vec::new();
+    for definition in pir_keymap::KEYMAP_DEFINITIONS {
+        let Some(scope) = definition.scopes.first().copied() else {
+            continue;
+        };
+        let Some(binding) = kb.keymap_binding(definition.id) else {
+            continue;
+        };
+        rows.push(KeysRow {
+            id: definition.id.to_owned(),
+            scope,
+            chords: key_chords_text(binding),
+            source: key_source_label(binding.source),
+            description: definition.description.to_owned(),
+            shadowed: shadowed.contains(definition.id),
+            dispatchable: binding.dispatchable,
+        });
+    }
+    for id in plugin_ids {
+        if pir_keymap::definition_by_id(id).is_some() {
+            continue;
+        }
+        let Some(binding) = kb.keymap_binding(id) else {
+            continue;
+        };
+        let Some(scope) = binding.scopes.first().copied() else {
+            continue;
+        };
+        rows.push(KeysRow {
+            id: id.clone(),
+            scope,
+            chords: key_chords_text(binding),
+            source: key_source_label(binding.source),
+            description: binding.description.clone(),
+            shadowed: shadowed.contains(id.as_str()),
+            dispatchable: binding.dispatchable,
+        });
+    }
+    let id_width = rows.iter().map(|row| row.id.len()).max().unwrap_or(0);
+    let chord_width = rows.iter().map(|row| row.chords.len()).max().unwrap_or(0);
+    let scope_count = KEY_SCOPE_ORDER
+        .iter()
+        .filter(|scope| rows.iter().any(|row| row.scope == **scope))
+        .count();
+    let mut header = format!(
+        "Keybindings: {} ids across {} scopes",
+        rows.len(),
+        scope_count
+    );
+    if !shadowed.is_empty() {
+        header.push_str(&format!(", {} shadowed", shadowed.len()));
+    }
+    header.push_str(" — /keys check for diagnostics");
+    let mut lines = vec![header];
+    for scope in KEY_SCOPE_ORDER {
+        let scoped: Vec<&KeysRow> = rows.iter().filter(|row| row.scope == *scope).collect();
+        if scoped.is_empty() {
+            continue;
+        }
+        lines.push(String::new());
+        lines.push(key_scope_label(*scope).to_owned());
+        for row in scoped {
+            let mut markers = String::new();
+            if row.shadowed {
+                markers.push_str(" [shadowed]");
+            }
+            if !row.dispatchable {
+                markers.push_str(" [display-only]");
+            }
+            lines.push(format!(
+                "  {:<id_width$}  {:<chord_width$}  [{}] {}{}",
+                row.id, row.chords, row.source, row.description, markers
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// `/keys check`: the resolver's conflicts and non-fatal diagnostics. Always a
+/// status message — an empty keymap (or a clean one) answers "no conflicts"
+/// instead of an error.
+pub fn keys_check_text(kb: &Keybindings) -> String {
+    keys_check_text_with(kb, &[])
+}
+
+/// [`keys_check_text`] plus the host's plugin-shortcut diagnostics (invalid
+/// chord, reserved chord, duplicate registration). The host is the only layer
+/// that sees the raw plugin registrations, so without these the warnings the
+/// docs promise would never reach the user.
+pub fn keys_check_text_with(
+    kb: &Keybindings,
+    plugin_diagnostics: &[pir_core::plugins::registry::PluginDiagnostic],
+) -> String {
+    let conflicts = kb.conflicts();
+    let diagnostics = kb.diagnostics();
+    let mut lines = Vec::new();
+    if conflicts.is_empty() && diagnostics.is_empty() && plugin_diagnostics.is_empty() {
+        lines.push(format!(
+            "Keybindings check: no conflicts, no diagnostics ({} ids).",
+            pir_keymap::KEYMAP_DEFINITIONS.len()
+        ));
+        return lines.join("\n");
+    }
+    lines.push(format!(
+        "Keybindings check: {} conflict(s), {} diagnostic(s), {} plugin diagnostic(s).",
+        conflicts.len(),
+        diagnostics.len(),
+        plugin_diagnostics.len()
+    ));
+    if !conflicts.is_empty() {
+        lines.push(String::new());
+        lines.push("Conflicts".to_owned());
+        for conflict in conflicts {
+            lines.push(format!(
+                "  {} in {}: {} wins over {}",
+                conflict.chord.canonical_text(),
+                key_scope_label(conflict.scope),
+                conflict.winner,
+                conflict.shadowed
+            ));
+        }
+    }
+    if !diagnostics.is_empty() {
+        lines.push(String::new());
+        lines.push("Diagnostics".to_owned());
+        for diagnostic in diagnostics {
+            match &diagnostic.id {
+                Some(id) => lines.push(format!(
+                    "  [{}] {}: {}",
+                    diagnostic.kind.label(),
+                    id,
+                    diagnostic.message
+                )),
+                None => lines.push(format!(
+                    "  [{}] {}",
+                    diagnostic.kind.label(),
+                    diagnostic.message
+                )),
+            }
+        }
+    }
+    if !plugin_diagnostics.is_empty() {
+        lines.push(String::new());
+        lines.push("Plugin shortcuts".to_owned());
+        for diagnostic in plugin_diagnostics {
+            lines.push(format!(
+                "  [{:?}] {}: {}",
+                diagnostic.kind, diagnostic.path, diagnostic.message
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// `/keys <id>`: one id's effective chords, scopes, layer source and whether
+/// the TUI has a handler for it. `Err` carries the warning text for an id that
+/// does not resolve; a legacy camelCase name resolves through
+/// [`pir_keymap::legacy_alias`] like a settings entry does.
+pub fn keys_id_text(kb: &Keybindings, id: &str) -> Result<String, String> {
+    let canonical = pir_keymap::legacy_alias(id).unwrap_or(id);
+    let Some(binding) = kb.keymap_binding(canonical) else {
+        return Err(format!(
+            "Unknown keybinding id `{id}`. Run /keys to list every id, or /keys check for diagnostics."
+        ));
+    };
+    let mut lines = vec![format!("Keybinding {}", binding.id)];
+    if canonical != id {
+        lines.push(format!("  alias: {id} -> {canonical}"));
+    }
+    lines.push(format!("  keys: {}", key_chords_text(binding)));
+    lines.push(format!(
+        "  scopes: {}",
+        binding
+            .scopes
+            .iter()
+            .map(|scope| key_scope_label(*scope))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    lines.push(format!("  source: {}", key_source_label(binding.source)));
+    lines.push(format!(
+        "  dispatch: {}",
+        if binding.dispatchable {
+            "dispatchable"
+        } else {
+            "display-only (no handler in this build)"
+        }
+    ));
+    lines.push(format!("  description: {}", binding.description));
+    for conflict in kb
+        .conflicts()
+        .iter()
+        .filter(|conflict| conflict.shadowed == binding.id)
+    {
+        lines.push(format!(
+            "  shadowed: {} in {} (won by {})",
+            conflict.chord.canonical_text(),
+            key_scope_label(conflict.scope),
+            conflict.winner
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
 /// The `/help` body (upstream `handleHelpCommand`'s command listing).
 ///
 /// The first line keeps the historical `Commands: …` prefix (the startup
@@ -1479,6 +1814,9 @@ pub fn help_text(native: &[String], extensions: &[String]) -> String {
                 .join(" ")
         ));
     }
+    // `/keys` is offered by the autocomplete builtin list itself, so it is
+    // already part of the Commands line; `/help` stays the single-line
+    // upstream shape when no native/extension commands exist.
     lines.join("\n")
 }
 
@@ -1567,7 +1905,7 @@ pub use pir_core::text::format_tokens;
 /// `addCompactionCostNotice`, interactive-mode.ts:4110-4126, gated by
 /// `showCacheMissNotices`): `Compaction: 12k tokens billed (~$0.05)`.
 pub fn billed_usage_notice(label: &str, usage: &pir_core::ai::types::Usage) -> String {
-    let tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
+    let tokens = usage.saturating_total();
     let cost = if usage.cost.total >= 0.01 {
         format!(" (~${:.2})", usage.cost.total)
     } else {
@@ -1836,4 +2174,127 @@ pub fn scoped_cycle_target(
     current: (&str, &str),
 ) -> Option<(String, String)> {
     pir_core::agent_session::scoped_cycle_target(scoped, available, current)
+}
+
+#[cfg(test)]
+mod keys_tests {
+    use super::*;
+
+    fn defaults() -> Keybindings {
+        Keybindings::new()
+    }
+
+    #[test]
+    fn keys_argument_splits_list_check_and_id() {
+        assert_eq!(keys_argument(""), KeysArgument::List);
+        assert_eq!(keys_argument("  list "), KeysArgument::List);
+        assert_eq!(keys_argument("check"), KeysArgument::Check);
+        assert_eq!(
+            keys_argument("app.thinking.select"),
+            KeysArgument::Id("app.thinking.select".to_owned())
+        );
+    }
+
+    #[test]
+    fn keys_list_groups_by_scope_and_names_the_new_ids() {
+        let text = keys_text(&defaults());
+        assert!(text.starts_with("Keybindings: "), "{text}");
+        for group in ["Global", "Editor", "Fullscreen viewport"] {
+            assert!(text.contains(group), "group {group} missing:\n{text}");
+        }
+        for id in [
+            "app.interrupt",
+            "app.thinking.select",
+            "app.view.agentCycle",
+            "app.session.nextTab",
+            "tui.autocomplete.close",
+            "tui.editor.historyPrevious",
+            "tui.altScreen.search",
+            "tui.input.copy",
+        ] {
+            assert!(text.contains(id), "id {id} missing:\n{text}");
+        }
+        // Defaults are conflict-free, so no row carries the marker.
+        assert!(!text.contains("[shadowed]"), "{text}");
+        // The display-only row is called out instead of pretending to work.
+        assert!(text.contains("[display-only]"), "{text}");
+    }
+
+    #[test]
+    fn keys_list_marks_shadowed_ids_and_reports_user_sources() {
+        let kb = Keybindings::from_settings(Some(&serde_json::json!({
+            "tui.input.submit": "f5",
+            "app.interrupt": "f2",
+            "app.clear": "f2",
+        })))
+        .expect("resolve settings");
+        let text = keys_text(&kb);
+        assert!(text.contains("f5"), "{text}");
+        assert!(text.contains("[user]"), "{text}");
+        assert!(text.contains("app.interrupt"), "{text}");
+        assert!(text.contains("[shadowed]"), "{text}");
+        assert!(
+            text.contains("1 shadowed"),
+            "the header counts shadowed ids:\n{text}"
+        );
+    }
+
+    #[test]
+    fn keys_check_is_a_notice_even_when_clean() {
+        let text = keys_check_text(&defaults());
+        assert!(text.contains("no conflicts"), "{text}");
+        assert!(text.contains("96 ids"), "{text}");
+    }
+
+    #[test]
+    fn keys_check_lists_conflicts_and_diagnostics() {
+        let kb = Keybindings::from_settings(Some(&serde_json::json!({
+            "app.interrupt": "f2",
+            "app.clear": "f2",
+        })))
+        .expect("resolve settings");
+        let text = keys_check_text(&kb);
+        assert!(text.contains("Conflicts"), "{text}");
+        assert!(text.contains("f2"), "{text}");
+        assert!(text.contains("wins over"), "{text}");
+        assert!(text.contains("Diagnostics"), "{text}");
+        assert!(text.contains("[shadowed]"), "{text}");
+    }
+
+    #[test]
+    fn keys_id_shows_chords_scope_source_and_dispatchability() {
+        let kb = defaults();
+        let text = keys_id_text(&kb, "tui.input.submit").expect("known id");
+        assert!(text.contains("Keybinding tui.input.submit"), "{text}");
+        assert!(text.contains("keys: enter"), "{text}");
+        assert!(text.contains("scopes: Editor"), "{text}");
+        assert!(text.contains("source: default"), "{text}");
+        assert!(text.contains("dispatch: dispatchable"), "{text}");
+
+        let display_only = keys_id_text(&kb, "tui.input.copy").expect("display-only id");
+        assert!(display_only.contains("display-only"), "{display_only}");
+    }
+
+    #[test]
+    fn keys_id_resolves_legacy_names_and_rejects_unknown_ids() {
+        let kb = defaults();
+        let alias = keys_id_text(&kb, "historyPrevious").expect("legacy alias");
+        assert!(
+            alias.contains("alias: historyPrevious -> tui.editor.historyPrevious"),
+            "{alias}"
+        );
+        assert!(alias.contains("keys: alt+up"), "{alias}");
+
+        let error = keys_id_text(&kb, "nope.nope").expect_err("unknown id");
+        assert!(
+            error.contains("Unknown keybinding id `nope.nope`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn help_names_the_keys_command() {
+        let text = help_text(&[], &[]);
+        assert!(text.contains("/keys"), "{text}");
+    }
 }

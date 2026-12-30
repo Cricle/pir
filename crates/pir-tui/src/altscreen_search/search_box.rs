@@ -162,17 +162,20 @@ impl AltScreenState {
     }
 
     /// The resolved chords for one `tui.altScreen.*` id (the resolution order
-    /// [`AltScreenState::matches_alt_key`] documents): the live map's
-    /// SETTINGS override → the platform-resolved coding-agent defaults → the
+    /// [`AltScreenState::matches_alt_key`] documents): the SNAPSHOT first (the
+    /// `tui.altScreen.*` family is registered in the unified keymap, so its
+    /// platform defaults, `keybindings.json`/settings overrides and explicit
+    /// unbinds all resolve there), then — for a host without a live map
+    /// (unit tests) — the platform-resolved coding-agent defaults and the
     /// upstream-verbatim rows in [`ALT_SCREEN_KEYBINDINGS`]. `None` when no
     /// layer binds the id.
     fn alt_key_combos(&self, id: &str) -> Option<Vec<crate::keybindings::KeyCombo>> {
-        if let Some(overridden) = self
+        if let Some(combos) = self
             .keybindings
             .as_ref()
-            .and_then(|bindings| bindings.alt_id_combos(id))
+            .and_then(|bindings| bindings.keys_for_id(id))
         {
-            return Some(overridden);
+            return Some(combos);
         }
         if let Some(combos) = pir_core::config::keybindings::default_keys_for(id) {
             return Some(
@@ -428,25 +431,7 @@ impl AltScreenState {
 // Scroll geometry (upstream ScrollView + getScrollbarGeometry)
 // ---------------------------------------------------------------------------
 
-/// Transcript/viewport geometry shared by every scroll action and by the
-/// frame-level viewport update (`TuiCore::render`, upstream
-/// `ScrollView.updateLayout`). The dock is clamped so at least one transcript
-/// row stays visible.
-pub fn viewport_geometry(frame_len: usize, dock_height: usize, rows: usize) -> ViewportGeometry {
-    let dock = dock_height.min(frame_len).min(rows.saturating_sub(1));
-    let transcript_end = frame_len.saturating_sub(dock);
-    let viewport_height = rows.saturating_sub(dock).max(1);
-    ViewportGeometry {
-        transcript_end,
-        viewport_height,
-        max_offset: transcript_end.saturating_sub(viewport_height),
-    }
-}
-
-/// Clamp the scroll offset so the viewport stays inside the transcript.
-pub fn max_scroll_offset(frame_len: usize, dock_height: usize, rows: usize) -> usize {
-    viewport_geometry(frame_len, dock_height, rows).max_offset
-}
+pub use crate::core::scroll_math::{max_scroll_offset, viewport_geometry};
 
 impl ClipGeometry {
     /// Upstream `maxScrollTop = max(0, contentHeight - viewportHeight)`.

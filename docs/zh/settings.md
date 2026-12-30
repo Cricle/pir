@@ -81,7 +81,7 @@
 | `theme` | 主题名称或路径 |
 | `tuiMode` | 全屏与内联模式 |
 | `fullscreenExitOutput`, `fullscreenScrollbar`, `fullscreenCopyOnSelect`, `fullscreenWheelScrollLines` | 全屏行为 |
-| `keybindings` | 按键绑定覆盖（[tui.md](tui.md#快捷键)） |
+| `keybindings` | 按键绑定覆盖（[tui.md](tui.md#快捷键)；用 `/keys` 或 `/keys check` 检查实时映射） |
 | `terminal` | 终端能力覆盖：`showImages`（true）、`imageWidthCells`（60）、`clearOnShrink`（false）、`showTerminalProgress`（false）、`hyperlinks`、`images`、`trueColor` |
 | `images` | `autoResize`（true；缩至最大 2000x2000）、`blockImages`（false；不向 provider 发送图片） |
 | `markdown` | `codeBlockIndent`、`mermaid`（默认 `streaming`） |

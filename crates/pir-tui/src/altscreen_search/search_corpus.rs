@@ -38,23 +38,66 @@ pub(crate) fn fold_case(text: &str) -> String {
     text.chars().map(fold_case_char).collect()
 }
 
-/// Case-fold `text` and, for non-ASCII input, build the folded-byte →
-/// original-byte map used to translate matches back (see
-/// [`SearchCorpus::fold_offsets`]).
-fn fold_case_with_offsets(text: &str) -> (String, Option<Vec<u32>>) {
+/// One step in the folded-byte → original-byte mapping: from folded byte
+/// offset [`FoldFixup::folded_pos`] onward the original byte offset is
+/// `folded_pos + delta` (until the next entry). Only a character whose folded
+/// form changes its UTF-8 length produces one, so the table is empty for every
+/// corpus whose characters fold to the same length — ASCII, box drawing, CJK,
+/// bullets and emoji included. The old representation stored one `u32` per
+/// folded byte (4 bytes per corpus byte) whenever ANY row was non-ASCII.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FoldFixup {
+    pub(crate) folded_pos: u32,
+    pub(crate) delta: i64,
+}
+
+/// [`FoldFixup`] values applicable at folded byte offset `folded_pos` (the
+/// last step whose position is at or before it; `0` before the first).
+fn fixup_delta(fixups: &[FoldFixup], folded_pos: usize) -> i64 {
+    let index = fixups.partition_point(|fixup| fixup.folded_pos as usize <= folded_pos);
+    if index == 0 {
+        0
+    } else {
+        fixups[index - 1].delta
+    }
+}
+
+/// Case-fold `text` and record only the length-changing folds as fixups.
+/// The folded string is byte-identical to the old `Vec<u32>`-per-byte
+/// implementation; the fixup table replaces the per-byte map with at most one
+/// entry per length-changing character (see [`FoldFixup`]).
+fn fold_case_with_fixups(text: &str) -> (String, Option<Vec<FoldFixup>>) {
+    #[cfg(test)]
+    FOLDED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len() as u64));
     if text.is_ascii() {
         return (text.to_ascii_lowercase(), None);
     }
     let mut folded = String::with_capacity(text.len());
-    let mut offsets: Vec<u32> = Vec::with_capacity(text.len() + 1);
-    for (index, c) in text.char_indices() {
+    let mut fixups: Vec<FoldFixup> = Vec::new();
+    let mut delta: i64 = 0;
+    for c in text.chars() {
         let mapped = fold_case_char(c);
         folded.push(mapped);
-        for _ in 0..mapped.len_utf8() {
-            offsets.push(index as u32);
+        let previous = delta;
+        delta += c.len_utf8() as i64 - mapped.len_utf8() as i64;
+        if delta != previous {
+            // The new delta applies from the NEXT character's folded start, so
+            // the character that folded shorter/longer still maps exactly.
+            fixups.push(FoldFixup {
+                folded_pos: folded.len() as u32,
+                delta,
+            });
         }
     }
-    (folded, Some(offsets))
+    (folded, if fixups.is_empty() { None } else { Some(fixups) })
+}
+
+/// Folded bytes produced since process start (test seam: a splice must fold
+/// only the changed tail, never the whole corpus). Thread-local so parallel
+/// tests do not observe each other's folding.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FOLDED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Stable identity of a match across re-searches (upstream
@@ -148,9 +191,9 @@ pub(crate) fn assemble_search_corpus(rows: &[CachedSearchRow]) -> SearchCorpus {
             });
         }
     }
-    let (folded, offsets) = fold_case_with_offsets(&corpus.text);
+    let (folded, fixups) = fold_case_with_fixups(&corpus.text);
     corpus.lower = folded;
-    corpus.fold_offsets = offsets;
+    corpus.fold_fixups = fixups;
     corpus
 }
 
@@ -215,7 +258,55 @@ fn append_row_spans(
     }
 }
 
+/// Copy the fold steps that belong to an UNCHANGED block into corpus
+/// coordinates. The block's bytes are unchanged but both of its start offsets
+/// move when the preceding middle grows/shrank, so a step's folded position
+/// shifts by `new_start - old_start` and its delta by the difference between
+/// the original-text shift and that folded shift. Steps in
+/// `(old_start, old_start + lower_len]` are the block's own (the one at the
+/// block start was produced by the dropped preceding character, and the fresh
+/// preceding block supplies that delta instead).
+fn copy_block_fixups(
+    out: &mut Vec<FoldFixup>,
+    old: &[FoldFixup],
+    old_start: usize,
+    old_text_start: usize,
+    lower_len: usize,
+    new_start: usize,
+    new_text_start: usize,
+) {
+    if lower_len == 0 {
+        return;
+    }
+    let old_end = old_start + lower_len;
+    let pos_shift = new_start as i64 - old_start as i64;
+    let delta_shift = new_text_start as i64 - old_text_start as i64 - pos_shift;
+    out.extend(
+        old.iter()
+            .filter(|fixup| {
+                let pos = fixup.folded_pos as usize;
+                pos > old_start && pos <= old_end
+            })
+            .map(|fixup| FoldFixup {
+                folded_pos: (fixup.folded_pos as i64 + pos_shift) as u32,
+                delta: fixup.delta + delta_shift,
+            }),
+    );
+}
+
 impl SearchCorpus {
+    /// Translate a folded byte offset back to the ORIGINAL corpus byte offset.
+    /// Only character boundaries are ever queried (a needle is a sequence of
+    /// complete encoded chars, so a match starts and ends on one); for those
+    /// this returns exactly what the old per-folded-byte `u32` map returned,
+    /// including `text.len()` for the end of the corpus.
+    pub(crate) fn original_offset(&self, folded_pos: usize) -> usize {
+        match &self.fold_fixups {
+            None => folded_pos,
+            Some(fixups) => (folded_pos as i64 + fixup_delta(fixups, folded_pos)) as usize,
+        }
+    }
+
     /// Splice a changed middle row range into the corpus, reusing the text,
     /// folded haystack and fold offsets of the unchanged prefix and suffix
     /// rows (PIR-TUI-011: a windowed band slide usually drops or prepends
@@ -251,11 +342,12 @@ impl SearchCorpus {
             joined_block_lens(&old_rows[suffix_start..]);
         let middle_text = joined_block_text(new_middle);
         let tail_text = joined_block_text(new_tail);
-        let (middle_lower, middle_offsets) = fold_case_with_offsets(&middle_text);
-        let (tail_lower, tail_offsets) = fold_case_with_offsets(&tail_text);
+        let (middle_lower, middle_fixups) = fold_case_with_fixups(&middle_text);
+        let (tail_lower, tail_fixups) = fold_case_with_fixups(&tail_text);
         let old_text = std::mem::take(&mut self.text);
         let old_lower = std::mem::take(&mut self.lower);
-        let old_offsets = self.fold_offsets.take();
+        let old_fixups = self.fold_fixups.take();
+        let old_fixups = old_fixups.as_deref().unwrap_or(&[]);
         let old_suffix_text_start = old_text.len() - old_after_text_len;
         let old_suffix_lower_start = old_lower.len() - old_after_lower_len;
 
@@ -308,67 +400,47 @@ impl SearchCorpus {
             append(&tail_text, &tail_lower, KIND_TAIL);
         }
 
-        // Fold offsets: reuse the prefix/suffix slices and build only the new
-        // middle/tail mappings. `None` keeps the all-ASCII identity mapping.
-        let new_offsets =
-            if old_offsets.is_some() || middle_offsets.is_some() || tail_offsets.is_some() {
-                let mut offsets: Vec<u32> = Vec::with_capacity(lower.len());
-                for segment in &segments {
-                    if segment.lower_start > offsets.len() {
-                        // Single-space separator immediately before this block.
-                        offsets.push((segment.text_start - 1) as u32);
-                    }
-                    match segment.kind {
-                        KIND_PREFIX => match &old_offsets {
-                            Some(source) => {
-                                offsets.extend_from_slice(&source[..segment.lower_len]);
-                            }
-                            None => offsets.extend(
-                                (0..segment.lower_len as u32)
-                                    .map(|index| segment.text_start as u32 + index),
-                            ),
-                        },
-                        KIND_SUFFIX => match &old_offsets {
-                            Some(source) => {
-                                let delta =
-                                    segment.text_start as i64 - old_suffix_text_start as i64;
-                                offsets.extend(
-                                    source[old_suffix_lower_start
-                                        ..old_suffix_lower_start + segment.lower_len]
-                                        .iter()
-                                        .map(|offset| (i64::from(*offset) + delta) as u32),
-                                );
-                            }
-                            None => offsets.extend(
-                                (0..segment.lower_len as u32)
-                                    .map(|index| segment.text_start as u32 + index),
-                            ),
-                        },
-                        _ => {
-                            let fresh = if segment.kind == KIND_MIDDLE {
-                                &middle_offsets
-                            } else {
-                                &tail_offsets
-                            };
-                            match fresh {
-                                Some(source) => offsets.extend(
-                                    source
-                                        .iter()
-                                        .map(|offset| segment.text_start as u32 + *offset),
-                                ),
-                                None => offsets.extend(
-                                    (0..segment.lower_len as u32)
-                                        .map(|index| segment.text_start as u32 + index),
-                                ),
-                            }
-                        }
-                    }
+        // Fold fixups: copy the unchanged prefix/suffix steps (cheap: one
+        // entry per length-changing char, usually none) and rebase only the
+        // fresh middle/tail tables. The old code rebuilt a `Vec<u32>` with one
+        // entry per folded byte here, copying the whole corpus per splice.
+        let mut fixups: Vec<FoldFixup> = Vec::new();
+        for segment in &segments {
+            let base_delta = segment.text_start as i64 - segment.lower_start as i64;
+            match segment.kind {
+                KIND_PREFIX => copy_block_fixups(
+                    &mut fixups,
+                    old_fixups,
+                    0,
+                    0,
+                    segment.lower_len,
+                    segment.lower_start,
+                    segment.text_start,
+                ),
+                KIND_SUFFIX => copy_block_fixups(
+                    &mut fixups,
+                    old_fixups,
+                    old_suffix_lower_start,
+                    old_suffix_text_start,
+                    segment.lower_len,
+                    segment.lower_start,
+                    segment.text_start,
+                ),
+                _ => {
+                    let fresh: &[FoldFixup] = if segment.kind == KIND_MIDDLE {
+                        middle_fixups.as_deref().unwrap_or(&[])
+                    } else {
+                        tail_fixups.as_deref().unwrap_or(&[])
+                    };
+                    fixups.extend(fresh.iter().map(|fixup| FoldFixup {
+                        folded_pos: fixup.folded_pos + segment.lower_start as u32,
+                        delta: fixup.delta + base_delta,
+                    }));
                 }
-                debug_assert_eq!(offsets.len(), lower.len());
-                Some(offsets)
-            } else {
-                None
-            };
+            }
+        }
+        debug_assert_eq!(fixup_delta(&fixups, lower.len()), text.len() as i64 - lower.len() as i64);
+        let new_fixups = if fixups.is_empty() { None } else { Some(fixups) };
 
         // Spans are cheap plain structs; regenerating them from the reused
         // row parses is far cheaper than re-folding text and keeps the
@@ -395,7 +467,7 @@ impl SearchCorpus {
 
         self.text = text;
         self.lower = lower;
-        self.fold_offsets = new_offsets;
+        self.fold_fixups = new_fixups;
         self.spans = spans;
         trace.log(
             "splice",
@@ -543,4 +615,220 @@ pub(crate) fn parse_rows_reusing_old(
         )
         .collect();
     (rows, parsed_count)
+}
+
+#[cfg(test)]
+mod fold_fixup_tests {
+    use super::*;
+
+    /// The pre-fix contract verbatim: one `u32` per folded byte, `None` only
+    /// for an all-ASCII corpus (the implementation the sparse table replaces).
+    fn legacy_fold_with_offsets(text: &str) -> (String, Option<Vec<u32>>) {
+        if text.is_ascii() {
+            return (text.to_ascii_lowercase(), None);
+        }
+        let mut folded = String::with_capacity(text.len());
+        let mut offsets: Vec<u32> = Vec::with_capacity(text.len() + 1);
+        for (index, c) in text.char_indices() {
+            let mapped = fold_case_char(c);
+            folded.push(mapped);
+            for _ in 0..mapped.len_utf8() {
+                offsets.push(index as u32);
+            }
+        }
+        (folded, Some(offsets))
+    }
+
+    fn legacy_translate(offsets: &Option<Vec<u32>>, text_len: usize, pos: usize) -> usize {
+        match offsets {
+            None => pos,
+            Some(offsets) => offsets
+                .get(pos)
+                .copied()
+                .map(|offset| offset as usize)
+                .unwrap_or(text_len),
+        }
+    }
+
+    fn rows(lines: &[String]) -> Vec<CachedSearchRow> {
+        lines.iter().map(|line| CachedSearchRow::parse(line)).collect()
+    }
+
+    fn mixed_lines() -> Vec<String> {
+        [
+            "\x1b[38;5;244m─\x1b[0m ┌─────┬─────┐",
+            "│ alpha │ Straße │",
+            "└─────┴─────┘",
+            "• bullet … ✓ done",
+            "emoji 👩‍👩‍👧‍👦 and 🇯🇵 flag",
+            "ẞtraße İstanbul Ⱥbc",
+            "KELVIN \u{212a} LONG \u{017f}",
+            "plain ascii tail",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect()
+    }
+
+    /// The folded haystack must stay byte-identical to the per-byte map, and
+    /// every character-boundary translation (the only positions a match can
+    /// start or end on) must return exactly the old map's value.
+    #[test]
+    fn folding_and_translation_match_the_per_byte_map() {
+        let lines = mixed_lines();
+        let corpus = assemble_search_corpus(&rows(&lines));
+        let (legacy_lower, legacy_offsets) = legacy_fold_with_offsets(&corpus.text);
+        assert_eq!(corpus.lower, legacy_lower, "folded haystack changed");
+        let entries = corpus
+            .fold_fixups
+            .as_ref()
+            .expect("the ẞ/Ⱥ rows must produce fold fixups")
+            .len();
+        // One entry per LENGTH-CHANGING fold (ẞ, Ⱥ and the KELVIN SIGN), not
+        // one per byte (the old map had one u32 per folded byte, ~4x the
+        // corpus) nor per char.
+        assert_eq!(entries, 3, "unexpected fold fixup count");
+        assert!(corpus.text.len() > 80, "corpus too small to be meaningful");
+        for pos in 0..=corpus.lower.len() {
+            if !corpus.lower.is_char_boundary(pos) {
+                continue;
+            }
+            assert_eq!(
+                corpus.original_offset(pos),
+                legacy_translate(&legacy_offsets, corpus.text.len(), pos),
+                "facade-offset mismatch at folded byte {pos}"
+            );
+        }
+        assert_eq!(
+            corpus.original_offset(corpus.lower.len()),
+            corpus.text.len(),
+            "end of the folded haystack must map to the end of the original text"
+        );
+    }
+
+    /// Box drawing, bullets, CJK and emoji all fold to a same-length char, so
+    /// a non-ASCII transcript keeps the identity mapping (no table at all).
+    #[test]
+    fn a_non_ascii_corpus_without_length_changes_uses_the_identity_mapping() {
+        let lines: Vec<String> = [
+            "┌─────┬─────┐",
+            "│ 日本語 │ 中文 │",
+            "✓ • … — ✔",
+            "👩‍👩‍👧‍👦 🚀 🇯🇵",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        let corpus = assemble_search_corpus(&rows(&lines));
+        assert!(!corpus.text.is_ascii());
+        assert_eq!(corpus.fold_fixups, None, "no length-changing folds expected");
+        for pos in 0..=corpus.lower.len() {
+            assert_eq!(corpus.original_offset(pos), pos);
+        }
+    }
+
+    /// A splice folds only the changed middle/tail rows; the unchanged prefix
+    /// (hundreds of rows) must not be re-folded. The spliced corpus must stay
+    /// byte-identical to a full rebuild, fixups included.
+    #[test]
+    fn a_splice_folds_only_the_changed_tail() {
+        let old_lines: Vec<String> = (0..500)
+            .map(|index| format!("row {index:03} ─ alpha beta ─ ✓ •"))
+            .collect();
+        let old_rows = rows(&old_lines);
+        let mut corpus = assemble_search_corpus(&old_rows);
+        assert!(corpus.text.len() > 10_000);
+
+        let mut new_lines = old_lines.clone();
+        new_lines[499] = "row 499 CHANGED ─ ẞ Ⱥ".to_string();
+        new_lines.push("status 12:34:56 ─ tick".to_string());
+        let new_rows = rows(&new_lines);
+
+        let before = FOLDED_BYTES.with(std::cell::Cell::get);
+        corpus.splice(
+            &old_rows,
+            499,
+            499,
+            0,
+            &new_rows[499..500],
+            &new_rows[500..],
+        );
+        let folded = FOLDED_BYTES.with(std::cell::Cell::get) - before;
+        let (changed_bytes, _) = joined_block_lens(&new_rows[499..]);
+        assert!(
+            folded as usize <= changed_bytes + 1,
+            "splice folded {folded} bytes for a {changed_bytes}-byte tail of a {}-byte corpus",
+            corpus.text.len()
+        );
+
+        let rebuilt = assemble_search_corpus(&new_rows);
+        assert_eq!(corpus.text, rebuilt.text);
+        assert_eq!(corpus.lower, rebuilt.lower);
+        assert_eq!(corpus.fold_fixups, rebuilt.fold_fixups);
+        let entries = corpus.fold_fixups.as_ref().map_or(0, Vec::len);
+        assert!(
+            entries <= 2,
+            "the splice kept {entries} fold fixups for two length-changing chars"
+        );
+        assert_eq!(corpus.spans.len(), rebuilt.spans.len());
+        for (spliced, full) in corpus.spans.iter().zip(rebuilt.spans.iter()) {
+            assert_eq!(
+                (
+                    spliced.text_start,
+                    spliced.text_end,
+                    spliced.row,
+                    spliced.start_col,
+                    spliced.end_col,
+                    spliced.linear_columns,
+                ),
+                (
+                    full.text_start,
+                    full.text_end,
+                    full.row,
+                    full.start_col,
+                    full.end_col,
+                    full.linear_columns,
+                )
+            );
+        }
+    }
+
+    /// A suffix block that contains a length-changing fold keeps its step in
+    /// the spliced corpus (the step's position shifts with the block while the
+    /// prefix and the fresh middle change the folded offsets around it).
+    #[test]
+    fn a_splice_keeps_suffix_fold_fixups_in_step() {
+        let mut old_lines: Vec<String> = (0..300)
+            .map(|index| format!("row {index:03} ─ alpha"))
+            .collect();
+        old_lines[5] = "prefix ẞ row".to_string();
+        old_lines[260] = "suffix Ⱥ row".to_string();
+        let old_rows = rows(&old_lines);
+        let mut corpus = assemble_search_corpus(&old_rows);
+        assert!(corpus.fold_fixups.is_some());
+
+        let mut new_lines = old_lines.clone();
+        for line in &mut new_lines[200..250] {
+            *line = format!("{line} CHANGED");
+        }
+        new_lines.push("new tail ẞ".to_string());
+        let new_rows = rows(&new_lines);
+
+        corpus.splice(
+            &old_rows,
+            200,
+            250,
+            50,
+            &new_rows[200..250],
+            &new_rows[300..],
+        );
+
+        let rebuilt = assemble_search_corpus(&new_rows);
+        assert_eq!(corpus.text, rebuilt.text);
+        assert_eq!(corpus.lower, rebuilt.lower);
+        assert_eq!(corpus.fold_fixups, rebuilt.fold_fixups);
+        for pos in (0..=corpus.lower.len()).filter(|pos| corpus.lower.is_char_boundary(*pos)) {
+            assert_eq!(corpus.original_offset(pos), rebuilt.original_offset(pos));
+        }
+    }
 }

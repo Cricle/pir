@@ -65,6 +65,8 @@ impl ModeState {
             approvals: RwLock::new(Vec::new()),
             allow_next_worker_ids: RwLock::new(HashSet::new()),
             submitted_plan: RwLock::new(None),
+            plan_submit_seen: AtomicBool::new(false),
+            plan_prose_nudges: AtomicU32::new(0),
             evidence: RwLock::new(None),
             restored_judge_agent: RwLock::new(None),
             judge_pass_replayed: AtomicBool::new(false),
@@ -192,17 +194,19 @@ impl ModeState {
         verification: Option<&Verification>,
         tasks: &[pir_builtin_mode::PlanTask],
         approval: Option<&str>,
+        details: &pir_builtin_mode::PlanDetails,
     ) {
         let Some(path) = self.plan_file_path() else {
             return;
         };
-        let file = pir_builtin_mode::PlanFile::submitted(
+        let file = pir_builtin_mode::PlanFile::submitted_with_details(
             plan,
             verification
                 .map(|verification| verification.commands().to_vec())
                 .unwrap_or_default(),
             tasks.to_vec(),
             approval.map(str::to_owned),
+            details.clone(),
         );
         if let Err(error) = file.write(&path) {
             crate::ext_diag!(
@@ -546,6 +550,66 @@ impl ModeState {
         self.refresh_approval_status();
     }
 
+    /// Mark every pending PLAN as cancelled in its sidecar.
+    ///
+    /// Called only when the user LEAVES a plan-bearing mode: the approval
+    /// queue is about to be dropped, and `/plan status` must not keep reading
+    /// as pending. Restore/shutdown paths call [`Self::clear_approvals`]
+    /// instead — cancelling a plan there would overwrite a decision that is
+    /// about to be replayed from the journal.
+    pub(crate) fn cancel_pending_plans(&self) {
+        let plan_ids: Vec<String> = self
+            .approvals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|record| record.is_pending() && record.kind == ApprovalKind::Plan)
+            .map(|record| record.id.clone())
+            .collect();
+        for id in plan_ids {
+            self.write_plan_decision(&id, "cancelled");
+        }
+    }
+
+    /// Write the plan sidecar's decision, but only for the sidecar's CURRENT
+    /// approval id. A superseded record must not overwrite the newer plan.
+    pub(crate) fn write_plan_decision(&self, id: &str, decision: &str) {
+        let Some(session_path) = self
+            .session_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let path = pir_builtin_mode::plan_path(&session_path);
+        let Ok(Some(mut plan)) = pir_builtin_mode::PlanFile::read(&path) else {
+            return;
+        };
+        if plan.approval.as_deref() != Some(id) {
+            return;
+        }
+        plan.set_decision(decision);
+        let _ = plan.write(&path);
+    }
+
+    /// Whether `id` is still the plan of record. A missing sidecar is not a
+    /// veto: journal-only hosts (tests, protocol shells) have no file.
+    pub(crate) fn plan_id_is_current(&self, id: &str) -> bool {
+        let Some(session_path) = self
+            .session_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return true;
+        };
+        match pir_builtin_mode::PlanFile::read(&pir_builtin_mode::plan_path(&session_path)) {
+            Ok(Some(plan)) => plan.approval.as_deref() == Some(id),
+            _ => true,
+        }
+    }
+
     /// Add a requested approval, deduplicating by the stable approval id.
     ///
     /// The pending cap is enforced HERE, under the same write lock that
@@ -645,6 +709,11 @@ impl ModeState {
         let record = approvals
             .iter_mut()
             .find(|record| record.id == id && record.is_pending())?;
+        // A superseded plan is not decidable even though its journal record
+        // is still pending: the sidecar names the plan of record.
+        if record.kind == ApprovalKind::Plan && !self.plan_id_is_current(&record.id) {
+            return None;
+        }
         let state = if approved {
             ApprovalState::Approved
         } else {
@@ -653,6 +722,9 @@ impl ModeState {
         record.state = state;
         let record = record.clone();
         drop(approvals);
+        if record.kind == ApprovalKind::Plan {
+            self.write_plan_decision(&record.id, if approved { "approved" } else { "denied" });
+        }
         // A decision is the latest authority for THIS id: approve admits that
         // worker once, deny revokes any earlier allowance for it. Other ids
         // already approved stay valid (approve-all can grant several). Plan
@@ -695,6 +767,7 @@ impl ModeState {
         plan: &str,
         verification: Option<Verification>,
         tasks: Vec<pir_builtin_mode::PlanTask>,
+        details: pir_builtin_mode::PlanDetails,
     ) -> ApprovalRequestOutcome {
         let id = plan_approval_id(plan, verification.as_ref());
         let summary = plan_summary(plan);
@@ -724,7 +797,10 @@ impl ModeState {
                 // sidecar untouched).
                 let unchanged = existing.tasks == tasks
                     && existing.plan.as_deref() == Some(plan)
-                    && existing.verification == verification;
+                    && existing.verification == verification
+                    && details.approach.is_none()
+                    && details.files.is_empty()
+                    && details.diff.is_none();
                 if unchanged {
                     return ApprovalRequestOutcome::Accepted { id, created: false };
                 }
@@ -776,7 +852,7 @@ impl ModeState {
             .submitted_plan
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan.to_owned());
-        self.write_plan_file(plan, verification.as_ref(), &tasks, Some(&id));
+        self.write_plan_file(plan, verification.as_ref(), &tasks, Some(&id), &details);
         drop(approvals);
         if new_submission {
             self.journal_append(

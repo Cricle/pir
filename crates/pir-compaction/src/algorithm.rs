@@ -16,7 +16,9 @@
 //! The cut point walks *projected* entries so omitted (context-edited)
 //! entries and the newest-compaction-only rule are respected.
 
-use crate::session_manager::{FileEntry, StoredMessage};
+use std::sync::Arc;
+
+use pir_ai_types::session::types::{ContextEditEntry, FileEntry, StoredMessage};
 use pir_ai_types::{
     assistant_usage, calculate_context_tokens, ceil_units, estimate_message_units,
     message_timestamp, request_floor_prompt_units, request_floor_prompt_units_precomputed,
@@ -115,15 +117,80 @@ pub fn estimate_request_projected_context_tokens_floor<E: ProjectedEntry>(
 /// Re-exported from the shared projection types: `SessionManager`'s
 /// `projection_entry_meta` returns it, so the type belongs to the session data
 /// plane, not to the compaction algorithms.
-pub use crate::projection_types::{PathEntry, PathEntryMeta, PathEntryShared, ProjectionEntryMeta};
+pub use pir_ai_types::session::{PathEntry, PathEntryMeta, PathEntryShared};
+
+/// Number of model-visible messages an entry contributes, computed WITHOUT
+/// materializing them.
+///
+/// VERBATIM copy of `pir-session`'s
+/// `session_manager::projection::projected_message_count` (the canonical copy
+/// the live projection uses; it stays there because the session data plane
+/// owns it). The algorithms need exactly one call of it —
+/// [`CutEntryRef::from_source`] with no edit — so the extraction crate keeps a
+/// twin rather than depend on the session store. `pir-session`'s
+/// `compaction::tests::projected_message_count_matches_projection_for_every_entry_kind`
+/// pins the two over every entry kind, so drift is a test failure, not a
+/// silent behavior change.
+pub fn projected_message_count(entry: &FileEntry, edit: Option<&ContextEditEntry>) -> usize {
+    let base = match entry {
+        FileEntry::Message(inner) => match &inner.message {
+            // Must mirror `session_entry_to_context_messages` (see the
+            // contract above): an excluded bash record contributes nothing.
+            StoredMessage::BashExecution(bash) if bash.excluded() => 0,
+            _ => 1,
+        },
+        FileEntry::CustomMessage(_) => 1,
+        FileEntry::BranchSummary(inner) => usize::from(!inner.summary.is_empty()),
+        FileEntry::Compaction(inner) => {
+            if inner.system_message.is_some() {
+                2
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    };
+    match edit {
+        // `replacement: null` omits the target from context entirely.
+        Some(edit) if edit.replacement.is_none() => 0,
+        _ => base,
+    }
+}
+
+/// The metadata half of a projection: the raw entry plus the NUMBER of
+/// model-visible messages it contributes.
+///
+/// Implemented by `pir-session`'s `projection_types::ProjectionEntryMeta` —
+/// the session data plane owns that struct (it is what `SessionManager::projection_entry_meta`
+/// returns), so the algorithms here take the behaviour, not the type. The same
+/// impl satisfies every call site unchanged.
+pub trait CutEntryMeta {
+    /// The raw append-only entry this contribution came from.
+    fn source_entry(&self) -> &Arc<FileEntry>;
+    /// Model-visible message count this entry contributes (may be zero).
+    fn message_count(&self) -> usize;
+}
+
+/// A MATERIALIZED projection entry: the raw entry plus the slice of the
+/// projection's aggregate message list it owns.
+///
+/// Implemented by `pir-session`'s `projection_types::ProjectedSessionEntry`
+/// (see [`CutEntryMeta`] for why the algorithms borrow the behaviour instead of
+/// naming the type).
+pub trait ProjectionEntrySource {
+    /// The raw append-only entry this contribution came from.
+    fn source_entry(&self) -> &Arc<FileEntry>;
+    /// This entry's messages, sliced out of the projection's aggregate list.
+    fn messages_in<'a>(&self, projection_messages: &'a [Message]) -> &'a [Message];
+}
 
 /// The borrowed cut basis over `live` (the context the loop is about to
 /// send, or the session projection's own message list): one [`CutEntryRef`] per
 /// entry, sliced by the recorded counts, plus one synthetic reference per
 /// message left over at the end (the run's not-yet-projected tail, exactly the
 /// entries [`materialize_projected_tail`] synthesizes).
-pub fn projection_cut_refs<'a>(
-    metas: &'a [ProjectionEntryMeta],
+pub fn projection_cut_refs<'a, M: CutEntryMeta>(
+    metas: &'a [M],
     live: &'a [Message],
 ) -> Vec<CutEntryRef<'a>> {
     // A checkpoint's stored system-message replay is part of the session
@@ -136,9 +203,9 @@ pub fn projection_cut_refs<'a>(
     // shift every later entry's range by one. Drop that one contribution
     // for this call so the entry ranges stay aligned with `live`.
     let skip_leading_replay = metas.first().is_some_and(|meta| {
-        meta.message_count > 1
+        meta.message_count() > 1
             && matches!(
-                meta.source_entry.as_ref(),
+                meta.source_entry().as_ref(),
                 FileEntry::Compaction(compaction) if compaction.system_message.is_some()
             )
             && !matches!(live.first(), Some(Message::System(_)))
@@ -147,13 +214,13 @@ pub fn projection_cut_refs<'a>(
     let mut index = 0usize;
     for (position, meta) in metas.iter().enumerate() {
         let count = if position == 0 && skip_leading_replay {
-            meta.message_count - 1
+            meta.message_count() - 1
         } else {
-            meta.message_count
+            meta.message_count()
         };
         let end = index.saturating_add(count).min(live.len());
         refs.push(CutEntryRef::from_source(
-            &meta.source_entry,
+            meta.source_entry(),
             &live[index.min(end)..end],
         ));
         index = end;
@@ -314,7 +381,7 @@ impl<'a> CutEntryRef<'a> {
             context_edit_target_id,
             has_replacement,
             intrinsically_visible: !is_context_edit
-                && crate::session_manager::projection::projected_message_count(source, None) > 0,
+                && projected_message_count(source, None) > 0,
             is_assistant,
             messages,
         }
@@ -323,11 +390,11 @@ impl<'a> CutEntryRef<'a> {
     /// Borrow the light view of one projected session entry: the metadata is
     /// derived from the shared source entry and the messages are the entry's
     /// range inside `projection_messages` — no clone at all.
-    pub fn from_projection(
-        entry: &'a crate::session_manager::ProjectedSessionEntry,
+    pub fn from_projection<E: ProjectionEntrySource + ?Sized>(
+        entry: &'a E,
         projection_messages: &'a [Message],
     ) -> CutEntryRef<'a> {
-        Self::from_source(&entry.source_entry, entry.messages_in(projection_messages))
+        Self::from_source(entry.source_entry(), entry.messages_in(projection_messages))
     }
 
     /// Borrow the light view for one message not backed by a session entry
@@ -389,8 +456,8 @@ impl CutEntry {
     /// Build the light view from a projected session entry (OWNED twin; the
     /// session paths use [`CutEntryRef::from_projection`], which clones
     /// nothing).
-    pub fn from_projection(
-        entry: &crate::session_manager::ProjectedSessionEntry,
+    pub fn from_projection<E: ProjectionEntrySource + ?Sized>(
+        entry: &E,
         projection_messages: &[Message],
     ) -> Self {
         let borrowed = CutEntryRef::from_projection(entry, projection_messages);
@@ -764,7 +831,7 @@ fn system_text_join_units(message: &Message) -> u64 {
 /// and the value of [`estimate_request_projected_context_tokens_floor`],
 /// returned as `(usage_grounded, floor)`.
 ///
-/// [`crate::compaction::should_compact_request_refs`] uses this instead of
+/// `compaction::should_compact_request_refs` (in `pir-session`) uses this instead of
 /// calling the two estimators separately (PIR-BIN-095): the transcript's
 /// per-message weight is computed once per request (the floor already walks
 /// every message; the usage-grounded estimate re-walked the transcript after

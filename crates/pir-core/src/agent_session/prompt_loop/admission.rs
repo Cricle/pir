@@ -90,21 +90,42 @@ impl Drop for RunAdmission {
         if !self.armed {
             return;
         }
-        // Mirrors the run guard's teardown order: clear the run-scoped abort
-        // flag while the claim is still held, then release, then wake.
-        self.run_abort_requested.store(false, Ordering::SeqCst);
-        if self
-            .session_state
-            .compare_exchange(
-                SESSION_RUNNING,
-                SESSION_IDLE,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-        {
-            self.idle_notify.notify_waiters();
-        }
+        // One canonical release shared with `SessionStreamingGuard::drop`
+        // (rv-core-a P3): clear the run-scoped abort flag while the claim is
+        // still held, CAS the claim free (never clobbering a newer owner),
+        // then wake only when the release actually happened.
+        release_run_claim(
+            &self.session_state,
+            &self.run_abort_requested,
+            &self.idle_notify,
+        );
+    }
+}
+
+/// Canonical release of a [`SESSION_RUNNING`] claim, used by BOTH drop guards
+/// ([`RunAdmission`] and [`SessionStreamingGuard`]).
+///
+/// Order (both callers rely on it): clear the run-scoped abort flag while the
+/// claim is still held, `compare_exchange(RUNNING, IDLE)` so a state that
+/// already moved on (a newer owner) is never clobbered, and
+/// `notify_waiters()` only after a successful release so no waiter is woken
+/// into a still-claimed session.
+pub(super) fn release_run_claim(
+    session_state: &std::sync::atomic::AtomicU8,
+    run_abort_requested: &std::sync::atomic::AtomicBool,
+    idle_notify: &tokio::sync::Notify,
+) {
+    run_abort_requested.store(false, Ordering::SeqCst);
+    if session_state
+        .compare_exchange(
+            SESSION_RUNNING,
+            SESSION_IDLE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_ok()
+    {
+        idle_notify.notify_waiters();
     }
 }
 
@@ -171,8 +192,40 @@ impl Drop for SessionStreamingGuard {
         }
         self.run_settling.store(false, Ordering::SeqCst);
         self.run_end_seen.store(false, Ordering::SeqCst);
-        self.run_abort_requested.store(false, Ordering::SeqCst);
-        self.state.store(SESSION_IDLE, Ordering::SeqCst);
-        self.idle_notify.notify_waiters();
+        // Steps 3-4 through the ONE canonical release: clear the abort flag
+        // while the claim is still held, CAS the claim free (a newer owner's
+        // state is never clobbered), wake only after a real release
+        // (rv-core-a P3).
+        release_run_claim(&self.state, &self.run_abort_requested, &self.idle_notify);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// rv-core-a P3: both guards release through the same CAS discipline.
+    /// A release whose claim already moved on (a newer owner) must not
+    /// clobber the state; a real release flips RUNNING -> IDLE.
+    #[test]
+    fn release_uses_the_same_cas_for_both_guards() {
+        let state = std::sync::atomic::AtomicU8::new(SESSION_RUNNING);
+        let requested = std::sync::atomic::AtomicBool::new(true);
+        let notify = tokio::sync::Notify::new();
+        release_run_claim(&state, &requested, &notify);
+        assert_eq!(state.load(Ordering::SeqCst), SESSION_IDLE);
+        assert!(!requested.load(Ordering::SeqCst));
+
+        // A newer owner's claim survives a stale release: the old blind
+        // `store(SESSION_IDLE)` would have freed a session still in use.
+        let state = std::sync::atomic::AtomicU8::new(SESSION_COMPACTING);
+        let requested = std::sync::atomic::AtomicBool::new(false);
+        let notify = tokio::sync::Notify::new();
+        release_run_claim(&state, &requested, &notify);
+        assert_eq!(
+            state.load(Ordering::SeqCst),
+            SESSION_COMPACTING,
+            "a newer claim must never be clobbered by a stale guard"
+        );
     }
 }

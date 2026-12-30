@@ -151,9 +151,9 @@ pub(crate) fn build_agent_session(
             })
             .collect::<Vec<_>>()
     });
-    let compaction_config = pir_core::coding_agent::print::settings_compaction_config(
+    let compaction_config = pir_core::agent_session::settings_compaction_config(
         &configured.settings,
-        &pir_core::coding_agent::print::threshold_model_for(&provider_registry, &configured.model),
+        &pir_core::agent_session::threshold_model_for(&provider_registry, &configured.model),
     );
     // The TUI is the interactive host: `subagent` runs detached when the
     // model leaves `background` out, so the main turn keeps going while the

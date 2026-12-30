@@ -2730,6 +2730,10 @@ function makePi(extId) {
         throw new TypeError(`Shortcut ${key}: handler must be a function`);
       }
       const ext = extRecord(extId);
+      // Canonical spelling: `Shift+Ctrl+K` and `ctrl+shift+k` name the same
+      // physical chord, so they must share one registry entry (and one keymap
+      // id). The host dispatches by id and sends this stored spelling back.
+      const canonicalKey = canonicalShortcutKey(key);
       // Last registration wins per key — upstream `getShortcuts` overwrites
       // the map entry (runner.ts:698-712) and the conflict diagnostic names
       // the LATER extension's path:
@@ -2738,13 +2742,13 @@ function makePi(extId) {
       // The exported registry entry (and the unified plugin registry's
       // conflict diagnostics) therefore carries the last registrant's
       // description/sourceInfo.
-      state.shortcutMeta[key] = {
-        key,
+      state.shortcutMeta[canonicalKey] = {
+        key: canonicalKey,
         extId,
         description: options.description ?? undefined,
         sourceInfo: { path: ext.path },
       };
-      ext.shortcuts[key] = options;
+      ext.shortcuts[canonicalKey] = options;
       markRegistryDirty();
     },
 
@@ -5279,18 +5283,86 @@ globalThis.__pir_callSessionSetup = async (tokenJson) =>
   });
 
 // ---------------------------------------------------------------------------
-// Shortcut dispatch (last registration wins). The TUI host enumerates the
-// registry via ExtensionHandle::shortcuts() and dispatches key presses with
-// ExtensionHandle::invoke_shortcut(key); the actor awaits/marshals the JS
-// handler result. Resolution follows the exported registry entry (the LAST
+// Shortcut dispatch (last registration wins). The host enumerates the
+// registry via ExtensionHandle::shortcuts(), normalizes every binding into a
+// keymap contribution and dispatches key presses BY ID through the plugin
+// host; the host forwards the registration's own combo here, which the actor
+// awaits/marshals. Resolution follows the exported registry entry (the LAST
 // registrant for the key — upstream getShortcuts overwrites, runner.ts:712).
+//
+// Every combo is canonicalized at registration AND at lookup, so a handler
+// registered as `Shift+Ctrl+K` is reachable by `ctrl+shift+k` (the spelling
+// the Rust keymap layer produces). Canonical form: lower case, modifiers in
+// the one fixed order `ctrl+alt+shift+super`, shared key aliases applied.
 // ---------------------------------------------------------------------------
+
+const SHORTCUT_MODIFIER_ORDER = ["ctrl", "alt", "shift", "super"];
+const SHORTCUT_MODIFIER_ALIASES = {
+  control: "ctrl",
+  meta: "alt",
+  opt: "alt",
+  option: "alt",
+  cmd: "super",
+  command: "super",
+  win: "super",
+};
+const SHORTCUT_KEY_ALIASES = {
+  escape: "esc",
+  return: "enter",
+  del: "delete",
+  ins: "insert",
+  pgup: "pageup",
+  pgdn: "pagedown",
+};
+
+function canonicalShortcutKey(key) {
+  if (typeof key !== "string") return key;
+  const raw = key.trim();
+  if (!raw) return raw;
+  const parts = raw.split("+").map((part) => part.trim()).filter((part) => part.length > 0);
+  const modifiers = new Set();
+  let name = "";
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(SHORTCUT_MODIFIER_ALIASES, lower)
+      || SHORTCUT_MODIFIER_ORDER.includes(lower)) {
+      modifiers.add(SHORTCUT_MODIFIER_ALIASES[lower] ?? lower);
+    } else {
+      name = SHORTCUT_KEY_ALIASES[lower] ?? lower;
+    }
+  }
+  // A combo with no key part (a bare "+", a typo) keeps its raw spelling: the
+  // host's chord parser is the authority and rejects it with a diagnostic.
+  if (!name) return raw;
+  return [...SHORTCUT_MODIFIER_ORDER.filter((modifier) => modifiers.has(modifier)), name].join("+");
+}
+
+// Resolve a combo to its registry entry. The canonical spelling is the only
+// key ever written; a host that sends another spelling still lands on the
+// registration through the case-insensitive fallback scan.
+function shortcutEntry(key) {
+  const canonical = canonicalShortcutKey(key);
+  let meta = state.shortcutMeta[canonical];
+  if (meta === undefined && typeof key === "string") {
+    for (const candidate of Object.keys(state.shortcutMeta)) {
+      if (candidate.toLowerCase() === key.toLowerCase()) {
+        meta = state.shortcutMeta[candidate];
+        break;
+      }
+    }
+  }
+  if (meta === undefined) return null;
+  const owner = state.extensions[meta.extId];
+  const metaKey = typeof meta.key === "string" ? meta.key : canonical;
+  const entry = owner && owner.status === "active" ? owner.shortcuts[metaKey] : undefined;
+  return { meta, entry };
+}
 
 globalThis.__pir_dispatchShortcut = async (key, dispatchEpoch) =>
   withDispatchEpoch(dispatchEpoch, async () => {
-  const meta = state.shortcutMeta[key];
-  const metaExt = meta !== undefined ? state.extensions[meta.extId] : undefined;
-  const entry = metaExt && metaExt.status === "active" ? metaExt.shortcuts[key] : undefined;
+  const resolved = shortcutEntry(key);
+  const meta = resolved !== null ? resolved.meta : undefined;
+  const entry = resolved !== null ? resolved.entry : undefined;
   const extId = meta !== undefined ? meta.extId : null;
   if (!entry || typeof entry.handler !== "function") {
     return JSON.stringify({ ok: false, error: `Unknown shortcut: ${key}` });

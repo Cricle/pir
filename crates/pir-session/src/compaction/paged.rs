@@ -295,6 +295,13 @@ pub async fn compact_paged_inputs(
     };
 
     let framing = SpanFraming::History;
+    // A window too small for the summarizer's safety margin + framing + a
+    // usable summary budget can only produce a `max_completion_tokens: 1`
+    // request (NEW-COMPACTION-SUMMARIZER-CLAMP); report the clear error
+    // instead of issuing it.
+    if let Some(error) = super::chunking::summarizer_window_error(model) {
+        return Err(PagedCompactionError::Failed(error));
+    }
     // The model must never see (and therefore never paraphrase or duplicate)
     // the deterministic evidence block; it is rebuilt from the messages.
     let previous_summary_clean = previous_summary

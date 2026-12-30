@@ -1,6 +1,6 @@
 import { loadOfflineQueue, prepareSessionSelection } from "./commands.js";
 import { refreshDevices } from "./devices.js";
-import { escapeHtml, formatDateTime, sessionDisplayLabel } from "./formatters.js";
+import { escapeHtml, formatDateTime, sessionDisplayLabel, sessionShortLabel } from "./formatters.js";
 import { icon } from "./icons.js";
 import { setPushEnabled } from "./notifications.js";
 import { closeAllPages, openSheet } from "./sheet-navigation.js";
@@ -9,6 +9,7 @@ import { sendRpc } from "./transport.js";
 import { openTokenModal, storeToken } from "./ui.js";
 
 let deviceRefreshTimer = 0;
+let lastDeviceRequestAt = 0;
 
 export function scheduleDeviceRefresh(delayMs = 400) {
   clearTimeout(deviceRefreshTimer);
@@ -153,19 +154,37 @@ function filterSidebarSessions(sessions, query) {
 }
 
 function sidebarSessionRows(sessions, activeSessionId) {
+  const devices = state.devices || [];
+  // A reload can render the first catalog before the device list arrives; ask
+  // for it once instead of falling through to a nameless meta line.
+  if (sessions.some((session) => {
+    const deviceId = String(session.deviceId || String(session.id || "").split(":")[0]);
+    return deviceId && !devices.some((device) => device.id === deviceId);
+  }) && Date.now() - lastDeviceRequestAt > 5000) {
+    lastDeviceRequestAt = Date.now();
+    scheduleDeviceRefresh(200);
+  }
   return sessions.map((session) => {
     const offline = session.online === false;
-    const meta = offline
+    const deviceId = String(session.deviceId || String(session.id || "").split(":")[0]);
+    const device = devices.find((entry) => entry.id === deviceId);
+    const status = offline
       ? "offline"
-      : [session.isStreaming ? "working" : "",
-          !session.isStreaming && session.hasPendingUiRequest ? "needs input" : "",
-          !session.isStreaming && !session.hasPendingUiRequest ? (session.model?.name || "") : ""]
-        .filter(Boolean)
-        .join(" · ");
+      : session.isStreaming
+        ? "working"
+        : session.hasPendingUiRequest
+          ? "needs input"
+          : "";
+    const fullLabel = sessionDisplayLabel(session);
+    const shortLabel = sessionShortLabel(session);
+    const deviceLabel = device?.name && device.name !== shortLabel ? device.name : "";
+    const meta = [deviceLabel, status || session.model?.name || ""]
+      .filter(Boolean)
+      .join(" · ");
     return `
-    <button type="button" class="sidebar-session${session.id === activeSessionId ? " current" : ""}" data-sidebar-session="${escapeHtml(session.id)}" title="${escapeHtml(sessionDisplayLabel(session))}">
+    <button type="button" class="sidebar-session${session.id === activeSessionId ? " current" : ""}" data-sidebar-session="${escapeHtml(session.id)}" title="${escapeHtml(fullLabel)}">
       <span class="sidebar-session-dot ${offline ? "offline" : session.hasPendingUiRequest ? "attention" : "online"}" aria-hidden="true"></span>
-      <span class="sidebar-session-title">${escapeHtml(sessionDisplayLabel(session))}</span>
+      <span class="sidebar-session-title">${escapeHtml(shortLabel)}</span>
       <span class="sidebar-session-meta">${escapeHtml(meta)}</span>
     </button>`;
   }).join("");
@@ -260,16 +279,24 @@ export function renderSidebar() {
     const filterSelection = filterWasFocused
       ? { start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
       : null;
-    const sortedSessions = [...(state.activeSessions || [])].sort((left, right) => {
-      const leftCurrent = left.id === state.activeSessionId ? 1 : 0;
-      const rightCurrent = right.id === state.activeSessionId ? 1 : 0;
-      if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
-      return String(left.label || "").localeCompare(String(right.label || ""));
-    });
+    // The sidebar is the live-session list. A device that is not resident
+    // (stopped via /phone-stop or simply not running) belongs on the Devices
+    // page; its offline rows must not crowd the five-slot live list. The one
+    // exception is the session being viewed: dropping it would leave the
+    // drawer with no `current` row while the topbar still names it.
+    const offlineCount = (state.activeSessions || []).filter((session) => session.online === false).length;
+    const sortedSessions = [...(state.activeSessions || [])]
+      .filter((session) => session.online !== false || session.id === state.activeSessionId)
+      .sort((left, right) => {
+        const leftCurrent = left.id === state.activeSessionId ? 1 : 0;
+        const rightCurrent = right.id === state.activeSessionId ? 1 : 0;
+        if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
+        return String(left.label || "").localeCompare(String(right.label || ""));
+      });
     const renderList = (node, query) => {
       const matched = filterSidebarSessions(sortedSessions, query);
-      node.innerHTML = !state.activeSessions.length
-        ? '<div class="sidebar-empty">No live sessions.<br />Run <code>/phone-start</code> on your computer.</div>'
+      node.innerHTML = !sortedSessions.length
+        ? `<div class="sidebar-empty">No live sessions.${offlineCount ? `<br />${offlineCount} offline — open the Devices page.` : ""}<br />Run <code>/phone-start</code> on your computer.</div>`
         : matched.length
           ? sidebarSessionRows(matched, state.activeSessionId)
           : '<div class="sidebar-empty">No sessions match this filter.</div>';

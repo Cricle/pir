@@ -464,16 +464,11 @@ impl AgentPlugin for ToolRepairPlugin {
     /// A malformed/absent value clears the gate (safe: no repair without a
     /// known model, mirroring the TS `if (!model) return`).
     fn on_session_context(&self, snapshot: &SessionContextSnapshot) {
-        // Project the engine snapshot onto the protocol's four fields; the
-        // crate resolves the model id (serialized model object vs configured
-        // model-id string) and caches it for the Phase 0 gate.
-        self.inner
-            .on_session_context(&pir_plugin_api::SessionContextSnapshot {
-                model: snapshot.model.clone(),
-                session_id: snapshot.session_id.clone(),
-                cwd: snapshot.cwd.clone(),
-                project_trusted: snapshot.project_trusted,
-            });
+        // `crate::extensions::SessionContextSnapshot` and the protocol shell's
+        // type are ONE definition (`pir_plugin_api`'s rich snapshot), so the
+        // host's push goes straight through: no lossy re-projection that could
+        // silently drop the transcript/session fields the builtin may observe.
+        self.inner.on_session_context(snapshot);
     }
 
     fn on_event<'a>(&'a self, event: PluginEvent<'a>) -> PluginFuture<'a, PluginEventOutcome> {

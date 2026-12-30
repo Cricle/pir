@@ -3,14 +3,15 @@
 //! an external binary), respecting .gitignore, with a result cap (upstream
 //! find.ts default path).
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{format_size, truncate_head, DEFAULT_MAX_BYTES};
+use crate::coding_agent::truncate::{
+    format_size, tool_output_max_bytes, truncate_head,
+};
 
 use super::abort_watcher::AbortWatcherGuard;
 use super::util::{display_path, path_error_message, workspace_path};
@@ -48,19 +49,6 @@ fn relativize_find_result_path(result_path: &Path, search_path: &Path, is_dir: b
     rendered
 }
 
-/// Whether a `.git` entry (directory or file, e.g. a worktree pointer) exists
-/// at `dir` or any of its ancestors (upstream find.ts insideGitRepo walk).
-fn is_inside_git_repo(search_path: &Path) -> bool {
-    let mut current: Option<&Path> = Some(search_path);
-    while let Some(dir) = current {
-        if dir.join(".git").exists() {
-            return true;
-        }
-        current = dir.parent();
-    }
-    false
-}
-
 /// Search parameters for [`find_sync`].
 struct FindRequest<'a> {
     root: &'a Path,
@@ -80,21 +68,10 @@ fn find_sync(request: FindRequest<'_>) -> Result<(Vec<(PathBuf, bool)>, bool), S
         limit,
         abort,
     } = request;
-    let mut builder = ignore::WalkBuilder::new(root);
-    // `fd --hidden`: include hidden files/directories (the walker's default
-    // SKIPS them: `hidden(true)` means "ignore hidden", walk.rs docs); ignore
-    // rules stay on.
-    builder.hidden(false);
-    // fd never descends into VCS internals. Prune `.git` during the walk
-    // instead of filtering result paths: result filtering also discarded every
-    // hit when the search root itself was inside `.git`. Depth 0 is exempt so
-    // explicitly searching a `.git` directory still works.
-    builder.filter_entry(|entry| entry.depth() == 0 || entry.file_name() != OsStr::new(".git"));
-    // Honor .gitignore outside a git repository too (upstream passes
-    // --no-require-git when the search path is not inside a repo).
-    if !is_inside_git_repo(root) {
-        builder.require_git(false);
-    }
+    // The shared walker/ignore policy (`walk_policy`, fd --hidden
+    // equivalent): hidden files searched, .gitignore/.ignore honored even
+    // outside a checkout, `.git` pruned, symlinks not followed.
+    let mut builder = super::walk_policy::walk_builder(root, true);
 
     // fd's glob matching, via the ignore crate's gitignore-glob overrides
     // (maintained inside ripgrep's workspace): a pattern without a separator
@@ -301,7 +278,10 @@ fn find_result(
     effective_limit: usize,
 ) -> ToolResult {
     let raw_output = relativized.join("\n");
-    let truncation = truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES);
+    // The shared configured byte budget (read/bash/powershell use the same
+    // accessor); the historical 50 KB applies whenever it is unset.
+    let max_bytes = tool_output_max_bytes();
+    let truncation = truncate_head(&raw_output, usize::MAX, max_bytes);
     // `details.truncation` embeds its own copy of the retained paths (upstream
     // session parity), so build it first and MOVE `content` into the result.
     // The old clone held a second full result list until function return.
@@ -321,7 +301,7 @@ fn find_result(
         );
     }
     if truncated {
-        notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+        notices.push(format!("{} limit reached", format_size(max_bytes)));
         details.insert(
             "truncation".to_owned(),
             truncation_details.unwrap_or(serde_json::Value::Null),

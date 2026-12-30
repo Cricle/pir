@@ -27,12 +27,142 @@ macro_rules! eprintln {
     }};
 }
 
-pub(super) async fn run() -> Result<()> {
-    // Upstream `cli/setup.ts:6-7` / `rpc-entry.ts:7-8`: extensions, hooks, and
+/// The environment a parsed CLI publishes to the rest of the process.
+///
+/// Split out of [`apply_startup_env`] so the flag mapping is testable without
+/// mutating the process environment.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StartupEnv {
+    perf_profile: Option<String>,
+    check: Option<String>,
+    offline: bool,
+    verbose: bool,
+    no_context_files: bool,
+}
+
+/// `pir task` carries its checks through the durable `CheckSpec`, never the
+/// mode plugin's `PIR_CHECK` floor. `Command::Task` only exists with
+/// `durable + session`, so the match must be gated the same way (an ungated
+/// arm breaks the slim `--features cli` build).
+fn task_run_owns_checks(cli: &Cli) -> bool {
+    #[cfg(all(feature = "durable", feature = "session"))]
+    {
+        matches!(cli.command, Some(Command::Task { .. }))
+    }
+    #[cfg(not(all(feature = "durable", feature = "session")))]
+    {
+        let _ = cli;
+        false
+    }
+}
+
+fn startup_env(cli: &Cli) -> StartupEnv {
+    StartupEnv {
+        perf_profile: cli.perf_profile.clone(),
+        // Newline-joined so a command containing spaces survives the trip
+        // without a second encoding (the mode plugin splits on `\n`).
+        check: (!cli.check.is_empty() && !task_run_owns_checks(cli))
+            .then(|| cli.check.join("\n")),
+        offline: cli.offline,
+        verbose: cli.verbose,
+        no_context_files: cli.no_context_files,
+    }
+}
+
+/// Internal child-process entries `run()` handles on the RAW argv before clap
+/// (`js`, `env-daemon`, `mcp-sd`, `__brush`, `__jobs-supervise`,
+/// `__codemode-worker`, native `grep`/`sed`) plus the node-style
+/// `pir <script.js>` spelling.
+///
+/// They own their argv/stdio, never parse the flag surface, and historically
+/// never observed `--offline`/`--verbose`/… through the environment, so
+/// [`apply_startup_env`] leaves their environment alone.
+fn raw_entry_owns_argv(raw_args: &[String]) -> bool {
+    let Some(first) = raw_args.first().map(String::as_str) else {
+        return false;
+    };
+    if matches!(
+        first,
+        "__jobs-supervise"
+            | "js"
+            | "env-daemon"
+            | "mcp-sd"
+            | "__brush"
+            | "__codemode-worker"
+            | "grep"
+            | "sed"
+    ) {
+        return true;
+    }
+    #[cfg(feature = "extensions")]
+    if crate::js_mode::node_style_invocation(raw_args).is_some() {
+        return true;
+    }
+    false
+}
+
+/// Publish the CLI flag → environment handoff BEFORE the multi-thread runtime
+/// exists.
+///
+/// `std::env::set_var` is documented as unsound while another thread may call
+/// `getenv` (Rust 2024 marks it `unsafe`). `run()` used to mutate the
+/// environment after `run_on_worker` had already built the Tokio runtime, with
+/// every worker thread live. The values are now applied on the `pir-main`
+/// worker thread before `Builder::build`, while the main thread is parked in
+/// `join()` — no other thread that reads the environment is running.
+///
+/// `run()` still *validates* `--check` values (empty/newline) before anything
+/// reads `PIR_CHECK`, but it no longer mutates the environment.
+pub(super) fn apply_startup_env() {
+    // Upstream `cli/setup.ts:6-7` / `rpc-entry.ts:7-8`: extensions, hooks and
     // child tools detect that they run under the coding agent. Set before any
     // resource or extension load so first-turn scripts observe it too.
     std::env::set_var("PI_CODING_AGENT", "true");
     std::env::set_var("AI_AGENT", "pi");
+
+    let raw_args: Vec<String> = std::env::args_os().skip(1).map(lossy_arg).collect();
+    if raw_entry_owns_argv(&raw_args) {
+        return;
+    }
+    // The same preprocessing + parse `run()` performs, read only for the
+    // flags. A parse failure (help, version, bad flag) is reported by `run()`
+    // through the upstream exit path, so there is nothing to publish here.
+    let (args, _unknown_flags) = preprocess_args(raw_args);
+    let mut args = args;
+    // clap's parse_from expects argv[0] first.
+    args.insert(
+        0,
+        std::env::args_os()
+            .next()
+            .map(lossy_arg)
+            .unwrap_or_else(|| "pir".to_string()),
+    );
+    let Ok(cli) = pir::coding_agent::cli::parse_cli(&args) else {
+        return;
+    };
+    let env = startup_env(&cli);
+    if let Some(profile) = env.perf_profile {
+        // Process-local only; the settings file is never rewritten.
+        std::env::set_var("PIR_PERF_PROFILE", profile);
+    }
+    if let Some(check) = env.check {
+        std::env::set_var("PIR_CHECK", check);
+    }
+    if env.offline {
+        std::env::set_var("PI_OFFLINE", "1");
+    }
+    if env.verbose {
+        if std::env::var_os("RUST_LOG").is_none() {
+            std::env::set_var("RUST_LOG", "debug");
+        }
+        std::env::set_var("PIR_VERBOSE", "1");
+    }
+    if env.no_context_files {
+        std::env::set_var(pir::coding_agent::context::NO_CONTEXT_FILES_ENV, "1");
+    }
+}
+
+pub(super) async fn run() -> Result<()> {
     // This process is the `pir` binary: the shell tools may spawn it as the
     // embedded shell (`__brush`). Library hosts never set this, so a test or
     // SDK embedder keeps spawning the external shell instead of handing
@@ -238,28 +368,20 @@ pub(super) async fn run() -> Result<()> {
         }
     };
     cli.unknown_flags = unknown_flags;
-    if let Some(profile) = cli.perf_profile.as_deref() {
-        // Process-local only; the settings file is never rewritten.
-        std::env::set_var("PIR_PERF_PROFILE", profile);
-    }
+    // `--perf-profile` was published to `PIR_PERF_PROFILE` by
+    // `apply_startup_env` before the runtime started (process-local only; the
+    // settings file is never rewritten).
     // Task checks travel through the durable `CheckSpec`, never the mode
     // plugin's verification floor, so the process-wide handoff is never armed
     // for `pir task`. Skipping the set is stronger than the task host
     // removing it later: nothing between parse and `task_mode` (an extension
     // observing the environment included) can see a stale `--check` lease.
-    // `Command::Task` only exists with `durable + session` (cli.rs gates the
-    // variant), so the match arm must be gated the same way — the same pattern
-    // as `task_loads_extensions` below. Ungated, the slim `--features cli`
-    // build fails with E0599.
-    #[cfg(all(feature = "durable", feature = "session"))]
-    let task_owns_checks = matches!(cli.command, Some(Command::Task { .. }));
-    #[cfg(not(all(feature = "durable", feature = "session")))]
-    let task_owns_checks = false;
+    let task_owns_checks = task_run_owns_checks(&cli);
     if !cli.check.is_empty() && !task_owns_checks {
-        // Same process-local handoff as `--perf-profile`: the mode plugin
-        // reads it when it arms the verification floor. Newline-joined so a
-        // command containing spaces survives the trip without a second
-        // encoding.
+        // `PIR_CHECK` (like `PIR_PERF_PROFILE`) is published by
+        // `apply_startup_env` before the runtime starts; the mode plugin reads
+        // it when it arms the verification floor. Newline-joined so a command
+        // containing spaces survives the trip without a second encoding.
         //
         // PIR-BIN-123: validate the values here, BEFORE the encoding turns
         // them into something else. `PIR_CHECK` separates commands with `\n`
@@ -296,7 +418,9 @@ pub(super) async fn run() -> Result<()> {
             );
             std::process::exit(1);
         }
-        std::env::set_var("PIR_CHECK", cli.check.join("\n"));
+        // The value itself was published to `PIR_CHECK` by
+        // `apply_startup_env` before the runtime started; validation stays
+        // here so nothing reads the handoff before the value is known-good.
     }
 
     // Upstream main.ts post-parse validation: every failure prints
@@ -308,19 +432,12 @@ pub(super) async fn run() -> Result<()> {
     }
     benchmark.time("parseArgs");
 
-    // `--offline` disables startup network operations process-wide
-    // (PI_OFFLINE; version-check consumers honor PI_SKIP_VERSION_CHECK too).
-    if cli.offline {
-        std::env::set_var("PI_OFFLINE", "1");
-    }
-    // `--verbose` forces verbose startup tracing, and overrides the
-    // `quietStartup` startup-output gates (upstream `options.verbose`).
-    if cli.verbose {
-        if std::env::var_os("RUST_LOG").is_none() {
-            std::env::set_var("RUST_LOG", "debug");
-        }
-        std::env::set_var("PIR_VERBOSE", "1");
-    }
+    // `--offline` published `PI_OFFLINE=1`, and `--verbose` published
+    // `PIR_VERBOSE=1` (plus `RUST_LOG=debug` when it was unset), in
+    // `apply_startup_env` — before the runtime existed, so nothing is mutated
+    // here. The variables still disable startup network operations and force
+    // verbose startup tracing / the `quietStartup` override
+    // (upstream `options.verbose`).
 
     // F16: when the interactive TUI is about to run, tracing must not write
     // stderr — the TUI owns the terminal surface and stray records
@@ -441,11 +558,9 @@ pub(super) async fn run() -> Result<()> {
 
     let mut config = pir::config::Config::from_env();
 
-    // `--no-context-files` disables discovery process-wide (the shared
-    // facade reads the same switch).
-    if cli.no_context_files {
-        std::env::set_var(pir::coding_agent::context::NO_CONTEXT_FILES_ENV, "1");
-    }
+    // `--no-context-files` published `PIR_NO_CONTEXT_FILES=1` in
+    // `apply_startup_env` (before the runtime started); the shared facade
+    // reads the same switch, so discovery stays disabled process-wide.
 
     let mode = cli.mode();
     let agent_dir = pir::coding_agent::context::agent_dir();
@@ -705,18 +820,49 @@ pub(super) async fn run() -> Result<()> {
     // extension that replaces it all keep their refusal below: the disabled
     // filter runs again after the append so this can never resurrect a
     // disabled builtin.
-    let extension_paths = if host_loads_extensions
-        && !cli.no_extensions
-        && !task_owns_checks
+    //
+    // acc2 F1: a headless resume has the SAME dependency without `--check`.
+    // `pir print --session <foreman session>` used to start with no builtin at
+    // all: the mode host never loaded, the `.mode.json`/journal state was
+    // ignored, and the model resumed with the normal write tools while the
+    // journal froze at its last phase (exit 0, no evidence). A target session
+    // whose sidecar/journal says foreman gets the exact builtin trio
+    // `pir foreman run` spawns with, so `session_start` restores the
+    // definition, allowlist and gate.
+    let needs_mode_host = !cli.no_extensions
         && !cli.is_metadata_command()
+        && !task_owns_checks
         && !cli.check.is_empty()
-        && pir::plugins::instantiate_builtin("mode").is_some()
+        && pir::plugins::instantiate_builtin("mode").is_some();
+    let resumed_foreman = if host_loads_extensions
+        && !cli.no_extensions
+        && !cli.is_metadata_command()
     {
+        resume_target_path(&cli, std::path::Path::new(&config.session_dir))
+            .filter(|path| session_restores_foreman(path))
+    } else {
+        None
+    };
+    let extension_paths = if host_loads_extensions && (needs_mode_host || resumed_foreman.is_some()) {
         let mut paths = extension_paths;
-        let mode_path =
-            std::path::PathBuf::from(format!("{}mode", pir::plugins::BUILTIN_PATH_PREFIX));
-        if !paths.contains(&mode_path) {
-            paths.push(mode_path);
+        let mut push_builtin = |name: &str| {
+            let path =
+                std::path::PathBuf::from(format!("{}{name}", pir::plugins::BUILTIN_PATH_PREFIX));
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        };
+        if resumed_foreman.is_some() {
+            // The mode host alone cannot define a label it cannot resolve: the
+            // foreman definition lives in `builtin:foreman` and every mutation
+            // goes through `builtin:subagent`.
+            for builtin in ["mode", "foreman", "subagent"] {
+                if pir::plugins::instantiate_builtin(builtin).is_some() {
+                    push_builtin(builtin);
+                }
+            }
+        } else if pir::plugins::instantiate_builtin("mode").is_some() {
+            push_builtin("mode");
         }
         let disabled = settings_manager
             .disabled_builtins_with_flags(&pir::plugins::disabled_from_flags(cli.no_mcp));
@@ -1357,9 +1503,9 @@ pub(super) async fn run() -> Result<()> {
                 .and_then(|model_ref| registry.get_model(&model_ref.provider, &model_ref.id))
                 .or_else(|| registry.get_models().into_iter().next());
             let compaction_config = routed_model.as_ref().and_then(|routed_model| {
-                pir::coding_agent::print::settings_compaction_config(
+                pir::agent_session::settings_compaction_config(
                     &environment.settings,
-                    &pir::coding_agent::print::threshold_model_for(&registry, routed_model),
+                    &pir::agent_session::threshold_model_for(&registry, routed_model),
                 )
             });
             if let Some(socket_path) = unix {
@@ -1554,7 +1700,9 @@ pub(super) async fn run() -> Result<()> {
         #[cfg(feature = "jobs")]
         Some(Command::Jobs { command }) => run_jobs_command(command),
         #[cfg(feature = "foreman")]
-        Some(Command::Foreman { command }) => foreman_mode::run(command, &config).await,
+        Some(Command::Foreman { command }) => {
+            foreman_mode::run(command, &config, cli.session.as_deref()).await
+        }
         #[cfg(all(feature = "durable", feature = "session"))]
         Some(Command::Task {
             objective,
@@ -2001,9 +2149,53 @@ fn run_checkpoint_command(
                     println!("  warning: {error}");
                 }
             }
-            Ok(())
+            // A restore that could not write/delete some targets is a failed
+            // restore, even when the rest succeeded: `restore … && <next>`
+            // must not continue on a half-restored workspace. The report above
+            // already names each failure; this makes the exit status agree.
+            maintenance_exit_status(
+                "checkpoint restore",
+                &format!(
+                    "restored {}, deleted {}, unchanged {}{}",
+                    report.restored,
+                    report.deleted,
+                    report.unchanged,
+                    if dry_run { " (dry run)" } else { "" }
+                ),
+                &report.errors,
+            )
         }
     }
+}
+
+/// Exit status for the report-driven maintenance commands (`sessions prune`,
+/// `checkpoint restore`): per-file failures must never look like success.
+///
+/// The caller has already printed the detailed report; this turns "some work
+/// failed" into a non-zero exit whose message still names every failing file
+/// and its error, so the failure survives even when stdout is discarded
+/// (`--json` piped into a parser). The successful part of the pass is stated
+/// in the same message, so partial success stays explicit. Same shape as
+/// `pir jobs clean`: print the report, then return `Err`.
+fn maintenance_exit_status(command: &str, outcome: &str, errors: &[String]) -> Result<()> {
+    /// Cap the listed failures: a store-wide permission problem can fail every
+    /// file, and one line per file would bury the summary.
+    const MAX_LISTED: usize = 10;
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let mut message = format!(
+        "{command} finished with {} error(s) ({outcome})",
+        errors.len()
+    );
+    for error in errors.iter().take(MAX_LISTED) {
+        message.push_str("\n  ");
+        message.push_str(error);
+    }
+    if errors.len() > MAX_LISTED {
+        message.push_str(&format!("\n  … and {} more", errors.len() - MAX_LISTED));
+    }
+    Err(anyhow::anyhow!(message))
 }
 
 /// `pir jobs ...`: persistent background job management.
@@ -2311,7 +2503,21 @@ fn run_sessions_command(
     } else {
         println!("{}", format_prune_report(&report));
     }
-    Ok(())
+    // `PruneReport::errors` holds per-file deletion failures (an undeletable
+    // session, a sidecar that vanished mid-pass). Printing them as warnings
+    // and exiting 0 made `sessions prune && <next>` report success for a pass
+    // that left sessions behind; `jobs clean` already fails on report errors,
+    // so the two maintenance commands agree on what non-zero means.
+    maintenance_exit_status(
+        "sessions prune",
+        &format!(
+            "removed {} session(s), kept {}, skipped {} active",
+            report.removed.len(),
+            report.kept,
+            report.skipped_active
+        ),
+        &report.errors,
+    )
 }
 
 /// Dry-run counterpart of [`prune_sessions_root`] / [`prune_session_dir`]:
@@ -2425,4 +2631,359 @@ fn rpc_overrides(
         no_skills: cli.no_skills,
         no_prompt_templates: cli.no_prompt_templates,
     })
+}
+
+/// The existing session file a `--session` / `--session-id` flag targets.
+///
+/// Mirrors the host resolution closely enough for an extension-plan decision:
+/// a literal path wins, else the id lookup in the resolved session dir. A
+/// missing target is not an error here — the host reports it later; this only
+/// decides whether the resumed session needs its mode host attached.
+fn resume_target_path(cli: &Cli, session_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Some(target) = cli.session.as_deref() {
+        let direct = std::path::PathBuf::from(target);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Some(path) =
+            pir::session_manager::SessionManager::find_session_by_id(session_dir, target)
+        {
+            return Some(path);
+        }
+    }
+    if let Some(id) = cli.session_id.as_deref() {
+        return pir::session_manager::SessionManager::find_session_by_id(session_dir, id);
+    }
+    None
+}
+
+/// Whether this session carries a foreman run that a resume must restore.
+///
+/// The `.mode.json` sidecar is what the mode host restores from, and the
+/// `.foreman.jsonl` journal is its authoritative gate state. Either one means
+/// a headless resume without `builtin:mode`/`builtin:foreman` would silently
+/// drop the foreman contract (acc2 F1).
+fn session_restores_foreman(session_path: &std::path::Path) -> bool {
+    let mut sidecar = session_path.as_os_str().to_owned();
+    sidecar.push(".mode.json");
+    if let Ok(text) = std::fs::read_to_string(std::path::PathBuf::from(&sidecar)) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if value.get("mode").and_then(serde_json::Value::as_str) == Some("foreman") {
+                return true;
+            }
+        }
+    }
+    let mut journal = session_path.as_os_str().to_owned();
+    journal.push(".foreman.jsonl");
+    std::path::PathBuf::from(journal).exists()
+}
+
+#[cfg(test)]
+mod resume_mode_tests {
+    use super::*;
+
+    fn temp_session_file(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-resume-mode-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let session = dir.join("session.jsonl");
+        std::fs::write(&session, "").expect("session file");
+        (dir, session)
+    }
+
+    fn push_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+        let mut os = path.as_os_str().to_owned();
+        os.push(suffix);
+        std::path::PathBuf::from(os)
+    }
+
+    /// acc2 F1: a resumed session is only recognizable as a foreman session
+    /// through its sidecar/journal; both must make the print/headless host
+    /// attach the mode builtins.
+    #[test]
+    fn a_foreman_sidecar_or_journal_marks_the_session_for_restore() {
+        let (dir, session) = temp_session_file("detect");
+        assert!(!session_restores_foreman(&session), "a plain session is not foreman");
+
+        std::fs::write(
+            push_suffix(&session, ".mode.json"),
+            r#"{"version":2,"mode":"foreman","settings":{"approvals":"auto","router":"inline","worktree":false}}"#,
+        )
+        .expect("sidecar");
+        assert!(session_restores_foreman(&session), "the foreman sidecar must count");
+
+        std::fs::remove_file(push_suffix(&session, ".mode.json")).expect("remove sidecar");
+        std::fs::write(
+            push_suffix(&session, ".foreman.jsonl"),
+            r#"{"v":1,"t":"snapshot","mode":"foreman","phase":"DELEGATING","generation":1,"reviewer":null,"nudges":0,"settings":{"approvals":"auto","router":"inline","worktree":false},"approvals":[],"allow_next_worker":false}"#,
+        )
+        .expect("journal");
+        assert!(
+            session_restores_foreman(&session),
+            "a foreman journal must count even when the sidecar is gone"
+        );
+
+        std::fs::write(
+            push_suffix(&session, ".mode.json"),
+            r#"{"version":2,"mode":"normal","settings":{"approvals":"auto","router":"inline","worktree":false}}"#,
+        )
+        .expect("normal sidecar");
+        assert!(session_restores_foreman(&session), "the journal still says foreman");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod startup_env_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parsed(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("pir").chain(args.iter().copied())).expect("argv")
+    }
+
+    fn raw(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// Every flag the old in-`run()` handoff published still maps to exactly
+    /// one environment value, and a bare invocation publishes nothing
+    /// optional.
+    #[test]
+    fn startup_env_maps_every_flag_to_one_value() {
+        assert_eq!(startup_env(&parsed(&[])), StartupEnv::default());
+
+        assert!(startup_env(&parsed(&["--offline"])).offline);
+        assert!(startup_env(&parsed(&["--verbose"])).verbose);
+        assert!(startup_env(&parsed(&["--no-context-files"])).no_context_files);
+        assert_eq!(
+            startup_env(&parsed(&["--perf-profile", "efficient"]))
+                .perf_profile
+                .as_deref(),
+            Some("efficient")
+        );
+        // Newline-joined exactly like the validated `PIR_CHECK` handoff.
+        assert_eq!(
+            startup_env(&parsed(&["--check", "cargo test", "--check", "cargo clippy"]))
+                .check
+                .as_deref(),
+            Some("cargo test\ncargo clippy")
+        );
+    }
+
+    /// The internal child-process entries own their argv and never parsed the
+    /// flag surface, so the pre-runtime handoff must leave them alone.
+    #[test]
+    fn raw_entries_keep_their_own_argv() {
+        assert!(raw_entry_owns_argv(&raw(&["js", "script.js"])));
+        assert!(raw_entry_owns_argv(&raw(&["env-daemon", "serve"])));
+        assert!(raw_entry_owns_argv(&raw(&["mcp-sd"])));
+        assert!(raw_entry_owns_argv(&raw(&["__brush", "-c", "echo hi"])));
+        assert!(raw_entry_owns_argv(&raw(&["__jobs-supervise", "job"])));
+        assert!(raw_entry_owns_argv(&raw(&["__codemode-worker"])));
+        assert!(raw_entry_owns_argv(&raw(&["grep", "needle", "."])));
+        assert!(raw_entry_owns_argv(&raw(&["sed", "-n", "1p"])));
+
+        assert!(!raw_entry_owns_argv(&[]));
+        assert!(!raw_entry_owns_argv(&raw(&["print", "hello"])));
+        assert!(!raw_entry_owns_argv(&raw(&["--offline"])));
+    }
+}
+
+#[cfg(test)]
+mod maintenance_exit_tests {
+    use super::*;
+
+    /// f24: `sessions prune` and `checkpoint restore` must not exit 0 when the
+    /// report records per-file failures. The helper is the single exit-status
+    /// decision both commands use.
+    #[test]
+    fn report_failures_are_a_nonzero_exit_that_names_each_failure() {
+        // Clean report: success, nothing printed.
+        assert!(maintenance_exit_status("sessions prune", "removed 1 session(s)", &[]).is_ok());
+
+        let errors = vec![
+            "failed to remove C:\\s\\a.jsonl: access denied".to_owned(),
+            "failed to remove C:\\s\\b.jsonl: sharing violation".to_owned(),
+        ];
+        let error =
+            maintenance_exit_status("checkpoint restore", "restored 1, unchanged 2", &errors)
+                .expect_err("per-file failures must be a non-zero exit");
+        let message = error.to_string();
+        assert!(message.contains("checkpoint restore finished with 2 error(s)"));
+        assert!(
+            message.contains("restored 1, unchanged 2"),
+            "partial success stays explicit"
+        );
+        for detail in &errors {
+            assert!(
+                message.contains(detail),
+                "every failure and its reason is listed: {message}"
+            );
+        }
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-maintenance-exit-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn session_header(id: &str) -> String {
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"C:\\\\\\\\repo\"}}\n"
+        )
+    }
+
+    /// Hold `path` open in a way that denies both writes and deletes to every
+    /// other handle (share mode = FILE_SHARE_READ). This is the "undeletable
+    /// file" a real prune/restore hits: a session another process still has
+    /// open, or a target another editor holds.
+    #[cfg(windows)]
+    fn lock_readonly(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .expect("lock file")
+    }
+
+    /// End-to-end over the real deletion helper (`prune_session_dir`): one
+    /// expired session is deleted, one is locked and fails. The pass reports
+    /// the failure, and the command-level decision turns that into `Err`
+    /// instead of the previous silent `Ok(())`.
+    #[cfg(windows)]
+    #[test]
+    fn prune_reports_a_locked_session_as_a_failure() {
+        use pir::session_manager::{SessionRetentionPolicy, prune_session_dir};
+
+        let dir = temp_dir("prune");
+        let locked = dir.join("locked.jsonl");
+        let deletable = dir.join("ok.jsonl");
+        std::fs::write(&locked, session_header("locked")).expect("locked session");
+        std::fs::write(&deletable, session_header("ok")).expect("ok session");
+        // Past the 1h active-write safety window, so the planner selects both.
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        for path in [&locked, &deletable] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("reopen")
+                .set_modified(two_hours_ago)
+                .expect("set mtime");
+        }
+        let policy = SessionRetentionPolicy {
+            enabled: false,
+            max_age_days: Some(0),
+            max_sessions: None,
+            max_bytes: None,
+        };
+
+        let guard = lock_readonly(&locked);
+        let report = prune_session_dir(&dir, &policy, None);
+        assert_eq!(
+            report.removed.len(),
+            1,
+            "the unlocked session must be pruned"
+        );
+        assert_eq!(
+            report.errors.len(),
+            1,
+            "the locked session must be reported: {report:?}"
+        );
+        assert!(report.errors[0].contains("locked.jsonl"), "{report:?}");
+        assert!(
+            maintenance_exit_status("sessions prune", "removed 1 session(s)", &report.errors)
+                .is_err(),
+            "a failed deletion must not exit 0"
+        );
+        drop(guard);
+
+        // The failure was the lock, not the policy: once released the same
+        // policy prunes the file and the exit decision is success.
+        let report = prune_session_dir(&dir, &policy, None);
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.removed.len(), 1);
+        assert!(
+            maintenance_exit_status("sessions prune", "removed 1 session(s)", &report.errors)
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end over the real restore path (`CheckpointStore::restore`): a
+    /// checkpoint whose target cannot be written reports the failure, and the
+    /// command-level decision turns that into `Err`; unlocking the target
+    /// makes the same restore succeed with exit success.
+    #[cfg(windows)]
+    #[test]
+    fn restore_reports_an_unwritable_target_as_a_failure() {
+        use pir::checkpoints::CheckpointStore;
+
+        let root = temp_dir("restore");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let session = root.join("s.jsonl");
+        std::fs::write(&session, session_header("restore")).expect("session");
+        let target = workspace.join("f.txt");
+        std::fs::write(&target, b"before").expect("prior content");
+
+        let store = CheckpointStore::open(&session)
+            .expect("store")
+            .with_workspace_root(workspace.clone());
+        let checkpoint = store
+            .snapshot("edit", std::slice::from_ref(&target))
+            .expect("snapshot");
+        std::fs::write(&target, b"after!").expect("mutate");
+
+        let guard = lock_readonly(&target);
+        let report = store.restore(&checkpoint.id, false).expect("restore runs");
+        assert_eq!(report.restored, 0);
+        assert_eq!(
+            report.errors.len(),
+            1,
+            "the unwritable target must be reported: {report:?}"
+        );
+        assert!(report.errors[0].contains("f.txt"), "{report:?}");
+        assert!(
+            maintenance_exit_status(
+                "checkpoint restore",
+                "restored 0, deleted 0, unchanged 0",
+                &report.errors
+            )
+            .is_err(),
+            "a failed restore must not exit 0"
+        );
+        drop(guard);
+
+        let report = store.restore(&checkpoint.id, false).expect("restore runs");
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.restored, 1);
+        assert_eq!(std::fs::read(&target).expect("content"), b"before");
+        assert!(
+            maintenance_exit_status(
+                "checkpoint restore",
+                "restored 1, deleted 0, unchanged 0",
+                &report.errors
+            )
+            .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

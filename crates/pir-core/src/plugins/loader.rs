@@ -40,7 +40,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::builtin::BuiltinCatalog;
 use super::source::{builtin_name, is_builtin_path, BUILTIN_PATH_PREFIX};
 use pir_plugin_api::builtin_names;
 
@@ -460,16 +459,6 @@ pub fn default_builtin_paths() -> Vec<PathBuf> {
         .filter(|row| row.default_enabled)
         .filter(|row| super::builtin::builtin_extension_def(row.name).is_some())
         .map(|row| PathBuf::from(format!("{BUILTIN_PATH_PREFIX}{}", row.name)))
-        .collect()
-}
-
-/// [`default_builtin_paths`] against an explicit catalog (test seam).
-pub fn default_builtin_paths_for(catalog: &BuiltinCatalog) -> Vec<PathBuf> {
-    catalog
-        .entries
-        .iter()
-        .filter(|def| def.default_enabled)
-        .map(|def| PathBuf::from(format!("{BUILTIN_PATH_PREFIX}{}", def.name)))
         .collect()
 }
 

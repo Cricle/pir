@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::*;
 
@@ -38,6 +38,11 @@ pub(super) struct ProcessChildInputs {
     pub worktree_merge: WorktreeMerge,
     /// Current child depth computed by the parent (1-based).
     pub child_depth: usize,
+    /// Run id and board, so the parent can `send_to_agent` a process worker.
+    pub run_id: u64,
+    pub activity: Arc<super::activity::SubagentActivity>,
+    /// The parent session the child reports back to over stderr.
+    pub parent_session: Option<Arc<crate::agent_session::AgentSession>>,
 }
 
 pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResult {
@@ -53,6 +58,9 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
         isolation,
         worktree_merge,
         child_depth,
+        run_id,
+        activity,
+        parent_session,
     } = inputs;
 
     let worktree = if isolation == Isolation::Worktree {
@@ -101,8 +109,7 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
 
     let mut command = tokio::process::Command::new(process_program());
     command
-        .arg("--mode")
-        .arg("json")
+        .arg("rpc")
         .arg("--no-session")
         .arg("--provider")
         .arg(&model.provider)
@@ -128,9 +135,20 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
             command.arg("--no-tools");
         }
         Some(tools) => {
+            let mut tools = tools.clone();
+            // The reverse channel is implicit, like the inline child's
+            // `send_to_parent`: a narrowed allowlist must not silently remove
+            // the worker's only way to report mid-run.
+            if !tools.iter().any(|tool| tool == "send_to_parent") {
+                tools.push("send_to_parent".to_owned());
+            }
             command.arg("--tools").arg(tools.join(","));
         }
-        None => {}
+        // No explicit allowlist: the default four-tool loadout would leave the
+        // report tool inactive, so add it as a modifier.
+        None => {
+            command.arg("--tools").arg("+send_to_parent");
+        }
     }
     // Do not inherit a parent trust override across the process boundary. The
     // child resolves the project trust for its own cwd, and `--approve` would
@@ -138,6 +156,10 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
     // Pass the parent-computed depth so the child's own `session_depth` starts
     // at the right value instead of resetting to 0 across the process boundary.
     command.env(SUBAGENT_DEPTH_ENV, child_depth.to_string());
+    // Reverse-channel markers: the child registers `send_to_parent` and writes
+    // marked stderr lines that the parent drain below forwards to its session.
+    command.env(super::messaging::PROCESS_REPORT_ENV, "1");
+    command.env(super::messaging::PROCESS_RUN_ID_ENV, run_id.to_string());
     // Inherit the parent's explicit credential only for the child's provider
     // (mirrors the inline path in child.rs). Never place the key in argv.
     if let Some(key) = env
@@ -148,8 +170,10 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
         command.env(SUBAGENT_API_KEY_ENV, key);
     }
     // A worker is its own invocation: the parent's `--check` handoff must not
-    // leak across the process boundary and gate the child's work.
+    // leak across the process boundary and gate the child's work. The same
+    // applies to `--plan`: a delegated worker is not a planning session.
     command.env_remove("PIR_CHECK");
+    command.env_remove("PIR_START_PLAN");
     #[cfg(unix)]
     {
         command.process_group(0);
@@ -166,43 +190,105 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
             );
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(error) = stdin.write_all(task.as_bytes()).await {
-            let _ = child.start_kill();
-            let _ = std::fs::remove_file(&prompt_file);
-            return SingleResult::failed(
-                &agent.name,
-                &task,
-                format!("Cannot send task to process worker: {error}"),
-                step,
-            );
-        }
-        let _ = stdin.shutdown().await;
+    // Keep stdin open: the first line starts the run, later `steer` /
+    // `follow_up` requests are the parent's `send_to_agent` channel. A
+    // dedicated writer task owns the pipe so `LiveChild::send` (sync) can
+    // enqueue without awaiting.
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let stdin_task = child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            while let Some(line) = stdin_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = stdin.flush().await;
+            }
+            let _ = stdin.shutdown().await;
+        })
+    });
+    let prompt_request = serde_json::json!({
+        "id": "subagent-prompt",
+        "type": "prompt",
+        "text": task,
+    })
+    .to_string();
+    let Some(stdin) = stdin_task.as_ref().map(|_| stdin_tx.clone()) else {
+        let _ = child.start_kill();
+        let _ = std::fs::remove_file(&prompt_file);
+        return SingleResult::failed(
+            &agent.name,
+            &task,
+            "Process worker stdin is not piped".to_owned(),
+            step,
+        );
+    };
+    if stdin.send(prompt_request).is_err() {
+        let _ = child.start_kill();
+        let _ = std::fs::remove_file(&prompt_file);
+        return SingleResult::failed(
+            &agent.name,
+            &task,
+            "Cannot send task to process worker".to_owned(),
+            step,
+        );
     }
+    // Addressable from the moment the run starts: `send_to_agent` writes
+    // steer/follow-up requests onto the same stdin.
+    activity.bind_process_child(run_id, agent.name.clone(), stdin);
     let stderr = child.stderr.take().map(|stderr| {
         tokio::spawn(async move {
             // Drain the pipe so a chatty child never blocks on a full stderr
-            // buffer. Retain the TAIL: a process's actual error is usually
-            // printed last, so keeping the head hid the useful diagnostic.
+            // buffer. Two kinds of line arrive: marked report frames (forwarded
+            // to the parent session) and ordinary diagnostics (retained as a
+            // tail, because a process's actual error is usually printed last).
             let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
             let cap = MAX_PROCESS_STDERR_BYTES as usize;
-            let mut kept = Vec::new();
-            let mut buf = [0u8; 8192];
+            let mut kept = String::new();
             loop {
-                match reader.read(&mut buf).await {
+                match read_line_capped(&mut reader, &mut buf, MAX_PROCESS_LINE_BYTES).await {
                     Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        kept.extend_from_slice(&buf[..count]);
-                        if kept.len() > cap {
-                            // Drop the oldest bytes, keeping the most recent
-                            // `cap` bytes. drain is amortized O(n) per overflow.
-                            let excess = kept.len() - cap;
-                            kept.drain(..excess);
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&buf);
+                let line = text.trim_end_matches(['\r', '\n']);
+                if let Some(payload) = line.strip_prefix(super::messaging::PROCESS_REPORT_PREFIX) {
+                    if let (Ok(value), Some(parent)) = (
+                        serde_json::from_str::<Value>(payload),
+                        parent_session.as_deref(),
+                    ) {
+                        let text = value
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let run_id = value.get("runId").and_then(Value::as_u64).unwrap_or(0);
+                        let tagged = format!("[subagent #{run_id}] {text}");
+                        if value.get("kind").and_then(Value::as_str) == Some("followUp") {
+                            parent.follow_up(&tagged);
+                        } else {
+                            parent.steer(&tagged);
                         }
                     }
+                    continue;
+                }
+                kept.push_str(&line);
+                kept.push('\n');
+                if kept.len() > cap {
+                    // Drop the oldest bytes, keeping the most recent `cap`
+                    // bytes on a char boundary.
+                    let excess = kept.len() - cap;
+                    let cut = kept
+                        .char_indices()
+                        .map(|(index, _)| index)
+                        .find(|index| *index >= excess)
+                        .unwrap_or(kept.len());
+                    kept.drain(..cut);
                 }
             }
-            String::from_utf8_lossy(&kept).into_owned()
+            kept
         })
     });
     let Some(stdout) = child.stdout.take() else {
@@ -366,6 +452,13 @@ pub(super) async fn run_child_process(inputs: ProcessChildInputs) -> SingleResul
         None => String::new(),
     };
     let _ = std::fs::remove_file(&prompt_file);
+    // The run is over: stop advertising the stdin channel, then let the
+    // writer drain and close the pipe.
+    activity.unbind_child(run_id);
+    drop(stdin_tx);
+    if let Some(task) = stdin_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    }
 
     let mut result = SingleResult {
         agent: agent.name.clone(),

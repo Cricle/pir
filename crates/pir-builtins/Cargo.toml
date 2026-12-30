@@ -17,34 +17,9 @@ unsafe_code = "deny"
 pir-plugin-api = { workspace = true }
 
 [features]
-default = ["full"]
-# Historical feature names are kept as empty flags: `pir-core` and the facade
-# forward them, and `feature_matrix` enumerates them, but the catalog itself
-# now projects every row regardless of features (the metadata is
-# feature-independent by design).
-subagent = []
-mode = []
-foreman = []
-plan = []
-mcp = []
-codemode = []
-context-mode = []
-tool-search = []
-tool-repair = []
-todo = []
-memory = []
-phone = []
-full = [
-    "subagent",
-    "mode",
-    "foreman",
-    "plan",
-    "mcp",
-    "codemode",
-    "context-mode",
-    "tool-search",
-    "tool-repair",
-    "todo",
-    "memory",
-    "phone",
-]
+# No feature gates any code in this crate: the catalog projects every row
+# regardless of features (the metadata is feature-independent by design). The
+# historical per-builtin marker flags were empty and forwarded by nobody, so
+# they are gone; the host features a build can actually enable live in
+# `pir-core`'s manifest and are named per row by `host_feature`.
+default = []

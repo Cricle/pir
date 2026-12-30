@@ -410,12 +410,12 @@ fn byte_log_core(dir: &Path, name: &str) -> (std::path::PathBuf, TuiCore) {
 }
 
 /// The upstream `firstChanged < viewportTop` guard — the path the real
-/// 512-entry crossing takes — is the one repaint that STILL clears screen +
-/// scrollback (`tests/suites/tui_regressions.rs` pins that byte shape for the
-/// `/resume` rebase). Left ungated it erases the regular-mode history, so the
-/// two arms below are the contrast that matters: a complete frame keeps
-/// upstream's `2J H 3J` (its re-write repairs the erasure), a windowed one must
-/// be screen-only.
+/// 512-entry crossing takes — is repainted from `home` with `2K` on every row.
+/// A frame that COVERS the viewport overwrites every visible cell by itself,
+/// so the clearing variant's `2J`/`3J` only flashes the screen; both the
+/// complete and windowed arms must stay screen-only. A shorter frame still
+/// needs the wipe (rows below it would survive), which
+/// `repaint_after_top_rewrite`'s 40-row frame deliberately does not exercise.
 #[test]
 fn windowed_frame_shrink_repaint_keeps_scrollback() {
     let dir = std::env::temp_dir().join(format!(
@@ -428,26 +428,33 @@ fn windowed_frame_shrink_repaint_keeps_scrollback() {
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    // Control arm: a COMPLETE frame keeps upstream's `2J`+home+`3J` — this is
-    // the shape `clear_on_shrink_defaults_off_and_gates_the_full_repaint`
-    // asserts after the concurrent screen-only change, expressed here as a
-    // whole-frame top rewrite (the guard branch).
+    // Control arm: a COMPLETE frame that covers the viewport takes the same
+    // screen-only rewrite — no `2J` flash and no scrollback `3J`.
     let complete = repaint_after_top_rewrite(&dir, "complete.log", true);
     assert!(
-        complete.contains("\x1b[2J\x1b[H\x1b[3J"),
-        "a complete frame keeps upstream's clearing full render: {complete:?}"
+        complete.contains("\x1b[H"),
+        "a complete frame rewrites from home: {complete:?}"
+    );
+    assert!(
+        !complete.contains("\x1b[2J") && !complete.contains("\x1b[3J"),
+        "a frame covering the viewport must not clear screen or scrollback: {complete:?}"
     );
 
     // Windowed arm: the same repaint, declared as a tail-only frame.
     let windowed = repaint_after_top_rewrite(&dir, "windowed.log", false);
     assert!(
-        windowed.contains("\x1b[2J\x1b[H"),
-        "a windowed repaint still clears the screen first: {windowed:?}"
+        windowed.contains("\x1b[H"),
+        "a windowed repaint rewrites from home: {windowed:?}"
     );
     assert!(
         !windowed.contains("\x1b[3J"),
         "a windowed (tail-only) frame must NEVER erase the terminal \
          scrollback — it cannot re-emit the rows it drops: {windowed:?}"
+    );
+    assert!(
+        !windowed.contains("\x1b[2J"),
+        "a windowed frame covering the viewport rewrites every row and \
+         skips the flash: {windowed:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

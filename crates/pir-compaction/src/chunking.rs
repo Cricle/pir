@@ -135,11 +135,75 @@ pub fn summarization_chunk_budget(model: &Model, reserve_tokens: u64) -> Summari
     // minimum for a NORMAL window, not an absolute floor — see its docs): a
     // floor above `3/4 x usable` would let a chunk exceed the window, which is
     // exactly the bug the branch-summarization budget test caught.
-    let tokens = (usable.saturating_mul(CHUNK_WINDOW_NUMERATOR) / CHUNK_WINDOW_DENOMINATOR).max(1);
+    let mut tokens =
+        (usable.saturating_mul(CHUNK_WINDOW_NUMERATOR) / CHUNK_WINDOW_DENOMINATOR).max(1);
+    // FIX (P1 clamp): the provider dispatch seam clamps the summarizer's
+    // `max_tokens` to `window - input - max(4096, 15% input)`
+    // (`ai::provider::telemetry::clamp_max_tokens_to_context`, upstream
+    // `clampMaxTokensToContext`). A chunk sized only by `3/4 x (window -
+    // reserve)` can leave ZERO output room on a small window (measured:
+    // window 8000, input ~7200 -> `max_completion_tokens: 1`), so the
+    // summarizer could only return an empty `length` response. Size the chunk
+    // so the request still fits WITH the provider safety margin, the framing
+    // prompt and a usable summary output (the clamp mirrors the same
+    // constants as `CONTEXT_SAFETY_TOKENS` / `MIN_MAX_TOKENS` there).
+    let output_floor = model.max_tokens.clamp(1, MIN_SUMMARY_OUTPUT_TOKENS);
+    let clamp_cap = window.saturating_sub(
+        SUMMARIZER_CONTEXT_SAFETY_TOKENS
+            .saturating_add(SUMMARIZER_FRAMING_ALLOWANCE_TOKENS)
+            .saturating_add(output_floor),
+    );
+    if clamp_cap > 0 {
+        tokens = tokens.min(clamp_cap);
+    }
     SummarizationChunkBudget {
         tokens,
         chars: (tokens as f64 * CHARS_PER_TOKEN) as usize,
     }
+}
+
+/// Fixed context-safety reserve the provider clamp subtracts from the window
+/// (`ai::provider::telemetry::CONTEXT_SAFETY_TOKENS`, upstream
+/// `CONTEXT_SAFETY_TOKENS`). Mirrored here because `pir-session` cannot
+/// depend on the engine crate; keep the two values in sync.
+pub const SUMMARIZER_CONTEXT_SAFETY_TOKENS: u64 = 4_096;
+
+/// Room kept for the summarizer's system prompt, framing tags and the running
+/// summary that every request after the first carries.
+pub const SUMMARIZER_FRAMING_ALLOWANCE_TOKENS: u64 = 1_024;
+
+/// Smallest output budget a summarization request must keep. Below this the
+/// summary cannot capture a chunk, so the run is refused with a clear error
+/// instead of asking the provider for one token.
+pub const MIN_SUMMARY_OUTPUT_TOKENS: u64 = 1_024;
+
+/// Smallest chunk worth sending when the window is tight.
+pub const MIN_SUMMARIZER_CHUNK_TOKENS: u64 = 256;
+
+/// Whether `model`'s window is too small for a summarization request to carry
+/// a usable output budget under the provider clamp; `Some(reason)` is the
+/// clear error [`summarize_messages_chunked_span`](super::summarize_messages_chunked_span)
+/// reports instead of sending a doomed request.
+pub fn summarizer_window_error(model: &Model) -> Option<String> {
+    if model.context_window == 0 {
+        return None;
+    }
+    let needed = SUMMARIZER_CONTEXT_SAFETY_TOKENS
+        .saturating_add(SUMMARIZER_FRAMING_ALLOWANCE_TOKENS)
+        .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS.min(model.max_tokens.max(1)))
+        .saturating_add(MIN_SUMMARIZER_CHUNK_TOKENS);
+    (model.context_window < needed).then(|| {
+        format!(
+            "context window {} is too small to summarize (need at least {} tokens: \
+             {} context safety + {} framing + {} summary output + {} chunk)",
+            model.context_window,
+            needed,
+            SUMMARIZER_CONTEXT_SAFETY_TOKENS,
+            SUMMARIZER_FRAMING_ALLOWANCE_TOKENS,
+            MIN_SUMMARY_OUTPUT_TOKENS.min(model.max_tokens.max(1)),
+            MIN_SUMMARIZER_CHUNK_TOKENS
+        )
+    })
 }
 
 /// Estimated tokens of one chunk under the shared Unicode-aware estimator —
@@ -289,6 +353,11 @@ pub struct StreamingChunker<'a> {
     /// keeps the prompts byte-identical to the pre-focus shape.
     custom_instructions: Option<&'a str>,
     budget: SummarizationChunkBudget,
+    /// The model window / output cap the per-request viability guard reads
+    /// (see [`super::summarizer_request_window_error_for`]); kept as plain
+    /// integers so the chunker carries no `Model` clone.
+    context_window: u64,
+    max_tokens: u64,
     window: Vec<Message>,
     /// Reused serialization buffer for the closing chunk: its capacity survives
     /// the whole run, so a 247-chunk span does not allocate (and retain) a
@@ -331,6 +400,8 @@ impl<'a> StreamingChunker<'a> {
             framing,
             custom_instructions: None,
             budget,
+            context_window: model.context_window,
+            max_tokens: model.max_tokens,
             window: Vec::new(),
             chunk_text: String::new(),
             prompt_text: String::new(),
@@ -516,17 +587,25 @@ impl<'a> StreamingChunker<'a> {
             label,
             "streamed summarizer call"
         );
-        let response = super::complete_summarization_with_retry(
-            &self.complete,
-            super::summarizer_context_owned(prompt_text),
-        )
-        .await
-        .map_err(|error| {
-            format!(
+        let context = super::summarizer_context_owned(prompt_text);
+        if let Some(error) = super::summarizer_request_window_error_for(
+            self.context_window,
+            self.max_tokens,
+            &context,
+        ) {
+            return Err(format!(
                 "{label} failed (chunk {}, no checkpoint persisted): {error}",
                 self.chunks_emitted + 1
-            )
-        })?;
+            ));
+        }
+        let response = super::complete_summarization_with_retry(&self.complete, context)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{label} failed (chunk {}, no checkpoint persisted): {error}",
+                    self.chunks_emitted + 1
+                )
+            })?;
         // History/TurnPrefix accept an aborted partial through the standard
         // failure guards (upstream checks the abort first only in the branch
         // summarizer, which never streams), so this call's abort is not a
@@ -630,4 +709,84 @@ pub fn split_summarization_chunks<M: MessageSequence + ?Sized>(
         start = cut;
     }
     chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_model(context_window: u64, max_tokens: u64) -> Model {
+        Model {
+            id: "mock-model".into(),
+            name: "Mock".into(),
+            api: "openai-completions".into(),
+            provider: "mock".into(),
+            base_url: "http://localhost".into(),
+            reasoning: false,
+            thinking_level_map: None,
+            input: vec!["text".into()],
+            cost: pir_ai_types::ModelCost {
+                rates: pir_ai_types::ModelCostRates {
+                    input: 0.0,
+                    output: 0.0,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                },
+                tiers: Vec::new(),
+            },
+            context_window,
+            max_tokens,
+            sampling_params: None,
+            headers: None,
+            thinking_token_budget_field: None,
+            input_limits: None,
+            prompt_cache: None,
+            sampling_params_by_thinking_level: None,
+            model_type: None,
+            compat: None,
+        }
+    }
+
+    /// The measured failing config (window 8000, reserve 1200, maxTokens
+    /// 4096): the pre-fix `3/4 x (window - reserve)` budget was 5100 tokens,
+    /// which left the provider clamp zero output room and produced
+    /// `max_completion_tokens: 1`. The fixed budget must leave a viable
+    /// summary output after the fixed safety margin and framing prompt.
+    #[test]
+    fn chunk_budget_leaves_viable_output_room() {
+        let model = test_model(8_000, 4_096);
+        let budget = summarization_chunk_budget(&model, 1_200);
+        let old_budget = (8_000 - 1_200) * 3 / 4;
+        assert!(
+            budget.tokens < old_budget,
+            "the budget must shrink below the pre-fix {old_budget} tokens (got {})",
+            budget.tokens
+        );
+        assert!(budget.tokens >= MIN_SUMMARIZER_CHUNK_TOKENS);
+        let request_input = budget.tokens + SUMMARIZER_FRAMING_ALLOWANCE_TOKENS;
+        let room = 8_000u64
+            .saturating_sub(request_input)
+            .saturating_sub(SUMMARIZER_CONTEXT_SAFETY_TOKENS);
+        assert!(
+            room >= MIN_SUMMARY_OUTPUT_TOKENS.min(model.max_tokens),
+            "budget {} leaves only {room} output tokens",
+            budget.tokens
+        );
+    }
+
+    /// A window below the safety margin + framing + output + minimal chunk is
+    /// refused with a clear error instead of a 1-token request; a normal
+    /// window is accepted, and an unknown (zero) window disables the guard.
+    #[test]
+    fn window_viability_boundary() {
+        assert!(summarizer_window_error(&test_model(4_000, 1_024)).is_some());
+        assert!(summarizer_window_error(&test_model(8_000, 4_096)).is_none());
+        assert!(summarizer_window_error(&test_model(0, 4_096)).is_none());
+        let needed = SUMMARIZER_CONTEXT_SAFETY_TOKENS
+            + SUMMARIZER_FRAMING_ALLOWANCE_TOKENS
+            + MIN_SUMMARY_OUTPUT_TOKENS
+            + MIN_SUMMARIZER_CHUNK_TOKENS;
+        assert!(summarizer_window_error(&test_model(needed - 1, 4_096)).is_some());
+        assert!(summarizer_window_error(&test_model(needed, 4_096)).is_none());
+    }
 }

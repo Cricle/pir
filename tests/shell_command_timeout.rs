@@ -1,4 +1,4 @@
-//! The opt-in `tools.commandTimeoutMs` default for foreground shell commands.
+//! The default `tools.commandTimeoutMs` deadline for foreground shell commands.
 //!
 //! Tested contract:
 //! 1. unset resolves to the pir default (120 s, a deliberate deviation from
@@ -126,15 +126,30 @@ async fn run_bash_timed(
     (result.is_error, result.content, started.elapsed())
 }
 
-/// Unset means NO default timeout (upstream pi semantics); explicit `0`
-/// spells the same thing, and a positive value sets the cap.
+/// Unset resolves to the documented pir default (120 s); explicit `0` disables
+/// the cap (upstream semantics), and a positive value sets the cap. This is the
+/// doc/behaviour consistency check: the tool description, the settings schema
+/// and `resolve_command_timeout` all promise "120 s unless configured or
+/// disabled with 0", and a 29-minute unbounded recursive grep was traced to
+/// this mapping returning `None` for unset.
 #[test]
 fn command_timeout_setting_resolves_default_and_zero() {
     let settings = Settings::default();
     let prefs = shell_prefs_from(&settings, None);
     assert_eq!(prefs.command_timeout_ms, None);
-    assert_eq!(prefs.command_timeout(), None);
-    assert_eq!(prefs.effective_command_timeout_ms(), 0);
+    assert_eq!(
+        prefs.command_timeout(),
+        Some(Duration::from_millis(120_000)),
+        "unset must apply the documented 120 s default"
+    );
+    assert_eq!(prefs.effective_command_timeout_ms(), 120_000);
+    let (timeout, from_setting) =
+        pir::coding_agent::tools::resolve_command_timeout(None, prefs.command_timeout());
+    assert_eq!(timeout, Some(120.0), "the tool must run under that deadline");
+    assert!(
+        from_setting,
+        "the deadline must be reported as setting-sourced so the timeout line names the knob"
+    );
 
     let settings: Settings = serde_json::from_value(serde_json::json!({
         "tools": { "commandTimeoutMs": 1500 }
@@ -153,6 +168,10 @@ fn command_timeout_setting_resolves_default_and_zero() {
     assert_eq!(prefs.command_timeout_ms, Some(0));
     assert!(prefs.command_timeout().is_none());
     assert_eq!(prefs.effective_command_timeout_ms(), 0);
+    let (timeout, from_setting) =
+        pir::coding_agent::tools::resolve_command_timeout(None, prefs.command_timeout());
+    assert_eq!(timeout, None, "0 means unlimited, not 0 seconds");
+    assert!(!from_setting);
 }
 
 /// An omitted per-call timeout uses the configured cap: the command is killed

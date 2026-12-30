@@ -518,5 +518,16 @@ pub fn live_to_object(state: &LiveState) -> JsonObject {
 
 /// Decode a `pi.live` document value, tolerating unknown fields.
 pub fn live_from_object(value: &JsonObject) -> LiveState {
-    serde_json::from_value(Value::Object(value.clone())).unwrap_or_default()
+    live_from_object_owned(value.clone())
+}
+
+/// [`live_from_object`] for a caller that owns the document object: the object
+/// moves into the decoded value instead of being deep-copied first.
+///
+/// The streaming event translator reads `pi.live` once per committed delta
+/// ([`crate::harness::events::ViewPort::from_docs`]); the partial message the
+/// document carries grows with the reply, so the borrowed form's copy is
+/// O(reply) per delta. The decode itself already owns everything it keeps.
+pub fn live_from_object_owned(value: JsonObject) -> LiveState {
+    serde_json::from_value(Value::Object(value)).unwrap_or_default()
 }

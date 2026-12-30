@@ -8,6 +8,7 @@ import {
   escapeHtml,
   formatDuration,
   formatTimestamp,
+  friendlyProviderError,
   stripTerminalControlSequences,
 } from "./formatters.js";
 import { icon, toolIcon } from "./icons.js";
@@ -107,11 +108,24 @@ export function transformMessage(message, index) {
   if (!message || typeof message !== "object") return [];
 
   if (message.role === "user") {
+    const display = userContentDisplayText(message.content);
+    // The mode plugin injects transitions as a user-role message ("MODE
+    // CHANGED to X by lane selection…"). It is an automation directive, not
+    // something the user typed, so a right-aligned user bubble misattributes
+    // it; render it as a centered system note instead.
+    if (/^MODE CHANGED to\b/.test(String(display || "").trim())) {
+      return [{
+        id: `notice-${message.timestamp || index}`,
+        kind: "notice",
+        meta: formatTimestamp(message.timestamp),
+        text: display,
+      }];
+    }
     return [{
       id: `user-${message.timestamp || index}`,
       kind: "user",
       meta: formatTimestamp(message.timestamp),
-      text: userContentDisplayText(message.content),
+      text: display,
       rawContent: message.content,
       imageCount: countImages(message.content),
     }];
@@ -818,13 +832,21 @@ function renderToolGroup(group) {
   if (totalMs > 0) badges.push(formatDuration(totalMs));
 
   /**
-   * Narration absorbed between calls. Rendered as REAL body text (not hidden
-   * in a collapsed pane) so the run still reads like prose with the tool
-   * block appended underneath. The live streaming note stays visible.
+   * Narration absorbed between calls. When a note carries only reasoning
+   * (`thinking` with no visible text), keep it collapsed like the turn's
+   * Thinking block instead of pasting internal reasoning into the transcript
+   * as ordinary assistant prose.
    */
-  const noteRows = (group.notes || []).map((note) => `
-      <article class="message assistant group-note">${assistantTerminalNotice(note)}${renderMarkdownLite(note.text || note.thinking || "")}</article>
-    `).join("");
+  const noteRows = (group.notes || []).map((note) => {
+    const narration = String(note.text || "").trim();
+    const thinking = String(note.thinking || "").trim();
+    if (!narration && thinking) {
+      return `<details class="group-note thinking-note"><summary>Thinking</summary>${renderMarkdownLite(thinking)}</details>`;
+    }
+    return `
+      <article class="message assistant group-note">${assistantTerminalNotice(note)}${renderMarkdownLite(narration || thinking)}</article>
+    `;
+  }).join("");
 
   const rows = group.tools.map((tool) => {
     const label = String(tool.toolName || tool.title || "tool").trim().split(" \u00b7 ")[0];
@@ -853,8 +875,8 @@ function renderToolGroup(group) {
           <span class="tool-icon">${icon(toolIcon(label))}</span>
           <span class="tool-group-name">${escapeHtml(label)}</span>
           ${target
-            ? `<span class="tool-group-target mono"><span class="cmd-program">${escapeHtml(target.program)}</span>${target.rest ? " " + escapeHtml(target.rest) : ""}</span>`
-            : targetText ? `<span class="tool-group-target mono">${escapeHtml(targetText)}</span>` : ""}
+            ? `<span class="tool-group-target mono" title="${escapeAttribute(targetInfo.value)}"><span class="cmd-program">${escapeHtml(target.program)}</span>${target.rest ? " " + escapeHtml(target.rest) : ""}</span>`
+            : targetText ? `<span class="tool-group-target mono" title="${escapeAttribute(targetInfo.value)}">${escapeHtml(targetText)}</span>` : ""}
           ${badge}
           ${duration}
         </summary>
@@ -902,7 +924,7 @@ function renderToolGroup(group) {
             <span class="tool-group-head-title">${escapeHtml(summaryText)}</span>
             <span class="tool-group-head-sub mono">${digestHtml || escapeHtml(`${count} call${count === 1 ? "" : "s"}`)}${!digestHtml && lastDuration ? ` · ${escapeHtml(lastDuration)}` : ""}</span>
           </span>
-          <span class="tool-group-head-badges">${badges.map((b) => renderToolBadge(b, "neutral")).join("")}</span>
+          <span class="tool-group-head-badges">${badges.map((b) => renderToolBadge(b, b.includes("failed") ? "removed" : b === "running" ? "accent" : "neutral")).join("")}</span>
         </summary>
         <div class="tool-group-body">
           ${rows}
@@ -921,11 +943,24 @@ function renderToolGroup(group) {
  * is real, so dropping it would make the prompt look like it was never sent.
  * The row reuses the message layout instead of inventing a new surface.
  */
-function assistantTerminalNotice(item) {
+function assistantTerminalNotice(item, retryText = "") {
   if (item.kind !== "assistant") return "";
   const error = String(item.error || "").trim();
   if (error || item.stopReason === "error") {
-    return `<div class="message-alert">${escapeHtml(error || "Agent error")}</div>`;
+    // A retry pressed while Pi is busy must not look like a dead button: render
+    // it disabled with an explanation instead of silently swallowing the tap.
+    // Manual retry is also blocked while an automatic (backoff) retry is in
+    // flight, since that turn is already being re-driven by the host.
+    const retryBusy = Boolean(
+      state.retrying
+      || state.workingUntilSettled
+      || state.status?.isStreaming
+      || state.snapshotState?.isStreaming
+    );
+    const retry = String(retryText || "").trim()
+      ? `<button type="button" class="message-retry" data-retry-prompt="${escapeAttribute(retryText)}"${retryBusy ? ` disabled aria-disabled="true" title="Pi is still working"` : ""}>Retry</button>`
+      : "";
+    return `<div class="message-alert"><span>${escapeHtml(friendlyProviderError(error || "Agent error"))}</span>${retry}</div>`;
   }
   const hasContent = String(item.text || "").trim()
     || (state.showThinking && String(item.thinking || "").trim());
@@ -942,6 +977,7 @@ function renderMessage(item, options = {}) {
   const roleLabel = {
     assistant: "Pi",
     custom: item.title || "Extension",
+    notice: "Mode",
     summary: item.title || "Summary",
     system: "System",
     tool: richTool ? "Tool" : item.title || "Tool",
@@ -955,9 +991,9 @@ function renderMessage(item, options = {}) {
   const bodyMain = richTool || (item.kind === "tool"
     ? `<pre>${escapeHtml(item.text || "")}</pre>`
     : item.kind === "user"
-      ? renderedUser.html
+      ? `${renderedUser.html}${item.retried ? '<span class="retried-pill" title="This message was retried">retried</span>' : ""}`
       : item.kind === "assistant"
-        ? `${assistantTerminalNotice(item)}${renderMarkdownLite(item.text || "")}`
+        ? `${assistantTerminalNotice(item, options.retryText)}${renderMarkdownLite(item.text || "")}`
         : renderMarkdownLite(item.text || ""));
 
   // Images attached to assistant / extension messages (content parts the
@@ -983,7 +1019,7 @@ function renderMessage(item, options = {}) {
   // Assistant output shows the "Pi / model · time" line only on its FIRST
   // message after a user turn. Repeating it before every assistant message was
   // noise; showing it once delimits the reply from what came before.
-  const showHeader = item.kind !== "user" && (item.kind !== "assistant" || options.firstOfTurn === true);
+  const showHeader = item.kind !== "user" && item.kind !== "notice" && (item.kind !== "assistant" || options.firstOfTurn === true);
   const header = showHeader
     ? `<div class="message-header">
         <div class="role-badge">${escapeHtml(roleLabel)}${item.live ? " · live" : ""}</div>
@@ -1190,6 +1226,10 @@ export function clearSnapshotView() {
   state.messages = [];
   state.pendingMessages = [];
   state.tree = null;
+  // The footer falls back to `state.stats.tokens` when the snapshot has no
+  // usage; without this an empty new session showed the previous session's
+  // ↑20.5k numbers until a new stats frame arrived.
+  state.stats = null;
   state.backgroundCalls = [];
   state.backgroundRecent = [];
   // Windowing bookkeeping resets with the transcript.
@@ -1232,7 +1272,7 @@ export function handleAssistantEvent(event, providerMessage) {
     // The wire event is `{type:"error", reason, error: AssistantMessage}`;
     // `event.message` never exists there, so reading it alone always fell back
     // to the generic label.
-    showToast(event.error?.errorMessage || event.message || "Agent error", "error");
+    showToast(friendlyProviderError(event.error?.errorMessage || event.message || "Agent error"), "error");
   }
   scheduleStreamRender();
 }
@@ -1375,15 +1415,39 @@ export function renderMessages({ forceScroll = false, forceFull = false, streami
   // Flag the first assistant message in each turn so only that one gets the
   // role/model header.
   let seenUserSinceAssistant = true;
+  // A manual Retry re-sends the failed prompt, so the backend keeps the failed
+  // user message and appends an identical one. Mark the older copy so two
+  // identical bubbles stay distinguishable without hiding either.
+  const normalizeUserText = (value) => String(value || "").replace(/\s+/g, " ").trim();
+  const retriedUserIds = new Set();
+  for (let i = 0; i < items.length; i += 1) {
+    const first = items[i];
+    if (first.kind !== "user") continue;
+    let sawError = false;
+    for (let j = i + 1; j < items.length; j += 1) {
+      const next = items[j];
+      if (next.kind === "user") {
+        if (sawError && first.id && normalizeUserText(next.text) === normalizeUserText(first.text)) {
+          retriedUserIds.add(first.id);
+        }
+        break;
+      }
+      if (next.kind === "assistant" && (String(next.error || "").trim() || next.stopReason === "error")) {
+        sawError = true;
+      }
+    }
+  }
+  let lastUserText = "";
   const decorated = items.map((item) => {
     if (item.kind === "user") {
       seenUserSinceAssistant = true;
-      return item;
+      lastUserText = String(item.text || "");
+      return retriedUserIds.has(item.id) ? { ...item, retried: true } : item;
     }
     if (item.kind !== "assistant") return item;
     const firstOfTurn = seenUserSinceAssistant;
     seenUserSinceAssistant = false;
-    return { ...item, firstOfTurn };
+    return { ...item, firstOfTurn, retryText: lastUserText };
   });
 
   // Streaming deltas fire faster than the DOM can usefully rebuild; skip the
@@ -1401,7 +1465,7 @@ export function renderMessages({ forceScroll = false, forceFull = false, streami
     nextIds.length === lastRenderIds.length &&
     nextIds.every((id, index) => id === lastRenderIds[index]) &&
     el.messages.querySelectorAll(".message").length === decorated.length;
-  const rendered = decorated.map((item) => renderMessage(item, { firstOfTurn: item.firstOfTurn }));
+  const rendered = decorated.map((item) => renderMessage(item, { firstOfTurn: item.firstOfTurn, retryText: item.retryText }));
 
   if (!forceFull && !forceScroll && sameStructure) {
     // A streaming delta changes one live item, not the whole transcript.
@@ -1420,7 +1484,31 @@ export function renderMessages({ forceScroll = false, forceFull = false, streami
   updateJumpToLatestButton();
   renderLoadEarlier();
   renderWorkingIndicator();
+  scheduleCodeScrollState();
   scrollMessagesToBottom({ force: forceScroll, streaming, behavior: "smooth" });
+}
+
+// Code blocks only earn their right-edge shadow when a line actually runs past
+// the visible width; painting it on every block read as a dirty edge.
+let codeScrollFrame = 0;
+
+function syncCodeScrollState() {
+  codeScrollFrame = 0;
+  const blocks = el.messages && el.messages.querySelectorAll("pre.message-code-block");
+  if (!blocks || !blocks.length) return;
+  blocks.forEach((pre) => {
+    pre.dataset.scrollable = pre.scrollWidth > pre.clientWidth + 1 ? "true" : "false";
+  });
+}
+
+function scheduleCodeScrollState() {
+  if (typeof window === "undefined") return;
+  if (codeScrollFrame) return;
+  if (!scheduleCodeScrollState.bound) {
+    scheduleCodeScrollState.bound = true;
+    window.addEventListener("resize", scheduleCodeScrollState, { passive: true });
+  }
+  codeScrollFrame = window.requestAnimationFrame(syncCodeScrollState);
 }
 
 /**

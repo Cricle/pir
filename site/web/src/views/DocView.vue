@@ -83,7 +83,7 @@ watch(lang, async () => {
         <DocContent :page="page" :dark="dark" :error="error" />
 
         <p
-          v-if="page && !page.translated"
+          v-if="page && !page.served_in_requested_lang"
           class="mt-6 rounded-lg border border-[var(--line)] px-3 py-2 text-[0.72rem] text-[var(--text-dim)]"
         >
           {{ t('docs.fallbackNotice', { lang: page.lang === 'zh' ? '中文' : 'English' }) }}

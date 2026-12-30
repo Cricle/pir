@@ -36,13 +36,13 @@ use uuid::Uuid;
 use crate::protocol::framing::FrameBuilder;
 use crate::protocol::schemas::ProtocolError;
 use crate::protocol::{
-    encode_cbor, encode_server_envelope, CborOptions, ClientMessageDecoder, FrameOptions,
-    ProtocolError as CodecProtocolError, RpcTarget, ServerEnvelope, ServerHelloError,
+    encode_cbor, encode_server_envelope, CborOptions, ClientMessageDecoder, FrameDecoder,
+    FrameOptions, ProtocolError as CodecProtocolError, RpcTarget, ServerEnvelope, ServerHelloError,
     SESSION_SERVICE_ID,
 };
 
 use super::dispatch::{handle_cancel, handle_request};
-use super::handshake::{authenticate, handle_hello};
+use super::handshake::{authenticate, handle_hello, peek_foreign_hello_version};
 use super::policy::{ServerSecurityConfig, DEFAULT_HANDSHAKE_TIMEOUT};
 use super::session::ServerState;
 use super::ServerError;
@@ -448,6 +448,10 @@ async fn serve_connection_loop<R: AsyncRead + Unpin>(
     let mut buffer = [0_u8; 8192];
     let mut greeted = false;
     let mut connection_bytes = 0_usize;
+    // Pre-greeting framing peek (see the loop body). Only the greeting phase
+    // uses it; it is fed the same chunks as the real decoder until the
+    // connection is greeted.
+    let mut hello_peek = FrameDecoder::new(ctx.options)?;
     loop {
         let remaining = security
             .max_connection_body_bytes
@@ -494,6 +498,26 @@ async fn serve_connection_loop<R: AsyncRead + Unpin>(
             decoder.end()?;
             return Ok(());
         }
+        if !greeted {
+            // Version skew gets the documented `hello_error{code:"version"}`
+            // reply the handshake has always sent. The client schema now
+            // enforces `hello.version == PROTOCOL_VERSION`, so a foreign
+            // version would otherwise die at decode with no reply. Peek the
+            // greeting first and route a foreign hello through `handle_hello`
+            // (it sends that exact hello_error and returns `false`, so the
+            // connection closes exactly like the pre-tightening path).
+            // Everything else — the supported version, a non-hello first
+            // frame, an incomplete or malformed frame — falls through to the
+            // decoder unchanged (peek errors are ignored on purpose).
+            if let Some(version) =
+                peek_foreign_hello_version(&mut hello_peek, &buffer[..read], ctx.options)
+            {
+                let hello = serde_json::json!({ "type": "hello", "version": version });
+                // Always `false` for a foreign version: reply sent, close.
+                let _ = handle_hello(ctx, &hello).await?;
+                return Ok(());
+            }
+        }
         let messages = decoder.push(&buffer[..read])?;
         for value in messages {
             let message_type = value.get("type").and_then(Value::as_str);
@@ -528,5 +552,165 @@ pub(super) fn send_envelope(
         Err(mpsc::error::TrySendError::Closed(_)) => {
             Err(ServerError::Io(io::Error::from(io::ErrorKind::BrokenPipe)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+    use tokio::io::DuplexStream;
+
+    use super::*;
+    use crate::protocol::framing::encode_frame;
+    use crate::protocol::{ServerMessageDecoder, PROTOCOL_VERSION};
+
+    fn state() -> ServerState {
+        ServerState::with_providers(
+            super::super::empty_snapshot("wave3-hello-test"),
+            Arc::new(crate::ai::provider::ProviderRegistry::default()),
+        )
+    }
+
+    /// Encode `value` exactly as a peer puts it on the wire. The typed encoder
+    /// now refuses a foreign-version hello, so the frame is built by hand.
+    fn wire_frame(value: &Value, options: FrameOptions) -> Vec<u8> {
+        let payload = encode_cbor(
+            value,
+            CborOptions {
+                max_byte_length: options.max_frame_length,
+                ..CborOptions::default()
+            },
+        )
+        .expect("encode cbor");
+        encode_frame(&payload).expect("frame")
+    }
+
+    fn connect() -> (
+        DuplexStream,
+        tokio::task::JoinHandle<Result<(), ServerError>>,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let handle = tokio::spawn(serve_connection(
+            server,
+            state(),
+            Arc::new(RwLock::new(HashMap::new())),
+            FrameOptions::default(),
+            ServerSecurityConfig::from_env_lookup(|_| None),
+        ));
+        (client, handle)
+    }
+
+    /// Read until one server frame decodes (frames may be split across reads).
+    async fn read_one(client: &mut DuplexStream, decoder: &mut ServerMessageDecoder) -> Value {
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
+                .await
+                .expect("server reply timed out")
+                .expect("read");
+            assert!(read > 0, "connection closed before the expected reply");
+            let mut messages = decoder.push(&buffer[..read]).expect("valid server frame");
+            if !messages.is_empty() {
+                assert_eq!(messages.len(), 1, "one reply frame expected");
+                return messages.remove(0);
+            }
+        }
+    }
+
+    async fn expect_eof(client: &mut DuplexStream) {
+        let mut buffer = [0_u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
+            .await
+            .expect("connection did not close")
+            .expect("read");
+        assert_eq!(read, 0, "expected EOF after the hello_error");
+    }
+
+    /// Version skew regression: a hello whose version is outside the supported
+    /// range must still get the documented `hello_error{code:"version"}` reply
+    /// (it used to fail at schema decode with no reply) and then the
+    /// connection closes.
+    #[tokio::test]
+    async fn foreign_version_hello_gets_the_version_hello_error_and_closes() {
+        let (mut client, handle) = connect();
+        let options = FrameOptions::default();
+        client
+            .write_all(&wire_frame(
+                &json!({ "type": "hello", "version": PROTOCOL_VERSION + 1 }),
+                options,
+            ))
+            .await
+            .expect("write hello");
+        let mut decoder = ServerMessageDecoder::with_default_limits();
+        let reply = read_one(&mut client, &mut decoder).await;
+        assert_eq!(reply.get("type").and_then(Value::as_str), Some("hello_error"));
+        let error = reply.get("error").expect("error object");
+        assert_eq!(error.get("code").and_then(Value::as_str), Some("version"));
+        assert_eq!(
+            error.get("message").and_then(Value::as_str),
+            Some("unsupported protocol version")
+        );
+        expect_eof(&mut client).await;
+        assert!(
+            handle.await.expect("join").is_ok(),
+            "the server closes cleanly after the version hello_error"
+        );
+    }
+
+    /// The supported version is untouched: it decodes normally and receives
+    /// the v8 server hello.
+    #[tokio::test]
+    async fn supported_version_hello_completes_the_greeting() {
+        let (mut client, handle) = connect();
+        let options = FrameOptions::default();
+        client
+            .write_all(&wire_frame(
+                &json!({ "type": "hello", "version": PROTOCOL_VERSION }),
+                options,
+            ))
+            .await
+            .expect("write hello");
+        let mut decoder = ServerMessageDecoder::with_default_limits();
+        let reply = read_one(&mut client, &mut decoder).await;
+        assert_eq!(reply.get("type").and_then(Value::as_str), Some("hello"));
+        assert_eq!(
+            reply.get("version").and_then(Value::as_i64),
+            Some(PROTOCOL_VERSION)
+        );
+        assert_eq!(
+            reply.get("serverId").and_then(Value::as_str),
+            Some("wave3-hello-test")
+        );
+        // The greeting was accepted; closing the client ends the connection
+        // through the normal EOF path.
+        drop(client);
+        assert!(handle.await.expect("join").is_ok());
+    }
+
+    /// A foreign hello that arrives one byte at a time (frames split across
+    /// reads) is still detected by the peek.
+    #[tokio::test]
+    async fn foreign_version_hello_split_across_reads_is_still_detected() {
+        let (mut client, handle) = connect();
+        let frame = wire_frame(
+            &json!({ "type": "hello", "version": PROTOCOL_VERSION - 1 }),
+            FrameOptions::default(),
+        );
+        for byte in frame {
+            client.write_all(&[byte]).await.expect("write byte");
+        }
+        let mut decoder = ServerMessageDecoder::with_default_limits();
+        let reply = read_one(&mut client, &mut decoder).await;
+        assert_eq!(reply.get("type").and_then(Value::as_str), Some("hello_error"));
+        assert_eq!(
+            reply
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str),
+            Some("version")
+        );
+        assert!(handle.await.expect("join").is_ok());
     }
 }

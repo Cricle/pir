@@ -189,19 +189,21 @@ impl NodeRuntime {
             .unwrap_or_else(|| self.config.cwd.clone())
     }
 
-    /// Effective sandbox roots: the allow-list plus cwd (the loader always
-    /// includes cwd, mirroring `node_fns.rs`'s `effective_roots`).
+    /// Effective sandbox roots: [`crate::paths::sandbox_roots`] over the
+    /// loader allow-list and this runtime's working directories.
+    ///
+    /// Both the `process.chdir` override ([`Self::cwd`], which relative fs
+    /// paths resolve against) and the immutable session base are included, so
+    /// a relative write after `process.chdir` is fenced by the directory it
+    /// resolves into. This is the one root set the fs/sqlite fence,
+    /// `child_process`'s spawn-cwd fence and the host-function fence use.
     pub fn effective_roots(&self) -> Vec<PathBuf> {
-        let mut roots = self
+        let allowed_roots = self
             .allowed_roots
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        let cwd = self.config.cwd.clone();
-        if !roots.iter().any(|root| root == &cwd) {
-            roots.push(cwd);
-        }
-        roots
+        crate::paths::sandbox_roots(&allowed_roots, [self.cwd(), self.config.cwd.clone()])
     }
 }
 

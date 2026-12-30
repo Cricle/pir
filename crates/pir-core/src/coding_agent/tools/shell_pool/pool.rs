@@ -425,6 +425,40 @@ pub(in crate::coding_agent::tools) struct PoolCommandOwned {
     pub(in crate::coding_agent::tools) on_update: Option<ToolUpdateFn>,
 }
 
+/// Drain one invocation's channel to the end of what the command wrote.
+///
+/// [`OutputChannel::drain`] copies at most [`OUTPUT_FILE_MAX_BYTES`] per pass
+/// on purpose: one wait-loop tick must stay finite so the abort, deadline and
+/// caller-gone arms keep being served while the command may still run. The
+/// FINAL flush is different — it runs after the sentinel, i.e. after the
+/// command subshell exited, and there is nothing left to serve — so a single
+/// budgeted pass is not enough. When the wait loop's ticks were starved (it
+/// shares the pool runtime's single worker with every other pool call, and a
+/// synchronous member teardown there blocks that worker for seconds under
+/// load), the whole burst is still unread and one budgeted pass would report
+/// `Completed` with exactly the cap captured and the tail silently dropped.
+///
+/// The target is the channel size at this instant: the command is done, so
+/// that is everything it wrote. A background writer that appends to the
+/// (already finished) call's file afterwards is not chased — the file is
+/// unlinked with the call anyway. A compromised channel (a drain that found
+/// the directory no longer private) stops the loop: `drain` refuses to read
+/// and the capture keeps only the trustworthy prefix.
+fn drain_channel_to_end(output: &mut OutputChannel, capture: &Capture) {
+    let target = std::fs::metadata(output.path())
+        .map(|metadata| metadata.len())
+        .unwrap_or(u64::MAX);
+    loop {
+        let before = output.read_bytes;
+        output.drain(capture);
+        // No progress means EOF (or a compromised channel); the next pass
+        // would copy nothing.
+        if output.read_bytes == before || output.read_bytes >= target {
+            break;
+        }
+    }
+}
+
 impl ShellPool {
     pub fn new(spawner: Arc<dyn MemberSpawn>) -> Self {
         Self::with_channel_dir(spawner, Arc::new(ChannelDir::process_default()))
@@ -839,12 +873,12 @@ impl ShellPool {
             STALE_FLUSH_INTERVAL,
         );
         maintenance_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Size-only probe for the channel-file cap. Separate from the read
-        // drains on purpose: it must run faster than they can (the cap is
-        // observed, so overshoot grows with probe latency) and it does no
-        // reading, so its cost stays one `stat`. Only armed when a channel
-        // file exists — without one the member's stdout is the capture
-        // channel and there is no file to cap.
+        // Size-only backlog probe. Separate from the read drains on purpose: it
+        // does no reading (its cost stays one `stat`) and it fires a drain the
+        // moment the writer runs past the backlog cap instead of waiting for the
+        // 100 ms update tick. Only armed when a channel file exists — without
+        // one the member's stdout is the capture channel and there is no file
+        // to probe.
         let mut cap_ticker = tokio::time::interval(OUTPUT_CAP_POLL_INTERVAL);
         cap_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let wait = loop {
@@ -928,13 +962,22 @@ impl ShellPool {
                 }
                 // Last in priority: a size-only check that must never preempt
                 // the abort, deadline, member-death or caller-gone arms above.
-                // It exists because the file cap is observed, not enforced —
-                // this tick is what keeps the overshoot past the cap small.
+                // It exists because the backlog cap is observed, not enforced —
+                // a writer that ran ahead of the reader gets an immediate drain
+                // (the output spills into the capture's full-output file), so
+                // the command keeps running to its own exit code. Ending the
+                // call here was the old contract and it killed every command
+                // that printed more than the cap.
                 // Without a channel file it is not armed at all.
                 _ = cap_ticker.tick(), if output.is_some() => {
                     if let Some(output) = output.as_mut() {
-                        if output.probe_overflowed() {
-                            break PoolWait::Lost;
+                        if output.probe_backlog_over_cap() {
+                            output.drain(&capture);
+                            // A drain can still discover directory tampering;
+                            // that (not capacity) is what ends the call.
+                            if output.failed() {
+                                break PoolWait::Lost;
+                            }
                         }
                     }
                 }
@@ -945,8 +988,22 @@ impl ShellPool {
         // command produced is in the channel by now. Then the final snapshot
         // flush (upstream `finishOutput`'s emit), for every outcome, exactly
         // like the per-call path.
+        //
+        // This one drains to the END of the channel, not just the per-pass
+        // budget of [`OutputChannel::drain`]: that budget keeps a wait-loop
+        // tick finite while there is still an abort/deadline to serve, but it
+        // is exactly wrong for the final flush. The wait loop shares the pool
+        // runtime's single worker with every other pool call, and a
+        // synchronous member teardown there can block it for seconds under
+        // load (measured); when the ticks were starved, a whole output burst
+        // is still unread at the sentinel and a single budgeted pass captures
+        // exactly the cap and silently drops the command's tail (measured: a
+        // 70 MB burst kept 64 MiB and lost the marker written after it, in a
+        // `Completed` run with the real exit code). The final flush is bounded
+        // by the bytes that exist when it starts — a background writer that
+        // appends afterwards is not chased (see `drain_channel_to_end`).
         if let Some(output) = output.as_mut() {
-            output.drain(&capture);
+            drain_channel_to_end(output, &capture);
         }
         // A channel that stopped being private during the call never yields
         // an authoritative result, even if the sentinel arrived: report the

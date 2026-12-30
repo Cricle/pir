@@ -7,19 +7,24 @@
 //! transcript twice: once as the manager's `Vec<Arc<FileEntry>>` and once as
 //! the projection's `Vec<Message>`.
 //!
-//! This module builds the projection directly from the file in two bounded
-//! passes:
+//! This module builds the projection directly from the file in ONE bounded
+//! pass: each line is classified AND, when it is a plain message on the linear
+//! chain, parsed and MOVED into the aggregate `Vec<Message>` as the scan walks
+//! forward.
 //!
-//! 1. a structural scan that classifies each line and proves the session is a
-//!    single linear chain with no entry kind that contributes/edits context
-//!    beyond a plain message (compaction, branch summary, custom message,
-//!    context edit, unknown entry → `None`, the caller falls back to widening);
-//! 2. a materialization pass that parses one retained message line at a time
-//!    and MOVES its `StoredMessage` payload into the aggregate `Vec<Message>`.
+//! The first shape used a structural pass over the whole file (prove the
+//! header, the linear parent chain and the plain-message/state-only kinds)
+//! followed by a second full pass to materialize the messages. Every print
+//! resume of a linear paged session therefore read the whole file TWICE
+//! (measured 2.000x of the file size on the read-byte probe), although the
+//! caller only needs one copy of the transcript. Fusing validation and
+//! materialization removes that second read: a line is materialized only after
+//! its own chain link and kind are accepted, and any shape this builder does
+//! not reproduce exactly still returns `None` so the caller widens.
 //!
 //! Peak memory is therefore the conversation itself (one copy) plus one
-//! parsed line and two small per-line tables — never the entry list and the
-//! message aggregate at the same time. Semantics are identical to
+//! parsed line — never the entry list and the message aggregate at the same
+//! time, and no per-line table. Semantics are identical to
 //! `build_session_projection` on a linear chain: file order is path order and
 //! every message entry contributes exactly its stored message (the `!!`
 //! bash-execution exclusion matches `visit_entry_context_messages`).
@@ -63,22 +68,14 @@ impl SessionManager {
         let Some(path) = self.session_file.as_deref() else {
             return Ok(None);
         };
-        let Some(scan) = scan_linear_session(path)? else {
-            return Ok(None);
-        };
-        // The manager's leaf must be the final entry the scan walked: a stale
-        // leaf id (the file gained an entry after the paged open) would make
-        // the projection diverge from the manager's own view.
-        if self.leaf_id() != scan.last_id.as_deref() {
-            return Ok(None);
-        }
-
-        let mut messages: Vec<Message> = Vec::with_capacity(scan.message_count);
         let file = std::fs::File::open(path)
             .map_err(|error| anyhow::anyhow!("cannot read session {}: {error}", path.display()))?;
         let mut reader = std::io::BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
         let mut bytes: Vec<u8> = Vec::new();
-        let mut line_index = 0usize;
+        let mut messages: Vec<Message> = Vec::new();
+        let mut seen_header = false;
+        let mut expected_parent: Option<String> = None;
+        let mut last_id: Option<String> = None;
         loop {
             bytes.clear();
             let read = reader.read_until(b'\n', &mut bytes).map_err(|error| {
@@ -90,50 +87,85 @@ impl SessionManager {
             if bytes.last() == Some(&b'\n') {
                 bytes.pop();
             }
-            let is_message = scan.message_lines.get(line_index).copied().unwrap_or(false);
-            line_index += 1;
-            if !is_message {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.trim().is_empty() {
                 continue;
             }
-            let text = String::from_utf8_lossy(&bytes);
-            let Some(FileEntry::Message(entry)) =
-                super::parse_entry_line_with_version(&text, Some(3))
-            else {
-                // The structural scan and the full parse disagree (a line
-                // changed under us, or a shape the light scan accepted does
-                // not deserialize). Fall back to the exact widening path
-                // instead of assembling a partial transcript.
+            // The light structural parse also rejects an unparseable line:
+            // `load_entries_from_file` skips it, but the next entry's parent
+            // chain still names its id, which a linear scan cannot
+            // reconstruct — the caller widens instead.
+            let Ok(meta) = serde_json::from_str::<LineMeta>(&text) else {
                 return Ok(None);
             };
-            match entry.message {
-                // `!!` bash records stay in the transcript but not in the
-                // model context (upstream `convertToLlm`; the projection's
-                // `visit_entry_context_messages` applies the same rule).
-                StoredMessage::BashExecution(bash) if bash.excluded() => {}
-                message => messages.push(message.into()),
+            let Some(kind) = meta.kind.as_deref() else {
+                return Ok(None);
+            };
+            if !seen_header {
+                if kind != "session" {
+                    return Ok(None);
+                }
+                seen_header = true;
+                continue;
+            }
+            let Some(id) = meta.id.as_deref().filter(|id| !id.is_empty()) else {
+                return Ok(None);
+            };
+            // Every entry must parent the previous chain link: a branch, a
+            // fork, or a skipped broken line breaks this and takes the
+            // widening path.
+            if meta.parent_id.as_deref() != expected_parent.as_deref() {
+                return Ok(None);
+            }
+            expected_parent = Some(id.to_owned());
+            last_id = Some(id.to_owned());
+            match kind {
+                "message" => {
+                    // The line's chain link and kind are already accepted, so
+                    // materializing now is exactly what the old second pass
+                    // did after its full structural scan — without re-reading
+                    // the file.
+                    let Some(FileEntry::Message(entry)) =
+                        super::parse_entry_line_with_version(&text, Some(3))
+                    else {
+                        // The light scan accepted a line the full parse does
+                        // not deserialize (a shape this builder must not
+                        // reproduce). Fall back to the exact widening path
+                        // instead of assembling a partial transcript.
+                        return Ok(None);
+                    };
+                    match entry.message {
+                        // `!!` bash records stay in the transcript but not in
+                        // the model context (upstream `convertToLlm`; the
+                        // projection's `visit_entry_context_messages` applies
+                        // the same rule).
+                        StoredMessage::BashExecution(bash) if bash.excluded() => {}
+                        message => messages.push(message.into()),
+                    }
+                }
+                kind if is_state_entry(kind) => {}
+                // compaction / branch_summary / custom_message / context_edit
+                // / unknown: context semantics this builder does not
+                // reproduce.
+                _ => return Ok(None),
             }
         }
-        if line_index != scan.message_lines.len() {
-            // The file gained or lost lines between the structural pass and the
-            // materialization pass. Do not return a transcript assembled from
-            // two different file versions.
+        if !seen_header {
+            return Ok(None);
+        }
+        // The manager's leaf must be the final entry the walk read: a stale
+        // leaf id (the file gained an entry after the paged open) would make
+        // the projection diverge from the manager's own view.
+        if self.leaf_id() != last_id.as_deref() {
             return Ok(None);
         }
         Ok(Some(PagedPromptContext { messages }))
     }
 }
 
-/// The structural result of the first pass.
-struct LinearScan {
-    /// One flag per file line (including blank lines, excluding the final
-    /// newline): true when the line is a context-contributing message entry.
-    message_lines: Vec<bool>,
-    message_count: usize,
-    last_id: Option<String>,
-}
-
-/// The fields the structural pass needs from one line. Unknown message
-/// payloads are skipped by serde without allocating their text.
+/// The fields the light structural check needs from one line. Unknown message
+/// payloads are skipped by serde without allocating their text; accepted
+/// message lines are then fully parsed once.
 #[derive(Deserialize)]
 struct LineMeta {
     #[serde(rename = "type", default)]
@@ -152,79 +184,3 @@ fn is_state_entry(kind: &str) -> bool {
     )
 }
 
-/// First pass: prove the file is one linear chain of plain message and
-/// state-only entries. `Ok(None)` for every shape the streaming builder does
-/// not reproduce exactly.
-fn scan_linear_session(path: &std::path::Path) -> crate::Result<Option<LinearScan>> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| anyhow::anyhow!("cannot read session {}: {error}", path.display()))?;
-    let mut reader = std::io::BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut message_lines: Vec<bool> = Vec::new();
-    let mut message_count = 0usize;
-    let mut seen_header = false;
-    let mut expected_parent: Option<String> = None;
-    let mut last_id: Option<String> = None;
-    loop {
-        bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| anyhow::anyhow!("cannot read session {}: {error}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        if text.trim().is_empty() {
-            message_lines.push(false);
-            continue;
-        }
-        let Ok(meta) = serde_json::from_str::<LineMeta>(&text) else {
-            // `load_entries_from_file` skips unparseable lines, but the next
-            // entry's parent chain still names this line's id. That cannot be
-            // reconstructed from a light scan, so widening decides.
-            return Ok(None);
-        };
-        let Some(kind) = meta.kind.as_deref() else {
-            return Ok(None);
-        };
-        if !seen_header {
-            if kind != "session" {
-                return Ok(None);
-            }
-            seen_header = true;
-            message_lines.push(false);
-            continue;
-        }
-        let Some(id) = meta.id.as_deref().filter(|id| !id.is_empty()) else {
-            return Ok(None);
-        };
-        // Every entry must parent the previous chain link: a branch, a fork,
-        // or a skipped broken line breaks this and takes the widening path.
-        if meta.parent_id.as_deref() != expected_parent.as_deref() {
-            return Ok(None);
-        }
-        expected_parent = Some(id.to_owned());
-        last_id = Some(id.to_owned());
-        match kind {
-            "message" => {
-                message_lines.push(true);
-                message_count += 1;
-            }
-            kind if is_state_entry(kind) => message_lines.push(false),
-            // compaction / branch_summary / custom_message / context_edit /
-            // unknown: context semantics this builder does not reproduce.
-            _ => return Ok(None),
-        }
-    }
-    if !seen_header {
-        return Ok(None);
-    }
-    Ok(Some(LinearScan {
-        message_lines,
-        message_count,
-        last_id,
-    }))
-}

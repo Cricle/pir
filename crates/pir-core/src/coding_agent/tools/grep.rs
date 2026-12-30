@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use crate::agent::tool_batch::ToolResult;
 use crate::agent::tool_execution::{AgentTool, BoxFuture, ToolContext};
-use crate::coding_agent::truncate::{format_size, truncate_head, DEFAULT_MAX_BYTES};
+use crate::coding_agent::truncate::{
+    format_size, tool_output_max_bytes, truncate_head,
+};
 
 use super::abort_watcher::AbortWatcherGuard;
 use super::grep_engine::{search_matches, SearchRequest};
-use super::util::{path_error_message, workspace_path};
+use super::util::{path_error_message, readable_path};
 
 // ---------------------------------------------------------------------------
 // Abort watcher
@@ -95,17 +97,20 @@ fn truncate_line(line: &str) -> (String, bool) {
 }
 
 /// The renderer's display budget is byte-only (upstream grep.ts:284): the
-/// match limit, not a line cutoff, decides how many rows are emitted.
+/// match limit, not a line cutoff, decides how many rows are emitted. The
+/// byte budget is the shared configured one (`tool_output_max_bytes`, the same
+/// accessor read/bash/powershell use), not the hard-coded default.
 fn push_output_line(
     output_lines: &mut Vec<String>,
     output_bytes: &mut usize,
     line: String,
+    max_bytes: usize,
 ) -> bool {
     *output_bytes = output_bytes.saturating_add(line.len() + usize::from(!output_lines.is_empty()));
     output_lines.push(line);
     // The crossing line is kept so `truncate_head` below still sees an
     // over-limit input and reports the normal truncation details.
-    *output_bytes > DEFAULT_MAX_BYTES
+    *output_bytes > max_bytes
 }
 
 /// Render a ripgrep-reported path relative to the search root (directory
@@ -176,10 +181,16 @@ impl AgentTool for GrepTool {
         "grep"
     }
     fn description(&self) -> &'static str {
-        "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars."
+        "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars. Prefer this tool over bash `grep -r` or `git grep`: those walk ignored build trees such as target/."
     }
     fn prompt_snippet(&self) -> Option<String> {
         Some("Search file contents for patterns (respects .gitignore)".to_owned())
+    }
+    fn prompt_guidelines(&self) -> Vec<String> {
+        vec![
+            "Use grep for repository content search instead of bash `grep -r` or `git grep`: it honors .gitignore and skips ignored build trees such as target/."
+                .to_owned(),
+        ]
     }
     fn parameters(&self) -> Option<serde_json::Value> {
         Some(serde_json::json!({
@@ -241,7 +252,9 @@ impl AgentTool for GrepTool {
             if aborted {
                 return ToolResult::error("Operation aborted");
             }
-            let search_path = match workspace_path(&cwd, &path) {
+            // Read-only reach: an absolute path outside the workspace is
+            // searched like bash could; relative paths stay cwd-relative.
+            let search_path = match readable_path(&cwd, &path) {
                 Ok(path) => path,
                 Err(error) => return ToolResult::error(error),
             };
@@ -369,6 +382,7 @@ impl AgentTool for GrepTool {
             // Stop rendering as soon as one line crosses the display budget.
             // The crossing line is kept so `truncate_head` below still sees an
             // over-limit input and reports the normal truncation details.
+            let max_bytes = tool_output_max_bytes();
             'matches: for entry in &matches {
                 let relative = format_grep_path(&entry.file_path, &search_path, is_directory);
                 let raw = entry.line_text.as_deref().unwrap_or("");
@@ -379,14 +393,13 @@ impl AgentTool for GrepTool {
                 } else {
                     format!("{relative}:{}: {truncated}", entry.line_number)
                 };
-                if push_output_line(&mut output_lines, &mut output_bytes, line) {
+                if push_output_line(&mut output_lines, &mut output_bytes, line, max_bytes) {
                     break 'matches;
                 }
             }
 
             let raw_output = output_lines.join("\n");
-            let truncation =
-                truncate_head(&raw_output, GREP_TRUNCATION_MAX_LINES, DEFAULT_MAX_BYTES);
+            let truncation = truncate_head(&raw_output, GREP_TRUNCATION_MAX_LINES, max_bytes);
             // Build `details.truncation` (its `content` field repeats the
             // retained matches for upstream session parity) before moving the
             // retained text out of the truncation result — the old clone kept
@@ -409,7 +422,7 @@ impl AgentTool for GrepTool {
             }
             if truncated {
                 // grep's head truncation is byte-only upstream.
-                notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+                notices.push(format!("{} limit reached", format_size(max_bytes)));
                 details.insert(
                     "truncation".to_owned(),
                     truncation_details.unwrap_or(serde_json::Value::Null),

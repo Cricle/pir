@@ -47,9 +47,6 @@ pub struct KnownBuiltin {
     /// Whether a non-replaceable plugin registering the same tool/command/flag
     /// name replaces (omits) this builtin (upstream `omitReplacedExtensions`).
     pub replaceable: bool,
-    /// This crate's own feature gate (identical to `name` for every builtin
-    /// today, but kept explicit so a rename cannot silently change the gate).
-    pub feature: &'static str,
 }
 
 /// Every builtin this workspace knows about, in registration order, regardless
@@ -60,14 +57,12 @@ pub const KNOWN_BUILTINS: [KnownBuiltin; 12] = [
         host_feature: "subagent",
         default_enabled: false,
         replaceable: true,
-        feature: "subagent",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::MODE,
         host_feature: "subagent",
         default_enabled: false,
         replaceable: true,
-        feature: "mode",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::FOREMAN,
@@ -77,70 +72,60 @@ pub const KNOWN_BUILTINS: [KnownBuiltin; 12] = [
         host_feature: "foreman",
         default_enabled: false,
         replaceable: true,
-        feature: "foreman",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::PLAN,
         host_feature: "plan",
         default_enabled: false,
         replaceable: true,
-        feature: "plan",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::MCP,
         host_feature: "mcp",
         default_enabled: false,
         replaceable: true,
-        feature: "mcp",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::CODEMODE,
         host_feature: "codemode",
         default_enabled: false,
         replaceable: true,
-        feature: "codemode",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::CONTEXT_MODE,
         host_feature: "context-mode",
         default_enabled: false,
         replaceable: true,
-        feature: "context-mode",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::TOOL_SEARCH,
         host_feature: "tool-search",
         default_enabled: false,
         replaceable: true,
-        feature: "tool-search",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::TOOL_REPAIR,
         host_feature: "tool-repair",
         default_enabled: false,
         replaceable: true,
-        feature: "tool-repair",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::TODO,
         host_feature: "todo",
         default_enabled: false,
         replaceable: true,
-        feature: "todo",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::MEMORY,
         host_feature: "memory",
         default_enabled: false,
         replaceable: true,
-        feature: "memory",
     },
     KnownBuiltin {
         name: pir_plugin_api::builtin_names::PHONE,
         host_feature: "phone",
         default_enabled: false,
         replaceable: true,
-        feature: "phone",
     },
 ];
 
@@ -162,12 +147,72 @@ pub const fn known(name: &str) -> Option<KnownBuiltin> {
 ///
 /// This is how `pir-core`'s `BUILTIN_EXTENSION_FACTORIES` takes its
 /// `default_enabled`/`replaceable` flags from this table.
+///
+/// # `const` context only
+///
+/// Use this ONLY in a `const`/`static` initializer (or another `const fn`
+/// that is itself only const-called), where an unknown name aborts
+/// COMPILATION and can never reach a running process. A `const fn` cannot
+/// interpolate a runtime `&str` into `panic!` (E0015: formatting is not
+/// const-callable), so the message is fixed and does NOT name the offender —
+/// the compiler shows the failing constant and its initializer instead.
+///
+/// A RUNTIME caller must use [`try_known`]: it returns the offending name as
+/// an error a host can report, instead of unwinding the thread.
+///
+/// # Panics
+///
+/// Panics when `name` is not a row of [`KNOWN_BUILTINS`] — at compile time in
+/// a const context, at call time otherwise.
 pub const fn known_or_panic(name: &str) -> KnownBuiltin {
     match known(name) {
         Some(row) => row,
-        None => panic!("unknown builtin name"),
+        None => {
+            panic!("unknown builtin name passed to known_or_panic (const-only API; use try_known at runtime)")
+        }
     }
 }
+
+/// [`known`] with an explicit failure value for RUNTIME callers: the same
+/// lookup as [`known_or_panic`], but an `Err` carrying the offending name
+/// instead of a panic.
+///
+/// A host that resolves a builtin from user input (`-e builtin:<name>`, a
+/// settings row, a CLI flag) must use this: an unknown name is a user error to
+/// report, not a reason to abort the process. `known_or_panic` stays for const
+/// tables, where the same mistake cannot survive compilation.
+pub fn try_known(name: &str) -> Result<KnownBuiltin, UnknownBuiltin> {
+    known(name).ok_or_else(|| UnknownBuiltin { name: name.to_owned() })
+}
+
+/// The name a lookup missed, as a [`Display`](std::fmt::Display)-able error.
+///
+/// A distinct type (rather than `Result<_, String>`) keeps the failure
+/// matchable while still printing the offending name and the valid set for a
+/// CLI/settings diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownBuiltin {
+    name: String,
+}
+
+impl UnknownBuiltin {
+    /// The offending name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl std::fmt::Display for UnknownBuiltin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unknown builtin name `{}` (known:", self.name)?;
+        for row in KNOWN_BUILTINS {
+            write!(formatter, " {}", row.name)?;
+        }
+        formatter.write_str(")")
+    }
+}
+
+impl std::error::Error for UnknownBuiltin {}
 
 /// `PartialEq` for `&str` in a `const fn` (stable `str` comparison is not
 /// const-callable).

@@ -44,11 +44,20 @@ pub fn stdout_is_broken() -> bool {
 
 /// Write `text` as one stdout line. All write errors are returned; callers on
 /// the CLI path should pass them to [`exit_stdout_error`].
+///
+/// The payload and the terminating newline go out as ONE buffered write: a
+/// JSONL consumer must never see a trailing fragment of a line without its
+/// leading `{` (measured once on a 10.5 KB `message_end` frame in
+/// `--mode json`: a torn write left `, '473.00', …, "isError":false}}` on its
+/// own line). Building the line first also keeps the newline paired with the
+/// text across the buffered writer.
 pub fn write_stdout_line(text: &str) -> io::Result<()> {
+    let mut line = Vec::with_capacity(text.len() + 1);
+    line.extend_from_slice(text.as_bytes());
+    line.push(b'\n');
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    handle.write_all(text.as_bytes())?;
-    handle.write_all(b"\n")?;
+    handle.write_all(&line)?;
     handle.flush()
 }
 

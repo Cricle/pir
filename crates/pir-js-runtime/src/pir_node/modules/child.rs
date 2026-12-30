@@ -7,8 +7,8 @@
 //!
 //! Command execution is the same capability class as `pi.exec`; spawning a
 //! process needs no new permission gate. The filesystem *parameters* are still
-//! sandboxed — a `cwd` outside the effective roots (allow-list + agent dir +
-//! runtime cwd) is rejected with `EACCES`.
+//! sandboxed — a `cwd` outside the effective roots
+//! ([`crate::paths::sandbox_roots`]) is rejected with `EACCES`.
 //!
 //! Queue bounds: each child stream is captured by a reader thread into a
 //! bounded sink ([`MAX_STREAM_BYTES`]). Async `spawn` applies backpressure at
@@ -17,16 +17,18 @@
 //! caller is inside `wait()`), so it keeps the newest bytes and reports
 //! `truncated`, Node's `maxBuffer` degradation for that form.
 //!
-//! Target deviations from the pir-side implementation: signalling uses only
-//! `std::process::Child::kill` (no `libc` dependency, so no graceful SIGTERM
-//! step), numeric `stdio` descriptors are rejected with `EBADF` (there is no
-//! `fs.openSync` descriptor table in this crate), and the node-executable shim
-//! routes through `std::env::current_exe()`.
+//! Target deviations from the pir-side implementation: signalling goes through
+//! the shared [`crate::pir_node::process::send_term`] (SIGTERM first on Unix,
+//! `TerminateProcess` on Windows, forced kill after
+//! [`crate::pir_node::process::KILL_ESCALATION_GRACE`] — the same policy
+//! `pi.exec` uses), numeric `stdio` descriptors are rejected with `EBADF`
+//! (there is no `fs.openSync` descriptor table in this crate), and the
+//! node-executable shim routes through `std::env::current_exe()`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError};
@@ -117,107 +119,19 @@ fn spawn_failure(error: &std::io::Error, cmd: &str) -> NodeError {
 // Sandbox check for the child's working directory
 // ---------------------------------------------------------------------------
 
-/// Agent dir, the single source of truth used by the pir-side effective roots:
-/// `$PIR_AGENT_DIR`, `$PIR_CODING_AGENT_DIR`, `$PI_CODING_AGENT_DIR`, else
-/// `~/.pi/agent`. This crate cannot depend on pir's provider settings, so the
-/// same lookup is reproduced with `std::env` only.
-fn agent_dir() -> PathBuf {
-    for var in [
-        "PIR_AGENT_DIR",
-        "PIR_CODING_AGENT_DIR",
-        "PI_CODING_AGENT_DIR",
-    ] {
-        if let Some(dir) = std::env::var_os(var) {
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~"));
-    home.join(".pi").join("agent")
-}
-
-/// Effective sandbox roots: the loader allow-list plus the agent directory and
-/// the runtime cwd — the phase-2 rule, re-applied here because a child runs
-/// *inside* whatever directory it is spawned in.
-fn effective_roots(runtime: &NodeRuntime) -> Vec<PathBuf> {
-    let mut keys: Vec<PathBuf> = runtime
-        .allowed_roots
-        .lock()
-        .map(|roots| roots.iter().map(|root| sandbox_key(root)).collect())
-        .unwrap_or_default();
-    keys.push(sandbox_key(&agent_dir()));
-    keys.push(sandbox_key(&runtime.context.cwd()));
-    keys
-}
-
-/// Canonical form used for sandbox comparisons: existing paths resolve through
-/// the filesystem (links included), a missing tail keeps its deepest existing
-/// parent plus the remainder, and the Windows `\\?\` verbatim prefix is
-/// stripped so every form compares alike.
-fn sandbox_key(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return strip_verbatim(canonical);
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if parent != path => {
-            let mut joined = sandbox_key(parent);
-            joined.push(name);
-            joined
-        }
-        _ => strip_verbatim(path.to_path_buf()),
-    }
-}
-
-/// `\\?\C:\...` -> `C:\...` (and `\\?\UNC\a\b` -> `\\a\b`).
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    if !cfg!(windows) {
-        return path;
-    }
-    let text = path.as_os_str().to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path
-}
-
-/// Component-wise prefix test, case-insensitive on Windows (NTFS is).
-fn within(candidate: &Path, root: &Path) -> bool {
-    let parts = |path: &Path| -> Vec<String> {
-        path.components()
-            .map(|component| match component {
-                Component::CurDir | Component::ParentDir => String::new(),
-                other => {
-                    let text = other.as_os_str().to_string_lossy().into_owned();
-                    if cfg!(windows) {
-                        text.to_lowercase()
-                    } else {
-                        text
-                    }
-                }
-            })
-            .collect()
-    };
-    let root_parts = parts(root);
-    if root_parts.is_empty() {
-        return false;
-    }
-    let candidate_parts = parts(candidate);
-    candidate_parts.len() >= root_parts.len()
-        && root_parts.iter().zip(&candidate_parts).all(|(a, b)| a == b)
-}
-
+/// Whether a spawn cwd is inside the runtime's effective sandbox roots.
+///
+/// The roots are the shared [`crate::paths::sandbox_roots`] set via
+/// [`NodeRuntime::effective_roots`] — the same set the fs/sqlite write fence
+/// uses — compared in check-normal form. A per-module copy (its own
+/// `agent_dir` lookup, its own root list and prefix test) drifted from the fs
+/// fence before; there is one policy now.
 fn cwd_allowed(runtime: &NodeRuntime, cwd: &Path) -> bool {
-    let key = sandbox_key(cwd);
-    effective_roots(runtime)
+    let key = crate::pir_node::bridge::normalize_for_check(cwd);
+    runtime
+        .effective_roots()
         .iter()
-        .any(|root| within(&key, root))
+        .any(|root| crate::pir_node::bridge::path_within_root(&key, root))
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +521,62 @@ const MAX_CHILDREN: usize = 64;
 static CHILDREN: OnceLock<StdMutex<HashMap<u64, Arc<ChildHandle>>>> = OnceLock::new();
 static NEXT_CHILD_ID: AtomicU64 = AtomicU64::new(1);
 
+/// One Job Object per runtime generation ([`crate::pir_node::process::ChildJob`]).
+///
+/// `KILL_ON_JOB_CLOSE` means every process in the job dies when the job is
+/// closed — at `release_generation` (the explicit teardown) and, as the last
+/// resort, when the host process itself dies and the OS closes the handle.
+/// Membership is inherited, so a `shell: true` wrapper's grandchildren are in
+/// the job without extra bookkeeping.
+static JOBS: OnceLock<StdMutex<HashMap<u64, Arc<crate::pir_node::process::ChildJob>>>> =
+    OnceLock::new();
+
+fn jobs() -> &'static StdMutex<HashMap<u64, Arc<crate::pir_node::process::ChildJob>>> {
+    JOBS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// The generation's job object, created on first use.
+///
+/// Job creation is best-effort: a host platform that refuses it still reaps
+/// its direct children through [`ChildHandle::drop`]; only descendant tracking
+/// is lost, and that is reported once per generation through `diag`.
+fn job_for_generation(
+    generation: u64,
+    diag: &Diag,
+) -> Option<Arc<crate::pir_node::process::ChildJob>> {
+    if let Some(job) = lock(jobs()).get(&generation) {
+        return Some(Arc::clone(job));
+    }
+    let job = match crate::pir_node::process::ChildJob::create() {
+        Ok(job) => job,
+        Err(error) => {
+            diag(&format!(
+                "[ext] child job object could not be created ({error}); \
+                 descendants of spawned children will not be tracked"
+            ));
+            return None;
+        }
+    };
+    let mut table = lock(jobs());
+    Some(Arc::clone(table.entry(generation).or_insert(job)))
+}
+
+/// Put a freshly spawned child (and by inheritance its future descendants)
+/// into the generation's job. Failure is diagnostic-only: the direct child is
+/// still killed by [`ChildHandle::drop`].
+fn assign_to_generation_job(child: &Child, generation: u64, diag: &Diag) {
+    let Some(job) = job_for_generation(generation, diag) else {
+        return;
+    };
+    if let Err(error) = job.assign(child) {
+        diag(&format!(
+            "[ext] child {} could not join the generation job ({error}); \
+             its descendants will not be tracked",
+            child.id()
+        ));
+    }
+}
+
 fn children() -> &'static StdMutex<HashMap<u64, Arc<ChildHandle>>> {
     CHILDREN.get_or_init(|| StdMutex::new(HashMap::new()))
 }
@@ -717,6 +687,14 @@ pub fn release_generation(generation: u64) {
             .collect();
         ids.iter().filter_map(|id| table.remove(id)).collect()
     };
+    // Kill the whole tree, not just the handles still in the registry: a
+    // wrapper that already exited can have left grandchildren behind, and
+    // TerminateJobObject reaches every process still in the generation's job.
+    // Dropping the job afterwards closes the handle, which also fires
+    // KILL_ON_JOB_CLOSE for anything that joins late.
+    if let Some(job) = lock(jobs()).remove(&generation) {
+        job.terminate();
+    }
     // Wake a concurrent `spawnPoll` that still holds one of these handles.
     for handle in &stale {
         handle.activity.notify();
@@ -1011,7 +989,10 @@ fn build_command(
     let mut command = Command::new(&launch.program);
     apply_launch_args(&mut command, launch);
     if let Some(cwd) = payload.get("cwd").and_then(JsonValue::as_str) {
-        let base = runtime.context.cwd();
+        // A relative `cwd` and the default both follow `process.cwd()` — the
+        // runtime cwd, `process.chdir` override included — exactly like the fs
+        // path resolution this runtime's `cwd()` backs.
+        let base = runtime.cwd();
         let path = if Path::new(cwd).is_absolute() {
             PathBuf::from(cwd)
         } else {
@@ -1026,8 +1007,8 @@ fn build_command(
         command.current_dir(path);
     } else {
         // Node's child_process inherits process.cwd(), which for an extension
-        // is the runtime's configured cwd — not the host pir process cwd.
-        command.current_dir(runtime.context.cwd());
+        // is the runtime cwd — not the host pir process cwd.
+        command.current_dir(runtime.cwd());
     }
     if let Some(env) = payload.get("env").and_then(JsonValue::as_object) {
         // Node semantics: a provided `env` replaces the child's environment
@@ -1166,12 +1147,13 @@ fn stdio_handle_from_fd(fd: i64, runtime: &NodeRuntime) -> Result<Stdio, NodeErr
     }
 }
 
-/// Terminate step shared by `spawnKill` and `spawnSync`. With no `libc`
-/// dependency this uses `Child::kill` on both platforms (SIGKILL on Unix,
-/// TerminateProcess on Windows); the graceful SIGTERM-first step of the
-/// pir-side path is therefore unavailable here.
+/// Terminate step shared by `spawnKill` and `spawnSync`: the graceful term
+/// signal every supervisor uses ([`crate::pir_node::process::send_term`] —
+/// SIGTERM on Unix, `TerminateProcess` on Windows), with the forced kill
+/// escalation timed by the same
+/// [`crate::pir_node::process::KILL_ESCALATION_GRACE`] `pi.exec` uses.
 fn send_term(child: &mut Child) {
-    let _ = child.kill();
+    crate::pir_node::process::send_term(child);
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,12 +1198,13 @@ fn spawn_start(payload: &JsonValue, runtime: &NodeRuntime) -> NodeResult {
         .stdin(stdin_slot)
         .stdout(stdout_slot)
         .stderr(stderr_slot);
+    let diag = diag_callback(runtime);
     let mut child = command
         .spawn()
         .map_err(|error| spawn_failure(&error, cmd))?;
+    assign_to_generation_job(&child, runtime.context.generation(), &diag);
 
     let id = NEXT_CHILD_ID.fetch_add(1, Ordering::SeqCst);
-    let diag = diag_callback(runtime);
     let stdout_sink = StreamSink::new(
         format!("{id} stdout"),
         SinkMode::Backpressure,
@@ -1457,13 +1440,14 @@ fn spawn_sync(payload: &JsonValue, runtime: &NodeRuntime) -> NodeResult {
         .spawn()
         .map_err(|error| spawn_failure(&error, cmd))?;
     let pid = child.id();
+    let diag = diag_callback(runtime);
+    assign_to_generation_job(&child, runtime.context.generation(), &diag);
 
     let max_buffer_explicit = max_buffer.is_some();
     // Node's spawnSync maxBuffer defaults to 1 MiB. It is an accounting limit
     // (the result still carries every captured byte), so the capture cap stays
     // the hard stream bound.
     let max_buffer = max_buffer.unwrap_or(1024 * 1024);
-    let diag = diag_callback(runtime);
     let stdout_sink = StreamSink::with_overflow_limit(
         format!("spawnSync {pid} stdout"),
         SinkMode::Truncate,
@@ -1527,7 +1511,7 @@ fn spawn_sync(payload: &JsonValue, runtime: &NodeRuntime) -> NodeResult {
                 )
             });
             send_term(&mut child);
-            let kill_at = Instant::now() + Duration::from_millis(250);
+            let kill_at = Instant::now() + crate::pir_node::process::KILL_ESCALATION_GRACE;
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break 'wait status,

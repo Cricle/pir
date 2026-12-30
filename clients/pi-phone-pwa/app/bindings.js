@@ -37,6 +37,7 @@ import {
   setFollowLatest,
   setLoginBusy,
   setLoginError,
+  showBanner,
   showToast,
   updateComposerState,
   storeToken,
@@ -145,12 +146,22 @@ export function initializeBindings({ handleEnvelope, handleAuthFailure }) {
       openSheet(action);
     }
   });
+  const syncModelPickerClear = () => {
+    el.modelPickerClear?.classList.toggle("hidden", !el.modelPickerSearch?.value);
+  };
   el.modelPickerSearch?.addEventListener("input", () => {
     state.modelPickerQuery = el.modelPickerSearch.value;
     state.modelPickerIndex = -1;
+    syncModelPickerClear();
     renderModelPicker();
   });
   el.modelPickerSearch?.addEventListener("keydown", handleModelPickerKeydown);
+  el.modelPickerClear?.addEventListener("click", () => {
+    if (!el.modelPickerSearch) return;
+    el.modelPickerSearch.value = "";
+    el.modelPickerSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    el.modelPickerSearch.focus();
+  });
   el.modelPicker?.addEventListener("click", (event) => {
     if (handleModelPickerClick(event)) event.stopPropagation();
   });
@@ -228,6 +239,39 @@ export function initializeBindings({ handleEnvelope, handleAuthFailure }) {
         window.setTimeout(() => target.classList.remove("copied"), 1200);
       }
     });
+  });
+
+  // Retry on a failed turn: put the prompt that produced it back in the
+  // composer and send it again. This is a new turn (the failed one stays in
+  // the transcript), matching what a manual resend would do.
+  document.addEventListener("click", (event) => {
+    const target = event.target.closest("[data-retry-prompt]");
+    if (!target) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const text = target.getAttribute("data-retry-prompt") || "";
+    if (!text.trim()) return;
+    el.promptInput.value = text;
+    el.promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    autoResizeTextarea();
+    // A double tap while the first retry is still streaming used to queue the
+    // same prompt as a follow-up, running the whole task twice. Keep the text
+    // in the composer and let the user choose to queue it after this turn.
+    // `state.retrying` counts as busy: an automatic backoff retry is already
+    // re-driving this turn, so a manual retry would race it.
+    if (state.retrying || state.status?.isStreaming || state.snapshotState?.isStreaming || state.workingUntilSettled) {
+      // Persistent banner (not a transient toast): the first tap must explain
+      // itself even if the user is not looking at the transcript anymore.
+      showBanner("Retry is in the composer — press Send to queue it", "info");
+      showToast("Pi is still working. The retry is ready in the composer — press Send to queue it.", "info");
+      // Stop repeat taps: the text is already staged, so the button has nothing
+      // left to do until this turn settles and the transcript re-renders.
+      target.disabled = true;
+      target.setAttribute("aria-disabled", "true");
+      target.title = "Pi is still working";
+      return;
+    }
+    submitPrompt();
   });
 
   document.addEventListener("keydown", (event) => {

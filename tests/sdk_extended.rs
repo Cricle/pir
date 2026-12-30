@@ -4845,16 +4845,20 @@ async fn inline_plugin_registers_tool_command_and_events_alongside_builtin_todo(
         .dispatch_command("todos", "")
         .await
         .expect("dispatch builtin todo command");
-    // Headless SDK sessions have no UI: the builtin /todos command is
-    // registered and dispatched through the same plugin host, and reports its
-    // documented interactive-only gate instead of touching the store.
-    assert!(!todos.ok);
+    // Headless SDK sessions have no UI overlay: the builtin /todos command is
+    // registered and dispatched through the same plugin host and answers with
+    // the text list (the RPC/phone capability) instead of refusing. The list
+    // reads the same store the `todo` tool wrote earlier in this run.
+    assert!(
+        todos.ok,
+        "the todo command answers with its list headless: {todos:?}"
+    );
     assert!(
         todos
             .error
             .as_deref()
-            .is_some_and(|text| text.to_lowercase().contains("interactive")),
-        "the todo command reports its headless gate: {:?}",
+            .is_some_and(|text| text.contains("plugin task")),
+        "the command surfaces the task the tool created: {:?}",
         todos.error
     );
 }
@@ -6390,13 +6394,21 @@ async fn dispatch_command_composes_builtin_todo_memory_and_inline_commands_with_
         .dispatch_command("todos", "")
         .await
         .expect("dispatch todos");
-    // Headless SDK sessions have no interactive UI; the builtin reports its
-    // gate instead of touching the store.
-    assert!(!todos.ok, "todos must be gated headless: {todos:?}");
-    assert!(todos
-        .error
-        .as_deref()
-        .is_some_and(|text| text.to_lowercase().contains("interactive")));
+    // Headless SDK sessions have no interactive overlay, but `/todos` is no
+    // longer refused there: a non-UI host (RPC/phone) answers with the text
+    // list instead, so the phone has the same todos capability as the TUI.
+    // With an empty store that answer is the no-todos text, not a gate error.
+    assert!(
+        todos.ok,
+        "todos answers with its text list on a headless host: {todos:?}"
+    );
+    assert!(
+        todos
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains("No todos yet")),
+        "an empty store reports the no-todos text: {todos:?}"
+    );
 
     let init = agent
         .dispatch_command("memory", "init")
@@ -11236,8 +11248,17 @@ const E2E_SECTION: &str = "audit_evidence_mode";
 const AUDITOR_MARKER: &str = "YOU-ARE-THE-AUDITOR";
 
 /// The auditor's reply. It lands in the parent's transcript as the `subagent`
-/// result, which is how the scripted parent knows the judge has run.
-const AUDITOR_REPLY: &str = "AUDITOR-ACCEPTED";
+/// result, which is how the scripted parent knows the judge has run. The first
+/// line must read as a PASS verdict: the settle gate consults the judge's own
+/// verdict (`judge_agent_passed`), not just the transport success of its call.
+const AUDITOR_REPLY: &str = "PASS: AUDITOR-ACCEPTED";
+
+/// The tool-call ids the scripted parent uses. They are named constants
+/// because an evidence submission must cite real, finished tool calls: a
+/// `pass` whose `checks` rows cite an id the transcript never produced is
+/// rejected by the settle gate.
+const WORKER_CALL_ID: &str = "e2e-worker";
+const AUDITOR_CALL_ID: &str = "e2e-auditor";
 
 struct AuditEvidenceModePlugin {
     info: PluginInfo,
@@ -11389,7 +11410,7 @@ impl Provider for ScriptedEvidenceProvider {
                 match step {
                     ParentStep::DelegateWorker => assistant(
                         vec![tool_call_block(
-                            "e2e-worker",
+                            WORKER_CALL_ID,
                             "subagent",
                             vec![
                                 ("agent", json!("worker")),
@@ -11400,7 +11421,7 @@ impl Provider for ScriptedEvidenceProvider {
                     ),
                     ParentStep::CallAuditor => assistant(
                         vec![tool_call_block(
-                            "e2e-auditor",
+                            AUDITOR_CALL_ID,
                             "subagent",
                             vec![
                                 ("agent", json!("auditor")),
@@ -11506,11 +11527,20 @@ async fn tool_names(agent: &pir::sdk::Agent) -> Vec<String> {
 /// The full contract in one real run, with a mode, a worker and a judge that
 /// are all third-party (no built-in mode, no built-in agent): the model
 /// delegates, the settle gate sends it to the auditor, the auditor really runs
-/// as a subagent child, the model submits a pass, and the run settles.
+/// as a subagent child, the model submits a pass that cites the auditor's real
+/// call, and the run settles.
 #[tokio::test]
 async fn a_third_party_evidence_agent_verifies_end_to_end() {
     let temp = TempDir::new("sdk-evidence-e2e");
-    let (agent, seen) = build_audit_evidence_agent(&temp, false, None).await;
+    // A `pass` must cite at least one finished tool call (the tool contract,
+    // enforced again by the settle gate). The claim this run submits is that
+    // the auditor accepted the work, so the row cites the auditor call that
+    // actually produced the PASS in this transcript.
+    let cited = json!([{
+        "claim": "the auditor accepted the delivered file",
+        "toolCallIds": [AUDITOR_CALL_ID],
+    }]);
+    let (agent, seen) = build_audit_evidence_agent(&temp, false, Some(cited)).await;
     assert_eq!(agent.current_mode().as_deref(), Some("normal"));
     agent
         .set_mode(Some("audit"))

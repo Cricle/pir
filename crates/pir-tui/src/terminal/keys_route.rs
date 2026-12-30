@@ -1,5 +1,15 @@
 use super::*;
 
+use crate::keybindings::SelectKey;
+
+/// The scope chain a focused selector overlay resolves against (the `Overlay`
+/// scope holding the generic `tui.select.*` ids, above the global actions).
+fn overlay_scope_chain() -> &'static [pir_keymap::KeyScope] {
+    crate::keybindings::KeyContext::editor()
+        .with_overlay(true)
+        .scope_chain()
+}
+
 /// `true` when the prefix looks like a path (contains a separator after the
 /// leading `/`) rather than a bare slash command.
 pub(crate) fn accepted_str_is_path(prefix: &str) -> bool {
@@ -77,16 +87,22 @@ pub(crate) fn handle_command_overlay_key(
         overlay.fork.is_some()
     };
     if fork_open {
-        let action = match key.code {
-            KeyCode::Up => ForkKey::Up,
-            KeyCode::Down => ForkKey::Down,
-            KeyCode::PageUp => ForkKey::PageUp,
-            KeyCode::PageDown => ForkKey::PageDown,
-            KeyCode::Enter => ForkKey::Enter,
-            KeyCode::Esc => ForkKey::Esc,
-            KeyCode::Backspace => ForkKey::Backspace,
-            KeyCode::Char(c) if is_text_input_key(key) => ForkKey::Char(c),
-            _ => ForkKey::Ignore,
+        // The generic list ids own navigation/confirm/cancel (defaults
+        // up/down/pageup/pagedown/enter/escape); the picker's filter box owns
+        // the printable keys.
+        let select = app.keybindings.select_action(overlay_scope_chain(), key);
+        let action = match select {
+            Some(SelectKey::Up) => ForkKey::Up,
+            Some(SelectKey::Down) => ForkKey::Down,
+            Some(SelectKey::PageUp) => ForkKey::PageUp,
+            Some(SelectKey::PageDown) => ForkKey::PageDown,
+            Some(SelectKey::Confirm) => ForkKey::Enter,
+            Some(SelectKey::Cancel) => ForkKey::Esc,
+            None => match key.code {
+                KeyCode::Backspace => ForkKey::Backspace,
+                KeyCode::Char(c) if is_text_input_key(key) => ForkKey::Char(c),
+                _ => ForkKey::Ignore,
+            },
         };
         handle_fork_key(action, app, entries, worker);
         return true;

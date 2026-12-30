@@ -169,16 +169,10 @@ pub fn result_indexing_enabled() -> bool {
 }
 
 fn env_flag(name: &str) -> bool {
-    // `var_os` + a borrowed `&str` keeps the per-event switch read
-    // allocation-free; a non-Unicode value cannot spell a disable switch, so
-    // it keeps the default-on behavior `var` (which would error) produced.
-    let Some(value) = std::env::var_os(name) else {
-        return true;
-    };
-    let value = value.to_str().map(str::trim).unwrap_or_default();
-    !["0", "false", "off", "no"]
-        .iter()
-        .any(|disabled| value.eq_ignore_ascii_case(disabled))
+    // Default-on: only an explicit falsey value (`0`/`false`/`no`/`off`)
+    // turns the hook off. The shared reader keeps this rule identical to the
+    // default-off switches (`PI_X=TRUE` means on everywhere).
+    crate::config::flag::enabled_or(name, true)
 }
 
 /// Default `ctx_execute` / per-script `ctx_batch_execute` deadline (seconds),

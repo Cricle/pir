@@ -8,11 +8,11 @@ use pir_builtin_tool_repair::ToolRepairPlugin;
 use pir_plugin_api::SessionContextSnapshot;
 
 fn snapshot(model: serde_json::Value) -> SessionContextSnapshot {
+    // The snapshot has ONE definition (`pir_plugin_api`): the rich host shape,
+    // not the old four-field protocol copy. The gate only reads `model`.
     SessionContextSnapshot {
         model,
-        session_id: None,
-        cwd: None,
-        project_trusted: false,
+        ..Default::default()
     }
 }
 
@@ -69,4 +69,28 @@ fn the_phase0_helper_sanitizes_for_the_cached_model_only() {
         other["tools"][0]["function"]["parameters"]["properties"]["path"]["pattern"],
         "^/tmp/"
     );
+}
+
+/// The rich snapshot the host actually pushes (transcript, session paths,
+/// branch/tree/projection text, persistence) feeds the model-id gate exactly
+/// like the old lossy four-field projection did: the gate reads `model` and
+/// nothing else, so unifying the type is behaviour-neutral here.
+#[test]
+fn the_rich_snapshot_feeds_the_same_model_gate() {
+    let mut rich = snapshot(json!({"id": "glm-4.6", "name": "GLM"}));
+    rich.entries = std::sync::Arc::new(json!([{"role": "user", "content": "hi"}]));
+    rich.session_path = Some("/w/s1.jsonl".to_owned());
+    rich.session_dir = Some("/w".to_owned());
+    rich.context_tokens = Some(42);
+    rich.context_window = Some(200_000);
+    rich.has_pending_messages = true;
+    rich.branch_json = std::sync::Arc::from(r#"[{"role":"user","content":"hi"}]"#);
+    rich.tree_json = std::sync::Arc::from(r#"[{"entry":{"role":"user"},"children":[]}]"#);
+    rich.projection_json = std::sync::Arc::from(r#"{"entries":[],"messages":[]}"#);
+    rich.session_persisted = Some(true);
+
+    let plugin = ToolRepairPlugin::new();
+    plugin.on_session_context(&rich);
+    assert_eq!(plugin.model_id().as_deref(), Some("glm-4.6"));
+    assert!(plugin.is_active_for_model(None));
 }

@@ -26,6 +26,8 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1"
 pir-plugin-api = { workspace = true }
+# Engine-free keybinding policy: the one chord grammar and binding registry.
+pir-keymap = { workspace = true }
 # Provider-neutral AI value types, the AI error, the transport seam and the
 # event stream. Re-exported at the historical `crate::ai::{types,error,
 # transport,util,event_stream}` paths so no call site changes.
@@ -85,8 +87,12 @@ clap = { version = "4", features = ["derive", "env"], optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form", "native-tls"] }
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "native-tls"], optional = true }
+# No TLS backend is named on these edges: the `tls-native` / `tls-rustls`
+# features below add exactly one. `default` carries `tls-native`, so the
+# shipped graph is byte-identical; a `--no-default-features` embed selects one
+# explicitly (the guards in `src/lib.rs` reject neither and both).
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"], optional = true }
 futures-util = "0.3"
 tracing = "0.1"
 regex = "1.13.1"
@@ -149,11 +155,14 @@ tokio-util = "0.7"
 derive_more = { version = "2", features = ["display", "from"] }
 globset = "0.4"
 semver = "1"
+# rmcp selects the TLS backend through its own `reqwest-native-tls` /
+# `reqwest` (rustls) features; the `tls-native` / `tls-rustls` features below
+# forward to the matching one, so the MCP streamable-HTTP transport follows the
+# same switch as the rest of the engine.
 rmcp = { version = "3.5", default-features = false, optional = true, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
-    "reqwest-native-tls",
     "server",
     "transport-io",
 ] }
@@ -165,7 +174,11 @@ brush-builtins = { version = "0.2.0", optional = true }
 libc = "0.2"
 
 [target.'cfg(target_env = "musl")'.dependencies]
-openssl-sys = { version = "0.9", features = ["vendored"] }
+# Vendored OpenSSL for musl, reached ONLY through `tls-native` (`dep:openssl-sys`
+# in that feature). `tls-rustls` never enables it, so a rustls musl build links
+# no OpenSSL. Making it optional keeps it target-scoped exactly as before: on
+# non-musl targets the cfg excludes it no matter which feature is on.
+openssl-sys = { version = "0.9", features = ["vendored"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
@@ -182,7 +195,13 @@ windows-sys = { version = "0.52", features = [
 [features]
 # `full` is the engine's own complete profile. The user-facing `pir` binary
 # gets the identical set through the `pir-sdk` facade (which adds `tui`).
-default = ["full"]
+#
+# TLS is a second axis, deliberately NOT part of `full`: `tls-native` is on by
+# default so today's build is unchanged, while an embed that also selects
+# `full` can pick `tls-rustls` instead without tripping the mutual-exclusion
+# guard. Downstream command: `--no-default-features --features
+# "full,tls-rustls"` (or a slim profile such as `"sdk,tls-rustls"`).
+default = ["full", "tls-native"]
 full = [
     "durable",
     "extensions",
@@ -216,6 +235,36 @@ full = [
     "skills",
     "sdk",
     "client",
+]
+# ---------------------------------------------------------------------------
+# TLS backend (mutually exclusive; exactly one is required)
+# ---------------------------------------------------------------------------
+# `tls-native` — native-tls (OpenSSL on Linux/musl, Schannel on Windows,
+# Security.framework on macOS), the historical behavior and the default. On
+# musl it also enables the vendored `openssl-sys` edge. `tls-rustls` — rustls
+# with the aws-lc-rs provider and webpki roots for WebSocket; no OpenSSL
+# anywhere in the graph. Both features are *additive* in Cargo, so selecting
+# them together is a build error (see `src/lib.rs`), not a precedence rule.
+tls-native = [
+    "reqwest/native-tls",
+    "tokio-tungstenite?/native-tls",
+    "rmcp?/reqwest-native-tls",
+    "pir-js-runtime/tls-native",
+    "dep:openssl-sys",
+]
+tls-rustls = [
+    # Plain `rustls`, NOT `rustls-no-provider`: it enables the aws-lc-rs
+    # provider in the shared `rustls` crate (and `rustls-platform-verifier`),
+    # so no embedder has to install a process-level CryptoProvider.
+    "reqwest/rustls",
+    # tokio-tungstenite's rustls dep is `default-features = false`; reqwest's
+    # `rustls` feature above is what supplies the provider to the one shared
+    # `rustls` build.
+    "tokio-tungstenite?/rustls-tls-webpki-roots",
+    # rmcp 3.5's `reqwest` feature forwards `reqwest?/rustls` (its rustls
+    # variant); `reqwest-native-tls` is the native one.
+    "rmcp?/reqwest",
+    "pir-js-runtime/tls-rustls",
 ]
 # The durable runtime, re-exported at `crate::durable`. Part of `full`, so the
 # shipped binary is unchanged; a slim embed leaves it off.
@@ -367,6 +416,7 @@ negative_feature_names = "warn"
 missing_const_for_thread_local = "allow"
 
 [package.metadata.cargo-machete]
-# `openssl-sys` is a target-only vendored edge for musl (the lib is linked by
-# `native-tls`, not named from Rust code); nothing else here is an unused dep.
+# `openssl-sys` is a target-only vendored edge for musl, reached through
+# `tls-native` (`dep:openssl-sys`) because its lib is linked by `native-tls`,
+# not named from Rust code. Keep the ignore: machete scans `use` sites only.
 ignored = ["openssl-sys"]

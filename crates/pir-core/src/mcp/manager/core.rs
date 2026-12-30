@@ -1415,3 +1415,86 @@ impl McpManager {
         changed
     }
 }
+
+#[cfg(test)]
+mod startup_cache_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pir-mcp-startup-cache-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn broken_entry(dir: &Path, command: &str) -> McpServerEntry {
+        McpServerEntry {
+            name: "probe".to_owned(),
+            config: McpServerConfig::Stdio(McpStdioServerConfig {
+                command: command.to_owned(),
+                ..McpStdioServerConfig::default()
+            }),
+            source: McpServerSource::ProjectConfig(dir.join(".pi").join("mcp.json")),
+        }
+    }
+
+    /// Regression for the misleading startup diagnostic + the missing
+    /// negative cache: the first start reports the real spawn cause and the
+    /// config path, the second start is a cache hit that does not re-spawn, and
+    /// an edited command invalidates the cache.
+    #[tokio::test]
+    async fn broken_server_reports_spawn_cause_then_is_served_from_the_cache() {
+        let dir = scratch("spawn");
+        let manager = McpManager::new(&dir, &dir);
+        manager
+            .registry
+            .register(broken_entry(&dir, "definitely-not-a-real-cmd-xyz"));
+
+        let first = manager.discover_all_bounded(Duration::from_secs(10)).await;
+        assert_eq!(first.failed.len(), 1, "{first:?}");
+        let problem = &first.failed[0];
+        assert!(!problem.cached, "the first attempt must be a real connect");
+        assert!(
+            problem.message.contains("failed to spawn"),
+            "the warning must name the spawn failure: {}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains("definitely-not-a-real-cmd-xyz"),
+            "the warning must name the configured command: {}",
+            problem.message
+        );
+        let source = problem.source.as_deref().unwrap_or_default();
+        assert!(source.ends_with("mcp.json"), "config path in the warning: {source}");
+        assert!(problem.diagnostic_line().contains("config:"));
+
+        let second = manager.discover_all_bounded(Duration::from_secs(10)).await;
+        assert_eq!(second.failed.len(), 1, "{second:?}");
+        assert!(
+            second.failed[0].cached,
+            "a known-broken server must not be re-attempted on the next start"
+        );
+        assert_eq!(second.failed[0].message, first.failed[0].message);
+
+        // Editing the entry changes the fingerprint, so the next start tries
+        // the new command again (and reports ITS cause).
+        manager
+            .registry
+            .register(broken_entry(&dir, "another-missing-command"));
+        manager.disconnect("probe").await;
+        let third = manager.discover_all_bounded(Duration::from_secs(10)).await;
+        assert_eq!(third.failed.len(), 1, "{third:?}");
+        assert!(!third.failed[0].cached);
+        assert!(
+            third.failed[0].message.contains("another-missing-command"),
+            "edited config is retried: {}",
+            third.failed[0].message
+        );
+    }
+}

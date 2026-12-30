@@ -15,6 +15,7 @@ mod image;
 mod message_source;
 mod messages;
 mod model;
+pub mod flag;
 pub mod paths;
 pub mod seam;
 mod stream;

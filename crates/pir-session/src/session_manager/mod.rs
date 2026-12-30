@@ -317,10 +317,15 @@ pub use tree_rows::*;
 /// The lock's own mtime and the ownership read-back are maintained at
 /// [`LOCK_REFRESH_INTERVAL`], not per persisted row: both consumers are
 /// one-hour retention windows, so a one-minute cadence leaves a 60x margin
-/// while removing an open+read+`set_times` from every append (the mtime is
-/// read with a single `stat`, and a lock older than the cadence — a fresh
-/// acquisition, an external backdate, a long-idle manager — is still
-/// refreshed immediately).
+/// while removing an open+read+`set_times` from every append. The cadence is
+/// kept on an in-memory monotonic clock ([`SessionWriterLock::heartbeat_ticks`])
+/// rather than by stat-ing the lock file's mtime, which cost a
+/// `symlink_metadata` (22 us p50) on EVERY appended row. Nobody but this owner
+/// ever changes its lock's mtime — a live lock is never reclaimed and a dead
+/// one is removed, not touched — so the two clocks measure the same interval,
+/// and the in-memory one is also immune to wall-clock jumps. This clock
+/// throttles the HEARTBEAT WRITE only; it never delays a check of the
+/// transcript under the append handle.
 const LOCK_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The session file's exclusive-writer lock.
@@ -338,6 +343,16 @@ pub struct SessionWriterLock {
     /// is never reclaimed), and every failed write re-arms the probe, so the
     /// throttle can never make a broken lock survive a write attempt.
     probed_at: Option<std::time::Instant>,
+    /// Monotonic time base for [`Self::heartbeat_ticks`]; set at acquisition.
+    started: std::time::Instant,
+    /// `started.elapsed()` — in nanoseconds — at the last refresh of the lock
+    /// file's mtime ([`Self::touch`]). `0` means "acquired just now": the
+    /// acquisition itself wrote the file, so its mtime is maximally young and
+    /// the first heartbeat is due exactly one cadence later. Atomic so
+    /// `touch(&self)` (reached from `SessionManager::sync_now(&self)`) needs
+    /// no `&mut`; a relaxed load/store is enough because only the owning
+    /// manager ever writes it and a stale read only re-runs the refresh.
+    heartbeat_ticks: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for SessionWriterLock {
@@ -417,7 +432,7 @@ pub struct SessionManager {
     file_entries: Vec<Arc<FileEntry>>,
     /// Raw text of lines that failed to deserialize on load. Their presence
     /// refuses migration rewrites so the file is never erased mid-entry.
-    unparsed_raw_lines: Vec<String>,
+    unparsed_raw_lines: Vec<Arc<str>>,
     by_id: HashMap<String, Arc<FileEntry>>,
     /// Resident position of each id in `file_entries`, maintained in lockstep
     /// with `by_id` (`build_index` / `append_entry` / `new_session`). The
@@ -539,6 +554,13 @@ mod impl_3;
 mod impl_4;
 mod impl_5;
 mod impl_6;
+// `#[doc(hidden)]` profiling probes for the append handle and the header-only
+// listing (both counted PER FILE, so the tests can pin "no reopen on the happy
+// path" and "one open per listed session").
+#[doc(hidden)]
+pub use impl_1::{reset_session_append_reopens, session_append_reopens};
+#[doc(hidden)]
+pub use impl_3::{reset_session_header_list_opens, session_header_list_opens};
 mod tree;
 mod writer_lock;
 #[allow(unused_imports)] // the row-facts struct feeds `walk_tree_rows`

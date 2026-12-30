@@ -91,3 +91,9 @@ Thumbs.db
 /cm.cache
 /cm.lock
 /cm
+
+# Local-only run artifacts (live harness credentials/data, tool memory, task debris)
+/.phone-live/
+/.workbuddy/
+/phone-real-task-*/
+/out.txt

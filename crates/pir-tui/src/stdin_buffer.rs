@@ -275,6 +275,12 @@ pub const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
 /// `ENABLE_EXTENDED_FLAGS` (`wincon.h`): required for the QuickEdit bit to
 /// take effect.
 pub const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+/// `ENABLE_MOUSE_INPUT` (`wincon.h`). ConPTY's default input mode has this bit
+/// set (measured 0x01f7 in a bare child), so crossterm's `DisableMouseCapture`
+/// — which restores the console mode it saved at enable time — leaves the
+/// console reporting mouse events and conhost keeps SGR mouse tracking on in
+/// the host terminal after pir exits. The TUI clears the bit on teardown.
+pub const ENABLE_MOUSE_INPUT: u32 = 0x0010;
 
 // ---------------------------------------------------------------------------
 // Timeouts (upstream terminal.ts:128-145)

@@ -14,10 +14,11 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
 use pir_core::session_manager::search::{
@@ -37,6 +38,7 @@ pub use pir_core::coding_agent::session_delete::{
 // `crate` re-exports used below.
 use crate::dialogs::DialogKey;
 use crate::editor::Editor;
+use crate::terminal::is_text_input_key;
 use crate::truncate_to_width;
 
 /// Sort modes (upstream `SortMode`): threaded (parent-session tree, newest
@@ -776,6 +778,20 @@ pub fn pick_session_with_all_checked_protected(
     all: &[SessionSummary],
     protected_path: Option<&str>,
 ) -> Result<Option<std::path::PathBuf>, String> {
+    pick_session_with_all_checked_protected_with(scoped, all, protected_path, None)
+}
+
+/// [`pick_session_with_all_checked_protected`] that resolves its keys through
+/// the live keybinding map: the picker is a windowed list, so
+/// `tui.select.up`/`down`/`pageUp`/`pageDown`/`confirm`/`cancel` and the
+/// `app.session.*` selector ids drive it, and a settings override moves them.
+/// `None` keeps the registered defaults.
+pub fn pick_session_with_all_checked_protected_with(
+    scoped: &[SessionSummary],
+    all: &[SessionSummary],
+    protected_path: Option<&str>,
+    keybindings: Option<&crate::keybindings::Keybindings>,
+) -> Result<Option<std::path::PathBuf>, String> {
     use std::io::IsTerminal;
 
     let scoped_rows: Vec<SessionRow> = scoped.iter().map(SessionRow::from).collect();
@@ -800,7 +816,15 @@ pub fn pick_session_with_all_checked_protected(
     if crossterm::execute!(std::io::stdout(), EnterAlternateScreen).is_ok() {
         screen_entered = true;
     }
-    let result = picker_loop(&mut state);
+    let default_keybindings;
+    let kb = match keybindings {
+        Some(kb) => kb,
+        None => {
+            default_keybindings = crate::keybindings::Keybindings::new();
+            &default_keybindings
+        }
+    };
+    let result = picker_loop(&mut state, kb);
     // The picker is done with its corpus caches (the raw transcripts it
     // streamed from listing descriptors and their lowercased views). They are
     // thread-local to the calling thread, which goes on to host the resumed
@@ -893,6 +917,62 @@ impl RenameState {
             _ => {}
         }
         RenameKeyOutcome::None
+    }
+}
+
+/// One key press resolved for the full-screen session picker.
+///
+/// The picker is a windowed list, so its keys are the registered ids: the
+/// generic selection family (`tui.select.up`/`down`/`pageUp`/`pageDown`/
+/// `confirm`/`cancel`) and the `app.session.*` selector ids, with the
+/// picker-only editing keys (Tab scope toggle, filter backspace/typing) as the
+/// fallback. Public because it is the REAL routing [`picker_loop`] dispatches
+/// on — the wiring tests call it directly, so an override that moves a key
+/// cannot pass the test while the live picker still uses the old chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPickerKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Confirm,
+    Cancel,
+    /// An `app.session.*` selector action (sort/filter/path/rename/delete).
+    Manage(crate::terminal::SessionsKeyAction),
+    /// Tab: current-directory <-> all-sessions scope toggle (picker-only).
+    Scope,
+    Backspace,
+    Char(char),
+    Ignore,
+}
+
+/// Resolve one key press for the session picker (see [`SessionPickerKey`]).
+pub fn session_picker_key(
+    kb: &crate::keybindings::Keybindings,
+    key: &crossterm::event::KeyEvent,
+) -> SessionPickerKey {
+    use crate::keybindings::SelectKey;
+    match kb.select_action(pir_keymap::KeyScope::SessionPicker.chain(), key) {
+        Some(SelectKey::Up) => return SessionPickerKey::Up,
+        Some(SelectKey::Down) => return SessionPickerKey::Down,
+        Some(SelectKey::PageUp) => return SessionPickerKey::PageUp,
+        Some(SelectKey::PageDown) => return SessionPickerKey::PageDown,
+        Some(SelectKey::Confirm) => return SessionPickerKey::Confirm,
+        Some(SelectKey::Cancel) => return SessionPickerKey::Cancel,
+        None => {}
+    }
+    if let Some(action) = crate::terminal::sessions_key_action(kb, key) {
+        return SessionPickerKey::Manage(action);
+    }
+    match key.code {
+        // Scope toggle (upstream `session-selector.ts:559-564`, listAll): a
+        // picker-only key with no upstream id.
+        crossterm::event::KeyCode::Tab => SessionPickerKey::Scope,
+        crossterm::event::KeyCode::Backspace => SessionPickerKey::Backspace,
+        crossterm::event::KeyCode::Char(character) if is_text_input_key(key) => {
+            SessionPickerKey::Char(character)
+        }
+        _ => SessionPickerKey::Ignore,
     }
 }
 
@@ -1170,8 +1250,12 @@ fn clamp_selection(state: &mut PickerState, display: &[DisplayRow]) {
     state.selected = state.selected.min(last);
 }
 
-/// Input/render loop, split out for clarity; `Ok(path)` = selection.
-fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
+/// Input/render loop, split out for clarity; `Ok(path)` = selection. Every
+/// list key resolves through `kb` (the live map when the TUI owns the picker).
+fn picker_loop(
+    state: &mut PickerState,
+    kb: &crate::keybindings::Keybindings,
+) -> Option<std::path::PathBuf> {
     let mut status_at: Option<std::time::Instant> = None;
     // What the screen currently shows. `None` forces the first paint. The loop
     // polls on a 100 ms tick even when no key arrived, and rebuilding the
@@ -1268,9 +1352,10 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 // Delete confirmation intercepts every key (upstream
                 // `session-selector.ts:544-557`).
+                let select = kb.select_action(pir_keymap::KeyScope::SessionPicker.chain(), &key);
                 if state.confirm_delete.is_some() {
-                    match key.code {
-                        KeyCode::Enter => {
+                    match select {
+                        Some(crate::keybindings::SelectKey::Confirm) => {
                             if let Some(path) = state.confirm_delete.take() {
                                 match state.apply_delete(&path) {
                                     Ok(method) => {
@@ -1286,12 +1371,8 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                                 }
                             }
                         }
-                        KeyCode::Esc => {
+                        Some(crate::keybindings::SelectKey::Cancel) => {
                             state.confirm_delete = None;
-                        }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            clear();
-                            return None;
                         }
                         _ => {}
                     }
@@ -1301,14 +1382,15 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                 // "rename"`). Ctrl+C keeps its picker-wide "quit" meaning;
                 // everything else goes through the shared dialog keymap.
                 if state.rename.is_some() {
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    if select == Some(crate::keybindings::SelectKey::Cancel)
+                        && key.code != KeyCode::Esc
                     {
+                        // The non-Escape cancel shape (ctrl+c by default) keeps
+                        // its picker-wide quit meaning while renaming.
                         clear();
                         return None;
                     }
-                    if let Some(dialog_key) =
-                        crate::dialogs::dialog_key_from_crossterm(key.code, key.modifiers)
+                    if let Some(dialog_key) = crate::dialogs::dialog_key_from_event(kb, &key, false)
                     {
                         let outcome = state
                             .rename
@@ -1341,94 +1423,91 @@ fn picker_loop(state: &mut PickerState) -> Option<std::path::PathBuf> {
                     }
                     continue;
                 }
-                match key.code {
-                    KeyCode::Up => {
+                // ONE id-resolved dispatch (see [`session_picker_key`]): the
+                // generic selection ids, then the `app.session.*` selector
+                // ids, then the picker's own editing keys.
+                match session_picker_key(kb, &key) {
+                    SessionPickerKey::Up => {
                         state.selected = state.selected.saturating_sub(1);
                     }
-                    KeyCode::Down => {
+                    SessionPickerKey::Down => {
                         state.selected = (state.selected + 1).min(display.len().saturating_sub(1));
                     }
-                    KeyCode::PageUp => {
+                    SessionPickerKey::PageUp => {
                         state.selected = state.selected.saturating_sub(8);
                     }
-                    KeyCode::PageDown => {
+                    SessionPickerKey::PageDown => {
                         state.selected = (state.selected + 8).min(display.len().saturating_sub(1));
                     }
-                    // Sort mode cycle (upstream `app.session.toggleSort`).
-                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.cycle_sort_mode();
-                    }
-                    // Scope toggle: current directory ↔ all sessions (upstream
-                    // `session-selector.ts:559-564`, listAll).
-                    KeyCode::Tab => {
-                        state.toggle_list_all();
-                    }
-                    // Named-only filter (upstream
-                    // `app.session.toggleNamedFilter`).
-                    KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.toggle_named_filter();
-                    }
-                    // Path display toggle (upstream `app.session.togglePath`).
-                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        state.toggle_path();
-                    }
-                    // Rename (upstream `app.session.rename`).
-                    KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if let Some(path) = selected.clone() {
-                            let current = state
-                                .active_rows()
-                                .iter()
-                                .find(|row| row.path == path)
-                                .and_then(|row| row.name.clone())
-                                .unwrap_or_default();
-                            state.rename = Some(RenameState::new(path, &current));
-                        }
-                    }
-                    // Delete (upstream `app.session.delete`).
-                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if let Some(path) = selected.clone() {
-                            let _ = state.start_delete_confirm(Some(path));
-                        }
-                    }
-                    // Non-invasive delete alias (upstream
-                    // `app.session.deleteNoninvasive`): only triggers with an
-                    // empty query, otherwise forwarded to the input.
-                    KeyCode::Backspace if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if state.query.is_empty() {
-                            if let Some(path) = selected.clone() {
-                                let _ = state.start_delete_confirm(Some(path));
-                            }
-                        } else {
-                            let previous = state.query.clone();
-                            state.query.pop();
-                            state.note_query_changed(&previous);
-                        }
-                    }
-                    KeyCode::Enter => {
+                    SessionPickerKey::Confirm => {
                         clear();
                         return selected;
                     }
-                    KeyCode::Esc => {
+                    SessionPickerKey::Cancel => {
                         clear();
                         return None;
                     }
-                    KeyCode::Char('c') | KeyCode::Char('d')
-                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
-                        clear();
-                        return None;
+                    SessionPickerKey::Manage(action) => {
+                        use crate::terminal::SessionsKeyAction as Action;
+                        match action {
+                            // Sort mode cycle (upstream
+                            // `app.session.toggleSort`).
+                            Action::ToggleSort => state.cycle_sort_mode(),
+                            // Named-only filter (upstream
+                            // `app.session.toggleNamedFilter`).
+                            Action::ToggleNamedFilter => state.toggle_named_filter(),
+                            // Path display toggle (upstream
+                            // `app.session.togglePath`).
+                            Action::TogglePath => state.toggle_path(),
+                            // Rename (upstream `app.session.rename`).
+                            Action::Rename => {
+                                if let Some(path) = selected.clone() {
+                                    let current = state
+                                        .active_rows()
+                                        .iter()
+                                        .find(|row| row.path == path)
+                                        .and_then(|row| row.name.clone())
+                                        .unwrap_or_default();
+                                    state.rename = Some(RenameState::new(path, &current));
+                                }
+                            }
+                            // Delete (upstream `app.session.delete`).
+                            Action::Delete => {
+                                if let Some(path) = selected.clone() {
+                                    let _ = state.start_delete_confirm(Some(path));
+                                }
+                            }
+                            // Non-invasive delete alias (upstream
+                            // `app.session.deleteNoninvasive`): only triggers
+                            // with an empty query, otherwise forwarded to the
+                            // input as a query edit.
+                            Action::DeleteNoninvasive => {
+                                if state.query.is_empty() {
+                                    if let Some(path) = selected.clone() {
+                                        let _ = state.start_delete_confirm(Some(path));
+                                    }
+                                } else {
+                                    let previous = state.query.clone();
+                                    state.query.pop();
+                                    state.note_query_changed(&previous);
+                                }
+                            }
+                        }
                     }
-                    KeyCode::Backspace => {
+                    SessionPickerKey::Scope => {
+                        state.toggle_list_all();
+                    }
+                    SessionPickerKey::Backspace => {
                         let previous = state.query.clone();
                         state.query.pop();
                         state.note_query_changed(&previous);
                     }
-                    KeyCode::Char(character) => {
+                    SessionPickerKey::Char(character) => {
                         let previous = state.query.clone();
                         state.query.push(character);
                         state.note_query_changed(&previous);
                     }
-                    _ => {}
+                    SessionPickerKey::Ignore => {}
                 }
             }
             Ok(_) => {}

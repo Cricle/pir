@@ -1031,20 +1031,23 @@ pub(in crate::agent_session) fn provider_def_needs_live_pass(def: &JsonValue) ->
 }
 
 pub(in crate::agent_session) fn mark_refresh_models(
-    scope: usize,
+    registry: &std::sync::Arc<ProviderRegistry>,
     id: &str,
     fingerprint: u64,
     models: Option<JsonValue>,
 ) {
     // The stamps are process-global and keyed by session/registry identity;
     // bound them so a long-lived process with many sessions cannot retain a
-    // stamp per (session, provider) forever. Evicting only forces the next
-    // refresh to run sooner.
+    // stamp per (session, provider) forever. Dead registries' entries are
+    // pruned first (Weak, like the sibling maps in `stamps.rs`), so the cap
+    // only evicts LIVE registries' oldest stamps.
     const MAX_REFRESH_STAMPS: usize = 256;
+    let scope = registry.refresh_scope_id() as usize;
     let key = refresh_stamp_key(scope, id);
     let mut stamps = refresh_stamps()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_live_refresh_stamps(&mut stamps);
     if !stamps.contains_key(&key) && stamps.len() >= MAX_REFRESH_STAMPS {
         if let Some(oldest) = stamps
             .iter()
@@ -1057,6 +1060,7 @@ pub(in crate::agent_session) fn mark_refresh_models(
     stamps.insert(
         key,
         RefreshStamp {
+            registry: std::sync::Arc::downgrade(registry),
             fingerprint,
             last_refresh: std::time::Instant::now(),
             models,
@@ -1067,14 +1071,18 @@ pub(in crate::agent_session) fn mark_refresh_models(
 /// The last successful refresh's model list for `id`, when the stamp belongs
 /// to the same definition. `None` after a failed/empty refresh (or a changed
 /// definition), so the caller falls back to the persisted catalog / registry.
+/// Dead registries' stamps are pruned on the way (rv-core-a P2).
 pub(in crate::agent_session) fn cached_refresh_models(
-    scope: usize,
+    registry: &std::sync::Arc<ProviderRegistry>,
     id: &str,
     fingerprint: u64,
 ) -> Option<JsonValue> {
-    refresh_stamps()
+    let scope = registry.refresh_scope_id() as usize;
+    let mut stamps = refresh_stamps()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_live_refresh_stamps(&mut stamps);
+    stamps
         .get(&refresh_stamp_key(scope, id))
         .filter(|stamp| stamp.fingerprint == fingerprint)
         .and_then(|stamp| stamp.models.clone())

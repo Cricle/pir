@@ -170,7 +170,7 @@ fn print_host_never_claims_other_hosts_actions() {
             setup: None,
             with_session: None,
         },
-    );
+    ).expect("record command action");
     record_session_command_action(
         other_origin,
         SessionCommandAction::Fork {
@@ -178,13 +178,13 @@ fn print_host_never_claims_other_hosts_actions() {
             position: None,
             with_session: None,
         },
-    );
+    ).expect("record command action");
     record_session_command_action(
         SessionOrigin::AgentSession {
             session_id: Some("sess-a".into()),
         },
         SessionCommandAction::Reload,
-    );
+    ).expect("record command action");
 
     let claimed = take_session_command_actions_for(&print_origin);
     assert_eq!(
@@ -233,7 +233,7 @@ async fn agent_session_applies_only_its_own_actions() {
             session_id: Some("some-other-session".into()),
         },
         SessionCommandAction::Reload,
-    );
+    ).expect("record command action");
     let outcomes = agent.apply_session_command_actions().await;
     assert!(
         outcomes.is_empty(),
@@ -254,7 +254,7 @@ async fn agent_session_applies_only_its_own_actions() {
             session_id: agent.session_id(),
         },
         SessionCommandAction::Reload,
-    );
+    ).expect("record command action");
     let outcomes = agent.apply_session_command_actions().await;
     assert_eq!(outcomes.len(), 1, "the host claims its own action");
     assert!(

@@ -14,6 +14,7 @@ the engine — while embedders keep depending on exactly one crate.
 | `pir-tui` (lib `pir_tui`) | `crates/pir-tui/src/` | The terminal front end: crossterm event loop, renderers, editor, themes, clipboard. Depends on `pir-core`; the engine never depends on it. |
 | `pir-phone-server` | `crates/pi-phone-server/` | Standalone multi-user relay for pi-phone sessions. Does not depend on the agent engine. |
 | `pir-plugin-api` | `crates/pir-plugin-api/` | Engine-free builtin identity helpers: the name table, `builtin:<name>` path helpers and the narrow `SessionContextSnapshot`. It depends on no workspace crate. |
+| `pir-keymap` | `crates/pir-keymap/` | Engine-free keybinding policy: the one chord grammar, binding definitions/scopes with platform defaults, layer resolution (`defaults → keybindings.json → settings → plugin contributions`), conflict diagnostics and immutable snapshots. It depends on no workspace crate; the TUI converts its own key events into `KeyChord` values. |
 | `pir-protocol` | `crates/pir-protocol/` | The wire protocol: the strict CBOR subset codec, the four-byte length-prefixed framing and the schema validators for every client/server envelope. Pure `serde` + `serde_json` + `ciborium` + `thiserror`; no engine types and no workspace dependencies. `pir-core` re-exports it as `pub use pir_protocol as protocol;`, so `crate::protocol::…` and `pir::protocol::…` are unchanged. Optional `server` feature (forwarded by `pir-core`'s same-named feature) for the typed-encoder helpers the RPC dispatch uses. |
 | `pir-telemetry` | `crates/pir-telemetry/` | Vendor-neutral observability core: spans, attributes, counters/histograms, W3C propagation, and the portable trace store. Pure `std` + `serde_json` + `uuid`; no engine types. `pir-core` re-exports it as `pir::telemetry` (and `crate::telemetry` internally). Optional `store` (default) and `testing` (test-only) features. |
 | `pir-ai-types` | `crates/pir-ai-types/` | Provider-neutral AI value types (`Message`, `Model`, `Usage`, `StreamOptions`, the assistant event stream), the AI error, the provider HTTP transport *seam*, the text truncation helpers, the on-disk session record types and summary constants, and the streaming tool-argument mirror. `pir-core` re-exports each at its historical `crate::ai::{types,error,transport,util,event_stream}`, `crate::text`, and `crate::session_manager::types` path (`projection` stayed in the engine: it is coupled to `SessionManager`). |
@@ -41,8 +42,9 @@ pir-sdk ──▶ pir-core ──adapts──▶ pir-plugin-api
 
 The `pir-telemetry → pir-ai-types → {pir-session, pir-durable}` chain is
 strictly one-way (each builds only on the ones above it); `pir-protocol` is a
-leaf with no workspace dependency. `pir-core` re-exports each crate at its
-historical paths, so no consumer sees the split. `pir-session`'s own
+leaf with no workspace dependency. `pir-keymap` is likewise a leaf: `pir-core`
+and `pir-tui` both depend on it, and it never depends on either. `pir-core`
+re-exports each crate at its historical paths, so no consumer sees the split. `pir-session`'s own
 `session` feature drops only the JSONL persistence plane; the in-memory
 session manager remains, so a `--no-default-features` build is still a
 runnable agent.

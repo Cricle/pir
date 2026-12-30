@@ -492,12 +492,14 @@ pub(super) fn extension_runtime_config(
 ) -> pir::extensions::ExtensionConfig {
     if rpc_command {
         pir::extensions::ExtensionConfig {
+            cwd: project_dir.to_path_buf(),
             mode: "rpc".to_string(),
             has_ui: true,
             ..Default::default()
         }
     } else if interactive {
         pir::extensions::ExtensionConfig {
+            cwd: project_dir.to_path_buf(),
             mode: "interactive".to_string(),
             has_ui: true,
             ..Default::default()
@@ -718,42 +720,42 @@ mod tests {
             headless_output_mode(json.entry_plan(true, true).app_mode),
             pir::coding_agent::OutputMode::Json
         );
-        assert_eq!(
-            extension_runtime_config(
-                false,
-                false,
-                headless_output_mode(json.entry_plan(true, true).app_mode),
-                &dir,
-            )
-            .mode,
-            "json"
+        let json_config = extension_runtime_config(
+            false,
+            false,
+            headless_output_mode(json.entry_plan(true, true).app_mode),
+            &dir,
         );
+        assert_eq!(json_config.mode, "json");
+        assert_eq!(json_config.cwd, dir);
 
         let print_cmd = parsed(&["print", "hello"]);
         assert_eq!(
             headless_output_mode(print_cmd.entry_plan(true, true).app_mode),
             pir::coding_agent::OutputMode::Text
         );
-        assert_eq!(
-            extension_runtime_config(
-                false,
-                false,
-                headless_output_mode(print_cmd.entry_plan(true, true).app_mode),
-                &dir,
-            )
-            .mode,
-            "print"
+        let print_config = extension_runtime_config(
+            false,
+            false,
+            headless_output_mode(print_cmd.entry_plan(true, true).app_mode),
+            &dir,
         );
+        assert_eq!(print_config.mode, "print");
+        assert_eq!(print_config.cwd, dir);
 
         // RPC and interactive keep their UI-bearing labels; the print output
-        // mode is irrelevant there.
+        // mode is irrelevant there. All three hosts must carry the project cwd
+        // (`ctx.cwd` is read before a session exists; `ExtensionConfig`'s
+        // default would silently fall back to the process cwd).
         let rpc = extension_runtime_config(true, false, pir::coding_agent::OutputMode::Json, &dir);
         assert_eq!(rpc.mode, "rpc");
         assert!(rpc.has_ui);
+        assert_eq!(rpc.cwd, dir);
         let interactive =
             extension_runtime_config(false, true, pir::coding_agent::OutputMode::Json, &dir);
         assert_eq!(interactive.mode, "interactive");
         assert!(interactive.has_ui);
+        assert_eq!(interactive.cwd, dir);
         std::fs::remove_dir_all(&dir).ok();
     }
 

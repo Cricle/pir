@@ -37,6 +37,45 @@ pub fn home_dir() -> Option<PathBuf> {
     pir_ai_types::paths::home_dir()
 }
 
+/// The effective sandbox roots: the loader allow-list, the pi config root
+/// (`~/.pi`, extension data dirs live at `~/.pi/<ext>`), the agent directory,
+/// the OS temp scratch area and every live working directory, each in
+/// check-normal form ([`crate::pir_node::bridge::normalize_for_check`]).
+///
+/// One computation, every consumer: the fs/sqlite write fence
+/// ([`crate::pir_node::NodeRuntime::effective_roots`]), `child_process`'s
+/// spawn-cwd fence and the fence a host hands to its own host functions all
+/// call this, so the documented root set and the enforced set cannot drift.
+/// The allow-list is edited at runtime by the loader, so callers pass their
+/// current snapshot; duplicates collapse after normalization.
+pub fn sandbox_roots(
+    allowed_roots: &[PathBuf],
+    cwds: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    let agent_dir = agent_dir();
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(allowed_roots.len() + 5);
+    roots.extend(allowed_roots.iter().cloned());
+    // Allowing `~/.pi/agent` (with credentials) while rejecting sibling
+    // extension data dirs (`~/.pi/<ext>`, e.g. context-mode's sessions) was
+    // not coherent; the whole pi config root is the extension data boundary.
+    if let Some(pi_root) = agent_dir.parent() {
+        roots.push(pi_root.to_path_buf());
+    }
+    roots.push(agent_dir);
+    // Extensions use os.tmpdir() as scratch space (pi-subagents'
+    // `pi-subagents-<scope>` temp roots are created during load).
+    roots.push(std::env::temp_dir());
+    roots.extend(cwds);
+    let mut normalized: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let root = crate::pir_node::bridge::normalize_for_check(&root);
+        if !normalized.contains(&root) {
+            normalized.push(root);
+        }
+    }
+    normalized
+}
+
 /// Resolve a path to an absolute, lexically normalized string against the
 /// ambient process state (see `pir_ai_types::paths::resolve_path_str`).
 pub fn resolve_path_str(path: &str) -> String {

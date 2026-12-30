@@ -1319,17 +1319,28 @@ fn recovered_ids_sanitize_the_grammar_name() {
     assert!(id.starts_with("tool_repair_minimax_text_"), "{id}");
 }
 
+/// The id seed is the message content, not a clock or a process counter:
+/// repairing the same input twice yields the SAME ids (transcript byte-diffs
+/// and id assertions are order-independent), while distinct messages still
+/// get distinct stamps.
 #[test]
-fn recovered_ids_stay_unique_across_messages() {
+fn recovered_ids_are_deterministic_per_message_and_unique_across_distinct_messages() {
     let leaked = dsml_block("bash", "command", "ls");
     let mut first = text_message(&leaked);
     let mut second = text_message(&leaked);
     repair_message_grammar_leaks(&mut first, &open_config(&["dsml"]), &unknown_tools());
     repair_message_grammar_leaks(&mut second, &open_config(&["dsml"]), &unknown_tools());
-
     let first_id = &appended_calls(&first)[0].id;
     let second_id = &appended_calls(&second)[0].id;
-    assert_ne!(first_id, second_id);
+    assert_eq!(first_id, second_id, "same input must repair to the same id");
+
+    let mut other = text_message(&dsml_block("bash", "command", "pwd"));
+    repair_message_grammar_leaks(&mut other, &open_config(&["dsml"]), &unknown_tools());
+    assert_ne!(
+        first_id,
+        &appended_calls(&other)[0].id,
+        "distinct messages must not share a stamp"
+    );
 }
 
 // ---------------------------------------------------------------------------

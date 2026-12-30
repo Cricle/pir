@@ -169,6 +169,44 @@ pub fn restore_windows_quick_edit() {
 #[cfg(not(windows))]
 pub fn restore_windows_quick_edit() {}
 
+/// The mode [`disable_windows_mouse_input`] installs: clear
+/// `ENABLE_MOUSE_INPUT`, keep every other bit. Extended flags stay set so the
+/// write is accepted by consoles that require the flag for mode changes.
+#[doc(hidden)]
+pub fn mouse_input_disabled_mode(current: u32) -> u32 {
+    (current | ENABLE_EXTENDED_FLAGS) & !ENABLE_MOUSE_INPUT
+}
+
+/// Clear the console's `ENABLE_MOUSE_INPUT` bit on teardown (best-effort).
+///
+/// ConPTY's default input mode has the bit set, so crossterm's
+/// `DisableMouseCapture` (restore-the-saved-mode) is a no-op and conhost keeps
+/// the host terminal in SGR mouse-reporting mode after pir exits. Clearing the
+/// bit makes conhost emit its `ESC[?1003;1006l` on the way out, which is the
+/// state change the outer terminal observes.
+#[cfg(windows)]
+pub fn disable_windows_mouse_input() -> bool {
+    use crossterm_winapi::{ConsoleMode, Handle, HandleType};
+
+    let Ok(handle) = Handle::new(HandleType::InputHandle) else {
+        return false;
+    };
+    let console = ConsoleMode::from(handle);
+    let Ok(mode) = console.mode() else {
+        return false;
+    };
+    if mode & ENABLE_MOUSE_INPUT == 0 {
+        return false;
+    }
+    console.set_mode(mouse_input_disabled_mode(mode)).is_ok()
+}
+
+/// Non-Windows: mouse capture is not a console input mode.
+#[cfg(not(windows))]
+pub fn disable_windows_mouse_input() -> bool {
+    false
+}
+
 /// Probe the console input mode without changing it.
 #[cfg(windows)]
 pub fn windows_vt_input_status() -> VtInputStatus {
@@ -499,5 +537,29 @@ mod console_peek {
         } else {
             read.min(records.len() as u32)
         }
+    }
+}
+
+#[cfg(test)]
+mod mouse_mode_tests {
+    use super::{mouse_input_disabled_mode, ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT};
+
+    /// Teardown clears the mouse-input bit and preserves every other flag.
+    /// `0x01f7` is the mode a bare ConPTY child actually observes (measured),
+    /// i.e. the bit crossterm's restore-the-saved-mode disable leaves set.
+    #[test]
+    fn teardown_clears_mouse_input_and_keeps_the_rest() {
+        let current = 0x01f7u32;
+        assert_ne!(current & ENABLE_MOUSE_INPUT, 0);
+        let next = mouse_input_disabled_mode(current);
+        assert_eq!(next & ENABLE_MOUSE_INPUT, 0);
+        assert_eq!(next & ENABLE_EXTENDED_FLAGS, ENABLE_EXTENDED_FLAGS);
+        assert_eq!(
+            next & !ENABLE_MOUSE_INPUT,
+            current & !ENABLE_MOUSE_INPUT,
+            "no other console mode bit may change"
+        );
+        // Idempotent on a mode that already has it clear.
+        assert_eq!(mouse_input_disabled_mode(next), next);
     }
 }

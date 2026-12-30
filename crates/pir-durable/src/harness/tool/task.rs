@@ -590,7 +590,9 @@ pub(super) async fn run(
                 let message = panic_message(payload);
                 let pending = progress.stop().await;
                 ended.store(true, Ordering::Release);
-                for waiter in pending {
+                // The abort already failed the call; its waiters must not be
+                // told the commit succeeded.
+                for waiter in pending.into_waiters() {
                     let _ = waiter.send(Err(message.clone()));
                 }
                 panic!("{message}");
@@ -618,7 +620,8 @@ pub(super) async fn run(
     }
     // Details still waiting for a progress commit settle with the terminal
     // commit, the final flush.
-    let pending = progress.stop().await;
+    let stopped = progress.stop().await;
+    let stop_timed_out = stopped.timed_out();
     let snapshot = {
         let reported = reported
             .lock()
@@ -656,8 +659,16 @@ pub(super) async fn run(
         },
     )
     .await;
-    for waiter in pending {
-        let _ = waiter.send(Ok(()));
+    for waiter in stopped.into_waiters() {
+        // A commit that outlived the stop deadline never ran: report the
+        // timeout instead of a success the log does not contain.
+        let _ = if stop_timed_out {
+            waiter.send(Err(
+                "the last progress commit did not settle before the call ended".to_owned(),
+            ))
+        } else {
+            waiter.send(Ok(()))
+        };
     }
 }
 

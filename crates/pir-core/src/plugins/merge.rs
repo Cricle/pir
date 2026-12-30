@@ -94,7 +94,23 @@ impl MergedEmit {
             // Already converted into an isolated error above.
             PluginEventOutcome::Error { .. } => {}
             PluginEventOutcome::Js { result, errors } => {
-                self.errors.extend(errors);
+                // A JS handler that THROWS is isolated per handler and the
+                // dispatch continues (docs/hooks.md: a failed dispatch is
+                // logged and skipped). Log every isolated error at error level
+                // — the same level `console.error` maps to — so the diagnostic
+                // survives RUST_LOG=error, and attribute the RETAINED entry to
+                // its plugin exactly like the transport path above
+                // (`format!("{plugin_path}: {error}")`): consumers of
+                // `EmitOutcome.errors` used to see unattributed JS errors
+                // (rv-core-b P3).
+                for mut error in errors {
+                    crate::ext_diag_fatal!(
+                        "{}",
+                        js_handler_error_message(event, plugin_path, &error)
+                    );
+                    error.error = format!("{plugin_path}: {}", error.error);
+                    self.errors.push(error);
+                }
                 self.merge(event, plugin_path, *result);
             }
             PluginEventOutcome::ToolCall {
@@ -388,5 +404,90 @@ impl MergedEmit {
                 }
             }
         }
+    }
+}
+
+/// The diagnostic line for one isolated JS-handler error.
+///
+/// Formatted separately so the message shape is unit-testable; the caller
+/// logs it at ERROR level (`ext_diag_fatal!`), the same level a sibling
+/// `console.error` maps to, so a thrown handler error survives
+/// `RUST_LOG=error` instead of vanishing (r2 (b)).
+fn js_handler_error_message(event: &str, plugin_path: &str, error: &EventError) -> String {
+    format!(
+        "[ext] {} handler failed for {}{}: {}",
+        event,
+        plugin_path,
+        if error.timed_out { " (timed out)" } else { "" },
+        error.error
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn js_error(event: &str, error: &str) -> EventError {
+        EventError {
+            ext_id: 0,
+            event: event.to_owned(),
+            error: error.to_owned(),
+            timed_out: false,
+        }
+    }
+
+    /// A thrown JS handler error is retained WITH plugin attribution, the
+    /// same shape the transport path produces: `EmitOutcome.errors` consumers
+    /// see `"{plugin_path}: {error}"` for both faces (rv-core-b P3), and the
+    /// logged diagnostic still carries the event and the marker.
+    #[test]
+    fn js_handler_throw_is_attributed_like_the_transport_path() {
+        let path = "C:/proj/.pi/extensions/hook_throw.js";
+        let mut js = MergedEmit::new();
+        js.merge(
+            "session_start",
+            path,
+            PluginEventOutcome::Js {
+                result: Box::new(PluginEventOutcome::None),
+                errors: vec![js_error("session_start", "Error: HOOK_BOOM_MARKER")],
+            },
+        );
+        let mut transport = MergedEmit::new();
+        transport.merge(
+            "session_start",
+            path,
+            PluginEventOutcome::Error {
+                error: "Error: HOOK_BOOM_MARKER".to_owned(),
+                timed_out: false,
+            },
+        );
+        assert_eq!(js.errors.len(), 1);
+        assert_eq!(transport.errors.len(), 1);
+        assert_eq!(
+            js.errors[0].error,
+            format!("{path}: Error: HOOK_BOOM_MARKER"),
+            "a JS handler error must be prefixed with its plugin like a transport error"
+        );
+        assert_eq!(
+            js.errors[0].error, transport.errors[0].error,
+            "both error shapes carry the same attributed text"
+        );
+        assert_eq!(js.errors[0].event, "session_start");
+        // The logged line attributes the path once (the retained copy adds
+        // the same prefix, the log formats it from the raw error).
+        let raw = js_error("session_start", "Error: HOOK_BOOM_MARKER");
+        let line = js_handler_error_message("session_start", path, &raw);
+        assert!(line.contains("session_start"), "{line}");
+        assert!(line.contains(path), "{line}");
+        assert!(line.contains("HOOK_BOOM_MARKER"), "{line}");
+    }
+
+    /// A timed-out handler is named as such in the diagnostic.
+    #[test]
+    fn js_handler_timeout_is_named() {
+        let mut error = js_error("tool_call", "timeout");
+        error.timed_out = true;
+        let line = js_handler_error_message("tool_call", "ext", &error);
+        assert!(line.contains("(timed out)"), "{line}");
     }
 }

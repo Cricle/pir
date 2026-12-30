@@ -23,6 +23,12 @@
 
 use super::*;
 
+/// Marker the parent sets on a `pir rpc` child so it registers the process
+/// report tool, plus the marker line its stderr uses for the reverse channel.
+pub const PROCESS_REPORT_ENV: &str = "PIR_SUBAGENT_REPORT";
+pub const PROCESS_RUN_ID_ENV: &str = "PIR_SUBAGENT_RUN_ID";
+pub const PROCESS_REPORT_PREFIX: &str = "PIR_SUBAGENT_REPORT ";
+
 /// Steer vs follow-up, parsed from the tools' `delivery` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -207,6 +213,104 @@ fn disposition_word(disposition: crate::agent_session::Disposition) -> &'static 
 }
 
 // ---------------------------------------------------------------------------
+// Process child -> parent
+// ---------------------------------------------------------------------------
+
+/// The child half of the reverse channel for `executor: "process"`.
+///
+/// A process child has no parent `AgentSession` handle, so it cannot queue
+/// onto it directly. Instead it writes one marked JSON line to stderr; the
+/// parent's stderr drain parses the marker and calls its own `steer` /
+/// `follow_up`. stderr is already drained for diagnostics, so this adds no
+/// pipe and cannot corrupt the RPC stdout channel.
+pub struct ProcessSendToParentTool {
+    run_id: u64,
+}
+
+impl ProcessSendToParentTool {
+    pub fn new(run_id: u64) -> Self {
+        Self { run_id }
+    }
+}
+
+impl AgentTool for ProcessSendToParentTool {
+    fn name(&self) -> &'static str {
+        "send_to_parent"
+    }
+
+    fn description(&self) -> &str {
+        "Send a message to the parent agent while you are still running.\n\
+         The parent receives it at its next turn boundary (delivery: \"steer\", \
+         the default) or once it would otherwise stop (delivery: \"followUp\"). \
+         This returns immediately; your final result still arrives when you finish."
+    }
+
+    fn parameters(&self) -> Option<JsonValue> {
+        Some(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "description": "The text the parent agent should read."
+                },
+                "delivery": {
+                    "type": "string",
+                    "enum": ["steer", "followUp"],
+                    "description": "steer (default) lands before the parent's next model request; followUp lands once it would otherwise stop."
+                }
+            },
+            "required": ["message"]
+        }))
+    }
+
+    fn run(&self, args: &JsonValue, _ctx: &ToolContext) -> BoxFuture<'static, ToolResult> {
+        let args = args.clone();
+        let run_id = self.run_id;
+        Box::pin(async move {
+            let text = match message_text(&args) {
+                Ok(text) => text,
+                Err(error) => return ToolResult::error(error),
+            };
+            let delivery = match Delivery::parse(args.get("delivery").and_then(JsonValue::as_str)) {
+                Ok(delivery) => delivery,
+                Err(error) => return ToolResult::error(error),
+            };
+            let line = serde_json::json!({
+                "runId": run_id,
+                "kind": delivery.as_str(),
+                "text": text,
+            })
+            .to_string();
+            if crate::coding_agent::output::write_stderr_line(&format!(
+                "{PROCESS_REPORT_PREFIX}{line}"
+            ))
+            .is_err()
+            {
+                return ToolResult::error(
+                    "The parent report channel is closed; put this in your final result."
+                        .to_owned(),
+                );
+            }
+            ToolResult {
+                content: format!(
+                    "Sent to the parent agent: {} — your final result still arrives when you finish.",
+                    delivery.as_str()
+                ),
+                images: Vec::new(),
+                details: Some(serde_json::json!({
+                    "runId": run_id,
+                    "delivery": delivery.as_str(),
+                })),
+                structured_content: None,
+                is_error: false,
+                blocked: false,
+                terminate: false,
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Child → parent
 // ---------------------------------------------------------------------------
 
@@ -295,13 +399,15 @@ impl AgentTool for SendToParentTool {
                         .to_owned(),
                 );
             };
+            let delivery_text = format!("[subagent #{run_id}] {text}");
             let disposition = if delivery == Delivery::Steer {
-                parent.steer(&text)
+                parent.steer(&delivery_text)
             } else {
-                parent.follow_up(&text)
+                parent.follow_up(&delivery_text)
             };
-            // Tag the message so the parent's transcript (and the run board)
-            // show it as a child report rather than a user instruction.
+            // Record the untagged text on the run board (the transcript
+            // receives the tagged copy above, so the parent model can tell a
+            // child report from a user instruction).
             activity.note_chat(run_id, "child", delivery.as_str(), &text);
             ToolResult {
                 content: format!(

@@ -50,7 +50,10 @@
 //!
 //! The `rmcp` dependency is pinned in `Cargo.toml` with the features needed
 //! for a client: `client`, `transport-child-process`, and
-//! `transport-streamable-http-client-reqwest` (+ `reqwest-native-tls`).
+//! `transport-streamable-http-client-reqwest`. Its TLS backend is not named on
+//! that edge: `tls-native` forwards `reqwest-native-tls` and `tls-rustls`
+//! forwards `reqwest` (rmcp's rustls variant), so the streamable-HTTP
+//! transport follows the engine's one TLS switch.
 
 pub mod client;
 pub mod error;

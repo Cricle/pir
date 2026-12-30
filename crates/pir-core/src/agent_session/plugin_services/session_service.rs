@@ -48,7 +48,9 @@ impl LiveSessionService {
             return;
         };
         let origin = SessionOrigin::for_runtime_mode(self.state.mode.as_str(), Some(session_id));
-        record_session_command_action(origin, action);
+        if let Err(error) = record_session_command_action(origin, action) {
+            crate::ext_diag!("[ext] {error}");
+        }
     }
 }
 

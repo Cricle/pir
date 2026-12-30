@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`/approvals` is a key-driven panel.** The approval queue now opens through
+  `ctx.ui.custom` with the same keys as the mode and plan panels: `a` approve,
+  `d` deny, `r` deny with feedback, `w` approve & delegate a plan, and `Esc`
+  closes (Ctrl+A approves every pending request after a confirmation). The
+  marked plan's prose, approach, files, per-step acceptance, acceptance
+  commands and diff preview render in the panel itself, so reviewing is part
+  of deciding instead of a separate read-only editor. Hosts without
+  `ctx.ui.custom` (the phone bridge, scripted shells) keep the selector menu,
+  and `--json` plus `approve|deny <id>` are unchanged.
 - **Paged TUI and tool-render fixes.**
   Loading an older page now shifts the block cache's absolute indices with the
   inserted entries, so the next install reuses the band instead of rebuilding

@@ -35,7 +35,7 @@
 
 | 变量 | 含义 |
 |---|---|
-| `PIR_TOOL_EXECUTION` / `PIR_MAX_PARALLEL_TOOLS` / `PIR_FAIL_FAST` | 工具执行模式覆盖 / 并行工具批次上限 / 工具批次快速失败 |
+| `PIR_TOOL_EXECUTION` / `PIR_MAX_PARALLEL_TOOLS` / `PIR_FAIL_FAST` | 工具批次模式覆盖 / 并行批次上限 / 工具批次快速失败。仅当批次内所有工具都声明 `execution_mode: parallel` 时该批次才并行；`bash`/`powershell` 声明 `Sequential`（这是执行模式开关，而非已移除的副作用标志），因此 shell 调用逐条执行 |
 | `PI_BASH_COMMAND` | 由 pir 设置，不作为用户配置读取。Windows 的 Git Bash 下解析出的 `ShellConfig` 用 `env` 命令传输：长命令追加到 argv 会撑爆 Win32 命令行，所以 shell 以 `-c` runner 启动，先 eval 这个变量再 unset，子进程因此永不继承该命令。其他 shell 直接把命令作为末尾的 `-c` 参数。该传输上的排队 job spec 不带 `command`，命令文本改由这个变量交接（见 [sessions-and-jobs.md](sessions-and-jobs.md)） |
 | `PIR_MAX_TURNS` | print/RPC/server 的每 prompt 轮次上限（默认 1000；一个轮次 = 一次模型请求，而非一次 tool call）。只接受正整数；`0`/无效值保持默认。SDK 的 `AgentBuilder` 与原生 `CreateAgentSessionOptions` 都默认 1000；两者都不读此变量。TUI 忽略它，使用同样的 1000 轮上限 |
 | `PIR_CODEMODE_WORKER=0` | 禁用 codemode worker 进程（改用线程回退） |
@@ -43,7 +43,7 @@
 | `PIR_CODEMODE_TIMEOUT_MS` / `PIR_CODEMODE_MAX_OUTPUT_CHARS` / `PIR_CODEMODE_MAX_OUTPUT_ITEMS` | Codemode 沙箱限制 |
 | `PIR_CODEMODE_MEMORY_MB` | Codemode 沙箱堆上限覆盖（`0` = 不设上限；默认 128） |
 | `PIR_TOOL_MAX_SOURCE_BYTES` | `edit`、图像解码和 grep 上下文读取的整文件源代码上限（默认 67108864 = 64 MiB；`read` 为流式读取，不受此限）。正整数覆盖；`0`/格式错误时回退而非禁用该保护 |
-| `PIR_READ_BEFORE_EDIT` | 对已存在文件的 `edit`/`write` 门控：`off`（不检查）、`warn`（继续但给出警告）、`edit-warn`（对部分/过期读取，edit 可继续但给出警告；write 保持严格）、`edit-partial`（部分、过期或从未读取时 edit 继续但给出警告；`write` 保持严格；默认），或 `enforce`（拒绝任何不完整读取）。不区分大小写；`0`/`false`/`disabled` = `off`，`warning` = `warn`；未设置/无法识别 = balanced 和 efficient 下均为 `off`。部分读取仍须未被修改（mtime/size）；新文件写入绕过该检查；成功的写入/编辑会刷新台账；在 session 构建时解析一次 |
+| `PIR_READ_BEFORE_EDIT` | 对已存在文件的 `edit`/`write` 门控：`off`（不检查；默认，上游 pi 没有该门）、`warn`（继续但给出警告）、`edit-warn`（对部分/过期读取，edit 可继续但给出警告；write 保持严格）、`edit-partial`（部分、过期或从未读取时 edit 继续但给出警告；`write` 保持严格），或 `enforce`（拒绝任何不完整读取）。不区分大小写；`0`/`false`/`disabled` = `off`，`warning` = `warn`；未设置/无法识别 = balanced 和 efficient 下均为 `off`。部分读取仍须未被修改（mtime/size）；新文件写入绕过该检查；成功的写入/编辑会刷新台账；在 session 构建时解析一次 |
 | `PIR_TOOL_OUTPUT_MAX_LINES` / `PIR_TOOL_OUTPUT_MAX_BYTES` | `read`/`bash` 输出截断上限。正整数覆盖；否则 `PIR_PERF_PROFILE=efficient` 使用 1,000 行 / 24 KiB，其他 profile 使用历史的 2,000 行 / 50 KiB。`read` 的继续提示脚注和 `bash` 的尾部脚注会报告生效的限制 |
 | `PIR_NATIVE_FALLBACK=0` | 禁用 `pir grep\|sed` 回退到系统工具（`0`/`false`；未设置或任何其他值保持启用） |
 | `PIR_CONTEXT_MODE_ROUTING` / `PIR_CONTEXT_MODE_INDEX_RESULTS` | `context-mode` 的 `tool_call` 路由 / `tool_result` 自动索引。两者默认开启；由 `0`、`false`、`off` 或 `no` 禁用（未设置或任何其他值保持开启） |
@@ -68,6 +68,7 @@
 | `PIR_SUBAGENT_MAX_TOTAL_TOKENS` | 每个子进程的累计 token 预算（`input + output + cache_read + cache_write`）。默认来自 `performance.subagentMaxTotalTokens`：balanced 无限，efficient 100,000。正整数覆盖；`0` 禁用预算；格式错误/负数值保持解析出的设置 |
 | `PIR_SUBAGENT_WALL_CLOCK_MS` | 每个子进程的墙钟预算（毫秒，默认 1800000 = 30 分钟）。正整数覆盖；`0` 禁用预算；格式错误/负数值保持默认。每次 `subagent` 调用时解析，并应用于每个 single/chain/parallel 子进程 |
 | `PIR_SUBAGENT_DEPTH` / `PIR_SUBAGENT_API_KEY` | 父进程在 process 模式 subagent 子进程上设置的内部标记（depth 从 1 开始；key 通过环境传递而非 argv，因此不会出现在进程列表中）。由 pir 设置，不作为用户配置读取 |
+| `PIR_SUBAGENT_REPORT` / `PIR_SUBAGENT_RUN_ID` | process 模式子进程上的内部标记：第一个启用子进程的 `send_to_parent` stderr 上报工具，第二个携带它在每条上报中打上的 run id。由父进程设置，不是用户配置 |
 
 ## Server / 远程
 
@@ -78,7 +79,7 @@
 | `PIR_SERVER_MAX_CONNECTIONS`, `PIR_SERVER_MAX_CONNECTION_BODY_BYTES`, `PIR_SERVER_MAX_REQUEST_BODY_BYTES` | Server 限制 |
 | `PIR_SERVER_MAX_SESSIONS` / `PIR_SERVER_MAX_SUBSCRIPTIONS` | 活跃 session 上限（默认 256）/ 每连接的 `pir.session` 订阅数（默认 64）。接受 `1..=1000000`；格式错误/越界保持默认 |
 | `PIR_SERVER_IDLE_TIMEOUT_SECS` | 握手后每次读取的空闲超时（秒），有活动时重置（默认 300）。接受 `1..=86400`；格式错误/越界保持默认 |
-| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` / `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` | 远程能力门控，各自仅由精确的 `true` 或 `1` 启用。`PIR_ALLOW_REMOTE_BASH` 和 `PIR_ALLOW_PARALLEL_SIDE_EFFECTS` 默认关闭；`PIR_ALLOW_REMOTE_AGENT` 默认**开启**（历史 `Server::bind` 行为）——设为 `false` 可拒绝来自远程客户端的 prompt。见 [remote.md](remote.md#安全模型) |
+| `PIR_ALLOW_REMOTE_AGENT` / `PIR_ALLOW_REMOTE_BASH` | 远程能力门控，各自仅由精确的 `true` 或 `1` 启用。`PIR_ALLOW_REMOTE_BASH` 默认关闭；`PIR_ALLOW_REMOTE_AGENT` 默认**开启**（历史 `Server::bind` 行为）——设为 `false` 可拒绝来自远程客户端的 prompt。见 [remote.md](remote.md#安全模型) |
 
 `pir server` 需要 `PIR_SERVER_AUTH_TOKEN`；`--allow-unauthenticated` 是显式的
 本地开发选用开关（没有对应的环境变量写法）。回环地址
@@ -138,6 +139,7 @@
 | `PIR_CONTEXT_MODE_MEMORY_MB` | `context-mode` 的 QuickJS 堆上限（MiB，默认值及最大值 512；`0` = 不设上限） |
 | `PIR_FOREMAN_PIR` | 覆盖 process-router subagent 和独立 foreman 运行所启动的 `pir` 二进制（未设置 = 当前可执行文件） |
 | `PIR_FOREMAN_STRICT_EXIT` | "未经校验的运行不算成功"的独立作业形式：从未写入 journal 或未达到 `VERIFIED` 的运行会以非零码退出（见 [`foreman.md`](foreman.md)） |
+| `PIR_START_PLAN` | `--plan` 简写把它设为 `1`，让 mode host 在首个会话绑定时进入 plan 模式。process 模式的 worker 会剥离该变量；它不是用户配置 |
 | `PI_PHONE_CUSTOM_EVENTS` | 逗号分隔的额外命名空间事件列表，phone relay 会将其转发给设备。由无引擎依赖的 `pir-builtin-phone` crate 解析，因此 relay 与客户端不会对被接受的名称产生分歧；空/未设置时不转发任何事件 |
 | `PI_PHONE_SESSION_POOL_EXECUTABLE` | Phone session pool 启动其子 session 所用的可执行文件（未设置/空白 = 运行中的二进制）。让所有者可以传入自己的镜像，而不必改动进程中所有其他 session 共享的进程级环境 |
 | `PI_PHONE_SERVER_URL` / `PI_PHONE_DEVICE_TOKEN` / `PI_PHONE_TOKEN` / `PI_PHONE_DEVICE_NAME` / `PI_PHONE_DEVICE_ID` | 命令行省略时 `/phone-start` 的默认值：server URL、device token（`PI_PHONE_DEVICE_TOKEN` 优先于 `PI_PHONE_TOKEN`）、device name 和 device id。显式参数与 flag 会覆盖它们；持久化的 `<agent dir>/phone-device.json` 只在没有提供 device id/name 时补这两个值，永远不会补 URL 或 token。缺少 URL 或 token 是错误，而非静默无操作 |
@@ -154,6 +156,7 @@
 | `PIR_PHONE_SERVER_MAX_RESIDENT_SESSIONS` | 同时驻留内存的 session 数上限（默认 `100000`）。正整数覆盖；格式错误保持默认 |
 | `PIR_PHONE_SERVER_MAX_OUTBOUND_QUEUE_BYTES` | 每客户端出站队列上限（默认 `16777216` = 16 MiB） |
 | `PIR_PHONE_SERVER_MAX_PENDING_COMMANDS` | 等待 agent 回复的命令上限（默认 `100000`） |
+| `PIR_PHONE_SERVER_MAX_TRANSCRIPT_REQUESTS` | 每用户并发 transcript 请求上限（默认 `2`，最小 `1`） |
 | `PIR_PHONE_VAPID_PRIVATE_KEY` | 可选的 Web Push VAPID P-256 私钥（base64url 标量）。未设置时 relay 首次启动生成并写入 `<data-dir>/vapid.json` |
 | `PIR_PHONE_VAPID_SUBJECT` | 可选的 VAPID `sub` 声明（`mailto:` 地址或 URL），默认 `mailto:admin@localhost` |
 

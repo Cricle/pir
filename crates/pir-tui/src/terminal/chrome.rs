@@ -111,13 +111,18 @@ impl ExtensionHeaderSlot {
         }
         let expanded = self.expanded.load(Ordering::Relaxed);
         let theme_generation = crate::theme::Theme::generation();
-        let key = (expanded, width, theme_generation);
+        let keybindings = self
+            .keybindings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (keymap_revision, kb) = &*keybindings;
+        let key = (expanded, width, theme_generation, *keymap_revision);
         let mut built_for = self
             .built_for
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *built_for != Some(key) {
-            let rows = builtin_header_rows(expanded, &self.keybindings, width);
+            let rows = builtin_header_rows(expanded, kb, width);
             *self
                 .builtin
                 .lock()
@@ -178,12 +183,13 @@ impl Component for ExtensionHeaderSlot {
     }
 
     /// The header is small, but re-rendering it and byte-hashing the rows on
-    /// every frame was pure waste. Its only live inputs that are not already
-    /// part of the frame-cache geometry key are `expanded`, the custom slot's
-    /// presence and its lines; `FactoryWidget::revision` bumps on every lines
-    /// install/clear, so mixing those two values is a complete content id.
-    /// (Theme and width are geometry-key inputs; the keybinding registry is
-    /// frozen at construction.)
+    /// every frame was pure waste. Its live inputs that are not already part
+    /// of the frame-cache geometry key are `expanded`, the custom slot's
+    /// presence and its lines (`FactoryWidget::revision` bumps on every lines
+    /// install/clear), and the KEYMAP revision: the built-in header prints the
+    /// live chord hints, and `/reload` swaps the keybinding registry without
+    /// touching any of the other inputs — omitting it left stale key hints on
+    /// screen. Theme and width are geometry-key inputs.
     fn content_revision(&self) -> Option<u64> {
         let expanded = self.expanded.load(Ordering::Relaxed);
         let revision = self
@@ -192,9 +198,14 @@ impl Component for ExtensionHeaderSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |widget| widget.revision);
+        let keymap_revision = self
+            .keybindings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
         Some(crate::core::mix_content_revision(
             u64::from(expanded),
-            revision,
+            crate::core::mix_content_revision(revision, keymap_revision),
         ))
     }
 }
@@ -219,7 +230,7 @@ pub fn live_builtin_header_rows(
         show_builtin: true,
         expanded,
         built_for: Mutex::new(None),
-        keybindings: kb.clone(),
+        keybindings: Arc::new(std::sync::RwLock::new((0, kb.clone()))),
         custom: Arc::new(Mutex::new(None)),
     };
     slot.render(width)
@@ -492,6 +503,21 @@ impl Component for DockComponent {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let budget = rows.saturating_sub(self.rows_below_overlay(width) + 1);
                 pager.set_height(budget.max(4));
+            }
+            // The settings modal replaces the editor slot and has a FIXED
+            // chrome (border, title, description, hint, help) plus a ten-row
+            // list; without the dock's height it overflowed a short terminal
+            // and the frame's top clamp pushed the title and the selected row
+            // off screen. Same budget arithmetic as the pager/dialog: what is
+            // left after the rows painted below the slot, minus one slack.
+            if let Some(menu) = overlay.settings.as_ref() {
+                let rows = self
+                    .terminal_rows
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if rows > 0 {
+                    let budget = rows.saturating_sub(self.rows_below_overlay(width) + 1);
+                    menu.set_visible_rows(budget.max(1));
+                }
             }
             render_active_overlay(&overlay, width)
         };

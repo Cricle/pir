@@ -1,6 +1,6 @@
 import { THEME_CSS_VARIABLES } from "./constants.js";
 import { storeStoredToken } from "./config.js";
-import { formatCwdDisplay, formatTokenCount, sessionDisplayLabel, stripTerminalControlSequences } from "./formatters.js";
+import { formatCwdDisplay, formatTokenCount, sessionDisplayLabel, sessionShortLabel, stripTerminalControlSequences } from "./formatters.js";
 import { icon } from "./icons.js";
 import { el, state } from "./state.js";
 
@@ -113,7 +113,7 @@ function currentContextUsage() {
 
   return {
     percent,
-    text: `${percentDisplay}/${formatTokenCount(contextWindow)}`,
+    text: `ctx ${percentDisplay}/${formatTokenCount(contextWindow)}`,
   };
 }
 
@@ -293,16 +293,22 @@ function usageSummaryText() {
     return `${(v / 1000000).toFixed(1)}M`;
   };
   const cacheTotal = (Number(t.cacheRead) || 0) + (Number(t.cacheWrite) || 0);
+  const total = (Number(t.input) || 0) + (Number(t.output) || 0)
+    + (Number(t.reasoning) || 0) + cacheTotal;
+  if (total <= 0) return "";
   const hit = cacheTotal > 0 ? `${((Number(t.cacheRead) || 0) / cacheTotal * 100).toFixed(1)}%` : null;
   const parts = [`↑${compact(t.input)}`, `↓${compact(t.output)}`];
-  if (Number(t.reasoning) > 0) parts.push(`R${compact(t.reasoning)}`);
-  if (hit) parts.push(`CH${hit}`);
+  if (Number(t.reasoning) > 0) parts.push(`think ${compact(t.reasoning)}`);
+  if (hit) parts.push(`cache ${hit}`);
   return parts.join(" ");
 }
 
 export function renderQuota() {
   const cwd = state.status?.cwd || state.health?.cwd || "";
-  const contextUsage = currentContextUsage();
+  // A fresh session has no token usage yet; its "0.0%/128k" context pill is
+  // pure noise (and makes the mobile footer wrap for nothing).
+  const usageText = usageSummaryText();
+  const contextUsage = usageText ? currentContextUsage() : null;
 
   if (cwd) {
     el.quotaCwd.textContent = formatCwdDisplay(cwd);
@@ -316,9 +322,8 @@ export function renderQuota() {
     el.quotaCwd.className = "quota-pill cwd-pill mono hidden";
   }
 
-  // Pi-style token summary rides in front of the context pill, in the SAME
-  // pill so the status bar stays one compact line: ↑4.8M ↓464k R134M CH99.1% 37.0%/1.0M
-  const usageText = usageSummaryText();
+  // Compact token summary rides in front of the context pill, in the SAME
+  // pill so the status bar stays one line: ↑4.8M ↓464k think 134M cache 99.1% ctx 37.0%/1.0M
   if (contextUsage || usageText) {
     el.quotaContext.textContent = usageText ? `${usageText} ${contextUsage ? contextUsage.text : ""}`.trim() : contextUsage.text;
     el.quotaContext.title = "Tokens this session (in/out/reasoning/cache-hit) · context window";
@@ -423,19 +428,32 @@ export function renderHeader() {
     || snapshot.sessionName
     || snapshot.sessionId
     || "Current session";
+  const sessionHeading = activeSession ? sessionShortLabel(activeSession) : sessionLabel;
   const modelLabel = snapshot.model?.name || snapshot.model?.id || activeSession?.model?.name || "Default";
 
   if (el.topbarTitle) {
-    el.topbarTitle.textContent = showingPage ? state.pageTitle : sessionLabel;
+    el.topbarTitle.textContent = showingPage ? state.pageTitle : sessionHeading;
     el.topbarTitle.title = showingPage ? state.pageTitle : `${sessionLabel} · ${modelLabel}`;
   }
 
-  // The device that owns the active session, shown beside the connection
-  // state so multi-device accounts can tell which machine a session runs on.
+  // The device that owns the active session, plus a non-normal mode/phase, so
+  // a phone user sees plan/foreman state without opening the Actions page.
   if (el.topbarDevice) {
     const activeDeviceId = String(state.activeSessionId || "").split(":")[0];
     const device = (state.devices || []).find((entry) => entry.id === activeDeviceId);
-    el.topbarDevice.textContent = !showingPage && device?.name ? `· ${device.name}` : "";
+    const mode = String(state.currentMode || state.modeStatus?.mode || "normal").toLowerCase();
+    const phase = String(state.modeStatus?.mode_phase || "").trim();
+    // A finished foreman run leaves its durable phase (REVIEW/UNVERIFIED) in
+    // the status cells; showing it next to "Ready" advertised work that was no
+    // longer in flight. Keep the phase only while a turn is running or an
+    // approval is actually waiting.
+    const phaseLive = Boolean(state.workingUntilSettled || streaming) || (state.modeApprovals || []).length > 0;
+    const extras = [
+      device?.name && device.name !== sessionHeading ? device.name : "",
+      mode && mode !== "normal" ? mode.toUpperCase() : "",
+      phaseLive && phase && !/^(idle|—|-)$/i.test(phase) ? phase.toUpperCase() : "",
+    ].filter(Boolean);
+    el.topbarDevice.textContent = !showingPage && extras.length ? `· ${extras.join(" · ")}` : "";
     el.topbarDevice.title = device?.name || "";
   }
 

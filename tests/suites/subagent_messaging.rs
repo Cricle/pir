@@ -20,7 +20,9 @@ use pir::agent::tool_execution::{AgentTool, ToolContext, ToolRegistry};
 use pir::agent_session::{AgentSession, AgentSessionConfig};
 use pir::ai::provider::ProviderRegistry;
 use pir::ai::types::{Model, ModelCost, ModelCostRates, ThinkingLevel};
-use pir::plugins::subagent::{SendToAgentTool, SendToParentTool, SubagentActivity};
+use pir::plugins::subagent::{
+    ProcessSendToParentTool, SendToAgentTool, SendToParentTool, SubagentActivity,
+};
 use serde_json::json;
 
 fn fake_model() -> Model {
@@ -318,6 +320,10 @@ async fn send_to_parent_queues_onto_the_parent_session() {
         pending.iter().any(|text| text.contains("stale")),
         "parent follow-up queue: {pending:?}"
     );
+    assert!(
+        pending.iter().any(|text| text.starts_with("[subagent #")),
+        "the parent transcript must tag a child report: {pending:?}"
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -360,5 +366,65 @@ async fn the_coordination_thread_is_capped() {
     );
     // The cap keeps the NEWEST entries: the last message survives.
     assert_eq!(snapshot.chat.last().unwrap()["text"], "message 199");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn send_to_agent_steers_a_process_worker_over_stdin() {
+    let dir = scratch_dir("process-steer");
+    let activity = Arc::new(SubagentActivity::new());
+    let run = activity.begin("worker", "task", "single", None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    activity.bind_process_child(run.id, "worker", tx);
+
+    let tool = SendToAgentTool::new(Arc::clone(&activity));
+    let result = call_tool(
+        &tool,
+        json!({ "runId": run.id, "message": "go left", "delivery": "steer" }),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.content);
+
+    let line = rx.recv().await.expect("one control line");
+    let value: serde_json::Value = serde_json::from_str(&line).expect("JSON line");
+    assert_eq!(value["type"], "steer");
+    assert_eq!(value["text"], "go left");
+
+    activity.unbind_child(run.id);
+    assert!(rx.recv().await.is_none(), "unbind closes the channel");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn the_process_report_tool_writes_a_marker_line() {
+    let tool = ProcessSendToParentTool::new(7);
+    let result = call_tool(
+        &tool,
+        json!({ "message": "half done", "delivery": "followUp" }),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("followUp"), "{}", result.content);
+}
+
+#[tokio::test]
+async fn the_coordination_thread_is_persisted_next_to_the_session() {
+    let dir = scratch_dir("journal");
+    let path = dir.join("session.jsonl.agents.jsonl");
+    let activity = Arc::new(SubagentActivity::new());
+    activity.bind_journal(Some(path.clone()));
+    let run = activity.begin("worker", "task", "single", None);
+    activity.note_chat(run.id, "parent", "steer", "check the log");
+    activity.note_chat(run.id, "child", "follow_up", "found it");
+
+    let text = std::fs::read_to_string(&path).expect("journal written");
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal row"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["runId"], run.id);
+    assert_eq!(rows[0]["from"], "parent");
+    assert_eq!(rows[1]["text"], "found it");
     std::fs::remove_dir_all(dir).ok();
 }

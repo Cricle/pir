@@ -185,8 +185,56 @@ fn process_env(name: &str) -> Option<String> {
 /// clipboard open during the gesture: clipboard managers, IMEs, a terminal
 /// doing its own copy-on-select) no longer reports "Copy failed" while the
 /// text still reaches the clipboard through the command route. Never panics.
+/// Process-global sink for the OSC 52 payload [`write_text`] emits. The TUI
+/// installs `Terminal::clipboard_sink` so the escape rides the dedicated
+/// writer queue (drop accounting + `PI_TUI_WRITE_LOG`) instead of a raw
+/// stdout write that can interleave with a queued frame. Unset (tests, CLI
+/// callers) falls back to stdout exactly as before.
+pub type Osc52Sink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
+fn osc52_sink_cell() -> &'static std::sync::Mutex<Option<Osc52Sink>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<Osc52Sink>>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Install (or clear) the OSC 52 sink. Called by the TUI run at start and
+/// cleared at teardown so a second in-process run never writes into the
+/// previous run's writer.
+pub fn set_osc52_sink(sink: Option<Osc52Sink>) {
+    *osc52_sink_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+}
+
+/// [`std::io::Write`] adapter handed to the injected `write_text_with` seam:
+/// OSC 52 bytes go to the installed sink, else raw stdout.
+struct Osc52Out;
+
+impl Write for Osc52Out {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let sink = osc52_sink_cell()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match sink {
+            Some(sink) => sink(String::from_utf8_lossy(buf).into_owned()),
+            None => {
+                let mut out = std::io::stdout();
+                out.write_all(buf)?;
+                let _ = out.flush();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn write_text(text: &str) -> bool {
-    let mut out = std::io::stdout();
+    let mut out = Osc52Out;
     if write_text_with(
         text,
         &write_local_text,
@@ -1000,7 +1048,7 @@ fn parse_mime_type_list(bytes: &[u8]) -> Vec<String> {
 /// Run a read-only clipboard command with a hard timeout and a stdout cap
 /// (upstream `runClipboardCommand`: 50 MiB, kill on timeout, `undefined` on
 /// any failure). Stdin is /dev/null so no writer can wait on us.
-fn run_clipboard_capture(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+pub(crate) fn run_clipboard_capture(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     use std::process::Stdio;
     let mut command = std::process::Command::new(program);
     command
@@ -1146,4 +1194,32 @@ where
             run_read_paste(read_paste, deliver);
         })
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod osc52_sink_tests {
+    use std::io::Write as _;
+
+    use super::{set_osc52_sink, Osc52Out};
+
+    /// The OSC 52 payload rides the installed sink (the TUI's writer queue),
+    /// not a raw stdout write; clearing the sink restores the fallback.
+    #[test]
+    fn osc52_bytes_go_through_the_installed_sink() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = {
+            let seen = std::sync::Arc::clone(&seen);
+            std::sync::Arc::new(move |data: String| {
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(data);
+            })
+        };
+        set_osc52_sink(Some(sink));
+        let mut out = Osc52Out;
+        out.write_all(b"\x1b]52;c;QUJD\x07").expect("in-memory sink");
+        set_osc52_sink(None);
+        let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(seen.as_slice(), ["\x1b]52;c;QUJD\x07".to_string()]);
+    }
 }

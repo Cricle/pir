@@ -28,6 +28,10 @@ impl InputLoopTrace {
             batch_max: 0,
             batch_emitted: 0,
             batch_pastes: 0,
+            loop_passes: 0,
+            wake_signals: 0,
+            last_wake_signals: 0,
+            dropped_input: 0,
             shapes: Vec::new(),
         }
     }
@@ -55,6 +59,11 @@ impl InputLoopTrace {
 
     pub(crate) fn note_queue(&mut self, len: usize) {
         self.queued_max = self.queued_max.max(len);
+    }
+
+    /// Count events discarded by the drop-oldest input overflow rule.
+    pub(crate) fn note_dropped_input(&mut self, count: u64) {
+        self.dropped_input = self.dropped_input.saturating_add(count);
     }
 
     #[cfg(windows)]
@@ -117,7 +126,15 @@ impl InputLoopTrace {
         }
     }
 
-    pub(crate) fn maybe_report(&mut self, editor: &Editor, burst_blocked_by: Option<&str>) {
+    pub(crate) fn maybe_report(
+        &mut self,
+        editor: &Editor,
+        burst_blocked_by: Option<&str>,
+        wake_signals: u64,
+    ) {
+        self.loop_passes += 1;
+        self.wake_signals += wake_signals.saturating_sub(self.last_wake_signals);
+        self.last_wake_signals = wake_signals;
         if !self.enabled || self.last_report.elapsed() < Duration::from_secs(1) {
             return;
         }
@@ -125,7 +142,7 @@ impl InputLoopTrace {
         let io = editor.io_stats();
         let layout = editor.layout_cache_stats();
         pir_core::ext_diag!(
-            "[tui] tui-input-trace t={:.1}s drained[p={} r={} rep={} paste={}/{}B other={}] queued_max={} coalesce[{}runs/{}ev] burst[{}f/{}B blocked={:?}] batch[{}ev max={} out={} merges={}] processed[key={} chars={} paste={}] editor[insert={} chars={} burst={}/{}ch paste={}/{}B undo={} snap={}/{}L] layout[full={} inc={} lines={} hits={} passes={}] frames={} shapes={:?}",
+            "[tui] tui-input-trace t={:.1}s drained[p={} r={} rep={} paste={}/{}B other={}] queued_max={} coalesce[{}runs/{}ev] burst[{}f/{}B blocked={:?}] batch[{}ev max={} out={} merges={}] processed[key={} chars={} paste={}] editor[insert={} chars={} burst={}/{}ch paste={}/{}B undo={} snap={}/{}L] layout[full={} inc={} lines={} hits={} passes={}] frames={} wakes={} passes={} dropped={} shapes={:?}",
             self.started.elapsed().as_secs_f64(),
             self.key_press,
             self.key_release,
@@ -161,8 +178,14 @@ impl InputLoopTrace {
             layout.cache_hits,
             layout.render_passes,
             self.frames,
+            self.wake_signals,
+            self.loop_passes,
+            self.dropped_input,
             self.shapes
         );
+        self.wake_signals = 0;
+        self.loop_passes = 0;
+        self.dropped_input = 0;
     }
 }
 

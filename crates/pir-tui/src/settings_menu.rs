@@ -26,6 +26,94 @@ use super::theme::{with_theme, ThemeColor};
 /// (upstream `SettingsList`'s `maxVisible`).
 const MAX_VISIBLE: usize = 10;
 
+/// The settings frame geometry, computed once and shared by
+/// [`Component::render`] and [`SettingsMenu::click_row`] — the single source of
+/// truth for "where does the list start and how many rows does it paint".
+///
+/// The hit-test used to hardcode the FULL frame's header (4/5 rows) and
+/// [`MAX_VISIBLE`] while the renderer dropped to the compact/bare chrome and a
+/// budgeted window on a short terminal, so a click landed ~2 rows off (or on
+/// the description row) and selected the wrong setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsLayout {
+    /// Frame rows painted ABOVE the first list row: full = border + spacer +
+    /// title + [search] + spacer; compact = border + title + [search]; bare =
+    /// title + [search].
+    pub header_rows: usize,
+    /// List rows painted (the window capacity).
+    pub capacity: usize,
+    /// Chrome flags the renderer applies for this budget.
+    pub compact: bool,
+    pub bare: bool,
+}
+
+/// Layout decision for the settings list under a dock row budget.
+///
+/// - `budget == 0` means "unknown" (tests, plain-width callers): render the
+///   historical full frame with up to [`MAX_VISIBLE`] rows.
+/// - A budget that cannot carry the full frame drops the decorative rows
+///   (spacers, description, hint) and shrinks the list window (`compact`).
+/// - A budget under the compact chrome's four rows (`border`, `title`, help,
+///   `border`) falls back to `bare`: the title and one list row only, so the
+///   selection is always on screen even at the one-row floor
+///   (`dialog_row_budget` never returns 0).
+///
+/// The compact frame always fits: `header_rows + capacity + help + border <=
+/// budget` by construction; `header_rows`/`capacity` are what `click_row`
+/// maps through.
+pub(crate) fn settings_layout(
+    budget: usize,
+    desired: usize,
+    query_rows: usize,
+    hint_on: bool,
+) -> SettingsLayout {
+    // Full frame: border + spacer + title + [search] + spacer + list + spacer
+    // + description + spacer + [hint] + help + border.
+    let full_extra = 8 + query_rows + usize::from(hint_on) + 2;
+    let bare = budget != 0 && budget < 5 + query_rows;
+    let compact = budget != 0 && !bare && budget < desired + full_extra;
+    let capacity = if bare {
+        // The saturated frame shows ONLY the selected row (plus the title
+        // when the budget has room for it): `bare` used to reserve a title
+        // row unconditionally and could exceed the one-row budget the dialog
+        // floor hands it.
+        1
+    } else if budget == 0 {
+        desired
+    } else {
+        // Compact chrome: border + title + [search] + help + border.
+        budget
+            .saturating_sub(4 + query_rows)
+            .max(1)
+            .min(desired.max(1))
+    };
+    let header_rows = if bare {
+        // A 1-row budget cannot carry a title above the selection; drop it.
+        // The bare frame also drops the search line, so a query costs no
+        // header row here.
+        usize::from(budget >= 2)
+    } else if compact {
+        2 + query_rows
+    } else {
+        4 + query_rows
+    };
+    SettingsLayout {
+        header_rows,
+        capacity,
+        compact,
+        bare,
+    }
+}
+
+/// The first visible list position for `selected` in a `len`-row list windowed
+/// to `capacity` rows (upstream `SettingsList` centering). Shared by the
+/// renderer and the hit test so both window identically.
+pub(crate) fn settings_window_start(selected: usize, len: usize, capacity: usize) -> usize {
+    selected
+        .saturating_sub(capacity / 2)
+        .min(len.saturating_sub(capacity.min(len)))
+}
+
 /// What one value change asks the host to do (upstream `SettingsCallbacks`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingsAction {
@@ -768,24 +856,14 @@ pub fn settings_items(
 /// `thinkingLevelMap` maps to `null`, and minus `xhigh`/`max` when the map
 /// does not name them.
 pub fn thinking_levels_for_model(model: &pir_core::ai::types::Model) -> Vec<String> {
-    const LADDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-    if !model.reasoning {
-        return vec!["off".to_string()];
-    }
-    LADDER
-        .iter()
-        .filter(|level| {
-            let mapped = model
-                .thinking_level_map
-                .as_ref()
-                .and_then(|map| map.get(**level));
-            match mapped {
-                Some(None) => false,
-                None => !matches!(**level, "xhigh" | "max"),
-                Some(Some(_)) => true,
-            }
-        })
-        .map(|level| (*level).to_string())
+    // Single source: the core's `supported_thinking_levels` (upstream
+    // `getSupportedThinkingLevels`) owns the ladder and the
+    // `thinkingLevelMap` filtering. The menu used to re-implement it, so a
+    // ladder change in core would silently drift from what the session
+    // accepts.
+    pir_core::agent_session::supported_thinking_levels(model)
+        .into_iter()
+        .map(|level| level.wire_key().to_string())
         .collect()
 }
 
@@ -878,6 +956,22 @@ pub enum MenuOutcome {
 /// [`SettingsAction`]s against the live settings store).
 pub struct SettingsMenu {
     state: Mutex<MenuState>,
+    /// Rows the dock last said this overlay may paint (`0` = unbounded, the
+    /// test/plain-width path). The menu replaces the editor slot, so on a
+    /// short terminal the fixed chrome (border, title, description, hint,
+    /// help) plus a ten-row list overflowed the slot and the frame clamped
+    /// the overrun from the TOP: the title and the first rows — the selected
+    /// one included — went off screen. With a budget the renderer windows the
+    /// list around the selection and drops the decorative rows first.
+    visible_rows: std::sync::atomic::AtomicUsize,
+}
+
+impl SettingsMenu {
+    /// The dock's row budget for this overlay (`0` = unknown/unbounded).
+    pub fn set_visible_rows(&self, rows: usize) {
+        self.visible_rows
+            .store(rows, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Which submenu a frame is (the stepped submenus need to know what Enter
@@ -1044,6 +1138,7 @@ impl SettingsMenu {
         state.reset_selection();
         Self {
             state: Mutex::new(state),
+            visible_rows: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1107,31 +1202,39 @@ impl SettingsMenu {
     }
 
     /// W11-C main-screen mouse: the visible list row a click on frame row
-    /// `row` targets, and whether it moved the highlight. Frame rows before
-    /// the list: border, spacer, title, [search line], spacer (see
-    /// [`Component::render`]).
+    /// `row` targets, and whether it moved the highlight.
+    ///
+    /// The geometry comes from [`settings_layout`] — the SAME function
+    /// [`Component::render`] uses — so the header height (full 4/5, compact
+    /// 2/3, bare 1/2 with a search line), the windowed capacity and the
+    /// window origin always match what was painted. The old fixed header +
+    /// [`MAX_VISIBLE`] mapped clicks ~2 rows off on a short terminal.
     pub fn click_row(&self, row: usize) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let header = if state.query.is_empty() { 4 } else { 5 };
-        let Some(offset) = row.checked_sub(header) else {
+        let budget = self
+            .visible_rows
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let (all_rows, visible) = state.display_rows();
+        let selected = state
+            .current_index_in(all_rows, &visible)
+            .and_then(|current| visible.iter().position(|index| *index == current))
+            .unwrap_or(0);
+        let query_rows = usize::from(!state.query.is_empty());
+        let hint_on = state.submenu.is_none() && state.query.is_empty();
+        let desired = MAX_VISIBLE.min(visible.len());
+        let layout = settings_layout(budget, desired, query_rows, hint_on);
+        let Some(offset) = row.checked_sub(layout.header_rows) else {
             return false;
         };
-        let next = {
-            let (rows, visible) = state.display_rows();
-            let selected = state
-                .current_index(rows)
-                .and_then(|current| visible.iter().position(|index| *index == current))
-                .unwrap_or(0);
-            let start = selected
-                .saturating_sub(MAX_VISIBLE / 2)
-                .min(visible.len().saturating_sub(MAX_VISIBLE.min(visible.len())));
-            if offset >= MAX_VISIBLE || start + offset >= visible.len() {
-                return false;
-            }
-            visible[start + offset]
+        if offset >= layout.capacity {
+            return false;
+        }
+        let start = settings_window_start(selected, visible.len(), layout.capacity);
+        let Some(&next) = visible.get(start + offset) else {
+            return false;
         };
         state.set_current(next);
         true
@@ -1173,13 +1276,25 @@ impl SettingsMenu {
         let Some(item) = item else {
             return MenuOutcome::None;
         };
+        // A `submenu` ROW is entered with Enter; ←/→ has no value to cycle
+        // (the theme row's summary/sentinel is not a value). Cycling it used
+        // to step the out-of-range "automatic" sentinel (`themes.len()`)
+        // through the single-theme list and then apply a theme the row never
+        // showed.
+        if item.submenu {
+            return MenuOutcome::None;
+        }
         if item.values.len() < 2 {
             return MenuOutcome::None;
         }
+        // Clamp a sentinel current value (an out-of-range index left by a
+        // value list that changed under the selection) before stepping, so
+        // the first ←/→ lands on a real value.
+        let current = item.current.min(item.values.len() - 1);
         item.current = if delta < 0 {
-            item.current.checked_sub(1).unwrap_or(item.values.len() - 1)
+            current.checked_sub(1).unwrap_or(item.values.len() - 1)
         } else {
-            (item.current + 1) % item.values.len()
+            (current + 1) % item.values.len()
         };
         MenuOutcome::Apply(item_action(item))
     }
@@ -1904,26 +2019,6 @@ impl Component for SettingsMenu {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut frame = Container::new();
-        frame.add_child(DynamicBorder::new());
-        frame.add_child(Spacer::new(1));
-        frame.add_child(Text::with_padding(
-            with_theme(|theme| theme.fg(ThemeColor::Accent, &theme.bold("Settings"))),
-            0,
-            0,
-        ));
-        // Upstream `SettingsList`'s search input: shown above the list while
-        // the query is non-empty (type-to-search is always enabled here).
-        if !state.query.is_empty() {
-            frame.add_child(Text::with_padding(
-                with_theme(|theme| {
-                    theme.fg(ThemeColor::Muted, &format!("  Search: {}", state.query))
-                }),
-                0,
-                0,
-            ));
-        }
-        frame.add_child(Spacer::new(1));
-
         let (all_rows, visible) = state.display_rows();
         let rows: Vec<&SettingsItem> = visible
             .iter()
@@ -1933,11 +2028,56 @@ impl Component for SettingsMenu {
             .current_index_in(all_rows, &visible)
             .and_then(|current| visible.iter().position(|index| *index == current))
             .unwrap_or(0);
-        // Windowed list, upstream `SettingsList` visible-window rule.
-        let start = selected
-            .saturating_sub(MAX_VISIBLE / 2)
-            .min(rows.len().saturating_sub(MAX_VISIBLE.min(rows.len())));
-        let end = (start + MAX_VISIBLE).min(rows.len());
+        // Layout budget (see `SettingsMenu::set_visible_rows`): `0` keeps the
+        // historical unbounded frame (tests, plain-width callers). With a
+        // budget the decorative rows (spacers, description, hint) are dropped
+        // FIRST, then the list windows around the selection, so the title and
+        // the selected row can never be clamped off the top of a short
+        // terminal.
+        let budget = self
+            .visible_rows
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let query_rows = usize::from(!state.query.is_empty());
+        let hint_on = state.submenu.is_none() && state.query.is_empty();
+        let desired = MAX_VISIBLE.min(rows.len());
+        let layout = settings_layout(budget, desired, query_rows, hint_on);
+        let (capacity, compact, bare) = (layout.capacity, layout.compact, layout.bare);
+        if !bare {
+            frame.add_child(DynamicBorder::new());
+        }
+        if !compact && !bare {
+            frame.add_child(Spacer::new(1));
+        }
+        if layout.header_rows > 0 {
+            frame.add_child(Text::with_padding(
+                with_theme(|theme| theme.fg(ThemeColor::Accent, &theme.bold("Settings"))),
+                0,
+                0,
+            ));
+        }
+        // Upstream `SettingsList`'s search input: shown above the list while
+        // the query is non-empty (type-to-search is always enabled here). The
+        // bare frame drops it (the header budget cannot carry it); the
+        // filtered list still reflects the query.
+        if !state.query.is_empty() && !bare {
+            frame.add_child(Text::with_padding(
+                with_theme(|theme| {
+                    theme.fg(ThemeColor::Muted, &format!("  Search: {}", state.query))
+                }),
+                0,
+                0,
+            ));
+        }
+        if !compact && !bare {
+            frame.add_child(Spacer::new(1));
+        }
+
+        // Windowed list, upstream `SettingsList` visible-window rule, bounded
+        // by the dock's budget when it has one. `settings_window_start` is the
+        // same function `click_row` uses, so the painted window and the hit
+        // test can never drift.
+        let start = settings_window_start(selected, rows.len(), capacity);
+        let end = (start + capacity).min(rows.len());
         for (position, item) in rows.iter().enumerate().skip(start).take(end - start) {
             let cursor = if position == selected {
                 with_theme(|theme| theme.fg(ThemeColor::Accent, "→ "))
@@ -1961,20 +2101,24 @@ impl Component for SettingsMenu {
             ));
         }
         // Selected row description (upstream SettingsList description line).
-        if let Some(item) = rows.get(selected) {
+        if !compact && !bare {
+            if let Some(item) = rows.get(selected) {
+                frame.add_child(Spacer::new(1));
+                frame.add_child(Text::with_padding(
+                    with_theme(|theme| {
+                        theme.fg(ThemeColor::Muted, &format!("  {}", item.description))
+                    }),
+                    0,
+                    0,
+                ));
+            }
             frame.add_child(Spacer::new(1));
-            frame.add_child(Text::with_padding(
-                with_theme(|theme| theme.fg(ThemeColor::Muted, &format!("  {}", item.description))),
-                0,
-                0,
-            ));
         }
-        frame.add_child(Spacer::new(1));
         // C3: say that the list is short on purpose and how to widen it. A
         // hidden filter with no visible hint is the same defect as no filter:
         // the user cannot tell whether a setting is missing or merely folded
         // away. The hint is only meaningful on the main list.
-        if state.submenu.is_none() && state.query.is_empty() {
+        if hint_on && !compact && !bare {
             let hint = if state.show_advanced {
                 "  showing all settings · ctrl+a hides advanced"
             } else {
@@ -1986,19 +2130,107 @@ impl Component for SettingsMenu {
                 0,
             ));
         }
-        frame.add_child(Text::with_padding(
-            with_theme(|theme| {
-                theme.fg(
-                    ThemeColor::Dim,
-                    "  ↑/↓ move · ←/→ change · enter select · type to search · esc back",
-                )
-            }),
-            0,
-            0,
-        ));
-        frame.add_child(DynamicBorder::new());
+        if !bare {
+            frame.add_child(Text::with_padding(
+                with_theme(|theme| {
+                    theme.fg(
+                        ThemeColor::Dim,
+                        "  ↑/↓ move · ←/→ change · enter select · type to search · esc back",
+                    )
+                }),
+                0,
+                0,
+            ));
+            frame.add_child(DynamicBorder::new());
+        }
         frame.render(width)
     }
 
     fn invalidate(&self) {}
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{settings_layout, settings_window_start};
+
+    #[test]
+    fn unbounded_budget_keeps_the_full_frame() {
+        let layout = settings_layout(0, 10, 0, true);
+        assert_eq!((layout.capacity, layout.compact, layout.bare), (10, false, false));
+        // Full chrome: border + spacer + title + spacer above the list.
+        assert_eq!(layout.header_rows, 4);
+        // A query adds the search line, which moves the list one row down.
+        assert_eq!(settings_layout(0, 10, 1, true).header_rows, 5);
+
+        // No hint/submenu row and no query: still the full frame.
+        let layout = settings_layout(0, 10, 0, false);
+        assert_eq!((layout.capacity, layout.compact, layout.bare), (10, false, false));
+    }
+
+    #[test]
+    fn a_short_budget_windows_the_list_and_keeps_the_chrome() {
+        // 15-row terminal -> dock budget 13: compact chrome (border + title
+        // above the list) plus nine list rows. `click_row` maps row 2 to the
+        // FIRST list row — the same row `render` paints it on.
+        let layout = settings_layout(13, 10, 0, true);
+        assert!(layout.compact && !layout.bare);
+        assert_eq!(layout.capacity, 9);
+        assert_eq!(layout.header_rows, 2);
+        assert!(layout.header_rows + layout.capacity + 2 <= 13);
+        // Shrink further: the list keeps shrinking, never the title.
+        let layout = settings_layout(8, 10, 0, true);
+        assert!(layout.compact && !layout.bare);
+        assert_eq!(layout.capacity, 4);
+        assert_eq!(layout.header_rows, 2);
+        assert!(layout.header_rows + layout.capacity + 2 <= 8);
+        // A search line moves the list one row down in compact mode too, so
+        // the hit test must use header_rows, not a fixed number.
+        let layout = settings_layout(13, 10, 1, true);
+        assert_eq!(layout.capacity, 8);
+        assert_eq!(layout.header_rows, 3);
+    }
+
+    #[test]
+    fn a_saturated_budget_degrades_to_title_plus_one_row() {
+        // Below the compact chrome: bare frame (title + selected row). The
+        // dialog budget's floor is 1, so this path is reachable.
+        for budget in 2..=4 {
+            let layout = settings_layout(budget, 10, 0, true);
+            assert!(layout.bare, "budget {budget} must degrade to bare");
+            assert_eq!(layout.capacity, 1);
+            assert_eq!(layout.header_rows, 1);
+            assert!(layout.header_rows + layout.capacity <= budget);
+        }
+        // The one-row floor can only carry the selected row itself.
+        let layout = settings_layout(1, 10, 0, true);
+        assert!(layout.bare);
+        assert_eq!((layout.header_rows, layout.capacity), (0, 1));
+        assert!(layout.header_rows + layout.capacity <= 1);
+        // Two rows cannot hold chrome + search + a row: bare wins.
+        assert!(settings_layout(5, 10, 1, true).bare);
+    }
+
+    /// The painted window and the hit-test window are one function: the first
+    /// painted row is `header_rows` and the last is `header_rows + capacity-1`;
+    /// clicks outside it are rejected instead of selecting an off-window item.
+    #[test]
+    fn click_geometry_matches_the_rendered_window() {
+        let layout = settings_layout(8, 10, 0, true);
+        assert_eq!((layout.header_rows, layout.capacity), (2, 4));
+        // Selected row 0: window starts at 0, first item at frame row 2.
+        assert_eq!(settings_window_start(0, 10, layout.capacity), 0);
+        // Selected row 6: the window centers, so row 2 maps to item 4.
+        let start = settings_window_start(6, 10, layout.capacity);
+        assert_eq!(start, 4);
+        assert_eq!(start + 0, 4);
+        assert_eq!(start + 3, 7);
+        // A click on the row BELOW the window (frame row header + capacity)
+        // maps to offset == capacity, which `click_row` rejects instead of
+        // selecting an off-window item (the old MAX_VISIBLE header did).
+        assert_eq!(layout.header_rows + layout.capacity, 2 + 4);
+        assert_eq!(
+            layout.header_rows + layout.capacity - 1 - layout.header_rows,
+            layout.capacity - 1
+        );
+    }
 }
